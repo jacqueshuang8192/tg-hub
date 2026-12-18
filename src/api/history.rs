@@ -1,0 +1,961 @@
+//! 账号对话与历史消息 HTTP 接口（对话列表、历史分页/筛选、Range 流式媒体代理、已读回执、在线回复/发图/撤回与导出）。
+
+use std::collections::HashMap;
+
+use axum::Json;
+use axum::extract::{Extension, Multipart, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::api::AppState;
+use crate::auth::AuthPrincipal;
+use crate::error::{AppError, AppResult};
+use crate::telegram::history_ops::{
+    HistoryQuery, delete_dialog_message, fetch_all_dialogs, fetch_dialog_messages,
+    fetch_message_media, format_messages_as_txt, lookup_cached_media_file, mark_dialog_read,
+    parse_access_hash_str, read_file_byte_range, resolve_peer_to_dialog, send_dialog_media,
+    send_dialog_reply,
+};
+
+#[derive(Debug, Deserialize)]
+pub struct ListDialogsQuery {
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub reconnect: bool,
+}
+
+pub async fn list_dialogs(
+    State(state): State<AppState>,
+    Path(account_id): Path<String>,
+    Query(q): Query<ListDialogsQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc = state
+        .storage
+        .get_account(&account_id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    let settings = state.storage.get_settings()?;
+
+    if q.reconnect {
+        state.history_pool.evict(&account_id).await;
+    }
+    let managed = state
+        .history_pool
+        .get_or_connect(&acc, &settings)
+        .await?;
+    // 限制单次拉取对话上限为 1000 条，防止恶意传参导致全量拉取触发 FloodWait 或 OOM
+    let dialog_limit = q.limit.unwrap_or(300).clamp(1, 1000);
+    let (dialogs, peer_refs) = fetch_all_dialogs(&managed.client, dialog_limit).await?;
+    state.history_pool.save_peer_refs(&acc.id, peer_refs).await;
+
+    let mut private_cnt = 0usize;
+    let mut group_cnt = 0usize;
+    let mut channel_cnt = 0usize;
+    let mut bot_cnt = 0usize;
+    for d in &dialogs {
+        match d.dialog_type.as_str() {
+            "private" => private_cnt += 1,
+            "group" => group_cnt += 1,
+            "channel" => channel_cnt += 1,
+            "bot" => bot_cnt += 1,
+            _ => {}
+        }
+    }
+
+    Ok(Json(json!({
+        "account_id": acc.id,
+        "account_phone": acc.phone,
+        "dialogs": dialogs,
+        "counts": {
+            "all": dialogs.len(),
+            "private": private_cnt,
+            "group": group_cnt,
+            "channel": channel_cnt,
+            "bot": bot_cnt,
+        }
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListMessagesQuery {
+    pub dialog_id: i64,
+    pub access_hash: Option<String>,
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset_id: i32,
+    #[serde(default)]
+    pub min_id: i32,
+    pub q: Option<String>,
+    pub date_from: Option<i64>,
+    pub date_to: Option<i64>,
+}
+
+pub async fn list_messages(
+    State(state): State<AppState>,
+    Path(account_id): Path<String>,
+    Query(q): Query<ListMessagesQuery>,
+) -> AppResult<Json<crate::telegram::history_ops::MessagesPage>> {
+    let acc = state
+        .storage
+        .get_account(&account_id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    let settings = state.storage.get_settings()?;
+    let managed = state
+        .history_pool
+        .get_or_connect(&acc, &settings)
+        .await?;
+
+    let access_hash = parse_access_hash_str(&q.access_hash);
+    let peer_ref = state
+        .history_pool
+        .resolve_peer_ref(&acc.id, q.dialog_id, access_hash)
+        .await?;
+
+    let hq = HistoryQuery {
+        limit: q.limit.unwrap_or(50).clamp(1, 200),
+        offset_id: q.offset_id,
+        min_id: q.min_id,
+        query: q.q,
+        date_from: q.date_from,
+        date_to: q.date_to,
+    };
+    let page = fetch_dialog_messages(&managed.client, peer_ref, &hq).await?;
+    Ok(Json(page))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MarkReadReq {
+    pub dialog_id: i64,
+    pub access_hash: Option<String>,
+}
+
+pub async fn mark_read(
+    State(state): State<AppState>,
+    Path(account_id): Path<String>,
+    Json(req): Json<MarkReadReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc = state
+        .storage
+        .get_account(&account_id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    let settings = state.storage.get_settings()?;
+    let managed = state
+        .history_pool
+        .get_or_connect(&acc, &settings)
+        .await?;
+    let access_hash = parse_access_hash_str(&req.access_hash);
+    let peer_ref = state
+        .history_pool
+        .resolve_peer_ref(&acc.id, req.dialog_id, access_hash)
+        .await?;
+    mark_dialog_read(&managed.client, peer_ref).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResolveDialogReq {
+    pub username: String,
+}
+
+pub async fn resolve_dialog(
+    State(state): State<AppState>,
+    Path(account_id): Path<String>,
+    Json(req): Json<ResolveDialogReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc = state
+        .storage
+        .get_account(&account_id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    let settings = state.storage.get_settings()?;
+    let managed = state
+        .history_pool
+        .get_or_connect(&acc, &settings)
+        .await?;
+    let (summary, pref) = resolve_peer_to_dialog(&managed.client, &req.username).await?;
+    let mut map = HashMap::new();
+    map.insert(summary.dialog_id, pref);
+    state.history_pool.save_peer_refs(&acc.id, map).await;
+    Ok(Json(json!({ "dialog": summary })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DeleteMsgQuery {
+    pub dialog_id: i64,
+    pub access_hash: Option<String>,
+}
+
+/// 撤回/删除单条历史消息，并写入带 RBAC 操作人标识的审计日志。
+pub async fn delete_message(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, msg_id)): Path<(String, i32)>,
+    Query(q): Query<DeleteMsgQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc = state
+        .storage
+        .get_account(&account_id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    let settings = state.storage.get_settings()?;
+    let managed = state
+        .history_pool
+        .get_or_connect(&acc, &settings)
+        .await?;
+    let access_hash = parse_access_hash_str(&q.access_hash);
+    let peer_ref = state
+        .history_pool
+        .resolve_peer_ref(&acc.id, q.dialog_id, access_hash)
+        .await?;
+    let deleted = delete_dialog_message(&managed.client, peer_ref, msg_id).await?;
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "撤回历史消息",
+        "成功",
+        &format!("对话 {} · 消息 #{msg_id}", q.dialog_id),
+        &principal.username,
+    );
+    Ok(Json(json!({ "deleted": deleted })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SendReplyReq {
+    pub dialog_id: i64,
+    pub access_hash: Option<String>,
+    pub text: String,
+    pub reply_to_id: Option<i32>,
+    #[serde(default)]
+    pub dialog_title: String,
+}
+
+/// 在线回复文字消息，并记录具体操作人（便于多客服共用聚合收件箱时的审计追溯）。
+pub async fn send_message(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(account_id): Path<String>,
+    Json(req): Json<SendReplyReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc = state
+        .storage
+        .get_account(&account_id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    let settings = state.storage.get_settings()?;
+    let managed = state
+        .history_pool
+        .get_or_connect(&acc, &settings)
+        .await?;
+
+    let access_hash = parse_access_hash_str(&req.access_hash);
+    let peer_ref = state
+        .history_pool
+        .resolve_peer_ref(&acc.id, req.dialog_id, access_hash)
+        .await?;
+
+    let msg = send_dialog_reply(&managed.client, peer_ref, &req.text, req.reply_to_id).await?;
+
+    let target_desc = if req.dialog_title.trim().is_empty() {
+        format!("对话 {}", req.dialog_id)
+    } else {
+        req.dialog_title.trim().to_string()
+    };
+    let preview: String = req.text.trim().chars().take(60).collect();
+    state.tasks.append_audit_log(
+        &acc.phone,
+        &format!("在线回复 · {target_desc}"),
+        "成功",
+        &preview,
+        &principal.username,
+    );
+
+    Ok(Json(json!({ "message": msg })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MediaQuery {
+    pub dialog_id: i64,
+    pub access_hash: Option<String>,
+    #[serde(default)]
+    pub download: bool,
+}
+
+/// 按 RFC 9110 解析单个 HTTP `Range: bytes=...` 请求头，支持标准范围 `start-end`、开放尾部 `start-` 与后缀范围 `-suffix`。
+/// 返回 `Some(Ok((start, end)))` 表示有效闭区间，`Some(Err(()))` 表示越界或语法不可满足（应返回 416），`None` 表示无有效 `bytes=` 前缀（回退整包 200）。
+pub fn parse_byte_range(range_header: &str, total: usize) -> Option<Result<(usize, usize), ()>> {
+    let spec = range_header.trim().strip_prefix("bytes=")?;
+    // 仅处理单个范围段，忽略逗号分隔的多段（回退 200）
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_s, end_s) = spec.split_once('-')?;
+    if total == 0 {
+        return Some(Err(()));
+    }
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+    if start_s.is_empty() {
+        // 后缀范围 `bytes=-N`：取最后 N 字节
+        let suffix = match end_s.parse::<usize>() {
+            Ok(n) if n > 0 => n,
+            _ => return Some(Err(())),
+        };
+        let start = total.saturating_sub(suffix);
+        return Some(Ok((start, total - 1)));
+    }
+    let start = match start_s.parse::<usize>() {
+        Ok(v) => v,
+        Err(_) => return Some(Err(())),
+    };
+    if start >= total {
+        return Some(Err(()));
+    }
+    let end = if end_s.is_empty() {
+        total - 1
+    } else {
+        match end_s.parse::<usize>() {
+            Ok(v) => v.min(total - 1),
+            Err(_) => return Some(Err(())),
+        }
+    };
+    if start > end {
+        return Some(Err(()));
+    }
+    Some(Ok((start, end)))
+}
+
+/// 按 RFC 5987 构造兼容中英文的 `Content-Disposition` 响应头，同时提供 ASCII 兜底名与 UTF-8 百分号编码原名。
+pub fn build_content_disposition(inline: bool, filename: &str) -> String {
+    let trimmed = filename.trim();
+    let base = if trimmed.is_empty() {
+        "download.bin"
+    } else {
+        trimmed
+    };
+    let ascii_fallback: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let ascii_fallback = if ascii_fallback.trim_matches('_').is_empty() {
+        "download.bin".to_string()
+    } else {
+        ascii_fallback
+    };
+
+    // RFC 5987 attr-char 百分号编码
+    let mut encoded = String::with_capacity(base.len() * 3);
+    for &b in base.as_bytes() {
+        let is_attr_char = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'&'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            );
+        if is_attr_char {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+
+    let kind = if inline { "inline" } else { "attachment" };
+    format!("{kind}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}")
+}
+
+/// 对外部 Telegram 附件的响应头做同源 XSS 防护：
+/// - 仅允许安全位图、音频与视频类型 `inline` 预览（且受 `force_download` 约束）；
+/// - 任何可执行脚本类型（HTML/SVG/XML/JS）均强制降级为 `application/octet-stream` 并以 `attachment` 下载。
+pub fn sanitize_media_response(raw_content_type: &str, force_download: bool) -> (String, bool) {
+    let base_ct = raw_content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    let is_safe_inline = matches!(
+        base_ct.as_str(),
+        "image/jpeg"
+            | "image/jpg"
+            | "image/png"
+            | "image/webp"
+            | "image/gif"
+            | "image/avif"
+            | "image/bmp"
+            | "video/mp4"
+            | "video/webm"
+            | "video/quicktime"
+            | "video/ogg"
+            | "audio/mpeg"
+            | "audio/ogg"
+            | "audio/mp4"
+            | "audio/wav"
+            | "audio/webm"
+            | "audio/aac"
+            | "audio/flac"
+    );
+    if is_safe_inline {
+        return (base_ct, !force_download);
+    }
+
+    // 拦截潜在主动内容类型，避免在同源浏览器标签中被直接渲染执行脚本
+    let is_active_web_type = base_ct.is_empty()
+        || base_ct.contains("html")
+        || base_ct.contains("svg")
+        || base_ct.contains("xml")
+        || base_ct.contains("javascript")
+        || base_ct.contains("ecmascript");
+    let safe_ct = if is_active_web_type {
+        "application/octet-stream".to_string()
+    } else {
+        base_ct
+    };
+    (safe_ct, false)
+}
+
+pub async fn get_message_media(
+    State(state): State<AppState>,
+    Path((account_id, msg_id)): Path<(String, i32)>,
+    Query(q): Query<MediaQuery>,
+    headers: HeaderMap,
+) -> AppResult<Response> {
+    let acc = state
+        .storage
+        .get_account(&account_id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    let cache_dir = state.config.media_cache_dir();
+    // 纵深防御：为外部媒体响应叠加严格沙箱 CSP，阻断任何脚本或同源凭据访问
+    let media_csp = "default-src 'none'; media-src 'self'; img-src 'self'; sandbox".to_string();
+
+    // 优先命中本地磁盘媒体缓存：无需建立 Telegram 连接，且 Range 请求仅按区间读取字节，避免 25MB 视频重复全量载入内存
+    if let Some(cached) =
+        lookup_cached_media_file(&cache_dir, &acc.id, q.dialog_id, msg_id).await
+    {
+        let (safe_ct, allow_inline) = sanitize_media_response(&cached.content_type, q.download);
+        let disp = build_content_disposition(allow_inline, &cached.filename);
+        let total = cached.total_bytes;
+
+        if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+            if let Some(parsed) = parse_byte_range(range_val, total) {
+                match parsed {
+                    Ok((start, end)) => {
+                        let slice = read_file_byte_range(&cached.bin_path, start, end).await?;
+                        let content_range = format!("bytes {start}-{end}/{total}");
+                        return Ok((
+                            StatusCode::PARTIAL_CONTENT,
+                            [
+                                (header::CONTENT_TYPE, safe_ct),
+                                (header::CONTENT_DISPOSITION, disp),
+                                (header::ACCEPT_RANGES, "bytes".to_string()),
+                                (header::CONTENT_RANGE, content_range),
+                                (header::CONTENT_LENGTH, slice.len().to_string()),
+                                (header::CACHE_CONTROL, "private, max-age=3600".to_string()),
+                                (header::CONTENT_SECURITY_POLICY, media_csp),
+                            ],
+                            slice,
+                        )
+                            .into_response());
+                    }
+                    Err(()) => {
+                        return Ok((
+                            StatusCode::RANGE_NOT_SATISFIABLE,
+                            [(header::CONTENT_RANGE, format!("bytes */{total}"))],
+                        )
+                            .into_response());
+                    }
+                }
+            }
+        }
+
+        let bytes = tokio::fs::read(&cached.bin_path).await?;
+        return Ok((
+            [
+                (header::CONTENT_TYPE, safe_ct),
+                (header::CONTENT_DISPOSITION, disp),
+                (header::ACCEPT_RANGES, "bytes".to_string()),
+                (header::CONTENT_LENGTH, bytes.len().to_string()),
+                (header::CACHE_CONTROL, "private, max-age=3600".to_string()),
+                (header::CONTENT_SECURITY_POLICY, media_csp),
+            ],
+            bytes,
+        )
+            .into_response());
+    }
+
+    let settings = state.storage.get_settings()?;
+    let managed = state
+        .history_pool
+        .get_or_connect(&acc, &settings)
+        .await?;
+
+    let access_hash = parse_access_hash_str(&q.access_hash);
+    let peer_ref = state
+        .history_pool
+        .resolve_peer_ref(&acc.id, q.dialog_id, access_hash)
+        .await?;
+
+    let media = fetch_message_media(
+        &managed.client,
+        &acc.id,
+        q.dialog_id,
+        peer_ref,
+        msg_id,
+        &cache_dir,
+    )
+    .await?;
+
+    let (safe_ct, allow_inline) = sanitize_media_response(&media.content_type, q.download);
+    let disp = build_content_disposition(allow_inline, &media.filename);
+
+    let total = media.bytes.len();
+    // 按 RFC 9110 处理 HTML5 <video>/<audio> 的 Range 流式拖动请求
+    if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        if let Some(parsed) = parse_byte_range(range_val, total) {
+            match parsed {
+                Ok((start, end)) => {
+                    let slice = media.bytes[start..=end].to_vec();
+                    let content_range = format!("bytes {start}-{end}/{total}");
+                    return Ok((
+                        StatusCode::PARTIAL_CONTENT,
+                        [
+                            (header::CONTENT_TYPE, safe_ct),
+                            (header::CONTENT_DISPOSITION, disp),
+                            (header::ACCEPT_RANGES, "bytes".to_string()),
+                            (header::CONTENT_RANGE, content_range),
+                            (header::CONTENT_LENGTH, slice.len().to_string()),
+                            (header::CACHE_CONTROL, "private, max-age=3600".to_string()),
+                            (header::CONTENT_SECURITY_POLICY, media_csp),
+                        ],
+                        slice,
+                    )
+                        .into_response());
+                }
+                Err(()) => {
+                    return Ok((
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        [(header::CONTENT_RANGE, format!("bytes */{total}"))],
+                    )
+                        .into_response());
+                }
+            }
+        }
+    }
+
+    Ok((
+        [
+            (header::CONTENT_TYPE, safe_ct),
+            (header::CONTENT_DISPOSITION, disp),
+            (header::ACCEPT_RANGES, "bytes".to_string()),
+            (header::CONTENT_LENGTH, total.to_string()),
+            (header::CACHE_CONTROL, "private, max-age=3600".to_string()),
+            (header::CONTENT_SECURITY_POLICY, media_csp),
+        ],
+        media.bytes,
+    )
+        .into_response())
+}
+
+/// 在线发送图片或文档附件，并记录具体操作人审计日志。
+pub async fn send_media_message(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(account_id): Path<String>,
+    mut multipart: Multipart,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc = state
+        .storage
+        .get_account(&account_id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    let settings = state.storage.get_settings()?;
+
+    let mut dialog_id: Option<i64> = None;
+    let mut access_hash: Option<i64> = None;
+    let mut reply_to_id: Option<i32> = None;
+    let mut as_file = false;
+    let mut text = String::new();
+    let mut dialog_title = String::new();
+    let mut file_name = String::from("attachment.bin");
+    let mut file_bytes: Vec<u8> = Vec::new();
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::bad_request(format!("上传解析失败: {e}")))?
+    {
+        let name = field.name().unwrap_or("").to_string();
+        match name.as_str() {
+            "dialog_id" => {
+                if let Ok(v) = field.text().await {
+                    dialog_id = v.trim().parse::<i64>().ok();
+                }
+            }
+            "access_hash" => {
+                if let Ok(v) = field.text().await {
+                    access_hash = v.trim().parse::<i64>().ok();
+                }
+            }
+            "reply_to_id" => {
+                if let Ok(v) = field.text().await {
+                    reply_to_id = v.trim().parse::<i32>().ok();
+                }
+            }
+            "as_file" => {
+                if let Ok(v) = field.text().await {
+                    as_file = matches!(v.trim(), "1" | "true" | "yes");
+                }
+            }
+            "text" => {
+                if let Ok(v) = field.text().await {
+                    text = v;
+                }
+            }
+            "dialog_title" => {
+                if let Ok(v) = field.text().await {
+                    dialog_title = v;
+                }
+            }
+            "file" => {
+                if let Some(fnm) = field.file_name() {
+                    file_name = fnm.to_string();
+                }
+                file_bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|e| AppError::bad_request(format!("读取附件失败: {e}")))?
+                    .to_vec();
+            }
+            _ => {}
+        }
+    }
+
+    let did = dialog_id.ok_or_else(|| AppError::bad_request("缺少目标对话 ID"))?;
+    if file_bytes.is_empty() {
+        return Err(AppError::bad_request("请选择要发送的图片或文件附件"));
+    }
+    if file_bytes.len() > 25 * 1024 * 1024 {
+        return Err(AppError::bad_request("单次发送的聊天附件不能超过 25 MB"));
+    }
+    let managed = state
+        .history_pool
+        .get_or_connect(&acc, &settings)
+        .await?;
+    let peer_ref = state
+        .history_pool
+        .resolve_peer_ref(&acc.id, did, access_hash)
+        .await?;
+
+    let msg = send_dialog_media(
+        &managed.client,
+        peer_ref,
+        &text,
+        reply_to_id,
+        &file_name,
+        &file_bytes,
+        as_file,
+    )
+    .await?;
+
+    let target_desc = if dialog_title.trim().is_empty() {
+        format!("对话 {did}")
+    } else {
+        dialog_title.trim().to_string()
+    };
+    let tag = if as_file { "[文件]" } else { "[附件]" };
+    let note = if text.trim().is_empty() {
+        format!("{tag} {file_name}")
+    } else {
+        let preview: String = text.trim().chars().take(50).collect();
+        format!("{tag} {preview}")
+    };
+    state.tasks.append_audit_log(
+        &acc.phone,
+        &format!("在线发附件 · {target_desc}"),
+        "成功",
+        &note,
+        &principal.username,
+    );
+
+    Ok(Json(json!({ "message": msg })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExportMessagesQuery {
+    pub dialog_id: i64,
+    pub access_hash: Option<String>,
+    #[serde(default = "default_export_format")]
+    pub format: String,
+    pub limit: Option<usize>,
+    pub q: Option<String>,
+    pub date_from: Option<i64>,
+    pub date_to: Option<i64>,
+    pub title: Option<String>,
+}
+
+fn default_export_format() -> String {
+    "txt".to_string()
+}
+
+pub async fn export_messages(
+    State(state): State<AppState>,
+    Path(account_id): Path<String>,
+    Query(q): Query<ExportMessagesQuery>,
+) -> AppResult<impl IntoResponse> {
+    let acc = state
+        .storage
+        .get_account(&account_id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    let settings = state.storage.get_settings()?;
+    let managed = state
+        .history_pool
+        .get_or_connect(&acc, &settings)
+        .await?;
+
+    let access_hash = parse_access_hash_str(&q.access_hash);
+    let peer_ref = state
+        .history_pool
+        .resolve_peer_ref(&acc.id, q.dialog_id, access_hash)
+        .await?;
+
+    let hq = HistoryQuery {
+        limit: q.limit.unwrap_or(500).clamp(1, 2000),
+        offset_id: 0,
+        min_id: 0,
+        query: q.q,
+        date_from: q.date_from,
+        date_to: q.date_to,
+    };
+    let page = fetch_dialog_messages(&managed.client, peer_ref, &hq).await?;
+    let title = q
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("chat-history");
+    // 保留中文与合法字符用于下载原名，同时过滤路径分隔符与控制字符
+    let clean_title: String = title
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .take(36)
+        .collect();
+    let clean_title = clean_title.trim();
+    let export_base = if clean_title.is_empty() {
+        format!("dialog_{}", q.dialog_id)
+    } else {
+        clean_title.to_string()
+    };
+    let ts_tag = chrono::Local::now().format("%Y%m%d-%H%M%S");
+
+    if q.format.eq_ignore_ascii_case("json") {
+        let payload = json!({
+            "account_phone": acc.phone,
+            "dialog_id": q.dialog_id,
+            "title": title,
+            "count": page.messages.len(),
+            "exported_at": crate::storage::now_str(),
+            "messages": page.messages,
+        });
+        let body = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into());
+        let disp = build_content_disposition(false, &format!("{export_base}-{ts_tag}.json"));
+        Ok((
+            [
+                (
+                    header::CONTENT_TYPE,
+                    "application/json; charset=utf-8".to_string(),
+                ),
+                (header::CONTENT_DISPOSITION, disp),
+            ],
+            body,
+        ))
+    } else {
+        let body = format_messages_as_txt(title, &acc.phone, &page.messages);
+        let disp = build_content_disposition(false, &format!("{export_base}-{ts_tag}.txt"));
+        Ok((
+            [
+                (
+                    header::CONTENT_TYPE,
+                    "text/plain; charset=utf-8".to_string(),
+                ),
+                (header::CONTENT_DISPOSITION, disp),
+            ],
+            body,
+        ))
+    }
+}
+
+// ---------- 多账号统一聚合收件箱（客服聚合工作台） ----------
+
+#[derive(Debug, Deserialize)]
+pub struct UnifiedInboxQuery {
+    #[serde(default)]
+    pub unread_only: bool,
+    #[serde(default = "default_true_inbox")]
+    pub private_only: bool,
+    /// 可选按逗号分隔的账号 ID 子集；留空默认扫描全部状态非失效的账号（最多 24 号）
+    pub account_ids: Option<String>,
+    pub limit_per_account: Option<usize>,
+}
+
+fn default_true_inbox() -> bool {
+    true
+}
+
+/// 从 777000 官方通知文本中提取 5–6 位登录验证码（使用 `OnceLock` 全局预编译正则，避免热循环重复编译）。
+pub fn extract_otp_from_text(text: &str) -> Option<String> {
+    static RE_LABELED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static RE_PLAIN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+
+    let re_labeled = RE_LABELED.get_or_init(|| {
+        regex::Regex::new(r"(?i)(?:code|验证码|Login code|код)[:：\s]+([0-9]{5,6})\b")
+            .expect("valid OTP labeled regex")
+    });
+    if let Some(c) = re_labeled.captures(text).and_then(|c| c.get(1)) {
+        return Some(c.as_str().to_string());
+    }
+    let re_plain = RE_PLAIN
+        .get_or_init(|| regex::Regex::new(r"\b([0-9]{5,6})\b").expect("valid OTP plain regex"));
+    re_plain
+        .captures(text)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+}
+
+/// 并发汇总多个账号的未读私聊与 777000 官方验证码，按最新消息时间倒序聚合返回。
+pub async fn unified_inbox(
+    State(state): State<AppState>,
+    Query(q): Query<UnifiedInboxQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    let settings = state.storage.get_settings()?;
+    let all_accounts = state.storage.list_accounts()?;
+    let selected_filter: Option<std::collections::HashSet<String>> = q
+        .account_ids
+        .as_deref()
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .filter(|set: &std::collections::HashSet<String>| !set.is_empty());
+
+    let targets: Vec<crate::models::AccountRecord> = all_accounts
+        .into_iter()
+        .filter(|a| {
+            if let Some(ref set) = selected_filter {
+                set.contains(&a.id)
+            } else {
+                a.status != "登录失效"
+            }
+        })
+        .take(24)
+        .collect();
+
+    let per_limit = q.limit_per_account.unwrap_or(50).clamp(10, 100);
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+    let mut handles = Vec::new();
+
+    for acc in targets {
+        let st = state.clone();
+        let sets = settings.clone();
+        let sem_c = std::sync::Arc::clone(&sem);
+        let unread_only = q.unread_only;
+        let private_only = q.private_only;
+        handles.push(tokio::spawn(async move {
+            let _permit = sem_c.acquire().await.ok()?;
+            let res = tokio::time::timeout(std::time::Duration::from_secs(18), async {
+                let managed = st.history_pool.get_or_connect(&acc, &sets).await?;
+                let (dialogs, peer_refs) = fetch_all_dialogs(&managed.client, per_limit).await?;
+                st.history_pool.save_peer_refs(&acc.id, peer_refs).await;
+                Ok::<_, AppError>(dialogs)
+            })
+            .await;
+
+            match res {
+                Ok(Ok(dialogs)) => {
+                    let label = acc.display_label();
+                    let mut items = Vec::new();
+                    for d in dialogs {
+                        if d.is_self {
+                            continue;
+                        }
+                        let is_private_or_official =
+                            d.dialog_type == "private" || d.is_official || d.dialog_id == 777000;
+                        if private_only && !is_private_or_official {
+                            continue;
+                        }
+                        let otp = if d.is_official || d.dialog_id == 777000 {
+                            extract_otp_from_text(&d.last_message_text)
+                        } else {
+                            None
+                        };
+                        if unread_only && d.unread_count <= 0 && otp.is_none() {
+                            continue;
+                        }
+                        items.push(crate::models::UnifiedInboxItem {
+                            account_id: acc.id.clone(),
+                            account_phone: acc.phone.clone(),
+                            account_label: label.clone(),
+                            dialog_id: d.dialog_id,
+                            access_hash: d.access_hash,
+                            dialog_type: d.dialog_type,
+                            peer_kind: d.peer_kind,
+                            title: d.title,
+                            username: d.username,
+                            is_official: d.is_official,
+                            unread_count: d.unread_count,
+                            can_send: d.can_send,
+                            last_message_id: d.last_message_id,
+                            last_message_text: d.last_message_text,
+                            last_message_time: d.last_message_time,
+                            last_message_ts: d.last_message_ts,
+                            otp_code: otp,
+                        });
+                    }
+                    Some(Ok(items))
+                }
+                Ok(Err(e)) => Some(Err((acc.phone, e.to_string()))),
+                Err(_) => Some(Err((acc.phone, "拉取对话超时（18s）".to_string()))),
+            }
+        }));
+    }
+
+    let mut items = Vec::new();
+    let mut failed_accounts = Vec::new();
+    let mut scanned_accounts = 0usize;
+
+    for h in handles {
+        if let Ok(Some(res)) = h.await {
+            match res {
+                Ok(list) => {
+                    scanned_accounts += 1;
+                    items.extend(list);
+                }
+                Err((phone, reason)) => {
+                    failed_accounts.push(json!({ "phone": phone, "error": reason }));
+                }
+            }
+        }
+    }
+
+    items.sort_by(|a, b| b.last_message_ts.cmp(&a.last_message_ts));
+    items.truncate(200);
+
+    let total_unread: i64 = items.iter().map(|i| i.unread_count.max(0) as i64).sum();
+    Ok(Json(json!({
+        "items": items,
+        "scanned_accounts": scanned_accounts,
+        "failed_accounts": failed_accounts,
+        "total_unread": total_unread,
+    })))
+}

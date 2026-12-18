@@ -1,0 +1,320 @@
+<script setup lang="ts">
+/**
+ * 任务实时进度明细弹窗：通过 SSE 订阅逐条子项状态、支持在线改名、按状态筛选、停止/恢复/克隆及过滤导出 CSV。
+ */
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { Check, FileSpreadsheet, Pencil, Play, RefreshCw, Search, Square, X } from 'lucide-vue-next'
+import { api, statusBadgeClass, taskKindName, type TaskItemRecord } from '../api/client'
+import { onTaskItemEvent, store, toast } from '../stores/app'
+
+const items = ref<TaskItemRecord[]>([])
+const loading = ref(false)
+const query = ref('')
+const stateFilter = ref('全部')
+const page = ref(1)
+const pageSize = 15
+
+// Inline task rename state
+const editingName = ref(false)
+const nameDraft = ref('')
+const savingName = ref(false)
+
+const task = computed(() => store.tasks.find((t) => t.id === store.detailTaskId) || null)
+/** 资源级 RBAC：仅客服（support）角色只允许启停/重命名「私聊自动回复」任务，其他任务仅只读查看明细。 */
+const canMutateTask = computed(
+  () => Boolean(task.value) && (store.role !== 'support' || task.value?.kind === 'auto_reply'),
+)
+
+async function loadItems(id: string) {
+  loading.value = true
+  try {
+    const res = await api.getTaskItems(id)
+    // 防止快速切换不同任务时旧请求的慢响应覆盖当前任务明细
+    if (store.detailTaskId !== id) return
+    items.value = res
+    page.value = 1
+  } catch (e: any) {
+    if (store.detailTaskId === id) {
+      toast(e.message || '加载明细失败', 'error')
+    }
+  } finally {
+    if (store.detailTaskId === id) {
+      loading.value = false
+    }
+  }
+}
+
+watch(
+  () => store.detailTaskId,
+  (id) => {
+    query.value = ''
+    stateFilter.value = '全部'
+    editingName.value = false
+    if (id) loadItems(id)
+    else items.value = []
+  },
+  { immediate: true },
+)
+
+function startRename() {
+  if (!task.value) return
+  nameDraft.value = task.value.name
+  editingName.value = true
+}
+
+async function saveRename() {
+  if (!task.value) return
+  const next = nameDraft.value.trim()
+  if (!next) return toast('任务名称不能为空', 'error')
+  savingName.value = true
+  try {
+    await api.renameTask(task.value.id, next)
+    editingName.value = false
+    toast('任务名称已更新', 'success')
+  } catch (e: any) {
+    toast(e.message || '重命名失败', 'error')
+  } finally {
+    savingName.value = false
+  }
+}
+
+function csvCell(v: unknown): string {
+  const raw = String(v ?? '')
+  const trimmed = raw.replace(/^ +/, '')
+  let guarded = raw
+  if (/^[=@\t\r]/.test(trimmed) || (/^[+-]/.test(trimmed) && !/^[+-]\d*$/.test(trimmed))) {
+    guarded = `'${raw}`
+  }
+  return /[",\r\n]/.test(guarded) ? `"${guarded.replace(/"/g, '""')}"` : guarded
+}
+
+function exportFilteredCsv() {
+  if (!task.value || filtered.value.length === 0) return toast('当前筛选下没有可导出的明细', 'info')
+  const lines = ['\uFEFF序号,账号,目标/项目,状态,结果说明,更新时间']
+  for (const it of filtered.value) {
+    lines.push(
+      [it.seq, it.account_label, it.target_label, it.state, it.note, it.updated_at]
+        .map(csvCell)
+        .join(','),
+    )
+  }
+  const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  const safeName = task.value.name.replace(/[\\/:*?"<>|]/g, '_').slice(0, 40)
+  a.href = url
+  a.download = `${safeName || 'task'}-items.csv`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+const unsub = onTaskItemEvent((it) => {
+  if (it.task_id !== store.detailTaskId) return
+  const idx = items.value.findIndex((x) => x.item_key === it.item_key)
+  if (idx >= 0) items.value[idx] = it
+  else items.value.push(it)
+})
+onBeforeUnmount(unsub)
+
+const filtered = computed(() => {
+  const q = query.value.trim().toLowerCase()
+  return items.value.filter((it) => {
+    if (stateFilter.value !== '全部' && it.state !== stateFilter.value) return false
+    if (!q) return true
+    return (
+      it.account_label.toLowerCase().includes(q) ||
+      it.target_label.toLowerCase().includes(q) ||
+      it.state.toLowerCase().includes(q) ||
+      it.note.toLowerCase().includes(q)
+    )
+  })
+})
+
+const totalPages = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize)))
+const pageItems = computed(() => {
+  const start = (page.value - 1) * pageSize
+  return filtered.value.slice(start, start + pageSize)
+})
+
+const distinctStates = computed(() => {
+  const s = new Set<string>(['全部'])
+  items.value.forEach((it) => {
+    if (it.state) s.add(it.state)
+  })
+  return Array.from(s)
+})
+
+const isRunning = computed(() => task.value && ['执行中', '正在停止'].includes(task.value.status))
+
+async function stop() {
+  if (!task.value) return
+  try {
+    await api.stopTask(task.value.id)
+    toast('已发送停止指令，等待当前请求结束', 'info')
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
+
+async function resume() {
+  if (!task.value) return
+  try {
+    await api.resumeTask(task.value.id)
+    toast('任务已恢复执行（自动跳过已完成与结果未知项）', 'success')
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
+</script>
+
+<template>
+  <div
+    v-if="store.detailTaskId && task"
+    class="modal-backdrop"
+    role="dialog"
+    aria-modal="true"
+    @click.self="store.detailTaskId = null"
+  >
+    <div class="modal-panel flex max-h-[88dvh] w-full max-w-5xl flex-col overflow-hidden">
+      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line-subtle)] px-6 py-4">
+        <div class="min-w-0 flex-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <template v-if="editingName">
+              <input
+                v-model="nameDraft"
+                class="input !h-8 !w-64 text-sm"
+                maxlength="80"
+                @keyup.enter="saveRename"
+                @keyup.escape="editingName = false"
+              />
+              <button class="btn btn-primary btn-xs" :disabled="savingName" @click="saveRename">
+                <Check class="h-3 w-3" />
+                保存
+              </button>
+              <button class="btn btn-xs" @click="editingName = false">取消</button>
+            </template>
+            <template v-else>
+              <h3 class="truncate text-[15.5px] font-semibold text-slate-900">{{ task.name }}</h3>
+              <button
+                v-if="canMutateTask"
+                class="btn btn-ghost btn-xs !px-1.5"
+                title="重命名任务"
+                @click="startRename"
+              >
+                <Pencil class="h-3 w-3" />
+              </button>
+            </template>
+            <span class="badge badge-gray">{{ taskKindName(task.kind) }}</span>
+            <span class="badge" :class="statusBadgeClass(task.status)">{{ task.status }}</span>
+          </div>
+          <p class="mt-1 text-xs text-slate-500">
+            {{ task.summary || '—' }}
+            <span v-if="task.countdown" class="tabular-nums ml-2 font-medium text-[#1e56d9]">
+              · {{ task.countdown }}
+            </span>
+          </p>
+        </div>
+        <div class="flex items-center gap-2">
+          <button v-if="canMutateTask && isRunning" class="btn btn-danger btn-sm" @click="stop">
+            <Square class="h-3 w-3 fill-current" />
+            停止任务
+          </button>
+          <button v-else-if="canMutateTask" class="btn btn-primary btn-sm" @click="resume">
+            <Play class="h-3 w-3 fill-current" />
+            继续 / 恢复
+          </button>
+          <button class="btn btn-sm" @click="loadItems(task.id)">
+            <RefreshCw class="h-3.5 w-3.5" />
+          </button>
+          <button class="btn btn-ghost btn-sm" @click="store.detailTaskId = null">
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+
+      <div
+        v-if="task.stats && Object.keys(task.stats).length > 0 && task.stats.phase"
+        class="tabular-nums flex flex-wrap gap-5 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-6 py-2.5 text-xs text-slate-600"
+      >
+        <span>阶段：<strong class="text-slate-900">{{ task.stats.phase }}</strong></span>
+        <span>已扫描：<strong class="text-slate-900">{{ task.stats.scanned ?? 0 }}</strong></span>
+        <span>已过滤：<strong class="text-slate-900">{{ task.stats.filtered ?? 0 }}</strong></span>
+        <span>已去重：<strong class="text-slate-900">{{ task.stats.duplicate ?? 0 }}</strong></span>
+        <span>机器人：<strong class="text-slate-900">{{ task.stats.bots ?? 0 }}</strong></span>
+        <span v-if="task.kind === 'direct_keyword'">
+          命中：<strong class="text-emerald-700">{{ task.stats.matched ?? 0 }}</strong> · 未命中：<strong>{{ task.stats.unmatched ?? 0 }}</strong>
+        </span>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-6 py-3">
+        <div class="flex flex-wrap items-center gap-2">
+          <div class="relative">
+            <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <input
+              v-model="query"
+              class="input !w-64 !pl-8"
+              placeholder="搜索账号、目标、状态或说明…"
+              @input="page = 1"
+            />
+          </div>
+          <select v-model="stateFilter" class="select !w-36" @change="page = 1">
+            <option v-for="s in distinctStates" :key="s" :value="s">{{ s }}</option>
+          </select>
+          <button
+            class="btn btn-xs"
+            :disabled="filtered.length === 0"
+            title="按当前筛选条件导出 Excel 可直接打开的 CSV 明细"
+            @click="exportFilteredCsv"
+          >
+            <FileSpreadsheet class="h-3.5 w-3.5" />
+            导出明细 CSV
+          </button>
+        </div>
+        <div class="tabular-nums text-xs text-slate-500">
+          成功 <strong class="text-emerald-700">{{ task.succeeded }}</strong> · 跳过/待审
+          <strong class="text-amber-700">{{ task.skipped }}</strong> · 失败/未知
+          <strong class="text-rose-700">{{ task.failed }}</strong> · 明细共 {{ filtered.length }} 条
+        </div>
+      </div>
+
+      <div class="table-wrap flex-1 overflow-y-auto px-2 pb-2">
+        <div v-if="loading" class="py-14 text-center text-xs text-slate-400">正在加载任务明细…</div>
+        <div v-else-if="pageItems.length === 0" class="py-14 text-center text-xs text-slate-400">暂无明细记录</div>
+        <table v-else class="data-table">
+          <thead>
+            <tr>
+              <th class="w-14">#</th>
+              <th>账号</th>
+              <th>目标 / 项目</th>
+              <th class="w-28">状态</th>
+              <th>结果说明</th>
+              <th class="w-40">更新时间</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="it in pageItems" :key="it.item_key">
+              <td class="tabular-nums text-slate-400">{{ it.seq }}</td>
+              <td class="font-medium text-slate-800">{{ it.account_label }}</td>
+              <td class="text-slate-700">{{ it.target_label }}</td>
+              <td>
+                <span class="badge" :class="statusBadgeClass(it.state)">{{ it.state }}</span>
+              </td>
+              <td class="max-w-md break-all text-xs text-slate-600">{{ it.note }}</td>
+              <td class="tabular-nums text-xs text-slate-400">{{ it.updated_at }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="flex items-center justify-between border-t border-[var(--line-subtle)] bg-[var(--surface-alt)] px-6 py-3 text-xs text-slate-500">
+        <span class="tabular-nums">第 {{ page }} / {{ totalPages }} 页 · 每页 {{ pageSize }} 条</span>
+        <div class="flex gap-1.5">
+          <button class="btn btn-xs" :disabled="page <= 1" @click="page--">上一页</button>
+          <button class="btn btn-xs" :disabled="page >= totalPages" @click="page++">下一页</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>

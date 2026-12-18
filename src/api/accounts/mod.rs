@@ -1,0 +1,407 @@
+//! 账号管理 HTTP API 模块（按子领域拆分为 4 个文件）。
+//!
+//! - [`mod.rs`](self)：账号列表、批量删除、单号/批量备注与代理连接更新
+//! - [`import_export`]：`.session`/`.json`/`.zip`（含 `tdata`）、StringSession 批量导入与加密备份导出
+//! - [`phone_login`]：手机号验证码 + 二步密码交互式在线登录主号/新号
+//! - [`security_groups`]：登录/双向体检触发、批量测速、群组同步、静音归档、活跃设备与 2FA 管理
+
+pub mod import_export;
+pub mod phone_login;
+pub mod security_groups;
+
+pub use import_export::{export_accounts, import_accounts, import_string_sessions};
+pub use phone_login::{get_api_defaults, phone_login_cancel, phone_login_start, phone_login_submit};
+pub use security_groups::{
+    batch_refresh_groups, batch_test_proxy, get_joined_groups, get_twofa, kick_devices,
+    list_devices, refresh_joined_groups, start_login_check, start_mute_archive,
+    start_restriction_check, start_warmup_task, update_twofa,
+};
+
+use std::path::PathBuf;
+
+use axum::Json;
+use axum::extract::{Extension, Path, State};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::api::AppState;
+use crate::auth::AuthPrincipal;
+use crate::error::{AppError, AppResult};
+use crate::models::{AccountConnection, AccountRecord, ConnectionMode, ProxyType};
+use crate::storage::now_str;
+use crate::telegram::proxy::{parse_proxy_lines, validate_proxy};
+
+/// 官方 Telegram Desktop 兜底 `api_id`（当上传的协议号缺少 `.json` 或未携带 `api_id` 时使用）。
+pub(super) const TDESKTOP_FALLBACK_API_ID: i32 = 2040;
+/// 官方 Telegram Desktop 兜底 `api_hash`。
+pub(super) const TDESKTOP_FALLBACK_API_HASH: &str = "b18441a1ff607e10a989891a5462e627";
+
+/// 按角色对账号敏感连接字段脱敏：`support`（仅客服）屏蔽代理账号密码，防止凭据越权读取。
+pub fn redact_account_for_role(mut acc: AccountRecord, role: &str) -> AccountRecord {
+    if role == "support" {
+        acc.connection.username.clear();
+        acc.connection.password.clear();
+    }
+    acc
+}
+
+/// 获取当前面板中全部已导入账号列表（按 RBAC 角色自动脱敏客服不可见的代理账密）。
+pub async fn list_accounts(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> AppResult<Json<Vec<AccountRecord>>> {
+    let list: Vec<AccountRecord> = state
+        .storage
+        .list_accounts()?
+        .into_iter()
+        .map(|a| redact_account_for_role(a, &principal.role))
+        .collect();
+    Ok(Json(list))
+}
+
+
+/// 批量删除账号请求体（可选是否同步移除磁盘 `.session` / `.json` 文件）。
+#[derive(Debug, Deserialize)]
+pub struct DeleteAccountsReq {
+    pub ids: Vec<String>,
+    #[serde(default)]
+    pub remove_files: bool,
+}
+
+/// 仅允许删除位于受管协议号目录（`sessions/` 或 `manual_masters/`）沙箱内的文件，防止异常数据库路径误删宿主文件。
+pub(crate) fn remove_session_file_safely(allowed_roots: &[&std::path::Path], raw_path: &str) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let candidate = PathBuf::from(trimmed);
+    let Ok(canon_file) = std::fs::canonicalize(&candidate) else {
+        return false;
+    };
+    if !canon_file.is_file() {
+        return false;
+    }
+    for root in allowed_roots {
+        if let Ok(canon_root) = std::fs::canonicalize(root) {
+            if canon_file.starts_with(&canon_root) {
+                return std::fs::remove_file(&canon_file).is_ok();
+            }
+        }
+    }
+    false
+}
+
+pub async fn delete_accounts(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<DeleteAccountsReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    // 先记录待删文件路径，待数据库事务提交成功并逐出连接池后再删盘，避免 DB 失败导致协议文件提前丢失
+    let mut files_to_remove: Vec<(String, String)> = Vec::new();
+    if req.remove_files {
+        for id in &req.ids {
+            if let Ok(Some(acc)) = state.storage.get_account(id) {
+                files_to_remove.push((acc.session_path, acc.json_path));
+            }
+        }
+    }
+    let count = state.storage.delete_accounts(&req.ids)?;
+    for id in &req.ids {
+        state.history_pool.evict(id).await;
+        state
+            .tasks
+            .emit(crate::models::SseEvent::AccountDeleted { id: id.clone() });
+    }
+    if req.remove_files && !files_to_remove.is_empty() {
+        let sessions_dir = state.config.sessions_dir();
+        let masters_dir = state.config.manual_masters_dir();
+        let allowed = [sessions_dir.as_path(), masters_dir.as_path()];
+        for (sess, json_p) in files_to_remove {
+            remove_session_file_safely(&allowed, &sess);
+            remove_session_file_safely(&allowed, &json_p);
+        }
+    }
+    state.tasks.append_audit_log(
+        "-",
+        "批量删除账号",
+        "成功",
+        &format!(
+            "移除 {count} 个账号（{}本地文件）",
+            if req.remove_files { "含" } else { "保留" }
+        ),
+        &principal.username,
+    );
+    Ok(Json(json!({ "deleted": count })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateRemarkReq {
+    pub remark: String,
+}
+
+pub async fn update_remark(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateRemarkReq>,
+) -> AppResult<Json<AccountRecord>> {
+    let trimmed = req.remark.trim();
+    if trimmed.chars().count() > 100 {
+        return Err(AppError::bad_request("备注最多 100 字。"));
+    }
+    let mut acc = state
+        .storage
+        .get_account(&id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    acc.remark = trimmed.to_string();
+    acc.updated_at = now_str();
+    state.storage.upsert_account(&acc)?;
+    state.tasks.emit_account(&acc);
+    Ok(Json(acc))
+}
+
+pub async fn update_connection(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(conn): Json<AccountConnection>,
+) -> AppResult<Json<AccountRecord>> {
+    if conn.mode == ConnectionMode::Proxy {
+        validate_proxy(&crate::models::ProxyConfig {
+            proxy_type: conn.proxy_type,
+            addr: conn.addr.clone(),
+            port: conn.port,
+            username: conn.username.clone(),
+            password: conn.password.clone(),
+        })?;
+    }
+    let mut acc = state
+        .storage
+        .get_account(&id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    acc.connection = conn;
+    acc.updated_at = now_str();
+    state.storage.upsert_account(&acc)?;
+    state.history_pool.evict(&acc.id).await;
+    state.tasks.emit_account(&acc);
+    Ok(Json(acc))
+}
+
+
+/// 批量设置代理（单代理统一配置或代理池顺序/循环分配）请求体。
+#[derive(Debug, Deserialize)]
+pub struct BatchConnectionReq {
+    pub account_ids: Vec<String>,
+    /// "single" | "pool"
+    pub mode: String,
+    pub connection: Option<AccountConnection>,
+    pub proxy_lines: Option<String>,
+    #[serde(default)]
+    pub default_proxy_type: ProxyType,
+    #[serde(default)]
+    pub cycle: bool,
+}
+
+pub async fn batch_update_connection(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<BatchConnectionReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.account_ids.is_empty() {
+        return Err(AppError::bad_request("请先勾选需要修改连接的账号"));
+    }
+
+    let mut updated_accounts = Vec::new();
+    match req.mode.as_str() {
+        "single" => {
+            let conn = req
+                .connection
+                .ok_or_else(|| AppError::bad_request("缺少连接配置"))?;
+            if conn.mode == ConnectionMode::Proxy {
+                validate_proxy(&crate::models::ProxyConfig {
+                    proxy_type: conn.proxy_type,
+                    addr: conn.addr.clone(),
+                    port: conn.port,
+                    username: conn.username.clone(),
+                    password: conn.password.clone(),
+                })?;
+            }
+            for id in &req.account_ids {
+                if let Some(mut acc) = state.storage.get_account(id)? {
+                    acc.connection = conn.clone();
+                    acc.updated_at = now_str();
+                    state.storage.upsert_account(&acc)?;
+                    // 立即逐出历史聊天连接池中的旧连接，确保新代理配置马上生效
+                    state.history_pool.evict(&acc.id).await;
+                    state.tasks.emit_account(&acc);
+                    updated_accounts.push(acc);
+                }
+            }
+        }
+        "pool" => {
+            let raw = req.proxy_lines.as_deref().unwrap_or("");
+            let proxies = parse_proxy_lines(raw, req.default_proxy_type)?;
+            if !req.cycle && proxies.len() < req.account_ids.len() {
+                return Err(AppError::bad_request(format!(
+                    "代理数量（{} 条）少于所选账号数量（{} 个）；请补充代理或开启「代理不足时循环复用」",
+                    proxies.len(),
+                    req.account_ids.len()
+                )));
+            }
+            for (idx, id) in req.account_ids.iter().enumerate() {
+                if let Some(mut acc) = state.storage.get_account(id)? {
+                    let p = &proxies[idx % proxies.len()];
+                    acc.connection = AccountConnection {
+                        mode: ConnectionMode::Proxy,
+                        proxy_type: p.proxy_type,
+                        addr: p.addr.clone(),
+                        port: p.port,
+                        username: p.username.clone(),
+                        password: p.password.clone(),
+                        password_required: false,
+                    };
+                    acc.updated_at = now_str();
+                    state.storage.upsert_account(&acc)?;
+                    // 立即逐出历史聊天连接池中的旧连接，确保代理池分配结果马上生效
+                    state.history_pool.evict(&acc.id).await;
+                    state.tasks.emit_account(&acc);
+                    updated_accounts.push(acc);
+                }
+            }
+        }
+        _ => return Err(AppError::bad_request("不支持的批量分配模式")),
+    }
+
+    state.tasks.append_audit_log(
+        "-",
+        "批量修改代理",
+        "成功",
+        &format!(
+            "更新 {} 个账号连接配置（模式：{}）并已重置对应连接池",
+            updated_accounts.len(),
+            if req.mode == "pool" { "代理池分配" } else { "统一设置" }
+        ),
+        &principal.username,
+    );
+
+    Ok(Json(json!({
+        "updated": updated_accounts.len(),
+        "accounts": updated_accounts
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchRemarkReq {
+    pub account_ids: Vec<String>,
+    pub remark: String,
+}
+
+pub async fn batch_update_remark(
+    State(state): State<AppState>,
+    Json(req): Json<BatchRemarkReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.account_ids.is_empty() {
+        return Err(AppError::bad_request("请先勾选需要修改备注的账号"));
+    }
+    let trimmed = req.remark.trim();
+    if trimmed.chars().count() > 100 {
+        return Err(AppError::bad_request("备注最多 100 字。"));
+    }
+    let mut updated = 0usize;
+    for id in &req.account_ids {
+        if let Some(mut acc) = state.storage.get_account(id)? {
+            acc.remark = trimmed.to_string();
+            acc.updated_at = now_str();
+            state.storage.upsert_account(&acc)?;
+            state.tasks.emit_account(&acc);
+            updated += 1;
+        }
+    }
+    Ok(Json(json!({ "updated": updated })))
+}
+
+/// 规范化账号标签数组：去空格、去重、单标签最多 24 字符、单号最多 12 个标签。
+pub fn normalize_tags(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for t in raw {
+        let cleaned: String = t.trim().chars().take(24).collect();
+        if cleaned.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&cleaned)) {
+            out.push(cleaned);
+            if out.len() >= 12 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateTagsReq {
+    pub tags: Vec<String>,
+}
+
+/// 更新单个账号的分组标签。
+pub async fn update_tags(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateTagsReq>,
+) -> AppResult<Json<AccountRecord>> {
+    let mut acc = state
+        .storage
+        .get_account(&id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    acc.tags = normalize_tags(&req.tags);
+    acc.updated_at = now_str();
+    state.storage.upsert_account(&acc)?;
+    state.tasks.emit_account(&acc);
+    Ok(Json(acc))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchTagsReq {
+    pub account_ids: Vec<String>,
+    /// `"set"` 覆盖 | `"add"` 追加 | `"remove"` 移除
+    #[serde(default = "default_tag_mode")]
+    pub mode: String,
+    pub tags: Vec<String>,
+}
+
+fn default_tag_mode() -> String {
+    "add".to_string()
+}
+
+/// 批量为多个账号设置、追加或移除分组标签。
+pub async fn batch_update_tags(
+    State(state): State<AppState>,
+    Json(req): Json<BatchTagsReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.account_ids.is_empty() {
+        return Err(AppError::bad_request("请至少选择一个账号"));
+    }
+    let incoming = normalize_tags(&req.tags);
+    let mut updated = 0usize;
+    for id in &req.account_ids {
+        if let Some(mut acc) = state.storage.get_account(id)? {
+            acc.tags = match req.mode.as_str() {
+                "set" => incoming.clone(),
+                "remove" => acc
+                    .tags
+                    .into_iter()
+                    .filter(|t| !incoming.iter().any(|r| r.eq_ignore_ascii_case(t)))
+                    .collect(),
+                _ => {
+                    let mut merged = acc.tags;
+                    merged.extend(incoming.clone());
+                    normalize_tags(&merged)
+                }
+            };
+            acc.updated_at = now_str();
+            state.storage.upsert_account(&acc)?;
+            state.tasks.emit_account(&acc);
+            updated += 1;
+        }
+    }
+    Ok(Json(json!({ "updated": updated })))
+}
+

@@ -1,0 +1,233 @@
+//! 批量资料修改 HTTP 接口（头像上传裁剪、随机用户名生成与预检、应用批量资料修改计划）。
+
+use std::collections::{HashMap, HashSet};
+
+use axum::Json;
+use axum::extract::{Extension, Multipart, State};
+use base64::Engine;
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::api::AppState;
+use crate::auth::AuthPrincipal;
+use crate::error::{AppError, AppResult};
+use crate::models::{ProfilePlan, TaskKind, UsernameRule};
+use crate::tasks::workers::{ProfileEditTaskConfig, UsernameCheckTaskConfig};
+use crate::telegram::account_ops::{
+    generate_unique_username, process_avatar_square_jpeg, validate_username_rule,
+};
+
+/// 上传头像图片：在阻塞线程池中完成居中正方形裁切、JPEG 编码与落盘，避免阻塞 Tokio 异步线程。
+pub async fn upload_avatar(
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> AppResult<Json<serde_json::Value>> {
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::bad_request(format!("上传解析失败: {e}")))?
+    {
+        let bytes = field
+            .bytes()
+            .await
+            .map_err(|e| AppError::bad_request(format!("读取头像失败: {e}")))?;
+        if bytes.is_empty() {
+            continue;
+        }
+        // 单张头像在解码前即限制为 20 MB，避免超大非图文件进入阻塞线程池消耗内存
+        if bytes.len() > 20 * 1024 * 1024 {
+            return Err(AppError::bad_request("单张头像文件不能超过 20 MB"));
+        }
+        let uploads_dir = state.config.uploads_dir();
+        let raw = bytes.to_vec();
+        let (path_str, preview_data_url, size) = tokio::task::spawn_blocking(move || {
+            let jpeg = process_avatar_square_jpeg(&raw)?;
+            let fname = format!("avatar_{}.jpg", uuid::Uuid::new_v4());
+            let dest = uploads_dir.join(&fname);
+            std::fs::write(&dest, &jpeg)?;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+            Ok::<_, AppError>((
+                dest.to_string_lossy().to_string(),
+                format!("data:image/jpeg;base64,{b64}"),
+                jpeg.len(),
+            ))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("头像处理线程异常: {e}")))??;
+        return Ok(Json(json!({
+            "path": path_str,
+            "preview_data_url": preview_data_url,
+            "size": size
+        })));
+    }
+    Err(AppError::bad_request("请上传 PNG / JPG / WebP 头像图片"))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GenerateUsernamesReq {
+    pub account_ids: Vec<String>,
+    pub rule: UsernameRule,
+}
+
+/// 保序去重账号 ID 列表，防止重复提交同一账号触发并发或重复计数。
+fn dedup_account_ids(ids: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+pub async fn generate_usernames(
+    Json(req): Json<GenerateUsernamesReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let account_ids = dedup_account_ids(&req.account_ids);
+    if account_ids.is_empty() {
+        return Err(AppError::bad_request("请先勾选账号。"));
+    }
+    if account_ids.len() > 2000 {
+        return Err(AppError::bad_request("单次最多为 2000 个账号批量生成用户名。"));
+    }
+    validate_username_rule(&req.rule, account_ids.len())?;
+    let mut used = HashSet::new();
+    let mut map = HashMap::new();
+    for aid in &account_ids {
+        let u = generate_unique_username(&req.rule, &mut used)?;
+        map.insert(aid.clone(), u);
+    }
+    Ok(Json(json!({ "candidates": map })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CheckUsernamesReq {
+    pub account_ids: Vec<String>,
+    pub candidates: HashMap<String, String>,
+    pub rule: Option<UsernameRule>,
+    pub interval: Option<u64>,
+}
+
+pub async fn check_usernames(
+    State(state): State<AppState>,
+    Json(req): Json<CheckUsernamesReq>,
+) -> AppResult<Json<crate::models::TaskRecord>> {
+    let account_ids = dedup_account_ids(&req.account_ids);
+    if account_ids.is_empty() {
+        return Err(AppError::bad_request("请先勾选账号。"));
+    }
+    let interval = req.interval.unwrap_or(2);
+    if interval > 86_400 {
+        return Err(AppError::bad_request("用户名检测间隔不能超过 86400 秒。"));
+    }
+    if let Some(ref r) = req.rule {
+        validate_username_rule(r, account_ids.len())?;
+    }
+    let count = account_ids.len();
+    let cfg = UsernameCheckTaskConfig {
+        account_ids,
+        candidates: req.candidates,
+        rule: req.rule,
+        interval,
+    };
+    let name = format!("用户名检测 {}", chrono::Local::now().format("%H:%M:%S"));
+    let task = state.tasks.start_task(
+        name,
+        TaskKind::UsernameCheck,
+        serde_json::to_value(cfg).unwrap(),
+        count,
+    )?;
+    Ok(Json(task))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ApplyProfileReq {
+    pub account_ids: Vec<String>,
+    pub plan: ProfilePlan,
+    pub interval: Option<u64>,
+}
+
+/// 启动批量资料修改任务，并写入带 RBAC 操作人的审计记录。
+pub async fn apply_profile(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<ApplyProfileReq>,
+) -> AppResult<Json<crate::models::TaskRecord>> {
+    let account_ids = dedup_account_ids(&req.account_ids);
+    if account_ids.is_empty() {
+        return Err(AppError::bad_request("请先导入并勾选账号。"));
+    }
+    let has_name_pool = req.plan.first_names.iter().any(|s| !s.trim().is_empty());
+    let has_about_pool = req.plan.abouts.iter().any(|s| !s.trim().is_empty());
+    let has_avatar_pool = req.plan.avatar_paths.iter().any(|s| !s.trim().is_empty());
+    let has_any = req.plan.first_name.is_some()
+        || has_name_pool
+        || req.plan.about.is_some()
+        || has_about_pool
+        || req
+            .plan
+            .avatar_path
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        || has_avatar_pool
+        || !req.plan.usernames.is_empty();
+    if !has_any {
+        return Err(AppError::bad_request("请至少勾选一个修改项目。"));
+    }
+    if !has_name_pool {
+        if let Some(ref fnm) = req.plan.first_name {
+            if fnm.trim().is_empty() {
+                return Err(AppError::bad_request("已勾选姓名，请输入名字或姓名库。"));
+            }
+        }
+    }
+    // 校验统一简介与多行简介池中每一条的长度上限，避免超长模板入库
+    if let Some(ref about) = req.plan.about {
+        if about.chars().count() > 200 {
+            return Err(AppError::bad_request(
+                "简介模板请控制在合理长度内（渲染后普通号限 70 字，大会员 140 字）。",
+            ));
+        }
+    }
+    if req.plan.abouts.iter().any(|s| s.chars().count() > 200) {
+        return Err(AppError::bad_request(
+            "多行简介库中存在超过 200 字的条目，请精简后再提交。",
+        ));
+    }
+    if req.plan.first_names.iter().any(|s| s.chars().count() > 128) {
+        return Err(AppError::bad_request(
+            "多行姓名库中存在超过 128 字符的条目，请检查后重试。",
+        ));
+    }
+    crate::config::validate_profile_upload_paths(&state.config.uploads_dir(), &req.plan)?;
+
+    let settings = state.storage.get_settings()?;
+    let interval = req.interval.unwrap_or(settings.account_interval);
+    if interval > 86_400 {
+        return Err(AppError::bad_request("资料修改间隔不能超过 86400 秒。"));
+    }
+    let count = account_ids.len();
+    let cfg = ProfileEditTaskConfig {
+        account_ids,
+        plan: req.plan,
+        interval,
+    };
+    let name = format!("批量修改资料 {}", chrono::Local::now().format("%H:%M:%S"));
+    let task = state.tasks.start_task(
+        name.clone(),
+        TaskKind::ProfileEdit,
+        serde_json::to_value(cfg).unwrap(),
+        count,
+    )?;
+    state.tasks.append_audit_log(
+        "-",
+        "创建批量修改资料",
+        "成功",
+        &format!("{name}（共 {count} 个账号）"),
+        &principal.username,
+    );
+    Ok(Json(task))
+}

@@ -1,0 +1,1848 @@
+//! 双引擎存储抽象层 [`Storage`]（透明切换内置 SQLite 与外部 MySQL / MariaDB）。
+//!
+//! - 对外提供完全一致的账号、群组缓存、任务/明细、私信防重账本、日志、模板、预设与定时计划接口；
+//! - 负责跨引擎数据迁移（SQLite → MySQL 幂等导入）与跨引擎 ZIP 备份/恢复（兼容 SQLite 文件备份与 MySQL JSON 快照）；
+//! - 提供媒体缓存 / 上传目录磁盘占用统计、清理及 CSV 导出格式化工具。
+
+mod mysql_store;
+mod sqlite_store;
+
+use std::collections::{HashMap, HashSet};
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use chrono::{Duration as ChronoDuration, Local};
+use serde::{Deserialize, Serialize};
+use zip::write::SimpleFileOptions;
+
+use crate::config::AppConfig;
+use crate::error::{AppError, AppResult};
+use crate::models::{
+    AccountRecord, AccountStatRow, AppSettings, AutoReplyRule, DailyStatPoint, DeadGroupDiagnostic,
+    DedupEntry, JoinedGroupInfo, LogEntry, MessageTemplate, OpBreakdownRow, PanelUser,
+    ScheduledJob, StorageUsageStats, TagHealthRow, TargetPreset, TaskItemRecord, TaskKind,
+    TaskRecord,
+};
+
+pub use mysql_store::{normalize_mysql_dsn, test_mysql_dsn};
+use mysql_store::MysqlStore;
+use sqlite_store::SqliteStore;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MysqlTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub server_version: String,
+    pub database: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SqliteMigrationReport {
+    pub settings: usize,
+    pub accounts: usize,
+    pub joined_groups_caches: usize,
+    pub templates: usize,
+    pub target_presets: usize,
+    pub scheduled_jobs: usize,
+    #[serde(default)]
+    pub auto_reply_rules: usize,
+    #[serde(default)]
+    pub panel_users: usize,
+    pub tasks: usize,
+    pub task_items: usize,
+    pub dedup_entries: usize,
+    pub logs: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BackupRestoreReport {
+    pub source_format: String,
+    pub settings: usize,
+    pub templates: usize,
+    pub target_presets: usize,
+    pub scheduled_jobs: usize,
+    #[serde(default)]
+    pub auto_reply_rules: usize,
+    #[serde(default)]
+    pub panel_users: usize,
+    pub dedup_entries: usize,
+}
+
+/// 仅供整库备份 ZIP 序列化使用的团队子账号快照结构（包含密码哈希与令牌版本，区别于对外 HTTP API 的脱敏 [`PanelUser`]）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PanelUserBackupRecord {
+    id: String,
+    username: String,
+    password_hash: String,
+    role: String,
+    enabled: bool,
+    remark: String,
+    #[serde(default = "default_backup_token_ver")]
+    token_version: i64,
+    created_at: String,
+    updated_at: String,
+}
+
+fn default_backup_token_ver() -> i64 {
+    1
+}
+
+impl From<&PanelUser> for PanelUserBackupRecord {
+    fn from(u: &PanelUser) -> Self {
+        Self {
+            id: u.id.clone(),
+            username: u.username.clone(),
+            password_hash: u.password_hash.clone(),
+            role: u.role.clone(),
+            enabled: u.enabled,
+            remark: u.remark.clone(),
+            token_version: u.token_version.max(1),
+            created_at: u.created_at.clone(),
+            updated_at: u.updated_at.clone(),
+        }
+    }
+}
+
+impl From<PanelUserBackupRecord> for PanelUser {
+    fn from(r: PanelUserBackupRecord) -> Self {
+        Self {
+            id: r.id,
+            username: r.username,
+            password_hash: r.password_hash,
+            role: r.role,
+            enabled: r.enabled,
+            remark: r.remark,
+            token_version: r.token_version.max(1),
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LogFilter {
+    pub phone: Option<String>,
+    pub state: Option<String>,
+    pub date_from: Option<String>,
+    pub date_to: Option<String>,
+    pub q: Option<String>,
+}
+
+impl LogFilter {
+    pub fn matches(&self, l: &LogEntry) -> bool {
+        if let Some(p) = self.phone.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !l.phone.contains(p) {
+                return false;
+            }
+        }
+        if let Some(st) = self.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if l.state != st {
+                return false;
+            }
+        }
+        if let Some(df) = self
+            .date_from
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let day = l.time.get(0..10).unwrap_or("");
+            if day < df {
+                return false;
+            }
+        }
+        if let Some(dt) = self
+            .date_to
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let day = l.time.get(0..10).unwrap_or("");
+            if day > dt {
+                return false;
+            }
+        }
+        if let Some(kw) = self
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase)
+        {
+            let hit = l.phone.to_lowercase().contains(&kw)
+                || l.op.to_lowercase().contains(&kw)
+                || l.state.to_lowercase().contains(&kw)
+                || l.note.to_lowercase().contains(&kw)
+                || l.operator.to_lowercase().contains(&kw);
+            if !hit {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+enum DbBackend {
+    /// 装箱避免枚举整体体积膨胀至 296 字节
+    Sqlite(Box<SqliteStore>),
+    Mysql(MysqlStore),
+}
+
+pub struct Storage {
+    backend: DbBackend,
+}
+
+impl Storage {
+    /// Open embedded SQLite backend (default mode, also used by unit tests).
+    pub fn open(db_path: PathBuf, dedup_db_path: PathBuf, logs_path: PathBuf) -> AppResult<Self> {
+        Ok(Self {
+            backend: DbBackend::Sqlite(Box::new(SqliteStore::open(
+                db_path,
+                dedup_db_path,
+                logs_path,
+            )?)),
+        })
+    }
+
+    /// Open MySQL / MariaDB backend. Automatically creates all 10 tables & runs crash recovery.
+    pub fn open_mysql(dsn: &str) -> AppResult<Self> {
+        Ok(Self {
+            backend: DbBackend::Mysql(MysqlStore::open(dsn)?),
+        })
+    }
+
+    /// Open whichever database backend is configured in `AppConfig`.
+    pub fn open_from_config(cfg: &AppConfig) -> AppResult<Self> {
+        if cfg.is_mysql() {
+            if let Some(ref dsn) = cfg.database_url {
+                return Self::open_mysql(dsn);
+            }
+        }
+        Self::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path())
+    }
+
+    pub fn is_mysql(&self) -> bool {
+        matches!(self.backend, DbBackend::Mysql(_))
+    }
+
+    pub fn ping(&self) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.ping(),
+            DbBackend::Mysql(m) => m.ping(),
+        }
+    }
+
+    pub fn get_token_version(&self) -> AppResult<i64> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.get_token_version(),
+            DbBackend::Mysql(m) => m.get_token_version(),
+        }
+    }
+
+    pub fn bump_token_version(&self) -> AppResult<i64> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.bump_token_version(),
+            DbBackend::Mysql(m) => m.bump_token_version(),
+        }
+    }
+
+    pub fn delete_finished_tasks(&self, protected_ids: &[String]) -> AppResult<Vec<String>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.delete_finished_tasks(protected_ids),
+            DbBackend::Mysql(m) => m.delete_finished_tasks(protected_ids),
+        }
+    }
+
+    pub fn query_logs(&self, filter: &LogFilter, limit: usize) -> AppResult<Vec<LogEntry>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.query_logs(filter, limit),
+            DbBackend::Mysql(m) => m.query_logs(filter, limit),
+        }
+    }
+
+    pub fn prune_old_logs(&self, max_keep: usize) -> AppResult<usize> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.prune_old_logs(max_keep),
+            DbBackend::Mysql(m) => m.prune_old_logs(max_keep),
+        }
+    }
+
+    pub fn mysql_db_bytes(&self) -> u64 {
+        match &self.backend {
+            DbBackend::Mysql(m) => m.db_size_bytes(),
+            DbBackend::Sqlite(_) => 0,
+        }
+    }
+
+    /// 优雅停机或备份前触发 SQLite WAL 截断落盘（MySQL 模式下为空操作）。
+    pub fn checkpoint_wal(&self) {
+        if let DbBackend::Sqlite(s) = &self.backend {
+            let _ = s.checkpoint_wal();
+        }
+    }
+
+    /// Import data from existing local SQLite + JSONL files into the active MySQL database.
+    pub fn migrate_from_sqlite(
+        &self,
+        db_path: &Path,
+        dedup_db_path: &Path,
+        logs_path: &Path,
+    ) -> AppResult<SqliteMigrationReport> {
+        let DbBackend::Mysql(mysql) = &self.backend else {
+            return Err(AppError::bad_request(
+                "当前运行在 SQLite 模式下，请先配置 DATABASE_URL 切换到 MySQL 后再执行一键迁移",
+            ));
+        };
+        if !db_path.is_file() && !dedup_db_path.is_file() && !logs_path.is_file() {
+            return Err(AppError::not_found(
+                "数据目录下未检测到可导入的本地 SQLite 数据库或日志文件",
+            ));
+        }
+        let snap = SqliteStore::read_snapshot(db_path, dedup_db_path, logs_path)?;
+        mysql.import_sqlite_snapshot(snap)
+    }
+
+    /// 生成适配当前存储后端的整库备份 ZIP（SQLite 优先使用 `VACUUM INTO` 原子热备份快照；MySQL 生成全量 JSON 快照包）。
+    pub fn build_backup_zip_for_config(&self, cfg: &AppConfig) -> AppResult<Vec<u8>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => {
+                let tmp = std::env::temp_dir()
+                    .join(format!("tg_panel_bak_{}", uuid::Uuid::new_v4()));
+                let _ = std::fs::create_dir_all(&tmp);
+                let snap_panel = tmp.join("panel.sqlite3");
+                let snap_dedup = tmp.join("detection_sent.sqlite3");
+                let res = if s.snapshot_databases_to(&snap_panel, &snap_dedup).is_ok() {
+                    build_backup_zip(&snap_panel, &snap_dedup, &cfg.logs_path())
+                } else {
+                    // 回退：刷新 WAL 后直接读取主数据库文件
+                    let _ = s.checkpoint_wal();
+                    build_backup_zip(&cfg.db_path(), &cfg.dedup_db_path(), &cfg.logs_path())
+                };
+                let _ = std::fs::remove_dir_all(&tmp);
+                res
+            }
+            DbBackend::Mysql(mysql) => {
+                let settings = mysql.get_settings()?;
+                let accounts = mysql.list_accounts()?;
+                let templates = mysql.list_templates()?;
+                let target_presets = mysql.list_target_presets()?;
+                let scheduled_jobs = mysql.list_scheduled_jobs()?;
+                let auto_reply_rules = mysql.list_auto_reply_rules()?;
+                let panel_users = mysql.list_panel_users().unwrap_or_default();
+                let tasks = mysql.list_tasks(None)?;
+                let task_items = mysql.list_all_task_items()?;
+                let dedup = mysql.dedup_list(None, 50_000)?;
+                let logs = mysql.read_logs(50_000)?;
+
+                let meta = serde_json::json!({
+                    "engine": "mysql",
+                    "backend_label": cfg.db_backend_label(),
+                    "exported_at": now_str(),
+                    "counts": {
+                        "accounts": accounts.len(),
+                        "templates": templates.len(),
+                        "target_presets": target_presets.len(),
+                        "scheduled_jobs": scheduled_jobs.len(),
+                        "auto_reply_rules": auto_reply_rules.len(),
+                        "panel_users": panel_users.len(),
+                        "tasks": tasks.len(),
+                        "task_items": task_items.len(),
+                        "dedup_entries": dedup.len(),
+                        "logs": logs.len(),
+                    }
+                });
+
+                let mut cursor = Cursor::new(Vec::new());
+                {
+                    let mut zw = zip::ZipWriter::new(&mut cursor);
+                    let opts = SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated);
+
+                    fn write_json<T: Serialize>(
+                        zw: &mut zip::ZipWriter<&mut Cursor<Vec<u8>>>,
+                        opts: SimpleFileOptions,
+                        name: &str,
+                        val: &T,
+                    ) -> AppResult<()> {
+                        let bytes = serde_json::to_vec_pretty(val).map_err(|e| {
+                            AppError::internal(format!("序列化备份文件 {name} 失败: {e}"))
+                        })?;
+                        zw.start_file(name, opts)
+                            .map_err(|e| AppError::internal(format!("写入备份 {name} 失败: {e}")))?;
+                        zw.write_all(&bytes)?;
+                        Ok(())
+                    }
+
+                    let panel_user_records: Vec<PanelUserBackupRecord> =
+                        panel_users.iter().map(PanelUserBackupRecord::from).collect();
+                    write_json(&mut zw, opts, "backup_meta.json", &meta)?;
+                    write_json(&mut zw, opts, "settings.json", &settings)?;
+                    write_json(&mut zw, opts, "accounts.json", &accounts)?;
+                    write_json(&mut zw, opts, "templates.json", &templates)?;
+                    write_json(&mut zw, opts, "target_presets.json", &target_presets)?;
+                    write_json(&mut zw, opts, "scheduled_jobs.json", &scheduled_jobs)?;
+                    write_json(&mut zw, opts, "auto_reply_rules.json", &auto_reply_rules)?;
+                    write_json(&mut zw, opts, "panel_users.json", &panel_user_records)?;
+                    write_json(&mut zw, opts, "tasks.json", &tasks)?;
+                    write_json(&mut zw, opts, "task_items.json", &task_items)?;
+                    write_json(&mut zw, opts, "dedup.json", &dedup)?;
+
+                    let mut logs_jsonl = String::new();
+                    for l in logs.iter().rev() {
+                        if let Ok(line) = serde_json::to_string(l) {
+                            logs_jsonl.push_str(&line);
+                            logs_jsonl.push('\n');
+                        }
+                    }
+                    zw.start_file("tasks.jsonl", opts)
+                        .map_err(|e| AppError::internal(format!("写入日志备份失败: {e}")))?;
+                    zw.write_all(logs_jsonl.as_bytes())?;
+
+                    zw.finish()
+                        .map_err(|e| AppError::internal(format!("完成备份 ZIP 失败: {e}")))?;
+                }
+                Ok(cursor.into_inner())
+            }
+        }
+    }
+
+    // ---------- Settings ----------
+
+    pub fn get_settings(&self) -> AppResult<AppSettings> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.get_settings(),
+            DbBackend::Mysql(m) => m.get_settings(),
+        }
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.save_settings(settings),
+            DbBackend::Mysql(m) => m.save_settings(settings),
+        }
+    }
+
+    pub fn get_admin_password_hash(&self) -> AppResult<Option<String>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.get_admin_password_hash(),
+            DbBackend::Mysql(m) => m.get_admin_password_hash(),
+        }
+    }
+
+    pub fn set_admin_password_hash(&self, hash: &str) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.set_admin_password_hash(hash),
+            DbBackend::Mysql(m) => m.set_admin_password_hash(hash),
+        }
+    }
+
+    // ---------- Message Templates ----------
+
+    pub fn list_templates(&self) -> AppResult<Vec<MessageTemplate>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.list_templates(),
+            DbBackend::Mysql(m) => m.list_templates(),
+        }
+    }
+
+    pub fn upsert_template(&self, tpl: &MessageTemplate) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.upsert_template(tpl),
+            DbBackend::Mysql(m) => m.upsert_template(tpl),
+        }
+    }
+
+    pub fn delete_template(&self, id: &str) -> AppResult<bool> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.delete_template(id),
+            DbBackend::Mysql(m) => m.delete_template(id),
+        }
+    }
+
+    // ---------- Target Presets ----------
+
+    pub fn list_target_presets(&self) -> AppResult<Vec<TargetPreset>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.list_target_presets(),
+            DbBackend::Mysql(m) => m.list_target_presets(),
+        }
+    }
+
+    pub fn upsert_target_preset(&self, preset: &TargetPreset) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.upsert_target_preset(preset),
+            DbBackend::Mysql(m) => m.upsert_target_preset(preset),
+        }
+    }
+
+    pub fn delete_target_preset(&self, id: &str) -> AppResult<bool> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.delete_target_preset(id),
+            DbBackend::Mysql(m) => m.delete_target_preset(id),
+        }
+    }
+
+    // ---------- Scheduled Jobs ----------
+
+    pub fn list_scheduled_jobs(&self) -> AppResult<Vec<ScheduledJob>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.list_scheduled_jobs(),
+            DbBackend::Mysql(m) => m.list_scheduled_jobs(),
+        }
+    }
+
+    pub fn get_scheduled_job(&self, id: &str) -> AppResult<Option<ScheduledJob>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.get_scheduled_job(id),
+            DbBackend::Mysql(m) => m.get_scheduled_job(id),
+        }
+    }
+
+    pub fn upsert_scheduled_job(&self, job: &ScheduledJob) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.upsert_scheduled_job(job),
+            DbBackend::Mysql(m) => m.upsert_scheduled_job(job),
+        }
+    }
+
+    pub fn delete_scheduled_job(&self, id: &str) -> AppResult<bool> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.delete_scheduled_job(id),
+            DbBackend::Mysql(m) => m.delete_scheduled_job(id),
+        }
+    }
+
+    pub fn mark_scheduled_job_ran(
+        &self,
+        id: &str,
+        last_run_at: &str,
+        last_status: &str,
+        disable_after: bool,
+    ) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => {
+                s.mark_scheduled_job_ran(id, last_run_at, last_status, disable_after)
+            }
+            DbBackend::Mysql(m) => {
+                m.mark_scheduled_job_ran(id, last_run_at, last_status, disable_after)
+            }
+        }
+    }
+
+    // ---------- Accounts ----------
+
+    pub fn list_accounts(&self) -> AppResult<Vec<AccountRecord>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.list_accounts(),
+            DbBackend::Mysql(m) => m.list_accounts(),
+        }
+    }
+
+    pub fn get_account(&self, id: &str) -> AppResult<Option<AccountRecord>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.get_account(id),
+            DbBackend::Mysql(m) => m.get_account(id),
+        }
+    }
+
+    pub fn find_account_by_phone_or_path(
+        &self,
+        phone: &str,
+        session_path: &str,
+    ) -> AppResult<Option<AccountRecord>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.find_account_by_phone_or_path(phone, session_path),
+            DbBackend::Mysql(m) => m.find_account_by_phone_or_path(phone, session_path),
+        }
+    }
+
+    pub fn upsert_account(&self, acc: &AccountRecord) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.upsert_account(acc),
+            DbBackend::Mysql(m) => m.upsert_account(acc),
+        }
+    }
+
+    pub fn delete_accounts(&self, ids: &[String]) -> AppResult<usize> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.delete_accounts(ids),
+            DbBackend::Mysql(m) => m.delete_accounts(ids),
+        }
+    }
+
+    // ---------- Joined Groups Cache ----------
+
+    pub fn save_joined_groups(
+        &self,
+        account_id: &str,
+        complete: bool,
+        note: &str,
+        groups: &[JoinedGroupInfo],
+    ) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.save_joined_groups(account_id, complete, note, groups),
+            DbBackend::Mysql(m) => m.save_joined_groups(account_id, complete, note, groups),
+        }
+    }
+
+    pub fn get_joined_groups_cache(
+        &self,
+        account_id: &str,
+    ) -> AppResult<Option<(String, bool, String, Vec<JoinedGroupInfo>)>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.get_joined_groups_cache(account_id),
+            DbBackend::Mysql(m) => m.get_joined_groups_cache(account_id),
+        }
+    }
+
+    // ---------- Tasks & Task Items ----------
+
+    pub fn create_task(&self, task: &TaskRecord) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.create_task(task),
+            DbBackend::Mysql(m) => m.create_task(task),
+        }
+    }
+
+    pub fn update_task(&self, task: &TaskRecord) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.update_task(task),
+            DbBackend::Mysql(m) => m.update_task(task),
+        }
+    }
+
+    pub fn rename_task(&self, id: &str, name: &str) -> AppResult<bool> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.rename_task(id, name),
+            DbBackend::Mysql(m) => m.rename_task(id, name),
+        }
+    }
+
+    pub fn get_task(&self, id: &str) -> AppResult<Option<TaskRecord>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.get_task(id),
+            DbBackend::Mysql(m) => m.get_task(id),
+        }
+    }
+
+    pub fn list_tasks(&self, kinds: Option<&[TaskKind]>) -> AppResult<Vec<TaskRecord>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.list_tasks(kinds),
+            DbBackend::Mysql(m) => m.list_tasks(kinds),
+        }
+    }
+
+    pub fn delete_task(&self, id: &str) -> AppResult<bool> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.delete_task(id),
+            DbBackend::Mysql(m) => m.delete_task(id),
+        }
+    }
+
+    pub fn upsert_task_item(&self, item: &TaskItemRecord) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.upsert_task_item(item),
+            DbBackend::Mysql(m) => m.upsert_task_item(item),
+        }
+    }
+
+    pub fn list_task_items(&self, task_id: &str) -> AppResult<Vec<TaskItemRecord>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.list_task_items(task_id),
+            DbBackend::Mysql(m) => m.list_task_items(task_id),
+        }
+    }
+
+    pub fn list_failed_broadcast_items(
+        &self,
+        since_ts: &str,
+        max_tasks: usize,
+    ) -> AppResult<Vec<TaskItemRecord>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.list_failed_broadcast_items(since_ts, max_tasks),
+            DbBackend::Mysql(m) => m.list_failed_broadcast_items(since_ts, max_tasks),
+        }
+    }
+
+    // ---------- Direct Message Dedup Ledger ----------
+
+    pub fn dedup_contains(&self, user_id: i64) -> AppResult<bool> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.dedup_contains(user_id),
+            DbBackend::Mysql(m) => m.dedup_contains(user_id),
+        }
+    }
+
+    /// Atomically reserve a user_id before sending. Returns true if newly reserved, false if already sent/sending.
+    pub fn dedup_reserve(&self, user_id: i64, sender_id: i64) -> AppResult<bool> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.dedup_reserve(user_id, sender_id),
+            DbBackend::Mysql(m) => m.dedup_reserve(user_id, sender_id),
+        }
+    }
+
+    pub fn dedup_mark_sent(&self, user_id: i64) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.dedup_mark_sent(user_id),
+            DbBackend::Mysql(m) => m.dedup_mark_sent(user_id),
+        }
+    }
+
+    /// Release reservation ONLY when we know for sure the message was NOT sent.
+    pub fn dedup_release(&self, user_id: i64) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.dedup_release(user_id),
+            DbBackend::Mysql(m) => m.dedup_release(user_id),
+        }
+    }
+
+    pub fn dedup_stats(&self) -> AppResult<(usize, usize)> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.dedup_stats(),
+            DbBackend::Mysql(m) => m.dedup_stats(),
+        }
+    }
+
+    pub fn dedup_clear(&self) -> AppResult<usize> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.dedup_clear(),
+            DbBackend::Mysql(m) => m.dedup_clear(),
+        }
+    }
+
+    pub fn dedup_list(&self, search: Option<&str>, limit: usize) -> AppResult<Vec<DedupEntry>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.dedup_list(search, limit),
+            DbBackend::Mysql(m) => m.dedup_list(search, limit),
+        }
+    }
+
+    pub fn dedup_add_blacklist(&self, user_ids: &[i64]) -> AppResult<usize> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.dedup_add_blacklist(user_ids),
+            DbBackend::Mysql(m) => m.dedup_add_blacklist(user_ids),
+        }
+    }
+
+    pub fn dedup_remove(&self, user_id: i64) -> AppResult<bool> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.dedup_remove(user_id),
+            DbBackend::Mysql(m) => m.dedup_remove(user_id),
+        }
+    }
+
+    /// 批量幂等导入防重账本记录（单事务提交，显著加速大体积备份恢复与迁移）。
+    pub fn dedup_import_batch(&self, entries: &[DedupEntry]) -> AppResult<usize> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.dedup_import_batch(entries),
+            DbBackend::Mysql(m) => m.dedup_import_batch(entries),
+        }
+    }
+
+    /// 清理待恢复的全局设置：拦截恶意 SSRF Webhook、非法 Bot Token 及越界间隔/缓存参数。
+    fn sanitize_restored_settings(mut settings: AppSettings) -> AppSettings {
+        if crate::notify::validate_webhook_url(&settings.notify_webhook_url).is_err() {
+            settings.notify_webhook_url.clear();
+        }
+        if crate::notify::validate_telegram_bot_token(&settings.notify_tg_bot_token).is_err() {
+            settings.notify_tg_bot_token.clear();
+        }
+        settings.account_interval = settings.account_interval.min(86_400);
+        settings.group_interval = settings.group_interval.min(86_400);
+        settings.send_interval = settings.send_interval.clamp(1, 86_400);
+        settings.round_interval = settings.round_interval.min(86_400);
+        settings.send_rounds = settings.send_rounds.min(10_000);
+        settings.media_cache_max_mb = settings.media_cache_max_mb.min(100_000);
+        settings.media_cache_max_days = settings.media_cache_max_days.min(3650);
+        if let Some(mx) = settings.group_interval_max {
+            if mx < settings.group_interval || mx > 86_400 {
+                settings.group_interval_max = None;
+            }
+        }
+        if let Some(mx) = settings.send_interval_max {
+            if mx < settings.send_interval || mx > 86_400 {
+                settings.send_interval_max = None;
+            }
+        }
+        settings
+    }
+
+    /// 清理待恢复的定时计划：仅放行受支持的类型，且若指定了 `uploads_dir` 则剥离沙箱外的图片路径，防越权读取宿主文件。
+    fn sanitize_restored_job(
+        mut job: ScheduledJob,
+        uploads_dir: Option<&Path>,
+    ) -> Option<ScheduledJob> {
+        if !matches!(
+            job.job_type.as_str(),
+            "broadcast" | "warmup" | "login_check" | "restriction_check"
+        ) || !matches!(job.schedule_kind.as_str(), "once" | "daily")
+        {
+            return None;
+        }
+        if let Some(dir) = uploads_dir {
+            if job.job_type == "broadcast" {
+                if let Some(content) = job
+                    .payload
+                    .get_mut("content")
+                    .and_then(|v| v.as_object_mut())
+                {
+                    if let Some(img) = content.get("image_path").and_then(|v| v.as_str()) {
+                        let trimmed = img.trim();
+                        if !trimmed.is_empty()
+                            && crate::config::resolve_safe_upload_path(dir, trimmed).is_err()
+                        {
+                            content.insert("image_path".into(), serde_json::Value::Null);
+                        }
+                    }
+                    if let Some(arr) = content.get_mut("image_paths").and_then(|v| v.as_array_mut())
+                    {
+                        arr.retain(|item| {
+                            item.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| crate::config::resolve_safe_upload_path(dir, s).is_ok())
+                                .unwrap_or(false)
+                        });
+                    }
+                }
+            }
+        }
+        Some(job)
+    }
+
+    /// 清理待恢复的自动回复规则：若配图路径逃逸 `uploads_dir` 沙箱则自动置空。
+    fn sanitize_restored_rule(mut rule: AutoReplyRule, uploads_dir: Option<&Path>) -> AutoReplyRule {
+        if let (Some(dir), Some(img)) = (uploads_dir, &rule.image_path) {
+            let trimmed = img.trim();
+            if !trimmed.is_empty() && crate::config::resolve_safe_upload_path(dir, trimmed).is_err() {
+                rule.image_path = None;
+            }
+        }
+        rule
+    }
+
+    /// 校验待恢复子账号合法性（禁止非法角色、伪造哈希或与主管理员重名）。
+    fn is_restored_panel_user_valid(user: &PanelUser, admin_username: &str) -> bool {
+        let uname = user.username.trim();
+        let hash = user.password_hash.trim();
+        if uname.is_empty() || hash.is_empty() {
+            return false;
+        }
+        if !admin_username.is_empty() && uname.eq_ignore_ascii_case(admin_username.trim()) {
+            return false;
+        }
+        if !matches!(user.role.as_str(), "admin" | "operator" | "support") {
+            return false;
+        }
+        hash.starts_with("v3:") || hash.starts_with("v2:") || hash.starts_with("v1:")
+    }
+
+    /// 从本系统导出的 MySQL JSON 快照 ZIP 或 SQLite 备份 ZIP 幂等恢复核心配置与防重账本（仅单测便捷入口；生产请调用 [`Self::restore_from_backup_zip_safe`]）。
+    #[cfg(test)]
+    pub fn restore_from_backup_zip(&self, zip_bytes: &[u8]) -> AppResult<BackupRestoreReport> {
+        self.restore_from_backup_zip_safe(zip_bytes, None, "")
+    }
+
+    /// 从备份 ZIP 安全恢复核心配置与防重账本：
+    /// - 限制单文件 64 MB / 整包 128 MB 真实解压字节，抵御 ZIP 炸弹；
+    /// - 对恢复出的设置（Webhook/Bot Token）、定时任务/自动回复配图路径与 RBAC 子账号角色执行与在线接口一致的安全清理。
+    pub fn restore_from_backup_zip_safe(
+        &self,
+        zip_bytes: &[u8],
+        uploads_dir: Option<&Path>,
+        admin_username: &str,
+    ) -> AppResult<BackupRestoreReport> {
+        const MAX_BACKUP_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+        const MAX_BACKUP_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+
+        let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
+            .map_err(|e| AppError::bad_request(format!("无效的备份 ZIP 文件: {e}")))?;
+
+        let mut total_extracted: u64 = 0;
+        let mut read_entry = |arc: &mut zip::ZipArchive<Cursor<&[u8]>>,
+                              name: &str|
+         -> AppResult<Option<Vec<u8>>> {
+            let file = match arc.by_name(name) {
+                Ok(f) => f,
+                Err(_) => return Ok(None),
+            };
+            let remaining = MAX_BACKUP_TOTAL_BYTES.saturating_sub(total_extracted);
+            let limit = MAX_BACKUP_ENTRY_BYTES.min(remaining);
+            if limit == 0 {
+                return Err(AppError::bad_request(
+                    "备份 ZIP 累计解压体积超过安全上限（128 MB），已拒绝恢复",
+                ));
+            }
+            let bytes = read_zip_entry_limited(file, limit, name)?;
+            total_extracted = total_extracted.saturating_add(bytes.len() as u64);
+            Ok(Some(bytes))
+        };
+
+        let is_json_snapshot = archive.by_name("backup_meta.json").is_ok()
+            || archive.by_name("settings.json").is_ok()
+            || archive.by_name("templates.json").is_ok();
+
+        let mut report = BackupRestoreReport::default();
+
+        if is_json_snapshot {
+            report.source_format = "json_snapshot".to_string();
+            if let Some(bytes) = read_entry(&mut archive, "settings.json")? {
+                if let Ok(settings) = serde_json::from_slice::<AppSettings>(&bytes) {
+                    let safe_settings = Self::sanitize_restored_settings(settings);
+                    self.save_settings(&safe_settings)?;
+                    report.settings += 1;
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "templates.json")? {
+                if let Ok(list) = serde_json::from_slice::<Vec<MessageTemplate>>(&bytes) {
+                    for tpl in &list {
+                        self.upsert_template(tpl)?;
+                        report.templates += 1;
+                    }
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "target_presets.json")? {
+                if let Ok(list) = serde_json::from_slice::<Vec<TargetPreset>>(&bytes) {
+                    for preset in &list {
+                        self.upsert_target_preset(preset)?;
+                        report.target_presets += 1;
+                    }
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "scheduled_jobs.json")? {
+                if let Ok(list) = serde_json::from_slice::<Vec<ScheduledJob>>(&bytes) {
+                    for job in list {
+                        if let Some(safe_job) = Self::sanitize_restored_job(job, uploads_dir) {
+                            self.upsert_scheduled_job(&safe_job)?;
+                            report.scheduled_jobs += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "dedup.json")? {
+                if let Ok(list) = serde_json::from_slice::<Vec<DedupEntry>>(&bytes) {
+                    report.dedup_entries += self.dedup_import_batch(&list)?;
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "auto_reply_rules.json")? {
+                if let Ok(list) = serde_json::from_slice::<Vec<AutoReplyRule>>(&bytes) {
+                    for rule in list {
+                        let safe_rule = Self::sanitize_restored_rule(rule, uploads_dir);
+                        if self.upsert_auto_reply_rule(&safe_rule).is_ok() {
+                            report.auto_reply_rules += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "panel_users.json")? {
+                if let Ok(list) = serde_json::from_slice::<Vec<PanelUserBackupRecord>>(&bytes) {
+                    for rec in list {
+                        let user: PanelUser = rec.into();
+                        // 仅恢复角色合法、密码哈希有效、不与主管理员重名且无唯一键冲突的子账号
+                        if !Self::is_restored_panel_user_valid(&user, admin_username) {
+                            continue;
+                        }
+                        if let Ok(Some(existing)) = self.get_panel_user_by_username(&user.username) {
+                            if existing.id != user.id {
+                                continue;
+                            }
+                        }
+                        if self.upsert_panel_user(&user).is_ok() {
+                            report.panel_users += 1;
+                        }
+                    }
+                }
+            }
+            return Ok(report);
+        }
+
+        // 否则按 SQLite 备份 ZIP 解析（`panel.sqlite3` / `tg_panel.sqlite3` 与 `detection_sent.sqlite3`）
+        let panel_bytes = match read_entry(&mut archive, "panel.sqlite3")? {
+            Some(b) => Some(b),
+            None => read_entry(&mut archive, "tg_panel.sqlite3")?,
+        };
+        let dedup_bytes = read_entry(&mut archive, "detection_sent.sqlite3")?;
+        if panel_bytes.is_none() && dedup_bytes.is_none() {
+            return Err(AppError::bad_request(
+                "备份 ZIP 中未识别到有效的 JSON 快照或 SQLite 数据库文件",
+            ));
+        }
+
+        report.source_format = "sqlite_backup".to_string();
+        let tmp = std::env::temp_dir().join(format!("tg_panel_restore_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp)?;
+        let db_path = tmp.join("panel.sqlite3");
+        let dedup_path = tmp.join("detection_sent.sqlite3");
+        let logs_path = tmp.join("tasks.jsonl");
+        if let Some(b) = panel_bytes {
+            std::fs::write(&db_path, b)?;
+        }
+        if let Some(b) = dedup_bytes {
+            std::fs::write(&dedup_path, b)?;
+        }
+
+        let snap_res = SqliteStore::read_snapshot(&db_path, &dedup_path, &logs_path);
+        let _ = std::fs::remove_dir_all(&tmp);
+        let snap = snap_res?;
+
+        if let Some(s) = snap.app_settings {
+            let safe_settings = Self::sanitize_restored_settings(s);
+            self.save_settings(&safe_settings)?;
+            report.settings += 1;
+        }
+        for tpl in &snap.templates {
+            self.upsert_template(tpl)?;
+            report.templates += 1;
+        }
+        for preset in &snap.target_presets {
+            self.upsert_target_preset(preset)?;
+            report.target_presets += 1;
+        }
+        for job in snap.scheduled_jobs {
+            if let Some(safe_job) = Self::sanitize_restored_job(job, uploads_dir) {
+                self.upsert_scheduled_job(&safe_job)?;
+                report.scheduled_jobs += 1;
+            }
+        }
+        report.dedup_entries += self.dedup_import_batch(&snap.dedup_entries)?;
+        for rule in snap.auto_reply_rules {
+            let safe_rule = Self::sanitize_restored_rule(rule, uploads_dir);
+            if self.upsert_auto_reply_rule(&safe_rule).is_ok() {
+                report.auto_reply_rules += 1;
+            }
+        }
+        for user in &snap.panel_users {
+            if !Self::is_restored_panel_user_valid(user, admin_username) {
+                continue;
+            }
+            if let Ok(Some(existing)) = self.get_panel_user_by_username(&user.username) {
+                if existing.id != user.id {
+                    continue;
+                }
+            }
+            if self.upsert_panel_user(user).is_ok() {
+                report.panel_users += 1;
+            }
+        }
+        Ok(report)
+    }
+
+    // ---------- Panel Sub-Users (RBAC) ----------
+
+    pub fn list_panel_users(&self) -> AppResult<Vec<PanelUser>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.list_panel_users(),
+            DbBackend::Mysql(m) => m.list_panel_users(),
+        }
+    }
+
+    pub fn get_panel_user(&self, id: &str) -> AppResult<Option<PanelUser>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.get_panel_user(id),
+            DbBackend::Mysql(m) => m.get_panel_user(id),
+        }
+    }
+
+    pub fn get_panel_user_by_username(&self, username: &str) -> AppResult<Option<PanelUser>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.get_panel_user_by_username(username),
+            DbBackend::Mysql(m) => m.get_panel_user_by_username(username),
+        }
+    }
+
+    pub fn upsert_panel_user(&self, user: &PanelUser) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.upsert_panel_user(user),
+            DbBackend::Mysql(m) => m.upsert_panel_user(user),
+        }
+    }
+
+    pub fn delete_panel_user(&self, id: &str) -> AppResult<bool> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.delete_panel_user(id),
+            DbBackend::Mysql(m) => m.delete_panel_user(id),
+        }
+    }
+
+    // ---------- Auto-Reply Rules ----------
+
+    pub fn list_auto_reply_rules(&self) -> AppResult<Vec<AutoReplyRule>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.list_auto_reply_rules(),
+            DbBackend::Mysql(m) => m.list_auto_reply_rules(),
+        }
+    }
+
+    pub fn upsert_auto_reply_rule(&self, rule: &AutoReplyRule) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.upsert_auto_reply_rule(rule),
+            DbBackend::Mysql(m) => m.upsert_auto_reply_rule(rule),
+        }
+    }
+
+    pub fn toggle_auto_reply_rule(&self, id: &str, enabled: bool) -> AppResult<Option<AutoReplyRule>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.toggle_auto_reply_rule(id, enabled),
+            DbBackend::Mysql(m) => m.toggle_auto_reply_rule(id, enabled),
+        }
+    }
+
+    pub fn delete_auto_reply_rule(&self, id: &str) -> AppResult<bool> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.delete_auto_reply_rule(id),
+            DbBackend::Mysql(m) => m.delete_auto_reply_rule(id),
+        }
+    }
+
+    /// 扫描全部自动回复规则、定时任务计划及活跃/待恢复任务中仍在引用的 `uploads/` 素材路径集合。
+    ///
+    /// 用于在自动/手动清理过期上传文件时形成保护白名单，避免挂机超过 30 天后误删长期在用配图或头像。
+    pub fn collect_referenced_upload_paths(&self) -> HashSet<PathBuf> {
+        let mut refs = HashSet::new();
+
+        let mut push_path = |raw: &str| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let p = PathBuf::from(trimmed);
+            if let Ok(canon) = std::fs::canonicalize(&p) {
+                refs.insert(canon);
+            }
+            refs.insert(p);
+        };
+
+        /// 递归遍历 JSON 配置中的常见上传素材字段（`image_path` / `image_paths` / `avatar_path` / `avatar_paths`）。
+        fn visit_json_paths(val: &serde_json::Value, out: &mut dyn FnMut(&str)) {
+            match val {
+                serde_json::Value::Object(map) => {
+                    for (k, v) in map {
+                        if matches!(
+                            k.as_str(),
+                            "image_path" | "image_paths" | "avatar_path" | "avatar_paths"
+                        ) {
+                            match v {
+                                serde_json::Value::String(s) => out(s),
+                                serde_json::Value::Array(arr) => {
+                                    for item in arr {
+                                        if let Some(s) = item.as_str() {
+                                            out(s);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            visit_json_paths(v, out);
+                        }
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for item in arr {
+                        visit_json_paths(item, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 1. 保护所有私聊自动回复规则配图
+        if let Ok(rules) = self.list_auto_reply_rules() {
+            for r in rules {
+                if let Some(ref p) = r.image_path {
+                    push_path(p);
+                }
+            }
+        }
+        // 2. 保护所有定时任务计划载荷中的配图
+        if let Ok(jobs) = self.list_scheduled_jobs() {
+            for job in jobs {
+                visit_json_paths(&job.payload, &mut push_path);
+            }
+        }
+        // 3. 保护仍在运行或可断点续跑任务中的配图/头像
+        if let Ok(tasks) = self.list_tasks(None) {
+            for t in tasks {
+                if matches!(
+                    t.status.as_str(),
+                    "执行中" | "正在停止" | "已中断，待继续" | "已停止"
+                ) {
+                    visit_json_paths(&t.config, &mut push_path);
+                }
+            }
+        }
+
+        refs
+    }
+
+    // ---------- Task Logs ----------
+
+    pub fn append_log(&self, phone: &str, op: &str, state: &str, note: &str) -> AppResult<LogEntry> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.append_log(phone, op, state, note),
+            DbBackend::Mysql(m) => m.append_log(phone, op, state, note),
+        }
+    }
+
+    pub fn append_log_with_operator(
+        &self,
+        phone: &str,
+        op: &str,
+        state: &str,
+        note: &str,
+        operator: &str,
+    ) -> AppResult<LogEntry> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.append_log_with_operator(phone, op, state, note, operator),
+            DbBackend::Mysql(m) => m.append_log_with_operator(phone, op, state, note, operator),
+        }
+    }
+
+    pub fn read_logs(&self, limit: usize) -> AppResult<Vec<LogEntry>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.read_logs(limit),
+            DbBackend::Mysql(m) => m.read_logs(limit),
+        }
+    }
+
+    pub fn clear_logs(&self) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.clear_logs(),
+            DbBackend::Mysql(m) => m.clear_logs(),
+        }
+    }
+
+    /// 仅计算按日趋势与账号操作统计（兼容单测调用；生产首页已使用 [`Self::compute_dashboard_analytics`]）。
+    #[allow(dead_code)]
+    pub fn compute_log_stats(
+        &self,
+        days: usize,
+    ) -> AppResult<(Vec<DailyStatPoint>, Vec<AccountStatRow>)> {
+        let logs = self.read_logs(10000)?;
+        let n = days.clamp(1, 30);
+        let today = Local::now().date_naive();
+        let mut date_order = Vec::with_capacity(n);
+        let mut by_day: HashMap<String, (usize, usize, usize)> = HashMap::new();
+        for offset in (0..n).rev() {
+            let d = (today - ChronoDuration::days(offset as i64))
+                .format("%Y-%m-%d")
+                .to_string();
+            by_day.insert(d.clone(), (0, 0, 0));
+            date_order.push(d);
+        }
+
+        let mut by_acc: HashMap<String, (usize, usize, usize)> = HashMap::new();
+        for entry in &logs {
+            let day = entry.time.get(0..10).unwrap_or("");
+            let is_ok = matches!(entry.state.as_str(), "成功" | "正常" | "可用");
+            let is_fail = matches!(
+                entry.state.as_str(),
+                "失败" | "结果未知" | "未完成" | "登录失效" | "双向受限" | "永久受限" | "检测失败"
+            );
+            if let Some(slot) = by_day.get_mut(day) {
+                slot.0 += 1;
+                if is_ok {
+                    slot.1 += 1;
+                } else if is_fail {
+                    slot.2 += 1;
+                }
+            }
+            if !entry.phone.trim().is_empty() && by_day.contains_key(day) {
+                let acc = by_acc.entry(entry.phone.clone()).or_insert((0, 0, 0));
+                acc.0 += 1;
+                if is_ok {
+                    acc.1 += 1;
+                } else if is_fail {
+                    acc.2 += 1;
+                }
+            }
+        }
+
+        let daily = date_order
+            .into_iter()
+            .map(|date| {
+                let (total, succeeded, failed) = by_day.remove(&date).unwrap_or((0, 0, 0));
+                DailyStatPoint {
+                    date,
+                    total,
+                    succeeded,
+                    failed,
+                }
+            })
+            .collect();
+
+        let mut accounts: Vec<AccountStatRow> = by_acc
+            .into_iter()
+            .map(|(phone, (total, succeeded, failed))| AccountStatRow {
+                phone,
+                total,
+                succeeded,
+                failed,
+            })
+            .collect();
+        accounts.sort_by(|a, b| b.total.cmp(&a.total));
+        accounts.truncate(12);
+
+        Ok((daily, accounts))
+    }
+
+    /// 聚合首页深度运营报表：多日趋势（7/14/30 天）、操作分类统计、账号标签健康度、
+    /// 今日各账号私信触达数以及智能死群诊断（自动识别连续多次发送失败的群组并匹配目标预设）。
+    pub fn compute_dashboard_analytics(
+        &self,
+        days: usize,
+        accounts: &[AccountRecord],
+        presets: &[TargetPreset],
+    ) -> AppResult<DashboardAnalytics> {
+        let logs = self.read_logs(15000)?;
+        let n = days.clamp(1, 30);
+        let today = Local::now().date_naive();
+        let today_str = today.format("%Y-%m-%d").to_string();
+
+        let mut date_order = Vec::with_capacity(n);
+        let mut by_day: HashMap<String, (usize, usize, usize)> = HashMap::new();
+        for offset in (0..n).rev() {
+            let d = (today - ChronoDuration::days(offset as i64))
+                .format("%Y-%m-%d")
+                .to_string();
+            by_day.insert(d.clone(), (0, 0, 0));
+            date_order.push(d);
+        }
+
+        let mut by_acc: HashMap<String, (usize, usize, usize)> = HashMap::new();
+        let mut by_op: HashMap<&'static str, (usize, usize, usize)> = HashMap::new();
+        let mut today_direct: HashMap<String, usize> = HashMap::new();
+
+        for entry in &logs {
+            let day = entry.time.get(0..10).unwrap_or("");
+            if !by_day.contains_key(day) {
+                continue;
+            }
+            let is_ok = matches!(entry.state.as_str(), "成功" | "正常" | "可用");
+            let is_fail = matches!(
+                entry.state.as_str(),
+                "失败" | "结果未知" | "未完成" | "登录失效" | "双向受限" | "永久受限" | "检测失败"
+            );
+            if let Some(slot) = by_day.get_mut(day) {
+                slot.0 += 1;
+                if is_ok {
+                    slot.1 += 1;
+                } else if is_fail {
+                    slot.2 += 1;
+                }
+            }
+            if !entry.phone.trim().is_empty() {
+                let acc = by_acc.entry(entry.phone.clone()).or_insert((0, 0, 0));
+                acc.0 += 1;
+                if is_ok {
+                    acc.1 += 1;
+                } else if is_fail {
+                    acc.2 += 1;
+                }
+            }
+
+            let cat = classify_op_category(&entry.op);
+            let op_slot = by_op.entry(cat).or_insert((0, 0, 0));
+            op_slot.0 += 1;
+            if is_ok {
+                op_slot.1 += 1;
+            } else if is_fail {
+                op_slot.2 += 1;
+            }
+
+            if day == today_str && is_ok && cat == "私信触达" && !entry.phone.trim().is_empty() {
+                *today_direct.entry(entry.phone.clone()).or_insert(0) += 1;
+            }
+        }
+
+        let daily_stats = date_order
+            .into_iter()
+            .map(|date| {
+                let (total, succeeded, failed) = by_day.remove(&date).unwrap_or((0, 0, 0));
+                DailyStatPoint {
+                    date,
+                    total,
+                    succeeded,
+                    failed,
+                }
+            })
+            .collect();
+
+        let mut account_stats: Vec<AccountStatRow> = by_acc
+            .into_iter()
+            .map(|(phone, (total, succeeded, failed))| AccountStatRow {
+                phone,
+                total,
+                succeeded,
+                failed,
+            })
+            .collect();
+        account_stats.sort_by(|a, b| b.total.cmp(&a.total));
+        account_stats.truncate(12);
+
+        let category_order = ["批量群发", "私信触达", "私聊自动回复", "加群/退群", "自动养号", "检测与资料"];
+        let op_breakdown: Vec<OpBreakdownRow> = category_order
+            .into_iter()
+            .filter_map(|cat| {
+                by_op.get(cat).map(|&(total, succeeded, failed)| OpBreakdownRow {
+                    category: cat.to_string(),
+                    total,
+                    succeeded,
+                    failed,
+                })
+            })
+            .collect();
+
+        // 按账号标签统计健康度
+        let mut by_tag: HashMap<String, (usize, usize, usize)> = HashMap::new();
+        for acc in accounts {
+            let is_valid = acc.status == "可用";
+            let is_restricted =
+                acc.restriction_status == "双向受限" || acc.restriction_status == "永久受限";
+            if acc.tags.is_empty() {
+                let slot = by_tag.entry("未分组".to_string()).or_insert((0, 0, 0));
+                slot.0 += 1;
+                if is_valid {
+                    slot.1 += 1;
+                }
+                if is_restricted {
+                    slot.2 += 1;
+                }
+            } else {
+                for tag in &acc.tags {
+                    let t = tag.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    let slot = by_tag.entry(t.to_string()).or_insert((0, 0, 0));
+                    slot.0 += 1;
+                    if is_valid {
+                        slot.1 += 1;
+                    }
+                    if is_restricted {
+                        slot.2 += 1;
+                    }
+                }
+            }
+        }
+        let mut tag_health: Vec<TagHealthRow> = by_tag
+            .into_iter()
+            .map(|(tag, (total, valid, restricted))| TagHealthRow {
+                tag,
+                total,
+                valid,
+                restricted,
+            })
+            .collect();
+        tag_health.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.tag.cmp(&b.tag)));
+
+        // 智能死群诊断：单条 SQL 查询近 N 天群发任务失败明细，剥离「第N轮 · 」前缀后按群名归并与预设交叉匹配
+        let mut preset_title_to_id: HashMap<String, (i64, usize)> = HashMap::new();
+        for p in presets {
+            for t in &p.targets {
+                let norm_key = t.group_title.trim().to_lowercase();
+                if norm_key.is_empty() {
+                    continue;
+                }
+                let entry = preset_title_to_id.entry(norm_key).or_insert((t.group_id, 0));
+                entry.1 += 1;
+            }
+        }
+
+        let since_ts = format!(
+            "{} 00:00:00",
+            (today - ChronoDuration::days((n as i64).saturating_sub(1))).format("%Y-%m-%d")
+        );
+        let mut fail_groups: HashMap<String, (String, usize, String, String)> = HashMap::new();
+        if let Ok(failed_items) = self.list_failed_broadcast_items(&since_ts, 40) {
+            for it in failed_items {
+                let clean_title = strip_broadcast_round_prefix(&it.target_label).trim();
+                if clean_title.is_empty() {
+                    continue;
+                }
+                // 忽略纯网络超时或限流，聚焦明确群组权限/禁言/封禁/无效类持续失败
+                let note_low = it.note.to_lowercase();
+                let transient = note_low.contains("超时")
+                    || note_low.contains("timeout")
+                    || note_low.contains("flood");
+                if transient {
+                    continue;
+                }
+                let norm_key = clean_title.to_lowercase();
+                let slot = fail_groups.entry(norm_key).or_insert((
+                    clean_title.to_string(),
+                    0,
+                    String::new(),
+                    String::new(),
+                ));
+                slot.1 += 1;
+                if it.updated_at >= slot.3 {
+                    slot.0 = clean_title.to_string();
+                    slot.2 = it.note.clone();
+                    slot.3 = it.updated_at.clone();
+                }
+            }
+        }
+
+        let mut dead_groups: Vec<DeadGroupDiagnostic> = fail_groups
+            .into_iter()
+            .filter(|(_, (_, cnt, _, _))| *cnt >= 2)
+            .map(|(norm_key, (title, fail_count, last_error, last_failed_at))| {
+                let (group_id, in_presets) = preset_title_to_id
+                    .get(&norm_key)
+                    .map(|(gid, c)| (Some(*gid), *c))
+                    .unwrap_or((None, 0));
+                DeadGroupDiagnostic {
+                    group_id,
+                    group_title: title,
+                    fail_count,
+                    last_error,
+                    last_failed_at,
+                    in_presets,
+                }
+            })
+            .collect();
+        dead_groups.sort_by(|a, b| b.fail_count.cmp(&a.fail_count));
+        dead_groups.truncate(20);
+
+        Ok(DashboardAnalytics {
+            daily_stats,
+            account_stats,
+            op_breakdown,
+            tag_health,
+            today_direct_by_account: today_direct,
+            dead_groups,
+        })
+    }
+}
+
+/// 首页深度运营分析汇总结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardAnalytics {
+    pub daily_stats: Vec<DailyStatPoint>,
+    pub account_stats: Vec<AccountStatRow>,
+    pub op_breakdown: Vec<OpBreakdownRow>,
+    pub tag_health: Vec<TagHealthRow>,
+    pub today_direct_by_account: HashMap<String, usize>,
+    pub dead_groups: Vec<DeadGroupDiagnostic>,
+}
+
+/// 剥离群发任务明细中的轮次前缀（例如 `"第1轮 · 某群组"` → `"某群组"`），确保跨轮次死群归并与预设名精确匹配。
+pub fn strip_broadcast_round_prefix(label: &str) -> &str {
+    let trimmed = label.trim();
+    if let Some(rest) = trimmed.strip_prefix('第') {
+        if let Some(idx) = rest.find("轮 · ") {
+            let digits = &rest[..idx];
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                return rest[idx + "轮 · ".len()..].trim();
+            }
+        }
+    }
+    trimmed
+}
+
+fn classify_op_category(op: &str) -> &'static str {
+    if op.contains("群发") {
+        "批量群发"
+    } else if op.contains("自动回复") {
+        "私聊自动回复"
+    } else if op.contains("单发") || op.contains("私发") || op.contains("关键词") || op.contains("在线回复") || op.contains("在线发附件") {
+        "私信触达"
+    } else if op.contains("加群") || op.contains("退群") || op.contains("静音") {
+        "加群/退群"
+    } else if op.contains("养号") {
+        "自动养号"
+    } else {
+        "检测与资料"
+    }
+}
+
+/// 安全读取 ZIP 条目真实解压字节流：通过 `Read::take(max_bytes + 1)` 强限制解压输出，
+/// 防止攻击者伪造 ZIP 文件头中的 `uncompressed_size` 实施 ZIP Bomb 内存耗尽攻击。
+pub fn read_zip_entry_limited<R: Read>(
+    reader: R,
+    max_bytes: u64,
+    label: &str,
+) -> AppResult<Vec<u8>> {
+    let mut buf = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| AppError::bad_request(format!("读取压缩包条目失败 ({label}): {e}")))?;
+    if (buf.len() as u64) > max_bytes {
+        let mb = (max_bytes / (1024 * 1024)).max(1);
+        return Err(AppError::bad_request(format!(
+            "压缩包条目 {label} 实际解压体积超过安全上限（{mb} MB），已拒绝处理"
+        )));
+    }
+    Ok(buf)
+}
+
+/// 将操作审计日志格式化为带 UTF-8 BOM 的 Excel 兼容 CSV（包含 RBAC 操作人列）。
+pub fn format_logs_as_csv(logs: &[LogEntry]) -> String {
+    let mut out = String::from("\u{feff}时间,账号,操作类型,操作人,状态,详细结果\n");
+    for l in logs {
+        out.push_str(&format!(
+            "{},{},{},{},{},{}\n",
+            csv_escape(&l.time),
+            csv_escape(&l.phone),
+            csv_escape(&l.op),
+            csv_escape(&l.operator),
+            csv_escape(&l.state),
+            csv_escape(&l.note)
+        ));
+    }
+    out
+}
+
+pub fn format_dedup_as_csv(entries: &[DedupEntry]) -> String {
+    let mut out = String::from("\u{feff}用户ID,状态,发送账号ID,更新时间\n");
+    for e in entries {
+        out.push_str(&format!(
+            "{},{},{},{}\n",
+            e.user_id,
+            csv_escape(&e.status),
+            e.sender_id,
+            csv_escape(&e.updated)
+        ));
+    }
+    out
+}
+
+/// CSV 单元格转义与 Excel 公式注入防护：
+/// - 阻断以 `=`、`@`、`\t`、`\r` 开头的值，以及非纯数字/手机号格式的 `+`/`-` 开头表达式（前置单引号 `'`）；
+/// - 对包含逗号、引号或换行的单元格执行标准 RFC 4180 双引号包裹。
+fn csv_escape(s: &str) -> String {
+    let trimmed_start = s.trim_start_matches(' ');
+    let needs_formula_guard = if let Some(first) = trimmed_start.chars().next() {
+        match first {
+            '=' | '@' | '\t' | '\r' => true,
+            '+' | '-' => {
+                let tail = &trimmed_start[first.len_utf8()..];
+                // 放行单独占位符 "-" 以及纯手机号/数字 ID（如 "+8613800138000" / "-10012345"），拦截 "+cmd|..." / "+1+1" 等公式
+                !(tail.is_empty() || tail.bytes().all(|b| b.is_ascii_digit()))
+            }
+            _ => false,
+        }
+    } else {
+        false
+    };
+
+    let guarded;
+    let effective = if needs_formula_guard {
+        guarded = format!("'{s}");
+        guarded.as_str()
+    } else {
+        s
+    };
+
+    if effective.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", effective.replace('"', "\"\""))
+    } else {
+        effective.to_string()
+    }
+}
+
+fn dir_size_and_count(dir: &Path) -> (usize, u64) {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    files += 1;
+                    bytes = bytes.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    (files, bytes)
+}
+
+pub fn compute_storage_usage(
+    media_cache_dir: &Path,
+    uploads_dir: &Path,
+    db_path: &Path,
+    dedup_db_path: &Path,
+    logs_path: &Path,
+    override_db_bytes: Option<u64>,
+) -> StorageUsageStats {
+    let (media_cache_files, media_cache_bytes) = dir_size_and_count(media_cache_dir);
+    let (uploads_files, uploads_bytes) = dir_size_and_count(uploads_dir);
+    let file_sz = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let db_bytes = override_db_bytes
+        .unwrap_or_else(|| file_sz(db_path) + file_sz(dedup_db_path) + file_sz(logs_path));
+    StorageUsageStats {
+        media_cache_files,
+        media_cache_bytes,
+        uploads_files,
+        uploads_bytes,
+        db_bytes,
+        total_bytes: media_cache_bytes + uploads_bytes + db_bytes,
+    }
+}
+
+/// 按过期天数与容量上限清理媒体缓存（LRU 按修改时间淘汰）及过期上传文件（兼容旧调用签名与单测，生产路径均调用带白名单的 `clean_cache_dirs_with_protected`）。
+#[allow(dead_code)]
+pub fn clean_cache_dirs(
+    media_cache_dir: &Path,
+    uploads_dir: &Path,
+    max_mb: u64,
+    max_days: u64,
+    clean_all_media: bool,
+    clean_stale_uploads_days: Option<u64>,
+) -> (usize, u64) {
+    clean_cache_dirs_with_protected(
+        media_cache_dir,
+        uploads_dir,
+        max_mb,
+        max_days,
+        clean_all_media,
+        clean_stale_uploads_days,
+        None,
+    )
+}
+
+/// 按过期天数与容量上限清理媒体缓存，并在清理 `uploads_dir` 时自动保护仍在引用的活跃素材文件。
+///
+/// 返回 `(已移除文件数, 释放总字节数)`。
+pub fn clean_cache_dirs_with_protected(
+    media_cache_dir: &Path,
+    uploads_dir: &Path,
+    max_mb: u64,
+    max_days: u64,
+    clean_all_media: bool,
+    clean_stale_uploads_days: Option<u64>,
+    protected_uploads: Option<&HashSet<PathBuf>>,
+) -> (usize, u64) {
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    let now = SystemTime::now();
+
+    if media_cache_dir.is_dir() {
+        let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(media_cache_dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if let Ok(meta) = e.metadata() {
+                    if meta.is_file() {
+                        let mtime = meta.modified().unwrap_or(now);
+                        entries.push((p, meta.len(), mtime));
+                    }
+                }
+            }
+        }
+
+        if clean_all_media {
+            for (p, sz, _) in entries {
+                if std::fs::remove_file(&p).is_ok() {
+                    removed += 1;
+                    freed = freed.saturating_add(sz);
+                }
+            }
+        } else {
+            let max_age = Duration::from_secs(max_days.max(1) * 86400);
+            let mut kept = Vec::new();
+            let mut kept_bytes = 0u64;
+            for (p, sz, mtime) in entries {
+                let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
+                if age > max_age {
+                    if std::fs::remove_file(&p).is_ok() {
+                        removed += 1;
+                        freed = freed.saturating_add(sz);
+                    }
+                } else {
+                    kept_bytes = kept_bytes.saturating_add(sz);
+                    kept.push((p, sz, mtime));
+                }
+            }
+            let cap_bytes = max_mb.max(10) * 1024 * 1024;
+            if kept_bytes > cap_bytes {
+                kept.sort_by_key(|(_, _, mt)| *mt);
+                for (p, sz, _) in kept {
+                    if kept_bytes <= cap_bytes {
+                        break;
+                    }
+                    if std::fs::remove_file(&p).is_ok() {
+                        removed += 1;
+                        freed = freed.saturating_add(sz);
+                        kept_bytes = kept_bytes.saturating_sub(sz);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(days) = clean_stale_uploads_days {
+        if uploads_dir.is_dir() {
+            let max_age = Duration::from_secs(days * 86400);
+            if let Ok(rd) = std::fs::read_dir(uploads_dir) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if let Ok(meta) = e.metadata() {
+                        if meta.is_file() {
+                            // 若该上传文件仍被自动回复规则、定时计划或未结束任务引用，则跳过删除防止任务报错
+                            if let Some(prot) = protected_uploads {
+                                let is_protected = prot.contains(&p)
+                                    || std::fs::canonicalize(&p)
+                                        .map(|c| prot.contains(&c))
+                                        .unwrap_or(false);
+                                if is_protected {
+                                    continue;
+                                }
+                            }
+                            let mtime = meta.modified().unwrap_or(now);
+                            let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
+                            if days == 0 || age > max_age {
+                                let sz = meta.len();
+                                if std::fs::remove_file(&p).is_ok() {
+                                    removed += 1;
+                                    freed = freed.saturating_add(sz);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (removed, freed)
+}
+
+/// Create a consistent SQLite + logs backup ZIP in memory.
+pub fn build_backup_zip(
+    db_path: &Path,
+    dedup_db_path: &Path,
+    logs_path: &Path,
+) -> AppResult<Vec<u8>> {
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zip_writer = zip::ZipWriter::new(&mut cursor);
+        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+        let files: [(&str, &Path); 3] = [
+            ("panel.sqlite3", db_path),
+            ("detection_sent.sqlite3", dedup_db_path),
+            ("tasks.jsonl", logs_path),
+        ];
+        for (name, path) in files {
+            if let Ok(bytes) = std::fs::read(path) {
+                zip_writer
+                    .start_file(name, opts)
+                    .map_err(|e| AppError::internal(format!("打包备份失败: {e}")))?;
+                zip_writer.write_all(&bytes)?;
+            }
+        }
+        zip_writer
+            .finish()
+            .map_err(|e| AppError::internal(format!("完成备份 ZIP 失败: {e}")))?;
+    }
+    Ok(cursor.into_inner())
+}
+
+pub fn now_str() -> String {
+    Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}

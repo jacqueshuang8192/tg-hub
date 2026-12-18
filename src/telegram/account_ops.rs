@@ -1,0 +1,1445 @@
+//! 账号协议操作模块（登录检测、SpamBot 双向识别、资料/头像更新、手机号交互登录、活跃设备与 2FA）。
+//!
+//! - [`PhoneLoginManager`] 维护多步交互式登录会话状态，支持验证码、二步密码与超时自动清理；
+//! - 内置方形头像自动居中裁剪压缩（JPEG）与 `@SpamBot` 回复智能分类。
+
+use std::collections::{HashMap, HashSet};
+use std::io::Cursor;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Local};
+use grammers_client::SignInError;
+use grammers_client::client::{LoginToken, PasswordToken};
+use grammers_client::message::InputMessage;
+use grammers_client::peer::Peer;
+use grammers_tl_types as tl;
+use hmac::Hmac;
+use image::{ImageFormat, ImageReader, Limits, Rgb, RgbImage};
+use num_bigint::BigUint;
+use rand::Rng;
+use regex::Regex;
+use sha2::{Digest, Sha256, Sha512};
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{AppError, AppResult, safe_invocation_error};
+use crate::models::{
+    AccountConnection, AccountRecord, ActiveDeviceInfo, AppSettings, ProfilePlan, ProxyConfig,
+    TwoFaStatus, UsernameRule,
+};
+use crate::storage::now_str;
+use crate::telegram::client::ManagedClient;
+use crate::telegram::session::save_as_telethon_files;
+
+#[derive(Debug, Clone)]
+pub struct AccountCheckResult {
+    pub valid: bool,
+    pub status: String,
+    pub name: String,
+    pub username: String,
+    pub phone: String,
+    pub about: Option<String>,
+    pub note: String,
+}
+
+/// 区分真正的账号登录失效（需重导协议号）与临时网络/代理超时（避免代理抖动把健康账号误标为「登录失效」）。
+pub fn classify_auth_check_error(err_msg: &str) -> &'static str {
+    let lower = err_msg.to_lowercase();
+    if err_msg.contains("失效")
+        || err_msg.contains("注销")
+        || err_msg.contains("停用")
+        || err_msg.contains("封禁")
+        || err_msg.contains("未登录")
+        || lower.contains("auth_key")
+        || lower.contains("session_revoked")
+        || lower.contains("user_deactivated")
+    {
+        "登录失效"
+    } else if err_msg.contains("超时") || lower.contains("timeout") {
+        "连接超时"
+    } else {
+        "连接失败"
+    }
+}
+
+pub async fn check_account_login(
+    account: &AccountRecord,
+    settings: &AppSettings,
+) -> AccountCheckResult {
+    let managed = match ManagedClient::connect_account(account, settings).await {
+        Ok(c) => c,
+        Err(e) => {
+            return AccountCheckResult {
+                valid: false,
+                status: "连接失败".into(),
+                name: account.name.clone(),
+                username: account.username.clone(),
+                phone: account.phone.clone(),
+                about: account.about.clone(),
+                note: e.to_string(),
+            };
+        }
+    };
+
+    if let Err(e) = managed.ensure_authorized().await {
+        let msg = e.to_string();
+        return AccountCheckResult {
+            valid: false,
+            status: classify_auth_check_error(&msg).into(),
+            name: account.name.clone(),
+            username: account.username.clone(),
+            phone: account.phone.clone(),
+            about: account.about.clone(),
+            note: msg,
+        };
+    }
+
+    let me = match tokio::time::timeout(Duration::from_secs(20), managed.client.get_me()).await {
+        Ok(Ok(u)) => u,
+        Ok(Err(e)) => {
+            return AccountCheckResult {
+                valid: false,
+                status: "检测失败".into(),
+                name: account.name.clone(),
+                username: account.username.clone(),
+                phone: account.phone.clone(),
+                about: account.about.clone(),
+                note: safe_invocation_error(&e),
+            };
+        }
+        Err(_) => {
+            return AccountCheckResult {
+                valid: false,
+                status: "连接超时".into(),
+                name: account.name.clone(),
+                username: account.username.clone(),
+                phone: account.phone.clone(),
+                about: account.about.clone(),
+                note: "读取账号资料超时".into(),
+            };
+        }
+    };
+
+    let full_about = match tokio::time::timeout(
+        Duration::from_secs(15),
+        managed.client.invoke(&tl::functions::users::GetFullUser {
+            id: tl::enums::InputUser::UserSelf,
+        }),
+    )
+    .await
+    {
+        Ok(Ok(tl::enums::users::UserFull::Full(full))) => {
+            let tl::enums::UserFull::Full(uf) = full.full_user;
+            Some(uf.about.unwrap_or_default())
+        }
+        _ => account.about.clone(),
+    };
+
+    let name = me.full_name();
+    let username = me.username().unwrap_or_default().to_string();
+    let phone = me
+        .phone()
+        .map(|p| {
+            if p.starts_with('+') {
+                p.to_string()
+            } else {
+                format!("+{p}")
+            }
+        })
+        .unwrap_or_else(|| account.phone.clone());
+
+    AccountCheckResult {
+        valid: true,
+        status: "可用".into(),
+        name,
+        username,
+        phone,
+        about: full_about,
+        note: "登录有效，资料已读取".into(),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RestrictionCheckResult {
+    pub status: String,
+    pub note: String,
+    pub raw: String,
+    pub checked_at: String,
+}
+
+/// Query official @SpamBot with `/start` and classify the reply (never probes strangers).
+pub async fn check_account_restriction(
+    account: &AccountRecord,
+    settings: &AppSettings,
+    cancel: &CancellationToken,
+) -> RestrictionCheckResult {
+    let checked_at = now_str();
+    if cancel.is_cancelled() {
+        return RestrictionCheckResult {
+            status: "已停止".into(),
+            note: "未执行检测。".into(),
+            raw: String::new(),
+            checked_at,
+        };
+    }
+
+    let managed = match ManagedClient::connect_account(account, settings).await {
+        Ok(c) => c,
+        Err(e) => {
+            return RestrictionCheckResult {
+                status: "检测失败".into(),
+                note: e.to_string(),
+                raw: String::new(),
+                checked_at,
+            };
+        }
+    };
+
+    if let Err(e) = managed.ensure_authorized().await {
+        let msg = e.to_string();
+        let st = match classify_auth_check_error(&msg) {
+            "登录失效" => "登录失效",
+            _ => "检测失败",
+        };
+        return RestrictionCheckResult {
+            status: st.into(),
+            note: msg,
+            raw: String::new(),
+            checked_at,
+        };
+    }
+
+    let bot_peer = match tokio::time::timeout(
+        Duration::from_secs(20),
+        managed.client.resolve_username("SpamBot"),
+    )
+    .await
+    {
+        Ok(Ok(Some(Peer::User(u))))
+            if u.is_bot()
+                && u.username()
+                    .map(|s| s.eq_ignore_ascii_case("spambot"))
+                    .unwrap_or(false) =>
+        {
+            match u.to_ref().await {
+                Ok(Some(r)) => r,
+                _ => {
+                    return RestrictionCheckResult {
+                        status: "检测失败".into(),
+                        note: "无法确认 @SpamBot 身份，未发送查询。".into(),
+                        raw: String::new(),
+                        checked_at,
+                    };
+                }
+            }
+        }
+        Ok(Ok(_)) => {
+            return RestrictionCheckResult {
+                status: "检测失败".into(),
+                note: "无法确认 @SpamBot 身份，未发送查询。".into(),
+                raw: String::new(),
+                checked_at,
+            };
+        }
+        Ok(Err(e)) => {
+            return RestrictionCheckResult {
+                status: "检测失败".into(),
+                note: safe_invocation_error(&e),
+                raw: String::new(),
+                checked_at,
+            };
+        }
+        Err(_) => {
+            return RestrictionCheckResult {
+                status: "检测失败".into(),
+                note: "解析 @SpamBot 超时，未发送查询。".into(),
+                raw: String::new(),
+                checked_at,
+            };
+        }
+    };
+
+    if cancel.is_cancelled() {
+        return RestrictionCheckResult {
+            status: "已停止".into(),
+            note: "未发送查询。".into(),
+            raw: String::new(),
+            checked_at,
+        };
+    }
+
+    let sent = match tokio::time::timeout(
+        Duration::from_secs(20),
+        managed
+            .client
+            .send_message(bot_peer, InputMessage::new().text("/start")),
+    )
+    .await
+    {
+        Ok(Ok(m)) => m,
+        Ok(Err(e)) => {
+            let note = match &e {
+                grammers_mtsender::InvocationError::Rpc(rpc)
+                    if rpc.name == "YOU_BLOCKED_USER" =>
+                {
+                    "请先在 Telegram 中解除对 @SpamBot 的屏蔽，再重试。".to_string()
+                }
+                _ => safe_invocation_error(&e),
+            };
+            return RestrictionCheckResult {
+                status: "检测失败".into(),
+                note,
+                raw: String::new(),
+                checked_at,
+            };
+        }
+        Err(_) => {
+            return RestrictionCheckResult {
+                status: "检测失败".into(),
+                note: "发送查询超时，可能已发出，未完成读取回复。".into(),
+                raw: String::new(),
+                checked_at,
+            };
+        }
+    };
+
+    let sent_id = sent.id();
+    let start = Instant::now();
+    let max_wait = Duration::from_secs(15);
+    let mut replies: Vec<(i32, String)> = Vec::new();
+    let mut last_new: Option<Instant> = None;
+
+    while start.elapsed() < max_wait {
+        if cancel.is_cancelled() {
+            return RestrictionCheckResult {
+                status: "已停止".into(),
+                note: "查询可能已发出，未完成读取回复。".into(),
+                raw: String::new(),
+                checked_at,
+            };
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                return RestrictionCheckResult {
+                    status: "已停止".into(),
+                    note: "查询可能已发出，未完成读取回复。".into(),
+                    raw: String::new(),
+                    checked_at,
+                };
+            }
+            _ = tokio::time::sleep(Duration::from_millis(900)) => {}
+        }
+
+        let mut iter = managed.client.iter_messages(bot_peer).limit(8);
+        let mut found_new = false;
+        while let Ok(Some(msg)) = iter.next().await {
+            if msg.id() <= sent_id {
+                break;
+            }
+            if !msg.outgoing() {
+                let txt = msg.text().trim().to_string();
+                if !txt.is_empty() && !replies.iter().any(|(id, _)| *id == msg.id()) {
+                    replies.push((msg.id(), txt));
+                    found_new = true;
+                }
+            }
+        }
+        if found_new {
+            last_new = Some(Instant::now());
+        } else if let Some(t) = last_new {
+            if t.elapsed() >= Duration::from_millis(1400) {
+                break;
+            }
+        }
+    }
+
+    if replies.is_empty() {
+        return RestrictionCheckResult {
+            status: "检测失败".into(),
+            note: "@SpamBot 未在等待时间内回复，请稍后重试。".into(),
+            raw: String::new(),
+            checked_at,
+        };
+    }
+
+    replies.sort_by_key(|(id, _)| *id);
+    let raw = replies
+        .into_iter()
+        .map(|(_, t)| t)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let (status, note) = classify_spambot_reply(&raw);
+
+    RestrictionCheckResult {
+        status,
+        note,
+        raw,
+        checked_at,
+    }
+}
+
+pub fn classify_spambot_reply(raw: &str) -> (String, String) {
+    let norm = raw.replace('’', "'").to_lowercase();
+    let free_markers = [
+        "good news, no limits are currently applied",
+        "your account is free as a bird",
+        "no limits are currently applied to your account",
+        "好消息",
+        "目前没有任何限制",
+        "自由",
+    ];
+    if free_markers.iter().any(|m| norm.contains(m)) {
+        return (
+            "正常".into(),
+            "@SpamBot 反馈当前无账号限制（不保证所有私聊均可送达）".into(),
+        );
+    }
+
+    let perm_markers = [
+        "permanently limited",
+        "account is limited indefinitely",
+        "永久限制",
+        "无限期限制",
+    ];
+    if perm_markers.iter().any(|m| norm.contains(m)) {
+        return ("永久受限".into(), "账号被 @SpamBot 标记为永久/无限期限制".into());
+    }
+
+    let limited_markers = [
+        "while the account is limited",
+        "can't send messages to non-contacts",
+        "can only send messages to mutual contacts",
+        "limited until",
+        "released on",
+        "automatically removed on",
+        "unfortunately",
+        "some actions can trigger",
+        "账号目前受到限制",
+        "只能给双向联系人",
+        "无法向陌生人",
+        "限制将于",
+    ];
+    if limited_markers.iter().any(|m| norm.contains(m)) {
+        return (
+            "双向受限".into(),
+            "账号存在双向/陌生人私聊限制，请双击查看 @SpamBot 原文".into(),
+        );
+    }
+
+    (
+        "待核实".into(),
+        "已收到 @SpamBot 回复，但未匹配已知模板，请查看回复原文".into(),
+    )
+}
+
+// ---------- Avatar Square JPEG Processing ----------
+
+/// 安全校验并解码上传图片（含宽高上限与内存上限，防止超大图解压炸弹耗尽内存）。
+pub fn decode_image_safely(raw_bytes: &[u8]) -> AppResult<(ImageFormat, image::DynamicImage)> {
+    const MAX_DIM: u32 = 8192;
+    const MAX_PIXELS: u64 = 32_000_000;
+
+    let mut reader = ImageReader::new(Cursor::new(raw_bytes))
+        .with_guessed_format()
+        .map_err(|e| AppError::bad_request(format!("无法读取图片格式: {e}")))?;
+    let fmt = reader
+        .format()
+        .ok_or_else(|| AppError::bad_request("无法识别的图片格式（支持 JPG / PNG / WebP / GIF）"))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DIM);
+    limits.max_image_height = Some(MAX_DIM);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|e| AppError::bad_request(format!("图片尺寸异常或超过安全限制（上限 {MAX_DIM}×{MAX_DIM}）: {e}")))?;
+    if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64) > MAX_PIXELS {
+        return Err(AppError::bad_request(format!(
+            "图片尺寸过大或无效（{w}×{h}，上限 3200 万像素）"
+        )));
+    }
+
+    let mut dec_reader = ImageReader::new(Cursor::new(raw_bytes))
+        .with_guessed_format()
+        .map_err(|e| AppError::bad_request(format!("无法读取图片格式: {e}")))?;
+    let mut dec_limits = Limits::default();
+    dec_limits.max_image_width = Some(MAX_DIM);
+    dec_limits.max_image_height = Some(MAX_DIM);
+    dec_limits.max_alloc = Some(128 * 1024 * 1024);
+    dec_reader.limits(dec_limits);
+
+    let img = dec_reader
+        .decode()
+        .map_err(|e| AppError::bad_request(format!("不支持或已损坏的图片: {e}")))?;
+    Ok((fmt, img))
+}
+
+pub fn process_avatar_square_jpeg(raw_bytes: &[u8]) -> AppResult<Vec<u8>> {
+    let (_fmt, img) = decode_image_safely(raw_bytes)?;
+
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return Err(AppError::bad_request("图片尺寸无效"));
+    }
+
+    // Center crop to square
+    let side = w.min(h);
+    let x0 = (w - side) / 2;
+    let y0 = (h - side) / 2;
+
+    // Composite onto white background (matching original RGBA -> white RGB logic)
+    let mut rgb = RgbImage::new(side, side);
+    for y in 0..side {
+        for x in 0..side {
+            let p = rgba.get_pixel(x0 + x, y0 + y).0;
+            let a = p[3] as f32 / 255.0;
+            let r = (p[0] as f32 * a + 255.0 * (1.0 - a)).round() as u8;
+            let g = (p[1] as f32 * a + 255.0 * (1.0 - a)).round() as u8;
+            let b = (p[2] as f32 * a + 255.0 * (1.0 - a)).round() as u8;
+            rgb.put_pixel(x, y, Rgb([r, g, b]));
+        }
+    }
+
+    let dyn_img = image::DynamicImage::ImageRgb8(rgb);
+    let final_img = if side > 800 {
+        dyn_img.resize(800, 800, image::imageops::FilterType::Lanczos3)
+    } else {
+        dyn_img
+    };
+
+    let mut out = Cursor::new(Vec::new());
+    final_img
+        .write_to(&mut out, ImageFormat::Jpeg)
+        .map_err(|e| AppError::internal(format!("编码头像 JPEG 失败: {e}")))?;
+    Ok(out.into_inner())
+}
+
+// ---------- Random Username Generation & Checking ----------
+
+pub fn validate_username_rule(rule: &UsernameRule, count: usize) -> AppResult<()> {
+    static PREFIX_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let prefix = rule.prefix.trim();
+    let re = PREFIX_RE.get_or_init(|| Regex::new(r"^[A-Za-z]+$").expect("valid prefix regex"));
+    if !re.is_match(prefix) {
+        return Err(AppError::bad_request("固定前缀只能填写英文字母，不需要 @。"));
+    }
+    if !(5..=32).contains(&rule.length) {
+        return Err(AppError::bad_request(
+            "用户名总长度必须在 5–32 位之间（包含前缀）。",
+        ));
+    }
+    if rule.length <= prefix.len() {
+        return Err(AppError::bad_request(
+            "前缀后至少保留 1 位随机字符，请增加总长度。",
+        ));
+    }
+    let suffix_len = rule.length - prefix.len();
+    let alphabet_size: u128 = if rule.suffix_mode == "digits" { 10 } else { 36 };
+    let capacity = alphabet_size.saturating_pow(suffix_len as u32);
+    if capacity < count.max(1) as u128 {
+        return Err(AppError::bad_request(
+            "此规则可生成的不同用户名不足，请增加长度。",
+        ));
+    }
+    Ok(())
+}
+
+pub fn generate_unique_username(
+    rule: &UsernameRule,
+    used: &mut HashSet<String>,
+) -> AppResult<String> {
+    let prefix = rule.prefix.trim().to_ascii_lowercase();
+    let suffix_len = rule.length.saturating_sub(prefix.len());
+    let charset: &[u8] = if rule.suffix_mode == "digits" {
+        b"0123456789"
+    } else {
+        b"abcdefghijklmnopqrstuvwxyz0123456789"
+    };
+    let mut rng = rand::rng();
+    for _ in 0..2000 {
+        let mut candidate = String::with_capacity(rule.length);
+        candidate.push_str(&prefix);
+        for _ in 0..suffix_len {
+            let idx = rng.random_range(0..charset.len());
+            candidate.push(charset[idx] as char);
+        }
+        if used.insert(candidate.clone()) {
+            return Ok(candidate);
+        }
+    }
+    Err(AppError::bad_request(
+        "可用的随机组合不足，请增加用户名长度后重试。",
+    ))
+}
+
+/// Check username availability (retrying up to `attempts` newly generated candidates if occupied).
+pub async fn check_username_for_account(
+    account: &AccountRecord,
+    initial_candidate: &str,
+    rule: Option<&UsernameRule>,
+    reserved: &mut HashSet<String>,
+    settings: &AppSettings,
+    cancel: &CancellationToken,
+) -> (bool, String, String) {
+    let managed = match ManagedClient::connect_account(account, settings).await {
+        Ok(c) => c,
+        Err(e) => return (false, initial_candidate.to_string(), e.to_string()),
+    };
+    if let Err(e) = managed.ensure_authorized().await {
+        return (false, initial_candidate.to_string(), e.to_string());
+    }
+
+    let mut candidate = initial_candidate.trim().trim_start_matches('@').to_string();
+    let max_attempts = if rule.is_some() { 5 } else { 1 };
+
+    for attempt in 0..max_attempts {
+        if cancel.is_cancelled() {
+            return (false, candidate, "已停止".into());
+        }
+        if attempt > 0 {
+            if let Some(r) = rule {
+                match generate_unique_username(r, reserved) {
+                    Ok(c) => candidate = c,
+                    Err(e) => return (false, candidate, e.to_string()),
+                }
+            }
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(20),
+            managed.client.invoke(&tl::functions::account::CheckUsername {
+                username: candidate.clone(),
+            }),
+        )
+        .await
+        {
+            Ok(Ok(true)) => return (true, candidate, "可用（检测时）".into()),
+            Ok(Ok(false)) => {
+                if attempt + 1 >= max_attempts {
+                    return (
+                        false,
+                        candidate,
+                        format!("尝试 {max_attempts} 次仍不可用，请修改前缀或增加长度"),
+                    );
+                }
+            }
+            Ok(Err(e)) => {
+                let msg = safe_invocation_error(&e);
+                if matches!(&e, grammers_mtsender::InvocationError::Rpc(rpc) if rpc.name == "USERNAME_OCCUPIED" || rpc.name == "USERNAME_PURCHASE_AVAILABLE")
+                    && attempt + 1 < max_attempts
+                {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return (false, candidate, "已停止".into()),
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                    }
+                }
+                return (false, candidate, msg);
+            }
+            Err(_) => return (false, candidate, "检测用户名超时".into()),
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return (false, candidate, "已停止".into()),
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+    }
+
+    (
+        false,
+        candidate,
+        format!("尝试 {max_attempts} 次仍不可用，请修改前缀或增加长度"),
+    )
+}
+
+/// Apply profile updates per-field with explicit per-field reporting.
+pub async fn apply_profile_plan<F>(
+    account: &AccountRecord,
+    plan: &ProfilePlan,
+    avatar_jpeg: Option<&[u8]>,
+    settings: &AppSettings,
+    cancel: &CancellationToken,
+    mut emit: F,
+) -> (Option<AccountCheckResult>, bool)
+where
+    F: FnMut(&str, &str, &str),
+{
+    let managed = match ManagedClient::connect_account(account, settings).await {
+        Ok(c) => c,
+        Err(e) => {
+            emit("连接", "失败", &e.to_string());
+            return (None, false);
+        }
+    };
+    if let Err(e) = managed.ensure_authorized().await {
+        emit("登录", "失败", &e.to_string());
+        return (None, false);
+    }
+
+    let mut any_failed = false;
+
+    // 1. Pre-check target username if requested (before modifying any field)
+    let target_username = plan
+        .usernames
+        .get(&account.id)
+        .map(|s| s.trim().trim_start_matches('@').to_string())
+        .filter(|s| !s.is_empty());
+
+    if let Some(ref uname) = target_username {
+        if cancel.is_cancelled() {
+            emit("用户名检测", "已停止", "已停止");
+            return (None, false);
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(20),
+            managed.client.invoke(&tl::functions::account::CheckUsername {
+                username: uname.clone(),
+            }),
+        )
+        .await
+        {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => {
+                emit(
+                    "用户名检测",
+                    "失败",
+                    "用户名已不可用，请重新生成并检测；本账号未修改",
+                );
+                return (None, true);
+            }
+            Ok(Err(e)) => {
+                emit(
+                    "用户名检测",
+                    "失败",
+                    &format!("{}；本账号未修改", safe_invocation_error(&e)),
+                );
+                return (None, true);
+            }
+            Err(_) => {
+                emit("用户名检测", "失败", "用户名检测超时；本账号未修改");
+                return (None, true);
+            }
+        }
+    }
+
+    // 2. Update first_name / last_name
+    if let Some(ref first_name) = plan.first_name {
+        if cancel.is_cancelled() {
+            emit("姓名", "已停止", "已停止；已完成的修改仍然生效");
+            return (None, any_failed);
+        }
+        emit("姓名", "执行中", "正在修改；如意外中断请先核实结果");
+        match tokio::time::timeout(
+            Duration::from_secs(20),
+            managed.client.invoke(&tl::functions::account::UpdateProfile {
+                first_name: Some(first_name.clone()),
+                last_name: Some(plan.last_name.clone()),
+                about: None,
+            }),
+        )
+        .await
+        {
+            Ok(Ok(_)) => emit("姓名", "成功", "已修改"),
+            Ok(Err(e)) => {
+                any_failed = true;
+                emit("姓名", "失败", &safe_invocation_error(&e));
+            }
+            Err(_) => {
+                any_failed = true;
+                emit("姓名", "结果未知", "请求超时；结果待核实，请检测后再重试");
+            }
+        }
+    }
+
+    // 3. Update bio / about
+    if let Some(ref about) = plan.about {
+        if cancel.is_cancelled() {
+            emit("简介", "已停止", "已停止；已完成的修改仍然生效");
+            return (None, any_failed);
+        }
+        emit("简介", "执行中", "正在修改；如意外中断请先核实结果");
+        match tokio::time::timeout(
+            Duration::from_secs(20),
+            managed.client.invoke(&tl::functions::account::UpdateProfile {
+                first_name: None,
+                last_name: None,
+                about: Some(about.clone()),
+            }),
+        )
+        .await
+        {
+            Ok(Ok(_)) => emit("简介", "成功", "已修改"),
+            Ok(Err(e)) => {
+                any_failed = true;
+                emit("简介", "失败", &safe_invocation_error(&e));
+            }
+            Err(_) => {
+                any_failed = true;
+                emit("简介", "结果未知", "请求超时；结果待核实，请检测后再重试");
+            }
+        }
+    }
+
+    // 4. Update avatar
+    if let Some(jpeg) = avatar_jpeg {
+        if cancel.is_cancelled() {
+            emit("头像", "已停止", "已停止；已完成的修改仍然生效");
+            return (None, any_failed);
+        }
+        emit("头像", "执行中", "正在上传头像");
+        let mut cursor = Cursor::new(jpeg);
+        match tokio::time::timeout(
+            Duration::from_secs(30),
+            managed
+                .client
+                .upload_stream(&mut cursor, jpeg.len(), "avatar.jpg".to_string()),
+        )
+        .await
+        {
+            Ok(Ok(uploaded)) => {
+                match tokio::time::timeout(
+                    Duration::from_secs(25),
+                    managed.client.invoke(&tl::functions::photos::UploadProfilePhoto {
+                        fallback: false,
+                        bot: None,
+                        file: Some(uploaded.raw),
+                        video: None,
+                        video_start_ts: None,
+                        video_emoji_markup: None,
+                    }),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => emit("头像", "成功", "已修改"),
+                    Ok(Err(e)) => {
+                        any_failed = true;
+                        emit("头像", "失败", &safe_invocation_error(&e));
+                    }
+                    Err(_) => {
+                        any_failed = true;
+                        emit("头像", "结果未知", "头像提交超时；结果待核实");
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                any_failed = true;
+                emit("头像", "失败", &format!("头像上传失败: {e}"));
+            }
+            Err(_) => {
+                any_failed = true;
+                emit("头像", "失败", "头像上传超时");
+            }
+        }
+    }
+
+    // 5. Update username
+    if let Some(ref uname) = target_username {
+        if cancel.is_cancelled() {
+            emit("用户名", "已停止", "已停止；已完成的修改仍然生效");
+            return (None, any_failed);
+        }
+        emit("用户名", "执行中", "正在修改用户名");
+        match tokio::time::timeout(
+            Duration::from_secs(20),
+            managed.client.invoke(&tl::functions::account::UpdateUsername {
+                username: uname.clone(),
+            }),
+        )
+        .await
+        {
+            Ok(Ok(_)) => emit("用户名", "成功", &format!("已修改为 @{uname}")),
+            Ok(Err(e)) => {
+                any_failed = true;
+                emit("用户名", "失败", &safe_invocation_error(&e));
+            }
+            Err(_) => {
+                any_failed = true;
+                emit("用户名", "结果未知", "用户名修改超时；结果待核实");
+            }
+        }
+    }
+
+    // Read updated profile back
+    let updated = if let Ok(Ok(me)) =
+        tokio::time::timeout(Duration::from_secs(15), managed.client.get_me()).await
+    {
+        let about = match tokio::time::timeout(
+            Duration::from_secs(10),
+            managed.client.invoke(&tl::functions::users::GetFullUser {
+                id: tl::enums::InputUser::UserSelf,
+            }),
+        )
+        .await
+        {
+            Ok(Ok(tl::enums::users::UserFull::Full(full))) => {
+                let tl::enums::UserFull::Full(uf) = full.full_user;
+                Some(uf.about.unwrap_or_default())
+            }
+            _ => plan.about.clone().or_else(|| account.about.clone()),
+        };
+        Some(AccountCheckResult {
+            valid: true,
+            status: "可用".into(),
+            name: me.full_name(),
+            username: me.username().unwrap_or_default().to_string(),
+            phone: account.phone.clone(),
+            about,
+            note: if any_failed { "部分完成".into() } else { "修改成功".into() },
+        })
+    } else {
+        None
+    };
+
+    (updated, any_failed)
+}
+
+// ---------- Interactive Web Phone Login Manager (Phone -> Code -> Optional 2FA) ----------
+
+pub struct PendingLogin {
+    pub managed: ManagedClient,
+    pub phone: String,
+    pub api_id: i32,
+    pub api_hash: String,
+    pub login_token: Option<LoginToken>,
+    pub password_token: Option<PasswordToken>,
+    pub connection: AccountConnection,
+    pub created_at: Instant,
+}
+
+#[derive(Default)]
+pub struct PhoneLoginManager {
+    sessions: Mutex<HashMap<String, Arc<Mutex<PendingLogin>>>>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PhoneLoginStepResult {
+    pub login_id: String,
+    /// "code_sent" | "password_required" | "completed"
+    pub stage: String,
+    pub note: String,
+    pub hint: Option<String>,
+    pub account: Option<AccountRecord>,
+}
+
+impl PhoneLoginManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn start_login(
+        &self,
+        raw_phone: &str,
+        api_id: i32,
+        api_hash: &str,
+        proxy: Option<ProxyConfig>,
+        connection: AccountConnection,
+    ) -> AppResult<PhoneLoginStepResult> {
+        let phone = normalize_phone(raw_phone)?;
+        let trimmed_hash = api_hash.trim();
+        if api_id <= 0
+            || trimmed_hash.len() != 32
+            || !trimmed_hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(AppError::bad_request("请填写有效的 API ID 和 API Hash"));
+        }
+
+        self.cleanup_expired().await;
+        // 限制同时挂起的交互式登录会话上限，防止大量未完成连接泄漏 Socket 与内存
+        if self.sessions.lock().await.len() >= 20 {
+            return Err(AppError::bad_request(
+                "当前进行中的手机号登录会话过多（上限 20 个），请先完成或取消已有登录窗口后再试",
+            ));
+        }
+
+        let managed = ManagedClient::connect_fresh(api_id, trimmed_hash, proxy).await?;
+        let token = tokio::time::timeout(
+            Duration::from_secs(30),
+            managed.client.request_login_code(&phone, trimmed_hash),
+        )
+        .await
+        .map_err(|_| AppError::bad_request("请求验证码超时，请检查网络或代理设置"))?
+        .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+
+        let login_id = uuid::Uuid::new_v4().to_string();
+        let pending = Arc::new(Mutex::new(PendingLogin {
+            managed,
+            phone,
+            api_id,
+            api_hash: trimmed_hash.to_string(),
+            login_token: Some(token),
+            password_token: None,
+            connection,
+            created_at: Instant::now(),
+        }));
+        self.sessions.lock().await.insert(login_id.clone(), pending);
+
+        Ok(PhoneLoginStepResult {
+            login_id,
+            stage: "code_sent".into(),
+            note: "验证码已请求，请查看 Telegram 应用内通知或短信。".into(),
+            hint: None,
+            account: None,
+        })
+    }
+
+    pub async fn submit_secret(
+        &self,
+        login_id: &str,
+        secret: &str,
+        masters_dir: &Path,
+        remark: &str,
+    ) -> AppResult<PhoneLoginStepResult> {
+        let entry = {
+            let map = self.sessions.lock().await;
+            map.get(login_id).cloned()
+        }
+        .ok_or_else(|| AppError::bad_request("登录会话不存在或已过期，请重新请求验证码"))?;
+
+        let mut guard = entry.lock().await;
+        let trimmed = secret.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::bad_request("请输入验证码或两步验证密码"));
+        }
+
+        let user = if let Some(pw_token) = guard.password_token.take() {
+            match tokio::time::timeout(
+                Duration::from_secs(25),
+                guard.managed.client.check_password(pw_token, trimmed.as_bytes()),
+            )
+            .await
+            {
+                Ok(Ok(u)) => u,
+                Ok(Err(SignInError::InvalidPassword(next_tok))) => {
+                    guard.password_token = Some(next_tok);
+                    return Err(AppError::bad_request("两步验证密码不正确，请重新输入。"));
+                }
+                Ok(Err(SignInError::Other(e))) => {
+                    return Err(AppError::bad_request(safe_invocation_error(&e)));
+                }
+                Ok(Err(e)) => return Err(AppError::bad_request(e.to_string())),
+                Err(_) => return Err(AppError::bad_request("验证两步验证密码超时")),
+            }
+        } else if let Some(ref code_tok) = guard.login_token {
+            match tokio::time::timeout(
+                Duration::from_secs(25),
+                guard.managed.client.sign_in(code_tok, trimmed),
+            )
+            .await
+            {
+                Ok(Ok(u)) => u,
+                Ok(Err(SignInError::PasswordRequired(pw_tok))) => {
+                    let hint = pw_tok.hint().map(|s| s.to_string());
+                    // 验证码阶段已完成，立即清空 login_token，防止后续 2FA 超时重试误把两步密码当验证码发出
+                    guard.login_token = None;
+                    guard.password_token = Some(pw_tok);
+                    return Ok(PhoneLoginStepResult {
+                        login_id: login_id.to_string(),
+                        stage: "password_required".into(),
+                        note: "此账号开启了两步验证，请输入密码。".into(),
+                        hint,
+                        account: None,
+                    });
+                }
+                Ok(Err(SignInError::InvalidCode)) => {
+                    return Err(AppError::bad_request("验证码不正确，请重新输入。"));
+                }
+                Ok(Err(SignInError::SignUpRequired)) => {
+                    return Err(AppError::bad_request(
+                        "该手机号未注册；此入口只支持登录已有账号。",
+                    ));
+                }
+                Ok(Err(SignInError::Other(e))) => {
+                    return Err(AppError::bad_request(safe_invocation_error(&e)));
+                }
+                Ok(Err(e)) => return Err(AppError::bad_request(e.to_string())),
+                Err(_) => return Err(AppError::bad_request("验证登录验证码超时")),
+            }
+        } else {
+            return Err(AppError::bad_request("登录状态已失效，请重新开始"));
+        };
+
+        let logged_phone = user
+            .phone()
+            .map(|p| {
+                if p.starts_with('+') {
+                    p.to_string()
+                } else {
+                    format!("+{p}")
+                }
+            })
+            .unwrap_or_else(|| guard.phone.clone());
+
+        let stem = format!(
+            "master_{}_{}",
+            logged_phone.trim_start_matches('+'),
+            &uuid::Uuid::new_v4().to_string()[..8]
+        );
+        let first = user.first_name().unwrap_or_default().to_string();
+        let last = user.last_name().unwrap_or_default().to_string();
+        let uname = user.username().unwrap_or_default().to_string();
+
+        // 在阻塞线程池中落盘 SQLite .session 与 .json 元数据，避免阻塞 Tokio 异步线程
+        let dir_owned = masters_dir.to_path_buf();
+        let stem_owned = stem.clone();
+        let session_arc = Arc::clone(&guard.managed.session);
+        let api_id_val = guard.api_id;
+        let api_hash_owned = guard.api_hash.clone();
+        let phone_owned = logged_phone.clone();
+        let first_owned = first.clone();
+        let last_owned = last.clone();
+        let uname_owned = uname.clone();
+        let (session_path, json_path, fp) = tokio::task::spawn_blocking(move || {
+            save_as_telethon_files(
+                &dir_owned,
+                &stem_owned,
+                &session_arc,
+                api_id_val,
+                &api_hash_owned,
+                &phone_owned,
+                &first_owned,
+                &last_owned,
+                &uname_owned,
+            )
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("会话落盘线程异常: {e}")))??;
+
+        let now = now_str();
+        let acc = AccountRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            session_path: session_path.to_string_lossy().to_string(),
+            json_path: json_path.to_string_lossy().to_string(),
+            phone: logged_phone,
+            fingerprint: fp,
+            name: user.full_name(),
+            username: uname.to_string(),
+            status: "可用".into(),
+            about: None,
+            restriction_status: String::new(),
+            restriction_checked_at: String::new(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            connection: guard.connection.clone(),
+            remark: if remark.trim().is_empty() {
+                "手动登录主号".into()
+            } else {
+                remark.trim().to_string()
+            },
+            tags: vec!["主号".into()],
+            is_master: true,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+
+        drop(guard);
+        self.sessions.lock().await.remove(login_id);
+
+        Ok(PhoneLoginStepResult {
+            login_id: login_id.to_string(),
+            stage: "completed".into(),
+            note: "登录成功，已保存并加入账号管理".into(),
+            hint: None,
+            account: Some(acc),
+        })
+    }
+
+    pub async fn cancel(&self, login_id: &str) {
+        self.sessions.lock().await.remove(login_id);
+    }
+
+    /// 优雅停机时清空全部挂起的交互式登录连接，避免残留 MTProto Socket。
+    pub async fn clear_all(&self) {
+        self.sessions.lock().await.clear();
+    }
+
+    pub async fn cleanup_expired(&self) {
+        let mut map = self.sessions.lock().await;
+        let mut expired = Vec::new();
+        for (k, v) in map.iter() {
+            if let Ok(g) = v.try_lock() {
+                if g.created_at.elapsed() > Duration::from_secs(600) {
+                    expired.push(k.clone());
+                }
+            }
+        }
+        for k in expired {
+            map.remove(&k);
+        }
+    }
+}
+
+pub fn normalize_phone(raw: &str) -> AppResult<String> {
+    static PHONE_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '\t' | '\n' | '\r' | '(' | ')' | '-'))
+        .collect();
+    let re = PHONE_RE
+        .get_or_init(|| Regex::new(r"^\+[1-9][0-9]{6,14}$").expect("valid phone regex"));
+    if !re.is_match(&cleaned) {
+        return Err(AppError::bad_request(
+            "手机号需包含国家区号，例如 +8613800000000",
+        ));
+    }
+    Ok(cleaned)
+}
+
+// ---------- Active Devices & 2FA Password Management ----------
+
+fn format_ts_local(ts: i32) -> String {
+    DateTime::from_timestamp(ts as i64, 0)
+        .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+pub async fn list_active_devices(
+    account: &AccountRecord,
+    settings: &AppSettings,
+) -> AppResult<Vec<ActiveDeviceInfo>> {
+    let managed = ManagedClient::connect_account(account, settings).await?;
+    managed.ensure_authorized().await?;
+    let res = tokio::time::timeout(
+        Duration::from_secs(20),
+        managed.client.invoke(&tl::functions::account::GetAuthorizations {}),
+    )
+    .await
+    .map_err(|_| AppError::bad_request("读取登录设备超时"))?
+    .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+
+    let tl::enums::account::Authorizations::Authorizations(auths) = res;
+    let out = auths
+        .authorizations
+        .into_iter()
+        .map(|a| {
+            let tl::enums::Authorization::Authorization(d) = a;
+            ActiveDeviceInfo {
+                hash: d.hash.to_string(),
+                current: d.current,
+                official_app: d.official_app,
+                device_model: d.device_model,
+                platform: d.platform,
+                system_version: d.system_version,
+                app_name: d.app_name,
+                app_version: d.app_version,
+                ip: d.ip,
+                country: d.country,
+                region: d.region,
+                date_created: format_ts_local(d.date_created),
+                date_active: format_ts_local(d.date_active),
+            }
+        })
+        .collect();
+    Ok(out)
+}
+
+/// Terminate either one specific device (`Some(hash_str)`) or ALL other devices (`None`).
+pub async fn kick_account_devices(
+    account: &AccountRecord,
+    settings: &AppSettings,
+    hash_str: Option<&str>,
+) -> AppResult<()> {
+    let managed = ManagedClient::connect_account(account, settings).await?;
+    managed.ensure_authorized().await?;
+
+    if let Some(raw) = hash_str.map(str::trim).filter(|s| !s.is_empty()) {
+        let hash: i64 = raw
+            .parse()
+            .map_err(|_| AppError::bad_request("无效的设备 Hash"))?;
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            managed
+                .client
+                .invoke(&tl::functions::account::ResetAuthorization { hash }),
+        )
+        .await
+        .map_err(|_| AppError::bad_request("踢出设备超时"))?
+        .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+    } else {
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            managed
+                .client
+                .invoke(&tl::functions::auth::ResetAuthorizations {}),
+        )
+        .await
+        .map_err(|_| AppError::bad_request("踢出全部其他设备超时"))?
+        .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+    }
+    Ok(())
+}
+
+pub async fn get_twofa_status(
+    account: &AccountRecord,
+    settings: &AppSettings,
+) -> AppResult<TwoFaStatus> {
+    let managed = ManagedClient::connect_account(account, settings).await?;
+    managed.ensure_authorized().await?;
+    let res = tokio::time::timeout(
+        Duration::from_secs(20),
+        managed.client.invoke(&tl::functions::account::GetPassword {}),
+    )
+    .await
+    .map_err(|_| AppError::bad_request("读取两步验证状态超时"))?
+    .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+
+    let tl::enums::account::Password::Password(pw) = res;
+    Ok(TwoFaStatus {
+        has_password: pw.has_password,
+        has_recovery: pw.has_recovery,
+        hint: pw.hint.unwrap_or_default(),
+        email_unconfirmed_pattern: pw.email_unconfirmed_pattern.unwrap_or_default(),
+    })
+}
+
+fn srp_sh(data: &[u8], salt: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(salt);
+    h.update(data);
+    h.update(salt);
+    h.finalize().into()
+}
+
+fn srp_ph2(password: &[u8], salt1: &[u8], salt2: &[u8]) -> [u8; 32] {
+    let ph1 = srp_sh(&srp_sh(password, salt1), salt2);
+    let mut dk = [0u8; 64];
+    let _ = pbkdf2::pbkdf2::<Hmac<Sha512>>(&ph1, salt1, 100_000, &mut dk);
+    srp_sh(&dk, salt2)
+}
+
+fn pad_be_256(bytes: &[u8]) -> Vec<u8> {
+    if bytes.len() >= 256 {
+        return bytes[bytes.len() - 256..].to_vec();
+    }
+    let mut out = vec![0u8; 256 - bytes.len()];
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// Set, change, or clear (when `new_password` is empty) Telegram 2FA cloud password via official SRP.
+pub async fn update_twofa_password(
+    account: &AccountRecord,
+    settings: &AppSettings,
+    current_password: &str,
+    new_password: &str,
+    hint: &str,
+) -> AppResult<()> {
+    let managed = ManagedClient::connect_account(account, settings).await?;
+    managed.ensure_authorized().await?;
+    let res = tokio::time::timeout(
+        Duration::from_secs(20),
+        managed.client.invoke(&tl::functions::account::GetPassword {}),
+    )
+    .await
+    .map_err(|_| AppError::bad_request("读取两步验证参数超时"))?
+    .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+
+    let tl::enums::account::Password::Password(pw) = res;
+
+    // 1. Build current password check proof (在阻塞线程池中执行 100,000 轮 PBKDF2 与 2048 位大数模幂)
+    let check_pw = if pw.has_password {
+        if current_password.is_empty() {
+            return Err(AppError::bad_request("该账号已开启两步验证，请先输入当前密码"));
+        }
+        let Some(tl::enums::PasswordKdfAlgo::Sha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow(
+            cur_algo,
+        )) = pw.current_algo
+        else {
+            return Err(AppError::bad_request("不支持当前账号的密码算法"));
+        };
+        let srp_id = pw
+            .srp_id
+            .ok_or_else(|| AppError::bad_request("缺少 SRP 会话 ID"))?;
+        let srp_b = pw
+            .srp_b
+            .ok_or_else(|| AppError::bad_request("缺少 SRP 参数 B"))?;
+        let cur_pw_bytes = current_password.as_bytes().to_vec();
+        let (m1, g_a) = tokio::task::spawn_blocking(move || {
+            let mut a_rand = vec![0u8; 256];
+            rand::rng().fill(&mut a_rand[..]);
+            grammers_crypto::two_factor_auth::calculate_2fa(
+                &cur_algo.salt1,
+                &cur_algo.salt2,
+                &cur_algo.p,
+                &cur_algo.g,
+                srp_b,
+                a_rand,
+                &cur_pw_bytes,
+            )
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("2FA SRP 校验计算线程异常: {e}")))?;
+        tl::enums::InputCheckPasswordSrp::Srp(tl::types::InputCheckPasswordSrp {
+            srp_id,
+            a: g_a.to_vec(),
+            m1: m1.to_vec(),
+        })
+    } else {
+        tl::enums::InputCheckPasswordSrp::InputCheckPasswordEmpty
+    };
+
+    // 2. Build new password settings (empty new_password clears 2FA; 同样在阻塞线程池执行 PBKDF2 + modpow)
+    let new_settings = if new_password.is_empty() {
+        tl::enums::account::PasswordInputSettings::Settings(
+            tl::types::account::PasswordInputSettings {
+                new_algo: Some(tl::enums::PasswordKdfAlgo::Unknown),
+                new_password_hash: Some(Vec::new()),
+                hint: Some(String::new()),
+                email: None,
+                new_secure_settings: None,
+            },
+        )
+    } else {
+        let tl::enums::PasswordKdfAlgo::Sha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow(
+            mut new_algo,
+        ) = pw.new_algo
+        else {
+            return Err(AppError::bad_request("Telegram 返回了未知的新密码算法"));
+        };
+        let new_pw_bytes = new_password.as_bytes().to_vec();
+        let (updated_algo, new_hash) = tokio::task::spawn_blocking(move || {
+            let mut extra_salt = [0u8; 32];
+            rand::rng().fill(&mut extra_salt);
+            new_algo.salt1.extend_from_slice(&extra_salt);
+
+            let x = srp_ph2(&new_pw_bytes, &new_algo.salt1, &new_algo.salt2);
+            let big_p = BigUint::from_bytes_be(&new_algo.p);
+            let big_g = BigUint::from(new_algo.g as u32);
+            let big_x = BigUint::from_bytes_be(&x);
+            let big_v = big_g.modpow(&big_x, &big_p);
+            let hash = pad_be_256(&big_v.to_bytes_be());
+            (new_algo, hash)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("2FA 新密码派生线程异常: {e}")))?;
+
+        tl::enums::account::PasswordInputSettings::Settings(
+            tl::types::account::PasswordInputSettings {
+                new_algo: Some(
+                    tl::enums::PasswordKdfAlgo::Sha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow(
+                        updated_algo,
+                    ),
+                ),
+                new_password_hash: Some(new_hash),
+                hint: Some(hint.trim().chars().take(64).collect()),
+                email: None,
+                new_secure_settings: None,
+            },
+        )
+    };
+
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        managed
+            .client
+            .invoke(&tl::functions::account::UpdatePasswordSettings {
+                password: check_pw,
+                new_settings,
+            }),
+    )
+    .await
+    .map_err(|_| AppError::bad_request("更新两步验证密码超时"))?
+    .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+
+    Ok(())
+}

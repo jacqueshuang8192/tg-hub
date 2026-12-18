@@ -1,0 +1,294 @@
+//! 全局设置、代理测速、告警通知测试、MySQL 连通检测及 SQLite → MySQL 数据迁移接口。
+
+use axum::Json;
+use axum::extract::{Extension, State};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::api::AppState;
+use crate::auth::AuthPrincipal;
+use crate::error::{AppError, AppResult};
+use crate::models::{AppSettings, ConnectionMode, ProxyConfig, ProxyType};
+use crate::notify::{send_notification, validate_telegram_bot_token, validate_webhook_url};
+use crate::storage::{MysqlTestResult, normalize_mysql_dsn, test_mysql_dsn};
+use crate::telegram::proxy::{
+    ProxyTestResult, global_proxy_from_settings, test_direct_connectivity, test_proxy_connectivity,
+};
+
+/// 按角色对全局设置做脱敏：非 `admin` 角色仅读取业务默认参数，屏蔽全局代理密码、Webhook 地址与告警 Bot Token。
+pub fn redact_settings_for_role(mut settings: AppSettings, role: &str) -> AppSettings {
+    if role != "admin" {
+        settings.proxy_user.clear();
+        settings.proxy_pass.clear();
+        settings.notify_webhook_url.clear();
+        settings.notify_tg_bot_token.clear();
+        settings.notify_tg_chat_id.clear();
+    }
+    settings
+}
+
+/// 读取全局设置（非超级管理员自动脱敏敏感代理账密与告警密钥）。
+pub async fn get_settings(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> AppResult<Json<AppSettings>> {
+    let settings = state.storage.get_settings()?;
+    Ok(Json(redact_settings_for_role(settings, &principal.role)))
+}
+
+pub async fn save_settings(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(settings): Json<AppSettings>,
+) -> AppResult<Json<AppSettings>> {
+    // 保存前统一校验全局代理、Webhook SSRF 安全、Telegram Bot Token 格式及各任务默认参数边界
+    let _ = global_proxy_from_settings(&settings)?;
+    validate_webhook_url(&settings.notify_webhook_url)?;
+    validate_telegram_bot_token(&settings.notify_tg_bot_token)?;
+    if settings.account_interval > 86_400
+        || settings.group_interval > 86_400
+        || !(1..=86_400).contains(&settings.send_interval)
+        || settings.round_interval > 86_400
+    {
+        return Err(AppError::bad_request(
+            "默认执行间隔设置超出允许范围（发送间隔 1–86400 秒，其余 0–86400 秒）",
+        ));
+    }
+    if settings.send_rounds > 10_000 {
+        return Err(AppError::bad_request("默认群发轮数上限为 10000 轮（0 表示无限循环）"));
+    }
+    if settings.media_cache_max_mb > 100_000 || settings.media_cache_max_days > 3650 {
+        return Err(AppError::bad_request("媒体缓存容量/天数上限参数不合理"));
+    }
+    if let Some(mx) = settings.group_interval_max {
+        if mx < settings.group_interval || mx > 86400 {
+            return Err(AppError::bad_request("默认加群随机间隔上限必须不小于下限且不超过 86400 秒"));
+        }
+    }
+    if let Some(mx) = settings.send_interval_max {
+        if mx < settings.send_interval || mx > 86400 {
+            return Err(AppError::bad_request("默认群发随机间隔上限必须不小于下限且不超过 86400 秒"));
+        }
+    }
+    let prev = state.storage.get_settings()?;
+    state.storage.save_settings(&settings)?;
+    // 若全局代理配置发生变化，立即驱逐聊天连接池中所有“跟随全局”的账号，确保新代理即时生效
+    let proxy_changed = prev.proxy_mode != settings.proxy_mode
+        || prev.proxy_type != settings.proxy_type
+        || prev.proxy_host != settings.proxy_host
+        || prev.proxy_port != settings.proxy_port
+        || prev.proxy_user != settings.proxy_user
+        || prev.proxy_pass != settings.proxy_pass;
+    if proxy_changed {
+        if let Ok(accounts) = state.storage.list_accounts() {
+            for acc in accounts {
+                if acc.connection.mode == ConnectionMode::Global {
+                    state.history_pool.evict(&acc.id).await;
+                }
+            }
+        }
+    }
+    state.tasks.append_audit_log(
+        "-",
+        "修改全局设置",
+        "成功",
+        if proxy_changed {
+            "已保存全局设置并同步重置全局代理连接池"
+        } else {
+            "已保存全局系统参数"
+        },
+        &principal.username,
+    );
+    Ok(Json(state.storage.get_settings()?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TestProxyReq {
+    /// "direct" | "proxy" | "global"
+    pub mode: String,
+    #[serde(default)]
+    pub proxy_type: ProxyType,
+    #[serde(default)]
+    pub addr: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+}
+
+pub async fn test_proxy_handler(
+    State(state): State<AppState>,
+    Json(req): Json<TestProxyReq>,
+) -> AppResult<Json<ProxyTestResult>> {
+    match req.mode.as_str() {
+        "direct" => Ok(Json(test_direct_connectivity().await)),
+        "global" => {
+            let settings = state.storage.get_settings()?;
+            match global_proxy_from_settings(&settings)? {
+                Some(cfg) => Ok(Json(test_proxy_connectivity(&cfg).await)),
+                None => Ok(Json(test_direct_connectivity().await)),
+            }
+        }
+        "proxy" => {
+            let cfg = ProxyConfig {
+                proxy_type: req.proxy_type,
+                addr: req.addr.trim().to_string(),
+                port: req.port,
+                username: req.username.trim().to_string(),
+                password: req.password,
+            };
+            Ok(Json(test_proxy_connectivity(&cfg).await))
+        }
+        _ => Err(AppError::bad_request("不支持的连接测速模式")),
+    }
+}
+
+// ---------- Message Templates & Spintax Preview ----------
+
+
+/// 告警渠道测试请求体（Webhook / Telegram Bot）。
+#[derive(Debug, Deserialize)]
+pub struct TestNotifyReq {
+    pub notify_webhook_url: Option<String>,
+    pub notify_tg_bot_token: Option<String>,
+    pub notify_tg_chat_id: Option<String>,
+}
+
+pub async fn test_notification(
+    State(state): State<AppState>,
+    Json(req): Json<TestNotifyReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let mut settings = state.storage.get_settings()?;
+    if let Some(w) = req.notify_webhook_url {
+        settings.notify_webhook_url = w;
+    }
+    if let Some(t) = req.notify_tg_bot_token {
+        settings.notify_tg_bot_token = t;
+    }
+    if let Some(c) = req.notify_tg_chat_id {
+        settings.notify_tg_chat_id = c;
+    }
+    let msg = send_notification(
+        &settings,
+        "test",
+        "告警推送通道测试",
+        "这是一条来自 TG 运营控制台的测试通知，通道配置正常工作。",
+    )
+    .await?;
+    Ok(Json(json!({ "ok": true, "message": msg })))
+}
+
+/// MySQL / MariaDB 连通性测试与一键 SQLite 迁移接口。
+#[derive(Debug, Deserialize)]
+pub struct TestMysqlReq {
+    #[serde(default)]
+    pub dsn: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default = "default_mysql_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub database: String,
+}
+
+fn default_mysql_port() -> u16 {
+    3306
+}
+
+fn build_dsn_from_test_req(req: &TestMysqlReq) -> AppResult<String> {
+    if !req.dsn.trim().is_empty() {
+        return normalize_mysql_dsn(&req.dsn);
+    }
+    let host = req.host.trim();
+    if host.is_empty() {
+        return Err(AppError::bad_request("请填写 MySQL 主机地址或完整连接串"));
+    }
+    let port = if req.port == 0 { 3306 } else { req.port };
+    let user = if req.user.trim().is_empty() {
+        "root"
+    } else {
+        req.user.trim()
+    };
+    let db = req.database.trim().trim_start_matches('/');
+    let host_part = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let base = if db.is_empty() {
+        format!("mysql://{host_part}:{port}")
+    } else {
+        format!("mysql://{host_part}:{port}/{db}")
+    };
+    let mut u = url::Url::parse(&base)
+        .map_err(|e| AppError::bad_request(format!("MySQL 主机或数据库名格式无效: {e}")))?;
+    let _ = u.set_username(user);
+    if !req.password.is_empty() {
+        let _ = u.set_password(Some(&req.password));
+    }
+    Ok(u.to_string())
+}
+
+pub async fn test_mysql_handler(
+    Json(req): Json<TestMysqlReq>,
+) -> AppResult<Json<MysqlTestResult>> {
+    let dsn = build_dsn_from_test_req(&req)?;
+    let res = tokio::task::spawn_blocking(move || test_mysql_dsn(&dsn))
+        .await
+        .map_err(|e| AppError::internal(format!("MySQL 测试线程异常: {e}")))??;
+    Ok(Json(res))
+}
+
+pub async fn migrate_from_sqlite_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> AppResult<Json<serde_json::Value>> {
+    if !state.storage.is_mysql() {
+        return Err(AppError::bad_request(
+            "当前运行在 SQLite 模式下，请先通过 DATABASE_URL 切换到 MySQL 启动后再执行迁移",
+        ));
+    }
+    let storage = state.storage.clone();
+    let db_path = state.config.db_path();
+    let dedup_path = state.config.dedup_db_path();
+    let logs_path = state.config.logs_path();
+
+    let report = tokio::task::spawn_blocking(move || {
+        storage.migrate_from_sqlite(&db_path, &dedup_path, &logs_path)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("SQLite 迁移线程异常: {e}")))??;
+
+    let msg = format!(
+        "迁移完成：账号 {} 条、群缓存 {} 条、模板 {} 条、目标组 {} 条、定时任务 {} 条、自动回复规则 {} 条、团队子账号 {} 个、任务 {} 条（明细 {} 条）、防重记录 {} 条、日志 {} 条",
+        report.accounts,
+        report.joined_groups_caches,
+        report.templates,
+        report.target_presets,
+        report.scheduled_jobs,
+        report.auto_reply_rules,
+        report.panel_users,
+        report.tasks,
+        report.task_items,
+        report.dedup_entries,
+        report.logs
+    );
+    state.tasks.append_audit_log(
+        "-",
+        "SQLite 迁移至 MySQL",
+        "成功",
+        &msg,
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "report": report,
+        "message": msg,
+    })))
+}

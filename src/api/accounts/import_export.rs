@@ -1,0 +1,704 @@
+//! 账号批量导入（`.session` + `.json` / `tdata.zip` / Telethon StringSession）与 ZIP 导出接口。
+
+use std::collections::{HashMap, HashSet};
+use std::io::{Cursor, Write};
+
+use axum::Json;
+use axum::extract::{Extension, Multipart, State};
+use axum::http::header;
+use axum::response::IntoResponse;
+use serde::{Deserialize, Serialize};
+use zip::write::SimpleFileOptions;
+
+use crate::api::AppState;
+use crate::auth::AuthPrincipal;
+use crate::error::{AppError, AppResult};
+use crate::models::{AccountConnection, AccountRecord, ConnectionMode};
+use crate::storage::{now_str, read_zip_entry_limited};
+use crate::telegram::proxy::validate_proxy;
+use crate::telegram::session::{
+    parse_tdata_zip, parse_telethon_string_session, read_account_metadata, read_telethon_session,
+    save_raw_telethon_files, session_fingerprint,
+};
+
+use super::{TDESKTOP_FALLBACK_API_HASH, TDESKTOP_FALLBACK_API_ID};
+
+/// 账号导入汇总结果（新增数、跳过数、错误明细及新增账号列表）。
+#[derive(Debug, Serialize)]
+pub struct ImportSummary {
+    pub added: usize,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+    pub accounts: Vec<AccountRecord>,
+}
+
+/// Multipart 批量导入 `.session` + `.json` 文件对或 `.zip`（含 `tdata`）压缩包。
+///
+/// 先在异步任务中读取上传流，随后将 ZIP 解压、Telethon/tdata 解析与磁盘落盘全部卸载至 `spawn_blocking` 线程池，并记录 RBAC 审计日志。
+pub async fn import_accounts(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    mut multipart: Multipart,
+) -> AppResult<Json<ImportSummary>> {
+    let mut remark = String::new();
+    let mut tdata_passcode = String::new();
+    let mut connection = AccountConnection::default();
+    let mut raw_uploads: Vec<(String, Vec<u8>)> = Vec::new();
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::bad_request(format!("上传解析失败: {e}")))?
+    {
+        let name = field.name().unwrap_or("").to_string();
+        if name == "remark" {
+            if let Ok(txt) = field.text().await {
+                remark = txt.trim().chars().take(100).collect();
+            }
+            continue;
+        }
+        if name == "passcode" {
+            if let Ok(txt) = field.text().await {
+                tdata_passcode = txt;
+            }
+            continue;
+        }
+        if name == "connection" {
+            if let Ok(txt) = field.text().await {
+                if let Ok(parsed) = serde_json::from_str::<AccountConnection>(&txt) {
+                    connection = parsed;
+                }
+            }
+            continue;
+        }
+        let filename = field
+            .file_name()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        if filename.is_empty() {
+            continue;
+        }
+        let base_name = std::path::Path::new(&filename)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&filename)
+            .to_string();
+        let data = field
+            .bytes()
+            .await
+            .map_err(|e| AppError::bad_request(format!("读取上传文件失败 ({base_name}): {e}")))?;
+        raw_uploads.push((base_name, data.to_vec()));
+    }
+
+    if connection.mode == ConnectionMode::Proxy {
+        validate_proxy(&crate::models::ProxyConfig {
+            proxy_type: connection.proxy_type,
+            addr: connection.addr.clone(),
+            port: connection.port,
+            username: connection.username.clone(),
+            password: connection.password.clone(),
+        })?;
+    }
+
+    let sessions_dir = state.config.sessions_dir();
+    let storage = state.storage.clone();
+    let tasks = state.tasks.clone();
+
+    let summary = tokio::task::spawn_blocking(move || -> AppResult<ImportSummary> {
+        let mut files: HashMap<String, (String, Vec<u8>)> = HashMap::new();
+        let mut tdata_zips: Vec<(String, Vec<u8>)> = Vec::new();
+
+        for (base_name, data) in raw_uploads {
+            if base_name.to_lowercase().ends_with(".zip") {
+                let mut archive = zip::ZipArchive::new(Cursor::new(data.as_slice())).map_err(|e| {
+                    AppError::bad_request(format!("解析 ZIP 压缩包失败 ({base_name}): {e}"))
+                })?;
+                // 扫描目录头上限提升至 20,000 项（仅校验文件名，不解压无关缓存），确保大体积真实 tdata 包能正确识别 key_datas
+                let max_entries = archive.len().min(20_000);
+                let mut found_session_pair = false;
+                let mut looks_like_tdata = false;
+                const MAX_ENTRY_BYTES: u64 = 20 * 1024 * 1024;
+                const MAX_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024;
+                let mut total_unpacked: u64 = 0;
+                for i in 0..max_entries {
+                    let entry = match archive.by_index(i) {
+                        Ok(e) => e,
+                        Err(_) => continue,
+                    };
+                    if entry.is_dir() {
+                        continue;
+                    }
+                    let raw_name = entry.name().to_string();
+                    if raw_name.contains("__MACOSX/") {
+                        continue;
+                    }
+                    let entry_base = std::path::Path::new(&raw_name)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if entry_base.is_empty() || entry_base.starts_with("._") {
+                        continue;
+                    }
+                    let lower = entry_base.to_lowercase();
+                    if lower == "key_datas" || lower == "key_data" {
+                        looks_like_tdata = true;
+                    }
+                    if !lower.ends_with(".session") && !lower.ends_with(".json") {
+                        continue;
+                    }
+                    let remaining = MAX_ARCHIVE_BYTES.saturating_sub(total_unpacked);
+                    let limit = MAX_ENTRY_BYTES.min(remaining);
+                    if limit == 0 {
+                        return Err(AppError::bad_request(format!(
+                            "压缩包 {base_name} 累计解压体积超过 100 MB 安全上限，已中止导入"
+                        )));
+                    }
+                    let buf = read_zip_entry_limited(entry, limit, &entry_base)?;
+                    total_unpacked = total_unpacked.saturating_add(buf.len() as u64);
+                    found_session_pair = true;
+                    files.insert(lower, (entry_base, buf));
+                }
+                if !found_session_pair && looks_like_tdata {
+                    tdata_zips.push((base_name, data));
+                }
+            } else {
+                files.insert(base_name.to_lowercase(), (base_name, data));
+            }
+        }
+
+        // 按小写文件名主干配对 .session 与 .json
+        let mut stems: HashMap<String, (Option<(String, Vec<u8>)>, Option<(String, Vec<u8>)>)> =
+            HashMap::new();
+        for (_, (orig_name, bytes)) in files {
+            let lower = orig_name.to_lowercase();
+            if let Some(stem) = lower.strip_suffix(".session") {
+                stems.entry(stem.to_string()).or_default().0 = Some((orig_name, bytes));
+            } else if let Some(stem) = lower.strip_suffix(".json") {
+                stems.entry(stem.to_string()).or_default().1 = Some((orig_name, bytes));
+            }
+        }
+
+        if stems.is_empty() && tdata_zips.is_empty() {
+            return Err(AppError::bad_request(
+                "请上传配对的 .session 与 .json 账号文件，或包含配对文件 / tdata 的 .zip 压缩包",
+            ));
+        }
+
+        std::fs::create_dir_all(&sessions_dir)?;
+
+        let existing = storage.list_accounts()?;
+        let mut existing_fps: HashMap<String, String> = existing
+            .iter()
+            .map(|a| (a.fingerprint.clone(), a.id.clone()))
+            .collect();
+
+        let mut added = 0usize;
+        let mut skipped = 0usize;
+        let mut errors = Vec::new();
+        let mut new_accounts = Vec::new();
+
+        for (stem, (sess_opt, json_opt)) in stems {
+            let Some((sess_name, sess_bytes)) = sess_opt else {
+                let jn = json_opt.map(|(n, _)| n).unwrap_or(stem);
+                errors.push(format!("{jn}: 缺少同名 .session 文件"));
+                continue;
+            };
+            let Some((_json_name, json_bytes)) = json_opt else {
+                errors.push(format!("{sess_name}: 缺少同名 .json 文件"));
+                continue;
+            };
+
+            let safe_stem: String = stem
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let uid_short = &uuid::Uuid::new_v4().to_string()[..8];
+            let tmp_sess = sessions_dir.join(format!("tmp_{uid_short}_{safe_stem}.session"));
+            let tmp_json = sessions_dir.join(format!("tmp_{uid_short}_{safe_stem}.json"));
+
+            if let Err(e) = std::fs::write(&tmp_sess, &sess_bytes) {
+                errors.push(format!("{sess_name}: 写入临时文件失败 ({e})"));
+                continue;
+            }
+            if let Err(e) = std::fs::write(&tmp_json, &json_bytes) {
+                let _ = std::fs::remove_file(&tmp_sess);
+                errors.push(format!("{sess_name}: 写入 JSON 临时文件失败 ({e})"));
+                continue;
+            }
+
+            let telethon = match read_telethon_session(&tmp_sess) {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_sess);
+                    let _ = std::fs::remove_file(&tmp_json);
+                    errors.push(format!("{sess_name}: {e}"));
+                    continue;
+                }
+            };
+            let meta = match read_account_metadata(&tmp_json) {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_sess);
+                    let _ = std::fs::remove_file(&tmp_json);
+                    errors.push(format!("{sess_name}: {e}"));
+                    continue;
+                }
+            };
+
+            let fp = session_fingerprint(&telethon.auth_key);
+            if existing_fps.contains_key(&fp) {
+                let _ = std::fs::remove_file(&tmp_sess);
+                let _ = std::fs::remove_file(&tmp_json);
+                skipped += 1;
+                continue;
+            }
+
+            let final_sess = sessions_dir.join(format!("{safe_stem}_{uid_short}.session"));
+            let final_json = sessions_dir.join(format!("{safe_stem}_{uid_short}.json"));
+            #[cfg(unix)]
+            {
+                // 导入的协议号包含 256 字节 auth_key，收紧文件权限至 0600
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp_sess, std::fs::Permissions::from_mode(0o600));
+                let _ = std::fs::set_permissions(&tmp_json, std::fs::Permissions::from_mode(0o600));
+            }
+            if let Err(e) = std::fs::rename(&tmp_sess, &final_sess) {
+                let _ = std::fs::remove_file(&tmp_sess);
+                let _ = std::fs::remove_file(&tmp_json);
+                errors.push(format!("{sess_name}: 保存 .session 文件失败 ({e})"));
+                continue;
+            }
+            if let Err(e) = std::fs::rename(&tmp_json, &final_json) {
+                let _ = std::fs::remove_file(&final_sess);
+                let _ = std::fs::remove_file(&tmp_json);
+                errors.push(format!("{sess_name}: 保存 .json 文件失败 ({e})"));
+                continue;
+            }
+
+            let phone = if !meta.phone.is_empty() {
+                if meta.phone.starts_with('+') {
+                    meta.phone
+                } else {
+                    format!("+{}", meta.phone)
+                }
+            } else {
+                stem.clone()
+            };
+
+            let now = now_str();
+            let acc = AccountRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                session_path: final_sess.to_string_lossy().to_string(),
+                json_path: final_json.to_string_lossy().to_string(),
+                phone,
+                fingerprint: fp.clone(),
+                name: meta.name,
+                username: meta.username,
+                status: "未检测".into(),
+                about: None,
+                restriction_status: String::new(),
+                restriction_checked_at: String::new(),
+                restriction_note: String::new(),
+                restriction_raw: String::new(),
+                connection: connection.clone(),
+                remark: remark.clone(),
+                tags: Vec::new(),
+                is_master: false,
+                created_at: now.clone(),
+                updated_at: now,
+            };
+
+            if let Err(e) = storage.upsert_account(&acc) {
+                let _ = std::fs::remove_file(&final_sess);
+                let _ = std::fs::remove_file(&final_json);
+                return Err(e);
+            }
+            tasks.emit_account(&acc);
+            existing_fps.insert(fp, acc.id.clone());
+            new_accounts.push(acc);
+            added += 1;
+        }
+
+        // 解析上传的 Telegram Desktop `tdata` ZIP 压缩包
+        for (zip_name, zip_bytes) in tdata_zips {
+            match parse_tdata_zip(&zip_bytes, &tdata_passcode) {
+                Ok(sessions) => {
+                    for (i, telethon) in sessions.iter().enumerate() {
+                        let fp = session_fingerprint(&telethon.auth_key);
+                        if existing_fps.contains_key(&fp) {
+                            skipped += 1;
+                            continue;
+                        }
+                        let uid_short = &uuid::Uuid::new_v4().to_string()[..8];
+                        let stem = format!("tdata_{uid_short}_{}", i + 1);
+                        let phone_label = format!("tdata_{uid_short}");
+                        match save_raw_telethon_files(
+                            &sessions_dir,
+                            &stem,
+                            telethon,
+                            TDESKTOP_FALLBACK_API_ID,
+                            TDESKTOP_FALLBACK_API_HASH,
+                            &phone_label,
+                            "",
+                            "",
+                            "",
+                        ) {
+                            Ok((sess_p, json_p, saved_fp)) => {
+                                let now = now_str();
+                                let acc = AccountRecord {
+                                    id: uuid::Uuid::new_v4().to_string(),
+                                    session_path: sess_p.to_string_lossy().to_string(),
+                                    json_path: json_p.to_string_lossy().to_string(),
+                                    phone: phone_label,
+                                    fingerprint: saved_fp.clone(),
+                                    name: String::new(),
+                                    username: String::new(),
+                                    status: "未检测".into(),
+                                    about: None,
+                                    restriction_status: String::new(),
+                                    restriction_checked_at: String::new(),
+                                    restriction_note: String::new(),
+                                    restriction_raw: String::new(),
+                                    connection: connection.clone(),
+                                    remark: if remark.is_empty() {
+                                        "tdata 导入".into()
+                                    } else {
+                                        remark.clone()
+                                    },
+                                    tags: Vec::new(),
+                                    is_master: false,
+                                    created_at: now.clone(),
+                                    updated_at: now,
+                                };
+                                storage.upsert_account(&acc)?;
+                                tasks.emit_account(&acc);
+                                existing_fps.insert(saved_fp, acc.id.clone());
+                                new_accounts.push(acc);
+                                added += 1;
+                            }
+                            Err(e) => errors.push(format!("{zip_name}: {e}")),
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!("{zip_name}: {e}")),
+            }
+        }
+
+        Ok(ImportSummary {
+            added,
+            skipped,
+            errors,
+            accounts: new_accounts,
+        })
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("导入账号工作线程异常: {e}")))??;
+
+    if summary.added > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "批量导入协议号",
+            "成功",
+            &format!(
+                "新增 {} 个，跳过重复 {} 个，失败 {} 个",
+                summary.added,
+                summary.skipped,
+                summary.errors.len()
+            ),
+            &principal.username,
+        );
+    }
+
+    Ok(Json(summary))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ImportStringSessionReq {
+    /// One or more Telethon StringSessions (one per line)
+    pub sessions_text: String,
+    pub api_id: Option<i32>,
+    pub api_hash: Option<String>,
+    #[serde(default)]
+    pub remark: String,
+    pub connection: Option<AccountConnection>,
+}
+
+/// 批量导入 Telethon v1 StringSession（所有 SQLite 会话落盘卸载至阻塞线程池并记录审计日志）。
+pub async fn import_string_sessions(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<ImportStringSessionReq>,
+) -> AppResult<Json<ImportSummary>> {
+    let lines: Vec<String> = req
+        .sessions_text
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    if lines.is_empty() {
+        return Err(AppError::bad_request("请粘贴至少一条 Telethon StringSession"));
+    }
+
+    let conn = req.connection.unwrap_or_default();
+    if conn.mode == ConnectionMode::Proxy {
+        validate_proxy(&crate::models::ProxyConfig {
+            proxy_type: conn.proxy_type,
+            addr: conn.addr.clone(),
+            port: conn.port,
+            username: conn.username.clone(),
+            password: conn.password.clone(),
+        })?;
+    }
+
+    let req_api_id = req.api_id.unwrap_or(0);
+    let req_api_hash = req.api_hash.unwrap_or_default().trim().to_string();
+    let remark_clean: String = req.remark.trim().chars().take(100).collect();
+    let sessions_dir = state.config.sessions_dir();
+    let storage = state.storage.clone();
+    let tasks = state.tasks.clone();
+
+    let summary = tokio::task::spawn_blocking(move || -> AppResult<ImportSummary> {
+        let is_valid_hash =
+            |h: &str| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit());
+        let (mut api_id, mut api_hash) = (req_api_id, req_api_hash);
+        if api_id <= 0 || !is_valid_hash(&api_hash) {
+            for acc in storage.list_accounts()? {
+                if let Ok(meta) = read_account_metadata(std::path::Path::new(&acc.json_path)) {
+                    api_id = meta.api_id;
+                    api_hash = meta.api_hash;
+                    break;
+                }
+            }
+        }
+        if api_id <= 0 || !is_valid_hash(&api_hash) {
+            api_id = TDESKTOP_FALLBACK_API_ID;
+            api_hash = TDESKTOP_FALLBACK_API_HASH.to_string();
+        }
+
+        std::fs::create_dir_all(&sessions_dir)?;
+
+        let existing = storage.list_accounts()?;
+        let mut existing_fps: HashSet<String> =
+            existing.into_iter().map(|a| a.fingerprint).collect();
+
+        let mut added = 0usize;
+        let mut skipped = 0usize;
+        let mut errors = Vec::new();
+        let mut new_accounts = Vec::new();
+
+        for (idx, line) in lines.iter().enumerate() {
+            match parse_telethon_string_session(line) {
+                Ok(telethon) => {
+                    let fp = session_fingerprint(&telethon.auth_key);
+                    if existing_fps.contains(&fp) {
+                        skipped += 1;
+                        continue;
+                    }
+                    let uid_short = &uuid::Uuid::new_v4().to_string()[..8];
+                    let stem = format!("str_{uid_short}");
+                    let phone_label = format!("session_{uid_short}");
+                    match save_raw_telethon_files(
+                        &sessions_dir,
+                        &stem,
+                        &telethon,
+                        api_id,
+                        &api_hash,
+                        &phone_label,
+                        "",
+                        "",
+                        "",
+                    ) {
+                        Ok((sess_p, json_p, saved_fp)) => {
+                            let now = now_str();
+                            let acc = AccountRecord {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                session_path: sess_p.to_string_lossy().to_string(),
+                                json_path: json_p.to_string_lossy().to_string(),
+                                phone: phone_label,
+                                fingerprint: saved_fp.clone(),
+                                name: String::new(),
+                                username: String::new(),
+                                status: "未检测".into(),
+                                about: None,
+                                restriction_status: String::new(),
+                                restriction_checked_at: String::new(),
+                                restriction_note: String::new(),
+                                restriction_raw: String::new(),
+                                connection: conn.clone(),
+                                remark: if remark_clean.is_empty() {
+                                    "StringSession".into()
+                                } else {
+                                    remark_clean.clone()
+                                },
+                                tags: Vec::new(),
+                                is_master: false,
+                                created_at: now.clone(),
+                                updated_at: now,
+                            };
+                            if let Err(e) = storage.upsert_account(&acc) {
+                                let _ = std::fs::remove_file(&sess_p);
+                                let _ = std::fs::remove_file(&json_p);
+                                return Err(e);
+                            }
+                            tasks.emit_account(&acc);
+                            existing_fps.insert(saved_fp);
+                            new_accounts.push(acc);
+                            added += 1;
+                        }
+                        Err(e) => errors.push(format!("第 {} 行保存失败: {e}", idx + 1)),
+                    }
+                }
+                Err(e) => errors.push(format!("第 {} 行: {e}", idx + 1)),
+            }
+        }
+
+        Ok(ImportSummary {
+            added,
+            skipped,
+            errors,
+            accounts: new_accounts,
+        })
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("导入 StringSession 线程异常: {e}")))??;
+
+    if summary.added > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "导入 StringSession",
+            "成功",
+            &format!(
+                "新增 {} 个，跳过重复 {} 个，失败 {} 个",
+                summary.added,
+                summary.skipped,
+                summary.errors.len()
+            ),
+            &principal.username,
+        );
+    }
+
+    Ok(Json(summary))
+}
+
+
+/// 批量打包导出选中账号（`.session` + `.json`）为 ZIP 下载。
+#[derive(Debug, Deserialize)]
+pub struct ExportAccountsReq {
+    #[serde(default)]
+    pub ids: Vec<String>,
+}
+
+/// 将选中（或全部）账号的 `.session` + `.json` 文件打包为 ZIP 下载（磁盘读取与压缩卸载至 `spawn_blocking`）。
+pub async fn export_accounts(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<ExportAccountsReq>,
+) -> AppResult<impl IntoResponse> {
+    let storage = state.storage.clone();
+    let ids = req.ids;
+
+    let (bytes, exported_count) = tokio::task::spawn_blocking(move || -> AppResult<(Vec<u8>, usize)> {
+        let all = storage.list_accounts()?;
+        let target_accounts: Vec<AccountRecord> = if ids.is_empty() {
+            all
+        } else {
+            let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+            all.into_iter()
+                .filter(|a| wanted.contains(a.id.as_str()))
+                .collect()
+        };
+
+        if target_accounts.is_empty() {
+            return Err(AppError::bad_request("没有可导出的账号"));
+        }
+
+        let mut cursor = Cursor::new(Vec::new());
+        let mut exported = 0usize;
+        {
+            let mut zip_writer = zip::ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            let mut used_stems: HashSet<String> = HashSet::new();
+
+            for acc in &target_accounts {
+                let sess_bytes = match std::fs::read(&acc.session_path) {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                };
+                let json_bytes = match std::fs::read(&acc.json_path) {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                };
+                let base: String = acc
+                    .phone
+                    .trim_start_matches('+')
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                    .collect();
+                let base = if base.is_empty() {
+                    acc.id.chars().take(8).collect()
+                } else {
+                    base
+                };
+                let mut stem = base.clone();
+                let mut n = 2usize;
+                while !used_stems.insert(stem.clone()) {
+                    stem = format!("{base}_{n}");
+                    n += 1;
+                }
+
+                zip_writer
+                    .start_file(format!("{stem}.session"), opts)
+                    .map_err(|e| AppError::internal(format!("打包 .session 失败: {e}")))?;
+                zip_writer.write_all(&sess_bytes)?;
+
+                zip_writer
+                    .start_file(format!("{stem}.json"), opts)
+                    .map_err(|e| AppError::internal(format!("打包 .json 失败: {e}")))?;
+                zip_writer.write_all(&json_bytes)?;
+                exported += 1;
+            }
+
+            if exported == 0 {
+                return Err(AppError::bad_request("选中账号的本地 .session / .json 文件不存在"));
+            }
+            zip_writer
+                .finish()
+                .map_err(|e| AppError::internal(format!("完成 ZIP 打包失败: {e}")))?;
+        }
+        Ok((cursor.into_inner(), exported))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("打包导出协议号线程异常: {e}")))??;
+
+    let filename = format!(
+        "tg-accounts-{}.zip",
+        chrono::Local::now().format("%Y%m%d-%H%M%S")
+    );
+    state.tasks.append_audit_log(
+        "-",
+        "导出协议号备份",
+        "成功",
+        &format!("打包导出 {exported_count} 个账号 → {filename}"),
+        &principal.username,
+    );
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/zip".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            ),
+        ],
+        bytes,
+    ))
+}
+

@@ -1,0 +1,190 @@
+//! 团队多角色子账号（RBAC）管理 HTTP 接口（仅超级管理员可调用）。
+//!
+//! 角色划分：
+//! - `admin`：超级管理员（全权限）
+//! - `operator`：运营员（日常群发/加退群/采集/养号/任务管理，禁止导出协议号、管理子账号与改系统库配置）
+//! - `support`：仅客服回复（仅可使用聚合收件箱、聊天历史回复与只读查看基础数据）
+
+use axum::Json;
+use axum::extract::{Extension, Path, State};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::api::AppState;
+use crate::auth::{AuthPrincipal, hash_password, role_label};
+use crate::error::{AppError, AppResult};
+use crate::models::PanelUser;
+use crate::storage::now_str;
+
+fn validate_role(role: &str) -> AppResult<&'static str> {
+    match role.trim() {
+        "admin" => Ok("admin"),
+        "operator" => Ok("operator"),
+        "support" => Ok("support"),
+        _ => Err(AppError::bad_request(
+            "不支持的角色类型，仅允许 admin / operator / support",
+        )),
+    }
+}
+
+/// 列出全部团队子账号（响应自动省略密码哈希）。
+pub async fn list_users(State(state): State<AppState>) -> AppResult<Json<Vec<PanelUser>>> {
+    Ok(Json(state.storage.list_panel_users()?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateUserReq {
+    pub username: String,
+    pub password: String,
+    pub role: String,
+    #[serde(default)]
+    pub remark: String,
+}
+
+/// 创建新的团队子账号。
+pub async fn create_user(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<CreateUserReq>,
+) -> AppResult<Json<PanelUser>> {
+    let uname = req.username.trim();
+    if uname.chars().count() < 2 || uname.chars().count() > 32 {
+        return Err(AppError::bad_request("用户名长度需在 2–32 个字符之间"));
+    }
+    if !uname
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err(AppError::bad_request("用户名仅允许字母、数字及 _ - ."));
+    }
+    if uname.eq_ignore_ascii_case(&state.config.admin_username) {
+        return Err(AppError::bad_request("不能与主管理员用户名重名"));
+    }
+    if state.storage.get_panel_user_by_username(uname)?.is_some() {
+        return Err(AppError::bad_request("该用户名已存在"));
+    }
+
+    let pw = req.password.trim().to_string();
+    if pw.chars().count() < 6 || pw.chars().count() > 128 {
+        return Err(AppError::bad_request("子账号密码长度需在 6–128 位之间"));
+    }
+    let role = validate_role(&req.role)?;
+
+    // 将 100,000 轮 PBKDF2 密码哈希放入阻塞线程池，避免卡顿异步工作线程
+    let password_hash = tokio::task::spawn_blocking(move || hash_password(&pw))
+        .await
+        .map_err(|e| AppError::internal(format!("子账号密码哈希线程异常: {e}")))?;
+
+    let now = now_str();
+    let user = PanelUser {
+        id: uuid::Uuid::new_v4().to_string(),
+        username: uname.to_string(),
+        password_hash,
+        role: role.to_string(),
+        enabled: true,
+        remark: req.remark.trim().chars().take(100).collect(),
+        token_version: 1,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    state.storage.upsert_panel_user(&user)?;
+    let _ = state.storage.append_log_with_operator(
+        "-",
+        "创建子账号",
+        "成功",
+        &format!("{}（{}）", user.username, role_label(&user.role)),
+        &principal.username,
+    );
+    Ok(Json(user))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateUserReq {
+    pub role: Option<String>,
+    pub enabled: Option<bool>,
+    pub remark: Option<String>,
+    pub password: Option<String>,
+}
+
+/// 更新子账号角色、启用状态、备注或重置密码；若禁用/改密/改角色则仅递增该子账号独立令牌版本强制下线，不误伤管理员与其他成员。
+pub async fn update_user(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateUserReq>,
+) -> AppResult<Json<PanelUser>> {
+    let mut user = state
+        .storage
+        .get_panel_user(&id)?
+        .ok_or_else(|| AppError::not_found("子账号不存在"))?;
+
+    let mut need_revoke = false;
+    if let Some(ref role_raw) = req.role {
+        let r = validate_role(role_raw)?;
+        if user.role != r {
+            user.role = r.to_string();
+            need_revoke = true;
+        }
+    }
+    if let Some(en) = req.enabled {
+        if user.enabled && !en {
+            need_revoke = true;
+        }
+        user.enabled = en;
+    }
+    if let Some(ref remark) = req.remark {
+        user.remark = remark.trim().chars().take(100).collect();
+    }
+    if let Some(ref pw_raw) = req.password {
+        let pw = pw_raw.trim().to_string();
+        if !pw.is_empty() {
+            if pw.chars().count() < 6 || pw.chars().count() > 128 {
+                return Err(AppError::bad_request("重置密码长度需在 6–128 位之间"));
+            }
+            user.password_hash = tokio::task::spawn_blocking(move || hash_password(&pw))
+                .await
+                .map_err(|e| AppError::internal(format!("重置密码哈希线程异常: {e}")))?;
+            need_revoke = true;
+        }
+    }
+    if need_revoke {
+        user.token_version = user.token_version.max(1).saturating_add(1);
+    }
+    user.updated_at = now_str();
+    state.storage.upsert_panel_user(&user)?;
+    let _ = state.storage.append_log_with_operator(
+        "-",
+        "更新子账号",
+        "成功",
+        &format!(
+            "{}（{} / {}）",
+            user.username,
+            role_label(&user.role),
+            if user.enabled { "启用" } else { "禁用" }
+        ),
+        &principal.username,
+    );
+    Ok(Json(user))
+}
+
+/// 删除子账号。
+pub async fn delete_user(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let existing = state.storage.get_panel_user(&id)?;
+    let ok = state.storage.delete_panel_user(&id)?;
+    if ok {
+        if let Some(u) = existing {
+            let _ = state.storage.append_log_with_operator(
+                "-",
+                "删除子账号",
+                "成功",
+                &u.username,
+                &principal.username,
+            );
+        }
+    }
+    Ok(Json(json!({ "ok": ok })))
+}

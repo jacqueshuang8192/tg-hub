@@ -1,0 +1,545 @@
+//! HTTP API 路由装配、静态前端嵌入、SSE 实时推送与安全响应头中间件。
+//!
+//! - `/api/health` 与 `/api/auth/{login,logout,me}` 为公开接口
+//! - 其余 `/api/**` 统一经过 [`require_auth_middleware`] JWT Cookie 鉴权
+//! - 非 `/api` 路径由 [`rust_embed`] 托管内置的 Vue 3 单页应用（SPA 回退到 `index.html`）
+
+pub mod accounts;
+pub mod broadcast;
+pub mod direct;
+pub mod groups;
+pub mod history;
+pub mod profile;
+pub mod system;
+
+use std::collections::HashSet;
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, Instant};
+
+use async_stream::stream;
+use axum::extract::{Extension, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, patch, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use rust_embed::Embed;
+use serde_json::json;
+use tokio::sync::broadcast as tokio_broadcast;
+use tokio_util::sync::CancellationToken;
+use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
+use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::trace::TraceLayer;
+
+use crate::auth::{
+    AuthPrincipal, LoginRateLimiter, change_password_handler, login_handler, logout_handler,
+    me_handler, require_auth_middleware,
+};
+use crate::config::AppConfig;
+use crate::models::{SseEvent, TaskKind};
+use crate::storage::Storage;
+use crate::tasks::TaskManager;
+use crate::telegram::account_ops::PhoneLoginManager;
+use crate::telegram::history_ops::HistoryClientPool;
+
+/// 通过 `rust-embed` 将前端构建产物 `web/dist` 直接打包进单一二进制文件。
+#[derive(Embed)]
+#[folder = "web/dist"]
+struct FrontendAssets;
+
+/// 跨请求共享的全局应用状态（在 Axum 路由间通过 `Arc` 零成本克隆传递）。
+#[derive(Clone)]
+pub struct AppState {
+    pub config: AppConfig,
+    pub storage: Arc<Storage>,
+    pub tasks: Arc<TaskManager>,
+    pub phone_logins: Arc<PhoneLoginManager>,
+    pub login_limiter: Arc<LoginRateLimiter>,
+    pub token_version: Arc<AtomicI64>,
+    pub history_pool: Arc<HistoryClientPool>,
+    pub sse_tx: tokio_broadcast::Sender<SseEvent>,
+    /// 全局停机取消令牌：用于立即结束所有在线 SSE 长连接，防止容器重启卡满优雅停机超时
+    pub shutdown_cancel: CancellationToken,
+    /// 进程启动单调时间戳，用于 `/api/health` 汇报运行时长
+    pub started_at: Instant,
+}
+
+/// 构建完整 HTTP 服务路由（公开接口 + 鉴权业务接口 + 前端静态资源 + 安全响应头与请求体限流）。
+pub fn build_router(state: AppState) -> Router {
+    let body_limit = state.config.upload_limit_mb * 1024 * 1024;
+
+    let public_api = Router::new()
+        .route("/health", get(health_handler))
+        .route("/auth/login", post(login_handler))
+        .route("/auth/logout", post(logout_handler))
+        .route("/auth/me", get(me_handler))
+        .with_state(state.clone());
+
+    let protected_api = Router::new()
+        // Auth management
+        .route("/auth/password", post(change_password_handler))
+        // SSE real-time events
+        .route("/events", get(sse_handler))
+        // Dashboard & system
+        .route("/dashboard", get(system::dashboard_handler))
+        .route("/settings", get(system::get_settings).put(system::save_settings))
+        .route("/proxy/test", post(system::test_proxy_handler))
+        .route("/notifications/test", post(system::test_notification))
+        .route("/system/storage", get(system::get_storage_stats))
+        .route("/system/storage/clean", post(system::clean_storage))
+        .route("/system/backup", get(system::download_backup_zip))
+        .route("/system/backup/restore", post(system::restore_backup_zip))
+        .route("/system/mysql/test", post(system::test_mysql_handler))
+        .route(
+            "/system/mysql/migrate-from-sqlite",
+            post(system::migrate_from_sqlite_handler),
+        )
+        .route("/templates", get(system::list_templates).post(system::save_template))
+        .route("/templates/preview", post(system::preview_spintax))
+        .route("/templates/{id}", delete(system::delete_template))
+        .route("/presets", get(system::list_presets).post(system::save_preset))
+        .route("/presets/clean-dead-groups", post(system::clean_dead_groups_from_presets))
+        .route("/presets/{id}", delete(system::delete_preset))
+        // Multi-role team sub-users (RBAC, admin only)
+        .route("/users", get(system::list_users).post(system::create_user))
+        .route("/users/{id}", patch(system::update_user).delete(system::delete_user))
+        .route("/schedules", get(system::list_schedules).post(system::save_schedule))
+        .route("/schedules/{id}", delete(system::delete_schedule))
+        .route("/schedules/{id}/toggle", patch(system::toggle_schedule))
+        .route("/schedules/{id}/run-now", post(system::run_schedule_now))
+        .route("/logs", get(system::list_logs).delete(system::clear_logs))
+        .route("/logs/export", get(system::export_logs))
+        .route("/logs/export-csv", get(system::export_logs_csv))
+        // Unified tasks & recovery
+        .route("/tasks", get(system::list_tasks))
+        .route("/tasks/stop-all", post(system::stop_all_tasks))
+        .route("/tasks/purge-finished", post(system::purge_finished_tasks))
+        .route("/tasks/{id}", get(system::get_task).patch(system::rename_task).delete(system::delete_task))
+        .route("/tasks/{id}/items", get(system::get_task_items))
+        .route("/tasks/{id}/stop", post(system::stop_task))
+        .route("/tasks/{id}/resume", post(system::resume_task))
+        .route("/tasks/{id}/clone", post(system::clone_task))
+        .route("/tasks/{id}/retry-failed", post(system::retry_failed_task))
+        // Accounts
+        .route("/accounts", get(accounts::list_accounts))
+        .route("/accounts/import", post(accounts::import_accounts))
+        .route("/accounts/import-string", post(accounts::import_string_sessions))
+        .route("/accounts/export", post(accounts::export_accounts))
+        .route("/accounts/batch-connection", post(accounts::batch_update_connection))
+        .route("/accounts/batch-remark", post(accounts::batch_update_remark))
+        .route("/accounts/batch-tags", post(accounts::batch_update_tags))
+        .route("/accounts/batch-test-proxy", post(accounts::batch_test_proxy))
+        .route("/accounts/batch-refresh-groups", post(accounts::batch_refresh_groups))
+        .route("/accounts/warmup", post(accounts::start_warmup_task))
+        .route("/accounts/delete", post(accounts::delete_accounts))
+        .route("/accounts/check-login", post(accounts::start_login_check))
+        .route("/accounts/check-restrictions", post(accounts::start_restriction_check))
+        .route("/accounts/api-defaults", get(accounts::get_api_defaults))
+        .route("/accounts/phone-login/start", post(accounts::phone_login_start))
+        .route("/accounts/phone-login/submit", post(accounts::phone_login_submit))
+        .route("/accounts/phone-login/{login_id}", delete(accounts::phone_login_cancel))
+        .route("/accounts/{id}/remark", patch(accounts::update_remark))
+        .route("/accounts/{id}/tags", patch(accounts::update_tags))
+        .route("/accounts/{id}/connection", patch(accounts::update_connection))
+        .route("/accounts/{id}/joined-groups", get(accounts::get_joined_groups).post(accounts::refresh_joined_groups))
+        .route("/accounts/{id}/mute-archive", post(accounts::start_mute_archive))
+        .route("/accounts/{id}/devices", get(accounts::list_devices))
+        .route("/accounts/{id}/devices/kick", post(accounts::kick_devices))
+        .route("/accounts/{id}/2fa", get(accounts::get_twofa).post(accounts::update_twofa))
+        // Unified cross-account inbox + account dialog & message history
+        .route("/inbox", get(history::unified_inbox))
+        .route("/accounts/{id}/dialogs", get(history::list_dialogs))
+        .route("/accounts/{id}/dialogs/read", post(history::mark_read))
+        .route("/accounts/{id}/dialogs/resolve", post(history::resolve_dialog))
+        .route("/accounts/{id}/messages", get(history::list_messages))
+        .route("/accounts/{id}/messages/send", post(history::send_message))
+        .route("/accounts/{id}/messages/send-media", post(history::send_media_message))
+        .route("/accounts/{id}/messages/export", get(history::export_messages))
+        .route("/accounts/{id}/messages/{msg_id}", delete(history::delete_message))
+        .route("/accounts/{id}/messages/{msg_id}/media", get(history::get_message_media))
+        // Profile
+        .route("/profile/avatar", post(profile::upload_avatar))
+        .route("/profile/usernames/generate", post(profile::generate_usernames))
+        .route("/profile/usernames/check", post(profile::check_usernames))
+        .route("/profile/apply", post(profile::apply_profile))
+        // Groups (join / sync / leave)
+        .route("/groups/parse", post(groups::parse_links))
+        .route("/groups/sync/{account_id}", get(groups::sync_from_master))
+        .route("/groups/join", post(groups::start_join_task))
+        .route("/groups/leave", post(groups::start_leave_task))
+        // Broadcast
+        .route("/broadcast/image", post(broadcast::upload_image))
+        .route("/broadcast/tasks", post(broadcast::create_task))
+        // Direct messages, lead scraping, auto-reply & dedup ledger
+        .route("/direct/tasks", post(direct::create_task))
+        .route("/direct/scrape", post(direct::scrape_leads))
+        .route("/direct/dedup", get(direct::dedup_stats).delete(direct::dedup_clear))
+        .route("/direct/dedup/list", get(direct::dedup_list))
+        .route("/direct/dedup/export", get(direct::dedup_export_csv))
+        .route("/direct/dedup/blacklist", post(direct::dedup_add_blacklist))
+        .route("/direct/dedup/{user_id}", delete(direct::dedup_remove))
+        .route("/auto-reply/rules", get(direct::list_auto_reply_rules).post(direct::save_auto_reply_rule))
+        .route("/auto-reply/rules/{id}/toggle", patch(direct::toggle_auto_reply_rule))
+        .route("/auto-reply/rules/{id}", delete(direct::delete_auto_reply_rule))
+        .route("/auto-reply/tasks", post(direct::start_auto_reply_task))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_auth_middleware,
+        ))
+        .with_state(state.clone());
+
+    // 为所有 /api/** 状态变更接口统一挂载同源 CSRF 校验（防止跨站表单或恶意页面借用 HttpOnly Cookie 发起写入）
+    let api_router = public_api
+        .merge(protected_api)
+        .layer(middleware::from_fn_with_state(
+            state,
+            csrf_origin_guard_middleware,
+        ));
+
+    // 为静态资源与大体积 JSON 启用 Gzip 响应压缩，同时显式排除 SSE 流防止缓冲阻塞
+    let compression = CompressionLayer::new()
+        .gzip(true)
+        .compress_when(DefaultPredicate::new().and(NotForContentType::new("text/event-stream")));
+
+    Router::new()
+        .nest("/api", api_router)
+        .fallback(serve_frontend)
+        .layer(compression)
+        .layer(middleware::from_fn(security_headers_middleware))
+        .layer(RequestBodyLimitLayer::new(body_limit))
+        .layer(TraceLayer::new_for_http())
+}
+
+/// 标准化 `host[:port]` 字符串用于同源比对（忽略大小写，并规范默认端口 80 / 443）。
+fn normalize_authority(raw: &str, default_port: Option<u16>) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if let Some(dp) = default_port {
+        let suffix = format!(":{dp}");
+        if let Some(stripped) = trimmed.strip_suffix(&suffix) {
+            return stripped.to_string();
+        }
+    }
+    trimmed
+}
+
+/// 判断给定 `Origin` URL 的主机与端口是否与目标 `Host`（或受信任反代 `X-Forwarded-Host`）一致。
+fn origin_matches_host(origin: &str, candidate_host: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(origin.trim()) else {
+        return false;
+    };
+    let Some(host_str) = parsed.host_str() else {
+        return false;
+    };
+    let default_port = match parsed.scheme() {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => None,
+    };
+    let origin_auth = match parsed.port() {
+        Some(p) if Some(p) != default_port => format!("{host_str}:{p}"),
+        _ => host_str.to_string(),
+    };
+    let norm_origin = normalize_authority(&origin_auth, default_port);
+    let norm_host = normalize_authority(candidate_host, default_port);
+    !norm_origin.is_empty() && norm_origin == norm_host
+}
+
+/// 校验单个 HTTP 请求是否通过同源 CSRF 防护规则。
+///
+/// 规则说明：
+/// 1. 仅校验状态变更方法（`POST / PUT / PATCH / DELETE`），放行 `GET / HEAD / OPTIONS`；
+/// 2. 携带显式 `Authorization: Bearer ...` 请求头的脚本/程序调用不依赖 Cookie，直接放行；
+/// 3. 若浏览器发送了 `Sec-Fetch-Site: cross-site`，直接拒绝；
+/// 4. 若携带 `Origin` 请求头，必须与当前 `Host`（或开启 `TRUST_PROXY` 时的 `X-Forwarded-Host`）严格同源。
+pub fn is_csrf_request_allowed(method: &Method, headers: &HeaderMap, trust_proxy: bool) -> bool {
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return true;
+    }
+    // 显式 Bearer 令牌调用不依赖浏览器自动附带的 Cookie
+    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if auth.trim_start().starts_with("Bearer ") {
+            return true;
+        }
+    }
+    // 拒绝现代浏览器明确标记的跨站请求
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        if sfs.trim().eq_ignore_ascii_case("cross-site") {
+            return false;
+        }
+    }
+    // 若存在 Origin 头，必须与当前服务 Host（或受信任反代转发 Host）匹配
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let host = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !host.is_empty() && origin_matches_host(origin, host) {
+            return true;
+        }
+        if trust_proxy {
+            if let Some(xfh) = headers
+                .get("x-forwarded-host")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').next())
+            {
+                if origin_matches_host(origin, xfh) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    true
+}
+
+/// 同源 CSRF 防护中间件：拦截跨站写入请求，返回 403 中文错误提示。
+async fn csrf_origin_guard_middleware(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !is_csrf_request_allowed(req.method(), req.headers(), state.config.trust_proxy) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "拒绝跨站写入请求（同源 CSRF 校验未通过）" })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+/// 为响应注入默认基础安全头；使用 `entry().or_insert()` 确保不覆盖具体路由已设置的更严格 CSP（例如媒体代理的 `sandbox` 策略）。
+pub(crate) fn apply_default_security_headers(headers: &mut HeaderMap) {
+    headers
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry(header::X_FRAME_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("DENY"));
+    headers
+        .entry(header::REFERRER_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert_with(|| {
+            HeaderValue::from_static("frame-ancestors 'none'; base-uri 'self'; object-src 'none'")
+        });
+}
+
+async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    apply_default_security_headers(resp.headers_mut());
+    resp
+}
+
+/// 公开健康检查接口：实时探测数据库连通性，并返回脱敏运行摘要（版本、引擎类型、运行时长与在跑任务数）。
+async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let storage = state.storage.clone();
+    let db_backend = if storage.is_mysql() { "mysql" } else { "sqlite" };
+    let db_ok = tokio::task::spawn_blocking(move || storage.ping().is_ok())
+        .await
+        .unwrap_or(false);
+    let status = if db_ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(json!({
+            "status": if db_ok { "ok" } else { "degraded" },
+            "db": if db_ok { "ok" } else { "error" },
+            "db_backend": db_backend,
+            "uptime_secs": state.started_at.elapsed().as_secs(),
+            "running_tasks": state.tasks.running_ids().len(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "ts": Utc::now().timestamp()
+        })),
+    )
+}
+
+/// 按 RBAC 角色过滤并脱敏 SSE 实时事件：
+/// - `support`（仅客服）屏蔽系统审计/任务日志流、非自动回复任务及其明细，并脱敏账号代理账密，与 REST 接口权限保持严格一致。
+pub(crate) fn filter_sse_event_for_role(
+    ev: SseEvent,
+    role: &str,
+    allowed_task_ids: &mut HashSet<String>,
+) -> Option<SseEvent> {
+    if role != "support" {
+        return Some(ev);
+    }
+    match ev {
+        SseEvent::AccountUpdated(acc) => Some(SseEvent::AccountUpdated(Box::new(
+            accounts::redact_account_for_role(*acc, role),
+        ))),
+        SseEvent::LogAdded(_) => None,
+        SseEvent::TaskUpdated(task) => {
+            if task.kind == TaskKind::AutoReply {
+                allowed_task_ids.insert(task.id.clone());
+                Some(SseEvent::TaskUpdated(task))
+            } else {
+                None
+            }
+        }
+        SseEvent::TaskCountdown { id, countdown } => {
+            if allowed_task_ids.contains(&id) {
+                Some(SseEvent::TaskCountdown { id, countdown })
+            } else {
+                None
+            }
+        }
+        SseEvent::TaskItemUpdated(item) => {
+            if allowed_task_ids.contains(&item.task_id) {
+                Some(SseEvent::TaskItemUpdated(item))
+            } else {
+                None
+            }
+        }
+        SseEvent::TaskDeleted { id } => {
+            if allowed_task_ids.remove(&id) {
+                Some(SseEvent::TaskDeleted { id })
+            } else {
+                None
+            }
+        }
+        other => Some(other),
+    }
+}
+
+/// 核验 SSE 长连接对应主体的令牌版本是否仍有效（管理员改密或子账号被禁用/改角色/改密时即时断开推送流）。
+fn is_sse_principal_active(state: &AppState, principal: &AuthPrincipal) -> bool {
+    if principal.is_primary_admin {
+        return state.token_version.load(Ordering::Relaxed) == principal.token_version;
+    }
+    match state.storage.get_panel_user_by_username(&principal.username) {
+        Ok(Some(u)) => u.enabled && u.token_version == principal.token_version && u.role == principal.role,
+        _ => false,
+    }
+}
+
+async fn sse_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> impl IntoResponse {
+    let mut rx = state.sse_tx.subscribe();
+    let shutdown_cancel = state.shutdown_cancel.clone();
+    // 若为 support 角色，建连时预先缓存已有 AutoReply 任务 ID 集合，后续明细过滤零 DB 往返
+    let mut allowed_task_ids: HashSet<String> = if principal.role == "support" {
+        let storage = state.storage.clone();
+        tokio::task::spawn_blocking(move || {
+            storage
+                .list_tasks(Some(&[TaskKind::AutoReply]))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|t| t.id)
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        HashSet::new()
+    };
+    let s = stream! {
+        let init = SseEvent::Heartbeat { ts: Utc::now().timestamp() };
+        if let Ok(payload) = serde_json::to_string(&init) {
+            yield Ok::<Event, Infallible>(Event::default().data(payload));
+        }
+        let mut interval = tokio::time::interval(Duration::from_secs(20));
+        loop {
+            tokio::select! {
+                _ = shutdown_cancel.cancelled() => {
+                    break;
+                }
+                _ = interval.tick() => {
+                    // 每次心跳复核登录会话是否已被吊销，避免改密或禁用子账号后 SSE 仍长期持续推送
+                    let active = if principal.is_primary_admin {
+                        is_sse_principal_active(&state, &principal)
+                    } else {
+                        let st = state.clone();
+                        let p = principal.clone();
+                        tokio::task::spawn_blocking(move || is_sse_principal_active(&st, &p))
+                            .await
+                            .unwrap_or(false)
+                    };
+                    if !active {
+                        break;
+                    }
+                    let hb = SseEvent::Heartbeat { ts: Utc::now().timestamp() };
+                    if let Ok(payload) = serde_json::to_string(&hb) {
+                        yield Ok::<Event, Infallible>(Event::default().data(payload));
+                    }
+                }
+                msg = rx.recv() => {
+                    match msg {
+                        Ok(ev) => {
+                            if let Some(filtered) = filter_sse_event_for_role(ev, &principal.role, &mut allowed_task_ids) {
+                                if let Ok(payload) = serde_json::to_string(&filtered) {
+                                    yield Ok::<Event, Infallible>(Event::default().data(payload));
+                                }
+                            }
+                        }
+                        Err(tokio_broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio_broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    };
+
+    // 显式下发 X-Accel-Buffering: no 与 Cache-Control: no-cache, no-transform，确保 1Panel OpenResty/Nginx 反代下 SSE 零缓冲即时推送
+    (
+        [
+            (header::CACHE_CONTROL, "no-cache, no-transform"),
+            (
+                header::HeaderName::from_static("x-accel-buffering"),
+                "no",
+            ),
+        ],
+        Sse::new(s).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))),
+    )
+}
+
+async fn serve_frontend(uri: Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    if path.starts_with("api/") {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "API 接口不存在" }))).into_response();
+    }
+
+    let candidate = if path.is_empty() { "index.html" } else { path };
+    if let Some(asset) = FrontendAssets::get(candidate) {
+        let mime = mime_guess::from_path(candidate).first_or_octet_stream();
+        // Vite 带内容哈希的构建产物启用一年强缓存，入口页禁止强缓存确保升级即时生效
+        let cache_ctrl = if candidate.starts_with("assets/") {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        };
+        return (
+            [
+                (header::CONTENT_TYPE, mime.as_ref()),
+                (header::CACHE_CONTROL, cache_ctrl),
+            ],
+            asset.data.into_owned(),
+        )
+            .into_response();
+    }
+
+    // SPA 回退到 index.html（同样禁止强缓存）
+    if let Some(index) = FrontendAssets::get("index.html") {
+        return (
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            index.data.into_owned(),
+        )
+            .into_response();
+    }
+
+    (StatusCode::NOT_FOUND, "Frontend assets not built").into_response()
+}

@@ -1,0 +1,1883 @@
+//! MySQL / MariaDB (`utf8mb4` + InnoDB) 外部数据库持久化实现。
+//!
+//! - 启动时自动建表并按需补齐缺失索引，支持崩溃恢复、SQL 级日志条件筛选下推与定期清理；
+//! - 使用事务和原子 `INSERT IGNORE` 保证多任务并发私信防重与幂等迁移；
+//! - 针对密码协议不匹配、权限拒绝、库不存在等常见连接错误提供精准中文诊断提示。
+
+use std::time::{Duration, Instant};
+
+use mysql::prelude::Queryable;
+use mysql::{Conn, Opts, OptsBuilder, Pool, PoolConstraints, PoolOpts, PooledConn, Row, TxOpts, Value};
+
+use crate::error::{AppError, AppResult};
+use crate::models::{
+    AccountConnection, AccountRecord, AppSettings, AutoReplyRule, BroadcastTarget, DedupEntry,
+    JoinedGroupInfo, LogEntry, MessageTemplate, PanelUser, ScheduledJob, TargetPreset,
+    TaskItemRecord, TaskKind, TaskRecord,
+};
+
+use super::sqlite_store::SqliteSnapshot;
+use super::{MysqlTestResult, SqliteMigrationReport, now_str};
+
+pub struct MysqlStore {
+    pool: Pool,
+}
+
+pub fn normalize_mysql_dsn(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::bad_request("MySQL 连接地址不能为空"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("mariadb://") {
+        Ok(format!("mysql://{}", &trimmed["mariadb://".len()..]))
+    } else if lower.starts_with("mysql://") {
+        Ok(trimmed.to_string())
+    } else {
+        Err(AppError::bad_request(
+            "MySQL 连接地址需以 mysql:// 或 mariadb:// 开头",
+        ))
+    }
+}
+
+fn build_opts(dsn: &str, connect_secs: u64, io_secs: u64, pooled: bool) -> AppResult<OptsBuilder> {
+    let normalized = normalize_mysql_dsn(dsn)?;
+    let opts = Opts::from_url(&normalized)
+        .map_err(|e| AppError::bad_request(format!("MySQL 连接地址解析失败: {e}")))?;
+    let mut builder = OptsBuilder::from_opts(opts)
+        .tcp_connect_timeout(Some(Duration::from_secs(connect_secs)))
+        .read_timeout(Some(Duration::from_secs(io_secs)))
+        .write_timeout(Some(Duration::from_secs(io_secs)))
+        .tcp_keepalive_time_ms(Some(60_000))
+        .stmt_cache_size(Some(64))
+        .init(vec!["SET NAMES utf8mb4".to_string()]);
+    if pooled {
+        if let Some(constraints) = PoolConstraints::new(1, 16) {
+            // 启用连接池复用重置与 TCP Keepalive，降低空闲断链与脏会话风险
+            builder = builder.pool_opts(
+                PoolOpts::new()
+                    .with_constraints(constraints)
+                    .with_reset_connection(true),
+            );
+        }
+    }
+    Ok(builder)
+}
+
+fn format_mysql_connect_error(e: &mysql::Error) -> String {
+    let raw = e.to_string();
+    if raw.contains("sha256_password") {
+        return "连接 MySQL 失败：账号不存在或该用户启用了旧版 sha256_password 认证（请核对用户名/密码，或改用 caching_sha2_password / mysql_native_password）".to_string();
+    }
+    if raw.contains("Access denied") {
+        return format!("MySQL 认证被拒绝（请检查用户名、密码及远程访问权限）: {raw}");
+    }
+    if raw.contains("Unknown database") {
+        return format!("目标数据库不存在，请先在 MySQL 中执行 CREATE DATABASE 后再试: {raw}");
+    }
+    format!("连接 MySQL 失败: {raw}")
+}
+
+/// Test a MySQL / MariaDB DSN without leaving a background pool running.
+pub fn test_mysql_dsn(dsn: &str) -> AppResult<MysqlTestResult> {
+    let started = Instant::now();
+    let builder = build_opts(dsn, 8, 10, false)?;
+    let mut conn = match Conn::new(builder) {
+        Ok(c) => c,
+        Err(e) => {
+            return Ok(MysqlTestResult {
+                ok: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                server_version: String::new(),
+                database: String::new(),
+                message: format_mysql_connect_error(&e),
+            });
+        }
+    };
+    let row: Option<(String, String)> = conn
+        .query_first("SELECT VERSION(), COALESCE(DATABASE(), '')")
+        .map_err(|e| AppError::internal(format!("MySQL 握手查询失败: {e}")))?;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let (server_version, database) = row.unwrap_or_default();
+    let message = if database.is_empty() {
+        format!(
+            "连接成功（{server_version}，{latency_ms}ms），但连接串未指定数据库名，请在地址末尾加上 /tg_panel"
+        )
+    } else {
+        format!("连接成功 · {server_version} · 数据库 {database} · {latency_ms}ms")
+    };
+    Ok(MysqlTestResult {
+        ok: true,
+        latency_ms,
+        server_version,
+        database,
+        message,
+    })
+}
+
+impl MysqlStore {
+    pub fn open(dsn: &str) -> AppResult<Self> {
+        let builder = build_opts(dsn, 10, 30, true)?;
+        let pool = Pool::new(builder)?;
+        let mut conn = pool.get_conn()?;
+
+        let db_name: Option<String> = conn
+            .query_first::<String, _>("SELECT COALESCE(DATABASE(), '')")?
+            .filter(|s| !s.trim().is_empty());
+        if db_name.is_none() {
+            return Err(AppError::bad_request(
+                "MySQL 连接地址必须指定数据库名，例如 mysql://user:pass@127.0.0.1:3306/tg_panel",
+            ));
+        }
+
+        Self::init_schema(&mut conn)?;
+        Self::run_crash_recovery(&mut conn)?;
+
+        Ok(Self { pool })
+    }
+
+    fn conn(&self) -> AppResult<PooledConn> {
+        Ok(self.pool.get_conn()?)
+    }
+
+    fn init_schema(conn: &mut PooledConn) -> AppResult<()> {
+        let ddls = [
+            "CREATE TABLE IF NOT EXISTS accounts (
+                id VARCHAR(191) NOT NULL PRIMARY KEY,
+                session_path VARCHAR(512) NOT NULL,
+                json_path VARCHAR(512) NOT NULL DEFAULT '',
+                phone VARCHAR(64) NOT NULL DEFAULT '',
+                fingerprint VARCHAR(191) NOT NULL DEFAULT '',
+                name VARCHAR(255) NOT NULL DEFAULT '',
+                username VARCHAR(255) NOT NULL DEFAULT '',
+                status VARCHAR(64) NOT NULL DEFAULT '未检测',
+                about TEXT NULL,
+                restriction_status VARCHAR(64) NOT NULL DEFAULT '',
+                restriction_checked_at VARCHAR(32) NOT NULL DEFAULT '',
+                restriction_note TEXT NOT NULL,
+                restriction_raw LONGTEXT NOT NULL,
+                connection_json LONGTEXT NOT NULL,
+                remark VARCHAR(255) NOT NULL DEFAULT '',
+                is_master TINYINT(1) NOT NULL DEFAULT 0,
+                created_at VARCHAR(32) NOT NULL,
+                updated_at VARCHAR(32) NOT NULL,
+                UNIQUE KEY uk_accounts_session_path (session_path),
+                KEY idx_accounts_phone (phone),
+                KEY idx_accounts_created (created_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+            "CREATE TABLE IF NOT EXISTS settings (
+                `key` VARCHAR(191) NOT NULL PRIMARY KEY,
+                value LONGTEXT NOT NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+            "CREATE TABLE IF NOT EXISTS joined_groups_cache (
+                account_id VARCHAR(191) NOT NULL PRIMARY KEY,
+                fetched_at VARCHAR(32) NOT NULL,
+                complete TINYINT(1) NOT NULL DEFAULT 0,
+                note TEXT NOT NULL,
+                groups_json LONGTEXT NOT NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+            "CREATE TABLE IF NOT EXISTS tasks (
+                id VARCHAR(191) NOT NULL PRIMARY KEY,
+                name VARCHAR(255) NOT NULL,
+                kind VARCHAR(64) NOT NULL,
+                status VARCHAR(64) NOT NULL,
+                created_at VARCHAR(32) NOT NULL,
+                updated_at VARCHAR(32) NOT NULL,
+                hold_until DOUBLE NOT NULL DEFAULT 0,
+                summary TEXT NOT NULL,
+                countdown VARCHAR(128) NOT NULL DEFAULT '',
+                total BIGINT NOT NULL DEFAULT 0,
+                processed BIGINT NOT NULL DEFAULT 0,
+                succeeded BIGINT NOT NULL DEFAULT 0,
+                failed BIGINT NOT NULL DEFAULT 0,
+                skipped BIGINT NOT NULL DEFAULT 0,
+                config_json LONGTEXT NOT NULL,
+                stats_json LONGTEXT NOT NULL,
+                KEY idx_tasks_created (created_at),
+                KEY idx_tasks_status (status)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+            "CREATE TABLE IF NOT EXISTS task_items (
+                task_id VARCHAR(191) NOT NULL,
+                item_key VARCHAR(191) NOT NULL,
+                seq BIGINT NOT NULL DEFAULT 0,
+                account_label VARCHAR(255) NOT NULL DEFAULT '',
+                target_label VARCHAR(255) NOT NULL DEFAULT '',
+                state VARCHAR(64) NOT NULL DEFAULT '',
+                note LONGTEXT NOT NULL,
+                updated_at VARCHAR(32) NOT NULL,
+                PRIMARY KEY (task_id, item_key),
+                KEY idx_task_items_task_seq (task_id, seq),
+                CONSTRAINT fk_task_items_task FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+            "CREATE TABLE IF NOT EXISTS message_templates (
+                id VARCHAR(191) NOT NULL PRIMARY KEY,
+                name VARCHAR(255) NOT NULL,
+                category VARCHAR(64) NOT NULL DEFAULT 'all',
+                content LONGTEXT NOT NULL,
+                created_at VARCHAR(32) NOT NULL,
+                updated_at VARCHAR(32) NOT NULL,
+                KEY idx_templates_updated (updated_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+            "CREATE TABLE IF NOT EXISTS target_presets (
+                id VARCHAR(191) NOT NULL PRIMARY KEY,
+                name VARCHAR(255) NOT NULL,
+                targets_json LONGTEXT NOT NULL,
+                created_at VARCHAR(32) NOT NULL,
+                updated_at VARCHAR(32) NOT NULL,
+                KEY idx_presets_updated (updated_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+            "CREATE TABLE IF NOT EXISTS scheduled_jobs (
+                id VARCHAR(191) NOT NULL PRIMARY KEY,
+                name VARCHAR(255) NOT NULL,
+                job_type VARCHAR(64) NOT NULL,
+                schedule_kind VARCHAR(32) NOT NULL,
+                run_at VARCHAR(32) NOT NULL DEFAULT '',
+                daily_time VARCHAR(16) NOT NULL DEFAULT '',
+                enabled TINYINT(1) NOT NULL DEFAULT 1,
+                payload_json LONGTEXT NOT NULL,
+                last_run_at VARCHAR(32) NOT NULL DEFAULT '',
+                last_status VARCHAR(255) NOT NULL DEFAULT '',
+                created_at VARCHAR(32) NOT NULL,
+                updated_at VARCHAR(32) NOT NULL,
+                KEY idx_schedules_created (created_at)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+            "CREATE TABLE IF NOT EXISTS dedup_recipients (
+                user_id BIGINT NOT NULL PRIMARY KEY,
+                status VARCHAR(32) NOT NULL,
+                sender_id BIGINT NOT NULL DEFAULT 0,
+                updated VARCHAR(32) NOT NULL,
+                KEY idx_dedup_updated (updated),
+                KEY idx_dedup_status (status)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+            "CREATE TABLE IF NOT EXISTS task_logs (
+                seq BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                id VARCHAR(64) NOT NULL,
+                time VARCHAR(32) NOT NULL,
+                phone VARCHAR(64) NOT NULL DEFAULT '',
+                op VARCHAR(255) NOT NULL DEFAULT '',
+                state VARCHAR(64) NOT NULL DEFAULT '',
+                note LONGTEXT NOT NULL,
+                operator VARCHAR(64) NOT NULL DEFAULT '',
+                UNIQUE KEY uk_task_logs_id (id),
+                KEY idx_task_logs_time (time)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+            "CREATE TABLE IF NOT EXISTS panel_users (
+                id VARCHAR(191) NOT NULL PRIMARY KEY,
+                username VARCHAR(191) NOT NULL,
+                password_hash VARCHAR(255) NOT NULL,
+                role VARCHAR(32) NOT NULL DEFAULT 'operator',
+                enabled TINYINT(1) NOT NULL DEFAULT 1,
+                remark VARCHAR(255) NOT NULL DEFAULT '',
+                token_version BIGINT NOT NULL DEFAULT 1,
+                created_at VARCHAR(32) NOT NULL,
+                updated_at VARCHAR(32) NOT NULL,
+                UNIQUE KEY uk_panel_users_username (username)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+            "CREATE TABLE IF NOT EXISTS auto_reply_rules (
+                id VARCHAR(191) NOT NULL PRIMARY KEY,
+                name VARCHAR(255) NOT NULL,
+                enabled TINYINT(1) NOT NULL DEFAULT 1,
+                priority INT NOT NULL DEFAULT 10,
+                match_mode VARCHAR(32) NOT NULL DEFAULT 'contains',
+                keywords_json LONGTEXT NOT NULL,
+                exclude_keywords_json LONGTEXT NOT NULL,
+                reply_text LONGTEXT NOT NULL,
+                image_path TEXT NULL,
+                notify_on_hit TINYINT(1) NOT NULL DEFAULT 0,
+                cooldown_minutes BIGINT NOT NULL DEFAULT 60,
+                created_at VARCHAR(32) NOT NULL,
+                updated_at VARCHAR(32) NOT NULL,
+                KEY idx_auto_reply_priority (priority)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        ];
+
+        for ddl in ddls {
+            conn.query_drop(ddl)?;
+        }
+        // 幂等列迁移：兼容旧库结构（若列已存在则忽略 Duplicate column 错误）
+        let _ = conn.query_drop("ALTER TABLE accounts ADD COLUMN tags_json LONGTEXT NULL");
+        let _ = conn.query_drop(
+            "ALTER TABLE task_logs ADD COLUMN operator VARCHAR(64) NOT NULL DEFAULT ''",
+        );
+        let _ = conn.query_drop(
+            "ALTER TABLE panel_users ADD COLUMN token_version BIGINT NOT NULL DEFAULT 1",
+        );
+        Ok(())
+    }
+
+    fn run_crash_recovery(conn: &mut PooledConn) -> AppResult<()> {
+        let now = now_str();
+        conn.exec_drop(
+            "UPDATE task_items ti
+             INNER JOIN tasks t ON ti.task_id = t.id
+             SET ti.state = '结果未知',
+                 ti.note = '任务中断时未收到确认，请核实；不会自动重做此项',
+                 ti.updated_at = ?
+             WHERE ti.state IN ('发送中', '执行中', '加入中')
+               AND t.status IN ('执行中', '正在停止')",
+            (&now,),
+        )?;
+        conn.exec_drop(
+            "UPDATE tasks
+             SET status = '已中断，待继续',
+                 countdown = '',
+                 updated_at = ?
+             WHERE status IN ('执行中', '正在停止')",
+            (&now,),
+        )?;
+        Ok(())
+    }
+
+    pub fn db_size_bytes(&self) -> u64 {
+        let Ok(mut conn) = self.pool.get_conn() else {
+            return 0;
+        };
+        let row: Result<Option<Row>, _> = conn.query_first(
+            "SELECT CAST(COALESCE(SUM(data_length + index_length), 0) AS UNSIGNED)
+             FROM information_schema.tables
+             WHERE table_schema = DATABASE()",
+        );
+        match row {
+            Ok(Some(mut r)) => r.take_opt::<u64, usize>(0).and_then(Result::ok).unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    // ---------- Settings ----------
+
+    pub fn get_settings(&self) -> AppResult<AppSettings> {
+        let mut conn = self.conn()?;
+        let val: Option<String> =
+            conn.query_first("SELECT value FROM settings WHERE `key` = 'app_settings'")?;
+        match val {
+            Some(s) => Ok(serde_json::from_str(&s).unwrap_or_default()),
+            None => Ok(AppSettings::default()),
+        }
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> AppResult<()> {
+        let mut to_save = settings.clone();
+        if !to_save.save_proxy_password {
+            to_save.proxy_pass.clear();
+        }
+        let json = serde_json::to_string(&to_save).unwrap_or_else(|_| "{}".into());
+        let mut conn = self.conn()?;
+        conn.exec_drop(
+            "INSERT INTO settings(`key`, value) VALUES('app_settings', ?)
+             ON DUPLICATE KEY UPDATE value = ?",
+            (&json, &json),
+        )?;
+        Ok(())
+    }
+
+    pub fn get_admin_password_hash(&self) -> AppResult<Option<String>> {
+        let mut conn = self.conn()?;
+        let val: Option<String> =
+            conn.query_first("SELECT value FROM settings WHERE `key` = 'admin_password_hash'")?;
+        Ok(val.filter(|s| !s.trim().is_empty()))
+    }
+
+    pub fn set_admin_password_hash(&self, hash: &str) -> AppResult<()> {
+        let mut conn = self.conn()?;
+        conn.exec_drop(
+            "INSERT INTO settings(`key`, value) VALUES('admin_password_hash', ?)
+             ON DUPLICATE KEY UPDATE value = ?",
+            (hash, hash),
+        )?;
+        Ok(())
+    }
+
+    // ---------- Message Templates ----------
+
+    pub fn list_templates(&self) -> AppResult<Vec<MessageTemplate>> {
+        let mut conn = self.conn()?;
+        let rows: Vec<MessageTemplate> = conn.query_map(
+            "SELECT id, name, category, content, created_at, updated_at
+             FROM message_templates ORDER BY updated_at DESC",
+            |mut r: Row| MessageTemplate {
+                id: col_str(&mut r, 0),
+                name: col_str(&mut r, 1),
+                category: col_str(&mut r, 2),
+                content: col_str(&mut r, 3),
+                created_at: col_str(&mut r, 4),
+                updated_at: col_str(&mut r, 5),
+            },
+        )?;
+        Ok(rows)
+    }
+
+    pub fn upsert_template(&self, tpl: &MessageTemplate) -> AppResult<()> {
+        let mut conn = self.conn()?;
+        conn.exec_drop(
+            "INSERT INTO message_templates (id, name, category, content, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               name = ?,
+               category = ?,
+               content = ?,
+               updated_at = ?",
+            (
+                &tpl.id,
+                &tpl.name,
+                &tpl.category,
+                &tpl.content,
+                &tpl.created_at,
+                &tpl.updated_at,
+                &tpl.name,
+                &tpl.category,
+                &tpl.content,
+                &tpl.updated_at,
+            ),
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_template(&self, id: &str) -> AppResult<bool> {
+        let mut conn = self.conn()?;
+        conn.exec_drop("DELETE FROM message_templates WHERE id = ?", (id,))?;
+        Ok(conn.affected_rows() > 0)
+    }
+
+    // ---------- Target Presets ----------
+
+    pub fn list_target_presets(&self) -> AppResult<Vec<TargetPreset>> {
+        let mut conn = self.conn()?;
+        let rows: Vec<TargetPreset> = conn.query_map(
+            "SELECT id, name, targets_json, created_at, updated_at
+             FROM target_presets ORDER BY updated_at DESC",
+            |mut r: Row| {
+                let tj = col_str(&mut r, 2);
+                let targets: Vec<BroadcastTarget> = serde_json::from_str(&tj).unwrap_or_default();
+                TargetPreset {
+                    id: col_str(&mut r, 0),
+                    name: col_str(&mut r, 1),
+                    targets,
+                    created_at: col_str(&mut r, 3),
+                    updated_at: col_str(&mut r, 4),
+                }
+            },
+        )?;
+        Ok(rows)
+    }
+
+    pub fn upsert_target_preset(&self, preset: &TargetPreset) -> AppResult<()> {
+        let tj = serde_json::to_string(&preset.targets).unwrap_or_else(|_| "[]".into());
+        let mut conn = self.conn()?;
+        conn.exec_drop(
+            "INSERT INTO target_presets (id, name, targets_json, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               name = ?,
+               targets_json = ?,
+               updated_at = ?",
+            (
+                &preset.id,
+                &preset.name,
+                &tj,
+                &preset.created_at,
+                &preset.updated_at,
+                &preset.name,
+                &tj,
+                &preset.updated_at,
+            ),
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_target_preset(&self, id: &str) -> AppResult<bool> {
+        let mut conn = self.conn()?;
+        conn.exec_drop("DELETE FROM target_presets WHERE id = ?", (id,))?;
+        Ok(conn.affected_rows() > 0)
+    }
+
+    // ---------- Scheduled Jobs ----------
+
+    pub fn list_scheduled_jobs(&self) -> AppResult<Vec<ScheduledJob>> {
+        let mut conn = self.conn()?;
+        let rows: Vec<ScheduledJob> = conn.query_map(
+            "SELECT id, name, job_type, schedule_kind, run_at, daily_time, enabled,
+                    payload_json, last_run_at, last_status, created_at, updated_at
+             FROM scheduled_jobs ORDER BY created_at DESC",
+            map_scheduled_job_row,
+        )?;
+        Ok(rows)
+    }
+
+    pub fn get_scheduled_job(&self, id: &str) -> AppResult<Option<ScheduledJob>> {
+        let mut conn = self.conn()?;
+        let row: Option<Row> = conn.exec_first(
+            "SELECT id, name, job_type, schedule_kind, run_at, daily_time, enabled,
+                    payload_json, last_run_at, last_status, created_at, updated_at
+             FROM scheduled_jobs WHERE id = ?",
+            (id,),
+        )?;
+        Ok(row.map(map_scheduled_job_row))
+    }
+
+    pub fn upsert_scheduled_job(&self, job: &ScheduledJob) -> AppResult<()> {
+        let pj = serde_json::to_string(&job.payload).unwrap_or_else(|_| "{}".into());
+        let en = if job.enabled { 1i64 } else { 0i64 };
+        let mut conn = self.conn()?;
+        let params: Vec<Value> = vec![
+            job.id.clone().into(),
+            job.name.clone().into(),
+            job.job_type.clone().into(),
+            job.schedule_kind.clone().into(),
+            job.run_at.clone().into(),
+            job.daily_time.clone().into(),
+            en.into(),
+            pj.clone().into(),
+            job.last_run_at.clone().into(),
+            job.last_status.clone().into(),
+            job.created_at.clone().into(),
+            job.updated_at.clone().into(),
+            // ON DUPLICATE KEY UPDATE params:
+            job.name.clone().into(),
+            job.job_type.clone().into(),
+            job.schedule_kind.clone().into(),
+            job.run_at.clone().into(),
+            job.daily_time.clone().into(),
+            en.into(),
+            pj.into(),
+            job.last_run_at.clone().into(),
+            job.last_status.clone().into(),
+            job.updated_at.clone().into(),
+        ];
+        conn.exec_drop(
+            "INSERT INTO scheduled_jobs (
+                id, name, job_type, schedule_kind, run_at, daily_time, enabled,
+                payload_json, last_run_at, last_status, created_at, updated_at
+             ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+             ON DUPLICATE KEY UPDATE
+                name = ?,
+                job_type = ?,
+                schedule_kind = ?,
+                run_at = ?,
+                daily_time = ?,
+                enabled = ?,
+                payload_json = ?,
+                last_run_at = ?,
+                last_status = ?,
+                updated_at = ?",
+            params,
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_scheduled_job(&self, id: &str) -> AppResult<bool> {
+        let mut conn = self.conn()?;
+        conn.exec_drop("DELETE FROM scheduled_jobs WHERE id = ?", (id,))?;
+        Ok(conn.affected_rows() > 0)
+    }
+
+    pub fn mark_scheduled_job_ran(
+        &self,
+        id: &str,
+        last_run_at: &str,
+        last_status: &str,
+        disable_after: bool,
+    ) -> AppResult<()> {
+        let mut conn = self.conn()?;
+        if disable_after {
+            conn.exec_drop(
+                "UPDATE scheduled_jobs SET last_run_at=?, last_status=?, enabled=0, updated_at=? WHERE id=?",
+                (last_run_at, last_status, now_str(), id),
+            )?;
+        } else {
+            conn.exec_drop(
+                "UPDATE scheduled_jobs SET last_run_at=?, last_status=?, updated_at=? WHERE id=?",
+                (last_run_at, last_status, now_str(), id),
+            )?;
+        }
+        Ok(())
+    }
+
+    // ---------- Accounts ----------
+
+    pub fn list_accounts(&self) -> AppResult<Vec<AccountRecord>> {
+        let mut conn = self.conn()?;
+        let rows: Vec<AccountRecord> = conn.query_map(
+            "SELECT id, session_path, json_path, phone, fingerprint, name, username, status, about,
+                    restriction_status, restriction_checked_at, restriction_note, restriction_raw,
+                    connection_json, remark, is_master, created_at, updated_at, COALESCE(tags_json, '[]')
+             FROM accounts ORDER BY created_at DESC",
+            map_account_row,
+        )?;
+        Ok(rows)
+    }
+
+    pub fn get_account(&self, id: &str) -> AppResult<Option<AccountRecord>> {
+        let mut conn = self.conn()?;
+        let row: Option<Row> = conn.exec_first(
+            "SELECT id, session_path, json_path, phone, fingerprint, name, username, status, about,
+                    restriction_status, restriction_checked_at, restriction_note, restriction_raw,
+                    connection_json, remark, is_master, created_at, updated_at, COALESCE(tags_json, '[]')
+             FROM accounts WHERE id = ?",
+            (id,),
+        )?;
+        Ok(row.map(map_account_row))
+    }
+
+    pub fn find_account_by_phone_or_path(
+        &self,
+        phone: &str,
+        session_path: &str,
+    ) -> AppResult<Option<AccountRecord>> {
+        let mut conn = self.conn()?;
+        let row: Option<Row> = conn.exec_first(
+            "SELECT id, session_path, json_path, phone, fingerprint, name, username, status, about,
+                    restriction_status, restriction_checked_at, restriction_note, restriction_raw,
+                    connection_json, remark, is_master, created_at, updated_at, COALESCE(tags_json, '[]')
+             FROM accounts WHERE session_path = ? OR (phone != '' AND phone = ?) LIMIT 1",
+            (session_path, phone),
+        )?;
+        Ok(row.map(map_account_row))
+    }
+
+    pub fn upsert_account(&self, acc: &AccountRecord) -> AppResult<()> {
+        let conn_json =
+            serde_json::to_string(&acc.connection).unwrap_or_else(|_| r#"{"mode":"global"}"#.into());
+        let tags_json = serde_json::to_string(&acc.tags).unwrap_or_else(|_| "[]".into());
+        let is_master = if acc.is_master { 1i64 } else { 0i64 };
+        let about_val: Value = match &acc.about {
+            Some(s) => s.clone().into(),
+            None => Value::NULL,
+        };
+        let params: Vec<Value> = vec![
+            acc.id.clone().into(),
+            acc.session_path.clone().into(),
+            acc.json_path.clone().into(),
+            acc.phone.clone().into(),
+            acc.fingerprint.clone().into(),
+            acc.name.clone().into(),
+            acc.username.clone().into(),
+            acc.status.clone().into(),
+            about_val.clone(),
+            acc.restriction_status.clone().into(),
+            acc.restriction_checked_at.clone().into(),
+            acc.restriction_note.clone().into(),
+            acc.restriction_raw.clone().into(),
+            conn_json.clone().into(),
+            acc.remark.clone().into(),
+            is_master.into(),
+            acc.created_at.clone().into(),
+            acc.updated_at.clone().into(),
+            tags_json.clone().into(),
+            // ON DUPLICATE KEY UPDATE params:
+            acc.session_path.clone().into(),
+            acc.json_path.clone().into(),
+            acc.phone.clone().into(),
+            acc.fingerprint.clone().into(),
+            acc.name.clone().into(),
+            acc.username.clone().into(),
+            acc.status.clone().into(),
+            about_val,
+            acc.restriction_status.clone().into(),
+            acc.restriction_checked_at.clone().into(),
+            acc.restriction_note.clone().into(),
+            acc.restriction_raw.clone().into(),
+            conn_json.into(),
+            acc.remark.clone().into(),
+            is_master.into(),
+            acc.updated_at.clone().into(),
+            tags_json.into(),
+        ];
+        let mut conn = self.conn()?;
+        conn.exec_drop(
+            "INSERT INTO accounts (
+                id, session_path, json_path, phone, fingerprint, name, username, status, about,
+                restriction_status, restriction_checked_at, restriction_note, restriction_raw,
+                connection_json, remark, is_master, created_at, updated_at, tags_json
+             ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+             ON DUPLICATE KEY UPDATE
+                session_path=?,
+                json_path=?,
+                phone=?,
+                fingerprint=?,
+                name=?,
+                username=?,
+                status=?,
+                about=?,
+                restriction_status=?,
+                restriction_checked_at=?,
+                restriction_note=?,
+                restriction_raw=?,
+                connection_json=?,
+                remark=?,
+                is_master=?,
+                updated_at=?,
+                tags_json=?",
+            params,
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_accounts(&self, ids: &[String]) -> AppResult<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        // 使用单事务原子批量删除账号与已加群缓存，避免中途中断产生孤儿缓存并降低往返开销
+        let mut conn = self.conn()?;
+        let mut tx = conn.start_transaction(TxOpts::default())?;
+        let del_acc = tx.prep("DELETE FROM accounts WHERE id = ?")?;
+        let del_grp = tx.prep("DELETE FROM joined_groups_cache WHERE account_id = ?")?;
+        let mut count = 0usize;
+        for id in ids {
+            tx.exec_drop(&del_acc, (id,))?;
+            count += tx.affected_rows() as usize;
+            let _ = tx.exec_drop(&del_grp, (id,));
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    // ---------- Joined Groups Cache ----------
+
+    pub fn save_joined_groups(
+        &self,
+        account_id: &str,
+        complete: bool,
+        note: &str,
+        groups: &[JoinedGroupInfo],
+    ) -> AppResult<()> {
+        self.save_joined_groups_with_time(account_id, &now_str(), complete, note, groups)
+    }
+
+    fn save_joined_groups_with_time(
+        &self,
+        account_id: &str,
+        fetched_at: &str,
+        complete: bool,
+        note: &str,
+        groups: &[JoinedGroupInfo],
+    ) -> AppResult<()> {
+        let json = serde_json::to_string(groups).unwrap_or_else(|_| "[]".into());
+        let comp = if complete { 1i64 } else { 0i64 };
+        let mut conn = self.conn()?;
+        conn.exec_drop(
+            "INSERT INTO joined_groups_cache(account_id, fetched_at, complete, note, groups_json)
+             VALUES(?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               fetched_at = ?,
+               complete = ?,
+               note = ?,
+               groups_json = ?",
+            (
+                account_id,
+                fetched_at,
+                comp,
+                note,
+                &json,
+                fetched_at,
+                comp,
+                note,
+                &json,
+            ),
+        )?;
+        Ok(())
+    }
+
+    pub fn get_joined_groups_cache(
+        &self,
+        account_id: &str,
+    ) -> AppResult<Option<(String, bool, String, Vec<JoinedGroupInfo>)>> {
+        let mut conn = self.conn()?;
+        let row: Option<Row> = conn.exec_first(
+            "SELECT fetched_at, complete, note, groups_json FROM joined_groups_cache WHERE account_id = ?",
+            (account_id,),
+        )?;
+        Ok(row.map(|mut r| {
+            let fetched_at = col_str(&mut r, 0);
+            let complete = col_bool(&mut r, 1);
+            let note = col_str(&mut r, 2);
+            let groups_json = col_str(&mut r, 3);
+            let groups: Vec<JoinedGroupInfo> =
+                serde_json::from_str(&groups_json).unwrap_or_default();
+            (fetched_at, complete, note, groups)
+        }))
+    }
+
+    // ---------- Tasks & Task Items ----------
+
+    pub fn create_task(&self, task: &TaskRecord) -> AppResult<()> {
+        let cfg = serde_json::to_string(&task.config).unwrap_or_else(|_| "{}".into());
+        let stats = serde_json::to_string(&task.stats).unwrap_or_else(|_| "{}".into());
+        let params: Vec<Value> = vec![
+            task.id.clone().into(),
+            task.name.clone().into(),
+            task.kind.as_str().into(),
+            task.status.clone().into(),
+            task.created_at.clone().into(),
+            task.updated_at.clone().into(),
+            task.hold_until.into(),
+            task.summary.clone().into(),
+            task.countdown.clone().into(),
+            (task.total as i64).into(),
+            (task.processed as i64).into(),
+            (task.succeeded as i64).into(),
+            (task.failed as i64).into(),
+            (task.skipped as i64).into(),
+            cfg.into(),
+            stats.into(),
+        ];
+        let mut conn = self.conn()?;
+        conn.exec_drop(
+            "INSERT INTO tasks(
+                id, name, kind, status, created_at, updated_at, hold_until, summary, countdown,
+                total, processed, succeeded, failed, skipped, config_json, stats_json
+             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            params,
+        )?;
+        Ok(())
+    }
+
+    fn upsert_task_for_migration(&self, task: &TaskRecord) -> AppResult<()> {
+        let cfg = serde_json::to_string(&task.config).unwrap_or_else(|_| "{}".into());
+        let stats = serde_json::to_string(&task.stats).unwrap_or_else(|_| "{}".into());
+        let params: Vec<Value> = vec![
+            task.id.clone().into(),
+            task.name.clone().into(),
+            task.kind.as_str().into(),
+            task.status.clone().into(),
+            task.created_at.clone().into(),
+            task.updated_at.clone().into(),
+            task.hold_until.into(),
+            task.summary.clone().into(),
+            task.countdown.clone().into(),
+            (task.total as i64).into(),
+            (task.processed as i64).into(),
+            (task.succeeded as i64).into(),
+            (task.failed as i64).into(),
+            (task.skipped as i64).into(),
+            cfg.clone().into(),
+            stats.clone().into(),
+            // ON DUPLICATE KEY UPDATE
+            task.name.clone().into(),
+            task.status.clone().into(),
+            task.updated_at.clone().into(),
+            task.hold_until.into(),
+            task.summary.clone().into(),
+            task.countdown.clone().into(),
+            (task.total as i64).into(),
+            (task.processed as i64).into(),
+            (task.succeeded as i64).into(),
+            (task.failed as i64).into(),
+            (task.skipped as i64).into(),
+            cfg.into(),
+            stats.into(),
+        ];
+        let mut conn = self.conn()?;
+        conn.exec_drop(
+            "INSERT INTO tasks(
+                id, name, kind, status, created_at, updated_at, hold_until, summary, countdown,
+                total, processed, succeeded, failed, skipped, config_json, stats_json
+             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+             ON DUPLICATE KEY UPDATE
+                name=?, status=?, updated_at=?, hold_until=?, summary=?, countdown=?,
+                total=?, processed=?, succeeded=?, failed=?, skipped=?,
+                config_json=?, stats_json=?",
+            params,
+        )?;
+        Ok(())
+    }
+
+    pub fn update_task(&self, task: &TaskRecord) -> AppResult<()> {
+        let cfg = serde_json::to_string(&task.config).unwrap_or_else(|_| "{}".into());
+        let stats = serde_json::to_string(&task.stats).unwrap_or_else(|_| "{}".into());
+        let params: Vec<Value> = vec![
+            task.name.clone().into(),
+            task.status.clone().into(),
+            task.updated_at.clone().into(),
+            task.hold_until.into(),
+            task.summary.clone().into(),
+            task.countdown.clone().into(),
+            (task.total as i64).into(),
+            (task.processed as i64).into(),
+            (task.succeeded as i64).into(),
+            (task.failed as i64).into(),
+            (task.skipped as i64).into(),
+            cfg.into(),
+            stats.into(),
+            task.id.clone().into(),
+        ];
+        let mut conn = self.conn()?;
+        conn.exec_drop(
+            "UPDATE tasks SET
+                name=?, status=?, updated_at=?, hold_until=?, summary=?, countdown=?,
+                total=?, processed=?, succeeded=?, failed=?, skipped=?,
+                config_json=?, stats_json=?
+             WHERE id=?",
+            params,
+        )?;
+        Ok(())
+    }
+
+    pub fn rename_task(&self, id: &str, name: &str) -> AppResult<bool> {
+        let mut conn = self.conn()?;
+        conn.exec_drop(
+            "UPDATE tasks SET name=?, updated_at=? WHERE id=?",
+            (name, now_str(), id),
+        )?;
+        Ok(conn.affected_rows() > 0)
+    }
+
+    pub fn get_task(&self, id: &str) -> AppResult<Option<TaskRecord>> {
+        let mut conn = self.conn()?;
+        let row: Option<Row> = conn.exec_first(
+            "SELECT id, name, kind, status, created_at, updated_at, hold_until, summary, countdown,
+                    total, processed, succeeded, failed, skipped, config_json, stats_json
+             FROM tasks WHERE id=?",
+            (id,),
+        )?;
+        Ok(row.map(map_task_row))
+    }
+
+    pub fn list_tasks(&self, kinds: Option<&[TaskKind]>) -> AppResult<Vec<TaskRecord>> {
+        let mut conn = self.conn()?;
+        let rows: Vec<TaskRecord> = conn.query_map(
+            "SELECT id, name, kind, status, created_at, updated_at, hold_until, summary, countdown,
+                    total, processed, succeeded, failed, skipped, config_json, stats_json
+             FROM tasks ORDER BY created_at DESC",
+            map_task_row,
+        )?;
+        if let Some(filter) = kinds {
+            Ok(rows
+                .into_iter()
+                .filter(|t| filter.contains(&t.kind))
+                .collect())
+        } else {
+            Ok(rows)
+        }
+    }
+
+    pub fn delete_task(&self, id: &str) -> AppResult<bool> {
+        // 单事务同时清理任务明细与主记录，防止产生孤立 task_items
+        let mut conn = self.conn()?;
+        let mut tx = conn.start_transaction(TxOpts::default())?;
+        tx.exec_drop("DELETE FROM task_items WHERE task_id=?", (id,))?;
+        tx.exec_drop("DELETE FROM tasks WHERE id=?", (id,))?;
+        let deleted = tx.affected_rows() > 0;
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    pub fn upsert_task_item(&self, item: &TaskItemRecord) -> AppResult<()> {
+        let params: Vec<Value> = vec![
+            item.task_id.clone().into(),
+            item.item_key.clone().into(),
+            item.seq.into(),
+            item.account_label.clone().into(),
+            item.target_label.clone().into(),
+            item.state.clone().into(),
+            item.note.clone().into(),
+            item.updated_at.clone().into(),
+            // ON DUPLICATE KEY UPDATE
+            item.seq.into(),
+            item.account_label.clone().into(),
+            item.account_label.clone().into(),
+            item.target_label.clone().into(),
+            item.target_label.clone().into(),
+            item.state.clone().into(),
+            item.note.clone().into(),
+            item.updated_at.clone().into(),
+        ];
+        let mut conn = self.conn()?;
+        conn.exec_drop(
+            "INSERT INTO task_items(task_id, item_key, seq, account_label, target_label, state, note, updated_at)
+             VALUES(?,?,?,?,?,?,?,?)
+             ON DUPLICATE KEY UPDATE
+                seq=?,
+                account_label=IF(? != '', ?, account_label),
+                target_label=IF(? != '', ?, target_label),
+                state=?,
+                note=?,
+                updated_at=?",
+            params,
+        )?;
+        Ok(())
+    }
+
+    pub fn list_task_items(&self, task_id: &str) -> AppResult<Vec<TaskItemRecord>> {
+        let mut conn = self.conn()?;
+        let rows: Vec<TaskItemRecord> = conn.exec_map(
+            "SELECT task_id, item_key, seq, account_label, target_label, state, note, updated_at
+             FROM task_items WHERE task_id=? ORDER BY seq ASC, updated_at ASC",
+            (task_id,),
+            |mut r: Row| TaskItemRecord {
+                task_id: col_str(&mut r, 0),
+                item_key: col_str(&mut r, 1),
+                seq: col_i64(&mut r, 2),
+                account_label: col_str(&mut r, 3),
+                target_label: col_str(&mut r, 4),
+                state: col_str(&mut r, 5),
+                note: col_str(&mut r, 6),
+                updated_at: col_str(&mut r, 7),
+            },
+        )?;
+        Ok(rows)
+    }
+
+    pub fn list_all_task_items(&self) -> AppResult<Vec<TaskItemRecord>> {
+        let mut conn = self.conn()?;
+        let rows: Vec<TaskItemRecord> = conn.query_map(
+            "SELECT task_id, item_key, seq, account_label, target_label, state, note, updated_at
+             FROM task_items ORDER BY task_id ASC, seq ASC",
+            |mut r: Row| TaskItemRecord {
+                task_id: col_str(&mut r, 0),
+                item_key: col_str(&mut r, 1),
+                seq: col_i64(&mut r, 2),
+                account_label: col_str(&mut r, 3),
+                target_label: col_str(&mut r, 4),
+                state: col_str(&mut r, 5),
+                note: col_str(&mut r, 6),
+                updated_at: col_str(&mut r, 7),
+            },
+        )?;
+        Ok(rows)
+    }
+
+    /// 单条 SQL 查询近期群发任务的失败明细，替代 N+1 往返查询。
+    pub fn list_failed_broadcast_items(
+        &self,
+        since_ts: &str,
+        max_tasks: usize,
+    ) -> AppResult<Vec<TaskItemRecord>> {
+        let mut conn = self.conn()?;
+        let cap = max_tasks.clamp(1, 200) as i64;
+        let rows: Vec<TaskItemRecord> = conn.exec_map(
+            "SELECT ti.task_id, ti.item_key, ti.seq, ti.account_label, ti.target_label, ti.state, ti.note, ti.updated_at
+             FROM task_items ti
+             INNER JOIN (
+                 SELECT id FROM tasks
+                 WHERE kind = 'broadcast'
+                 ORDER BY created_at DESC
+                 LIMIT ?
+             ) recent ON ti.task_id = recent.id
+             WHERE ti.state = '失败' AND ti.updated_at >= ?
+             ORDER BY ti.updated_at DESC",
+            (cap, since_ts),
+            |mut r: Row| TaskItemRecord {
+                task_id: col_str(&mut r, 0),
+                item_key: col_str(&mut r, 1),
+                seq: col_i64(&mut r, 2),
+                account_label: col_str(&mut r, 3),
+                target_label: col_str(&mut r, 4),
+                state: col_str(&mut r, 5),
+                note: col_str(&mut r, 6),
+                updated_at: col_str(&mut r, 7),
+            },
+        )?;
+        Ok(rows)
+    }
+
+    // ---------- Direct Message Dedup Ledger ----------
+
+    pub fn dedup_contains(&self, user_id: i64) -> AppResult<bool> {
+        let mut conn = self.conn()?;
+        let found: Option<i64> = conn.exec_first(
+            "SELECT 1 FROM dedup_recipients WHERE user_id=?",
+            (user_id,),
+        )?;
+        Ok(found.is_some())
+    }
+
+    pub fn dedup_reserve(&self, user_id: i64, sender_id: i64) -> AppResult<bool> {
+        let mut conn = self.conn()?;
+        conn.exec_drop(
+            "INSERT IGNORE INTO dedup_recipients(user_id, status, sender_id, updated)
+             VALUES(?, 'sending', ?, ?)",
+            (user_id, sender_id, now_str()),
+        )?;
+        Ok(conn.affected_rows() > 0)
+    }
+
+    pub fn dedup_mark_sent(&self, user_id: i64) -> AppResult<()> {
+        let mut conn = self.conn()?;
+        conn.exec_drop(
+            "UPDATE dedup_recipients SET status='sent', updated=? WHERE user_id=?",
+            (now_str(), user_id),
+        )?;
+        Ok(())
+    }
+
+    pub fn dedup_release(&self, user_id: i64) -> AppResult<()> {
+        let mut conn = self.conn()?;
+        conn.exec_drop(
+            "DELETE FROM dedup_recipients WHERE user_id=? AND status='sending'",
+            (user_id,),
+        )?;
+        Ok(())
+    }
+
+    pub fn dedup_stats(&self) -> AppResult<(usize, usize)> {
+        let mut conn = self.conn()?;
+        let sent: i64 = conn
+            .query_first("SELECT COUNT(*) FROM dedup_recipients WHERE status='sent'")?
+            .unwrap_or(0);
+        let pending: i64 = conn
+            .query_first("SELECT COUNT(*) FROM dedup_recipients WHERE status!='sent'")?
+            .unwrap_or(0);
+        Ok((sent.max(0) as usize, pending.max(0) as usize))
+    }
+
+    pub fn dedup_clear(&self) -> AppResult<usize> {
+        let mut conn = self.conn()?;
+        conn.query_drop("DELETE FROM dedup_recipients")?;
+        Ok(conn.affected_rows() as usize)
+    }
+
+    pub fn dedup_list(&self, search: Option<&str>, limit: usize) -> AppResult<Vec<DedupEntry>> {
+        let mut conn = self.conn()?;
+        let cap = limit.clamp(1, 50_000) as i64;
+        let q = search.map(str::trim).filter(|s| !s.is_empty());
+        let rows: Vec<DedupEntry> = if let Some(kw) = q {
+            let pat = format!("%{kw}%");
+            conn.exec_map(
+                "SELECT user_id, status, sender_id, updated FROM dedup_recipients
+                 WHERE CAST(user_id AS CHAR) LIKE ? OR status LIKE ? OR CAST(sender_id AS CHAR) LIKE ?
+                 ORDER BY updated DESC LIMIT ?",
+                (&pat, &pat, &pat, cap),
+                |mut r: Row| DedupEntry {
+                    user_id: col_i64(&mut r, 0),
+                    status: col_str(&mut r, 1),
+                    sender_id: col_i64(&mut r, 2),
+                    updated: col_str(&mut r, 3),
+                },
+            )?
+        } else {
+            conn.exec_map(
+                "SELECT user_id, status, sender_id, updated FROM dedup_recipients
+                 ORDER BY updated DESC LIMIT ?",
+                (cap,),
+                |mut r: Row| DedupEntry {
+                    user_id: col_i64(&mut r, 0),
+                    status: col_str(&mut r, 1),
+                    sender_id: col_i64(&mut r, 2),
+                    updated: col_str(&mut r, 3),
+                },
+            )?
+        };
+        Ok(rows)
+    }
+
+    pub fn dedup_add_blacklist(&self, user_ids: &[i64]) -> AppResult<usize> {
+        let valid_ids: Vec<i64> = user_ids.iter().copied().filter(|&uid| uid > 0).collect();
+        if valid_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn()?;
+        let now = now_str();
+        let mut added = 0usize;
+        // 按每 1000 条分批事务 + 预编译语句写入黑名单，兼顾高吞吐与大批量导入稳定性
+        for chunk in valid_ids.chunks(1000) {
+            let mut tx = conn.start_transaction(TxOpts::default())?;
+            let stmt = tx.prep(
+                "INSERT INTO dedup_recipients(user_id, status, sender_id, updated)
+                 VALUES(?, 'blacklist', 0, ?)
+                 ON DUPLICATE KEY UPDATE status='blacklist', sender_id=0, updated=?",
+            )?;
+            for &uid in chunk {
+                tx.exec_drop(&stmt, (uid, &now, &now))?;
+                added += 1;
+            }
+            tx.commit()?;
+        }
+        Ok(added)
+    }
+
+    pub fn dedup_remove(&self, user_id: i64) -> AppResult<bool> {
+        let mut conn = self.conn()?;
+        conn.exec_drop("DELETE FROM dedup_recipients WHERE user_id=?", (user_id,))?;
+        Ok(conn.affected_rows() > 0)
+    }
+
+    /// 按 1000 条分批事务 + 预编译语句幂等导入防重账本记录，避免单次大事务撑爆 undo 日志或网络往返瓶颈。
+    pub fn dedup_import_batch(&self, entries: &[DedupEntry]) -> AppResult<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn()?;
+        let mut inserted = 0usize;
+        for chunk in entries.chunks(1000) {
+            let mut tx = conn.start_transaction(TxOpts::default())?;
+            let stmt = tx.prep(
+                "INSERT IGNORE INTO dedup_recipients(user_id, status, sender_id, updated) VALUES(?, ?, ?, ?)",
+            )?;
+            for entry in chunk {
+                tx.exec_drop(&stmt, (entry.user_id, &entry.status, entry.sender_id, &entry.updated))?;
+                if tx.affected_rows() > 0 {
+                    inserted += 1;
+                }
+            }
+            tx.commit()?;
+        }
+        Ok(inserted)
+    }
+
+    // ---------- Panel Sub-Users (RBAC) ----------
+
+    pub fn list_panel_users(&self) -> AppResult<Vec<PanelUser>> {
+        let mut conn = self.conn()?;
+        let rows: Vec<PanelUser> = conn.query_map(
+            "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at, COALESCE(token_version, 1)
+             FROM panel_users ORDER BY created_at ASC",
+            map_panel_user_row,
+        )?;
+        Ok(rows)
+    }
+
+    pub fn get_panel_user(&self, id: &str) -> AppResult<Option<PanelUser>> {
+        let mut conn = self.conn()?;
+        let row: Option<Row> = conn.exec_first(
+            "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at, COALESCE(token_version, 1)
+             FROM panel_users WHERE id = ?",
+            (id,),
+        )?;
+        Ok(row.map(map_panel_user_row))
+    }
+
+    pub fn get_panel_user_by_username(&self, username: &str) -> AppResult<Option<PanelUser>> {
+        let mut conn = self.conn()?;
+        let row: Option<Row> = conn.exec_first(
+            "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at, COALESCE(token_version, 1)
+             FROM panel_users WHERE LOWER(username) = LOWER(?)",
+            (username.trim(),),
+        )?;
+        Ok(row.map(map_panel_user_row))
+    }
+
+    pub fn upsert_panel_user(&self, user: &PanelUser) -> AppResult<()> {
+        let enabled = if user.enabled { 1i64 } else { 0i64 };
+        let ver = user.token_version.max(1);
+        let params: Vec<Value> = vec![
+            user.id.clone().into(),
+            user.username.clone().into(),
+            user.password_hash.clone().into(),
+            user.role.clone().into(),
+            enabled.into(),
+            user.remark.clone().into(),
+            ver.into(),
+            user.created_at.clone().into(),
+            user.updated_at.clone().into(),
+            // ON DUPLICATE KEY UPDATE:
+            user.username.clone().into(),
+            user.password_hash.clone().into(),
+            user.role.clone().into(),
+            enabled.into(),
+            user.remark.clone().into(),
+            ver.into(),
+            user.updated_at.clone().into(),
+        ];
+        let mut conn = self.conn()?;
+        conn.exec_drop(
+            "INSERT INTO panel_users(id, username, password_hash, role, enabled, remark, token_version, created_at, updated_at)
+             VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+                username=?, password_hash=?, role=?, enabled=?, remark=?, token_version=?, updated_at=?",
+            params,
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_panel_user(&self, id: &str) -> AppResult<bool> {
+        let mut conn = self.conn()?;
+        conn.exec_drop("DELETE FROM panel_users WHERE id = ?", (id,))?;
+        Ok(conn.affected_rows() > 0)
+    }
+
+    // ---------- Auto-Reply Rules ----------
+
+    pub fn list_auto_reply_rules(&self) -> AppResult<Vec<AutoReplyRule>> {
+        let mut conn = self.conn()?;
+        let rows: Vec<AutoReplyRule> = conn.query_map(
+            "SELECT id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
+                    reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at
+             FROM auto_reply_rules ORDER BY priority ASC, updated_at DESC",
+            map_auto_reply_rule_row,
+        )?;
+        Ok(rows)
+    }
+
+    pub fn upsert_auto_reply_rule(&self, rule: &AutoReplyRule) -> AppResult<()> {
+        let kw_json = serde_json::to_string(&rule.keywords).unwrap_or_else(|_| "[]".into());
+        let ex_json = serde_json::to_string(&rule.exclude_keywords).unwrap_or_else(|_| "[]".into());
+        let enabled = if rule.enabled { 1i64 } else { 0i64 };
+        let notify = if rule.notify_on_hit { 1i64 } else { 0i64 };
+        let img_val: Value = match &rule.image_path {
+            Some(s) => s.clone().into(),
+            None => Value::NULL,
+        };
+        let params: Vec<Value> = vec![
+            rule.id.clone().into(),
+            rule.name.clone().into(),
+            enabled.into(),
+            (rule.priority as i64).into(),
+            rule.match_mode.clone().into(),
+            kw_json.clone().into(),
+            ex_json.clone().into(),
+            rule.reply_text.clone().into(),
+            img_val.clone(),
+            notify.into(),
+            (rule.cooldown_minutes as i64).into(),
+            rule.created_at.clone().into(),
+            rule.updated_at.clone().into(),
+            // ON DUPLICATE KEY UPDATE:
+            rule.name.clone().into(),
+            enabled.into(),
+            (rule.priority as i64).into(),
+            rule.match_mode.clone().into(),
+            kw_json.into(),
+            ex_json.into(),
+            rule.reply_text.clone().into(),
+            img_val,
+            notify.into(),
+            (rule.cooldown_minutes as i64).into(),
+            rule.updated_at.clone().into(),
+        ];
+        let mut conn = self.conn()?;
+        conn.exec_drop(
+            "INSERT INTO auto_reply_rules(
+                id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
+                reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at
+             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+             ON DUPLICATE KEY UPDATE
+                name=?, enabled=?, priority=?, match_mode=?, keywords_json=?, exclude_keywords_json=?,
+                reply_text=?, image_path=?, notify_on_hit=?, cooldown_minutes=?, updated_at=?",
+            params,
+        )?;
+        Ok(())
+    }
+
+    pub fn toggle_auto_reply_rule(&self, id: &str, enabled: bool) -> AppResult<Option<AutoReplyRule>> {
+        let mut conn = self.conn()?;
+        let en = if enabled { 1i64 } else { 0i64 };
+        conn.exec_drop(
+            "UPDATE auto_reply_rules SET enabled = ?, updated_at = ? WHERE id = ?",
+            (en, now_str(), id),
+        )?;
+        if conn.affected_rows() == 0 {
+            return Ok(None);
+        }
+        // 在同一连接上直接按主键点查更新后的规则，避免全表扫描与多余连接池往返
+        let row: Option<Row> = conn.exec_first(
+            "SELECT id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
+                    reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at
+             FROM auto_reply_rules WHERE id = ?",
+            (id,),
+        )?;
+        Ok(row.map(map_auto_reply_rule_row))
+    }
+
+    pub fn delete_auto_reply_rule(&self, id: &str) -> AppResult<bool> {
+        let mut conn = self.conn()?;
+        conn.exec_drop("DELETE FROM auto_reply_rules WHERE id = ?", (id,))?;
+        Ok(conn.affected_rows() > 0)
+    }
+
+    // ---------- Task Logs ----------
+
+    pub fn append_log(&self, phone: &str, op: &str, state: &str, note: &str) -> AppResult<LogEntry> {
+        self.append_log_with_operator(phone, op, state, note, "")
+    }
+
+    pub fn append_log_with_operator(
+        &self,
+        phone: &str,
+        op: &str,
+        state: &str,
+        note: &str,
+        operator: &str,
+    ) -> AppResult<LogEntry> {
+        let entry = LogEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            time: now_str(),
+            phone: phone.to_string(),
+            op: op.to_string(),
+            state: state.to_string(),
+            note: note.to_string(),
+            operator: operator.to_string(),
+        };
+        let mut conn = self.conn()?;
+        conn.exec_drop(
+            "INSERT INTO task_logs(id, time, phone, op, state, note, operator) VALUES(?, ?, ?, ?, ?, ?, ?)",
+            (
+                &entry.id,
+                &entry.time,
+                &entry.phone,
+                &entry.op,
+                &entry.state,
+                &entry.note,
+                &entry.operator,
+            ),
+        )?;
+        Ok(entry)
+    }
+
+    pub fn read_logs(&self, limit: usize) -> AppResult<Vec<LogEntry>> {
+        let mut conn = self.conn()?;
+        let rows: Vec<LogEntry> = if limit > 0 {
+            conn.exec_map(
+                "SELECT id, time, phone, op, state, note, COALESCE(operator, '') FROM task_logs ORDER BY seq DESC LIMIT ?",
+                (limit as i64,),
+                map_log_row,
+            )?
+        } else {
+            conn.query_map(
+                "SELECT id, time, phone, op, state, note, COALESCE(operator, '') FROM task_logs ORDER BY seq DESC",
+                map_log_row,
+            )?
+        };
+        Ok(rows)
+    }
+
+    pub fn clear_logs(&self) -> AppResult<()> {
+        let mut conn = self.conn()?;
+        conn.query_drop("DELETE FROM task_logs")?;
+        Ok(())
+    }
+
+    pub fn ping(&self) -> AppResult<()> {
+        let mut conn = self.conn()?;
+        let _: Option<i64> = conn.query_first("SELECT 1")?;
+        Ok(())
+    }
+
+    pub fn get_token_version(&self) -> AppResult<i64> {
+        let mut conn = self.conn()?;
+        let val: Option<String> =
+            conn.query_first("SELECT value FROM settings WHERE `key` = 'auth_token_version'")?;
+        Ok(val.and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(1))
+    }
+
+    pub fn bump_token_version(&self) -> AppResult<i64> {
+        let mut conn = self.conn()?;
+        let cur: i64 = conn
+            .query_first::<String, _>(
+                "SELECT value FROM settings WHERE `key` = 'auth_token_version'",
+            )?
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(1);
+        let next = cur.saturating_add(1);
+        let next_str = next.to_string();
+        conn.exec_drop(
+            "INSERT INTO settings(`key`, value) VALUES('auth_token_version', ?)
+             ON DUPLICATE KEY UPDATE value = ?",
+            (&next_str, &next_str),
+        )?;
+        Ok(next)
+    }
+
+    pub fn delete_finished_tasks(&self, protected_ids: &[String]) -> AppResult<Vec<String>> {
+        let mut conn = self.conn()?;
+        let ids: Vec<String> = conn.query_map(
+            "SELECT id FROM tasks WHERE status NOT IN ('执行中', '正在停止', '已中断，待继续')",
+            |mut r: Row| col_str(&mut r, 0),
+        )?;
+        let targets: Vec<String> = ids
+            .into_iter()
+            .filter(|id| !protected_ids.iter().any(|p| p == id))
+            .collect();
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        // 单事务原子批量删除已结束任务及其明细，避免半删状态并显著减少往返开销
+        let mut tx = conn.start_transaction(TxOpts::default())?;
+        let mut deleted = Vec::new();
+        for id in targets {
+            tx.exec_drop("DELETE FROM task_items WHERE task_id=?", (&id,))?;
+            tx.exec_drop("DELETE FROM tasks WHERE id=?", (&id,))?;
+            if tx.affected_rows() > 0 {
+                deleted.push(id);
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    pub fn query_logs(
+        &self,
+        filter: &super::LogFilter,
+        limit: usize,
+    ) -> AppResult<Vec<LogEntry>> {
+        let mut sql = String::from(
+            "SELECT id, time, phone, op, state, note, COALESCE(operator, '') FROM task_logs WHERE 1=1",
+        );
+        let mut params: Vec<Value> = Vec::new();
+
+        if let Some(p) = filter.phone.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND phone LIKE ?");
+            params.push(format!("%{p}%").into());
+        }
+        if let Some(st) = filter.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND state = ?");
+            params.push(st.to_string().into());
+        }
+        if let Some(df) = filter
+            .date_from
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sql.push_str(" AND time >= ?");
+            params.push(format!("{df} 00:00:00").into());
+        }
+        if let Some(dt) = filter
+            .date_to
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sql.push_str(" AND time <= ?");
+            params.push(format!("{dt} 23:59:59").into());
+        }
+        if let Some(kw) = filter.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let pat = format!("%{kw}%");
+            sql.push_str(
+                " AND (phone LIKE ? OR op LIKE ? OR state LIKE ? OR note LIKE ? OR operator LIKE ?)",
+            );
+            params.push(pat.clone().into());
+            params.push(pat.clone().into());
+            params.push(pat.clone().into());
+            params.push(pat.clone().into());
+            params.push(pat.into());
+        }
+
+        sql.push_str(" ORDER BY seq DESC");
+        if limit > 0 {
+            sql.push_str(" LIMIT ?");
+            params.push((limit as i64).into());
+        }
+
+        let mut conn = self.conn()?;
+        let rows: Vec<LogEntry> = conn.exec_map(&sql, params, map_log_row)?;
+        Ok(rows)
+    }
+
+    pub fn prune_old_logs(&self, max_keep: usize) -> AppResult<usize> {
+        if max_keep == 0 {
+            return Ok(0);
+        }
+        let mut conn = self.conn()?;
+        let cutoff: Option<i64> = conn.exec_first(
+            "SELECT seq FROM task_logs ORDER BY seq DESC LIMIT 1 OFFSET ?",
+            (max_keep as i64,),
+        )?;
+        let Some(seq) = cutoff else {
+            return Ok(0);
+        };
+        conn.exec_drop("DELETE FROM task_logs WHERE seq <= ?", (seq,))?;
+        Ok(conn.affected_rows() as usize)
+    }
+
+    // ---------- SQLite -> MySQL Idempotent Migration ----------
+
+    pub fn import_sqlite_snapshot(&self, snap: SqliteSnapshot) -> AppResult<SqliteMigrationReport> {
+        let mut report = SqliteMigrationReport::default();
+
+        if let Some(ref s) = snap.app_settings {
+            self.save_settings(s)?;
+            report.settings += 1;
+        }
+        if let Some(ref hash) = snap.admin_password_hash {
+            if self.get_admin_password_hash()?.is_none() {
+                self.set_admin_password_hash(hash)?;
+                report.settings += 1;
+            }
+        }
+
+        for acc in &snap.accounts {
+            self.upsert_account(acc)?;
+            report.accounts += 1;
+        }
+
+        for (account_id, fetched_at, complete, note, groups) in &snap.joined_groups_caches {
+            self.save_joined_groups_with_time(account_id, fetched_at, *complete, note, groups)?;
+            report.joined_groups_caches += 1;
+        }
+
+        for tpl in &snap.templates {
+            self.upsert_template(tpl)?;
+            report.templates += 1;
+        }
+
+        for preset in &snap.target_presets {
+            self.upsert_target_preset(preset)?;
+            report.target_presets += 1;
+        }
+
+        for job in &snap.scheduled_jobs {
+            self.upsert_scheduled_job(job)?;
+            report.scheduled_jobs += 1;
+        }
+
+        for rule in &snap.auto_reply_rules {
+            self.upsert_auto_reply_rule(rule)?;
+            report.auto_reply_rules += 1;
+        }
+
+        for user in &snap.panel_users {
+            if user.username.trim().is_empty() || user.password_hash.trim().is_empty() {
+                continue;
+            }
+            if let Ok(Some(existing)) = self.get_panel_user_by_username(&user.username) {
+                if existing.id != user.id {
+                    continue;
+                }
+            }
+            self.upsert_panel_user(user)?;
+            report.panel_users += 1;
+        }
+
+        for task in &snap.tasks {
+            self.upsert_task_for_migration(task)?;
+            report.tasks += 1;
+        }
+
+        // 每 1,000 条为一个事务并复用预编译语句导入任务明细，避免万条级迁移逐条往返触发 HTTP 超时
+        if !snap.task_items.is_empty() {
+            let mut conn = self.conn()?;
+            for chunk in snap.task_items.chunks(1000) {
+                let mut tx = conn.start_transaction(TxOpts::default())?;
+                let stmt = tx.prep(
+                    "INSERT INTO task_items(task_id, item_key, seq, account_label, target_label, state, note, updated_at)
+                     VALUES(?,?,?,?,?,?,?,?)
+                     ON DUPLICATE KEY UPDATE
+                        seq=?,
+                        account_label=IF(? != '', ?, account_label),
+                        target_label=IF(? != '', ?, target_label),
+                        state=?,
+                        note=?,
+                        updated_at=?",
+                )?;
+                for item in chunk {
+                    let params: Vec<Value> = vec![
+                        item.task_id.clone().into(),
+                        item.item_key.clone().into(),
+                        item.seq.into(),
+                        item.account_label.clone().into(),
+                        item.target_label.clone().into(),
+                        item.state.clone().into(),
+                        item.note.clone().into(),
+                        item.updated_at.clone().into(),
+                        item.seq.into(),
+                        item.account_label.clone().into(),
+                        item.account_label.clone().into(),
+                        item.target_label.clone().into(),
+                        item.target_label.clone().into(),
+                        item.state.clone().into(),
+                        item.note.clone().into(),
+                        item.updated_at.clone().into(),
+                    ];
+                    tx.exec_drop(&stmt, params)?;
+                    report.task_items += 1;
+                }
+                tx.commit()?;
+            }
+        }
+
+        // 每 1,000 条为一个事务并复用预编译语句，大幅提升大账本 SQLite -> MySQL 迁移速度
+        if !snap.dedup_entries.is_empty() {
+            let mut conn = self.conn()?;
+            for chunk in snap.dedup_entries.chunks(1000) {
+                let mut tx = conn.start_transaction(TxOpts::default())?;
+                let stmt = tx.prep(
+                    "INSERT IGNORE INTO dedup_recipients(user_id, status, sender_id, updated)
+                     VALUES(?, ?, ?, ?)",
+                )?;
+                for entry in chunk {
+                    tx.exec_drop(
+                        &stmt,
+                        (
+                            entry.user_id,
+                            &entry.status,
+                            entry.sender_id,
+                            &entry.updated,
+                        ),
+                    )?;
+                    if tx.affected_rows() > 0 {
+                        report.dedup_entries += 1;
+                    }
+                }
+                tx.commit()?;
+            }
+        }
+
+        if !snap.logs.is_empty() {
+            let mut conn = self.conn()?;
+            for chunk in snap.logs.chunks(1000) {
+                let mut tx = conn.start_transaction(TxOpts::default())?;
+                let stmt = tx.prep(
+                    "INSERT IGNORE INTO task_logs(id, time, phone, op, state, note, operator)
+                     VALUES(?, ?, ?, ?, ?, ?, ?)",
+                )?;
+                for entry in chunk {
+                    tx.exec_drop(
+                        &stmt,
+                        (
+                            &entry.id,
+                            &entry.time,
+                            &entry.phone,
+                            &entry.op,
+                            &entry.state,
+                            &entry.note,
+                            &entry.operator,
+                        ),
+                    )?;
+                    if tx.affected_rows() > 0 {
+                        report.logs += 1;
+                    }
+                }
+                tx.commit()?;
+            }
+        }
+
+        Ok(report)
+    }
+}
+
+fn col_str(r: &mut Row, idx: usize) -> String {
+    r.take_opt::<Option<String>, usize>(idx)
+        .and_then(Result::ok)
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn col_opt_str(r: &mut Row, idx: usize) -> Option<String> {
+    r.take_opt::<Option<String>, usize>(idx)
+        .and_then(Result::ok)
+        .flatten()
+}
+
+fn col_i64(r: &mut Row, idx: usize) -> i64 {
+    r.take_opt::<i64, usize>(idx)
+        .and_then(Result::ok)
+        .unwrap_or(0)
+}
+
+fn col_f64(r: &mut Row, idx: usize) -> f64 {
+    r.take_opt::<f64, usize>(idx)
+        .and_then(Result::ok)
+        .unwrap_or(0.0)
+}
+
+fn col_bool(r: &mut Row, idx: usize) -> bool {
+    col_i64(r, idx) != 0
+}
+
+fn map_account_row(mut r: Row) -> AccountRecord {
+    let conn_json = col_str(&mut r, 13);
+    let connection: AccountConnection = serde_json::from_str(&conn_json).unwrap_or_default();
+    let tags_json = col_str(&mut r, 18);
+    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+    AccountRecord {
+        id: col_str(&mut r, 0),
+        session_path: col_str(&mut r, 1),
+        json_path: col_str(&mut r, 2),
+        phone: col_str(&mut r, 3),
+        fingerprint: col_str(&mut r, 4),
+        name: col_str(&mut r, 5),
+        username: col_str(&mut r, 6),
+        status: col_str(&mut r, 7),
+        about: col_opt_str(&mut r, 8),
+        restriction_status: col_str(&mut r, 9),
+        restriction_checked_at: col_str(&mut r, 10),
+        restriction_note: col_str(&mut r, 11),
+        restriction_raw: col_str(&mut r, 12),
+        connection,
+        remark: col_str(&mut r, 14),
+        tags,
+        is_master: col_bool(&mut r, 15),
+        created_at: col_str(&mut r, 16),
+        updated_at: col_str(&mut r, 17),
+    }
+}
+
+fn map_panel_user_row(mut r: Row) -> PanelUser {
+    PanelUser {
+        id: col_str(&mut r, 0),
+        username: col_str(&mut r, 1),
+        password_hash: col_str(&mut r, 2),
+        role: col_str(&mut r, 3),
+        enabled: col_bool(&mut r, 4),
+        remark: col_str(&mut r, 5),
+        token_version: col_i64(&mut r, 8).max(1),
+        created_at: col_str(&mut r, 6),
+        updated_at: col_str(&mut r, 7),
+    }
+}
+
+fn map_auto_reply_rule_row(mut r: Row) -> AutoReplyRule {
+    let kw_json = col_str(&mut r, 5);
+    let ex_json = col_str(&mut r, 6);
+    AutoReplyRule {
+        id: col_str(&mut r, 0),
+        name: col_str(&mut r, 1),
+        enabled: col_bool(&mut r, 2),
+        priority: col_i64(&mut r, 3) as i32,
+        match_mode: col_str(&mut r, 4),
+        keywords: serde_json::from_str(&kw_json).unwrap_or_default(),
+        exclude_keywords: serde_json::from_str(&ex_json).unwrap_or_default(),
+        reply_text: col_str(&mut r, 7),
+        image_path: col_opt_str(&mut r, 8),
+        notify_on_hit: col_bool(&mut r, 9),
+        cooldown_minutes: col_i64(&mut r, 10).max(0) as u64,
+        created_at: col_str(&mut r, 11),
+        updated_at: col_str(&mut r, 12),
+    }
+}
+
+fn map_scheduled_job_row(mut r: Row) -> ScheduledJob {
+    let enabled = col_bool(&mut r, 6);
+    let pj = col_str(&mut r, 7);
+    ScheduledJob {
+        id: col_str(&mut r, 0),
+        name: col_str(&mut r, 1),
+        job_type: col_str(&mut r, 2),
+        schedule_kind: col_str(&mut r, 3),
+        run_at: col_str(&mut r, 4),
+        daily_time: col_str(&mut r, 5),
+        enabled,
+        payload: serde_json::from_str(&pj).unwrap_or_else(|_| serde_json::json!({})),
+        last_run_at: col_str(&mut r, 8),
+        last_status: col_str(&mut r, 9),
+        created_at: col_str(&mut r, 10),
+        updated_at: col_str(&mut r, 11),
+    }
+}
+
+fn map_task_row(mut r: Row) -> TaskRecord {
+    let kind_str = col_str(&mut r, 2);
+    let kind = TaskKind::from_str(&kind_str).unwrap_or(TaskKind::Broadcast);
+    let cfg_str = col_str(&mut r, 14);
+    let stats_str = col_str(&mut r, 15);
+    TaskRecord {
+        id: col_str(&mut r, 0),
+        name: col_str(&mut r, 1),
+        kind,
+        status: col_str(&mut r, 3),
+        created_at: col_str(&mut r, 4),
+        updated_at: col_str(&mut r, 5),
+        hold_until: col_f64(&mut r, 6),
+        summary: col_str(&mut r, 7),
+        countdown: col_str(&mut r, 8),
+        total: col_i64(&mut r, 9).max(0) as usize,
+        processed: col_i64(&mut r, 10).max(0) as usize,
+        succeeded: col_i64(&mut r, 11).max(0) as usize,
+        failed: col_i64(&mut r, 12).max(0) as usize,
+        skipped: col_i64(&mut r, 13).max(0) as usize,
+        config: serde_json::from_str(&cfg_str).unwrap_or(serde_json::Value::Null),
+        stats: serde_json::from_str(&stats_str).unwrap_or(serde_json::Value::Null),
+    }
+}
+
+fn map_log_row(mut r: Row) -> LogEntry {
+    LogEntry {
+        id: col_str(&mut r, 0),
+        time: col_str(&mut r, 1),
+        phone: col_str(&mut r, 2),
+        op: col_str(&mut r, 3),
+        state: col_str(&mut r, 4),
+        note: col_str(&mut r, 5),
+        operator: col_str(&mut r, 6),
+    }
+}

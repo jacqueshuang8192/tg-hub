@@ -1,0 +1,387 @@
+//! Telegram 链接解析器与 Spintax 话术随机化引擎。
+//!
+//! - 支持解析公开 `@username`、`t.me/+invite` 私有邀请、`t.me/addlist/...` 共享文件夹与频道单条消息链接；
+//! - 支持嵌套 `{选项A|选项B}` 随机话术展开及群发/私信内容长度与合法性校验。
+
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
+use regex::Regex;
+use url::Url;
+
+use crate::error::{AppError, AppResult};
+use crate::models::{BroadcastContent, GroupTarget, GroupTargetKind};
+
+/// Parse and deduplicate group/channel/folder targets from user text.
+/// Supports:
+/// - `@username` or bare `username`
+/// - `https://t.me/username`, `t.me/username`
+/// - `https://t.me/+inviteHash`, `https://t.me/joinchat/inviteHash`
+/// - `https://t.me/addlist/folderSlug`
+/// - `tg://join?invite=...`, `tg://addlist?slug=...`, `tg://resolve?domain=...`
+pub fn parse_group_targets(text: &str) -> AppResult<Vec<GroupTarget>> {
+    // 预编译并缓存高频链接解析正则，避免每次请求重复编译 DFA
+    static SPLIT_RE: OnceLock<Regex> = OnceLock::new();
+    static USERNAME_RE: OnceLock<Regex> = OnceLock::new();
+    static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+
+    let cleaned = text.replace(['\u{feff}', '\u{200b}'], "");
+    let split_re = SPLIT_RE.get_or_init(|| Regex::new(r"[\s,，;；、\\]+").expect("valid split regex"));
+    let username_re = USERNAME_RE
+        .get_or_init(|| Regex::new(r"^[A-Za-z][A-Za-z0-9_]{4,31}$").expect("valid username regex"));
+    let token_re =
+        TOKEN_RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]+$").expect("valid token regex"));
+
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+
+    for (idx, raw) in split_re
+        .split(&cleaned)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .enumerate()
+    {
+        let line_no = idx + 1;
+        let parsed = parse_single_target(raw, line_no, &username_re, &token_re)?;
+        // 仅公开 @username 不区分大小写；私有邀请 hash 与共享文件夹 slug 严格区分大小写
+        let dedup_key = match parsed.kind {
+            GroupTargetKind::Public => format!("public:{}", parsed.value.to_ascii_lowercase()),
+            GroupTargetKind::Invite => format!("invite:{}", parsed.value),
+            GroupTargetKind::Folder => format!("folder:{}", parsed.value),
+        };
+        if seen.insert(dedup_key) {
+            targets.push(parsed);
+        }
+    }
+
+    if targets.is_empty() {
+        return Err(AppError::bad_request("请先填写群组或频道链接，每行一个。"));
+    }
+    Ok(targets)
+}
+
+fn parse_single_target(
+    raw: &str,
+    line_no: usize,
+    username_re: &Regex,
+    token_re: &Regex,
+) -> AppResult<GroupTarget> {
+    // 1. @username
+    if let Some(u) = raw.strip_prefix('@') {
+        if username_re.is_match(u) {
+            return Ok(make_target(GroupTargetKind::Public, u));
+        }
+        return Err(AppError::bad_request(format!(
+            "第 {line_no} 行格式无效（{raw}），请填写有效的 @群组或频道用户名。"
+        )));
+    }
+
+    // 2. tg:// links
+    if raw.to_ascii_lowercase().starts_with("tg://") {
+        let url = Url::parse(raw)
+            .map_err(|_| AppError::bad_request(format!("第 {line_no} 行不是有效的 tg:// 链接。")))?;
+        let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+        let qp = |k: &str| {
+            url.query_pairs()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.into_owned())
+        };
+        match host.as_str() {
+            "join" => {
+                if let Some(inv) = qp("invite").filter(|s| token_re.is_match(s)) {
+                    return Ok(make_target(GroupTargetKind::Invite, &inv));
+                }
+            }
+            "addlist" => {
+                if let Some(slug) = qp("slug").filter(|s| token_re.is_match(s)) {
+                    return Ok(make_target(GroupTargetKind::Folder, &slug));
+                }
+            }
+            "resolve" => {
+                if let Some(dom) = qp("domain").filter(|s| username_re.is_match(s)) {
+                    return Ok(make_target(GroupTargetKind::Public, &dom));
+                }
+            }
+            _ => {}
+        }
+        return Err(AppError::bad_request(format!(
+            "第 {line_no} 行不是群组或频道链接。"
+        )));
+    }
+
+    // 3. URL (t.me / telegram.me / telegram.dog)
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("://")
+        || lower.starts_with("t.me/")
+        || lower.starts_with("telegram.me/")
+        || lower.starts_with("telegram.dog/")
+    {
+        let normalized = if lower.contains("://") {
+            raw.to_string()
+        } else {
+            format!("https://{raw}")
+        };
+        let url = Url::parse(&normalized)
+            .map_err(|_| AppError::bad_request(format!("第 {line_no} 行链接格式无效。")))?;
+        let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+        if !matches!(
+            host.as_str(),
+            "t.me" | "www.t.me" | "telegram.me" | "www.telegram.me" | "telegram.dog"
+        ) {
+            return Err(AppError::bad_request(format!(
+                "第 {line_no} 行请使用 Telegram 群组或频道链接。"
+            )));
+        }
+        let segs: Vec<&str> = url
+            .path_segments()
+            .map(|s| s.filter(|p| !p.is_empty()).collect())
+            .unwrap_or_default();
+
+        match segs.as_slice() {
+            [first] => {
+                if let Some(hash) = first.strip_prefix('+') {
+                    if token_re.is_match(hash) {
+                        return Ok(make_target(GroupTargetKind::Invite, hash));
+                    }
+                }
+                if username_re.is_match(first) {
+                    return Ok(make_target(GroupTargetKind::Public, first));
+                }
+            }
+            ["joinchat", hash] if token_re.is_match(hash) => {
+                return Ok(make_target(GroupTargetKind::Invite, hash));
+            }
+            ["addlist", slug] if token_re.is_match(slug) => {
+                return Ok(make_target(GroupTargetKind::Folder, slug));
+            }
+            ["s", user] if username_re.is_match(user) => {
+                return Ok(make_target(GroupTargetKind::Public, user));
+            }
+            _ => {
+                return Err(AppError::bad_request(format!(
+                    "第 {line_no} 行请填写群组或频道链接，不是消息链接。"
+                )));
+            }
+        }
+    }
+
+    // 4. Bare username
+    if username_re.is_match(raw) {
+        return Ok(make_target(GroupTargetKind::Public, raw));
+    }
+
+    Err(AppError::bad_request(format!(
+        "第 {line_no} 行格式无效（{raw}），请填写 @群组或频道用户名 或 t.me 邀请链接。"
+    )))
+}
+
+fn make_target(kind: GroupTargetKind, value: &str) -> GroupTarget {
+    let (link, label) = match kind {
+        GroupTargetKind::Public => (format!("https://t.me/{value}"), format!("@{value}")),
+        GroupTargetKind::Invite => {
+            let short = if value.len() > 10 {
+                format!("{}…", &value[..10])
+            } else {
+                value.to_string()
+            };
+            (format!("https://t.me/+{value}"), format!("邀请链接 {short}"))
+        }
+        GroupTargetKind::Folder => (
+            format!("https://t.me/addlist/{value}"),
+            format!("共享文件夹 {value}"),
+        ),
+    };
+    GroupTarget {
+        kind,
+        value: value.to_string(),
+        link,
+        label,
+    }
+}
+
+pub fn format_group_targets(targets: &[GroupTarget]) -> String {
+    targets
+        .iter()
+        .map(|t| match t.kind {
+            GroupTargetKind::Public => format!("@{}", t.value),
+            _ => t.link.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[derive(Debug, Clone)]
+pub enum MessageSource {
+    Username { username: String, msg_id: i32 },
+    ChannelId { bare_channel_id: i64, msg_id: i32 },
+}
+
+/// Parse single channel/group message link:
+/// - `https://t.me/channelname/123`
+/// - `https://t.me/s/channelname/123`
+/// - `https://t.me/c/1234567890/123`
+pub fn parse_message_link(link: &str) -> AppResult<MessageSource> {
+    let raw = link.trim();
+    if raw.is_empty() {
+        return Err(AppError::bad_request(
+            "请输入单条频道消息链接，例如 https://t.me/channelname/123",
+        ));
+    }
+    let normalized = if raw.contains("://") {
+        raw.to_string()
+    } else if raw.to_ascii_lowercase().starts_with("t.me/") {
+        format!("https://{raw}")
+    } else {
+        return Err(AppError::bad_request(
+            "请输入单条频道消息链接，例如 https://t.me/channelname/123",
+        ));
+    };
+
+    let url = Url::parse(&normalized).map_err(|_| {
+        AppError::bad_request("请输入单条频道消息链接，例如 https://t.me/channelname/123")
+    })?;
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    if !matches!(
+        host.as_str(),
+        "t.me" | "www.t.me" | "telegram.me" | "www.telegram.me" | "telegram.dog"
+    ) {
+        return Err(AppError::bad_request(
+            "请输入单条频道消息链接，例如 https://t.me/channelname/123",
+        ));
+    }
+
+    static PRIVATE_MSG_RE: OnceLock<Regex> = OnceLock::new();
+    static PUBLIC_MSG_RE: OnceLock<Regex> = OnceLock::new();
+
+    let path = url.path();
+    // 兼容普通私有频道/群组（/c/<id>/<msg>）与论坛话题群组（/c/<id>/<topic>/<msg>）
+    let private_re = PRIVATE_MSG_RE.get_or_init(|| {
+        Regex::new(r"^/c/([1-9][0-9]*)(?:/[1-9][0-9]*)?/([1-9][0-9]*)/?$")
+            .expect("valid private msg regex")
+    });
+    if let Some(caps) = private_re.captures(path) {
+        let bare_id: i64 = caps[1]
+            .parse()
+            .map_err(|_| AppError::bad_request("私有频道编号无效"))?;
+        let msg_id: i32 = caps[2]
+            .parse()
+            .map_err(|_| AppError::bad_request("消息编号无效"))?;
+        return Ok(MessageSource::ChannelId {
+            bare_channel_id: bare_id,
+            msg_id,
+        });
+    }
+
+    // 兼容公开频道/群组（/<user>/<msg>、/s/<user>/<msg>）与公开话题群（/<user>/<topic>/<msg>）
+    let public_re = PUBLIC_MSG_RE.get_or_init(|| {
+        Regex::new(r"^/(?:s/)?([A-Za-z][A-Za-z0-9_]{3,31})(?:/[1-9][0-9]*)?/([1-9][0-9]*)/?$")
+            .expect("valid public msg regex")
+    });
+    if let Some(caps) = public_re.captures(path) {
+        let username = caps[1].to_string();
+        let msg_id: i32 = caps[2]
+            .parse()
+            .map_err(|_| AppError::bad_request("消息编号无效"))?;
+        return Ok(MessageSource::Username { username, msg_id });
+    }
+
+    Err(AppError::bad_request(
+        "链接必须包含消息编号；频道首页链接无法指定要转发的消息。",
+    ))
+}
+
+pub fn validate_broadcast_content(content: &BroadcastContent, allow_photo: bool) -> AppResult<()> {
+    let pm = content.parse_mode.trim();
+    if !pm.is_empty() && !matches!(pm, "plain" | "markdown" | "html") {
+        return Err(AppError::bad_request("不支持的富文本格式（仅支持 plain / markdown / html）。"));
+    }
+    match content.kind.as_str() {
+        "text" => {
+            if content.text.trim().is_empty() {
+                return Err(AppError::bad_request("请输入发送文字。"));
+            }
+            let units: usize = content.text.encode_utf16().count();
+            if units > 4096 {
+                return Err(AppError::bad_request(
+                    "文字最多 4096 个字符单位（部分表情占 2 个）。",
+                ));
+            }
+            Ok(())
+        }
+        "forward" => {
+            parse_message_link(&content.link)?;
+            Ok(())
+        }
+        "photo" if allow_photo => {
+            let has_single = content
+                .image_path
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            let has_pool = content.image_paths.iter().any(|s| !s.trim().is_empty());
+            if !has_single && !has_pool {
+                return Err(AppError::bad_request("请先上传至少一张图片。"));
+            }
+            let units: usize = content.text.encode_utf16().count();
+            if units > 1024 {
+                return Err(AppError::bad_request(
+                    "图片配文最多 1024 个字符单位（部分表情占 2 个）。",
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(AppError::bad_request("不支持的发送模式。")),
+    }
+}
+
+/// Render Spintax randomization `{option1|option2|option3}` (including nested braces)
+/// and `{{rand4}}` random alphanumeric tokens. Blocks without `|` are preserved verbatim.
+pub fn render_spintax(input: &str) -> String {
+    use rand::Rng;
+
+    let mut rng = rand::rng();
+    let mut current = input.to_string();
+
+    // Replace {{rand4}} placeholders first
+    while let Some(pos) = current.find("{{rand4}}") {
+        const ALPHANUM: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+        let tag: String = (0..4)
+            .map(|_| ALPHANUM[rng.random_range(0..ALPHANUM.len())] as char)
+            .collect();
+        current.replace_range(pos..pos + 9, &tag);
+    }
+
+    // Resolve innermost `{a|b|...}` groups iteratively (up to 16 nesting passes)
+    for _ in 0..16 {
+        let bytes = current.as_bytes();
+        let mut last_open: Option<usize> = None;
+        let mut chosen_span: Option<(usize, usize)> = None;
+
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'{' {
+                last_open = Some(i);
+            } else if b == b'}' {
+                if let Some(open_idx) = last_open {
+                    let inner = &current[open_idx + 1..i];
+                    if inner.contains('|') {
+                        chosen_span = Some((open_idx, i));
+                        break;
+                    }
+                    // Not a spintax choice (no '|'); reset so outer pairs aren't matched wrongly
+                    last_open = None;
+                }
+            }
+        }
+
+        let Some((start, end)) = chosen_span else {
+            break;
+        };
+        let picked = {
+            let options: Vec<&str> = current[start + 1..end].split('|').collect();
+            options[rng.random_range(0..options.len())].to_string()
+        };
+        current.replace_range(start..=end, &picked);
+    }
+
+    current
+}

@@ -1,0 +1,709 @@
+/**
+ * 前端业务 API 客户端入口。
+ *
+ * 为保持现有组件导入路径简洁稳定，本文件统一再导出 `types.ts`、`http.ts` 与 `formatters.ts`。
+ */
+
+import { ApiError, notifyUnauthorized, request } from './http'
+import type {
+  AccountConnection,
+  AccountRecord,
+  ActiveDeviceInfo,
+  AppSettings,
+  AutoReplyRule,
+  BackupRestoreReport,
+  BatchProxyResultRow,
+  BroadcastContent,
+  BroadcastTarget,
+  ChatMessageItem,
+  DashboardData,
+  DedupEntry,
+  DialogSummary,
+  JoinedGroupInfo,
+  LogEntry,
+  MessageTemplate,
+  MessagesPage,
+  MysqlTestResult,
+  PanelUser,
+  ProxyTestResult,
+  ProxyType,
+  ScheduledJob,
+  ScrapedLead,
+  ScrapeStats,
+  SqliteMigrationReport,
+  StorageUsageStats,
+  TargetPreset,
+  TaskItemRecord,
+  TaskKind,
+  TaskRecord,
+  TwoFaStatus,
+  UnifiedInboxItem,
+  UserRole,
+} from './types'
+
+export * from './formatters'
+export * from './http'
+export * from './types'
+
+export const api = {
+  // Auth
+  me: () =>
+    request<{
+      authenticated: boolean
+      username: string | null
+      role?: UserRole | null
+      is_default_password: boolean
+    }>('/api/auth/me'),
+  login: (username: string, password: string) =>
+    request<{
+      username: string
+      role?: UserRole
+      token: string
+      expires_at: number
+      is_default_password: boolean
+    }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  changePassword: (current_password: string, new_password: string) =>
+    request<{ ok: boolean; is_default_password: boolean }>('/api/auth/password', {
+      method: 'POST',
+      body: JSON.stringify({ current_password, new_password }),
+    }),
+
+  // RBAC Team Sub-Users (Admin only)
+  listUsers: () => request<PanelUser[]>('/api/users'),
+  createUser: (payload: { username: string; password: string; role: UserRole; remark?: string }) =>
+    request<PanelUser>('/api/users', { method: 'POST', body: JSON.stringify(payload) }),
+  updateUser: (
+    id: string,
+    payload: { role?: UserRole; enabled?: boolean; remark?: string; password?: string },
+  ) => request<PanelUser>(`/api/users/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteUser: (id: string) => request<{ ok: boolean }>(`/api/users/${id}`, { method: 'DELETE' }),
+
+  // Dashboard & System
+  dashboard: (days = 7) => request<DashboardData>(`/api/dashboard?days=${days}`),
+  getSettings: () => request<AppSettings>('/api/settings'),
+  saveSettings: (s: AppSettings) =>
+    request<AppSettings>('/api/settings', { method: 'PUT', body: JSON.stringify(s) }),
+  testProxy: (payload: {
+    mode: 'direct' | 'proxy' | 'global'
+    proxy_type?: ProxyType
+    addr?: string
+    port?: number
+    username?: string
+    password?: string
+  }) => request<ProxyTestResult>('/api/proxy/test', { method: 'POST', body: JSON.stringify(payload) }),
+  listTemplates: () => request<MessageTemplate[]>('/api/templates'),
+  saveTemplate: (payload: { id?: string; name: string; category: string; content: string }) =>
+    request<MessageTemplate>('/api/templates', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteTemplate: (id: string) =>
+    request<{ ok: boolean }>(`/api/templates/${id}`, { method: 'DELETE' }),
+  previewSpintax: (text: string, count = 3) =>
+    request<{ samples: string[] }>('/api/templates/preview', {
+      method: 'POST',
+      body: JSON.stringify({ text, count }),
+    }),
+  testNotification: (payload: {
+    notify_webhook_url?: string
+    notify_tg_bot_token?: string
+    notify_tg_chat_id?: string
+  }) =>
+    request<{ ok: boolean; message: string }>('/api/notifications/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getStorageStats: () => request<StorageUsageStats>('/api/system/storage'),
+  cleanStorage: (clear_all_media: boolean, clear_uploads = false) =>
+    request<{ removed_files: number; freed_bytes: number; stats: StorageUsageStats }>(
+      '/api/system/storage/clean',
+      { method: 'POST', body: JSON.stringify({ clear_all_media, clear_uploads }) },
+    ),
+  testMysql: (payload: {
+    dsn?: string
+    host?: string
+    port?: number
+    user?: string
+    password?: string
+    database?: string
+  }) =>
+    request<MysqlTestResult>('/api/system/mysql/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  migrateFromSqlite: () =>
+    request<{ ok: boolean; report: SqliteMigrationReport; message: string }>(
+      '/api/system/mysql/migrate-from-sqlite',
+      { method: 'POST' },
+    ),
+  restoreBackupZip: (file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return request<{ ok: boolean; report: BackupRestoreReport; message: string }>(
+      '/api/system/backup/restore',
+      { method: 'POST', body: fd },
+    )
+  },
+  listPresets: () => request<TargetPreset[]>('/api/presets'),
+  savePreset: (payload: { id?: string; name: string; targets: BroadcastTarget[] }) =>
+    request<TargetPreset>('/api/presets', { method: 'POST', body: JSON.stringify(payload) }),
+  deletePreset: (id: string) =>
+    request<{ ok: boolean }>(`/api/presets/${id}`, { method: 'DELETE' }),
+  cleanDeadGroupsFromPresets: (payload: { group_ids?: number[]; group_titles?: string[] }) =>
+    request<{ ok: boolean; updated_presets: number; removed_targets: number }>(
+      '/api/presets/clean-dead-groups',
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+  listSchedules: () => request<ScheduledJob[]>('/api/schedules'),
+  saveSchedule: (payload: {
+    id?: string
+    name: string
+    job_type: 'broadcast' | 'login_check' | 'restriction_check' | 'warmup'
+    schedule_kind: 'once' | 'daily'
+    run_at?: string
+    daily_time?: string
+    enabled?: boolean
+    payload: Record<string, any>
+  }) => request<ScheduledJob>('/api/schedules', { method: 'POST', body: JSON.stringify(payload) }),
+  toggleSchedule: (id: string, enabled: boolean) =>
+    request<ScheduledJob>(`/api/schedules/${id}/toggle`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    }),
+  deleteSchedule: (id: string) =>
+    request<{ ok: boolean }>(`/api/schedules/${id}`, { method: 'DELETE' }),
+  runScheduleNow: (id: string) =>
+    request<{ ok: boolean; message: string }>(`/api/schedules/${id}/run-now`, { method: 'POST' }),
+  listLogs: (
+    limit = 500,
+    filters?: { phone?: string; state?: string; date_from?: string; date_to?: string; q?: string },
+  ) => {
+    const qs = new URLSearchParams()
+    qs.set('limit', String(limit))
+    if (filters?.phone) qs.set('phone', filters.phone)
+    if (filters?.state) qs.set('state', filters.state)
+    if (filters?.date_from) qs.set('date_from', filters.date_from)
+    if (filters?.date_to) qs.set('date_to', filters.date_to)
+    if (filters?.q) qs.set('q', filters.q)
+    return request<LogEntry[]>(`/api/logs?${qs.toString()}`)
+  },
+  clearLogs: () => request<{ ok: boolean }>('/api/logs', { method: 'DELETE' }),
+
+  // Tasks
+  listTasks: (kinds?: TaskKind[]) =>
+    request<TaskRecord[]>(kinds?.length ? `/api/tasks?kind=${kinds.join(',')}` : '/api/tasks'),
+  getTask: (id: string) => request<TaskRecord>(`/api/tasks/${id}`),
+  getTaskItems: (id: string) => request<TaskItemRecord[]>(`/api/tasks/${id}/items`),
+  renameTask: (id: string, name: string) =>
+    request<TaskRecord>(`/api/tasks/${id}`, { method: 'PATCH', body: JSON.stringify({ name }) }),
+  stopTask: (id: string) => request<{ stopped: boolean }>(`/api/tasks/${id}/stop`, { method: 'POST' }),
+  resumeTask: (id: string) => request<TaskRecord>(`/api/tasks/${id}/resume`, { method: 'POST' }),
+  cloneTask: (id: string) => request<TaskRecord>(`/api/tasks/${id}/clone`, { method: 'POST' }),
+  retryFailedTask: (id: string) =>
+    request<TaskRecord>(`/api/tasks/${id}/retry-failed`, { method: 'POST' }),
+  deleteTask: (id: string) => request<{ ok: boolean }>(`/api/tasks/${id}`, { method: 'DELETE' }),
+  stopAllTasks: () => request<{ stopping: number }>('/api/tasks/stop-all', { method: 'POST' }),
+  purgeFinishedTasks: () =>
+    request<{ deleted: number }>('/api/tasks/purge-finished', { method: 'POST' }),
+
+  // Accounts
+  listAccounts: () => request<AccountRecord[]>('/api/accounts'),
+  importAccounts: (form: FormData) =>
+    request<{ added: number; skipped: number; errors: string[]; accounts: AccountRecord[] }>(
+      '/api/accounts/import',
+      { method: 'POST', body: form },
+    ),
+  importStringSessions: (payload: {
+    sessions_text: string
+    api_id?: number | null
+    api_hash?: string
+    remark?: string
+    connection?: AccountConnection
+  }) =>
+    request<{ added: number; skipped: number; errors: string[]; accounts: AccountRecord[] }>(
+      '/api/accounts/import-string',
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+  batchTestProxy: (account_ids: string[]) =>
+    request<{ total: number; ok_count: number; fail_count: number; results: BatchProxyResultRow[] }>(
+      '/api/accounts/batch-test-proxy',
+      { method: 'POST', body: JSON.stringify({ account_ids }) },
+    ),
+  batchRefreshGroups: (account_ids: string[]) =>
+    request<{
+      results: {
+        account_id: string
+        ok: boolean
+        count: number
+        fetched_at?: string
+        complete?: boolean
+        note: string
+        groups: JoinedGroupInfo[]
+      }[]
+    }>('/api/accounts/batch-refresh-groups', {
+      method: 'POST',
+      body: JSON.stringify({ account_ids }),
+    }),
+  listAccountDevices: (id: string) =>
+    request<{ devices: ActiveDeviceInfo[] }>(`/api/accounts/${id}/devices`),
+  kickAccountDevices: (id: string, hash?: string | null) =>
+    request<{ ok: boolean; message: string }>(`/api/accounts/${id}/devices/kick`, {
+      method: 'POST',
+      body: JSON.stringify({ hash: hash || null }),
+    }),
+  getAccountTwoFa: (id: string) => request<TwoFaStatus>(`/api/accounts/${id}/2fa`),
+  updateAccountTwoFa: (
+    id: string,
+    payload: { current_password: string; new_password: string; hint: string },
+  ) =>
+    request<{ ok: boolean; message: string }>(`/api/accounts/${id}/2fa`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  exportAccounts: async (ids: string[]) => {
+    const resp = await fetch('/api/accounts/export', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids }),
+    })
+    if (!resp.ok) {
+      if (resp.status === 401) {
+        notifyUnauthorized()
+      }
+      let msg = `导出失败 (${resp.status})`
+      try {
+        const d = await resp.json()
+        if (d?.error) msg = d.error
+      } catch {
+        // ignore
+      }
+      throw new ApiError(resp.status, msg)
+    }
+    const blob = await resp.blob()
+    const cd = resp.headers.get('content-disposition') || ''
+    const match = cd.match(/filename="([^"]+)"/)
+    const filename = match?.[1] || 'tg-accounts-export.zip'
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = filename
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    // 延迟释放 ObjectURL，兼容 Safari 等浏览器异步接管下载
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  },
+  batchUpdateConnection: (payload: {
+    account_ids: string[]
+    mode: 'single' | 'pool'
+    connection?: AccountConnection
+    proxy_lines?: string
+    default_proxy_type?: ProxyType
+    cycle?: boolean
+  }) =>
+    request<{ updated: number; accounts: AccountRecord[] }>('/api/accounts/batch-connection', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  batchUpdateRemark: (account_ids: string[], remark: string) =>
+    request<{ updated: number }>('/api/accounts/batch-remark', {
+      method: 'POST',
+      body: JSON.stringify({ account_ids, remark }),
+    }),
+  updateAccountTags: (id: string, tags: string[]) =>
+    request<AccountRecord>(`/api/accounts/${id}/tags`, {
+      method: 'PATCH',
+      body: JSON.stringify({ tags }),
+    }),
+  batchUpdateTags: (account_ids: string[], mode: 'set' | 'add' | 'remove', tags: string[]) =>
+    request<{ updated: number }>('/api/accounts/batch-tags', {
+      method: 'POST',
+      body: JSON.stringify({ account_ids, mode, tags }),
+    }),
+  startWarmup: (payload: {
+    account_ids: string[]
+    channel_links: string[]
+    read_messages: boolean
+    send_reactions: boolean
+    reaction_emojis?: string[]
+    save_note_to_self: boolean
+    self_messages?: string[]
+    action_interval_min: number
+    action_interval_max: number
+    account_interval: number
+  }) =>
+    request<TaskRecord>('/api/accounts/warmup', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteAccounts: (ids: string[], remove_files: boolean) =>
+    request<{ deleted: number }>('/api/accounts/delete', {
+      method: 'POST',
+      body: JSON.stringify({ ids, remove_files }),
+    }),
+  updateRemark: (id: string, remark: string) =>
+    request<AccountRecord>(`/api/accounts/${id}/remark`, {
+      method: 'PATCH',
+      body: JSON.stringify({ remark }),
+    }),
+  updateConnection: (id: string, conn: AccountConnection) =>
+    request<AccountRecord>(`/api/accounts/${id}/connection`, {
+      method: 'PATCH',
+      body: JSON.stringify(conn),
+    }),
+  checkLogin: (account_ids: string[], interval?: number) =>
+    request<TaskRecord>('/api/accounts/check-login', {
+      method: 'POST',
+      body: JSON.stringify({ account_ids, interval }),
+    }),
+  checkRestrictions: (account_ids: string[], interval?: number) =>
+    request<TaskRecord>('/api/accounts/check-restrictions', {
+      method: 'POST',
+      body: JSON.stringify({ account_ids, interval }),
+    }),
+  getApiDefaults: () => request<{ api_id: number | null; api_hash: string }>('/api/accounts/api-defaults'),
+  phoneLoginStart: (
+    phone: string,
+    api_id: number,
+    api_hash: string,
+    connection?: AccountConnection,
+  ) =>
+    request<{ login_id: string; stage: string; note: string; hint?: string | null; account?: AccountRecord | null }>(
+      '/api/accounts/phone-login/start',
+      { method: 'POST', body: JSON.stringify({ phone, api_id, api_hash, connection }) },
+    ),
+  phoneLoginSubmit: (login_id: string, secret: string, remark: string) =>
+    request<{ login_id: string; stage: string; note: string; hint?: string | null; account?: AccountRecord | null }>(
+      '/api/accounts/phone-login/submit',
+      { method: 'POST', body: JSON.stringify({ login_id, secret, remark }) },
+    ),
+  phoneLoginCancel: (login_id: string) =>
+    request<{ ok: boolean }>(`/api/accounts/phone-login/${login_id}`, { method: 'DELETE' }),
+  getJoinedGroups: (id: string) =>
+    request<{ cached: boolean; fetched_at: string; complete: boolean; note: string; groups: JoinedGroupInfo[] }>(
+      `/api/accounts/${id}/joined-groups`,
+    ),
+  refreshJoinedGroups: (id: string) =>
+    request<{ cached: boolean; fetched_at: string; complete: boolean; note: string; groups: JoinedGroupInfo[] }>(
+      `/api/accounts/${id}/joined-groups`,
+      { method: 'POST' },
+    ),
+  startMuteArchive: (id: string, exclusions: string[], save_exclusions: boolean) =>
+    request<TaskRecord>(`/api/accounts/${id}/mute-archive`, {
+      method: 'POST',
+      body: JSON.stringify({ exclusions, save_exclusions }),
+    }),
+
+  // Account Dialogs & Message History + Live Reply + Export + Unified Inbox
+  unifiedInbox: (opts?: {
+    unread_only?: boolean
+    private_only?: boolean
+    account_ids?: string[]
+    limit_per_account?: number
+  }) => {
+    const qs = new URLSearchParams()
+    if (opts?.unread_only) qs.set('unread_only', 'true')
+    if (opts?.private_only !== undefined) qs.set('private_only', String(opts.private_only))
+    if (opts?.account_ids?.length) qs.set('account_ids', opts.account_ids.join(','))
+    if (opts?.limit_per_account) qs.set('limit_per_account', String(opts.limit_per_account))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<{
+      items: UnifiedInboxItem[]
+      scanned_accounts: number
+      failed_accounts: { phone: string; error: string }[]
+      total_unread: number
+    }>(`/api/inbox${suffix}`)
+  },
+  listAccountDialogs: (id: string, opts?: { limit?: number; reconnect?: boolean }) => {
+    const qs = new URLSearchParams()
+    if (opts?.limit) qs.set('limit', String(opts.limit))
+    if (opts?.reconnect) qs.set('reconnect', 'true')
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<{
+      account_id: string
+      account_phone: string
+      dialogs: DialogSummary[]
+      counts: { all: number; private: number; group: number; channel: number; bot: number }
+    }>(`/api/accounts/${id}/dialogs${suffix}`)
+  },
+  listAccountMessages: (
+    id: string,
+    params: {
+      dialog_id: number
+      access_hash?: string | null
+      limit?: number
+      offset_id?: number
+      min_id?: number
+      q?: string
+      date_from?: number | null
+      date_to?: number | null
+    },
+  ) => {
+    const qs = new URLSearchParams()
+    qs.set('dialog_id', String(params.dialog_id))
+    if (params.access_hash) {
+      qs.set('access_hash', params.access_hash)
+    }
+    if (params.limit) qs.set('limit', String(params.limit))
+    if (params.offset_id) qs.set('offset_id', String(params.offset_id))
+    if (params.min_id) qs.set('min_id', String(params.min_id))
+    if (params.q?.trim()) qs.set('q', params.q.trim())
+    if (params.date_from) qs.set('date_from', String(params.date_from))
+    if (params.date_to) qs.set('date_to', String(params.date_to))
+    return request<MessagesPage>(`/api/accounts/${id}/messages?${qs.toString()}`)
+  },
+  markDialogRead: (id: string, dialog_id: number, access_hash?: string | null) =>
+    request<{ ok: boolean }>(`/api/accounts/${id}/dialogs/read`, {
+      method: 'POST',
+      body: JSON.stringify({ dialog_id, access_hash: access_hash || null }),
+    }),
+  resolveAccountDialog: (id: string, username: string) =>
+    request<{ dialog: DialogSummary }>(`/api/accounts/${id}/dialogs/resolve`, {
+      method: 'POST',
+      body: JSON.stringify({ username }),
+    }),
+  deleteAccountMessage: (
+    id: string,
+    msgId: number,
+    dialogId: number,
+    accessHash?: string | null,
+  ) => {
+    const qs = new URLSearchParams()
+    qs.set('dialog_id', String(dialogId))
+    if (accessHash) qs.set('access_hash', accessHash)
+    return request<{ deleted: number }>(`/api/accounts/${id}/messages/${msgId}?${qs.toString()}`, {
+      method: 'DELETE',
+    })
+  },
+  sendAccountReply: (
+    id: string,
+    payload: {
+      dialog_id: number
+      access_hash?: string | null
+      text: string
+      reply_to_id?: number | null
+      dialog_title?: string
+    },
+  ) =>
+    request<{ message: ChatMessageItem }>(`/api/accounts/${id}/messages/send`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  sendAccountMedia: (id: string, form: FormData) =>
+    request<{ message: ChatMessageItem }>(`/api/accounts/${id}/messages/send-media`, {
+      method: 'POST',
+      body: form,
+    }),
+  buildMessageMediaUrl: (
+    id: string,
+    msgId: number,
+    dialogId: number,
+    accessHash?: string | null,
+    download = false,
+  ) => {
+    const qs = new URLSearchParams()
+    qs.set('dialog_id', String(dialogId))
+    if (accessHash) {
+      qs.set('access_hash', accessHash)
+    }
+    if (download) qs.set('download', '1')
+    return `/api/accounts/${id}/messages/${msgId}/media?${qs.toString()}`
+  },
+  buildExportMessagesUrl: (
+    id: string,
+    params: {
+      dialog_id: number
+      access_hash?: string | null
+      format: 'txt' | 'json'
+      limit?: number
+      q?: string
+      date_from?: number | null
+      date_to?: number | null
+      title?: string
+    },
+  ) => {
+    const qs = new URLSearchParams()
+    qs.set('dialog_id', String(params.dialog_id))
+    qs.set('format', params.format)
+    if (params.access_hash) {
+      qs.set('access_hash', params.access_hash)
+    }
+    if (params.limit) qs.set('limit', String(params.limit))
+    if (params.q?.trim()) qs.set('q', params.q.trim())
+    if (params.date_from) qs.set('date_from', String(params.date_from))
+    if (params.date_to) qs.set('date_to', String(params.date_to))
+    if (params.title) qs.set('title', params.title)
+    return `/api/accounts/${id}/messages/export?${qs.toString()}`
+  },
+
+  // Profile
+  uploadAvatar: (form: FormData) =>
+    request<{ path: string; preview_data_url: string; size: number }>('/api/profile/avatar', {
+      method: 'POST',
+      body: form,
+    }),
+  generateUsernames: (account_ids: string[], rule: { prefix: string; length: number; suffix_mode: string }) =>
+    request<{ candidates: Record<string, string> }>('/api/profile/usernames/generate', {
+      method: 'POST',
+      body: JSON.stringify({ account_ids, rule }),
+    }),
+  checkUsernames: (
+    account_ids: string[],
+    candidates: Record<string, string>,
+    rule: { prefix: string; length: number; suffix_mode: string } | null,
+  ) =>
+    request<TaskRecord>('/api/profile/usernames/check', {
+      method: 'POST',
+      body: JSON.stringify({ account_ids, candidates, rule }),
+    }),
+  applyProfile: (account_ids: string[], plan: Record<string, any>, interval?: number) =>
+    request<TaskRecord>('/api/profile/apply', {
+      method: 'POST',
+      body: JSON.stringify({ account_ids, plan, interval }),
+    }),
+
+  // Groups
+  parseLinks: (text: string) =>
+    request<{ targets: any[]; formatted: string; count: number; folder_count: number }>(
+      '/api/groups/parse',
+      { method: 'POST', body: JSON.stringify({ text }) },
+    ),
+  syncFromMaster: (account_id: string, include_channels: boolean) =>
+    request<{ master_account_id: string; syncable_count: number; skipped_no_link: number; formatted: string }>(
+      `/api/groups/sync/${account_id}?include_channels=${include_channels}`,
+    ),
+  startJoinTask: (payload: {
+    name?: string
+    account_ids: string[]
+    text: string
+    group_interval?: number
+    group_interval_max?: number | null
+    account_interval?: number
+  }) =>
+    request<TaskRecord>('/api/groups/join', { method: 'POST', body: JSON.stringify(payload) }),
+  startLeaveTask: (payload: {
+    name?: string
+    targets: BroadcastTarget[]
+    interval?: number
+    interval_max?: number | null
+  }) =>
+    request<TaskRecord>('/api/groups/leave', { method: 'POST', body: JSON.stringify(payload) }),
+
+  // Broadcast
+  uploadBroadcastImage: (form: FormData) =>
+    request<{ path: string; preview_data_url: string; size: number }>('/api/broadcast/image', {
+      method: 'POST',
+      body: form,
+    }),
+  createBroadcastTask: (payload: {
+    name?: string
+    targets: BroadcastTarget[]
+    content: BroadcastContent
+    interval?: number
+    interval_max?: number | null
+    rounds?: number
+    round_interval?: number
+    auto_leave: boolean
+    concurrency?: number
+    active_start?: string | null
+    active_end?: string | null
+  }) =>
+    request<TaskRecord>('/api/broadcast/tasks', { method: 'POST', body: JSON.stringify(payload) }),
+
+  // Direct, Lead Scraping & Auto-Reply
+  createDirectTask: (payload: {
+    mode: 'batch' | 'watch' | 'keyword' | 'list'
+    name: string
+    reader_account_id: string
+    sender_account_id: string
+    sender_account_ids?: string[]
+    daily_limit_per_account?: number
+    group_id: number
+    group_title: string
+    extra_groups?: { group_id: number; group_title: string }[]
+    custom_targets?: string[]
+    content: BroadcastContent
+    interval: number
+    interval_max?: number | null
+    history_scope?: string
+    keywords?: string[]
+    exclude_keywords?: string[]
+    match_mode?: 'contains' | 'regex'
+    consent_confirmed: boolean
+  }) =>
+    request<TaskRecord>('/api/direct/tasks', { method: 'POST', body: JSON.stringify(payload) }),
+  scrapeLeads: (payload: {
+    account_id: string
+    group_id: number
+    source: 'members' | 'active_senders'
+    limit: number
+    require_username: boolean
+    exclude_bots: boolean
+    exclude_admins: boolean
+    exclude_dedup: boolean
+  }) =>
+    request<{
+      group_id: number
+      group_title: string
+      leads: ScrapedLead[]
+      stats: ScrapeStats
+    }>('/api/direct/scrape', { method: 'POST', body: JSON.stringify(payload) }),
+  listAutoReplyRules: () => request<AutoReplyRule[]>('/api/auto-reply/rules'),
+  saveAutoReplyRule: (payload: {
+    id?: string
+    name: string
+    enabled: boolean
+    priority: number
+    match_mode: 'contains' | 'regex' | 'any'
+    keywords: string[]
+    exclude_keywords: string[]
+    reply_text: string
+    image_path?: string | null
+    notify_on_hit: boolean
+    cooldown_minutes: number
+  }) =>
+    request<AutoReplyRule>('/api/auto-reply/rules', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  toggleAutoReplyRule: (id: string, enabled: boolean) =>
+    request<AutoReplyRule>(`/api/auto-reply/rules/${id}/toggle`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    }),
+  deleteAutoReplyRule: (id: string) =>
+    request<{ ok: boolean }>(`/api/auto-reply/rules/${id}`, { method: 'DELETE' }),
+  startAutoReplyTask: (payload: {
+    name?: string
+    account_ids: string[]
+    rule_ids?: string[]
+    poll_interval_secs?: number
+    reply_delay_secs?: number
+    reply_delay_max?: number | null
+    skip_bots?: boolean
+  }) =>
+    request<TaskRecord>('/api/auto-reply/tasks', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  dedupStats: () => request<{ sent: number; pending: number; total: number }>('/api/direct/dedup'),
+  dedupClear: () => request<{ cleared: number }>('/api/direct/dedup', { method: 'DELETE' }),
+  dedupList: (q?: string, limit = 200) => {
+    const qs = new URLSearchParams()
+    if (q?.trim()) qs.set('q', q.trim())
+    qs.set('limit', String(limit))
+    return request<{ entries: DedupEntry[]; sent: number; pending: number; total: number }>(
+      `/api/direct/dedup/list?${qs.toString()}`,
+    )
+  },
+  dedupAddBlacklist: (user_ids_text: string) =>
+    request<{ added: number }>('/api/direct/dedup/blacklist', {
+      method: 'POST',
+      body: JSON.stringify({ user_ids_text }),
+    }),
+  dedupRemove: (user_id: number) =>
+    request<{ removed: boolean }>(`/api/direct/dedup/${user_id}`, { method: 'DELETE' }),
+}
+

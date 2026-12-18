@@ -1,0 +1,589 @@
+<script setup lang="ts">
+/**
+ * 私聊关键词自动回复工作台视图。
+ *
+ * 上半部分左栏管理自动回复规则库（支持优先级排序、包含/正则/兜底欢迎语模式、排除词、Spintax 话术、
+ * 配图复用、单用户冷却时间与命中推送告警），右栏启动多账号后台私聊自动回复监听任务；
+ * 下半部分实时展示运行中与历史自动回复任务。
+ */
+import { computed, onMounted, ref } from 'vue'
+import {
+  Bell,
+  Bot,
+  ImagePlus,
+  Pencil,
+  Play,
+  Plus,
+  Power,
+  RotateCcw,
+  Square,
+  Trash2,
+  X,
+} from 'lucide-vue-next'
+import { accountLabel, api, statusBadgeClass, type AutoReplyRule } from '../api/client'
+import MessageTemplateBar from '../components/MessageTemplateBar.vue'
+import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
+import { askConfirm, refreshAutoReplyRules, store, toast } from '../stores/app'
+
+// 规则编辑器状态
+const editingId = ref<string | null>(null)
+const ruleName = ref('')
+const rulePriority = ref(10)
+const ruleMatchMode = ref<'contains' | 'regex' | 'any'>('contains')
+const ruleKeywordsText = ref('')
+const ruleExcludeText = ref('')
+const ruleReplyText = ref('')
+const ruleImagePath = ref<string | null>(null)
+const ruleImagePreview = ref<string>('')
+const ruleCooldown = ref(60)
+const ruleNotifyOnHit = ref(false)
+const ruleEnabled = ref(true)
+const uploadingImg = ref(false)
+const savingRule = ref(false)
+
+// 启动自动回复监听任务表单
+const taskName = ref('')
+const selectedAccountIds = ref<Set<string>>(new Set())
+const pollInterval = ref(10)
+const replyDelayMin = ref(2)
+const replyDelayMax = ref<number | string>(6)
+const skipBots = ref(true)
+const startingTask = ref(false)
+
+const autoReplyTasks = computed(() => store.tasks.filter((t) => t.kind === 'auto_reply'))
+const enabledRuleCount = computed(() => store.autoReplyRules.filter((r) => r.enabled).length)
+
+onMounted(() => {
+  refreshAutoReplyRules()
+})
+
+function resetRuleForm() {
+  editingId.value = null
+  ruleName.value = ''
+  rulePriority.value = 10
+  ruleMatchMode.value = 'contains'
+  ruleKeywordsText.value = ''
+  ruleExcludeText.value = ''
+  ruleReplyText.value = ''
+  ruleImagePath.value = null
+  ruleImagePreview.value = ''
+  ruleCooldown.value = 60
+  ruleNotifyOnHit.value = false
+  ruleEnabled.value = true
+}
+
+function loadRuleForEdit(r: AutoReplyRule) {
+  editingId.value = r.id
+  ruleName.value = r.name
+  rulePriority.value = r.priority
+  ruleMatchMode.value = r.match_mode
+  ruleKeywordsText.value = (r.keywords || []).join('\n')
+  ruleExcludeText.value = (r.exclude_keywords || []).join('\n')
+  ruleReplyText.value = r.reply_text
+  ruleImagePath.value = r.image_path || null
+  ruleImagePreview.value = ''
+  ruleCooldown.value = r.cooldown_minutes
+  ruleNotifyOnHit.value = r.notify_on_hit
+  ruleEnabled.value = r.enabled
+}
+
+async function onUploadRuleImage(e: Event) {
+  const f = (e.target as HTMLInputElement).files?.[0]
+  if (!f) return
+  uploadingImg.value = true
+  try {
+    const fd = new FormData()
+    fd.append('file', f, f.name)
+    const res = await api.uploadBroadcastImage(fd)
+    ruleImagePath.value = res.path
+    ruleImagePreview.value = res.preview_data_url
+    toast('规则配图上传成功', 'success')
+  } catch (err: any) {
+    toast(err.message || '图片上传失败', 'error')
+  } finally {
+    uploadingImg.value = false
+    ;(e.target as HTMLInputElement).value = ''
+  }
+}
+
+async function submitRule() {
+  if (!ruleName.value.trim()) return toast('请填写规则名称', 'error')
+  const keywords = ruleKeywordsText.value
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const exclude_keywords = ruleExcludeText.value
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (ruleMatchMode.value !== 'any' && keywords.length === 0) {
+    return toast('非兜底模式请至少填写一个触发关键词', 'error')
+  }
+  if (!ruleReplyText.value.trim() && !ruleImagePath.value) {
+    return toast('请填写回复文案或上传配图', 'error')
+  }
+  savingRule.value = true
+  try {
+    await api.saveAutoReplyRule({
+      id: editingId.value || undefined,
+      name: ruleName.value.trim(),
+      enabled: ruleEnabled.value,
+      priority: Number(rulePriority.value) || 10,
+      match_mode: ruleMatchMode.value,
+      keywords,
+      exclude_keywords,
+      reply_text: ruleReplyText.value.trim(),
+      image_path: ruleImagePath.value,
+      notify_on_hit: ruleNotifyOnHit.value,
+      cooldown_minutes: Math.max(0, Number(ruleCooldown.value) || 0),
+    })
+    toast(editingId.value ? '自动回复规则已更新（运行中任务自动热加载）' : '自动回复规则已创建', 'success')
+    resetRuleForm()
+    await refreshAutoReplyRules()
+  } catch (e: any) {
+    toast(e.message || '保存规则失败', 'error')
+  } finally {
+    savingRule.value = false
+  }
+}
+
+async function toggleRule(r: AutoReplyRule) {
+  try {
+    await api.toggleAutoReplyRule(r.id, !r.enabled)
+    await refreshAutoReplyRules()
+    toast(`规则「${r.name}」已${!r.enabled ? '启用' : '停用'}`, 'info')
+  } catch (e: any) {
+    toast(e.message || '切换失败', 'error')
+  }
+}
+
+async function removeRule(r: AutoReplyRule) {
+  const ok = await askConfirm({
+    title: `删除规则「${r.name}」`,
+    message: '删除后运行中的自动回复任务将不再匹配此规则。确认删除？',
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    await api.deleteAutoReplyRule(r.id)
+    if (editingId.value === r.id) resetRuleForm()
+    await refreshAutoReplyRules()
+    toast('规则已删除', 'success')
+  } catch (e: any) {
+    toast(e.message || '删除失败', 'error')
+  }
+}
+
+function toggleAccount(id: string) {
+  const next = new Set(selectedAccountIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  selectedAccountIds.value = next
+}
+
+async function startWatcherTask() {
+  const ids = Array.from(selectedAccountIds.value)
+  if (ids.length === 0) return toast('请至少选择一个监听账号', 'error')
+  if (enabledRuleCount.value === 0) return toast('请先创建并启用至少一条自动回复规则', 'error')
+  startingTask.value = true
+  try {
+    const task = await api.startAutoReplyTask({
+      name: taskName.value.trim() || undefined,
+      account_ids: ids,
+      poll_interval_secs: Number(pollInterval.value) || 10,
+      reply_delay_secs: Number(replyDelayMin.value) || 2,
+      reply_delay_max:
+        replyDelayMax.value !== '' && Number(replyDelayMax.value) > 0
+          ? Number(replyDelayMax.value)
+          : null,
+      skip_bots: skipBots.value,
+    })
+    toast(`已启动私聊自动回复监听（${ids.length} 个账号）`, 'success')
+    taskName.value = ''
+    store.detailTaskId = task.id
+  } catch (e: any) {
+    toast(e.message || '启动失败', 'error')
+  } finally {
+    startingTask.value = false
+  }
+}
+
+async function stopAutoReplyTask(id: string) {
+  try {
+    await api.stopTask(id)
+    toast('已发送停止指令', 'info')
+  } catch (e: any) {
+    toast(e.message || '停止任务失败', 'error')
+  }
+}
+
+async function resumeAutoReplyTask(id: string) {
+  try {
+    await api.resumeTask(id)
+    toast('已恢复自动回复监听任务', 'success')
+  } catch (e: any) {
+    toast(e.message || '恢复任务失败', 'error')
+  }
+}
+
+async function deleteAutoReplyTask(id: string) {
+  const ok = await askConfirm({
+    title: '删除自动回复任务记录',
+    message: '确定删除此自动回复任务记录？不影响已保存的自动回复规则。',
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    await api.deleteTask(id)
+    toast('任务记录已删除', 'success')
+  } catch (e: any) {
+    toast(e.message || '删除任务失败', 'error')
+  }
+}
+
+function matchModeLabel(m: string): string {
+  if (m === 'regex') return '正则匹配'
+  if (m === 'any') return '任意兜底欢迎语'
+  return '关键词包含'
+}
+</script>
+
+<template>
+  <div class="space-y-2">
+    <div class="grid grid-cols-1 gap-2 xl:grid-cols-12">
+      <!-- 左 7 列：自动回复规则编辑与列表 -->
+      <div class="space-y-2 xl:col-span-7">
+        <!-- 规则编辑表单 -->
+        <div class="card space-y-3.5 p-5">
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <Bot class="h-4.5 w-4.5 text-[var(--accent)]" />
+              <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">
+                {{ editingId ? '编辑自动回复规则' : '新建私聊自动回复规则' }}
+              </h3>
+            </div>
+            <button v-if="editingId" type="button" class="btn btn-xs" @click="resetRuleForm">
+              取消编辑
+            </button>
+          </div>
+
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-12">
+            <div class="sm:col-span-5">
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">规则名称</label>
+              <input v-model="ruleName" class="input" placeholder="例如：报价咨询自动回复" />
+            </div>
+            <div class="sm:col-span-4">
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">匹配方式</label>
+              <select v-model="ruleMatchMode" class="select">
+                <option value="contains">关键词包含（不区分大小写）</option>
+                <option value="regex">正则表达式（Regex）</option>
+                <option value="any">任意私聊兜底欢迎语</option>
+              </select>
+            </div>
+            <div class="sm:col-span-3">
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">优先级（小优先）</label>
+              <input v-model.number="rulePriority" type="number" min="1" max="999" class="input tabular-nums" />
+            </div>
+          </div>
+
+          <div v-if="ruleMatchMode !== 'any'" class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+                触发关键词（每行一个）
+              </label>
+              <textarea
+                v-model="ruleKeywordsText"
+                rows="3"
+                class="textarea mono text-xs"
+                :placeholder="ruleMatchMode === 'regex' ? '多少钱|怎么(买|付|开户)' : '价格\n报价\n怎么买\n客服'"
+              ></textarea>
+            </div>
+            <div>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+                排除词（可选，每行一个）
+              </label>
+              <textarea
+                v-model="ruleExcludeText"
+                rows="3"
+                class="textarea text-xs"
+                placeholder="广告&#10;推广"
+              ></textarea>
+            </div>
+          </div>
+
+          <div class="space-y-1.5">
+            <label class="block text-xs font-medium text-[var(--ink-secondary)]">
+              自动回复内容（支持 <code>{你好|您好}</code> Spintax 随机化）
+            </label>
+            <MessageTemplateBar v-model="ruleReplyText" category="direct" />
+            <textarea
+              v-model="ruleReplyText"
+              rows="3"
+              class="textarea"
+              placeholder="{您好|你好}，收到您的咨询！最新价格表与开通说明如下…"
+            ></textarea>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-3">
+            <div v-if="ruleImagePath" class="flex items-center gap-2 rounded-[6px] bg-[var(--surface-alt)] px-2.5 py-1.5 text-xs">
+              <img v-if="ruleImagePreview" :src="ruleImagePreview" alt="配图" class="h-8 w-8 rounded object-cover" />
+              <span class="mono max-w-[180px] truncate text-[11px] text-[var(--ink)]">已附配图</span>
+              <button
+                type="button"
+                class="text-rose-500 hover:text-rose-700"
+                @click="
+                  () => {
+                    ruleImagePath = null
+                    ruleImagePreview = ''
+                  }
+                "
+              >
+                <X class="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <label class="btn btn-xs cursor-pointer">
+              <ImagePlus class="h-3.5 w-3.5" />
+              {{ uploadingImg ? '上传中…' : ruleImagePath ? '更换配图' : '附加回复配图（可选）' }}
+              <input type="file" accept="image/*" class="hidden" @change="onUploadRuleImage" />
+            </label>
+
+            <div class="flex items-center gap-1.5 text-xs">
+              <span class="text-[var(--muted)]">冷却(分)</span>
+              <input
+                v-model.number="ruleCooldown"
+                type="number"
+                min="0"
+                max="10080"
+                class="input !w-20 !py-1 tabular-nums text-xs"
+                title="同一客户触发后冷却分钟数，防止循环回复"
+              />
+            </div>
+
+            <label class="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--ink-secondary)]">
+              <input v-model="ruleNotifyOnHit" type="checkbox" />
+              <Bell class="h-3.5 w-3.5 text-amber-500" />
+              <span>命中推送告警</span>
+            </label>
+
+            <button
+              type="button"
+              class="btn btn-primary btn-sm ml-auto"
+              :disabled="savingRule"
+              @click="submitRule"
+            >
+              <Plus class="h-3.5 w-3.5" />
+              {{ savingRule ? '保存中…' : editingId ? '保存修改' : '添加规则' }}
+            </button>
+          </div>
+        </div>
+
+        <!-- 已有规则列表 -->
+        <div class="card space-y-3 p-5">
+          <div class="flex items-center justify-between">
+            <h3 class="text-[14px] font-semibold text-[var(--ink)]">
+              规则列表
+              <span class="tabular-nums text-xs font-normal text-[var(--muted)]">
+                (启用 {{ enabledRuleCount }} / 共 {{ store.autoReplyRules.length }} 条 · 按优先级从小到大匹配)
+              </span>
+            </h3>
+          </div>
+
+          <div
+            v-if="store.autoReplyRules.length === 0"
+            class="rounded-[6px] bg-[var(--surface-alt)] p-6 text-center text-xs text-[var(--muted)]"
+          >
+            尚未创建自动回复规则，请在上方添加关键词回复或兜底欢迎语。
+          </div>
+
+          <div v-else class="space-y-2">
+            <div
+              v-for="r in store.autoReplyRules"
+              :key="r.id"
+              class="rounded-[6px] bg-[var(--surface-alt)] p-3.5 text-xs"
+              :class="!r.enabled ? 'opacity-60' : ''"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="badge badge-gray mono">P{{ r.priority }}</span>
+                  <span class="font-semibold text-[var(--ink)]">{{ r.name }}</span>
+                  <span class="badge badge-blue">{{ matchModeLabel(r.match_mode) }}</span>
+                  <span v-if="r.notify_on_hit" class="badge badge-amber">命中告警</span>
+                  <span class="text-[11px] text-[var(--muted)]">冷却 {{ r.cooldown_minutes }} 分钟</span>
+                </div>
+                <div class="flex items-center gap-1">
+                  <button
+                    type="button"
+                    class="btn btn-xs"
+                    :class="r.enabled ? '!bg-[#dcf2e7] !text-[#0a6b48]' : ''"
+                    @click="toggleRule(r)"
+                  >
+                    <Power class="h-3 w-3" />
+                    {{ r.enabled ? '已启用' : '已停用' }}
+                  </button>
+                  <button type="button" class="btn btn-xs" @click="loadRuleForEdit(r)">
+                    <Pencil class="h-3 w-3" />
+                  </button>
+                  <button type="button" class="btn btn-danger btn-xs" @click="removeRule(r)">
+                    <Trash2 class="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+              <div v-if="r.keywords.length > 0" class="mt-2 flex flex-wrap gap-1">
+                <span
+                  v-for="kw in r.keywords"
+                  :key="kw"
+                  class="mono rounded-[4px] bg-[var(--surface)] px-1.5 py-0.5 text-[11px] text-[var(--ink)]"
+                >
+                  {{ kw }}
+                </span>
+              </div>
+              <p class="mt-2 line-clamp-2 text-[var(--ink-secondary)]">
+                {{ r.reply_text || '（仅发送配图）' }}
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 右 5 列：启动私聊自动回复监听 -->
+      <div class="card h-fit space-y-4 p-5 xl:col-span-5">
+        <div>
+          <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">启动多账号私聊自动回复</h3>
+          <p class="mt-0.5 text-xs text-[var(--muted)]">
+            启动后仅针对启动之后新收到的私聊消息生效（不回溯历史旧消息），支持热更新上方规则与随机模拟真人输入延迟。
+          </p>
+        </div>
+
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">任务名称（选填）</label>
+          <input v-model="taskName" class="input" placeholder="留空自动生成，如：白班客服自动回复" />
+        </div>
+
+        <div class="space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <label class="text-xs font-medium text-[var(--ink-secondary)]">
+              监听账号（已选 {{ selectedAccountIds.size }} 个）
+            </label>
+            <button
+              v-if="selectedAccountIds.size > 0"
+              type="button"
+              class="text-xs text-[var(--accent)] hover:underline"
+              @click="selectedAccountIds = new Set()"
+            >
+              清空
+            </button>
+          </div>
+          <AccountTagQuickSelect @select-ids="(ids) => (selectedAccountIds = new Set(ids))" />
+          <div class="flex max-h-44 flex-wrap gap-1.5 overflow-y-auto rounded-[6px] bg-[var(--surface-alt)] p-2.5">
+            <button
+              v-for="a in store.accounts"
+              :key="a.id"
+              type="button"
+              class="btn btn-xs"
+              :class="
+                selectedAccountIds.has(a.id)
+                  ? '!bg-[var(--ink-field)] !text-[var(--ink-field-text)]'
+                  : '!bg-[var(--surface)]'
+              "
+              @click="toggleAccount(a.id)"
+            >
+              {{ accountLabel(a) }}
+            </button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-3 gap-2.5">
+          <div>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">轮询周期(秒)</label>
+            <input v-model.number="pollInterval" type="number" min="5" max="300" class="input tabular-nums" />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">回复延迟下限</label>
+            <input v-model.number="replyDelayMin" type="number" min="0" max="60" class="input tabular-nums" />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">延迟上限(秒)</label>
+            <input v-model="replyDelayMax" type="number" min="0" max="120" class="input tabular-nums" placeholder="选填" />
+          </div>
+        </div>
+
+        <label class="flex cursor-pointer items-center gap-2 text-xs text-[var(--ink-secondary)]">
+          <input v-model="skipBots" type="checkbox" />
+          <span>自动忽略机器人与 Telegram 777000 官方通知号</span>
+        </label>
+
+        <button
+          type="button"
+          class="btn btn-accent w-full justify-center"
+          :disabled="startingTask || selectedAccountIds.size === 0 || enabledRuleCount === 0"
+          @click="startWatcherTask"
+        >
+          <Play class="h-3.5 w-3.5" />
+          {{ startingTask ? '正在启动…' : `启动自动回复监听 (${selectedAccountIds.size} 号)` }}
+        </button>
+      </div>
+    </div>
+
+    <!-- 自动回复任务表 -->
+    <div class="card overflow-hidden">
+      <div class="flex items-center justify-between border-b border-[var(--line-subtle)] px-5 py-3.5">
+        <h3 class="text-[14px] font-semibold text-[var(--ink)]">
+          自动回复运行任务 <span class="tabular-nums text-xs font-normal text-[var(--muted)]">({{ autoReplyTasks.length }})</span>
+        </h3>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>任务名称</th>
+              <th>状态</th>
+              <th>成功 / 失败</th>
+              <th>摘要</th>
+              <th class="w-56 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="autoReplyTasks.length === 0">
+              <td colspan="5" class="py-8 text-center text-xs text-[var(--muted)]">暂无自动回复任务</td>
+            </tr>
+            <tr v-for="t in autoReplyTasks" :key="t.id">
+              <td class="font-medium text-[var(--ink)]">{{ t.name }}</td>
+              <td><span class="badge" :class="statusBadgeClass(t.status)">{{ t.status }}</span></td>
+              <td class="tabular-nums text-xs">
+                <span class="font-semibold text-emerald-700">{{ t.succeeded }}</span> /
+                <span class="font-semibold text-rose-600">{{ t.failed }}</span>
+              </td>
+              <td class="text-xs text-[var(--muted)]">{{ t.summary }}</td>
+              <td class="text-right">
+                <div class="inline-flex items-center gap-1.5">
+                  <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
+                  <button
+                    v-if="['执行中', '正在停止'].includes(t.status)"
+                    class="btn btn-danger btn-xs"
+                    @click="stopAutoReplyTask(t.id)"
+                  >
+                    <Square class="h-3 w-3" />
+                    停止
+                  </button>
+                  <button v-else class="btn btn-primary btn-xs" @click="resumeAutoReplyTask(t.id)">
+                    <RotateCcw class="h-3 w-3" />
+                    恢复
+                  </button>
+                  <button
+                    v-if="!['执行中', '正在停止'].includes(t.status)"
+                    class="btn btn-ghost btn-xs"
+                    @click="deleteAutoReplyTask(t.id)"
+                  >
+                    删除
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</template>

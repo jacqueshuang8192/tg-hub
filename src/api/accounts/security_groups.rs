@@ -1,0 +1,487 @@
+//! 账号体检、批量代理测速、群组同步、一键静音归档以及活跃设备 / 2FA 安全管理接口。
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Extension, Path, State};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+
+use crate::api::AppState;
+use crate::auth::AuthPrincipal;
+use crate::error::{AppError, AppResult};
+use crate::models::{AccountRecord, TaskKind};
+use crate::storage::now_str;
+use crate::tasks::workers::{AccountIdsTaskConfig, MuteArchiveTaskConfig, WarmupTaskConfig};
+use crate::telegram::account_ops::{
+    get_twofa_status, kick_account_devices, list_active_devices, update_twofa_password,
+};
+use crate::telegram::group_ops::fetch_joined_groups;
+use crate::telegram::proxy::{
+    resolve_account_proxy, test_direct_connectivity, test_proxy_connectivity,
+};
+
+/// 批量账号体检/操作请求体。
+#[derive(Debug, Deserialize)]
+pub struct AccountIdsReq {
+    pub account_ids: Vec<String>,
+    pub interval: Option<u64>,
+}
+
+/// 保序去重账号 ID 列表，防止重复提交同一账号触发并发双连（`AUTH_KEY_DUPLICATED`）或重复计数。
+fn dedup_account_ids(ids: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+pub async fn start_login_check(
+    State(state): State<AppState>,
+    Json(req): Json<AccountIdsReq>,
+) -> AppResult<Json<crate::models::TaskRecord>> {
+    let account_ids = dedup_account_ids(&req.account_ids);
+    if account_ids.is_empty() {
+        return Err(AppError::bad_request("请先勾选账号。"));
+    }
+    let settings = state.storage.get_settings()?;
+    let interval = req.interval.unwrap_or(settings.account_interval);
+    if interval > 86_400 {
+        return Err(AppError::bad_request("检测间隔不能超过 86400 秒。"));
+    }
+    let total = account_ids.len();
+    let cfg = AccountIdsTaskConfig {
+        account_ids,
+        interval,
+    };
+    let name = format!(
+        "登录检测 {}",
+        chrono::Local::now().format("%H:%M:%S")
+    );
+    let task = state.tasks.start_task(
+        name,
+        TaskKind::LoginCheck,
+        serde_json::to_value(cfg).unwrap(),
+        total,
+    )?;
+    Ok(Json(task))
+}
+
+pub async fn start_restriction_check(
+    State(state): State<AppState>,
+    Json(req): Json<AccountIdsReq>,
+) -> AppResult<Json<crate::models::TaskRecord>> {
+    let account_ids = dedup_account_ids(&req.account_ids);
+    if account_ids.is_empty() {
+        return Err(AppError::bad_request("请先勾选账号。"));
+    }
+    let settings = state.storage.get_settings()?;
+    let interval = req.interval.unwrap_or(settings.account_interval);
+    if interval > 86_400 {
+        return Err(AppError::bad_request("检测间隔不能超过 86400 秒。"));
+    }
+    let total = account_ids.len();
+    let cfg = AccountIdsTaskConfig {
+        account_ids,
+        interval,
+    };
+    let name = format!(
+        "双向检测 {}",
+        chrono::Local::now().format("%H:%M:%S")
+    );
+    let task = state.tasks.start_task(
+        name,
+        TaskKind::RestrictionCheck,
+        serde_json::to_value(cfg).unwrap(),
+        total,
+    )?;
+    Ok(Json(task))
+}
+
+/// 读取账号已加入群组缓存（若无缓存可调用 POST 刷新接口从 Telegram 实时拉取）。
+pub async fn get_joined_groups(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let cached = state.storage.get_joined_groups_cache(&id)?;
+    match cached {
+        Some((fetched_at, complete, note, groups)) => Ok(Json(json!({
+            "cached": true,
+            "fetched_at": fetched_at,
+            "complete": complete,
+            "note": note,
+            "groups": groups
+        }))),
+        None => Ok(Json(json!({
+            "cached": false,
+            "fetched_at": "",
+            "complete": false,
+            "note": "尚未读取，请点击刷新群组/频道",
+            "groups": []
+        }))),
+    }
+}
+
+pub async fn refresh_joined_groups(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc = state
+        .storage
+        .get_account(&id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    let settings = state.storage.get_settings()?;
+    // 刷新群组前先逐出聊天连接池中的同号连接，避免同一 auth_key 双连触发 AUTH_KEY_DUPLICATED
+    state.history_pool.evict(&acc.id).await;
+    let cancel = CancellationToken::new();
+    let (complete, note, groups) = fetch_joined_groups(&acc, &settings, &cancel).await?;
+    state
+        .storage
+        .save_joined_groups(&acc.id, complete, &note, &groups)?;
+    Ok(Json(json!({
+        "cached": true,
+        "fetched_at": now_str(),
+        "complete": complete,
+        "note": note,
+        "groups": groups
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MuteArchiveReq {
+    pub exclusions: Option<Vec<String>>,
+    #[serde(default)]
+    pub save_exclusions: bool,
+}
+
+pub async fn start_mute_archive(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<MuteArchiveReq>,
+) -> AppResult<Json<crate::models::TaskRecord>> {
+    let acc = state
+        .storage
+        .get_account(&id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    let mut settings = state.storage.get_settings()?;
+    let exclusions = req
+        .exclusions
+        .unwrap_or_else(|| settings.archive_exclusions.clone());
+    if req.save_exclusions {
+        settings.archive_exclusions = exclusions.clone();
+        state.storage.save_settings(&settings)?;
+    }
+
+    let cfg = MuteArchiveTaskConfig {
+        account_id: acc.id.clone(),
+        exclusions,
+    };
+    let name = format!(
+        "静音归档 · {} · {}",
+        acc.display_label(),
+        chrono::Local::now().format("%H:%M:%S")
+    );
+    let task = state.tasks.start_task(
+        name,
+        TaskKind::MuteArchive,
+        serde_json::to_value(cfg).unwrap(),
+        0,
+    )?;
+    Ok(Json(task))
+}
+
+// ---------- Batch Proxy Speed Test, Batch Group Refresh, Active Devices & 2FA ----------
+
+pub async fn batch_test_proxy(
+    State(state): State<AppState>,
+    Json(req): Json<AccountIdsReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let settings = state.storage.get_settings()?;
+    let deduped_ids = dedup_account_ids(&req.account_ids);
+    let target_accounts: Vec<AccountRecord> = if deduped_ids.is_empty() {
+        state.storage.list_accounts()?
+    } else {
+        let mut out = Vec::new();
+        for id in &deduped_ids {
+            if let Some(a) = state.storage.get_account(id)? {
+                out.push(a);
+            }
+        }
+        out
+    };
+    if target_accounts.is_empty() {
+        return Err(AppError::bad_request("没有可测速的账号"));
+    }
+
+    let sem = Arc::new(Semaphore::new(6));
+    let mut handles = Vec::with_capacity(target_accounts.len());
+    for acc in target_accounts {
+        let sem = Arc::clone(&sem);
+        let settings_clone = settings.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await;
+            let conn_label = acc.connection.label();
+            let res = match resolve_account_proxy(&acc.connection, &settings_clone) {
+                Ok(Some(cfg)) => test_proxy_connectivity(&cfg).await,
+                Ok(None) => test_direct_connectivity().await,
+                Err(e) => crate::telegram::proxy::ProxyTestResult {
+                    ok: false,
+                    latency_ms: 0,
+                    target: "Telegram DC2".into(),
+                    message: e.to_string(),
+                },
+            };
+            json!({
+                "account_id": acc.id,
+                "phone": acc.phone,
+                "label": acc.display_label(),
+                "connection": conn_label,
+                "ok": res.ok,
+                "latency_ms": res.latency_ms,
+                "message": res.message,
+            })
+        }));
+    }
+
+    let mut results = Vec::new();
+    for h in handles {
+        if let Ok(item) = h.await {
+            results.push(item);
+        }
+    }
+    let ok_count = results
+        .iter()
+        .filter(|r| r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false))
+        .count();
+    Ok(Json(json!({
+        "total": results.len(),
+        "ok_count": ok_count,
+        "fail_count": results.len().saturating_sub(ok_count),
+        "results": results,
+    })))
+}
+
+pub async fn batch_refresh_groups(
+    State(state): State<AppState>,
+    Json(req): Json<AccountIdsReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let settings = state.storage.get_settings()?;
+    let deduped_ids = dedup_account_ids(&req.account_ids);
+    let target_accounts: Vec<AccountRecord> = if deduped_ids.is_empty() {
+        state.storage.list_accounts()?
+    } else {
+        let mut out = Vec::new();
+        for id in &deduped_ids {
+            if let Some(a) = state.storage.get_account(id)? {
+                out.push(a);
+            }
+        }
+        out
+    };
+    if target_accounts.is_empty() {
+        return Err(AppError::bad_request("没有可刷新群组的账号"));
+    }
+
+    let sem = Arc::new(Semaphore::new(3));
+    let mut handles = Vec::with_capacity(target_accounts.len());
+    for acc in target_accounts {
+        let sem = Arc::clone(&sem);
+        let settings_clone = settings.clone();
+        let storage = Arc::clone(&state.storage);
+        let history_pool = Arc::clone(&state.history_pool);
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await;
+            history_pool.evict(&acc.id).await;
+            let cancel = CancellationToken::new();
+            match fetch_joined_groups(&acc, &settings_clone, &cancel).await {
+                Ok((complete, note, groups)) => {
+                    let count = groups.len();
+                    let _ = storage.save_joined_groups(&acc.id, complete, &note, &groups);
+                    json!({
+                        "account_id": acc.id,
+                        "ok": true,
+                        "count": count,
+                        "fetched_at": now_str(),
+                        "complete": complete,
+                        "note": note,
+                        "groups": groups,
+                    })
+                }
+                Err(e) => json!({
+                    "account_id": acc.id,
+                    "ok": false,
+                    "count": 0,
+                    "note": e.to_string(),
+                    "groups": [],
+                }),
+            }
+        }));
+    }
+
+    let mut results = Vec::new();
+    for h in handles {
+        if let Ok(item) = h.await {
+            results.push(item);
+        }
+    }
+    Ok(Json(json!({ "results": results })))
+}
+
+pub async fn list_devices(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc = state
+        .storage
+        .get_account(&id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    let settings = state.storage.get_settings()?;
+    state.history_pool.evict(&acc.id).await;
+    let devices = list_active_devices(&acc, &settings).await?;
+    Ok(Json(json!({ "devices": devices })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct KickDeviceReq {
+    /// Specific device hash string, or None/empty to kick ALL other devices
+    pub hash: Option<String>,
+}
+
+pub async fn kick_devices(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+    Json(req): Json<KickDeviceReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc = state
+        .storage
+        .get_account(&id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    let settings = state.storage.get_settings()?;
+    state.history_pool.evict(&acc.id).await;
+    kick_account_devices(&acc, &settings, req.hash.as_deref()).await?;
+    let note = if req.hash.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() {
+        "已踢出指定登录设备"
+    } else {
+        "已踢出全部其他登录设备"
+    };
+    state
+        .tasks
+        .append_audit_log(&acc.phone, "设备安全管理", "成功", note, &principal.username);
+    Ok(Json(json!({ "ok": true, "message": note })))
+}
+
+pub async fn get_twofa(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> AppResult<Json<crate::models::TwoFaStatus>> {
+    let acc = state
+        .storage
+        .get_account(&id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    let settings = state.storage.get_settings()?;
+    state.history_pool.evict(&acc.id).await;
+    Ok(Json(get_twofa_status(&acc, &settings).await?))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateTwoFaReq {
+    #[serde(default)]
+    pub current_password: String,
+    /// Empty string disables/clears 2FA password
+    #[serde(default)]
+    pub new_password: String,
+    #[serde(default)]
+    pub hint: String,
+}
+
+pub async fn update_twofa(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateTwoFaReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc = state
+        .storage
+        .get_account(&id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    let settings = state.storage.get_settings()?;
+    state.history_pool.evict(&acc.id).await;
+    update_twofa_password(
+        &acc,
+        &settings,
+        &req.current_password,
+        &req.new_password,
+        &req.hint,
+    )
+    .await?;
+    let msg = if req.new_password.is_empty() {
+        "两步验证密码已关闭"
+    } else {
+        "两步验证密码已更新"
+    };
+    state
+        .tasks
+        .append_audit_log(&acc.phone, "2FA 密码管理", "成功", msg, &principal.username);
+    Ok(Json(json!({ "ok": true, "message": msg })))
+}
+
+/// 启动自动化养号 / 账号保活任务（`POST /api/accounts/warmup`）。
+pub async fn start_warmup_task(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(mut cfg): Json<WarmupTaskConfig>,
+) -> AppResult<Json<crate::models::TaskRecord>> {
+    cfg.account_ids = dedup_account_ids(&cfg.account_ids);
+    if cfg.account_ids.is_empty() {
+        return Err(AppError::bad_request("请至少勾选一个需要养号的账号"));
+    }
+    cfg.channel_links = cfg
+        .channel_links
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cfg.channel_links.is_empty() && !cfg.save_note_to_self {
+        return Err(AppError::bad_request(
+            "请至少填写一个公开频道/群组，或启用「收藏夹日常备忘保活」",
+        ));
+    }
+    if cfg.action_interval_min > 3600
+        || cfg.action_interval_max > 3600
+        || cfg.account_interval > 3600
+    {
+        return Err(AppError::bad_request("养号动作/账号切换间隔上限为 3600 秒"));
+    }
+    if cfg.action_interval_max < cfg.action_interval_min {
+        cfg.action_interval_max = cfg.action_interval_min;
+    }
+    let total = cfg.account_ids.len();
+    let name = format!(
+        "自动养号 ({}号) {}",
+        total,
+        chrono::Local::now().format("%H:%M:%S")
+    );
+    let task = state.tasks.start_task(
+        name.clone(),
+        TaskKind::Warmup,
+        serde_json::to_value(cfg).unwrap(),
+        total,
+    )?;
+    state.tasks.append_audit_log(
+        "-",
+        "启动自动养号",
+        "成功",
+        &format!("{name}（共 {total} 个账号）"),
+        &principal.username,
+    );
+    Ok(Json(task))
+}

@@ -1,0 +1,11 @@
+target
+data
+.env
+.git
+.github
+web/node_modules
+web/dist
+**/*.log
+.DS_Store
+README.md
+DEPLOY_1PANEL.md

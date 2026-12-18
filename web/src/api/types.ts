@@ -1,0 +1,469 @@
+/**
+ * 前后端共享接口类型定义（与 Rust 后端 `src/models.rs` 及各 API 响应结构保持一致）。
+ *
+ * 按业务域依次包含：
+ * - 代理与账号模型（AccountConnection / AccountRecord / JoinedGroupInfo）
+ * - 群发与任务队列模型（BroadcastTarget / BroadcastContent / TaskRecord / TaskItemRecord）
+ * - 运维与系统配置（AppSettings / TargetPreset / ScheduledJob / DedupEntry / StorageUsageStats）
+ * - 账号安全与数据库检测（ActiveDeviceInfo / TwoFaStatus / MysqlTestResult / BackupRestoreReport）
+ * - 消息历史与首页聚合（DialogSummary / ChatMessageItem / MessagesPage / DashboardData）
+ */
+
+export type ProxyType = 'socks5' | 'http'
+export type ConnectionMode = 'global' | 'direct' | 'proxy'
+
+export interface AccountConnection {
+  mode: ConnectionMode
+  proxy_type: ProxyType
+  addr: string
+  port: number
+  username: string
+  password: string
+  password_required: boolean
+}
+
+export interface AccountRecord {
+  id: string
+  session_path: string
+  json_path: string
+  phone: string
+  fingerprint: string
+  name: string
+  username: string
+  status: string
+  about: string | null
+  restriction_status: string
+  restriction_checked_at: string
+  restriction_note: string
+  restriction_raw: string
+  connection: AccountConnection
+  remark: string
+  tags: string[]
+  is_master: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface JoinedGroupInfo {
+  id: number
+  access_hash: number | null
+  peer_kind: string
+  title: string
+  username: string
+  link: string
+  group_type: string
+  participants_count: number | null
+  role: string
+  archived: boolean
+  is_creator: boolean
+  is_broadcast: boolean
+  can_post: boolean
+}
+
+export interface BroadcastTarget {
+  account_id: string
+  account_label: string
+  group_id: number
+  group_title: string
+  group_type: string
+  access_hash: number | null
+  peer_kind: string
+}
+
+export interface BroadcastContent {
+  kind: 'text' | 'photo' | 'forward'
+  text: string
+  image_path?: string | null
+  image_paths?: string[]
+  link: string
+  parse_mode?: 'plain' | 'markdown' | 'html'
+  drop_author?: boolean
+}
+
+export type TaskKind =
+  | 'login_check'
+  | 'restriction_check'
+  | 'username_check'
+  | 'profile_edit'
+  | 'join_groups'
+  | 'leave_groups'
+  | 'mute_archive'
+  | 'broadcast'
+  | 'direct_batch'
+  | 'direct_watch'
+  | 'direct_keyword'
+  | 'direct_list'
+  | 'auto_reply'
+  | 'warmup'
+
+export interface TaskRecord {
+  id: string
+  name: string
+  kind: TaskKind
+  status: string
+  created_at: string
+  updated_at: string
+  hold_until: number
+  summary: string
+  countdown: string
+  total: number
+  processed: number
+  succeeded: number
+  failed: number
+  skipped: number
+  config: Record<string, any>
+  stats: Record<string, any>
+}
+
+export interface TaskItemRecord {
+  task_id: string
+  item_key: string
+  seq: number
+  account_label: string
+  target_label: string
+  state: string
+  note: string
+  updated_at: string
+}
+
+export interface LogEntry {
+  id: string
+  time: string
+  phone: string
+  op: string
+  state: string
+  note: string
+  operator?: string
+}
+
+export interface AppSettings {
+  proxy_mode: 'direct' | 'proxy'
+  proxy_type: ProxyType
+  proxy_host: string
+  proxy_port: number
+  proxy_user: string
+  proxy_pass: string
+  save_proxy_password: boolean
+  account_interval: number
+  group_interval: number
+  group_interval_max?: number | null
+  send_interval: number
+  send_interval_max?: number | null
+  send_rounds: number
+  round_interval: number
+  broadcast_auto_leave: boolean
+  username_prefix: string
+  username_length: number
+  username_suffix: 'digits' | 'alnum'
+  archive_exclusions: string[]
+  notify_enabled?: boolean
+  notify_webhook_url?: string
+  notify_tg_bot_token?: string
+  notify_tg_chat_id?: string
+  notify_events?: string[]
+  media_cache_max_mb?: number
+  media_cache_max_days?: number
+}
+
+export interface TargetPreset {
+  id: string
+  name: string
+  targets: BroadcastTarget[]
+  created_at: string
+  updated_at: string
+}
+
+export interface ScheduledJob {
+  id: string
+  name: string
+  job_type: 'broadcast' | 'login_check' | 'restriction_check' | 'warmup'
+  schedule_kind: 'once' | 'daily'
+  run_at: string
+  daily_time: string
+  enabled: boolean
+  payload: Record<string, any>
+  last_run_at: string
+  last_status: string
+  created_at: string
+  updated_at: string
+}
+
+export interface DedupEntry {
+  user_id: number
+  status: string
+  sender_id: number
+  updated: string
+}
+
+export interface DailyStatPoint {
+  date: string
+  total: number
+  succeeded: number
+  failed: number
+}
+
+export interface AccountStatRow {
+  phone: string
+  total: number
+  succeeded: number
+  failed: number
+}
+
+export interface ActiveDeviceInfo {
+  hash: string
+  current: boolean
+  official_app: boolean
+  device_model: string
+  platform: string
+  system_version: string
+  app_name: string
+  app_version: string
+  ip: string
+  country: string
+  region: string
+  date_created: string
+  date_active: string
+}
+
+export interface TwoFaStatus {
+  has_password: boolean
+  has_recovery: boolean
+  hint: string
+  email_unconfirmed_pattern: string
+}
+
+export interface StorageUsageStats {
+  media_cache_files: number
+  media_cache_bytes: number
+  uploads_files: number
+  uploads_bytes: number
+  db_bytes: number
+  total_bytes: number
+}
+
+export interface BatchProxyResultRow {
+  account_id: string
+  phone: string
+  label: string
+  connection: string
+  ok: boolean
+  latency_ms: number
+  message: string
+}
+
+export interface MessageTemplate {
+  id: string
+  name: string
+  category: 'all' | 'broadcast' | 'direct'
+  content: string
+  created_at: string
+  updated_at: string
+}
+
+export interface ProxyTestResult {
+  ok: boolean
+  latency_ms: number
+  target: string
+  message: string
+}
+
+export interface MysqlTestResult {
+  ok: boolean
+  latency_ms: number
+  server_version: string
+  database: string
+  message: string
+}
+
+export interface SqliteMigrationReport {
+  settings: number
+  accounts: number
+  joined_groups_caches: number
+  templates: number
+  target_presets: number
+  scheduled_jobs: number
+  auto_reply_rules?: number
+  panel_users?: number
+  tasks: number
+  task_items: number
+  dedup_entries: number
+  logs: number
+}
+
+export interface BackupRestoreReport {
+  source_format: string
+  settings: number
+  templates: number
+  target_presets: number
+  scheduled_jobs: number
+  auto_reply_rules?: number
+  panel_users?: number
+  dedup_entries: number
+}
+
+export interface DialogSummary {
+  dialog_id: number
+  access_hash: string | null
+  dialog_type: 'private' | 'group' | 'channel' | 'bot'
+  peer_kind: string
+  title: string
+  username: string
+  phone: string
+  is_bot: boolean
+  is_official: boolean
+  is_self: boolean
+  unread_count: number
+  pinned: boolean
+  archived: boolean
+  can_send: boolean
+  last_message_id: number
+  last_message_text: string
+  last_message_time: string
+  last_message_ts: number
+}
+
+export interface ChatMessageItem {
+  id: number
+  date_ts: number
+  date: string
+  outgoing: boolean
+  sender_id: number | null
+  sender_name: string
+  sender_username: string
+  text: string
+  media_type: string
+  media_label: string
+  media_filename: string
+  has_image_preview: boolean
+  has_video_preview: boolean
+  has_audio_preview: boolean
+  has_downloadable_media: boolean
+  reply_to_id: number | null
+  forwarded_from: string
+  edited: boolean
+  views: number | null
+}
+
+export interface MessagesPage {
+  messages: ChatMessageItem[]
+  oldest_id: number | null
+  newest_id: number | null
+  has_more: boolean
+}
+
+export type UserRole = 'admin' | 'operator' | 'support'
+
+export interface PanelUser {
+  id: string
+  username: string
+  role: UserRole
+  enabled: boolean
+  remark: string
+  created_at: string
+  updated_at: string
+}
+
+export interface AutoReplyRule {
+  id: string
+  name: string
+  enabled: boolean
+  priority: number
+  match_mode: 'contains' | 'regex' | 'any'
+  keywords: string[]
+  exclude_keywords: string[]
+  reply_text: string
+  image_path?: string | null
+  notify_on_hit: boolean
+  cooldown_minutes: number
+  created_at: string
+  updated_at: string
+}
+
+export interface ScrapedLead {
+  user_id: number
+  access_hash: number | null
+  username: string
+  name: string
+  phone: string
+  is_admin: boolean
+  source: 'member' | 'active_sender'
+}
+
+export interface ScrapeStats {
+  scanned: number
+  kept: number
+  filtered_bot: number
+  filtered_admin: number
+  filtered_no_username: number
+  filtered_dedup: number
+}
+
+export interface UnifiedInboxItem {
+  account_id: string
+  account_phone: string
+  account_label: string
+  dialog_id: number
+  access_hash: string | null
+  dialog_type: 'private' | 'group' | 'channel' | 'bot'
+  peer_kind: string
+  title: string
+  username: string
+  is_official: boolean
+  unread_count: number
+  can_send: boolean
+  last_message_id: number
+  last_message_text: string
+  last_message_time: string
+  last_message_ts: number
+  otp_code: string | null
+}
+
+export interface OpBreakdownRow {
+  category: string
+  total: number
+  succeeded: number
+  failed: number
+}
+
+export interface TagHealthRow {
+  tag: string
+  total: number
+  valid: number
+  restricted: number
+}
+
+export interface DeadGroupDiagnostic {
+  group_id: number | null
+  group_title: string
+  fail_count: number
+  last_error: string
+  last_failed_at: string
+  in_presets: number
+}
+
+export interface DashboardData {
+  version: string
+  days?: number
+  accounts_total: number
+  accounts_valid: number
+  accounts_restricted: number
+  tasks_total: number
+  tasks_running: number
+  tasks_recoverable: number
+  schedules_active: number
+  auto_reply_rules_active?: number
+  dedup_sent: number
+  dedup_pending: number
+  daily_stats: DailyStatPoint[]
+  account_stats: AccountStatRow[]
+  op_breakdown?: OpBreakdownRow[]
+  tag_health?: TagHealthRow[]
+  today_direct_by_account?: Record<string, number>
+  dead_groups?: DeadGroupDiagnostic[]
+  data_dir: string
+  db_backend?: 'sqlite' | 'mysql'
+  db_label?: string
+  has_local_sqlite?: boolean
+  is_default_password: boolean
+}
+

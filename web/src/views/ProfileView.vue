@@ -1,0 +1,495 @@
+<script setup lang="ts">
+/**
+ * 批量资料修改视图：支持多行姓名池、简介池（Spintax）、多头像池随机/轮询分配，以及随机用户名生成与预检。
+ */
+import { computed, ref, watch } from 'vue'
+import { ImagePlus, Search, Shuffle, Sparkles, X } from 'lucide-vue-next'
+import { accountLabel, api, statusBadgeClass } from '../api/client'
+import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
+import { askConfirm, store, toast } from '../stores/app'
+
+const selectedIds = ref<Set<string>>(new Set())
+const search = ref('')
+
+const enableName = ref(false)
+const namePoolMode = ref(false)
+const firstName = ref('')
+const lastName = ref('')
+const namePoolText = ref('')
+
+const enableAbout = ref(false)
+const aboutPoolMode = ref(false)
+const about = ref('')
+const aboutPoolText = ref('')
+
+const enableAvatar = ref(false)
+const uploadedAvatars = ref<{ path: string; preview: string }[]>([])
+const uploadingAvatar = ref(false)
+const randomizeOrder = ref(true)
+
+const enableUsername = ref(false)
+const prefix = ref(store.settings?.username_prefix || 'tg')
+const length = ref(store.settings?.username_length || 10)
+const suffixMode = ref<'digits' | 'alnum'>(store.settings?.username_suffix || 'digits')
+const candidates = ref<Record<string, string>>({})
+const checkTaskId = ref<string | null>(null)
+const generating = ref(false)
+const applying = ref(false)
+
+/** 当账号列表更新（如 SSE 推送删号）时，自动裁剪已失效的勾选 ID 与候选用户名。 */
+watch(
+  () => store.accounts,
+  (accs) => {
+    const valid = new Set(accs.map((a) => a.id))
+    let changed = false
+    const next = new Set<string>()
+    for (const id of selectedIds.value) {
+      if (valid.has(id)) next.add(id)
+      else changed = true
+    }
+    if (changed) selectedIds.value = next
+    for (const id of Object.keys(candidates.value)) {
+      if (!valid.has(id)) delete candidates.value[id]
+    }
+  },
+)
+
+watch(
+  () => store.settings,
+  (s) => {
+    if (s && !prefix.value) {
+      prefix.value = s.username_prefix || 'tg'
+      length.value = s.username_length || 10
+      suffixMode.value = s.username_suffix || 'digits'
+    }
+  },
+  { immediate: true },
+)
+
+const filteredAccounts = computed(() => {
+  const q = search.value.trim().toLowerCase()
+  return store.accounts.filter((a) => {
+    if (!q) return true
+    return (
+      a.phone.toLowerCase().includes(q) ||
+      a.name.toLowerCase().includes(q) ||
+      a.username.toLowerCase().includes(q) ||
+      a.remark.toLowerCase().includes(q)
+    )
+  })
+})
+
+const checkTask = computed(() =>
+  checkTaskId.value ? store.tasks.find((t) => t.id === checkTaskId.value) || null : null,
+)
+const checkResults = computed<Record<string, { username: string; ok: boolean; note: string }>>(
+  () => checkTask.value?.stats?.results || {},
+)
+
+watch(checkResults, (res) => {
+  for (const [aid, info] of Object.entries(res)) {
+    if (info?.username) candidates.value[aid] = info.username
+  }
+})
+
+function toggle(id: string) {
+  const next = new Set(selectedIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  selectedIds.value = next
+}
+
+const exampleUsername = computed(() => {
+  const p = (prefix.value.trim() || 'abc').toLowerCase()
+  const rem = Math.max(1, (length.value || 10) - p.length)
+  const pool = suffixMode.value === 'digits' ? '1234567890' : 'a1b2c3d4e5'
+  let s = ''
+  for (let i = 0; i < rem; i++) s += pool[i % pool.length]
+  return `@${p}${s}`
+})
+
+async function onUploadAvatars(e: Event) {
+  const files = Array.from((e.target as HTMLInputElement).files || [])
+  if (files.length === 0) return
+  const oversized = files.find((f) => f.size > 20 * 1024 * 1024)
+  if (oversized) {
+    ;(e.target as HTMLInputElement).value = ''
+    return toast(`头像文件「${oversized.name}」超过 20 MB 上限`, 'error')
+  }
+  uploadingAvatar.value = true
+  try {
+    for (const f of files.slice(0, 20)) {
+      const fd = new FormData()
+      fd.append('file', f, f.name)
+      const res = await api.uploadAvatar(fd)
+      uploadedAvatars.value.push({ path: res.path, preview: res.preview_data_url })
+    }
+    enableAvatar.value = true
+    toast(`已上传 ${Math.min(files.length, 20)} 张头像（自动裁切为正方形 JPEG，多图自动分发防关联）`, 'success')
+  } catch (e: any) {
+    toast(e.message || '头像上传失败', 'error')
+  } finally {
+    uploadingAvatar.value = false
+    ;(e.target as HTMLInputElement).value = ''
+  }
+}
+
+async function generateAndCheck() {
+  if (generating.value) return
+  const ids = Array.from(selectedIds.value)
+  if (ids.length === 0) return toast('请先勾选要修改的账号', 'error')
+  generating.value = true
+  try {
+    const gen = await api.generateUsernames(ids, {
+      prefix: prefix.value.trim(),
+      length: Number(length.value),
+      suffix_mode: suffixMode.value,
+    })
+    candidates.value = gen.candidates
+    const task = await api.checkUsernames(ids, gen.candidates, {
+      prefix: prefix.value.trim(),
+      length: Number(length.value),
+      suffix_mode: suffixMode.value,
+    })
+    checkTaskId.value = task.id
+    toast('已生成候选用户名并启动在线可用性检测', 'success')
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    generating.value = false
+  }
+}
+
+async function startApply() {
+  if (applying.value) return
+  const ids = Array.from(selectedIds.value)
+  if (ids.length === 0) return toast('请先勾选账号', 'error')
+
+  const nameLines = namePoolText.value
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const aboutLines = aboutPoolText.value
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean)
+
+  const plan: Record<string, any> = {
+    first_name: enableName.value && !namePoolMode.value ? firstName.value.trim() : null,
+    last_name: enableName.value && !namePoolMode.value ? lastName.value.trim() : '',
+    first_names: enableName.value && namePoolMode.value ? nameLines : [],
+    about: enableAbout.value && !aboutPoolMode.value ? about.value : null,
+    abouts: enableAbout.value && aboutPoolMode.value ? aboutLines : [],
+    avatar_path: enableAvatar.value ? uploadedAvatars.value[0]?.path || null : null,
+    avatar_paths: enableAvatar.value ? uploadedAvatars.value.map((a) => a.path) : [],
+    randomize_order: randomizeOrder.value,
+    usernames: {},
+  }
+  if (enableUsername.value) {
+    for (const id of ids) {
+      if (candidates.value[id]) plan.usernames[id] = candidates.value[id]
+    }
+    if (Object.keys(plan.usernames).length === 0) {
+      return toast('已勾选用户名修改，请先点击“生成并在线检测可用性”', 'error')
+    }
+  }
+
+  const ok = await askConfirm({
+    title: '确认批量修改资料',
+    message: `即将修改所选的 ${ids.length} 个 Telegram 账号资料。\n\n已启用的多行资料库/多头像池将按「${randomizeOrder.value ? '随机抽样' : '顺序轮换'}」分配给各账号防同质化，未勾选项目保持原样。`,
+    confirmText: '确认执行修改',
+  })
+  if (!ok) return
+  applying.value = true
+  try {
+    const task = await api.applyProfile(ids, plan)
+    toast('已启动批量修改资料任务', 'success')
+    store.detailTaskId = task.id
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    applying.value = false
+  }
+}
+
+const profileTasks = computed(() =>
+  store.tasks.filter((t) => t.kind === 'profile_edit' || t.kind === 'username_check').slice(0, 8),
+)
+</script>
+
+<template>
+  <div class="grid grid-cols-1 gap-2 xl:grid-cols-12">
+    <!-- Left: Account Selector -->
+    <div class="card flex flex-col p-5 xl:col-span-5">
+      <div class="flex items-center justify-between gap-2">
+        <h3 class="text-[14.5px] font-semibold text-slate-900">
+          选择账号 <span class="tabular-nums text-xs font-normal text-slate-500">（已选 {{ selectedIds.size }}）</span>
+        </h3>
+        <div class="flex gap-1.5">
+          <button class="btn btn-xs" @click="selectedIds = new Set(filteredAccounts.map((a) => a.id))">全选</button>
+          <button class="btn btn-ghost btn-xs" @click="selectedIds = new Set()">清空</button>
+        </div>
+      </div>
+
+      <div class="relative mt-3">
+        <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+        <input v-model="search" class="input !pl-8" placeholder="搜索手机号 / 姓名 / 用户名 / 备注…" />
+      </div>
+      <div class="mt-2">
+        <AccountTagQuickSelect @select-ids="(ids) => (selectedIds = new Set(ids))" />
+      </div>
+
+      <div class="mt-3 max-h-[560px] flex-1 space-y-1.5 overflow-y-auto pr-1">
+        <div v-if="filteredAccounts.length === 0" class="py-12 text-center text-xs text-slate-400">
+          暂无可选账号，请先在「账号管理」导入
+        </div>
+        <label
+          v-for="a in filteredAccounts"
+          :key="a.id"
+          class="flex cursor-pointer items-center justify-between rounded-[6px] px-3 py-2.5 text-xs transition-colors"
+          :class="
+            selectedIds.has(a.id)
+              ? 'bg-[var(--accent-soft)]'
+              : 'bg-[var(--surface-alt)] hover:bg-[var(--surface-hover)]'
+          "
+        >
+          <div class="flex min-w-0 items-center gap-2.5">
+            <input type="checkbox" :checked="selectedIds.has(a.id)" @change="toggle(a.id)" />
+            <div class="min-w-0">
+              <div class="truncate font-semibold text-slate-900">{{ accountLabel(a) }}</div>
+              <div class="mt-0.5 text-slate-500">
+                {{ a.name || '未读姓名' }} · <span class="mono">{{ a.username ? '@' + a.username : '无用户名' }}</span>
+              </div>
+              <div v-if="candidates[a.id]" class="mono mt-0.5 text-[#1e56d9]">
+                候选：@{{ candidates[a.id] }}
+                <span
+                  v-if="checkResults[a.id]"
+                  class="ml-1 font-sans font-semibold"
+                  :class="checkResults[a.id].ok ? 'text-emerald-700' : 'text-rose-600'"
+                >
+                  ({{ checkResults[a.id].ok ? '可用' : checkResults[a.id].note }})
+                </span>
+              </div>
+            </div>
+          </div>
+          <span class="badge shrink-0" :class="statusBadgeClass(a.status)">{{ a.status }}</span>
+        </label>
+      </div>
+    </div>
+
+    <!-- Right: Modification Fields with Anti-Homogeneity Random Pools -->
+    <div class="space-y-2 xl:col-span-7">
+      <div class="card space-y-3 p-5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 class="text-[14.5px] font-semibold text-slate-900">配置资料修改方案（支持防同质化随机资料库）</h3>
+            <p class="mt-0.5 text-xs text-slate-500">可统一修改，也可开启多行姓名库、简介库与多头像图库随机分发给每个账号。</p>
+          </div>
+          <label class="flex cursor-pointer items-center gap-1.5 rounded-[5px] bg-[var(--surface-alt)] px-2.5 py-1.5 text-xs font-medium text-slate-700">
+            <input type="checkbox" v-model="randomizeOrder" />
+            <Shuffle class="h-3.5 w-3.5 text-[var(--accent)]" />
+            <span>随机分配</span>
+          </label>
+        </div>
+
+        <!-- Name -->
+        <div
+          class="rounded-[6px] p-4 transition-colors"
+          :class="enableName ? 'bg-[var(--accent-soft)]/55' : 'bg-[var(--surface-alt)]'"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <label class="flex cursor-pointer items-center gap-2 text-[13.5px] font-semibold text-slate-800">
+              <input type="checkbox" v-model="enableName" />
+              修改姓名
+            </label>
+            <div v-if="enableName" class="segmented">
+              <button
+                type="button"
+                class="segmented-btn !py-0.5 !text-[11px]"
+                :class="!namePoolMode ? 'segmented-btn-active' : ''"
+                @click="namePoolMode = false"
+              >
+                统一姓名 / Spintax
+              </button>
+              <button
+                type="button"
+                class="segmented-btn !py-0.5 !text-[11px]"
+                :class="namePoolMode ? 'segmented-btn-active' : ''"
+                @click="namePoolMode = true"
+              >
+                多行姓名库分发
+              </button>
+            </div>
+          </div>
+          <div v-if="enableName && !namePoolMode" class="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <input v-model="firstName" class="input" placeholder="名字（支持 {Alex|Eric|Leo} 随机）" />
+            <input v-model="lastName" class="input" placeholder="姓氏（选填，留空清除原姓氏）" />
+          </div>
+          <div v-else-if="enableName" class="mt-3">
+            <textarea
+              v-model="namePoolText"
+              rows="3"
+              class="textarea text-xs"
+              placeholder="每行一个姓名，可用 | 分隔名与姓：&#10;Alex | Chen&#10;Sophia | Lin&#10;Daniel&#10;Elena | Wang"
+            ></textarea>
+          </div>
+        </div>
+
+        <!-- Bio -->
+        <div
+          class="rounded-[6px] p-4 transition-colors"
+          :class="enableAbout ? 'bg-[var(--accent-soft)]/55' : 'bg-[var(--surface-alt)]'"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <label class="flex cursor-pointer items-center gap-2 text-[13.5px] font-semibold text-slate-800">
+              <input type="checkbox" v-model="enableAbout" />
+              修改简介（Bio）
+            </label>
+            <div v-if="enableAbout" class="segmented">
+              <button
+                type="button"
+                class="segmented-btn !py-0.5 !text-[11px]"
+                :class="!aboutPoolMode ? 'segmented-btn-active' : ''"
+                @click="aboutPoolMode = false"
+              >
+                统一简介 / Spintax
+              </button>
+              <button
+                type="button"
+                class="segmented-btn !py-0.5 !text-[11px]"
+                :class="aboutPoolMode ? 'segmented-btn-active' : ''"
+                @click="aboutPoolMode = true"
+              >
+                多行简介库分发
+              </button>
+            </div>
+          </div>
+          <div v-if="enableAbout && !aboutPoolMode" class="mt-3">
+            <textarea
+              v-model="about"
+              rows="2"
+              class="textarea"
+              placeholder="输入统一简介（支持 {词A|词B} 随机）；留空表示清空简介（普通号限 70 字）"
+            ></textarea>
+          </div>
+          <div v-else-if="enableAbout" class="mt-3">
+            <textarea
+              v-model="aboutPoolText"
+              rows="3"
+              class="textarea text-xs"
+              placeholder="每行一条独立简介，自动分配给不同账号防关联：&#10;Digital nomad & crypto builder&#10;Web3 product researcher&#10;Coffee, travel, and open source"
+            ></textarea>
+          </div>
+        </div>
+
+        <!-- Multi-Avatar Gallery Pool -->
+        <div
+          class="rounded-[6px] p-4 transition-colors"
+          :class="enableAvatar ? 'bg-[var(--accent-soft)]/55' : 'bg-[var(--surface-alt)]'"
+        >
+          <label class="flex cursor-pointer items-center gap-2 text-[13.5px] font-semibold text-slate-800">
+            <input type="checkbox" v-model="enableAvatar" />
+            修改头像（支持上传多张头像图库随机分发）
+          </label>
+          <div v-if="enableAvatar" class="mt-3 space-y-2.5">
+            <div class="flex flex-wrap items-center gap-2.5">
+              <div
+                v-for="(av, idx) in uploadedAvatars"
+                :key="av.path"
+                class="relative h-16 w-16 shrink-0 overflow-hidden rounded-[6px] bg-[var(--surface)]"
+              >
+                <img :src="av.preview" alt="头像预览" class="h-full w-full object-cover" />
+                <button
+                  type="button"
+                  class="absolute right-0.5 top-0.5 inline-flex h-4 w-4 items-center justify-center rounded bg-black/65 text-white"
+                  @click="uploadedAvatars.splice(idx, 1)"
+                >
+                  <X class="h-2.5 w-2.5" />
+                </button>
+              </div>
+              <label class="dropzone flex min-w-[200px] flex-1 cursor-pointer flex-col justify-center px-4 py-3.5">
+                <span class="flex items-center gap-1.5 text-xs font-medium text-slate-700">
+                  <ImagePlus class="h-4 w-4 text-slate-400" />
+                  {{ uploadingAvatar ? '正在上传并居中裁切…' : '选择单张或多张头像（PNG / JPG / WebP）' }}
+                </span>
+                <span class="mt-0.5 text-[11px] text-slate-400">
+                  已传 {{ uploadedAvatars.length }} 张 · 自动居中裁切为正方形 JPEG，多图按账号自动分发
+                </span>
+                <input type="file" multiple accept="image/*" class="hidden" @change="onUploadAvatars" />
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <!-- Username -->
+        <div
+          class="rounded-[6px] p-4 transition-colors"
+          :class="enableUsername ? 'bg-[var(--accent-soft)]/55' : 'bg-[var(--surface-alt)]'"
+        >
+          <label class="flex cursor-pointer items-center gap-2 text-[13.5px] font-semibold text-slate-800">
+            <input type="checkbox" v-model="enableUsername" />
+            用户名 · 批量随机生成
+          </label>
+          <div v-if="enableUsername" class="mt-3 space-y-3">
+            <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <div>
+                <label class="mb-1 block text-xs text-slate-500">固定前缀（纯字母）</label>
+                <input v-model="prefix" class="input mono" placeholder="abc" />
+              </div>
+              <div>
+                <label class="mb-1 block text-xs text-slate-500">总长度（5–32）</label>
+                <input v-model.number="length" type="number" min="5" max="32" class="input tabular-nums" />
+              </div>
+              <div>
+                <label class="mb-1 block text-xs text-slate-500">随机字符池</label>
+                <select v-model="suffixMode" class="select">
+                  <option value="digits">纯数字后缀</option>
+                  <option value="alnum">字母 + 数字</option>
+                </select>
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span class="text-slate-500">
+                生成示例：<code class="mono font-semibold text-slate-800">{{ exampleUsername }}</code>
+              </span>
+              <button class="btn btn-sm" :disabled="generating" @click="generateAndCheck">
+                <Sparkles class="h-3.5 w-3.5" />
+                {{ generating ? '生成检测中…' : '生成并在线检测可用性' }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="flex justify-end pt-1">
+          <button class="btn btn-primary" :disabled="selectedIds.size === 0 || applying" @click="startApply">
+            {{ applying ? '提交中…' : `开始批量修改资料（${selectedIds.size} 个账号）` }}
+          </button>
+        </div>
+      </div>
+
+      <!-- Recent Profile Tasks -->
+      <div class="card overflow-hidden">
+        <div class="border-b border-[var(--line-subtle)] px-5 py-3">
+          <h4 class="text-[13.5px] font-semibold text-slate-900">近期资料与用户名检测任务</h4>
+        </div>
+        <div class="divide-y divide-[var(--line-subtle)] text-xs">
+          <div v-if="profileTasks.length === 0" class="py-8 text-center text-slate-400">暂无记录</div>
+          <div
+            v-for="t in profileTasks"
+            :key="t.id"
+            class="flex items-center justify-between gap-3 px-5 py-2.5 hover:bg-[var(--surface-alt)]"
+          >
+            <div class="min-w-0">
+              <div class="truncate font-medium text-slate-900">{{ t.name }}</div>
+              <div class="text-slate-500">{{ t.summary }}</div>
+            </div>
+            <div class="flex shrink-0 items-center gap-2">
+              <span class="badge" :class="statusBadgeClass(t.status)">{{ t.status }}</span>
+              <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>

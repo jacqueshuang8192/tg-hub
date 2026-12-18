@@ -1,0 +1,158 @@
+<script setup lang="ts">
+/**
+ * 批量代理配置弹窗组件。
+ *
+ * 支持「代理池一对一/循环分配」与「统一设置全局/直连/共享独立代理」两种批量更新模式。
+ */
+import { ref, watch } from 'vue'
+import { api, type AccountConnection, type ProxyType } from '../../api/client'
+import { toast } from '../../stores/app'
+
+const props = defineProps<{
+  open: boolean
+  accountIds: string[]
+}>()
+
+const emit = defineEmits<{
+  (e: 'close'): void
+}>()
+
+const mode = ref<'pool' | 'single'>('pool')
+const proxyLines = ref('')
+const defaultType = ref<ProxyType>('socks5')
+const cycle = ref(false)
+const singleConn = ref<AccountConnection>({
+  mode: 'global',
+  proxy_type: 'socks5',
+  addr: '',
+  port: 1080,
+  username: '',
+  password: '',
+  password_required: false,
+})
+const busy = ref(false)
+
+watch(
+  () => props.open,
+  (val) => {
+    if (val) {
+      proxyLines.value = ''
+      singleConn.value.password = ''
+    }
+  },
+)
+
+/** 提交批量代理配置更新。 */
+async function submit() {
+  if (props.accountIds.length === 0) return
+  busy.value = true
+  try {
+    const res = await api.batchUpdateConnection(
+      mode.value === 'pool'
+        ? {
+            account_ids: props.accountIds,
+            mode: 'pool',
+            proxy_lines: proxyLines.value,
+            default_proxy_type: defaultType.value,
+            cycle: cycle.value,
+          }
+        : {
+            account_ids: props.accountIds,
+            mode: 'single',
+            connection: singleConn.value,
+          },
+    )
+    toast(`已为 ${res.updated} 个账号更新连接配置`, 'success')
+    emit('close')
+  } catch (e: any) {
+    toast(e.message || '批量配置代理失败', 'error')
+  } finally {
+    busy.value = false
+  }
+}
+</script>
+
+<template>
+  <div v-if="open" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="emit('close')">
+    <div class="modal-panel w-full max-w-lg p-6">
+      <h3 class="text-[15.5px] font-semibold text-slate-900">
+        批量配置代理（已选 {{ accountIds.length }} 个账号）
+      </h3>
+      <div class="mt-4 space-y-3.5">
+        <div class="segmented w-full">
+          <button
+            type="button"
+            class="segmented-btn flex-1"
+            :class="{ 'segmented-btn-active': mode === 'pool' }"
+            @click="mode = 'pool'"
+          >
+            代理池一对一分配
+          </button>
+          <button
+            type="button"
+            class="segmented-btn flex-1"
+            :class="{ 'segmented-btn-active': mode === 'single' }"
+            @click="mode = 'single'"
+          >
+            统一连接配置
+          </button>
+        </div>
+
+        <template v-if="mode === 'pool'">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+            <span>每行一条代理，支持多种常见格式：</span>
+            <select v-model="defaultType" class="select !w-auto !py-1 !text-xs">
+              <option value="socks5">无协议前缀默认 SOCKS5</option>
+              <option value="http">无协议前缀默认 HTTP</option>
+            </select>
+          </div>
+          <textarea
+            v-model="proxyLines"
+            rows="6"
+            class="textarea mono text-xs leading-relaxed"
+            placeholder="socks5://user:pass@1.2.3.4:1080&#10;http://user:pass@5.6.7.8:8080&#10;9.10.11.12:1080:user:pass&#10;13.14.15.16:7890"
+          ></textarea>
+          <label class="flex cursor-pointer items-center gap-2 text-xs text-slate-600">
+            <input type="checkbox" v-model="cycle" />
+            <span>代理条数少于账号数时自动循环复用</span>
+          </label>
+        </template>
+
+        <template v-else>
+          <div class="segmented w-full">
+            <button
+              v-for="opt in [
+                { k: 'global', l: '跟随全局' },
+                { k: 'direct', l: '直连' },
+                { k: 'proxy', l: '共用独立代理' },
+              ]"
+              :key="opt.k"
+              type="button"
+              class="segmented-btn flex-1"
+              :class="singleConn.mode === opt.k ? 'segmented-btn-active' : ''"
+              @click="singleConn.mode = opt.k as any"
+            >
+              {{ opt.l }}
+            </button>
+          </div>
+          <div v-if="singleConn.mode === 'proxy'" class="surface-muted grid grid-cols-2 gap-2.5 p-3">
+            <select v-model="singleConn.proxy_type" class="select">
+              <option value="socks5">SOCKS5</option>
+              <option value="http">HTTP CONNECT</option>
+            </select>
+            <input v-model.number="singleConn.port" type="number" class="input tabular-nums" placeholder="端口" />
+            <input v-model="singleConn.addr" class="input mono col-span-2" placeholder="代理 IP 或域名" />
+            <input v-model="singleConn.username" class="input" placeholder="用户名（可选）" />
+            <input v-model="singleConn.password" type="password" class="input" placeholder="密码（可选）" />
+          </div>
+        </template>
+      </div>
+      <div class="mt-6 flex justify-end gap-2">
+        <button class="btn" @click="emit('close')">取消</button>
+        <button class="btn btn-primary" :disabled="busy" @click="submit">
+          {{ busy ? '应用中…' : '确认批量应用' }}
+        </button>
+      </div>
+    </div>
+  </div>
+</template>

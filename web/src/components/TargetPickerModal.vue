@@ -1,0 +1,459 @@
+<script setup lang="ts">
+/**
+ * 跨账号群组目标选择器弹窗：支持按账号批量刷新已加群、搜索筛选及目标预设方案保存/载入。
+ */
+import { computed, ref, watch } from 'vue'
+import { Bookmark, Layers, RefreshCw, Save, Search, Trash2, X } from 'lucide-vue-next'
+import {
+  accountLabel,
+  api,
+  type BroadcastTarget,
+  type JoinedGroupInfo,
+  type TargetPreset,
+} from '../api/client'
+import { refreshPresets, store, toast } from '../stores/app'
+
+const props = defineProps<{
+  open: boolean
+  title?: string
+  single?: boolean
+  groupsOnly?: boolean
+  initialTargets?: BroadcastTarget[]
+}>()
+
+const emit = defineEmits<{
+  (e: 'close'): void
+  (e: 'confirm', targets: BroadcastTarget[]): void
+}>()
+
+const activeAccountId = ref('')
+const groupsByAccount = ref<
+  Record<string, { fetched_at: string; complete: boolean; note: string; groups: JoinedGroupInfo[] }>
+>({})
+const loadingAccount = ref(false)
+const batchRefreshing = ref(false)
+const search = ref('')
+const onlyPostable = ref(false)
+const hideArchived = ref(false)
+const minMembers = ref<number | string>('')
+const selectedMap = ref<Record<string, BroadcastTarget>>({})
+
+// Target presets state
+const showPresets = ref(false)
+const presetName = ref('')
+const savingPreset = ref(false)
+
+watch(
+  () => props.open,
+  async (val) => {
+    if (!val) return
+    search.value = ''
+    showPresets.value = false
+    const nextMap: Record<string, BroadcastTarget> = {}
+    for (const t of props.initialTargets || []) {
+      nextMap[`${t.account_id}:${t.group_id}`] = t
+    }
+    selectedMap.value = nextMap
+    // 若当前选中账号为空或已被删除，则自动回退至首个可用账号，避免触发 404
+    if (
+      store.accounts.length > 0 &&
+      (!activeAccountId.value || !store.accounts.some((a) => a.id === activeAccountId.value))
+    ) {
+      activeAccountId.value = store.accounts[0].id
+    } else if (store.accounts.length === 0) {
+      activeAccountId.value = ''
+    }
+    if (activeAccountId.value) {
+      await loadCached(activeAccountId.value)
+    }
+  },
+)
+
+watch(activeAccountId, async (aid) => {
+  if (props.open && aid) await loadCached(aid)
+})
+
+async function loadCached(aid: string) {
+  try {
+    groupsByAccount.value[aid] = await api.getJoinedGroups(aid)
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
+
+async function refreshLive() {
+  // 锁定发起请求时的目标账号 ID，防止请求期间切换账号后把结果误写到新账号下
+  const targetAccountId = activeAccountId.value
+  if (!targetAccountId) return
+  loadingAccount.value = true
+  try {
+    const res = await api.refreshJoinedGroups(targetAccountId)
+    groupsByAccount.value[targetAccountId] = res
+    toast(`读取完成，共 ${res.groups.length} 个群组/频道`, 'success')
+  } catch (e: any) {
+    toast(e.message || '读取失败', 'error')
+  } finally {
+    loadingAccount.value = false
+  }
+}
+
+async function refreshAllAccounts() {
+  const validIds = store.accounts.filter((a) => a.status !== '登录失效').map((a) => a.id)
+  if (validIds.length === 0) return toast('当前没有可刷新的账号', 'error')
+  batchRefreshing.value = true
+  try {
+    const res = await api.batchRefreshGroups(validIds)
+    let okCount = 0
+    for (const r of res.results) {
+      if (r.ok) {
+        okCount += 1
+        groupsByAccount.value[r.account_id] = {
+          fetched_at: r.fetched_at || '',
+          complete: Boolean(r.complete),
+          note: r.note,
+          groups: r.groups,
+        }
+      }
+    }
+    toast(`批量刷新完成：成功 ${okCount} / ${res.results.length} 个账号`, 'success')
+  } catch (e: any) {
+    toast(e.message || '批量刷新失败', 'error')
+  } finally {
+    batchRefreshing.value = false
+  }
+}
+
+async function saveCurrentPreset() {
+  if (selectedList.value.length === 0) return toast('请先勾选至少一个目标', 'error')
+  if (!presetName.value.trim()) return toast('请填写目标组方案名称', 'error')
+  savingPreset.value = true
+  try {
+    await api.savePreset({ name: presetName.value.trim(), targets: selectedList.value })
+    await refreshPresets()
+    presetName.value = ''
+    toast('常用目标组方案已保存', 'success')
+  } catch (e: any) {
+    toast(e.message || '保存方案失败', 'error')
+  } finally {
+    savingPreset.value = false
+  }
+}
+
+function applyPreset(preset: TargetPreset) {
+  const nextMap: Record<string, BroadcastTarget> = {}
+  for (const t of preset.targets) {
+    nextMap[`${t.account_id}:${t.group_id}`] = t
+  }
+  selectedMap.value = nextMap
+  showPresets.value = false
+  toast(`已载入方案「${preset.name}」（共 ${preset.targets.length} 个目标）`, 'success')
+}
+
+async function removePreset(id: string) {
+  try {
+    await api.deletePreset(id)
+    await refreshPresets()
+    toast('方案已删除', 'info')
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
+
+const currentMeta = computed(() => groupsByAccount.value[activeAccountId.value] || null)
+const visibleGroups = computed(() => {
+  const list = currentMeta.value?.groups || []
+  const q = search.value.trim().toLowerCase()
+  const minM = Number(minMembers.value) || 0
+  return list.filter((g) => {
+    if (props.groupsOnly && g.is_broadcast) return false
+    if (onlyPostable.value && !g.can_post) return false
+    if (hideArchived.value && g.archived) return false
+    if (minM > 0 && (g.participants_count ?? 0) < minM) return false
+    if (!q) return true
+    return (
+      g.title.toLowerCase().includes(q) ||
+      String(g.id).includes(q) ||
+      g.link.toLowerCase().includes(q)
+    )
+  })
+})
+
+function keyOf(aid: string, gid: number) {
+  return `${aid}:${gid}`
+}
+function isChecked(gid: number) {
+  return !!selectedMap.value[keyOf(activeAccountId.value, gid)]
+}
+
+function toggleGroup(g: JoinedGroupInfo) {
+  const aid = activeAccountId.value
+  const acc = store.accounts.find((a) => a.id === aid)
+  if (!acc) return
+  const k = keyOf(aid, g.id)
+  if (props.single) {
+    selectedMap.value = {
+      [k]: {
+        account_id: aid,
+        account_label: accountLabel(acc),
+        group_id: g.id,
+        group_title: g.title,
+        group_type: g.group_type,
+        access_hash: g.access_hash,
+        peer_kind: g.peer_kind,
+      },
+    }
+    return
+  }
+  if (selectedMap.value[k]) delete selectedMap.value[k]
+  else {
+    selectedMap.value[k] = {
+      account_id: aid,
+      account_label: accountLabel(acc),
+      group_id: g.id,
+      group_title: g.title,
+      group_type: g.group_type,
+      access_hash: g.access_hash,
+      peer_kind: g.peer_kind,
+    }
+  }
+}
+
+function selectAllVisible() {
+  const aid = activeAccountId.value
+  const acc = store.accounts.find((a) => a.id === aid)
+  if (!acc) return
+  for (const g of visibleGroups.value) {
+    selectedMap.value[keyOf(aid, g.id)] = {
+      account_id: aid,
+      account_label: accountLabel(acc),
+      group_id: g.id,
+      group_title: g.title,
+      group_type: g.group_type,
+      access_hash: g.access_hash,
+      peer_kind: g.peer_kind,
+    }
+  }
+}
+
+function clearCurrentAccount() {
+  const prefix = `${activeAccountId.value}:`
+  for (const k of Object.keys(selectedMap.value)) {
+    if (k.startsWith(prefix)) delete selectedMap.value[k]
+  }
+}
+
+const selectedList = computed(() => Object.values(selectedMap.value))
+const selectedAccountsCount = computed(() => new Set(selectedList.value.map((x) => x.account_id)).size)
+
+function confirm() {
+  emit('confirm', selectedList.value)
+  emit('close')
+}
+</script>
+
+<template>
+  <div v-if="open" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="emit('close')">
+    <div class="modal-panel flex max-h-[90dvh] w-full max-w-5xl flex-col overflow-hidden">
+      <div class="flex items-center justify-between border-b border-[var(--line-subtle)] px-6 py-4">
+        <div>
+          <h3 class="text-[15.5px] font-semibold text-slate-900">
+            {{ title || '选择账号与已加入群组 / 频道' }}
+          </h3>
+          <p class="tabular-nums mt-0.5 text-xs text-slate-500">
+            {{
+              single
+                ? '单选模式：请选择一个账号下的一个目标群组'
+                : `已选 ${selectedAccountsCount} 个账号、${selectedList.length} 个目标`
+            }}
+          </p>
+        </div>
+        <div class="flex items-center gap-2">
+          <button
+            v-if="!single"
+            class="btn btn-sm"
+            :class="showPresets ? '!bg-[var(--accent)] !text-white' : ''"
+            @click="showPresets = !showPresets"
+          >
+            <Bookmark class="h-3.5 w-3.5" />
+            常用目标组 ({{ store.presets.length }})
+          </button>
+          <button class="btn btn-ghost btn-sm" @click="emit('close')">
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+
+      <!-- Target Presets Drawer -->
+      <div
+        v-if="!single && showPresets"
+        class="space-y-2.5 border-b border-[var(--line-subtle)] bg-[var(--accent-soft)]/50 px-6 py-3"
+      >
+        <div class="flex flex-wrap items-center gap-2">
+          <input
+            v-model="presetName"
+            class="input !w-64 !bg-[var(--surface)] !py-1.5 !text-xs"
+            placeholder="输入方案名称，保存当前已选目标…"
+          />
+          <button
+            class="btn btn-primary btn-xs"
+            :disabled="savingPreset || selectedList.length === 0"
+            @click="saveCurrentPreset"
+          >
+            <Save class="h-3 w-3" />
+            保存当前 {{ selectedList.length }} 个目标为方案
+          </button>
+        </div>
+        <div v-if="store.presets.length === 0" class="text-xs text-slate-500">
+          暂无已保存的常用目标组方案。勾选好群组后可一键保存，下次直接套用。
+        </div>
+        <div v-else class="flex flex-wrap gap-1.5">
+          <div
+            v-for="p in store.presets"
+            :key="p.id"
+            class="inline-flex items-center gap-1 rounded-[6px] bg-[var(--surface)] px-2.5 py-1 text-xs"
+          >
+            <button
+              type="button"
+              class="font-medium text-slate-800 hover:text-[var(--accent)]"
+              @click="applyPreset(p)"
+            >
+              {{ p.name }} <span class="tabular-nums text-[11px] text-slate-400">({{ p.targets.length }})</span>
+            </button>
+            <button
+              type="button"
+              class="ml-1 text-slate-400 hover:text-rose-600"
+              title="删除方案"
+              @click="removePreset(p.id)"
+            >
+              <Trash2 class="h-3 w-3" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Controls + Batch Refresh + Filters -->
+      <div class="space-y-2 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-6 py-3">
+        <div class="flex flex-wrap items-center gap-2">
+          <select v-model="activeAccountId" class="select !w-64">
+            <option v-for="acc in store.accounts" :key="acc.id" :value="acc.id">
+              {{ accountLabel(acc) }} ({{ acc.status }})
+            </option>
+          </select>
+          <button class="btn btn-primary btn-sm" :disabled="loadingAccount || !activeAccountId" @click="refreshLive">
+            <RefreshCw class="h-3.5 w-3.5" :class="loadingAccount ? 'animate-spin' : ''" />
+            {{ loadingAccount ? '正在拉取…' : '刷新当前号' }}
+          </button>
+          <button
+            v-if="!single && store.accounts.length > 1"
+            class="btn btn-sm"
+            :disabled="batchRefreshing"
+            title="并发刷新全部可用账号的已加入群组"
+            @click="refreshAllAccounts"
+          >
+            <Layers class="h-3.5 w-3.5" :class="batchRefreshing ? 'animate-pulse' : ''" />
+            {{ batchRefreshing ? '批量刷新中…' : '批量刷新全部账号' }}
+          </button>
+          <div class="relative">
+            <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <input v-model="search" class="input !w-52 !pl-8" placeholder="搜索群名 / ID / 链接…" />
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div class="flex flex-wrap items-center gap-3 text-slate-600">
+            <label class="flex cursor-pointer items-center gap-1.5">
+              <input type="checkbox" v-model="onlyPostable" />
+              <span>仅可发言</span>
+            </label>
+            <label class="flex cursor-pointer items-center gap-1.5">
+              <input type="checkbox" v-model="hideArchived" />
+              <span>排除已归档</span>
+            </label>
+            <label class="flex items-center gap-1.5">
+              <span>人数 ≥</span>
+              <input
+                v-model="minMembers"
+                type="number"
+                min="0"
+                class="input tabular-nums !w-20 !py-1 !text-xs"
+                placeholder="0"
+              />
+            </label>
+          </div>
+          <div v-if="!single" class="flex items-center gap-1.5">
+            <button class="btn btn-xs" @click="selectAllVisible">全选当前筛选 ({{ visibleGroups.length }})</button>
+            <button class="btn btn-xs" @click="clearCurrentAccount">清空当前账号</button>
+            <button class="btn btn-ghost btn-xs" @click="selectedMap = {}">全部清空</button>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="currentMeta" class="px-6 py-2 text-xs text-slate-500">
+        <span v-if="currentMeta.fetched_at" class="tabular-nums">上次读取：{{ currentMeta.fetched_at }} · </span>
+        <span>{{ currentMeta.note }}（符合条件 {{ visibleGroups.length }} 个）</span>
+      </div>
+
+      <div class="table-wrap flex-1 overflow-y-auto px-2 pb-2">
+        <div v-if="visibleGroups.length === 0" class="py-12 text-center text-xs text-slate-400">
+          暂无可选群组，请点击上方“刷新当前号”或“批量刷新全部账号”
+        </div>
+        <table v-else class="data-table">
+          <thead>
+            <tr>
+              <th class="w-11">选</th>
+              <th>名称</th>
+              <th>类型</th>
+              <th>身份</th>
+              <th>人数</th>
+              <th>归档</th>
+              <th>链接 / ID</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="g in visibleGroups"
+              :key="g.id"
+              class="cursor-pointer"
+              :class="isChecked(g.id) ? 'bg-[var(--accent-soft)]/70' : ''"
+              @click="toggleGroup(g)"
+            >
+              <td>
+                <input
+                  :type="single ? 'radio' : 'checkbox'"
+                  :checked="isChecked(g.id)"
+                  @click.stop="toggleGroup(g)"
+                />
+              </td>
+              <td class="font-medium text-slate-900">
+                {{ g.title }}
+                <span v-if="!g.can_post" class="badge badge-amber ml-1.5">只读</span>
+              </td>
+              <td>
+                <span class="badge" :class="g.is_broadcast ? 'badge-blue' : 'badge-gray'">
+                  {{ g.group_type }}
+                </span>
+              </td>
+              <td>{{ g.role }}</td>
+              <td class="tabular-nums">{{ g.participants_count ?? '—' }}</td>
+              <td>{{ g.archived ? '是' : '否' }}</td>
+              <td class="text-xs text-slate-500">
+                <div>{{ g.link || '私有（无公开链接）' }}</div>
+                <div class="mono text-[11px] text-slate-400">{{ g.id }}</div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="flex items-center justify-between border-t border-[var(--line-subtle)] bg-[var(--surface-alt)] px-6 py-3">
+        <span class="text-xs text-slate-500">跨账号切换自动保留已勾选目标，支持保存常用目标组方案</span>
+        <div class="flex gap-2">
+          <button class="btn" @click="emit('close')">取消</button>
+          <button class="btn btn-primary" :disabled="selectedList.length === 0" @click="confirm">
+            确定选择（{{ selectedList.length }}）
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>

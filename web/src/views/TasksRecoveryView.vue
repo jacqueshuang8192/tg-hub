@@ -1,0 +1,501 @@
+<script setup lang="ts">
+/**
+ * 任务恢复与定时计划视图：管理断点续跑、克隆、仅重跑失败项、一键清理已结束任务以及定时调度（含立即试跑）。
+ */
+import { computed, ref } from 'vue'
+import { CalendarClock, Copy, Play, Plus, RotateCcw, Search, Square, Trash2 } from 'lucide-vue-next'
+import { api, statusBadgeClass, taskKindName, type ScheduledJob, type TaskKind } from '../api/client'
+import { askConfirm, refreshSchedules, store, toast } from '../stores/app'
+
+const kindFilter = ref<'all' | TaskKind>('all')
+const statusFilter = ref<'all' | 'running' | 'recoverable' | 'finished'>('all')
+const search = ref('')
+const purgingFinished = ref(false)
+const runningSchedId = ref('')
+
+// Create scheduled health-check modal
+const showNewSched = ref(false)
+const newSchedName = ref('每日全号登录体检')
+const newSchedJobType = ref<'login_check' | 'restriction_check'>('login_check')
+const newSchedKind = ref<'daily' | 'once'>('daily')
+const newSchedDailyTime = ref('08:30')
+const newSchedRunAt = ref('')
+const savingSched = ref(false)
+
+function isFinishedStatus(status: string): boolean {
+  return !['执行中', '正在停止', '已中断，待继续'].includes(status)
+}
+
+const runningCount = computed(
+  () => store.tasks.filter((t) => ['执行中', '正在停止'].includes(t.status)).length,
+)
+const finishedCount = computed(
+  () => store.tasks.filter((t) => isFinishedStatus(t.status)).length,
+)
+
+const filtered = computed(() => {
+  const q = search.value.trim().toLowerCase()
+  return store.tasks.filter((t) => {
+    if (kindFilter.value !== 'all' && t.kind !== kindFilter.value) return false
+    if (statusFilter.value === 'running' && !['执行中', '正在停止'].includes(t.status)) return false
+    if (statusFilter.value === 'recoverable' && !['已中断，待继续', '已停止'].includes(t.status))
+      return false
+    if (statusFilter.value === 'finished' && !isFinishedStatus(t.status)) return false
+    if (!q) return true
+    return (
+      t.name.toLowerCase().includes(q) ||
+      t.status.toLowerCase().includes(q) ||
+      t.summary.toLowerCase().includes(q)
+    )
+  })
+})
+
+function jobTypeLabel(t: ScheduledJob['job_type']) {
+  if (t === 'broadcast') return '定时群发'
+  if (t === 'login_check') return '登录体检'
+  if (t === 'warmup') return '自动养号'
+  return '双向体检'
+}
+
+async function createHealthSchedule() {
+  if (!newSchedName.value.trim()) return toast('请填写计划名称', 'error')
+  savingSched.value = true
+  try {
+    await api.saveSchedule({
+      name: newSchedName.value.trim(),
+      job_type: newSchedJobType.value,
+      schedule_kind: newSchedKind.value,
+      daily_time: newSchedKind.value === 'daily' ? newSchedDailyTime.value : '',
+      run_at: newSchedKind.value === 'once' ? newSchedRunAt.value.replace('T', ' ') : '',
+      enabled: true,
+      payload: { account_ids: [], interval: 3 },
+    })
+    await refreshSchedules()
+    showNewSched.value = false
+    toast('定时体检计划已创建', 'success')
+  } catch (e: any) {
+    toast(e.message || '创建计划失败', 'error')
+  } finally {
+    savingSched.value = false
+  }
+}
+
+async function toggleSchedule(job: ScheduledJob) {
+  try {
+    await api.toggleSchedule(job.id, !job.enabled)
+    await refreshSchedules()
+    toast(job.enabled ? '已暂停该定时计划' : '已启用该定时计划', 'info')
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
+
+async function removeSchedule(job: ScheduledJob) {
+  const ok = await askConfirm({
+    title: '删除定时计划',
+    message: `确定删除定时计划「${job.name}」？`,
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    await api.deleteSchedule(job.id)
+    await refreshSchedules()
+    toast('定时计划已删除', 'success')
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
+
+async function runScheduleNow(job: ScheduledJob) {
+  const ok = await askConfirm({
+    title: '立即触发定时计划',
+    message: `立即手动执行一次定时计划「${job.name}」？不会改变该计划原本的启用状态与周期。`,
+    confirmText: '立即执行',
+  })
+  if (!ok) return
+  runningSchedId.value = job.id
+  try {
+    const res = await api.runScheduleNow(job.id)
+    await refreshSchedules()
+    toast(res.message || '已触发执行', 'success')
+  } catch (e: any) {
+    toast(e.message || '触发失败', 'error')
+  } finally {
+    runningSchedId.value = ''
+  }
+}
+
+async function purgeFinished() {
+  if (finishedCount.value === 0) return toast('当前没有可清理的已结束任务', 'info')
+  const ok = await askConfirm({
+    title: '一键清理已结束任务',
+    message: `将永久清理 ${finishedCount.value} 条已结束（含已完成、已停止、完成有失败及异常结束）任务记录及其明细，运行中与待恢复断点任务完全保留。确认继续？`,
+    confirmText: '确认清理',
+    danger: true,
+  })
+  if (!ok) return
+  purgingFinished.value = true
+  try {
+    const res = await api.purgeFinishedTasks()
+    toast(`已清理 ${res.deleted} 条已结束任务记录`, 'success')
+  } catch (e: any) {
+    toast(e.message || '清理失败', 'error')
+  } finally {
+    purgingFinished.value = false
+  }
+}
+
+async function stop(id: string) {
+  await api.stopTask(id).catch((e) => toast(e.message, 'error'))
+}
+async function resume(id: string) {
+  try {
+    await api.resumeTask(id)
+    toast('任务已恢复执行（自动跳过已完成和结果未知项）', 'success')
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
+async function cloneTask(id: string) {
+  try {
+    const t = await api.cloneTask(id)
+    toast('已一键复刻任务配置并启动', 'success')
+    store.detailTaskId = t.id
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
+async function retryFailed(id: string) {
+  try {
+    const t = await api.retryFailedTask(id)
+    toast('已仅重跑明确失败的目标项', 'success')
+    store.detailTaskId = t.id
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
+async function del(id: string) {
+  const ok = await askConfirm({
+    title: '删除任务与断点记录',
+    message: '确定删除此任务及其保存的恢复进度？已执行的操作不会撤回。',
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
+  await api.deleteTask(id).catch((e) => toast(e.message, 'error'))
+}
+async function stopAll() {
+  if (runningCount.value === 0) return toast('当前没有正在运行的任务', 'info')
+  const ok = await askConfirm({
+    title: '停止全部运行中任务',
+    message: `将向当前 ${runningCount.value} 个运行中任务发送安全停止信号，完成后可在列表随时断点恢复。`,
+    confirmText: '停止全部任务',
+    danger: true,
+  })
+  if (!ok) return
+  const res = await api.stopAllTasks().catch((e) => {
+    toast(e.message, 'error')
+    return null
+  })
+  if (res) toast(`已向 ${res.stopping} 个运行中任务发送停止信号`, 'info')
+}
+</script>
+
+<template>
+  <div class="space-y-2">
+    <!-- Scheduled Jobs Panel (Unattended Automation) -->
+    <div class="card overflow-hidden">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-5 py-3.5">
+        <div class="flex items-center gap-2">
+          <CalendarClock class="h-4 w-4 text-[var(--accent)]" />
+          <div>
+            <h3 class="text-[14px] font-semibold text-slate-900">
+              定时计划任务 <span class="tabular-nums text-xs font-normal text-slate-400">({{ store.schedules.length }})</span>
+            </h3>
+            <p class="text-[11.5px] text-slate-500">
+              支持服务端每日定时全号体检，以及在「批量群发」中一键加入的单次/每日定时群发计划。
+            </p>
+          </div>
+        </div>
+        <button class="btn btn-primary btn-xs" @click="showNewSched = true">
+          <Plus class="h-3.5 w-3.5" />
+          新建定时体检
+        </button>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>计划名称</th>
+              <th>类型</th>
+              <th>执行周期</th>
+              <th>状态</th>
+              <th>最近触发结果</th>
+              <th class="w-40 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="store.schedules.length === 0">
+              <td colspan="6" class="py-8 text-center text-xs text-slate-400">
+                暂无定时计划，点击右上角「新建定时体检」或在「批量群发」点击「加入定时计划」
+              </td>
+            </tr>
+            <tr v-for="j in store.schedules" :key="j.id">
+              <td class="font-medium text-slate-900">{{ j.name }}</td>
+              <td><span class="badge badge-blue">{{ jobTypeLabel(j.job_type) }}</span></td>
+              <td class="mono text-xs text-slate-600">
+                {{ j.schedule_kind === 'daily' ? `每日 ${j.daily_time}` : `单次 ${j.run_at}` }}
+              </td>
+              <td>
+                <span class="badge" :class="j.enabled ? 'badge-green' : 'badge-gray'">
+                  {{ j.enabled ? '已启用' : '已暂停' }}
+                </span>
+              </td>
+              <td class="text-xs text-slate-500">
+                <span v-if="j.last_run_at">{{ j.last_run_at }} · {{ j.last_status }}</span>
+                <span v-else-if="j.last_status">{{ j.last_status }}</span>
+                <span v-else>等待首次触发</span>
+              </td>
+              <td class="text-right">
+                <div class="inline-flex gap-1.5">
+                  <button
+                    class="btn btn-primary btn-xs"
+                    title="立即手动触发执行一次"
+                    :disabled="runningSchedId === j.id"
+                    @click="runScheduleNow(j)"
+                  >
+                    <Play class="h-3 w-3" />
+                    {{ runningSchedId === j.id ? '触发中…' : '立即执行' }}
+                  </button>
+                  <button class="btn btn-xs" @click="toggleSchedule(j)">
+                    {{ j.enabled ? '暂停' : '启用' }}
+                  </button>
+                  <button class="btn btn-ghost btn-xs" @click="removeSchedule(j)">
+                    <Trash2 class="h-3 w-3" />
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Task Recovery Toolbar -->
+    <div class="card space-y-3.5 p-5">
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 class="text-[14.5px] font-semibold text-slate-900">任务管理与断点恢复中心</h3>
+          <p class="mt-0.5 text-xs text-slate-500">
+            所有任务进度实时持久化至 SQLite / MySQL；支持断点继续、一键克隆复用参数，以及仅重跑明确失败项（结果未知项永不误重发）。
+          </p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            class="btn btn-sm"
+            :disabled="finishedCount === 0 || purgingFinished"
+            title="清理已完成或已停止的历史任务，保留运行中与待恢复任务"
+            @click="purgeFinished"
+          >
+            <Trash2 class="h-3.5 w-3.5" />
+            清理已结束（<span class="tabular-nums">{{ finishedCount }}</span>）
+          </button>
+          <button
+            class="btn btn-danger btn-sm"
+            :disabled="runningCount === 0"
+            @click="stopAll"
+          >
+            <Square class="h-3 w-3 fill-current" />
+            停止全部运行中（<span class="tabular-nums">{{ runningCount }}</span>）
+          </button>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-2.5 border-t border-[var(--line-subtle)] pt-3">
+        <div class="flex flex-wrap items-center gap-2">
+          <div class="segmented">
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'segmented-btn-active': statusFilter === 'all' }"
+              @click="statusFilter = 'all'"
+            >
+              全部
+            </button>
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'segmented-btn-active': statusFilter === 'running' }"
+              @click="statusFilter = 'running'"
+            >
+              运行中
+            </button>
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'segmented-btn-active': statusFilter === 'recoverable' }"
+              @click="statusFilter = 'recoverable'"
+            >
+              待恢复
+            </button>
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'segmented-btn-active': statusFilter === 'finished' }"
+              @click="statusFilter = 'finished'"
+            >
+              已结束
+            </button>
+          </div>
+          <div class="relative w-60">
+            <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <input
+              v-model="search"
+              class="input !pl-8"
+              placeholder="搜索任务名称 / 状态 / 摘要…"
+            />
+          </div>
+          <select v-model="kindFilter" class="select !w-40">
+            <option value="all">全部任务类型</option>
+            <option value="broadcast">批量群发</option>
+            <option value="join_groups">批量加群</option>
+            <option value="leave_groups">批量退群</option>
+            <option value="direct_batch">批量单发</option>
+            <option value="direct_watch">检测私发</option>
+            <option value="direct_keyword">关键词检测</option>
+            <option value="direct_list">名单私发</option>
+            <option value="auto_reply">私聊自动回复</option>
+            <option value="warmup">自动养号</option>
+            <option value="profile_edit">批量修改资料</option>
+            <option value="login_check">登录检测</option>
+            <option value="restriction_check">双向检测</option>
+            <option value="mute_archive">静音归档</option>
+          </select>
+        </div>
+        <span class="tabular-nums text-xs text-slate-500">共 {{ filtered.length }} 条任务</span>
+      </div>
+    </div>
+
+    <div class="card overflow-hidden">
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>任务名称</th>
+              <th>类型</th>
+              <th>状态</th>
+              <th>成功 / 跳过 / 失败</th>
+              <th>进度与说明</th>
+              <th>创建时间</th>
+              <th class="w-80 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="filtered.length === 0">
+              <td colspan="7" class="py-12 text-center text-xs text-slate-400">暂无匹配的任务记录</td>
+            </tr>
+            <tr v-for="t in filtered" :key="t.id">
+              <td class="font-medium text-slate-900">{{ t.name }}</td>
+              <td><span class="badge badge-gray">{{ taskKindName(t.kind) }}</span></td>
+              <td><span class="badge" :class="statusBadgeClass(t.status)">{{ t.status }}</span></td>
+              <td class="tabular-nums text-xs">
+                <span class="font-medium text-emerald-700">{{ t.succeeded }}</span>
+                <span class="mx-1 text-slate-300">/</span>
+                <span class="text-amber-700">{{ t.skipped }}</span>
+                <span class="mx-1 text-slate-300">/</span>
+                <span class="font-medium text-rose-600">{{ t.failed }}</span>
+              </td>
+              <td class="max-w-md text-xs text-slate-600">
+                <span>{{ t.summary }}</span>
+                <span v-if="t.countdown" class="ml-1.5 font-medium text-[#1e56d9]">· {{ t.countdown }}</span>
+              </td>
+              <td class="tabular-nums text-xs text-slate-400">{{ t.created_at }}</td>
+              <td>
+                <div class="flex flex-wrap justify-end gap-1.5">
+                  <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
+                  <button class="btn btn-xs" title="一键克隆参数重新执行" @click="cloneTask(t.id)">
+                    <Copy class="h-3 w-3" />
+                    克隆
+                  </button>
+                  <button
+                    v-if="
+                      !['执行中', '正在停止'].includes(t.status) &&
+                      t.failed > 0 &&
+                      !['auto_reply', 'direct_watch', 'direct_keyword'].includes(t.kind)
+                    "
+                    class="btn btn-xs"
+                    title="仅重跑明确失败的条目"
+                    @click="retryFailed(t.id)"
+                  >
+                    <RotateCcw class="h-3 w-3" />
+                    重跑失败
+                  </button>
+                  <button
+                    v-if="['执行中', '正在停止'].includes(t.status)"
+                    class="btn btn-danger btn-xs"
+                    @click="stop(t.id)"
+                  >
+                    停止
+                  </button>
+                  <button v-else class="btn btn-primary btn-xs" @click="resume(t.id)">继续</button>
+                  <button
+                    v-if="!['执行中', '正在停止'].includes(t.status)"
+                    class="btn btn-ghost btn-xs"
+                    @click="del(t.id)"
+                  >
+                    删除
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- New Scheduled Health Check Modal -->
+    <div v-if="showNewSched" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="showNewSched = false">
+      <div class="modal-panel w-full max-w-md space-y-4 p-6">
+        <div>
+          <h3 class="text-[15.5px] font-semibold text-slate-900">新建定时账号体检</h3>
+          <p class="mt-0.5 text-xs text-slate-500">到点自动对当前全部已导入账号执行检测，异常时自动通过 Webhook / Bot 告警。</p>
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-slate-600">计划名称</label>
+          <input v-model="newSchedName" class="input" />
+        </div>
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-600">体检类型</label>
+            <select v-model="newSchedJobType" class="select">
+              <option value="login_check">全号登录检测</option>
+              <option value="restriction_check">全号 @SpamBot 双向检测</option>
+            </select>
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-600">执行方式</label>
+            <select v-model="newSchedKind" class="select">
+              <option value="daily">每日定时</option>
+              <option value="once">单次执行</option>
+            </select>
+          </div>
+        </div>
+        <div v-if="newSchedKind === 'daily'">
+          <label class="mb-1 block text-xs font-medium text-slate-600">每日启动时刻（HH:MM）</label>
+          <input v-model="newSchedDailyTime" type="time" class="input" />
+        </div>
+        <div v-else>
+          <label class="mb-1 block text-xs font-medium text-slate-600">单次执行时间</label>
+          <input v-model="newSchedRunAt" type="datetime-local" class="input" />
+        </div>
+        <div class="flex justify-end gap-2 pt-2">
+          <button class="btn" @click="showNewSched = false">取消</button>
+          <button class="btn btn-primary" :disabled="savingSched" @click="createHealthSchedule">
+            {{ savingSched ? '保存中…' : '保存计划' }}
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>

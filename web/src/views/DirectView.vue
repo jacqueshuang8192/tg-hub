@@ -1,0 +1,980 @@
+<script setup lang="ts">
+/**
+ * 私信触达统一视图（批量单发 / 发言者检测私发 / 关键词触发私发）：支持多发送号轮询池、防重账本检索/黑名单与按模式独立草稿暂存。
+ */
+import { computed, ref, watch } from 'vue'
+import {
+  Ban,
+  Copy,
+  Database,
+  Download,
+  FolderOpen,
+  ImagePlus,
+  RotateCcw,
+  Search,
+  Send,
+  ShieldCheck,
+  Trash2,
+  X,
+} from 'lucide-vue-next'
+import {
+  accountLabel,
+  api,
+  statusBadgeClass,
+  type BroadcastTarget,
+  type DedupEntry,
+  type TaskKind,
+} from '../api/client'
+import MessageTemplateBar from '../components/MessageTemplateBar.vue'
+import TargetPickerModal from '../components/TargetPickerModal.vue'
+import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
+import {
+  createDraftController,
+  readSessionDraft,
+  removeSessionDraft,
+  writeSessionDraft,
+} from '../composables/useSessionDraft'
+import { askConfirm, refreshDashboard, store, toast } from '../stores/app'
+
+type DirectMode = 'batch' | 'watch' | 'keyword' | 'list'
+
+const props = defineProps<{
+  mode: DirectMode
+}>()
+
+function draftKey(m: DirectMode): string {
+  return `tg_panel_draft_direct_${m}`
+}
+
+const draftCtrl = createDraftController()
+const initDraft = readSessionDraft(draftKey(props.mode))
+
+const pickerOpen = ref(false)
+const pickedGroups = ref<BroadcastTarget[]>(
+  Array.isArray(initDraft.pickedGroups) ? initDraft.pickedGroups : [],
+)
+const senderPoolIds = ref<string[]>(
+  Array.isArray(initDraft.senderPoolIds) ? initDraft.senderPoolIds : [],
+)
+const dailyLimitPerAccount = ref<number>(
+  typeof initDraft.dailyLimitPerAccount === 'number' ? initDraft.dailyLimitPerAccount : 0,
+)
+const taskName = ref<string>(typeof initDraft.taskName === 'string' ? initDraft.taskName : '')
+const contentMode = ref<'text' | 'photo' | 'forward'>(
+  initDraft.contentMode === 'photo' || initDraft.contentMode === 'forward'
+    ? initDraft.contentMode
+    : 'text',
+)
+const parseMode = ref<'plain' | 'markdown' | 'html'>(
+  initDraft.parseMode === 'markdown' || initDraft.parseMode === 'html'
+    ? initDraft.parseMode
+    : 'plain',
+)
+const dropAuthor = ref<boolean>(Boolean(initDraft.dropAuthor))
+const text = ref<string>(typeof initDraft.text === 'string' ? initDraft.text : '')
+const link = ref<string>(typeof initDraft.link === 'string' ? initDraft.link : '')
+const uploadedImages = ref<{ path: string; preview: string }[]>([])
+const uploadingImg = ref(false)
+const interval = ref<number>(typeof initDraft.interval === 'number' ? initDraft.interval : 15)
+const intervalMax = ref<number | string>(
+  initDraft.intervalMax !== undefined ? initDraft.intervalMax : '',
+)
+const historyScope = ref<'recent1000' | 'new_only' | 'all'>(
+  initDraft.historyScope === 'new_only' || initDraft.historyScope === 'all'
+    ? initDraft.historyScope
+    : 'recent1000',
+)
+const keywordsText = ref<string>(
+  typeof initDraft.keywordsText === 'string' ? initDraft.keywordsText : '',
+)
+const excludeKeywordsText = ref<string>(
+  typeof initDraft.excludeKeywordsText === 'string' ? initDraft.excludeKeywordsText : '',
+)
+const matchMode = ref<'contains' | 'regex'>(
+  initDraft.matchMode === 'regex' ? 'regex' : 'contains',
+)
+const listReaderAccountId = ref<string>(
+  typeof initDraft.listReaderAccountId === 'string' && initDraft.listReaderAccountId
+    ? initDraft.listReaderAccountId
+    : store.accounts.find((a) => a.status === '可用')?.id || store.accounts[0]?.id || '',
+)
+const customTargetsText = ref<string>(
+  props.mode === 'list' && store.directListDraftTargets
+    ? store.directListDraftTargets
+    : typeof initDraft.customTargetsText === 'string'
+      ? initDraft.customTargetsText
+      : '',
+)
+if (props.mode === 'list' && store.directListDraftTargets) {
+  store.directListDraftTargets = ''
+}
+const consent = ref(false)
+// 防连点提交锁，避免连续点击创建重复私信/监听任务
+const submitting = ref(false)
+
+const parsedCustomTargets = computed(() => {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of customTargetsText.value.split(/[\n,，;；]+/)) {
+    const cleaned = raw.trim()
+    if (!cleaned) continue
+    const key = cleaned.toLowerCase()
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push(cleaned)
+    }
+  }
+  return out
+})
+
+function hydrateDraftForMode(m: DirectMode) {
+  draftCtrl.runSilently(() => {
+    const d = readSessionDraft(draftKey(m))
+    const groups = Array.isArray(d.pickedGroups) ? (d.pickedGroups as BroadcastTarget[]) : []
+    pickedGroups.value = m === 'batch' ? groups.slice(0, 1) : groups
+    senderPoolIds.value = Array.isArray(d.senderPoolIds) ? d.senderPoolIds : []
+    dailyLimitPerAccount.value = typeof d.dailyLimitPerAccount === 'number' ? d.dailyLimitPerAccount : 0
+    taskName.value = typeof d.taskName === 'string' ? d.taskName : ''
+    contentMode.value =
+      d.contentMode === 'photo' || d.contentMode === 'forward' ? d.contentMode : 'text'
+    parseMode.value = d.parseMode === 'markdown' || d.parseMode === 'html' ? d.parseMode : 'plain'
+    dropAuthor.value = Boolean(d.dropAuthor)
+    text.value = typeof d.text === 'string' ? d.text : ''
+    link.value = typeof d.link === 'string' ? d.link : ''
+    interval.value = typeof d.interval === 'number' ? d.interval : 15
+    intervalMax.value = d.intervalMax !== undefined ? d.intervalMax : ''
+    historyScope.value =
+      d.historyScope === 'new_only' || d.historyScope === 'all' ? d.historyScope : 'recent1000'
+    keywordsText.value = typeof d.keywordsText === 'string' ? d.keywordsText : ''
+    excludeKeywordsText.value =
+      typeof d.excludeKeywordsText === 'string' ? d.excludeKeywordsText : ''
+    matchMode.value = d.matchMode === 'regex' ? 'regex' : 'contains'
+    listReaderAccountId.value =
+      typeof d.listReaderAccountId === 'string' && d.listReaderAccountId
+        ? d.listReaderAccountId
+        : store.accounts.find((a) => a.status === '可用')?.id || store.accounts[0]?.id || ''
+    if (m === 'list' && store.directListDraftTargets) {
+      customTargetsText.value = store.directListDraftTargets
+      store.directListDraftTargets = ''
+    } else {
+      customTargetsText.value = typeof d.customTargetsText === 'string' ? d.customTargetsText : ''
+    }
+    // 切换不同私信模式时同步重置已上传配图与同意勾选，防止跨模式串图
+    uploadedImages.value = []
+    consent.value = false
+  })
+}
+
+watch(
+  [
+    pickedGroups,
+    senderPoolIds,
+    dailyLimitPerAccount,
+    taskName,
+    contentMode,
+    parseMode,
+    dropAuthor,
+    text,
+    link,
+    interval,
+    intervalMax,
+    historyScope,
+    keywordsText,
+    excludeKeywordsText,
+    matchMode,
+    listReaderAccountId,
+    customTargetsText,
+  ],
+  () => {
+    if (draftCtrl.isSuppressed()) return
+    writeSessionDraft(draftKey(props.mode), {
+      pickedGroups: pickedGroups.value.slice(0, 100),
+      senderPoolIds: senderPoolIds.value,
+      dailyLimitPerAccount: dailyLimitPerAccount.value,
+      taskName: taskName.value,
+      contentMode: contentMode.value,
+      parseMode: parseMode.value,
+      dropAuthor: dropAuthor.value,
+      text: text.value,
+      link: link.value,
+      interval: interval.value,
+      intervalMax: intervalMax.value,
+      historyScope: historyScope.value,
+      keywordsText: keywordsText.value,
+      excludeKeywordsText: excludeKeywordsText.value,
+      matchMode: matchMode.value,
+      listReaderAccountId: listReaderAccountId.value,
+      customTargetsText: customTargetsText.value,
+    })
+  },
+  { deep: true },
+)
+
+// Dedup Ledger Viewer Modal
+const showDedupModal = ref(false)
+const dedupSearch = ref('')
+const dedupEntries = ref<DedupEntry[]>([])
+const dedupLoading = ref(false)
+const blacklistInput = ref('')
+const blacklistBusy = ref(false)
+
+watch(
+  () => props.mode,
+  (nextMode) => {
+    hydrateDraftForMode(nextMode)
+  },
+)
+
+const modeMeta = computed(() => {
+  if (props.mode === 'batch') {
+    return {
+      title: '批量单发（读取可见群成员）',
+      desc: '按批次读取群内当前账号可见的成员（不绕过隐藏设置），支持图片+配文、多发送账号轮询池与每日发送上限。',
+      kind: 'direct_batch' as TaskKind,
+      button: '创建批量单发任务',
+    }
+  }
+  if (props.mode === 'watch') {
+    return {
+      title: '检测私发（多群发言者采集并持续监控）',
+      desc: '支持同读取号下同时监控多个群组，支持排除词过滤与多发送账号轮询故障切换，已触达用户通过 SQLite / MySQL 永久防重账本去重。',
+      kind: 'direct_watch' as TaskKind,
+      button: '创建检测私发任务',
+    }
+  }
+  if (props.mode === 'list') {
+    return {
+      title: '指定名单私发（@用户名 / 用户 ID 定向触达）',
+      desc: '粘贴 @username、t.me/username 或数字用户 ID 名单，或从「线索采集」一键带入；支持多发送号轮询池、每日上限与全局永久防重账本。',
+      kind: 'direct_list' as TaskKind,
+      button: '创建名单私发任务',
+    }
+  }
+  return {
+    title: '关键词检测（多群实时关键词 / 正则触发私发）',
+    desc: '支持包含或正则表达式匹配、负面排除词过滤、多发送号轮询与关键词命中实时推送告警，共享全局去重账本。',
+    kind: 'direct_keyword' as TaskKind,
+    button: '创建关键词检测任务',
+  }
+})
+
+const modeTasks = computed(() => store.tasks.filter((t) => t.kind === modeMeta.value.kind))
+
+function onPickGroups(list: BroadcastTarget[]) {
+  if (list.length === 0) {
+    pickedGroups.value = []
+    return
+  }
+  const primaryAcc = list[0].account_id
+  const sameAcc = list.filter((g) => g.account_id === primaryAcc)
+  if (sameAcc.length < list.length) {
+    toast('监控多群时需使用同一个读取账号，已自动保留首账号下的所选群组', 'info')
+  }
+  pickedGroups.value = props.mode === 'batch' ? sameAcc.slice(0, 1) : sameAcc
+}
+
+function toggleSenderPool(aid: string) {
+  const idx = senderPoolIds.value.indexOf(aid)
+  if (idx >= 0) senderPoolIds.value.splice(idx, 1)
+  else senderPoolIds.value.push(aid)
+}
+
+async function onUploadPhotos(e: Event) {
+  const files = Array.from((e.target as HTMLInputElement).files || [])
+  if (files.length === 0) return
+  uploadingImg.value = true
+  try {
+    for (const f of files.slice(0, 8)) {
+      const fd = new FormData()
+      fd.append('file', f, f.name)
+      const res = await api.uploadBroadcastImage(fd)
+      uploadedImages.value.push({ path: res.path, preview: res.preview_data_url })
+    }
+    toast(`已上传 ${Math.min(files.length, 8)} 张私信配图`, 'success')
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    uploadingImg.value = false
+    ;(e.target as HTMLInputElement).value = ''
+  }
+}
+
+async function submit() {
+  if (submitting.value) return
+  if (!taskName.value.trim()) return toast('请填写任务名称', 'error')
+  if (props.mode === 'list') {
+    if (!listReaderAccountId.value) return toast('请先选择用于解析用户名的读取账号', 'error')
+    if (parsedCustomTargets.value.length === 0) {
+      return toast('请至少粘贴一个目标 @用户名 或数字用户 ID', 'error')
+    }
+  } else if (pickedGroups.value.length === 0) {
+    return toast('请先选择读取账号与目标群组', 'error')
+  }
+  if (!consent.value) return toast('请勾选确认接收成员已同意接收此次私信', 'error')
+
+  const keywords = keywordsText.value
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (props.mode === 'keyword' && keywords.length === 0) {
+    return toast('请至少填写一个触发关键词', 'error')
+  }
+  const excludeKeywords = excludeKeywordsText.value
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean)
+
+  const readerAccountId =
+    props.mode === 'list' ? listReaderAccountId.value : pickedGroups.value[0].account_id
+  const primaryGroupId = props.mode === 'list' ? 0 : pickedGroups.value[0].group_id
+  const extraGroups =
+    props.mode === 'list'
+      ? []
+      : pickedGroups.value.slice(1).map((g) => ({
+          group_id: g.group_id,
+          group_title: g.group_title,
+        }))
+  const groupTitle =
+    props.mode === 'list'
+      ? `指定名单 (${parsedCustomTargets.value.length}人)`
+      : extraGroups.length > 0
+        ? `${pickedGroups.value[0].group_title} 等 ${pickedGroups.value.length} 群`
+        : pickedGroups.value[0].group_title
+  const senders = senderPoolIds.value.length > 0 ? [...senderPoolIds.value] : [readerAccountId]
+
+  submitting.value = true
+  try {
+    const task = await api.createDirectTask({
+      mode: props.mode,
+      name: taskName.value.trim(),
+      reader_account_id: readerAccountId,
+      sender_account_id: senders[0],
+      sender_account_ids: senders,
+      daily_limit_per_account: Number(dailyLimitPerAccount.value) || 0,
+      group_id: primaryGroupId,
+      group_title: groupTitle,
+      extra_groups: extraGroups,
+      custom_targets: props.mode === 'list' ? parsedCustomTargets.value : undefined,
+      content: {
+        kind: contentMode.value,
+        text: text.value,
+        image_path: contentMode.value === 'photo' ? uploadedImages.value[0]?.path || null : null,
+        image_paths: contentMode.value === 'photo' ? uploadedImages.value.map((x) => x.path) : [],
+        link: link.value.trim(),
+        parse_mode: parseMode.value,
+        drop_author: dropAuthor.value,
+      },
+      interval: Number(interval.value),
+      interval_max:
+        intervalMax.value !== '' && Number(intervalMax.value) > 0
+          ? Number(intervalMax.value)
+          : null,
+      history_scope: props.mode === 'watch' ? historyScope.value : undefined,
+      keywords: props.mode === 'keyword' ? keywords : undefined,
+      exclude_keywords: excludeKeywords,
+      match_mode: matchMode.value,
+      consent_confirmed: consent.value,
+    })
+    draftCtrl.runSilently(() => {
+      taskName.value = ''
+      if (props.mode === 'list') customTargetsText.value = ''
+      removeSessionDraft(draftKey(props.mode))
+    })
+    toast('单发 / 监控任务已启动', 'success')
+    store.detailTaskId = task.id
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    submitting.value = false
+  }
+}
+
+async function openDedupLedger() {
+  showDedupModal.value = true
+  await loadDedupList()
+}
+
+async function loadDedupList() {
+  dedupLoading.value = true
+  try {
+    const res = await api.dedupList(dedupSearch.value, 200)
+    dedupEntries.value = res.entries
+  } catch (e: any) {
+    toast(e.message || '读取去重账本失败', 'error')
+  } finally {
+    dedupLoading.value = false
+  }
+}
+
+async function addBlacklist() {
+  if (!blacklistInput.value.trim()) return toast('请输入要拉黑屏蔽的用户数字 ID', 'error')
+  blacklistBusy.value = true
+  try {
+    const res = await api.dedupAddBlacklist(blacklistInput.value)
+    blacklistInput.value = ''
+    await Promise.all([loadDedupList(), refreshDashboard()])
+    toast(`已加入 ${res.added} 条黑名单用户 ID（监控私发将永久跳过）`, 'success')
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    blacklistBusy.value = false
+  }
+}
+
+async function removeDedupItem(uid: number) {
+  try {
+    await api.dedupRemove(uid)
+    dedupEntries.value = dedupEntries.value.filter((e) => e.user_id !== uid)
+    await refreshDashboard()
+    toast(`已移除记录 ${uid}`, 'info')
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
+
+function exportDedupCsv() {
+  window.open('/api/direct/dedup/export', '_blank', 'noopener,noreferrer')
+}
+
+async function clearDedup() {
+  const ok = await askConfirm({
+    title: '清空本地私信去重账本',
+    message: `当前去重账本共记录 ${store.dedup.total} 个用户 ID（其中已发送 ${store.dedup.sent} 人）。\n清空后，历史已发送过的人员在后续任务中可能会再次收到私信。`,
+    confirmText: '确认清空账本',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    const res = await api.dedupClear()
+    await refreshDashboard()
+    dedupEntries.value = []
+    toast(`已清空 ${res.cleared} 条去重记录`, 'success')
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
+
+async function stop(id: string) {
+  await api.stopTask(id).catch((e) => toast(e.message, 'error'))
+}
+async function resume(id: string) {
+  await api.resumeTask(id).catch((e) => toast(e.message, 'error'))
+}
+async function cloneTask(id: string) {
+  try {
+    const t = await api.cloneTask(id)
+    toast('已复刻该任务并启动', 'success')
+    store.detailTaskId = t.id
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
+async function retryFailed(id: string) {
+  try {
+    const t = await api.retryFailedTask(id)
+    toast('已启动仅重试失败项', 'success')
+    store.detailTaskId = t.id
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
+async function del(id: string) {
+  const ok = await askConfirm({
+    title: '删除任务记录',
+    message: '确定删除此任务记录？已发送消息不会撤回，本地去重账本仍会保留。',
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
+  await api.deleteTask(id).catch((e) => toast(e.message, 'error'))
+}
+</script>
+
+<template>
+  <div class="space-y-2">
+    <!-- Composer -->
+    <div class="card space-y-4 p-5">
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 class="text-[14.5px] font-semibold text-slate-900">{{ modeMeta.title }}</h3>
+          <p class="mt-0.5 text-xs text-slate-500">{{ modeMeta.desc }}</p>
+        </div>
+        <div v-if="mode !== 'batch'" class="flex flex-wrap items-center gap-2">
+          <span class="badge badge-green tabular-nums">
+            <ShieldCheck class="h-3.5 w-3.5" />
+            去重库 {{ store.dedup.total }} 条（已发 {{ store.dedup.sent }}）
+          </span>
+          <button class="btn btn-xs" @click="openDedupLedger">
+            <Database class="h-3 w-3" />
+            检索 / 导出 / 黑名单
+          </button>
+          <button class="btn btn-xs" @click="clearDedup">
+            <Trash2 class="h-3 w-3" />
+            清空去重库
+          </button>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 gap-3 md:grid-cols-3">
+        <div>
+          <label class="mb-1.5 block text-xs font-medium text-slate-600">任务名称（必填）</label>
+          <input v-model="taskName" class="input" placeholder="例如：A群新成员通知" />
+        </div>
+        <div v-if="mode === 'list'">
+          <label class="mb-1.5 block text-xs font-medium text-slate-600">
+            解析账号（用于解析 @用户名 或数字 ID）
+          </label>
+          <select v-model="listReaderAccountId" class="select">
+            <option value="">请选择解析账号…</option>
+            <option v-for="a in store.accounts" :key="a.id" :value="a.id">
+              {{ accountLabel(a) }} ({{ a.status }})
+            </option>
+          </select>
+        </div>
+        <div v-else>
+          <label class="mb-1.5 block text-xs font-medium text-slate-600">
+            {{ mode === 'batch' ? '读取账号与目标群组' : '读取账号与监控群组（支持多群同监）' }}
+          </label>
+          <button class="btn w-full justify-between" @click="pickerOpen = true">
+            <span class="flex min-w-0 items-center gap-1.5 truncate">
+              <FolderOpen class="h-3.5 w-3.5 shrink-0 text-slate-400" />
+              <span class="truncate" :class="pickedGroups.length ? 'text-slate-900' : 'text-slate-400'">
+                {{
+                  pickedGroups.length === 0
+                    ? '点击选择账号与群组…'
+                    : pickedGroups.length === 1
+                      ? `${pickedGroups[0].account_label} · ${pickedGroups[0].group_title}`
+                      : `${pickedGroups[0].account_label} · 已选 ${pickedGroups.length} 个监控群`
+                }}
+              </span>
+            </span>
+            <span class="shrink-0 text-xs font-medium text-[#1e56d9]">选择</span>
+          </button>
+        </div>
+        <div>
+          <label class="mb-1.5 block text-xs font-medium text-slate-600">
+            单发送号每日私信上限（0 = 不限）
+          </label>
+          <input
+            v-model.number="dailyLimitPerAccount"
+            type="number"
+            min="0"
+            max="10000"
+            class="input tabular-nums"
+            placeholder="例如 20（防封阈值）"
+          />
+        </div>
+      </div>
+
+      <!-- Multi-Sender Pool Selector -->
+      <div class="surface-muted space-y-2 p-3.5">
+        <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span class="font-semibold text-slate-700">
+            发送账号轮询池（留空默认与读取账号相同；勾选多个将轮流发送，单号受限自动切下一号）
+          </span>
+          <button
+            v-if="senderPoolIds.length > 0"
+            type="button"
+            class="text-xs text-[var(--accent)] hover:underline"
+            @click="senderPoolIds = []"
+          >
+            重置为同读取号
+          </button>
+        </div>
+        <AccountTagQuickSelect @select-ids="(ids) => (senderPoolIds = ids)" />
+        <div class="flex flex-wrap gap-1.5">
+          <button
+            v-for="a in store.accounts"
+            :key="a.id"
+            type="button"
+            class="btn btn-xs"
+            :class="
+              senderPoolIds.includes(a.id)
+                ? '!bg-[var(--ink-field)] !text-[var(--ink-field-text)]'
+                : '!bg-[var(--surface)]'
+            "
+            @click="toggleSenderPool(a.id)"
+          >
+            {{ accountLabel(a) }}
+          </button>
+        </div>
+      </div>
+
+      <!-- Mode specific config -->
+      <div v-if="mode === 'list'" class="space-y-1.5">
+        <div class="flex items-center justify-between gap-2">
+          <label class="text-xs font-medium text-slate-600">
+            目标用户名 / ID 名单（每行一个，支持 @username、https://t.me/username 或数字用户 ID，自动去重）
+          </label>
+          <span class="badge badge-blue tabular-nums">已识别 {{ parsedCustomTargets.length }} 人</span>
+        </div>
+        <textarea
+          v-model="customTargetsText"
+          rows="4"
+          class="textarea mono text-xs"
+          placeholder="@alice&#10;https://t.me/bob_trader&#10;123456789"
+        ></textarea>
+      </div>
+
+      <div v-if="mode === 'watch'" class="grid grid-cols-1 gap-3 md:grid-cols-2">
+        <div class="space-y-1.5">
+          <label class="block text-xs font-medium text-slate-600">检测范围</label>
+          <div class="segmented flex-wrap">
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'segmented-btn-active': historyScope === 'recent1000' }"
+              @click="historyScope = 'recent1000'"
+            >
+              最近 1000 条 + 持续
+            </button>
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'segmented-btn-active': historyScope === 'new_only' }"
+              @click="historyScope = 'new_only'"
+            >
+              仅监控新消息
+            </button>
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'segmented-btn-active': historyScope === 'all' }"
+              @click="historyScope = 'all'"
+            >
+              全部历史 + 持续
+            </button>
+          </div>
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-slate-600">排除词（选填，每行一个，命中广告/同行词跳过）</label>
+          <textarea
+            v-model="excludeKeywordsText"
+            rows="2"
+            class="textarea text-xs"
+            placeholder="例如：&#10;招聘&#10;代发广告"
+          ></textarea>
+        </div>
+      </div>
+
+      <div v-if="mode === 'keyword'" class="grid grid-cols-1 gap-3 md:grid-cols-2">
+        <div class="space-y-1.5">
+          <div class="flex items-center justify-between gap-2">
+            <label class="text-xs font-medium text-slate-600">触发关键词（每行一个）</label>
+            <select v-model="matchMode" class="select !w-auto !py-1 !text-xs">
+              <option value="contains">包含匹配（不区分大小写）</option>
+              <option value="regex">正则表达式（Regex）</option>
+            </select>
+          </div>
+          <textarea
+            v-model="keywordsText"
+            rows="3"
+            class="textarea mono text-xs"
+            :placeholder="matchMode === 'regex' ? '例如：\\b(USDT|开户)\\b\n怎么(买|充值)' : '例如：\n咨询\n价格\n合作'"
+          ></textarea>
+        </div>
+        <div class="space-y-1.5">
+          <label class="block text-xs font-medium text-slate-600">
+            负面排除词（选填，每行一个；含排除词的消息不触发）
+          </label>
+          <textarea
+            v-model="excludeKeywordsText"
+            rows="3"
+            class="textarea text-xs"
+            placeholder="例如：&#10;广告&#10;同行&#10;骗子"
+          ></textarea>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-end gap-4">
+        <div>
+          <label class="mb-1.5 block text-xs font-medium text-slate-600">发送内容模式</label>
+          <div class="segmented">
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'segmented-btn-active': contentMode === 'text' }"
+              @click="contentMode = 'text'"
+            >
+              文字 / 富文本
+            </button>
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'segmented-btn-active': contentMode === 'photo' }"
+              @click="contentMode = 'photo'"
+            >
+              图片 + 配文
+            </button>
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'segmented-btn-active': contentMode === 'forward' }"
+              @click="contentMode = 'forward'"
+            >
+              转发频道消息
+            </button>
+          </div>
+        </div>
+        <div class="w-40">
+          <label class="mb-1.5 block text-xs font-medium text-slate-600">单条间隔（秒）</label>
+          <input v-model.number="interval" type="number" min="1" max="86400" class="input tabular-nums" />
+        </div>
+        <div class="w-48">
+          <label class="mb-1.5 block text-xs font-medium text-slate-600">随机上限（留空固定）</label>
+          <input
+            v-model="intervalMax"
+            type="number"
+            min="1"
+            max="86400"
+            class="input tabular-nums"
+            placeholder="例如 30"
+          />
+        </div>
+      </div>
+
+      <div v-if="contentMode === 'text'" class="space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <label class="text-xs font-medium text-slate-600">私信文字（每人最多发送一次，支持 Spintax）</label>
+          <select v-model="parseMode" class="select !w-auto !py-1 !text-xs">
+            <option value="plain">纯文本</option>
+            <option value="markdown">Markdown</option>
+            <option value="html">HTML</option>
+          </select>
+        </div>
+        <MessageTemplateBar v-model="text" category="direct" />
+        <textarea v-model="text" rows="3" class="textarea" placeholder="请输入要发送的私信内容，支持 {词A|词B} 随机化…"></textarea>
+      </div>
+      <div v-else-if="contentMode === 'photo'" class="space-y-2.5">
+        <div class="flex flex-wrap items-center gap-3">
+          <div
+            v-for="(img, idx) in uploadedImages"
+            :key="img.path"
+            class="relative h-18 w-18 shrink-0 overflow-hidden rounded-[6px] bg-[var(--surface-alt)]"
+          >
+            <img :src="img.preview" alt="私信配图" class="h-full w-full object-cover" />
+            <button
+              type="button"
+              class="absolute right-1 top-1 inline-flex h-5 w-5 items-center justify-center rounded bg-black/65 text-white"
+              @click="uploadedImages.splice(idx, 1)"
+            >
+              <X class="h-3 w-3" />
+            </button>
+          </div>
+          <label class="dropzone flex min-w-[220px] flex-1 cursor-pointer flex-col justify-center px-4 py-3.5">
+            <span class="flex items-center gap-1.5 text-xs font-medium text-slate-700">
+              <ImagePlus class="h-4 w-4 text-slate-400" />
+              {{ uploadingImg ? '图片上传中…' : '选择单张或多张私信配图（自动轮换）' }}
+            </span>
+            <input type="file" multiple accept="image/*" class="hidden" @change="onUploadPhotos" />
+          </label>
+        </div>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <MessageTemplateBar v-model="text" category="direct" />
+          <select v-model="parseMode" class="select !w-auto !py-1 !text-xs">
+            <option value="plain">纯文本配文</option>
+            <option value="markdown">Markdown 配文</option>
+            <option value="html">HTML 配文</option>
+          </select>
+        </div>
+        <textarea v-model="text" rows="2" class="textarea" placeholder="图片配文（选填，最多 1024 字符单位）"></textarea>
+      </div>
+      <div v-else class="space-y-2">
+        <div>
+          <label class="mb-1.5 block text-xs font-medium text-slate-600">单条频道消息链接</label>
+          <input v-model="link" class="input mono" placeholder="https://t.me/channelname/123" />
+        </div>
+        <label class="flex cursor-pointer items-center gap-2 text-xs text-slate-700">
+          <input type="checkbox" v-model="dropAuthor" />
+          <span>无来源复制转发（隐藏原频道转发标识）</span>
+        </label>
+      </div>
+
+      <div class="surface-muted flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+        <label class="flex cursor-pointer items-center gap-2.5 text-xs text-slate-700">
+          <input type="checkbox" v-model="consent" />
+          <span>我确认本次将接收消息的人员已同意接收此次私信（单号遇限流自动切换号池或停止，绝不重复重发）</span>
+        </label>
+        <button class="btn btn-primary shrink-0" :disabled="submitting" @click="submit">
+          <Send class="h-3.5 w-3.5" />
+          {{ submitting ? '创建中…' : modeMeta.button }}
+        </button>
+      </div>
+    </div>
+
+    <!-- Task List -->
+    <div class="card overflow-hidden">
+      <div class="flex items-center justify-between border-b border-[var(--line-subtle)] px-5 py-3.5">
+        <h3 class="text-[14px] font-semibold text-slate-900">
+          任务列表 <span class="tabular-nums text-xs font-normal text-slate-400">({{ modeTasks.length }})</span>
+        </h3>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>任务名称</th>
+              <th>状态</th>
+              <th>成功 / 失败 / 跳过</th>
+              <th>采集与监控统计</th>
+              <th>倒计时 / 摘要</th>
+              <th class="w-72 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="modeTasks.length === 0">
+              <td colspan="6" class="py-10 text-center text-xs text-slate-400">暂无该模式下的任务记录</td>
+            </tr>
+            <tr v-for="t in modeTasks" :key="t.id">
+              <td class="font-medium text-slate-900">{{ t.name }}</td>
+              <td><span class="badge" :class="statusBadgeClass(t.status)">{{ t.status }}</span></td>
+              <td class="tabular-nums text-xs">
+                <span class="font-semibold text-emerald-700">{{ t.succeeded }}</span> /
+                <span class="font-semibold text-rose-700">{{ t.failed }}</span> /
+                <span class="text-amber-700">{{ t.skipped }}</span>
+              </td>
+              <td class="tabular-nums text-xs text-slate-500">
+                <span v-if="t.stats?.phase">
+                  {{ t.stats.phase }} · 扫描 {{ t.stats.scanned || 0 }}
+                  <template v-if="mode === 'keyword'"> · 命中 {{ t.stats.matched || 0 }}</template>
+                  · 去重 {{ t.stats.duplicate || 0 }}
+                </span>
+                <span v-else>—</span>
+              </td>
+              <td class="text-xs text-slate-600">
+                {{ t.summary }}
+                <span v-if="t.countdown" class="tabular-nums ml-1 font-medium text-[#1e56d9]">· {{ t.countdown }}</span>
+              </td>
+              <td class="text-right">
+                <div class="inline-flex flex-wrap justify-end gap-1.5">
+                  <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
+                  <button class="btn btn-xs" @click="cloneTask(t.id)">
+                    <Copy class="h-3 w-3" />
+                    克隆
+                  </button>
+                  <button
+                    v-if="!['执行中', '正在停止'].includes(t.status) && t.failed > 0 && mode !== 'watch' && mode !== 'keyword'"
+                    class="btn btn-xs"
+                    @click="retryFailed(t.id)"
+                  >
+                    <RotateCcw class="h-3 w-3" />
+                    重跑失败
+                  </button>
+                  <button v-if="['执行中', '正在停止'].includes(t.status)" class="btn btn-danger btn-xs" @click="stop(t.id)">停止</button>
+                  <button v-else class="btn btn-primary btn-xs" @click="resume(t.id)">恢复</button>
+                  <button v-if="!['执行中', '正在停止'].includes(t.status)" class="btn btn-ghost btn-xs" @click="del(t.id)">删除</button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Dedup Ledger Viewer & Blacklist Modal -->
+    <div
+      v-if="showDedupModal"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="showDedupModal = false"
+    >
+      <div class="modal-panel flex max-h-[88dvh] w-full max-w-3xl flex-col overflow-hidden">
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-6 py-4">
+          <div>
+            <h3 class="text-[15.5px] font-semibold text-slate-900">私信去重账本与黑名单管理</h3>
+            <p class="tabular-nums mt-0.5 text-xs text-slate-500">
+              总记录 {{ store.dedup.total }} 条（已发送 {{ store.dedup.sent }} / 黑名单或待确认 {{ store.dedup.pending }}）
+            </p>
+          </div>
+          <div class="flex items-center gap-2">
+            <button class="btn btn-primary btn-xs" @click="exportDedupCsv">
+              <Download class="h-3 w-3" />
+              导出 CSV
+            </button>
+            <button class="btn btn-xs" @click="showDedupModal = false">关闭</button>
+          </div>
+        </div>
+
+        <div class="space-y-3 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-6 py-3">
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="relative flex-1 min-w-[200px]">
+              <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <input
+                v-model="dedupSearch"
+                class="input !bg-[var(--surface)] !pl-8 !text-xs"
+                placeholder="按用户 ID 或状态（sent / blacklist）搜索…"
+                @keyup.enter="loadDedupList"
+              />
+            </div>
+            <button class="btn btn-xs" @click="loadDedupList">查询</button>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <input
+              v-model="blacklistInput"
+              class="input flex-1 !bg-[var(--surface)] !text-xs mono"
+              placeholder="批量导入屏蔽黑名单 User ID（空格或逗号分隔，例如 123456, 789012）"
+            />
+            <button class="btn btn-xs" :disabled="blacklistBusy" @click="addBlacklist">
+              <Ban class="h-3 w-3" />
+              加入黑名单
+            </button>
+          </div>
+        </div>
+
+        <div class="table-wrap flex-1 overflow-y-auto px-2 py-2">
+          <div v-if="dedupLoading" class="py-10 text-center text-xs text-slate-500">加载去重记录中…</div>
+          <table v-else class="data-table">
+            <thead>
+              <tr>
+                <th>目标用户 ID</th>
+                <th>状态</th>
+                <th>发送账号 ID</th>
+                <th>更新时间</th>
+                <th class="w-20 text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="dedupEntries.length === 0">
+                <td colspan="5" class="py-10 text-center text-xs text-slate-400">暂无匹配记录</td>
+              </tr>
+              <tr v-for="e in dedupEntries" :key="e.user_id">
+                <td class="mono text-xs font-semibold text-slate-800">{{ e.user_id }}</td>
+                <td>
+                  <span
+                    class="badge"
+                    :class="
+                      e.status === 'sent'
+                        ? 'badge-green'
+                        : e.status === 'blacklist'
+                          ? 'badge-red'
+                          : 'badge-amber'
+                    "
+                  >
+                    {{ e.status === 'sent' ? '已发送' : e.status === 'blacklist' ? '黑名单' : e.status }}
+                  </span>
+                </td>
+                <td class="mono text-xs text-slate-500">{{ e.sender_id || '—' }}</td>
+                <td class="tabular-nums text-xs text-slate-400">{{ e.updated }}</td>
+                <td class="text-right">
+                  <button class="btn btn-ghost btn-xs" @click="removeDedupItem(e.user_id)">移除</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <TargetPickerModal
+      :open="pickerOpen"
+      :single="mode === 'batch'"
+      :groups-only="true"
+      :initial-targets="pickedGroups"
+      :title="mode === 'batch' ? '选择读取账号与单个目标群组（不含频道）' : '选择读取账号与监控群组（可多选同号群组）'"
+      @close="pickerOpen = false"
+      @confirm="onPickGroups"
+    />
+  </div>
+</template>

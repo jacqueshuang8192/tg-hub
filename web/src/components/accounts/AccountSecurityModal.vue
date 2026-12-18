@@ -1,0 +1,320 @@
+<script setup lang="ts">
+/**
+ * 账号安全管理弹窗组件（活跃登录设备查看/踢出 + 两步验证 2FA 云密码管理）。
+ */
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { KeyRound, Laptop } from 'lucide-vue-next'
+import {
+  accountLabel,
+  api,
+  type AccountRecord,
+  type ActiveDeviceInfo,
+  type TwoFaStatus,
+} from '../../api/client'
+import { askConfirm, toast } from '../../stores/app'
+
+const props = defineProps<{
+  account: AccountRecord | null
+}>()
+
+const emit = defineEmits<{
+  (e: 'close'): void
+}>()
+
+const activeTab = ref<'devices' | '2fa'>('devices')
+const devicesList = ref<ActiveDeviceInfo[]>([])
+const devicesLoading = ref(false)
+const kickingDevice = ref(false)
+
+const twoFaStatus = ref<TwoFaStatus | null>(null)
+const twoFaLoading = ref(false)
+const twoFaCurPass = ref('')
+const twoFaNewPass = ref('')
+const twoFaHint = ref('')
+const twoFaBusy = ref(false)
+
+watch(
+  () => props.account,
+  (acc) => {
+    if (!acc) return
+    activeTab.value = 'devices'
+    devicesList.value = []
+    twoFaStatus.value = null
+    twoFaCurPass.value = ''
+    twoFaNewPass.value = ''
+    twoFaHint.value = ''
+    loadDevices()
+  },
+)
+
+/** 查询当前账号在 Telegram 服务器的全部活跃登录设备列表（含切号竞态保护）。 */
+async function loadDevices() {
+  if (!props.account) return
+  const targetId = props.account.id
+  devicesLoading.value = true
+  try {
+    const res = await api.listAccountDevices(targetId)
+    if (props.account?.id !== targetId) return
+    devicesList.value = res.devices
+  } catch (e: any) {
+    if (props.account?.id === targetId) {
+      toast(e.message || '读取登录设备失败', 'error')
+    }
+  } finally {
+    if (props.account?.id === targetId || !props.account) {
+      devicesLoading.value = false
+    }
+  }
+}
+
+/** 踢出单个设备或一键强制下线除当前会话外的全部其他设备。 */
+async function kickDevice(hash?: string | null) {
+  if (!props.account) return
+  const ok = await askConfirm({
+    title: hash ? '踢出该登录设备' : '踢出全部其他设备',
+    message: hash
+      ? '确定强制下线该设备？此操作会立即撤销该设备的登录会话。'
+      : '确定下线除当前会话之外的所有其他登录设备？',
+    confirmText: '确认踢出',
+    danger: true,
+  })
+  if (!ok) return
+  kickingDevice.value = true
+  try {
+    const res = await api.kickAccountDevices(props.account.id, hash)
+    toast(res.message, 'success')
+    await loadDevices()
+  } catch (e: any) {
+    toast(e.message || '踢出设备失败', 'error')
+  } finally {
+    kickingDevice.value = false
+  }
+}
+
+/** 查询账号两步验证（2FA）开启状态与密码提示（含切号竞态保护）。 */
+async function loadTwoFa() {
+  if (!props.account) return
+  const targetId = props.account.id
+  twoFaLoading.value = true
+  try {
+    const res = await api.getAccountTwoFa(targetId)
+    if (props.account?.id !== targetId) return
+    twoFaStatus.value = res
+    twoFaHint.value = res.hint || ''
+  } catch (e: any) {
+    if (props.account?.id === targetId) {
+      toast(e.message || '读取 2FA 状态失败', 'error')
+    }
+  } finally {
+    if (props.account?.id === targetId || !props.account) {
+      twoFaLoading.value = false
+    }
+  }
+}
+
+/** 设置、修改或清除账号两步验证云密码。 */
+async function submitTwoFaUpdate(disable = false) {
+  if (!props.account) return
+  if (twoFaStatus.value?.has_password && !twoFaCurPass.value) {
+    return toast('该账号已开启 2FA，请先输入当前两步验证密码', 'error')
+  }
+  if (!disable && twoFaNewPass.value.trim().length < 4) {
+    return toast('新两步验证密码至少 4 位字符', 'error')
+  }
+  const ok = await askConfirm({
+    title: disable ? '关闭两步验证密码' : '更新两步验证密码',
+    message: disable
+      ? '确定清除该 Telegram 账号的两步验证云密码？'
+      : '确定为该账号设置 / 修改两步验证云密码？请妥善记录新密码。',
+    confirmText: disable ? '确认关闭' : '确认更新',
+    danger: disable,
+  })
+  if (!ok) return
+  twoFaBusy.value = true
+  try {
+    const res = await api.updateAccountTwoFa(props.account.id, {
+      current_password: twoFaCurPass.value,
+      new_password: disable ? '' : twoFaNewPass.value,
+      hint: disable ? '' : twoFaHint.value,
+    })
+    toast(res.message, 'success')
+    twoFaCurPass.value = ''
+    twoFaNewPass.value = ''
+    await loadTwoFa()
+  } catch (e: any) {
+    toast(e.message || '更新两步验证失败', 'error')
+  } finally {
+    twoFaBusy.value = false
+  }
+}
+
+/** 支持按 Escape 快捷键关闭账号安全弹窗。 */
+function onKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && props.account) {
+    emit('close')
+  }
+}
+
+onMounted(() => window.addEventListener('keydown', onKeydown))
+onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
+</script>
+
+<template>
+  <div
+    v-if="account"
+    class="modal-backdrop"
+    role="dialog"
+    aria-modal="true"
+    @click.self="emit('close')"
+  >
+    <div class="modal-panel flex max-h-[88dvh] w-full max-w-3xl flex-col overflow-hidden">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-6 py-4">
+        <div>
+          <h3 class="text-[15.5px] font-semibold text-slate-900">
+            账号安全管理 · {{ accountLabel(account) }}
+          </h3>
+          <p class="mt-0.5 text-xs text-slate-500">管理当前 Telegram 账号的活跃登录设备与两步验证（2FA）云密码</p>
+        </div>
+        <button class="btn btn-xs" @click="emit('close')">关闭</button>
+      </div>
+
+      <div class="flex items-center justify-between gap-2 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-6 py-2.5">
+        <div class="segmented">
+          <button
+            type="button"
+            class="segmented-btn"
+            :class="activeTab === 'devices' ? 'segmented-btn-active' : ''"
+            @click="
+              () => {
+                activeTab = 'devices'
+                loadDevices()
+              }
+            "
+          >
+            <Laptop class="mr-1 inline h-3.5 w-3.5" />
+            活跃登录设备
+          </button>
+          <button
+            type="button"
+            class="segmented-btn"
+            :class="activeTab === '2fa' ? 'segmented-btn-active' : ''"
+            @click="
+              () => {
+                activeTab = '2fa'
+                loadTwoFa()
+              }
+            "
+          >
+            <KeyRound class="mr-1 inline h-3.5 w-3.5" />
+            两步验证（2FA）
+          </button>
+        </div>
+        <div v-if="activeTab === 'devices'" class="flex items-center gap-2">
+          <button class="btn btn-xs" :disabled="devicesLoading" @click="loadDevices">刷新列表</button>
+          <button
+            class="btn btn-danger btn-xs"
+            :disabled="kickingDevice || devicesList.length <= 1"
+            @click="kickDevice(null)"
+          >
+            踢出全部其他设备
+          </button>
+        </div>
+      </div>
+
+      <div v-if="activeTab === 'devices'" class="table-wrap flex-1 overflow-y-auto px-2 py-2">
+        <div v-if="devicesLoading" class="py-12 text-center text-xs text-slate-500">正在读取 Telegram 活跃会话…</div>
+        <table v-else class="data-table">
+          <thead>
+            <tr>
+              <th>设备 / 客户端</th>
+              <th>IP 与地区</th>
+              <th>最近活跃</th>
+              <th class="w-24 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="devicesList.length === 0">
+              <td colspan="4" class="py-10 text-center text-xs text-slate-400">未读取到设备列表</td>
+            </tr>
+            <tr v-for="d in devicesList" :key="d.hash">
+              <td>
+                <div class="flex items-center gap-1.5 font-medium text-slate-900">
+                  <span>{{ d.device_model || '未知设备' }}</span>
+                  <span v-if="d.current" class="badge badge-green">当前会话</span>
+                </div>
+                <div class="text-[11.5px] text-slate-500">
+                  {{ d.app_name }} {{ d.app_version }} · {{ d.platform }} {{ d.system_version }}
+                </div>
+              </td>
+              <td class="text-xs text-slate-600">
+                <div class="mono">{{ d.ip }}</div>
+                <div class="text-[11px] text-slate-400">{{ d.country }} {{ d.region }}</div>
+              </td>
+              <td class="tabular-nums text-xs text-slate-500">
+                <div>{{ d.date_active }}</div>
+                <div class="text-[11px] text-slate-400">登录：{{ d.date_created }}</div>
+              </td>
+              <td class="text-right">
+                <button
+                  v-if="!d.current"
+                  class="btn btn-danger btn-xs"
+                  :disabled="kickingDevice"
+                  @click="kickDevice(d.hash)"
+                >
+                  踢出
+                </button>
+                <span v-else class="text-[11px] text-slate-400">本机</span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div v-else class="space-y-4 overflow-y-auto p-6">
+        <div v-if="twoFaLoading" class="py-8 text-center text-xs text-slate-500">正在查询两步验证状态…</div>
+        <template v-else-if="twoFaStatus">
+          <div class="surface-muted flex flex-wrap items-center justify-between gap-2 p-3.5 text-xs">
+            <div>
+              <span class="font-semibold text-slate-800">当前状态：</span>
+              <span class="badge ml-1" :class="twoFaStatus.has_password ? 'badge-green' : 'badge-amber'">
+                {{ twoFaStatus.has_password ? '已开启两步验证' : '未设置两步验证' }}
+              </span>
+              <span v-if="twoFaStatus.hint" class="ml-3 text-slate-500">密码提示：{{ twoFaStatus.hint }}</span>
+            </div>
+            <button class="btn btn-xs" @click="loadTwoFa">刷新状态</button>
+          </div>
+
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div v-if="twoFaStatus.has_password" class="sm:col-span-2">
+              <label class="mb-1 block text-xs font-medium text-slate-600">当前两步验证密码（必填）</label>
+              <input v-model="twoFaCurPass" type="password" class="input" placeholder="输入原 2FA 密码" />
+            </div>
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-600">新两步验证密码</label>
+              <input v-model="twoFaNewPass" type="password" class="input" placeholder="输入新密码（至少 4 位）" />
+            </div>
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-600">密码提示（可选）</label>
+              <input v-model="twoFaHint" class="input" placeholder="方便记忆的提示词" />
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-2">
+            <button
+              v-if="twoFaStatus.has_password"
+              class="btn btn-danger btn-sm"
+              :disabled="twoFaBusy"
+              @click="submitTwoFaUpdate(true)"
+            >
+              清除 / 关闭 2FA
+            </button>
+            <span v-else class="text-xs text-slate-400">设置 2FA 可有效防止账号被其他设备盗用</span>
+            <button class="btn btn-primary btn-sm" :disabled="twoFaBusy" @click="submitTwoFaUpdate(false)">
+              {{ twoFaBusy ? '提交中…' : twoFaStatus.has_password ? '修改 2FA 密码' : '开启并设置 2FA' }}
+            </button>
+          </div>
+        </template>
+      </div>
+    </div>
+  </div>
+</template>

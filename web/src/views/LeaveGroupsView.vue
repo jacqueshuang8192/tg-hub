@@ -1,0 +1,229 @@
+<script setup lang="ts">
+/**
+ * 批量退群视图：按自定义随机间隔跨账号批量退出已加群组/频道，后端自动跳过群主保护。
+ */
+import { computed, ref, watch } from 'vue'
+import { FolderOpen, LogOut, X } from 'lucide-vue-next'
+import { api, statusBadgeClass, type BroadcastTarget } from '../api/client'
+import TargetPickerModal from '../components/TargetPickerModal.vue'
+import { askConfirm, store, toast } from '../stores/app'
+
+const pickerOpen = ref(false)
+const targets = ref<BroadcastTarget[]>([])
+const interval = ref(5)
+const intervalMax = ref<number | string>('')
+const starting = ref(false)
+
+/** 若某账号被删除，自动从待退群目标列表中清理对应条目。 */
+watch(
+  () => store.accounts,
+  (accs) => {
+    if (targets.value.length === 0) return
+    const valid = new Set(accs.map((a) => a.id))
+    const filtered = targets.value.filter((t) => valid.has(t.account_id))
+    if (filtered.length !== targets.value.length) targets.value = filtered
+  },
+)
+
+const leaveTasks = computed(() => store.tasks.filter((t) => t.kind === 'leave_groups'))
+
+async function startLeave() {
+  if (starting.value) return
+  if (targets.value.length === 0) return toast('请先选择需要退出的群组 / 频道', 'error')
+  const maxVal =
+    intervalMax.value === '' || intervalMax.value === null ? null : Number(intervalMax.value)
+  const ivText =
+    maxVal && maxVal > Number(interval.value)
+      ? `${interval.value} ~ ${maxVal} 秒随机`
+      : `${interval.value} 秒`
+  const ok = await askConfirm({
+    title: '确认执行批量退群',
+    message: `将退出 ${targets.value.length} 个目标，每次退群后间隔 ${ivText}。\n退出后重新加入可能需要邀请或审核；当前账号为群主的群会自动跳过。`,
+    confirmText: '确认批量退群',
+    danger: true,
+  })
+  if (!ok) return
+  starting.value = true
+  try {
+    const task = await api.startLeaveTask({
+      targets: targets.value,
+      interval: Number(interval.value),
+      interval_max: maxVal && maxVal > 0 ? maxVal : null,
+    })
+    targets.value = []
+    toast('批量退群任务已启动', 'success')
+    store.detailTaskId = task.id
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    starting.value = false
+  }
+}
+
+async function stop(id: string) {
+  await api.stopTask(id).catch((e) => toast(e.message, 'error'))
+}
+async function resume(id: string) {
+  await api.resumeTask(id).catch((e) => toast(e.message, 'error'))
+}
+async function del(id: string) {
+  const ok = await askConfirm({
+    title: '删除退群任务记录',
+    message: '确定删除此退群任务记录？已退出的群组不会恢复。',
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
+  await api.deleteTask(id).catch((e) => toast(e.message, 'error'))
+}
+</script>
+
+<template>
+  <div class="space-y-2">
+    <div class="card space-y-4 p-5">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h3 class="text-[14.5px] font-semibold text-slate-900">批量退群 / 退出频道</h3>
+          <p class="mt-0.5 text-xs text-slate-500">
+            跨账号选择已加入的群组或频道按间隔依次退出；当前账号为群主时自动跳过保护。
+          </p>
+        </div>
+        <div class="flex items-center gap-2">
+          <button class="btn btn-primary btn-sm" @click="pickerOpen = true">
+            <FolderOpen class="h-3.5 w-3.5" />
+            选择退群目标（<span class="tabular-nums">{{ targets.length }}</span>）
+          </button>
+          <button v-if="targets.length > 0" class="btn btn-sm" @click="targets = []">清空已选</button>
+        </div>
+      </div>
+
+      <div v-if="targets.length > 0" class="surface-muted max-h-52 overflow-y-auto p-2.5">
+        <div class="divide-y divide-[var(--line-subtle)]">
+          <div
+            v-for="(t, i) in targets"
+            :key="`${t.account_id}-${t.group_id}-${i}`"
+            class="flex items-center justify-between gap-3 py-1.5 text-xs"
+          >
+            <div class="flex min-w-0 items-center gap-2">
+              <span class="font-medium text-slate-800">{{ t.account_label }}</span>
+              <span class="text-slate-300">→</span>
+              <span class="truncate text-slate-700">{{ t.group_title }}</span>
+              <span class="badge badge-gray shrink-0">{{ t.group_type }}</span>
+            </div>
+            <button
+              class="rounded p-1 text-slate-400 transition hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-500/15 dark:hover:text-rose-300"
+              title="移除此目标"
+              @click="targets.splice(i, 1)"
+            >
+              <X class="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      </div>
+      <div v-else class="surface-muted flex items-center justify-between px-4 py-3 text-xs text-slate-500">
+        <span>尚未选择退群目标，点击上方按钮从各账号已加入群组中勾选。</span>
+        <span class="badge badge-gray">群主自动跳过</span>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line-subtle)] pt-3">
+        <label class="flex items-center gap-2 text-xs text-slate-600">
+          <span>每次退群后间隔</span>
+          <input
+            v-model.number="interval"
+            type="number"
+            min="1"
+            max="86400"
+            class="input tabular-nums !w-20"
+          />
+          <span>~</span>
+          <input
+            v-model="intervalMax"
+            type="number"
+            min="1"
+            max="86400"
+            class="input tabular-nums !w-22"
+            placeholder="随机上限"
+            title="留空则为固定间隔"
+          />
+          <span>秒</span>
+        </label>
+        <button class="btn btn-danger-solid" :disabled="targets.length === 0 || starting" @click="startLeave">
+          <LogOut class="h-3.5 w-3.5" />
+          {{ starting ? '启动中…' : `确认批量退群（${targets.length}）` }}
+        </button>
+      </div>
+    </div>
+
+    <div class="card overflow-hidden">
+      <div class="flex items-center justify-between border-b border-[var(--line-subtle)] px-5 py-3.5">
+        <h3 class="text-[14.5px] font-semibold text-slate-900">
+          退群任务记录
+          <span class="ml-1.5 text-xs font-normal text-slate-400 tabular-nums">({{ leaveTasks.length }})</span>
+        </h3>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>任务名称</th>
+              <th>状态</th>
+              <th>成功 / 跳过 / 失败</th>
+              <th>进度摘要</th>
+              <th>创建时间</th>
+              <th class="w-52 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="leaveTasks.length === 0">
+              <td colspan="6" class="py-10 text-center text-xs text-slate-400">暂无退群任务记录</td>
+            </tr>
+            <tr v-for="t in leaveTasks" :key="t.id">
+              <td class="font-medium text-slate-900">{{ t.name }}</td>
+              <td><span class="badge" :class="statusBadgeClass(t.status)">{{ t.status }}</span></td>
+              <td class="tabular-nums text-xs">
+                <span class="font-medium text-emerald-700">{{ t.succeeded }}</span>
+                <span class="mx-1 text-slate-300">/</span>
+                <span class="text-amber-700">{{ t.skipped }}</span>
+                <span class="mx-1 text-slate-300">/</span>
+                <span class="font-medium text-rose-600">{{ t.failed }}</span>
+              </td>
+              <td class="max-w-sm text-xs text-slate-600">
+                <span>{{ t.summary }}</span>
+                <span v-if="t.countdown" class="ml-1.5 font-medium text-[var(--accent)]">· {{ t.countdown }}</span>
+              </td>
+              <td class="tabular-nums text-xs text-slate-400">{{ t.created_at }}</td>
+              <td>
+                <div class="flex justify-end gap-1.5">
+                  <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
+                  <button
+                    v-if="['执行中', '正在停止'].includes(t.status)"
+                    class="btn btn-danger btn-xs"
+                    @click="stop(t.id)"
+                  >
+                    停止
+                  </button>
+                  <button v-else class="btn btn-primary btn-xs" @click="resume(t.id)">恢复</button>
+                  <button
+                    v-if="!['执行中', '正在停止'].includes(t.status)"
+                    class="btn btn-xs"
+                    @click="del(t.id)"
+                  >
+                    删除
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <TargetPickerModal
+      :open="pickerOpen"
+      title="选择需要退出的群组 / 频道"
+      :initial-targets="targets"
+      @close="pickerOpen = false"
+      @confirm="(list) => (targets = list)"
+    />
+  </div>
+</template>

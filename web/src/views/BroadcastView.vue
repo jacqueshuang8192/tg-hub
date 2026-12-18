@@ -1,0 +1,631 @@
+<script setup lang="ts">
+/**
+ * 批量群发视图：支持纯文本/富文本、多图轮询（copy_media 复用）、隐藏来源转发、多号并发、静默窗口、定时计划与草稿暂存。
+ */
+import { computed, ref, watch } from 'vue'
+import { CalendarClock, Copy, FolderOpen, ImagePlus, RotateCcw, Send, X } from 'lucide-vue-next'
+import { api, statusBadgeClass, type BroadcastTarget } from '../api/client'
+import MessageTemplateBar from '../components/MessageTemplateBar.vue'
+import TargetPickerModal from '../components/TargetPickerModal.vue'
+import {
+  createDraftController,
+  readSessionDraft,
+  removeSessionDraft,
+  writeSessionDraft,
+} from '../composables/useSessionDraft'
+import { askConfirm, refreshSchedules, store, toast } from '../stores/app'
+
+const DRAFT_KEY = 'tg_panel_draft_broadcast'
+const draftCtrl = createDraftController()
+const initialDraft = readSessionDraft(DRAFT_KEY)
+
+const pickerOpen = ref(false)
+const targets = ref<BroadcastTarget[]>(Array.isArray(initialDraft.targets) ? initialDraft.targets : [])
+const taskName = ref<string>(typeof initialDraft.taskName === 'string' ? initialDraft.taskName : '')
+const mode = ref<'text' | 'photo' | 'forward'>(
+  initialDraft.mode === 'photo' || initialDraft.mode === 'forward' ? initialDraft.mode : 'text',
+)
+const parseMode = ref<'plain' | 'markdown' | 'html'>(
+  initialDraft.parseMode === 'markdown' || initialDraft.parseMode === 'html'
+    ? initialDraft.parseMode
+    : 'plain',
+)
+const dropAuthor = ref<boolean>(Boolean(initialDraft.dropAuthor))
+const text = ref<string>(typeof initialDraft.text === 'string' ? initialDraft.text : '')
+const link = ref<string>(typeof initialDraft.link === 'string' ? initialDraft.link : '')
+const uploadedImages = ref<{ path: string; preview: string }[]>([])
+const uploadingImg = ref(false)
+
+const rounds = ref<number>(
+  typeof initialDraft.rounds === 'number' ? initialDraft.rounds : (store.settings?.send_rounds ?? 1),
+)
+const roundInterval = ref<number>(
+  typeof initialDraft.roundInterval === 'number'
+    ? initialDraft.roundInterval
+    : (store.settings?.round_interval ?? 60),
+)
+const sendInterval = ref<number>(
+  typeof initialDraft.sendInterval === 'number'
+    ? initialDraft.sendInterval
+    : (store.settings?.send_interval ?? 10),
+)
+const sendIntervalMax = ref<number | string>(
+  initialDraft.sendIntervalMax !== undefined
+    ? initialDraft.sendIntervalMax
+    : (store.settings?.send_interval_max ?? ''),
+)
+const concurrency = ref<number>(
+  typeof initialDraft.concurrency === 'number' ? initialDraft.concurrency : 1,
+)
+const activeStart = ref<string>(typeof initialDraft.activeStart === 'string' ? initialDraft.activeStart : '')
+const activeEnd = ref<string>(typeof initialDraft.activeEnd === 'string' ? initialDraft.activeEnd : '')
+const autoLeave = ref<boolean>(
+  typeof initialDraft.autoLeave === 'boolean'
+    ? initialDraft.autoLeave
+    : (store.settings?.broadcast_auto_leave ?? false),
+)
+
+function clearBroadcastDraft() {
+  draftCtrl.runSilently(() => {
+    removeSessionDraft(DRAFT_KEY)
+    taskName.value = ''
+    text.value = ''
+    link.value = ''
+    targets.value = []
+    uploadedImages.value = []
+  })
+}
+
+watch(
+  [
+    targets,
+    taskName,
+    mode,
+    parseMode,
+    dropAuthor,
+    text,
+    link,
+    rounds,
+    roundInterval,
+    sendInterval,
+    sendIntervalMax,
+    concurrency,
+    activeStart,
+    activeEnd,
+    autoLeave,
+  ],
+  () => {
+    if (draftCtrl.isSuppressed()) return
+    writeSessionDraft(DRAFT_KEY, {
+      targets: targets.value.slice(0, 500),
+      taskName: taskName.value,
+      mode: mode.value,
+      parseMode: parseMode.value,
+      dropAuthor: dropAuthor.value,
+      text: text.value,
+      link: link.value,
+      rounds: rounds.value,
+      roundInterval: roundInterval.value,
+      sendInterval: sendInterval.value,
+      sendIntervalMax: sendIntervalMax.value,
+      concurrency: concurrency.value,
+      activeStart: activeStart.value,
+      activeEnd: activeEnd.value,
+      autoLeave: autoLeave.value,
+    })
+  },
+  { deep: true },
+)
+
+const hasDraftContent = computed(
+  () =>
+    Boolean(taskName.value.trim() || text.value.trim() || link.value.trim() || targets.value.length > 0),
+)
+
+// Schedule modal state
+const showSchedule = ref(false)
+const schedKind = ref<'once' | 'daily'>('once')
+const schedRunAt = ref('')
+const schedDailyTime = ref('09:00')
+const schedName = ref('')
+const schedBusy = ref(false)
+// 防连点提交锁，避免连续点击触发重复群发任务
+const creatingTask = ref(false)
+
+// Rename modal state
+const renameTarget = ref<{ id: string; name: string } | null>(null)
+
+const targetAccountsCount = computed(() => new Set(targets.value.map((t) => t.account_id)).size)
+
+async function onUploadPhotos(e: Event) {
+  const files = Array.from((e.target as HTMLInputElement).files || [])
+  if (files.length === 0) return
+  uploadingImg.value = true
+  try {
+    for (const f of files.slice(0, 12)) {
+      const fd = new FormData()
+      fd.append('file', f, f.name)
+      const res = await api.uploadBroadcastImage(fd)
+      uploadedImages.value.push({ path: res.path, preview: res.preview_data_url })
+    }
+    toast(`已添加 ${Math.min(files.length, 12)} 张群发配图（多图自动轮播）`, 'success')
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    uploadingImg.value = false
+    ;(e.target as HTMLInputElement).value = ''
+  }
+}
+
+function removeImage(idx: number) {
+  uploadedImages.value.splice(idx, 1)
+}
+
+function buildBroadcastPayload() {
+  const maxVal =
+    sendIntervalMax.value === '' || sendIntervalMax.value === null
+      ? null
+      : Number(sendIntervalMax.value)
+  return {
+    name: taskName.value.trim() || undefined,
+    targets: targets.value,
+    content: {
+      kind: mode.value,
+      text: text.value,
+      image_path: mode.value === 'photo' ? uploadedImages.value[0]?.path || null : null,
+      image_paths: mode.value === 'photo' ? uploadedImages.value.map((x) => x.path) : [],
+      link: link.value.trim(),
+      parse_mode: parseMode.value,
+      drop_author: dropAuthor.value,
+    },
+    interval: Number(sendInterval.value),
+    interval_max: maxVal && maxVal > 0 ? maxVal : null,
+    rounds: Number(rounds.value),
+    round_interval: Number(roundInterval.value),
+    auto_leave: autoLeave.value,
+    concurrency: Number(concurrency.value) || 1,
+    active_start: activeStart.value.trim() || null,
+    active_end: activeEnd.value.trim() || null,
+  }
+}
+
+async function createTask() {
+  if (creatingTask.value) return
+  if (targets.value.length === 0) return toast('请先选择发送账号与已加入群组 / 频道', 'error')
+  const payload = buildBroadcastPayload()
+  const roundText =
+    rounds.value === 0
+      ? '无限循环，直到手动停止'
+      : `${rounds.value} 轮（共 ${rounds.value * targets.value.length} 条）`
+  const intervalText =
+    payload.interval_max && payload.interval_max > payload.interval
+      ? `${payload.interval} ~ ${payload.interval_max} 秒随机`
+      : `${payload.interval} 秒`
+  const windowText =
+    payload.active_start && payload.active_end
+      ? `${payload.active_start} ~ ${payload.active_end}`
+      : '全天运行'
+  const ok = await askConfirm({
+    title: '确认创建并启动批量群发',
+    message: `目标：${targetAccountsCount.value} 个账号、${targets.value.length} 个群组/频道（并发 ${payload.concurrency} 号，单号故障自动隔离）\n轮数：${roundText}\n间隔：单条 ${intervalText} / 轮次 ${roundInterval.value} 秒\n活跃时段：${windowText}\n失败自动退群：${autoLeave.value ? '开启' : '关闭'}`,
+    confirmText: '立即启动群发',
+  })
+  if (!ok) return
+  creatingTask.value = true
+  try {
+    const task = await api.createBroadcastTask(payload)
+    draftCtrl.runSilently(() => {
+      taskName.value = ''
+      removeSessionDraft(DRAFT_KEY)
+    })
+    toast('群发任务已创建并在后台运行', 'success')
+    store.detailTaskId = task.id
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    creatingTask.value = false
+  }
+}
+
+function openScheduleModal() {
+  if (targets.value.length === 0) return toast('请先选择发送目标与文案后再设定定时任务', 'error')
+  schedName.value = taskName.value.trim() || `定时群发 (${targets.value.length} 群)`
+  const next = new Date(Date.now() + 30 * 60000)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  schedRunAt.value = `${next.getFullYear()}-${pad(next.getMonth() + 1)}-${pad(next.getDate())}T${pad(next.getHours())}:${pad(next.getMinutes())}`
+  showSchedule.value = true
+}
+
+async function submitSchedule() {
+  schedBusy.value = true
+  try {
+    const payload = buildBroadcastPayload()
+    await api.saveSchedule({
+      name: schedName.value.trim() || '定时群发计划',
+      job_type: 'broadcast',
+      schedule_kind: schedKind.value,
+      run_at: schedKind.value === 'once' ? schedRunAt.value.replace('T', ' ') : '',
+      daily_time: schedKind.value === 'daily' ? schedDailyTime.value : '',
+      enabled: true,
+      payload,
+    })
+    await refreshSchedules()
+    showSchedule.value = false
+    toast('定时群发计划已保存，可在「任务恢复与定时」页面管理', 'success')
+  } catch (e: any) {
+    toast(e.message || '保存定时计划失败', 'error')
+  } finally {
+    schedBusy.value = false
+  }
+}
+
+const broadcastTasks = computed(() => store.tasks.filter((t) => t.kind === 'broadcast'))
+
+async function submitRename() {
+  if (!renameTarget.value || !renameTarget.value.name.trim()) return
+  try {
+    await api.renameTask(renameTarget.value.id, renameTarget.value.name.trim())
+    renameTarget.value = null
+    toast('任务名称已修改', 'success')
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
+
+async function stop(id: string) {
+  await api.stopTask(id).catch((e) => toast(e.message, 'error'))
+}
+async function resume(id: string) {
+  await api.resumeTask(id).catch((e) => toast(e.message, 'error'))
+}
+async function cloneTask(id: string) {
+  try {
+    const t = await api.cloneTask(id)
+    toast('已克隆原任务参数并重新启动', 'success')
+    store.detailTaskId = t.id
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
+async function retryFailed(id: string) {
+  try {
+    const t = await api.retryFailedTask(id)
+    toast('已启动仅重试失败项（成功项自动跳过）', 'success')
+    store.detailTaskId = t.id
+  } catch (e: any) {
+    toast(e.message, 'error')
+  }
+}
+async function del(id: string) {
+  const ok = await askConfirm({
+    title: '删除群发任务',
+    message: '删除此群发任务记录？已发送的消息不会撤回。',
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
+  await api.deleteTask(id).catch((e) => toast(e.message, 'error'))
+}
+</script>
+
+<template>
+  <div class="space-y-2">
+    <!-- Composer Card -->
+    <div class="card space-y-4 p-5">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h3 class="text-[14.5px] font-semibold text-slate-900">新建批量群发任务</h3>
+          <p class="mt-0.5 text-xs text-slate-500">
+            单账号异常自动熔断隔离（其余健康账号继续发），支持多号并发、静默时段、富文本、无来源复制转发与多图轮播。
+          </p>
+        </div>
+        <div class="flex items-center gap-2">
+          <button class="btn btn-primary" @click="pickerOpen = true">
+            <FolderOpen class="h-3.5 w-3.5" />
+            选择发送目标（已选 {{ targets.length }}）
+          </button>
+          <button
+            v-if="hasDraftContent"
+            class="btn btn-ghost btn-sm"
+            title="清空当前表单内容与暂存草稿"
+            @click="clearBroadcastDraft"
+          >
+            清空草稿
+          </button>
+        </div>
+      </div>
+
+      <div v-if="targets.length > 0" class="surface-muted flex flex-wrap items-center gap-1.5 p-3 text-xs">
+        <span class="tabular-nums font-semibold text-slate-700">
+          已选 {{ targetAccountsCount }} 个账号、{{ targets.length }} 个目标：
+        </span>
+        <span v-for="(t, i) in targets.slice(0, 10)" :key="i" class="badge badge-blue">
+          {{ t.account_label }} → {{ t.group_title }}
+        </span>
+        <span v-if="targets.length > 10" class="text-slate-400">…等共 {{ targets.length }} 个</span>
+      </div>
+
+      <!-- Segmented Send Mode + Name -->
+      <div class="grid grid-cols-1 gap-3.5 md:grid-cols-12">
+        <div class="md:col-span-5">
+          <label class="mb-1.5 block text-xs font-medium text-slate-600">发送模式</label>
+          <div class="segmented w-full">
+            <button
+              v-for="m in [
+                { k: 'text', l: '纯文字 / 富文本' },
+                { k: 'forward', l: '转发频道消息' },
+                { k: 'photo', l: '图片 + 配文' },
+              ]"
+              :key="m.k"
+              type="button"
+              class="segmented-btn flex-1"
+              :class="mode === m.k ? 'segmented-btn-active' : ''"
+              @click="mode = m.k as any"
+            >
+              {{ m.l }}
+            </button>
+          </div>
+        </div>
+        <div class="md:col-span-7">
+          <label class="mb-1.5 block text-xs font-medium text-slate-600">任务名称（可选）</label>
+          <input v-model="taskName" class="input" placeholder="留空自动生成，例如：群发任务 12:30:00" />
+        </div>
+      </div>
+
+      <!-- Timing, Concurrency & Active Time Window -->
+      <div class="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-6">
+        <div>
+          <label class="mb-1 block text-xs font-medium text-slate-600">单条间隔（秒）</label>
+          <input v-model.number="sendInterval" type="number" min="1" max="86400" class="input tabular-nums" />
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-slate-600">随机上限（选填）</label>
+          <input
+            v-model="sendIntervalMax"
+            type="number"
+            min="1"
+            max="86400"
+            class="input tabular-nums"
+            placeholder="例如 25"
+          />
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-slate-600">轮数（0=无限）</label>
+          <input v-model.number="rounds" type="number" min="0" max="10000" class="input tabular-nums" />
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-slate-600">轮次等待（秒）</label>
+          <input v-model.number="roundInterval" type="number" min="0" max="86400" class="input tabular-nums" />
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-slate-600">多号并发数（1–5）</label>
+          <select v-model.number="concurrency" class="select tabular-nums">
+            <option :value="1">1（串行最稳）</option>
+            <option :value="2">2 个账号并发</option>
+            <option :value="3">3 个账号并发</option>
+            <option :value="4">4 个账号并发</option>
+            <option :value="5">5 个账号并发</option>
+          </select>
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-slate-600">活跃时段（留空全天）</label>
+          <div class="flex items-center gap-1">
+            <input v-model="activeStart" type="time" class="input !px-1.5 !text-xs" title="开始发送时间" />
+            <span class="text-xs text-slate-400">~</span>
+            <input v-model="activeEnd" type="time" class="input !px-1.5 !text-xs" title="停止休眠时间" />
+          </div>
+        </div>
+      </div>
+
+      <!-- Content area -->
+      <div v-if="mode === 'text'" class="space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <label class="text-xs font-medium text-slate-600">发送文字（最多 4096 字符单位，支持 Spintax）</label>
+          <div class="flex items-center gap-1.5 text-xs">
+            <span class="text-slate-400">文本格式：</span>
+            <select v-model="parseMode" class="select !w-auto !py-1 !text-xs">
+              <option value="plain">纯文本</option>
+              <option value="markdown">Markdown（**加粗** / [链接](url)）</option>
+              <option value="html">HTML（&lt;b&gt;加粗&lt;/b&gt; / &lt;a href&gt;）</option>
+            </select>
+          </div>
+        </div>
+        <MessageTemplateBar v-model="text" category="broadcast" />
+        <textarea v-model="text" rows="4" class="textarea" placeholder="请输入要群发的公告或消息内容，支持 {词A|词B} 随机化…"></textarea>
+      </div>
+      <div v-else-if="mode === 'forward'" class="space-y-2.5">
+        <div>
+          <label class="mb-1 block text-xs font-medium text-slate-600">单条频道消息链接</label>
+          <input v-model="link" class="input mono" placeholder="https://t.me/channelname/123 或 https://t.me/c/123456789/12" />
+          <p class="mt-1 text-xs text-slate-500">转发保留原消息格式；链接需含消息编号，私有频道需对应账号已加入。</p>
+        </div>
+        <label class="flex cursor-pointer items-center gap-2 text-xs text-slate-700">
+          <input type="checkbox" v-model="dropAuthor" />
+          <span>无来源复制转发（隐藏「转发自 xxx 频道」头部，呈现为原生消息）</span>
+        </label>
+      </div>
+      <div v-else class="space-y-3">
+        <div class="flex flex-wrap items-center gap-3">
+          <div
+            v-for="(img, idx) in uploadedImages"
+            :key="img.path"
+            class="relative h-20 w-20 shrink-0 overflow-hidden rounded-[6px] bg-[var(--surface-alt)]"
+          >
+            <img :src="img.preview" alt="群发配图预览" class="h-full w-full object-cover" />
+            <button
+              type="button"
+              class="absolute right-1 top-1 inline-flex h-5 w-5 items-center justify-center rounded bg-black/65 text-white hover:bg-black"
+              title="移除该图"
+              @click="removeImage(idx)"
+            >
+              <X class="h-3 w-3" />
+            </button>
+          </div>
+          <label class="dropzone flex min-w-[240px] flex-1 cursor-pointer flex-col justify-center px-4 py-4">
+            <span class="flex items-center gap-1.5 text-xs font-medium text-slate-700">
+              <ImagePlus class="h-4 w-4 text-slate-400" />
+              {{ uploadingImg ? '图片上传中…' : '点击选择单张或多张配图（上传多张时按群轮换防重复）' }}
+            </span>
+            <input type="file" multiple accept="image/*" class="hidden" @change="onUploadPhotos" />
+          </label>
+        </div>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <MessageTemplateBar v-model="text" category="broadcast" />
+          <select v-model="parseMode" class="select !w-auto !py-1 !text-xs">
+            <option value="plain">纯文本配文</option>
+            <option value="markdown">Markdown 配文</option>
+            <option value="html">HTML 配文</option>
+          </select>
+        </div>
+        <textarea v-model="text" rows="3" class="textarea" placeholder="图片配文（选填，最多 1024 字符单位，支持 {词A|词B} 随机化）"></textarea>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line-subtle)] pt-3.5">
+        <label class="flex cursor-pointer items-center gap-2 text-xs text-slate-600">
+          <input type="checkbox" v-model="autoLeave" />
+          <span>发送明确失败 / 被禁言时自动退出群聊（跳过群主与频道，不因超时误退）</span>
+        </label>
+        <div class="flex flex-wrap items-center gap-2">
+          <button class="btn" :disabled="targets.length === 0" @click="openScheduleModal">
+            <CalendarClock class="h-3.5 w-3.5" />
+            加入定时计划
+          </button>
+          <button class="btn btn-primary" :disabled="targets.length === 0 || creatingTask" @click="createTask">
+            <Send class="h-3.5 w-3.5" />
+            {{ creatingTask ? '创建中…' : '立即启动群发' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Broadcast Tasks Table -->
+    <div class="card overflow-hidden">
+      <div class="border-b border-[var(--line-subtle)] px-5 py-3.5">
+        <h3 class="text-[14px] font-semibold text-slate-900">
+          群发任务列表 <span class="tabular-nums text-xs font-normal text-slate-400">({{ broadcastTasks.length }})</span>
+        </h3>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>任务名称</th>
+              <th>状态</th>
+              <th>成功 / 失败 / 跳过</th>
+              <th>当前进度与倒计时</th>
+              <th>创建时间</th>
+              <th class="w-80 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="broadcastTasks.length === 0">
+              <td colspan="6" class="py-10 text-center text-xs text-slate-400">暂无群发任务</td>
+            </tr>
+            <tr v-for="t in broadcastTasks" :key="t.id">
+              <td class="font-medium text-slate-900">{{ t.name }}</td>
+              <td><span class="badge" :class="statusBadgeClass(t.status)">{{ t.status }}</span></td>
+              <td class="tabular-nums text-xs">
+                <span class="font-semibold text-emerald-700">{{ t.succeeded }}</span> /
+                <span class="font-semibold text-rose-700">{{ t.failed }}</span> /
+                <span class="text-amber-700">{{ t.skipped }}</span>
+              </td>
+              <td class="text-xs text-slate-600">
+                {{ t.summary }}
+                <span v-if="t.countdown" class="tabular-nums ml-1 font-medium text-[#1e56d9]">· {{ t.countdown }}</span>
+              </td>
+              <td class="tabular-nums text-xs text-slate-400">{{ t.created_at }}</td>
+              <td class="text-right">
+                <div class="inline-flex flex-wrap justify-end gap-1.5">
+                  <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
+                  <button class="btn btn-xs" title="一键复刻配置再发一次" @click="cloneTask(t.id)">
+                    <Copy class="h-3 w-3" />
+                    克隆
+                  </button>
+                  <button
+                    v-if="!['执行中', '正在停止'].includes(t.status) && t.failed > 0"
+                    class="btn btn-xs"
+                    title="仅重跑明确失败的目标"
+                    @click="retryFailed(t.id)"
+                  >
+                    <RotateCcw class="h-3 w-3" />
+                    重跑失败
+                  </button>
+                  <button class="btn btn-xs" @click="renameTarget = { id: t.id, name: t.name }">改名</button>
+                  <button v-if="['执行中', '正在停止'].includes(t.status)" class="btn btn-danger btn-xs" @click="stop(t.id)">停止</button>
+                  <button v-else class="btn btn-primary btn-xs" @click="resume(t.id)">恢复</button>
+                  <button v-if="!['执行中', '正在停止'].includes(t.status)" class="btn btn-ghost btn-xs" @click="del(t.id)">删除</button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Schedule Modal -->
+    <div v-if="showSchedule" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="showSchedule = false">
+      <div class="modal-panel w-full max-w-md space-y-4 p-6">
+        <div>
+          <h3 class="text-[15.5px] font-semibold text-slate-900">保存为定时群发计划</h3>
+          <p class="mt-0.5 text-xs text-slate-500">服务端后台守护进程到点自动拉起任务，无需保持浏览器打开。</p>
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-slate-600">计划名称</label>
+          <input v-model="schedName" class="input" placeholder="例如：每日早间社群公告" />
+        </div>
+        <div class="segmented w-full">
+          <button
+            type="button"
+            class="segmented-btn flex-1"
+            :class="schedKind === 'once' ? 'segmented-btn-active' : ''"
+            @click="schedKind = 'once'"
+          >
+            指定日期时间（单次）
+          </button>
+          <button
+            type="button"
+            class="segmented-btn flex-1"
+            :class="schedKind === 'daily' ? 'segmented-btn-active' : ''"
+            @click="schedKind = 'daily'"
+          >
+            每日定时重复
+          </button>
+        </div>
+        <div v-if="schedKind === 'once'">
+          <label class="mb-1 block text-xs font-medium text-slate-600">计划启动时间（服务器本地时区）</label>
+          <input v-model="schedRunAt" type="datetime-local" class="input" />
+        </div>
+        <div v-else>
+          <label class="mb-1 block text-xs font-medium text-slate-600">每日启动时刻（HH:MM）</label>
+          <input v-model="schedDailyTime" type="time" class="input" />
+        </div>
+        <div class="flex justify-end gap-2 pt-2">
+          <button class="btn" @click="showSchedule = false">取消</button>
+          <button class="btn btn-primary" :disabled="schedBusy" @click="submitSchedule">
+            {{ schedBusy ? '保存中…' : '确认保存计划' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Rename Modal -->
+    <div v-if="renameTarget" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="renameTarget = null">
+      <div class="modal-panel w-full max-w-md p-6">
+        <h3 class="text-[15px] font-semibold text-slate-900">修改任务名称</h3>
+        <input v-model="renameTarget.name" class="input mt-3.5" @keyup.enter="submitRename" />
+        <div class="mt-5 flex justify-end gap-2">
+          <button class="btn" @click="renameTarget = null">取消</button>
+          <button class="btn btn-primary" @click="submitRename">保存</button>
+        </div>
+      </div>
+    </div>
+
+    <TargetPickerModal
+      :open="pickerOpen"
+      title="选择批量群发的账号与目标群组 / 频道"
+      :initial-targets="targets"
+      @close="pickerOpen = false"
+      @confirm="(list) => (targets = list)"
+    />
+  </div>
+</template>

@@ -1,0 +1,755 @@
+//! 群组与频道协议操作模块（全量对话同步、批量加群、安全退群与一键静音归档）。
+//!
+//! - 同步群组时精准区分超级群、普通群与广播频道，提取 `access_hash`、`peer_kind` 与发言权限；
+//! - 退群前自动校验群主身份并保护跳过，防止误解散自建群组。
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use grammers_client::Client;
+use grammers_client::peer::{Dialog, Peer};
+use grammers_session::types::{PeerAuth, PeerId, PeerKind, PeerRef};
+use grammers_tl_types as tl;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{AppError, AppResult, safe_invocation_error};
+use crate::models::{AccountRecord, AppSettings, GroupTarget, GroupTargetKind, JoinedGroupInfo};
+use crate::telegram::client::ManagedClient;
+use crate::telegram::limiter::{BroadcastLimiter, WaitOutcome, request_with_wait};
+use crate::telegram::parser::parse_group_targets;
+
+/// Extract `JoinedGroupInfo` from a grammers `Dialog` if it represents a joined group or channel.
+pub fn dialog_to_joined_group(dialog: &Dialog) -> Option<(JoinedGroupInfo, PeerRef)> {
+    let archived = match &dialog.raw {
+        tl::enums::Dialog::Dialog(d) => d.folder_id == Some(1),
+        _ => false,
+    };
+
+    match dialog.peer() {
+        Peer::Channel(ch) => {
+            let raw = &ch.raw;
+            if raw.left {
+                return None;
+            }
+            let peer_ref = dialog.peer_ref();
+            let id = peer_ref.id.bot_api_dialog_id()?;
+            let username = ch.username().unwrap_or_default().to_string();
+            let link = if username.is_empty() {
+                String::new()
+            } else {
+                format!("https://t.me/{username}")
+            };
+            let is_creator = raw.creator;
+            let is_admin = raw.admin_rights.is_some();
+            let role = if is_creator {
+                "群主"
+            } else if is_admin {
+                "管理员"
+            } else {
+                "成员"
+            };
+            let can_post = if raw.broadcast {
+                is_creator
+                    || raw
+                        .admin_rights
+                        .as_ref()
+                        .map(|tl::enums::ChatAdminRights::Rights(r)| r.post_messages)
+                        .unwrap_or(false)
+            } else {
+                true
+            };
+            let group_type = if raw.broadcast {
+                "频道"
+            } else {
+                "群组（超级群）"
+            };
+
+            Some((
+                JoinedGroupInfo {
+                    id,
+                    access_hash: raw.access_hash,
+                    peer_kind: "channel".into(),
+                    title: if raw.title.is_empty() {
+                        "未命名频道".into()
+                    } else {
+                        raw.title.clone()
+                    },
+                    username,
+                    link,
+                    group_type: group_type.into(),
+                    participants_count: raw.participants_count,
+                    role: role.into(),
+                    archived,
+                    is_creator,
+                    is_broadcast: raw.broadcast,
+                    can_post,
+                },
+                peer_ref,
+            ))
+        }
+        Peer::Group(g) => {
+            let peer_ref = dialog.peer_ref();
+            let id = peer_ref.id.bot_api_dialog_id()?;
+            match &g.raw {
+                tl::enums::Chat::Channel(raw) => {
+                    if raw.left {
+                        return None;
+                    }
+                    let username = g.username().unwrap_or_default().to_string();
+                    let link = if username.is_empty() {
+                        String::new()
+                    } else {
+                        format!("https://t.me/{username}")
+                    };
+                    let is_creator = raw.creator;
+                    let role = if is_creator {
+                        "群主"
+                    } else if raw.admin_rights.is_some() {
+                        "管理员"
+                    } else {
+                        "成员"
+                    };
+                    Some((
+                        JoinedGroupInfo {
+                            id,
+                            access_hash: raw.access_hash,
+                            peer_kind: "channel".into(),
+                            title: if raw.title.is_empty() {
+                                "未命名群组".into()
+                            } else {
+                                raw.title.clone()
+                            },
+                            username,
+                            link,
+                            group_type: "群组（超级群）".into(),
+                            participants_count: raw.participants_count,
+                            role: role.into(),
+                            archived,
+                            is_creator,
+                            is_broadcast: false,
+                            can_post: true,
+                        },
+                        peer_ref,
+                    ))
+                }
+                tl::enums::Chat::Chat(raw) => {
+                    if raw.left || raw.deactivated {
+                        return None;
+                    }
+                    let is_creator = raw.creator;
+                    let role = if is_creator {
+                        "群主"
+                    } else if raw.admin_rights.is_some() {
+                        "管理员"
+                    } else {
+                        "成员"
+                    };
+                    Some((
+                        JoinedGroupInfo {
+                            id,
+                            access_hash: None,
+                            peer_kind: "chat".into(),
+                            title: if raw.title.is_empty() {
+                                "未命名群组".into()
+                            } else {
+                                raw.title.clone()
+                            },
+                            username: String::new(),
+                            link: String::new(),
+                            group_type: "群组（普通群）".into(),
+                            participants_count: Some(raw.participants_count),
+                            role: role.into(),
+                            archived,
+                            is_creator,
+                            is_broadcast: false,
+                            can_post: true,
+                        },
+                        peer_ref,
+                    ))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+pub async fn fetch_joined_groups(
+    account: &AccountRecord,
+    settings: &AppSettings,
+    cancel: &CancellationToken,
+) -> AppResult<(bool, String, Vec<JoinedGroupInfo>)> {
+    let managed = ManagedClient::connect_account(account, settings).await?;
+    managed.ensure_authorized().await?;
+
+    let mut groups = Vec::new();
+    let mut seen = HashSet::new();
+    let mut iter = managed.client.iter_dialogs();
+
+    loop {
+        if cancel.is_cancelled() {
+            return Ok((false, "读取已停止".into(), groups));
+        }
+        match tokio::time::timeout(Duration::from_secs(25), iter.next()).await {
+            Ok(Ok(Some(dialog))) => {
+                if let Some((info, _)) = dialog_to_joined_group(&dialog) {
+                    if seen.insert(info.id) {
+                        groups.push(info);
+                    }
+                }
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => {
+                return Ok((false, safe_invocation_error(&e), groups));
+            }
+            Err(_) => {
+                return Ok((false, "读取群组列表超时".into(), groups));
+            }
+        }
+    }
+
+    Ok((true, "读取完成".into(), groups))
+}
+
+/// Build an in-memory map of dialog `bot_api_dialog_id -> (JoinedGroupInfo, PeerRef)` on an existing client.
+pub async fn load_dialog_map(
+    client: &Client,
+    cancel: &CancellationToken,
+) -> AppResult<HashMap<i64, (JoinedGroupInfo, PeerRef)>> {
+    let mut map = HashMap::new();
+    let mut iter = client.iter_dialogs();
+    loop {
+        if cancel.is_cancelled() {
+            return Err(AppError::bad_request("任务已停止"));
+        }
+        match tokio::time::timeout(Duration::from_secs(25), iter.next()).await {
+            Ok(Ok(Some(d))) => {
+                if let Some((info, pref)) = dialog_to_joined_group(&d) {
+                    map.insert(info.id, (info, pref));
+                }
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => return Err(AppError::bad_request(safe_invocation_error(&e))),
+            Err(_) => return Err(AppError::bad_request("读取已加入群组超时")),
+        }
+    }
+    Ok(map)
+}
+
+/// Mute all joined groups/channels and archive them, keeping excluded links unarchived (still muted).
+pub async fn mute_and_archive_account<F>(
+    account: &AccountRecord,
+    exclusions: &[String],
+    settings: &AppSettings,
+    limiter: &BroadcastLimiter,
+    cancel: &CancellationToken,
+    mut on_item: F,
+) -> AppResult<String>
+where
+    F: FnMut(i64, &str, &str, &str),
+{
+    let managed = ManagedClient::connect_account(account, settings).await?;
+    managed.ensure_authorized().await?;
+
+    // Resolve excluded targets first before making any changes
+    let mut excluded_ids: HashSet<i64> = HashSet::new();
+    let joined_excl = exclusions
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    if !joined_excl.is_empty() {
+        let parsed = parse_group_targets(&joined_excl)?;
+        for target in parsed {
+            if cancel.is_cancelled() {
+                return Ok("已停止".into());
+            }
+            if target.kind == GroupTargetKind::Folder {
+                return Err(AppError::bad_request(
+                    "不归档排除设置只支持单个群组或频道链接，不支持文件夹链接。",
+                ));
+            }
+            match target.kind {
+                GroupTargetKind::Public => {
+                    // 为排除链接解析增加 20 秒超时保护，防止代理卡死导致静音归档无限挂起
+                    let res = tokio::time::timeout(
+                        Duration::from_secs(20),
+                        managed.client.resolve_username(&target.value),
+                    )
+                    .await
+                    .map_err(|_| {
+                        AppError::bad_request(format!(
+                            "排除链接核对超时（@{}），本次未执行",
+                            target.value
+                        ))
+                    })?
+                    .map_err(|e| {
+                        AppError::bad_request(format!(
+                            "排除链接核对失败（@{}），本次未执行：{}",
+                            target.value,
+                            safe_invocation_error(&e)
+                        ))
+                    })?;
+                    match res {
+                        Some(Peer::Channel(c)) => {
+                            if let Some(id) = c.id().bot_api_dialog_id() {
+                                excluded_ids.insert(id);
+                            }
+                        }
+                        Some(Peer::Group(g)) => {
+                            if let Some(id) = g.id().bot_api_dialog_id() {
+                                excluded_ids.insert(id);
+                            }
+                        }
+                        _ => {
+                            return Err(AppError::bad_request(format!(
+                                "排除链接 @{} 无法确认是群组或频道，本次未执行。",
+                                target.value
+                            )));
+                        }
+                    }
+                }
+                GroupTargetKind::Invite => {
+                    let res = tokio::time::timeout(
+                        Duration::from_secs(20),
+                        managed
+                            .client
+                            .invoke(&tl::functions::messages::CheckChatInvite {
+                                hash: target.value.clone(),
+                            }),
+                    )
+                    .await
+                    .map_err(|_| AppError::bad_request("排除邀请链接核对超时，本次未执行"))?
+                    .map_err(|e| {
+                        AppError::bad_request(format!(
+                            "排除链接核对失败，本次未执行：{}",
+                            safe_invocation_error(&e)
+                        ))
+                    })?;
+                    match res {
+                        tl::enums::ChatInvite::Already(a) => {
+                            let peer = Peer::from_raw(&managed.client, a.chat);
+                            if let Some(id) = peer.id().bot_api_dialog_id() {
+                                excluded_ids.insert(id);
+                            }
+                        }
+                        tl::enums::ChatInvite::Peek(p) => {
+                            let peer = Peer::from_raw(&managed.client, p.chat);
+                            if let Some(id) = peer.id().bot_api_dialog_id() {
+                                excluded_ids.insert(id);
+                            }
+                        }
+                        tl::enums::ChatInvite::Invite(_) => {
+                            // Not joined yet, so won't appear in dialogs anyway
+                        }
+                    }
+                }
+                GroupTargetKind::Folder => unreachable!(),
+            }
+        }
+    }
+
+    let dialogs = load_dialog_map(&managed.client, cancel).await?;
+    for (gid, (info, peer_ref)) in dialogs {
+        if cancel.is_cancelled() {
+            return Ok("已停止".into());
+        }
+        let tkey = gid.to_string();
+        let mute_req = tl::functions::account::UpdateNotifySettings {
+            peer: tl::enums::InputNotifyPeer::Peer(tl::types::InputNotifyPeer {
+                peer: peer_ref.into(),
+            }),
+            settings: tl::enums::InputPeerNotifySettings::Settings(
+                tl::types::InputPeerNotifySettings {
+                    show_previews: None,
+                    silent: Some(true),
+                    mute_until: Some(i32::MAX),
+                    sound: None,
+                    stories_muted: None,
+                    stories_hide_sender: None,
+                    stories_sound: None,
+                },
+            ),
+        };
+
+        let mute_res = request_with_wait(
+            limiter,
+            &account.id,
+            &tkey,
+            cancel,
+            |_, _| {},
+            || managed.client.invoke(&mute_req),
+        )
+        .await;
+
+        match mute_res {
+            Err(WaitOutcome::Stopped) => return Ok("已停止".into()),
+            Err(WaitOutcome::Error(e)) => {
+                on_item(
+                    gid,
+                    &info.title,
+                    "失败",
+                    &format!("静音失败：{}", safe_invocation_error(&e)),
+                );
+                continue;
+            }
+            Ok(_) => {}
+        }
+
+        if excluded_ids.contains(&gid) {
+            on_item(gid, &info.title, "成功", "已静音；按排除设置不归档");
+            continue;
+        }
+
+        let archive_req = tl::functions::folders::EditPeerFolders {
+            folder_peers: vec![tl::enums::InputFolderPeer::Peer(
+                tl::types::InputFolderPeer {
+                    peer: peer_ref.into(),
+                    folder_id: 1,
+                },
+            )],
+        };
+        let arch_res = request_with_wait(
+            limiter,
+            &account.id,
+            &tkey,
+            cancel,
+            |_, _| {},
+            || managed.client.invoke(&archive_req),
+        )
+        .await;
+
+        match arch_res {
+            Err(WaitOutcome::Stopped) => {
+                on_item(gid, &info.title, "未完成", "已停止；静音成功");
+                return Ok("已停止".into());
+            }
+            Err(WaitOutcome::Error(e)) => {
+                on_item(
+                    gid,
+                    &info.title,
+                    "未完成",
+                    &format!("静音成功；归档失败：{}", safe_invocation_error(&e)),
+                );
+            }
+            Ok(_) => {
+                on_item(gid, &info.title, "成功", "已静音并归档");
+            }
+        }
+    }
+
+    Ok("处理结束".into())
+}
+
+/// Join one group/channel/folder target using an already connected & authorized client.
+/// Returns `(state, note)` where state is one of `"成功"`, `"跳过"`, `"待审核"`, `"失败"`, `"已停止"`.
+pub async fn join_one_target<R>(
+    client: &Client,
+    account_id: &str,
+    target: &GroupTarget,
+    limiter: &BroadcastLimiter,
+    cancel: &CancellationToken,
+    mut report_wait: R,
+) -> (String, String)
+where
+    R: FnMut(&str, u64),
+{
+    let tkey = format!("{:?}:{}", target.kind, target.value);
+
+    match target.kind {
+        GroupTargetKind::Public => {
+            let resolved = match request_with_wait(
+                limiter,
+                account_id,
+                &tkey,
+                cancel,
+                &mut report_wait,
+                || client.resolve_username(&target.value),
+            )
+            .await
+            {
+                Ok(Some(p)) => p,
+                Ok(None) => return ("失败".into(), "群用户名不存在".into()),
+                Err(WaitOutcome::Stopped) => return ("已停止".into(), "已停止".into()),
+                Err(WaitOutcome::Error(e)) => return ("失败".into(), safe_invocation_error(&e)),
+            };
+
+            let (kind_label, already_in, peer_ref) = match &resolved {
+                Peer::Channel(c) => {
+                    let left = c.raw.left;
+                    let r = c.to_ref().await.ok().flatten();
+                    ("频道", !left, r)
+                }
+                Peer::Group(g) => {
+                    let left = match &g.raw {
+                        tl::enums::Chat::Channel(ch) => ch.left,
+                        tl::enums::Chat::Chat(ch) => ch.left,
+                        _ => true,
+                    };
+                    let r = g.to_ref().await.ok().flatten();
+                    ("群组", !left, r)
+                }
+                _ => return ("失败".into(), "目标不是群组或频道".into()),
+            };
+
+            if already_in {
+                return ("跳过".into(), format!("已在{kind_label}内 · 无需重复加入"));
+            }
+            let Some(pref) = peer_ref else {
+                return ("失败".into(), "群组不可访问或缺少访问凭据".into());
+            };
+
+            let join_req = tl::functions::channels::JoinChannel {
+                channel: pref.into(),
+            };
+            let join_res = request_with_wait(
+                limiter,
+                account_id,
+                &tkey,
+                cancel,
+                &mut report_wait,
+                || client.invoke(&join_req),
+            )
+            .await;
+
+            match join_res {
+                Ok(_) => ("成功".into(), format!("{kind_label} · 加入成功")),
+                Err(WaitOutcome::Stopped) => ("已停止".into(), "已停止".into()),
+                Err(WaitOutcome::Error(e)) => classify_join_error(&e),
+            }
+        }
+        GroupTargetKind::Invite => {
+            let check_req = tl::functions::messages::CheckChatInvite {
+                hash: target.value.clone(),
+            };
+            let check = match request_with_wait(
+                limiter,
+                account_id,
+                &tkey,
+                cancel,
+                &mut report_wait,
+                || client.invoke(&check_req),
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(WaitOutcome::Stopped) => return ("已停止".into(), "已停止".into()),
+                Err(WaitOutcome::Error(e)) => return classify_join_error(&e),
+            };
+
+            match check {
+                tl::enums::ChatInvite::Already(a) => {
+                    let title = match &a.chat {
+                        tl::enums::Chat::Channel(c) => c.title.clone(),
+                        tl::enums::Chat::Chat(c) => c.title.clone(),
+                        _ => String::new(),
+                    };
+                    return (
+                        "跳过".into(),
+                        if title.is_empty() {
+                            "已在群内 · 无需重复加入".into()
+                        } else {
+                            format!("已在群内（{title}）· 无需重复加入")
+                        },
+                    );
+                }
+                tl::enums::ChatInvite::Invite(inv) if inv.subscription_pricing.is_some() => {
+                    return ("失败".into(), "该邀请为付费订阅频道，未自动加入".into());
+                }
+                _ => {}
+            }
+
+            let import_req = tl::functions::messages::ImportChatInvite {
+                hash: target.value.clone(),
+            };
+            let import_res = request_with_wait(
+                limiter,
+                account_id,
+                &tkey,
+                cancel,
+                &mut report_wait,
+                || client.invoke(&import_req),
+            )
+            .await;
+
+            match import_res {
+                Ok(_) => ("成功".into(), "私有邀请 · 加入成功".into()),
+                Err(WaitOutcome::Stopped) => ("已停止".into(), "已停止".into()),
+                Err(WaitOutcome::Error(e)) => classify_join_error(&e),
+            }
+        }
+        GroupTargetKind::Folder => {
+            let check_folder_req = tl::functions::chatlists::CheckChatlistInvite {
+                slug: target.value.clone(),
+            };
+            let check = match request_with_wait(
+                limiter,
+                account_id,
+                &tkey,
+                cancel,
+                &mut report_wait,
+                || client.invoke(&check_folder_req),
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(WaitOutcome::Stopped) => return ("已停止".into(), "已停止".into()),
+                Err(WaitOutcome::Error(e)) => return classify_join_error(&e),
+            };
+
+            let (peers_to_join, chats) = match check {
+                tl::enums::chatlists::ChatlistInvite::Already(a) => (a.missing_peers, a.chats),
+                tl::enums::chatlists::ChatlistInvite::Invite(i) => (i.peers, i.chats),
+            };
+
+            if peers_to_join.is_empty() {
+                return ("跳过".into(), "共享文件夹内目标已全部加入".into());
+            }
+
+            // Build lookup from bare id -> InputPeer & title
+            let mut input_peers: Vec<tl::enums::InputPeer> = Vec::new();
+            let mut titles: Vec<String> = Vec::new();
+            let mut chat_map: HashMap<i64, &tl::enums::Chat> = HashMap::new();
+            for c in &chats {
+                match c {
+                    tl::enums::Chat::Channel(ch) => {
+                        chat_map.insert(ch.id, c);
+                    }
+                    tl::enums::Chat::Chat(ch) => {
+                        chat_map.insert(ch.id, c);
+                    }
+                    _ => {}
+                }
+            }
+
+            for p in &peers_to_join {
+                match p {
+                    tl::enums::Peer::Channel(pc) => {
+                        if let Some(tl::enums::Chat::Channel(ch)) = chat_map.get(&pc.channel_id) {
+                            if let Some(ah) = ch.access_hash {
+                                input_peers.push(tl::enums::InputPeer::Channel(
+                                    tl::types::InputPeerChannel {
+                                        channel_id: ch.id,
+                                        access_hash: ah,
+                                    },
+                                ));
+                                let kind = if ch.broadcast { "频道" } else { "群组" };
+                                titles.push(format!("{}（{kind}）", ch.title));
+                            }
+                        }
+                    }
+                    tl::enums::Peer::Chat(pc) => {
+                        if let Some(tl::enums::Chat::Chat(ch)) = chat_map.get(&pc.chat_id) {
+                            if !ch.deactivated {
+                                input_peers.push(tl::enums::InputPeer::Chat(
+                                    tl::types::InputPeerChat { chat_id: ch.id },
+                                ));
+                                titles.push(format!("{}（群组）", ch.title));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if input_peers.is_empty() {
+                return ("跳过".into(), "共享文件夹中没有可加入的目标".into());
+            }
+
+            let count = input_peers.len();
+            let join_folder_req = tl::functions::chatlists::JoinChatlistInvite {
+                slug: target.value.clone(),
+                peers: input_peers,
+            };
+            let join_res = request_with_wait(
+                limiter,
+                account_id,
+                &tkey,
+                cancel,
+                &mut report_wait,
+                || client.invoke(&join_folder_req),
+            )
+            .await;
+
+            match join_res {
+                Ok(_) => (
+                    "成功".into(),
+                    format!("共享文件夹 · 已加入 {count} 个目标；{}", titles.join("、")),
+                ),
+                Err(WaitOutcome::Stopped) => ("已停止".into(), "已停止".into()),
+                Err(WaitOutcome::Error(e)) => classify_join_error(&e),
+            }
+        }
+    }
+}
+
+fn classify_join_error(err: &grammers_mtsender::InvocationError) -> (String, String) {
+    if let grammers_mtsender::InvocationError::Rpc(rpc) = err {
+        match rpc.name.as_str() {
+            "USER_ALREADY_PARTICIPANT" => {
+                return ("跳过".into(), "已在群内 · 无需重复加入".into());
+            }
+            "INVITE_REQUEST_SENT" => {
+                return ("待审核".into(), "已提交入群申请，等待管理员审核".into());
+            }
+            _ => {}
+        }
+    }
+    ("失败".into(), safe_invocation_error(err))
+}
+
+/// Leave a single group/channel (skips if creator or already left).
+pub async fn leave_one_group(
+    client: &Client,
+    info: &JoinedGroupInfo,
+    peer_ref: PeerRef,
+) -> (String, String) {
+    if info.is_creator {
+        return (
+            "跳过".into(),
+            "当前账号为群主，请先在 Telegram 中处理群主身份".into(),
+        );
+    }
+
+    let res = match peer_ref.id.kind() {
+        PeerKind::Channel => tokio::time::timeout(
+            Duration::from_secs(20),
+            client.invoke(&tl::functions::channels::LeaveChannel {
+                channel: peer_ref.into(),
+            }),
+        )
+        .await
+        .map(|r| r.map(|_| ())),
+        PeerKind::Chat => tokio::time::timeout(
+            Duration::from_secs(20),
+            client.invoke(&tl::functions::messages::DeleteChatUser {
+                revoke_history: false,
+                chat_id: peer_ref.into(),
+                user_id: tl::enums::InputUser::UserSelf,
+            }),
+        )
+        .await
+        .map(|r| r.map(|_| ())),
+        _ => return ("跳过".into(), "不是群组或频道".into()),
+    };
+
+    match res {
+        Ok(Ok(())) => ("成功".into(), "Telegram 已确认退出群组".into()),
+        Ok(Err(e)) => ("失败".into(), safe_invocation_error(&e)),
+        Err(_) => (
+            "结果未知".into(),
+            "请求超时或连接中断，请核实群组状态；未自动重试".into(),
+        ),
+    }
+}
+
+#[allow(dead_code)]
+pub fn peer_ref_from_parts(id: i64, access_hash: Option<i64>) -> Option<PeerRef> {
+    let pid = PeerId::from_bot_api_dialog_id(id)?;
+    let auth = access_hash
+        .map(PeerAuth::from_hash)
+        .unwrap_or_else(PeerAuth::default);
+    Some(PeerRef { id: pid, auth })
+}

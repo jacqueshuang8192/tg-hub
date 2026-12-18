@@ -1,0 +1,47 @@
+services:
+  tg-panel:
+    # 默认直接拉取 GitHub Actions 自动构建的 GHCR 镜像；如需本地源码编译请执行 docker compose up -d --build
+    image: "${TG_PANEL_IMAGE:-ghcr.io/jacqueshuang8192/tg-hub:latest}"
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tg-panel-rs
+    restart: unless-stopped
+    # 预留 20 秒优雅停机窗口（匹配服务端 10 秒任务收尾 + SSE 即时断开 + SQLite WAL 落盘），防止默认 10 秒即被 SIGKILL
+    stop_grace_period: 20s
+    ports:
+      # 默认仅绑定本机回环 127.0.0.1，配合 1Panel OpenResty / Nginx 反向代理更安全；
+      # 如需无反代直接通过公网 IP:8080 访问，请在 .env 中设置 BIND_HOST=0.0.0.0
+      - "${BIND_HOST:-127.0.0.1}:${PORT:-8080}:8080"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8080"
+      DATA_DIR: "/data"
+      TZ: "${TZ:-Asia/Shanghai}"
+      ADMIN_USERNAME: "${ADMIN_USERNAME:-admin}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-change_me_strong_password}"
+      # Optional: MySQL / MariaDB connection string (leave empty to use embedded SQLite under /data)
+      # Example: mysql://tgpanel:secret@127.0.0.1:3306/tg_panel
+      DATABASE_URL: "${DATABASE_URL:-}"
+      MYSQL_HOST: "${MYSQL_HOST:-}"
+      MYSQL_PORT: "${MYSQL_PORT:-3306}"
+      MYSQL_USER: "${MYSQL_USER:-}"
+      MYSQL_PASSWORD: "${MYSQL_PASSWORD:-}"
+      MYSQL_DATABASE: "${MYSQL_DATABASE:-}"
+      # Optional: set fixed JWT signing secret (auto-generated in /data/.jwt_secret if omitted)
+      JWT_SECRET: "${JWT_SECRET:-}"
+      SESSION_TTL_HOURS: "${SESSION_TTL_HOURS:-168}"
+      COOKIE_SECURE: "${COOKIE_SECURE:-false}"
+      TRUST_PROXY: "${TRUST_PROXY:-false}"
+      UPLOAD_LIMIT_MB: "${UPLOAD_LIMIT_MB:-50}"
+      RUST_LOG: "${RUST_LOG:-tg_panel_rs=info,tower_http=info}"
+    volumes:
+      - ./data:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # 限制单容器标准输出日志体积，防止 7×24 长期挂机占满宿主机磁盘
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "3"

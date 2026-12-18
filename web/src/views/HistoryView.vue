@@ -1,0 +1,1132 @@
+<script setup lang="ts">
+/**
+ * 账号对话与历史消息实时控制台视图。
+ *
+ * 支持：五分类对话筛选、6 秒增量轮询（600 条内存上限 + 切对话防串线保护）、
+ * 777000 官方验证码提取、按 @用户名发起新私聊、图片/视频/语音流式预览、
+ * 剪贴板粘贴/拖拽发图发文件、引用回复、撤回自己消息及 TXT/JSON 历史导出。
+ */
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import {
+  Bookmark,
+  ChevronUp,
+  Copy,
+  CornerUpLeft,
+  Download,
+  FileText,
+  Filter,
+  KeyRound,
+  MessageSquare,
+  Radio,
+  RefreshCw,
+  Search,
+  Shield,
+  Trash2,
+  ZoomIn,
+} from 'lucide-vue-next'
+import { accountLabel, api, type ChatMessageItem, type DialogSummary, type UnifiedInboxItem } from '../api/client'
+import ChatComposer from '../components/history/ChatComposer.vue'
+import DialogListSidebar from '../components/history/DialogListSidebar.vue'
+import MediaLightbox, { type LightboxPayload } from '../components/history/MediaLightbox.vue'
+import { askConfirm, store, toast } from '../stores/app'
+import {
+  avatarTone,
+  dialogAvatarClass,
+  dialogTypeLabel,
+  extractOtpCode as extractOtpFromMsg,
+  formatDayDivider,
+  initialsOf,
+  msgClock,
+} from '../utils/chatFormat'
+
+type TimePreset = 'all' | '24h' | '7d' | '30d' | 'custom'
+
+const initialOpenInbox = store.historyOpenInbox
+if (initialOpenInbox) {
+  store.historyOpenInbox = false
+}
+const sidebarMode = ref<'single' | 'inbox'>(initialOpenInbox ? 'inbox' : 'single')
+const inboxTriggerSeq = ref(0)
+let loadedDialogsAccountId = ''
+
+const selectedAccountId = ref('')
+const dialogs = ref<DialogSummary[]>([])
+const dialogCounts = ref({ all: 0, private: 0, group: 0, channel: 0, bot: 0 })
+const loadingDialogs = ref(false)
+const dialogError = ref('')
+
+const activeDialog = ref<DialogSummary | null>(null)
+const messages = ref<ChatMessageItem[]>([])
+const oldestId = ref<number | null>(null)
+const hasMore = ref(false)
+const loadingMessages = ref(false)
+const loadingOlder = ref(false)
+const messageError = ref('')
+
+// 可折叠搜索与时间区间筛选
+const showFilterBar = ref(false)
+const msgQuery = ref('')
+const timePreset = ref<TimePreset>('all')
+const customFrom = ref('')
+const customTo = ref('')
+
+// 媒体加载状态与全屏灯箱
+const imageLoaded = ref<Record<number, boolean>>({})
+const imageError = ref<Record<number, boolean>>({})
+const imageRetry = ref<Record<number, number>>({})
+const lightbox = ref<LightboxPayload | null>(null)
+
+// 引用回复目标与消息滚动容器
+const replyTarget = ref<ChatMessageItem | null>(null)
+const scrollBox = ref<HTMLElement | null>(null)
+
+// 实时增量轮询（600 条内存上限）与引用跳转高亮
+const MAX_LIVE_MESSAGES = 600
+const livePoll = ref(true)
+let pollTimer: ReturnType<typeof setInterval> | null = null
+let pollingInFlight = false
+let dialogsLoadSeq = 0
+let messagesLoadSeq = 0
+const highlightedMsgId = ref<number | null>(null)
+
+function extractOtpCode(m: ChatMessageItem): string | null {
+  return extractOtpFromMsg(m, activeDialog.value)
+}
+
+function jumpToMessage(msgId: number) {
+  const el = document.getElementById(`chat-msg-${msgId}`)
+  if (!el) {
+    toast('原消息不在当前已加载范围内，可点击上方“加载更早的历史消息”', 'info')
+    return
+  }
+  el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  highlightedMsgId.value = msgId
+  setTimeout(() => {
+    if (highlightedMsgId.value === msgId) highlightedMsgId.value = null
+  }, 1800)
+}
+
+async function onDialogResolved(found: DialogSummary) {
+  const existsIdx = dialogs.value.findIndex((d) => d.dialog_id === found.dialog_id)
+  if (existsIdx >= 0) {
+    await openDialog(dialogs.value[existsIdx])
+  } else {
+    dialogs.value.unshift(found)
+    dialogCounts.value.all += 1
+    await openDialog(found)
+  }
+}
+
+async function deleteOwnMessage(m: ChatMessageItem) {
+  if (!selectedAccountId.value || !activeDialog.value) return
+  const ok = await askConfirm({
+    title: '撤回 / 删除此消息',
+    message: `确定从 Telegram 删除消息 #${m.id}？删除后无法恢复。`,
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    await api.deleteAccountMessage(
+      selectedAccountId.value,
+      m.id,
+      activeDialog.value.dialog_id,
+      activeDialog.value.access_hash,
+    )
+    messages.value = messages.value.filter((x) => x.id !== m.id)
+    toast('消息已删除', 'success')
+  } catch (e: any) {
+    toast(e.message || '删除消息失败', 'error')
+  }
+}
+
+async function pollNewMessages() {
+  if (
+    !livePoll.value ||
+    pollingInFlight ||
+    loadingMessages.value ||
+    !selectedAccountId.value ||
+    !activeDialog.value ||
+    hasActiveMsgFilter.value ||
+    document.hidden
+  ) {
+    return
+  }
+  const pollAccountId = selectedAccountId.value
+  const pollDialogId = activeDialog.value.dialog_id
+  const maxId = messages.value.length > 0 ? messages.value[messages.value.length - 1].id : 0
+  if (maxId <= 0) return
+  pollingInFlight = true
+  try {
+    const page = await api.listAccountMessages(pollAccountId, {
+      dialog_id: pollDialogId,
+      access_hash: activeDialog.value.access_hash,
+      limit: 30,
+      min_id: maxId,
+    })
+    if (
+      selectedAccountId.value !== pollAccountId ||
+      activeDialog.value?.dialog_id !== pollDialogId
+    ) {
+      return
+    }
+    if (page.messages.length > 0) {
+      const existing = new Set(messages.value.map((m) => m.id))
+      const fresh = page.messages.filter((m) => !existing.has(m.id))
+      if (fresh.length > 0) {
+        const wasNearBottom =
+          !scrollBox.value ||
+          scrollBox.value.scrollHeight - scrollBox.value.scrollTop - scrollBox.value.clientHeight < 140
+        messages.value.push(...fresh)
+        if (!hasActiveMsgFilter.value && messages.value.length > MAX_LIVE_MESSAGES) {
+          messages.value = messages.value.slice(-MAX_LIVE_MESSAGES)
+          oldestId.value = messages.value[0]?.id ?? oldestId.value
+          hasMore.value = true
+        }
+        const latest = fresh[fresh.length - 1]
+        activeDialog.value.last_message_text = latest.text
+          ? latest.text.slice(0, 120)
+          : latest.media_label || ''
+        activeDialog.value.last_message_time = latest.date
+        activeDialog.value.last_message_ts = latest.date_ts
+        if (wasNearBottom) {
+          await scrollToBottom()
+        }
+        api
+          .markDialogRead(
+            pollAccountId,
+            pollDialogId,
+            activeDialog.value.access_hash,
+          )
+          .catch(() => {})
+      }
+    }
+  } catch {
+    // quiet background poll
+  } finally {
+    pollingInFlight = false
+  }
+}
+
+const hasActiveMsgFilter = computed(() => Boolean(msgQuery.value.trim()) || timePreset.value !== 'all')
+
+interface GroupedMessage {
+  msg: ChatMessageItem
+  dateDivider: string | null
+  showSender: boolean
+  isFirstInGroup: boolean
+}
+
+const groupedMessages = computed<GroupedMessage[]>(() => {
+  const out: GroupedMessage[] = []
+  let prevDay = ''
+  let prevSenderKey = ''
+
+  for (const m of messages.value) {
+    const day = m.date.slice(0, 10)
+    const dateDivider = day !== prevDay ? formatDayDivider(day) : null
+    const senderKey = m.outgoing ? '__me__' : `${m.sender_id ?? m.sender_name}`
+    const isFirstInGroup = Boolean(dateDivider) || senderKey !== prevSenderKey
+    const showSender = !m.outgoing && isFirstInGroup
+
+    out.push({ msg: m, dateDivider, showSender, isFirstInGroup })
+    prevDay = day
+    prevSenderKey = senderKey
+  }
+  return out
+})
+
+function resolveTimeBounds(): { date_from: number | null; date_to: number | null } {
+  const nowSec = Math.floor(Date.now() / 1000)
+  if (timePreset.value === '24h') return { date_from: nowSec - 86400, date_to: null }
+  if (timePreset.value === '7d') return { date_from: nowSec - 7 * 86400, date_to: null }
+  if (timePreset.value === '30d') return { date_from: nowSec - 30 * 86400, date_to: null }
+  if (timePreset.value === 'custom') {
+    const f = customFrom.value ? Math.floor(new Date(customFrom.value).getTime() / 1000) : null
+    const t = customTo.value ? Math.floor(new Date(customTo.value).getTime() / 1000) : null
+    return {
+      date_from: f && Number.isFinite(f) ? f : null,
+      date_to: t && Number.isFinite(t) ? t : null,
+    }
+  }
+  return { date_from: null, date_to: null }
+}
+
+function mediaUrl(m: ChatMessageItem, download = false): string {
+  if (!selectedAccountId.value || !activeDialog.value) return ''
+  const base = api.buildMessageMediaUrl(
+    selectedAccountId.value,
+    m.id,
+    activeDialog.value.dialog_id,
+    activeDialog.value.access_hash,
+    download,
+  )
+  const retry = imageRetry.value[m.id] || 0
+  return retry > 0 ? `${base}&r=${retry}` : base
+}
+
+function openLightbox(m: ChatMessageItem) {
+  lightbox.value = {
+    url: mediaUrl(m, false),
+    downloadUrl: mediaUrl(m, true),
+    title: m.media_filename || `photo_${m.id}.jpg`,
+    caption: m.text || '',
+    time: `${m.outgoing ? '我' : m.sender_name} · ${m.date}`,
+  }
+}
+
+function retryImage(msgId: number) {
+  imageError.value[msgId] = false
+  imageLoaded.value[msgId] = false
+  imageRetry.value[msgId] = (imageRetry.value[msgId] || 0) + 1
+}
+
+async function copyText(text: string) {
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    toast('已复制到剪贴板', 'info')
+  } catch {
+    toast('复制失败，请手动选中复制', 'error')
+  }
+}
+
+async function scrollToBottom() {
+  await nextTick()
+  if (scrollBox.value) {
+    scrollBox.value.scrollTop = scrollBox.value.scrollHeight
+  }
+}
+
+async function loadDialogs(reconnect = false) {
+  if (!selectedAccountId.value) return
+  const reqAccId = selectedAccountId.value
+  // 递增会话列表请求序号，防止切号或连点刷新时过期请求覆写加载态或误报旧账号错误
+  const reqSeq = ++dialogsLoadSeq
+  loadingDialogs.value = true
+  dialogError.value = ''
+  try {
+    const res = await api.listAccountDialogs(reqAccId, { limit: 300, reconnect })
+    if (reqSeq !== dialogsLoadSeq || selectedAccountId.value !== reqAccId) return
+    dialogs.value = res.dialogs
+    dialogCounts.value = res.counts
+    loadedDialogsAccountId = reqAccId
+    if (activeDialog.value) {
+      const updated = res.dialogs.find((d) => d.dialog_id === activeDialog.value?.dialog_id)
+      if (updated) activeDialog.value = updated
+    }
+  } catch (e: any) {
+    if (reqSeq !== dialogsLoadSeq || selectedAccountId.value !== reqAccId) return
+    dialogError.value = e.message || '读取对话列表失败'
+    toast(dialogError.value, 'error')
+  } finally {
+    if (reqSeq === dialogsLoadSeq) {
+      loadingDialogs.value = false
+    }
+  }
+}
+
+async function openDialog(d: DialogSummary) {
+  const targetAccountId = selectedAccountId.value
+  activeDialog.value = d
+  replyTarget.value = null
+  imageLoaded.value = {}
+  imageError.value = {}
+  await loadMessages(true)
+  // 若加载期间用户已快速切换其他对话或账号，不再误将前一个会话标记为已读
+  if (
+    d.unread_count > 0 &&
+    targetAccountId &&
+    selectedAccountId.value === targetAccountId &&
+    activeDialog.value?.dialog_id === d.dialog_id
+  ) {
+    d.unread_count = 0
+    api.markDialogRead(targetAccountId, d.dialog_id, d.access_hash).catch(() => {})
+  }
+}
+
+async function loadMessages(reset = true) {
+  if (!selectedAccountId.value || !activeDialog.value) return
+  if (reset) {
+    loadingMessages.value = true
+    messageError.value = ''
+  } else {
+    if (!hasMore.value || !oldestId.value || loadingOlder.value) return
+    loadingOlder.value = true
+  }
+
+  const reqSeq = ++messagesLoadSeq
+  const reqAccountId = selectedAccountId.value
+  const reqDialogId = activeDialog.value.dialog_id
+  const prevHeight = scrollBox.value?.scrollHeight ?? 0
+  const { date_from, date_to } = resolveTimeBounds()
+
+  try {
+    const page = await api.listAccountMessages(reqAccountId, {
+      dialog_id: reqDialogId,
+      access_hash: activeDialog.value.access_hash,
+      limit: 50,
+      offset_id: reset ? 0 : (oldestId.value ?? 0),
+      q: msgQuery.value,
+      date_from,
+      date_to,
+    })
+
+    if (
+      reqSeq !== messagesLoadSeq ||
+      selectedAccountId.value !== reqAccountId ||
+      activeDialog.value?.dialog_id !== reqDialogId
+    ) {
+      return
+    }
+
+    if (reset) {
+      messages.value = page.messages
+      oldestId.value = page.oldest_id
+      hasMore.value = page.has_more
+      await scrollToBottom()
+    } else {
+      const existingIds = new Set(messages.value.map((m) => m.id))
+      const older = page.messages.filter((m) => !existingIds.has(m.id))
+      messages.value = [...older, ...messages.value]
+      oldestId.value = page.oldest_id ?? oldestId.value
+      hasMore.value = page.has_more
+      await nextTick()
+      if (scrollBox.value) {
+        scrollBox.value.scrollTop = scrollBox.value.scrollHeight - prevHeight
+      }
+    }
+  } catch (e: any) {
+    if (reqSeq !== messagesLoadSeq) return
+    messageError.value = e.message || '读取历史消息失败'
+    toast(messageError.value, 'error')
+  } finally {
+    if (reqSeq === messagesLoadSeq) {
+      loadingMessages.value = false
+      loadingOlder.value = false
+    }
+  }
+}
+
+function resetMessageFilters() {
+  msgQuery.value = ''
+  timePreset.value = 'all'
+  customFrom.value = ''
+  customTo.value = ''
+  loadMessages(true)
+}
+
+function exportCurrent(format: 'txt' | 'json') {
+  if (!selectedAccountId.value || !activeDialog.value) return
+  const { date_from, date_to } = resolveTimeBounds()
+  const url = api.buildExportMessagesUrl(selectedAccountId.value, {
+    dialog_id: activeDialog.value.dialog_id,
+    access_hash: activeDialog.value.access_hash,
+    format,
+    limit: 1000,
+    q: msgQuery.value,
+    date_from,
+    date_to,
+    title: activeDialog.value.title,
+  })
+  window.open(url, '_blank', 'noopener,noreferrer')
+}
+
+/** 处理底部回复输入栏发送成功事件：追加消息气泡、更新对话预览并滚动到底部。 */
+async function onComposerSent(payload: { message: ChatMessageItem; previewText: string }) {
+  messages.value.push(payload.message)
+  if (activeDialog.value) {
+    activeDialog.value.last_message_text = payload.previewText
+    activeDialog.value.last_message_time = payload.message.date
+    activeDialog.value.last_message_ts = payload.message.date_ts
+  }
+  await scrollToBottom()
+}
+
+function findMessageSnippet(id: number): string {
+  const found = messages.value.find((m) => m.id === id)
+  if (!found) return `消息 #${id}`
+  const body = found.text || found.media_label || ''
+  return `${found.outgoing ? '我' : found.sender_name}: ${body.slice(0, 50)}`
+}
+
+function onGlobalKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && lightbox.value) {
+    lightbox.value = null
+  }
+}
+
+let suppressNextAccountReset = false
+const activeAccountLabel = computed(() => {
+  const acc = store.accounts.find((a) => a.id === selectedAccountId.value)
+  return acc ? accountLabel(acc) : ''
+})
+
+/** 从「全号聚合收件箱」点击某条对话：无缝切换至归属账号并在右侧打开该对话准备回复。 */
+async function openInboxItem(item: UnifiedInboxItem) {
+  const summary: DialogSummary = {
+    dialog_id: item.dialog_id,
+    access_hash: item.access_hash,
+    dialog_type: item.dialog_type,
+    peer_kind: item.peer_kind,
+    title: item.title,
+    username: item.username,
+    phone: '',
+    is_bot: item.dialog_type === 'bot',
+    is_official: item.is_official,
+    is_self: false,
+    unread_count: item.unread_count,
+    pinned: false,
+    archived: false,
+    can_send: item.can_send,
+    last_message_id: item.last_message_id,
+    last_message_text: item.last_message_text,
+    last_message_time: item.last_message_time,
+    last_message_ts: item.last_message_ts,
+  }
+  if (selectedAccountId.value !== item.account_id) {
+    suppressNextAccountReset = true
+    selectedAccountId.value = item.account_id
+    store.historyAccountId = item.account_id
+  }
+  item.unread_count = 0
+  await openDialog(summary)
+}
+
+watch(selectedAccountId, (nextId) => {
+  if (suppressNextAccountReset) {
+    suppressNextAccountReset = false
+    if (nextId) {
+      store.historyAccountId = nextId
+      // 聚合收件箱模式下不抢发 300 条单号对话拉取，切回单号会话时再按需加载
+      if (sidebarMode.value === 'single') {
+        loadDialogs(false)
+      }
+    }
+    return
+  }
+  dialogs.value = []
+  dialogCounts.value = { all: 0, private: 0, group: 0, channel: 0, bot: 0 }
+  loadedDialogsAccountId = ''
+  activeDialog.value = null
+  messages.value = []
+  oldestId.value = null
+  hasMore.value = false
+  dialogError.value = ''
+  messageError.value = ''
+  replyTarget.value = null
+  if (nextId) {
+    store.historyAccountId = nextId
+    if (sidebarMode.value === 'single') {
+      loadDialogs(false)
+    }
+  }
+})
+
+/** 当侧边栏由「聚合收件箱」切回「单号会话」时，按需懒加载当前选中账号的完整对话列表。 */
+watch(sidebarMode, (mode) => {
+  if (mode !== 'single') return
+  if (!selectedAccountId.value && store.accounts.length > 0) {
+    const preferred =
+      store.historyAccountId && store.accounts.some((a) => a.id === store.historyAccountId)
+        ? store.historyAccountId
+        : (store.accounts.find((a) => a.status === '可用') || store.accounts[0]).id
+    selectedAccountId.value = preferred
+    return
+  }
+  if (selectedAccountId.value && loadedDialogsAccountId !== selectedAccountId.value && !loadingDialogs.value) {
+    loadDialogs(false)
+  }
+})
+
+/** 监听来自 ⌘K 命令面板或账号列表跳转的外部账号切换指令（停留在聊天页时也能立即切号）。 */
+watch(
+  () => store.historyAccountId,
+  (nextId) => {
+    if (!nextId) {
+      if (selectedAccountId.value && !store.accounts.some((a) => a.id === selectedAccountId.value)) {
+        selectedAccountId.value = ''
+      }
+      return
+    }
+    if (nextId !== selectedAccountId.value && store.accounts.some((a) => a.id === nextId)) {
+      if (sidebarMode.value !== 'single') {
+        sidebarMode.value = 'single'
+      }
+      selectedAccountId.value = nextId
+    }
+  },
+)
+
+/** 监听来自 ⌘K 命令面板的直达聚合收件箱指令（已在收件箱页停留时立即刷新一次）。 */
+watch(
+  () => store.historyOpenInbox,
+  (flag) => {
+    if (!flag) return
+    store.historyOpenInbox = false
+    if (sidebarMode.value === 'inbox') {
+      inboxTriggerSeq.value += 1
+    } else {
+      sidebarMode.value = 'inbox'
+    }
+  },
+)
+
+watch(timePreset, (val) => {
+  if (val !== 'custom' && activeDialog.value) {
+    loadMessages(true)
+  }
+})
+
+onMounted(() => {
+  window.addEventListener('keydown', onGlobalKeydown)
+  pollTimer = setInterval(pollNewMessages, 6000)
+  // 仅在「单号会话」模式下初始化选中账号并拉取对话；若经由 ⌘K 直达聚合收件箱则跳过多余的单号 RPC
+  if (sidebarMode.value === 'single') {
+    if (store.historyAccountId && store.accounts.some((a) => a.id === store.historyAccountId)) {
+      selectedAccountId.value = store.historyAccountId
+    } else if (store.accounts.length > 0) {
+      const valid = store.accounts.find((a) => a.status === '可用')
+      selectedAccountId.value = (valid || store.accounts[0]).id
+    }
+  }
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onGlobalKeydown)
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+})
+</script>
+
+<template>
+  <div
+    class="grid min-h-[580px] grid-cols-1 gap-2 lg:grid-cols-12"
+    :class="
+      store.isDefaultPassword && !store.defaultPasswordBannerDismissed
+        ? 'lg:h-[calc(100dvh-132px)]'
+        : 'lg:h-[calc(100dvh-80px)]'
+    "
+  >
+    <!-- 左侧对话列表侧边栏（含单号会话 & 全号聚合收件箱） -->
+    <DialogListSidebar
+      v-model:selected-account-id="selectedAccountId"
+      v-model:sidebar-mode="sidebarMode"
+      :inbox-trigger-seq="inboxTriggerSeq"
+      :dialogs="dialogs"
+      :dialog-counts="dialogCounts"
+      :active-dialog-id="activeDialog?.dialog_id ?? null"
+      :loading="loadingDialogs"
+      :error="dialogError"
+      @refresh="loadDialogs(true)"
+      @select-dialog="openDialog"
+      @select-inbox-item="openInboxItem"
+      @dialog-resolved="onDialogResolved"
+    />
+
+    <!-- Right Column: Recessed Chat Window + Inline Images + Collapsible Search + Composer -->
+    <section class="card flex min-h-[540px] flex-col overflow-hidden lg:col-span-8 lg:h-full">
+      <!-- Clean Empty State -->
+      <div
+        v-if="!activeDialog"
+        class="flex flex-1 flex-col items-center justify-center bg-[var(--chat-canvas)] p-8 text-center"
+      >
+        <div class="flex h-12 w-12 items-center justify-center rounded-[6px] bg-[var(--surface)] text-[var(--ink)]">
+          <MessageSquare class="h-5 w-5" />
+        </div>
+        <h3 class="mt-4 text-[15px] font-semibold text-[var(--ink)]">选择一个对话开始阅读与回复</h3>
+        <p class="mt-1.5 max-w-md text-xs leading-relaxed text-[var(--muted)]">
+          支持按「私聊 / 群聊 / 频道 / 官方 777000」快速筛选，直接预览聊天图片与贴纸、点击查看大图、下载附件、按关键词和时间检索，以及在线发文字和图片。
+        </p>
+      </div>
+
+      <template v-else>
+        <!-- Crisp Compact Conversation Header -->
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-4 py-3">
+          <div class="flex min-w-0 items-center gap-3">
+            <div
+              class="flex h-9 w-9 shrink-0 items-center justify-center rounded-[6px] text-[12px] font-bold"
+              :class="dialogAvatarClass(activeDialog)"
+            >
+              <Shield v-if="activeDialog.is_official" class="h-4 w-4" />
+              <Bookmark v-else-if="activeDialog.is_self" class="h-4 w-4" />
+              <span v-else>{{ initialsOf(activeDialog.title) }}</span>
+            </div>
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-2">
+                <h3 class="truncate text-[14.5px] font-bold tracking-[-0.015em] text-[var(--ink)]">
+                  {{ activeDialog.title }}
+                </h3>
+                <span class="badge badge-gray">{{ dialogTypeLabel(activeDialog) }}</span>
+                <span v-if="activeAccountLabel" class="badge badge-blue mono">
+                  回信账号: {{ activeAccountLabel }}
+                </span>
+              </div>
+              <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--muted)]">
+                <span v-if="activeDialog.username" class="mono">@{{ activeDialog.username }} ·</span>
+                <span class="mono">ID {{ activeDialog.dialog_id }}</span>
+                <span v-if="activeDialog.phone" class="mono">· {{ activeDialog.phone }}</span>
+                <span class="tabular-nums">· {{ messages.length }} 条消息</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="flex shrink-0 items-center gap-1.5">
+            <button
+              class="btn btn-xs"
+              :class="livePoll ? '!bg-[#dcf2e7] !text-[#0a6b48] dark:!bg-emerald-500/20 dark:!text-emerald-200' : ''"
+              title="开启后每 6 秒自动增量拉取新消息"
+              @click="livePoll = !livePoll"
+            >
+              <Radio class="h-3 w-3" :class="{ 'animate-pulse': livePoll }" />
+              {{ livePoll ? '实时' : '手动' }}
+            </button>
+            <button
+              class="btn btn-xs"
+              :class="
+                showFilterBar || hasActiveMsgFilter
+                  ? '!bg-[var(--accent)] !text-white'
+                  : ''
+              "
+              @click="showFilterBar = !showFilterBar"
+            >
+              <Filter class="h-3 w-3" />
+              搜索 / 筛选
+            </button>
+            <button class="btn btn-xs" :disabled="loadingMessages" title="刷新消息" @click="loadMessages(true)">
+              <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': loadingMessages }" />
+              刷新
+            </button>
+            <button class="btn btn-xs" title="导出 TXT 聊天记录" @click="exportCurrent('txt')">
+              <Download class="h-3 w-3" />
+              TXT
+            </button>
+            <button class="btn btn-xs" title="导出 JSON 聊天记录" @click="exportCurrent('json')">
+              <Download class="h-3 w-3" />
+              JSON
+            </button>
+          </div>
+        </div>
+
+        <!-- Collapsible Search & Time Range Filter Drawer -->
+        <div
+          v-if="showFilterBar || hasActiveMsgFilter"
+          class="space-y-2 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-4 py-2.5"
+        >
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="relative min-w-[200px] flex-1">
+              <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+              <input
+                v-model="msgQuery"
+                class="input !bg-[var(--surface)] !py-1.5 !pl-8 !text-xs"
+                placeholder="搜索该对话服务端历史关键词（回车查询）…"
+                @keyup.enter="loadMessages(true)"
+              />
+            </div>
+            <div class="flex items-center gap-1 rounded-[6px] bg-[var(--surface)] p-0.5">
+              <button
+                v-for="opt in [
+                  { k: 'all', l: '全部' },
+                  { k: '24h', l: '24小时' },
+                  { k: '7d', l: '7天' },
+                  { k: '30d', l: '30天' },
+                  { k: 'custom', l: '自定义' },
+                ]"
+                :key="opt.k"
+                type="button"
+                class="cursor-pointer rounded-[4px] px-2 py-1 text-[11.5px] font-medium transition-colors"
+                :class="
+                  timePreset === opt.k
+                    ? 'bg-[var(--ink-field)] text-[var(--ink-field-text)]'
+                    : 'text-[var(--muted)] hover:text-[var(--ink)]'
+                "
+                @click="timePreset = opt.k as TimePreset"
+              >
+                {{ opt.l }}
+              </button>
+            </div>
+            <button class="btn btn-primary btn-xs" :disabled="loadingMessages" @click="loadMessages(true)">
+              查询
+            </button>
+            <button v-if="hasActiveMsgFilter" class="btn btn-ghost btn-xs" @click="resetMessageFilters">
+              重置
+            </button>
+          </div>
+
+          <div v-if="timePreset === 'custom'" class="flex flex-wrap items-center gap-2 text-xs">
+            <span class="text-[var(--muted)]">时间范围</span>
+            <input v-model="customFrom" type="datetime-local" class="input !w-auto !bg-[var(--surface)] !py-1 !text-xs" />
+            <span class="text-[var(--muted)]">至</span>
+            <input v-model="customTo" type="datetime-local" class="input !w-auto !bg-[var(--surface)] !py-1 !text-xs" />
+            <button class="btn btn-primary btn-xs" @click="loadMessages(true)">应用范围</button>
+          </div>
+        </div>
+
+        <!-- Recessed Chat Canvas with Date Dividers, Grouped Avatars & Real Images -->
+        <div ref="scrollBox" class="flex-1 overflow-y-auto bg-[var(--chat-canvas)] px-4 py-4 sm:px-6">
+          <div v-if="hasMore" class="mb-4 flex justify-center">
+            <button
+              class="btn btn-xs !bg-[var(--surface)]"
+              :disabled="loadingOlder"
+              @click="loadMessages(false)"
+            >
+              <ChevronUp class="h-3.5 w-3.5" />
+              {{ loadingOlder ? '加载更早消息中…' : '加载更早的历史消息' }}
+            </button>
+          </div>
+
+          <div v-if="loadingMessages" class="space-y-3 py-4">
+            <div class="flex items-end gap-2.5">
+              <div class="h-7 w-7 animate-pulse rounded-[6px] bg-[var(--surface)]"></div>
+              <div class="h-16 w-64 animate-pulse rounded-[6px] bg-[var(--surface)]"></div>
+            </div>
+            <div class="flex justify-end">
+              <div class="h-14 w-56 animate-pulse rounded-[6px] bg-[var(--surface)]"></div>
+            </div>
+            <div class="flex items-end gap-2.5">
+              <div class="h-7 w-7 animate-pulse rounded-[6px] bg-[var(--surface)]"></div>
+              <div class="h-28 w-72 animate-pulse rounded-[6px] bg-[var(--surface)]"></div>
+            </div>
+          </div>
+
+          <div
+            v-else-if="messageError"
+            class="mx-auto max-w-md rounded-[6px] bg-[#fae2e4] p-4 text-center text-xs text-[#b4222f] dark:bg-rose-500/15 dark:text-rose-200"
+          >
+            {{ messageError }}
+          </div>
+
+          <div v-else-if="messages.length === 0" class="py-16 text-center text-xs text-[var(--muted)]">
+            当前筛选条件下没有消息记录
+          </div>
+
+          <div v-else class="mx-auto max-w-4xl">
+            <template v-for="entry in groupedMessages" :key="entry.msg.id">
+              <!-- Centered Date Divider -->
+              <div v-if="entry.dateDivider" class="my-4 flex justify-center">
+                <span class="rounded-[4px] bg-[var(--surface)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--muted)]">
+                  {{ entry.dateDivider }}
+                </span>
+              </div>
+
+              <!-- Message Row -->
+              <div
+                :id="`chat-msg-${entry.msg.id}`"
+                class="group flex items-end gap-2 rounded-[6px] transition-all"
+                :class="[
+                  entry.msg.outgoing ? 'justify-end' : 'justify-start',
+                  entry.isFirstInGroup ? 'mt-3' : 'mt-1',
+                  highlightedMsgId === entry.msg.id ? 'ring-2 ring-[var(--accent)] ring-offset-2 ring-offset-[var(--chat-canvas)]' : '',
+                ]"
+              >
+                <!-- Incoming Sender Monogram Avatar (only on first message in turn, spacer otherwise) -->
+                <template v-if="!entry.msg.outgoing">
+                  <div
+                    v-if="entry.showSender"
+                    class="mb-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[5px] text-[10.5px] font-bold"
+                    :class="
+                      entry.msg.sender_id === 777000
+                        ? 'bg-[#0b0c0e] text-white'
+                        : avatarTone(entry.msg.sender_id || entry.msg.id)
+                    "
+                    :title="entry.msg.sender_name"
+                  >
+                    {{ initialsOf(entry.msg.sender_name) }}
+                  </div>
+                  <div v-else class="w-7 shrink-0"></div>
+                </template>
+
+                <!-- Hover Actions (Left of outgoing bubble) -->
+                <div
+                  v-if="entry.msg.outgoing"
+                  class="mb-1 flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100"
+                >
+                  <button
+                    v-if="entry.msg.text"
+                    type="button"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]"
+                    title="复制文字"
+                    @click="copyText(entry.msg.text)"
+                  >
+                    <Copy class="h-3 w-3" />
+                  </button>
+                  <button
+                    v-if="activeDialog.can_send"
+                    type="button"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]"
+                    title="引用回复"
+                    @click="replyTarget = entry.msg"
+                  >
+                    <CornerUpLeft class="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-rose-500 hover:bg-rose-50 hover:text-rose-700"
+                    title="撤回 / 删除此消息"
+                    @click="deleteOwnMessage(entry.msg)"
+                  >
+                    <Trash2 class="h-3 w-3" />
+                  </button>
+                </div>
+
+                <!-- Message Bubble -->
+                <div
+                  class="max-w-[78%] overflow-hidden rounded-[6px]"
+                  :class="
+                    entry.msg.outgoing
+                      ? 'bg-[var(--accent)] text-white'
+                      : 'bg-[var(--chat-bubble-in)] text-[var(--ink)]'
+                  "
+                >
+                  <!-- Sender Name Line (incoming group/channel/contact header) -->
+                  <div
+                    v-if="entry.showSender"
+                    class="flex items-center gap-1.5 px-3.5 pt-2.5 text-[11.5px]"
+                  >
+                    <span class="font-semibold text-[var(--ink)]">{{ entry.msg.sender_name }}</span>
+                    <span v-if="entry.msg.sender_username" class="mono text-[11px] text-[var(--muted)]">
+                      @{{ entry.msg.sender_username }}
+                    </span>
+                  </div>
+
+                  <!-- Forwarded Header -->
+                  <div
+                    v-if="entry.msg.forwarded_from"
+                    class="px-3.5 pt-2 text-[11px] font-medium"
+                    :class="entry.msg.outgoing ? 'text-white/80' : 'text-[var(--accent)]'"
+                  >
+                    转发自 {{ entry.msg.forwarded_from }}
+                  </div>
+
+                  <!-- Quoted Reply Snippet (clickable jump-to-original) -->
+                  <button
+                    v-if="entry.msg.reply_to_id"
+                    type="button"
+                    class="mx-3 mt-2 block w-[calc(100%-24px)] cursor-pointer border-l-2 pl-2 text-left text-[11.5px] hover:opacity-80"
+                    :class="
+                      entry.msg.outgoing
+                        ? 'border-white/60 text-white/85'
+                        : 'border-[var(--accent)] text-[var(--muted)]'
+                    "
+                    title="点击定位原消息"
+                    @click="jumpToMessage(entry.msg.reply_to_id)"
+                  >
+                    {{ findMessageSnippet(entry.msg.reply_to_id) }}
+                  </button>
+
+                  <!-- REAL INLINE IMAGE / STATIC STICKER -->
+                  <div
+                    v-if="entry.msg.has_image_preview"
+                    class="p-1.5"
+                    :class="{ 'pt-2': entry.showSender || entry.msg.reply_to_id }"
+                  >
+                    <div
+                      v-if="!imageError[entry.msg.id]"
+                      class="group/img relative overflow-hidden rounded-[4px]"
+                      :class="
+                        entry.msg.media_type === 'sticker'
+                          ? 'bg-transparent'
+                          : 'min-h-[120px] min-w-[180px] bg-black/5 dark:bg-white/5'
+                      "
+                    >
+                      <div
+                        v-if="!imageLoaded[entry.msg.id]"
+                        class="flex h-40 w-60 animate-pulse items-center justify-center text-[11.5px] opacity-60"
+                      >
+                        加载图片中…
+                      </div>
+                      <img
+                        :src="mediaUrl(entry.msg)"
+                        :alt="entry.msg.media_label"
+                        loading="lazy"
+                        class="block cursor-zoom-in transition-opacity duration-200"
+                        :class="[
+                          entry.msg.media_type === 'sticker'
+                            ? 'max-h-[168px] max-w-[168px] object-contain'
+                            : 'max-h-[340px] max-w-[380px] w-full object-cover',
+                          imageLoaded[entry.msg.id] ? 'opacity-100' : 'h-0 opacity-0',
+                        ]"
+                        @load="imageLoaded[entry.msg.id] = true"
+                        @error="imageError[entry.msg.id] = true"
+                        @click="openLightbox(entry.msg)"
+                      />
+                      <button
+                        v-if="imageLoaded[entry.msg.id]"
+                        type="button"
+                        class="absolute right-2 top-2 inline-flex h-7 w-7 items-center justify-center rounded-[4px] bg-black/60 text-white opacity-0 transition group-hover/img:opacity-100"
+                        title="点击查看大图"
+                        @click="openLightbox(entry.msg)"
+                      >
+                        <ZoomIn class="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    <!-- Graceful retry fallback if media download timed out -->
+                    <div
+                      v-else
+                      class="flex items-center justify-between gap-3 rounded-[4px] px-3 py-2 text-xs"
+                      :class="entry.msg.outgoing ? 'bg-white/15 text-white' : 'bg-[var(--surface-alt)] text-[var(--muted)]'"
+                    >
+                      <span>{{ entry.msg.media_label }}（加载失败）</span>
+                      <button
+                        type="button"
+                        class="underline font-medium"
+                        @click="retryImage(entry.msg.id)"
+                      >
+                        重试
+                      </button>
+                    </div>
+                  </div>
+
+                  <!-- INLINE VIDEO PLAYER -->
+                  <div
+                    v-else-if="entry.msg.has_video_preview"
+                    class="p-1.5"
+                    :class="{ 'pt-2': entry.showSender || entry.msg.reply_to_id }"
+                  >
+                    <video
+                      :src="mediaUrl(entry.msg)"
+                      controls
+                      playsinline
+                      preload="none"
+                      class="max-h-[300px] max-w-[360px] rounded-[4px] bg-black"
+                    ></video>
+                  </div>
+
+                  <!-- INLINE AUDIO / VOICE PLAYER -->
+                  <div
+                    v-else-if="entry.msg.has_audio_preview"
+                    class="px-3 pt-2.5"
+                  >
+                    <audio
+                      :src="mediaUrl(entry.msg)"
+                      controls
+                      preload="none"
+                      class="h-9 max-w-[300px]"
+                    ></audio>
+                  </div>
+
+                  <!-- Non-image Downloadable Attachment Card (document) -->
+                  <div
+                    v-else-if="entry.msg.has_downloadable_media && entry.msg.media_label"
+                    class="px-3 pt-2.5"
+                  >
+                    <a
+                      :href="mediaUrl(entry.msg, true)"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="flex items-center justify-between gap-3 rounded-[4px] px-2.5 py-2 text-xs transition"
+                      :class="
+                        entry.msg.outgoing
+                          ? 'bg-white/15 text-white hover:bg-white/25'
+                          : 'bg-[var(--surface-alt)] text-[var(--ink)] hover:bg-[var(--surface-hover)]'
+                      "
+                    >
+                      <span class="flex min-w-0 items-center gap-2">
+                        <FileText class="h-4 w-4 shrink-0 opacity-75" />
+                        <span class="truncate font-medium">{{ entry.msg.media_label }}</span>
+                      </span>
+                      <Download class="h-3.5 w-3.5 shrink-0 opacity-80" />
+                    </a>
+                  </div>
+
+                  <!-- Other non-downloadable media tags (poll / contact / geo / webpage) -->
+                  <div
+                    v-else-if="entry.msg.media_label"
+                    class="px-3.5 pt-2"
+                  >
+                    <span
+                      class="inline-block rounded-[4px] px-2 py-0.5 text-[11.5px] font-medium"
+                      :class="
+                        entry.msg.outgoing
+                          ? 'bg-white/15 text-white'
+                          : 'bg-[var(--surface-alt)] text-[var(--ink)]'
+                      "
+                    >
+                      {{ entry.msg.media_label }}
+                    </span>
+                  </div>
+
+                  <!-- Message Body + 777000 OTP Quick-Copy + Compact Bottom-Right Timestamp -->
+                  <div class="px-3.5 pb-2 pt-1.5">
+                    <div
+                      v-if="extractOtpCode(entry.msg)"
+                      class="mb-2 flex items-center justify-between gap-2 rounded-[5px] bg-[var(--ink-field)] px-3 py-1.5 text-xs text-[var(--ink-field-text)]"
+                    >
+                      <span class="flex items-center gap-1.5 font-semibold">
+                        <KeyRound class="h-3.5 w-3.5" />
+                        验证码 <span class="mono text-[14px] tracking-widest">{{ extractOtpCode(entry.msg) }}</span>
+                      </span>
+                      <button
+                        type="button"
+                        class="rounded-[4px] bg-white/15 px-2 py-0.5 text-[11px] font-medium hover:bg-white/25"
+                        @click="copyText(extractOtpCode(entry.msg)!)"
+                      >
+                        一键复制
+                      </button>
+                    </div>
+                    <div
+                      v-if="entry.msg.text"
+                      class="whitespace-pre-wrap break-words text-[13.5px] leading-[1.55] select-text"
+                    >
+                      {{ entry.msg.text }}
+                    </div>
+                    <div
+                      class="mt-1 flex items-center justify-end gap-2 text-[10.5px]"
+                      :class="entry.msg.outgoing ? 'text-white/75' : 'text-[var(--muted)]'"
+                    >
+                      <span v-if="entry.msg.views" class="tabular-nums">{{ entry.msg.views }} 浏览</span>
+                      <span v-if="entry.msg.edited">已编辑</span>
+                      <span class="tabular-nums" :title="`${entry.msg.date} · #${entry.msg.id}`">
+                        {{ msgClock(entry.msg.date) }}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Hover Actions (Right of incoming bubble) -->
+                <div
+                  v-if="!entry.msg.outgoing"
+                  class="mb-1 flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100"
+                >
+                  <button
+                    v-if="activeDialog.can_send"
+                    type="button"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]"
+                    title="引用回复"
+                    @click="replyTarget = entry.msg"
+                  >
+                    <CornerUpLeft class="h-3 w-3" />
+                  </button>
+                  <button
+                    v-if="entry.msg.text"
+                    type="button"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]"
+                    title="复制文字"
+                    @click="copyText(entry.msg.text)"
+                  >
+                    <Copy class="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+            </template>
+          </div>
+        </div>
+
+        <!-- 底部回复与发图/文件输入栏 -->
+        <ChatComposer
+          :account-id="selectedAccountId"
+          :dialog="activeDialog"
+          :reply-target="replyTarget"
+          @clear-reply="replyTarget = null"
+          @sent="onComposerSent"
+        />
+      </template>
+    </section>
+
+    <!-- 全屏图片灯箱预览 -->
+    <MediaLightbox :item="lightbox" @close="lightbox = null" />
+  </div>
+</template>

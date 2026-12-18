@@ -1,0 +1,395 @@
+/**
+ * 控制台全局响应式状态仓库与 SSE 实时通道管理。
+ *
+ * - 统一托管登录态、主题模式、账号/任务/日志/模板/定时计划缓存及全局确认框与 Toast 提示；
+ * - 启动时自动注册 HTTP `401` 未认证拦截器，会话失效时断开 SSE 并回到登录页；
+ * - SSE 推送高频任务变更时通过 400ms 防抖合并刷新首页统计，断线重连后自动全量校准。
+ */
+
+import { reactive } from 'vue'
+import {
+  api,
+  setUnauthorizedHandler,
+  type AccountRecord,
+  type AppSettings,
+  type AutoReplyRule,
+  type DashboardData,
+  type LogEntry,
+  type MessageTemplate,
+  type PanelUser,
+  type ScheduledJob,
+  type TargetPreset,
+  type TaskItemRecord,
+  type TaskRecord,
+  type UserRole,
+} from '../api/client'
+
+export interface ToastItem {
+  id: number
+  type: 'info' | 'success' | 'error'
+  text: string
+}
+
+export interface ConfirmOptions {
+  title: string
+  message: string
+  confirmText?: string
+  cancelText?: string
+  danger?: boolean
+}
+
+let toastSeq = 0
+let sse: EventSource | null = null
+let sseWasDisconnected = false
+let lastSseAuthProbeAt = 0
+let dashboardRefreshTimer: ReturnType<typeof setTimeout> | null = null
+let itemSubscribers = new Set<(item: TaskItemRecord) => void>()
+let confirmResolver: ((ok: boolean) => void) | null = null
+
+function loadSavedTheme(): 'light' | 'dark' {
+  try {
+    return localStorage.getItem('tg_panel_theme') === 'dark' ? 'dark' : 'light'
+  } catch {
+    return 'light'
+  }
+}
+
+export function applyTheme(theme: 'light' | 'dark') {
+  store.theme = theme
+  document.documentElement.classList.toggle('dark', theme === 'dark')
+  try {
+    localStorage.setItem('tg_panel_theme', theme)
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function toggleTheme() {
+  applyTheme(store.theme === 'dark' ? 'light' : 'dark')
+}
+
+export const store = reactive({
+  authChecked: false,
+  authenticated: false,
+  username: '' as string,
+  role: 'admin' as UserRole,
+  isDefaultPassword: false,
+  defaultPasswordBannerDismissed: false,
+  sseConnected: false,
+  theme: loadSavedTheme(),
+
+  accounts: [] as AccountRecord[],
+  tasks: [] as TaskRecord[],
+  logs: [] as LogEntry[],
+  templates: [] as MessageTemplate[],
+  presets: [] as TargetPreset[],
+  schedules: [] as ScheduledJob[],
+  autoReplyRules: [] as AutoReplyRule[],
+  panelUsers: [] as PanelUser[],
+  settings: null as AppSettings | null,
+  dashboard: null as DashboardData | null,
+  dashboardDays: 7 as 7 | 14 | 30,
+  dedup: { sent: 0, pending: 0, total: 0 },
+
+  toasts: [] as ToastItem[],
+  detailTaskId: null as string | null,
+  historyAccountId: '' as string,
+  /** 当由 ⌘K 命令面板触发「直达全号聚合收件箱」时置为 true，由收件箱侧边栏自动消费并切入聚合模式 */
+  historyOpenInbox: false as boolean,
+  /** 由「线索采集」页一键带入「指定名单私发」的草稿目标列表 */
+  directListDraftTargets: '' as string,
+  confirmDialog: null as ConfirmOptions | null,
+})
+
+// 模块加载时立即应用已保存的浅色/暗色主题，避免首屏闪烁
+if (typeof document !== 'undefined') {
+  document.documentElement.classList.toggle('dark', store.theme === 'dark')
+}
+
+/** 退出登录或会话失效时清空内存中的全部敏感业务数据与弹窗状态，防止同浏览器切换低权限子账号时残留高权限缓存。 */
+export function clearSessionState() {
+  disconnectSse()
+  store.authenticated = false
+  store.username = ''
+  store.role = 'admin'
+  store.isDefaultPassword = false
+  store.accounts = []
+  store.tasks = []
+  store.logs = []
+  store.templates = []
+  store.presets = []
+  store.schedules = []
+  store.autoReplyRules = []
+  store.panelUsers = []
+  store.settings = null
+  store.dashboard = null
+  store.dedup = { sent: 0, pending: 0, total: 0 }
+  store.detailTaskId = null
+  store.historyAccountId = ''
+  store.historyOpenInbox = false
+  store.directListDraftTargets = ''
+  if (confirmResolver) {
+    confirmResolver(false)
+    confirmResolver = null
+  }
+  store.confirmDialog = null
+}
+
+// 注册全局 401 拦截：防止并发请求失效时弹出重复提示，并立即清理弹窗、业务缓存与实时连接
+let lastUnauthorizedToastAt = 0
+setUnauthorizedHandler(() => {
+  if (!store.authenticated) return
+  clearSessionState()
+  const now = Date.now()
+  if (now - lastUnauthorizedToastAt > 3000) {
+    lastUnauthorizedToastAt = now
+    toast('登录会话已过期或已在他处改密，请重新登录', 'error')
+  }
+})
+
+export function toast(text: string, type: 'info' | 'success' | 'error' = 'info') {
+  const id = ++toastSeq
+  store.toasts.push({ id, type, text })
+  setTimeout(() => {
+    const idx = store.toasts.findIndex((t) => t.id === id)
+    if (idx !== -1) store.toasts.splice(idx, 1)
+  }, 3600)
+}
+
+export function askConfirm(opts: ConfirmOptions): Promise<boolean> {
+  if (confirmResolver) {
+    confirmResolver(false)
+    confirmResolver = null
+  }
+  store.confirmDialog = opts
+  return new Promise((resolve) => {
+    confirmResolver = resolve
+  })
+}
+
+export function resolveConfirm(ok: boolean) {
+  const fn = confirmResolver
+  confirmResolver = null
+  store.confirmDialog = null
+  if (fn) fn(ok)
+}
+
+export function onTaskItemEvent(cb: (item: TaskItemRecord) => void): () => void {
+  itemSubscribers.add(cb)
+  return () => itemSubscribers.delete(cb)
+}
+
+/** 并行拉取控制台核心业务数据，用于登录初始化、手动刷新与 SSE 断线重连校准（按角色自动容忍 403）。 */
+export async function refreshAll() {
+  const [
+    accounts,
+    tasks,
+    logs,
+    templates,
+    presets,
+    schedules,
+    autoReplyRules,
+    settings,
+    dashboard,
+    dedup,
+  ] = await Promise.all([
+    api.listAccounts().catch(() => [] as AccountRecord[]),
+    api.listTasks().catch(() => [] as TaskRecord[]),
+    api.listLogs(400).catch(() => [] as LogEntry[]),
+    api.listTemplates().catch(() => [] as MessageTemplate[]),
+    api.listPresets().catch(() => [] as TargetPreset[]),
+    api.listSchedules().catch(() => [] as ScheduledJob[]),
+    api.listAutoReplyRules().catch(() => [] as AutoReplyRule[]),
+    api.getSettings().catch(() => null as AppSettings | null),
+    api.dashboard(store.dashboardDays),
+    api.dedupStats().catch(() => ({ sent: 0, pending: 0, total: 0 })),
+  ])
+  store.accounts = accounts
+  store.tasks = tasks
+  store.logs = logs
+  store.templates = templates
+  store.presets = presets
+  store.schedules = schedules
+  store.autoReplyRules = autoReplyRules
+  if (settings) store.settings = settings
+  store.dashboard = dashboard
+  store.dedup = dedup
+  store.isDefaultPassword = dashboard.is_default_password
+  if (store.role === 'admin') {
+    api
+      .listUsers()
+      .then((u) => {
+        store.panelUsers = u
+      })
+      .catch(() => {})
+  } else {
+    store.panelUsers = []
+  }
+}
+
+export async function refreshAutoReplyRules() {
+  store.autoReplyRules = await api.listAutoReplyRules().catch(() => [] as AutoReplyRule[])
+}
+
+export async function refreshPanelUsers() {
+  if (store.role !== 'admin') {
+    store.panelUsers = []
+    return
+  }
+  store.panelUsers = await api.listUsers().catch(() => [] as PanelUser[])
+}
+
+export async function refreshPresets() {
+  store.presets = await api.listPresets()
+}
+
+export async function refreshSchedules() {
+  store.schedules = await api.listSchedules()
+}
+
+export async function refreshTemplates() {
+  store.templates = await api.listTemplates()
+}
+
+export async function refreshDashboard(days?: 7 | 14 | 30) {
+  if (days) store.dashboardDays = days
+  try {
+    const [d, dedup] = await Promise.all([
+      api.dashboard(store.dashboardDays),
+      api.dedupStats().catch(() => store.dedup),
+    ])
+    store.dashboard = d
+    store.dedup = dedup
+  } catch {
+    // ignore transient error
+  }
+}
+
+function scheduleRefreshDashboard() {
+  if (dashboardRefreshTimer) clearTimeout(dashboardRefreshTimer)
+  dashboardRefreshTimer = setTimeout(() => {
+    dashboardRefreshTimer = null
+    refreshDashboard()
+  }, 1200)
+}
+
+/** 建立服务端 SSE 事件流连接，实时同步任务进度、明细变更、账号状态与操作日志。 */
+export function connectSse() {
+  disconnectSse()
+  sseWasDisconnected = false
+  sse = new EventSource('/api/events', { withCredentials: true })
+  sse.onopen = () => {
+    const reconnected = sseWasDisconnected
+    sseWasDisconnected = false
+    store.sseConnected = true
+    if (reconnected && store.authenticated) {
+      refreshAll().catch(() => {})
+    }
+  }
+  sse.onerror = () => {
+    sseWasDisconnected = true
+    store.sseConnected = false
+    // EventSource 无法直接读取 HTTP 401 状态码；节流探测 /api/auth/me，若登录已失效则主动停连并回到登录页
+    const now = Date.now()
+    if (store.authenticated && now - lastSseAuthProbeAt > 8000) {
+      lastSseAuthProbeAt = now
+      api
+        .me()
+        .then((me) => {
+          if (!me.authenticated && store.authenticated) {
+            clearSessionState()
+            toast('登录会话已过期或已在他处改密，请重新登录', 'error')
+          }
+        })
+        .catch(() => {})
+    }
+  }
+  sse.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data)
+      if (!msg?.event) return
+      switch (msg.event) {
+        case 'task_updated': {
+          const rec: TaskRecord = msg.data
+          const idx = store.tasks.findIndex((t) => t.id === rec.id)
+          let statsChanged = true
+          if (idx >= 0) {
+            const prev = store.tasks[idx]
+            statsChanged =
+              prev.status !== rec.status ||
+              prev.processed !== rec.processed ||
+              prev.succeeded !== rec.succeeded ||
+              prev.failed !== rec.failed ||
+              prev.skipped !== rec.skipped
+            store.tasks[idx] = rec
+          } else {
+            store.tasks.unshift(rec)
+          }
+          if (statsChanged) {
+            scheduleRefreshDashboard()
+          }
+          break
+        }
+        case 'task_countdown': {
+          const { id, countdown } = msg.data as { id: string; countdown: string }
+          const target = store.tasks.find((t) => t.id === id)
+          if (target) {
+            target.countdown = countdown
+          }
+          break
+        }
+        case 'task_deleted': {
+          const id: string = msg.data.id
+          store.tasks = store.tasks.filter((t) => t.id !== id)
+          if (store.detailTaskId === id) store.detailTaskId = null
+          scheduleRefreshDashboard()
+          break
+        }
+        case 'task_item_updated': {
+          const item: TaskItemRecord = msg.data
+          itemSubscribers.forEach((cb) => cb(item))
+          break
+        }
+        case 'account_updated': {
+          const acc: AccountRecord = msg.data
+          const idx = store.accounts.findIndex((a) => a.id === acc.id)
+          if (idx >= 0) store.accounts[idx] = acc
+          else store.accounts.unshift(acc)
+          scheduleRefreshDashboard()
+          break
+        }
+        case 'account_deleted': {
+          const id: string = msg.data.id
+          store.accounts = store.accounts.filter((a) => a.id !== id)
+          // 若当前聊天窗口选中的正是被删账号，立即重置选中状态避免继续发 404 请求
+          if (store.historyAccountId === id) {
+            store.historyAccountId = ''
+          }
+          scheduleRefreshDashboard()
+          break
+        }
+        case 'log_added': {
+          const entry: LogEntry = msg.data
+          store.logs.unshift(entry)
+          if (store.logs.length > 1000) store.logs.pop()
+          break
+        }
+      }
+    } catch {
+      // ignore parse errors
+    }
+  }
+}
+
+/** 主动关闭 SSE 连接并清理待执行的统计防抖定时器。 */
+export function disconnectSse() {
+  if (dashboardRefreshTimer) {
+    clearTimeout(dashboardRefreshTimer)
+    dashboardRefreshTimer = null
+  }
+  if (sse) {
+    sse.close()
+    sse = null
+  }
+  store.sseConnected = false
+}

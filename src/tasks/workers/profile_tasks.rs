@@ -1,0 +1,225 @@
+//! 批量修改账号资料（姓名、简介、头像、用户名）后台任务执行器。
+
+use std::collections::HashSet;
+
+use rand::Rng;
+use tokio_util::sync::CancellationToken;
+
+use crate::models::TaskRecord;
+use crate::storage::now_str;
+use crate::tasks::TaskManager;
+use crate::telegram::account_ops::{apply_profile_plan, process_avatar_square_jpeg};
+use crate::telegram::limiter::sleep_with_countdown;
+use crate::telegram::parser::render_spintax;
+
+use super::{ProfileEditTaskConfig, load_account_map};
+
+// ---------- 4. Bulk Profile Edit (with Random / Pool Variety) ----------
+
+/// 从多素材候选池中按轮询或随机策略抽取一条素材。
+fn pick_pool_item<'a>(pool: &'a [String], idx: usize, randomize: bool) -> Option<&'a str> {
+    if pool.is_empty() {
+        return None;
+    }
+    let pos = if randomize {
+        rand::rng().random_range(0..pool.len())
+    } else {
+        idx % pool.len()
+    };
+    Some(pool[pos].as_str())
+}
+
+/// 执行批量资料修改任务：支持姓名/简介/头像多池随机分配、Spintax 渲染与用户名更新。
+pub(super) async fn run_profile_edit(
+    mgr: &TaskManager,
+    task: &mut TaskRecord,
+    skip_keys: &HashSet<String>,
+    cancel: &CancellationToken,
+) {
+    let cfg: ProfileEditTaskConfig = match serde_json::from_value(task.config.clone()) {
+        Ok(c) => c,
+        Err(e) => {
+            mgr.finish_worker(task, "异常结束", &format!("任务配置损坏: {e}"));
+            return;
+        }
+    };
+    let settings = mgr.storage.get_settings().unwrap_or_default();
+    let acc_map = load_account_map(mgr);
+
+    // Pre-process single avatar OR multi-avatar pool into square JPEGs
+    let mut raw_avatar_paths: Vec<String> = cfg
+        .plan
+        .avatar_paths
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if raw_avatar_paths.is_empty() {
+        if let Some(ref p) = cfg.plan.avatar_path {
+            if !p.trim().is_empty() {
+                raw_avatar_paths.push(p.trim().to_string());
+            }
+        }
+    }
+
+    let mut avatar_jpegs: Vec<Vec<u8>> = Vec::with_capacity(raw_avatar_paths.len());
+    for p in &raw_avatar_paths {
+        let safe_path = match crate::config::resolve_safe_upload_path(&mgr.uploads_dir, p) {
+            Ok(sp) => sp,
+            Err(e) => {
+                mgr.finish_worker(task, "异常结束", &e.to_string());
+                return;
+            }
+        };
+        match tokio::fs::read(&safe_path).await {
+            Ok(raw) => {
+                // 将头像居中裁剪与 JPEG 编码卸载至阻塞线程池，避免批量头像池预处理卡顿异步工作线程
+                let jpeg_res =
+                    tokio::task::spawn_blocking(move || process_avatar_square_jpeg(&raw)).await;
+                match jpeg_res {
+                    Ok(Ok(jpeg)) => avatar_jpegs.push(jpeg),
+                    Ok(Err(e)) => {
+                        mgr.finish_worker(task, "异常结束", &format!("头像处理失败: {e}"));
+                        return;
+                    }
+                    Err(e) => {
+                        mgr.finish_worker(task, "异常结束", &format!("头像处理线程异常: {e}"));
+                        return;
+                    }
+                }
+            }
+            Err(e) => {
+                mgr.finish_worker(task, "异常结束", &format!("无法读取上传的头像文件: {e}"));
+                return;
+            }
+        }
+    }
+
+    let name_pool: Vec<String> = cfg
+        .plan
+        .first_names
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let about_pool: Vec<String> = cfg
+        .plan
+        .abouts
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    task.total = cfg.account_ids.len();
+    let mut seq_counter = 0i64;
+
+    for (idx, aid) in cfg.account_ids.iter().enumerate() {
+        if cancel.is_cancelled() {
+            mgr.finish_worker(task, "已停止", "批量修改已停止，已完成的修改仍然生效");
+            return;
+        }
+        let key = format!("acc:{aid}");
+        if skip_keys.contains(&key) {
+            continue;
+        }
+        let Some(mut acc) = acc_map.get(aid).cloned() else {
+            mgr.record_item(&task.id, &key, idx as i64, aid, "资料修改", "失败", "账号已移除");
+            continue;
+        };
+        let label = acc.display_label();
+        let phone = acc.phone.clone();
+        let mut field_notes = Vec::new();
+
+        // Build per-account customized plan (supporting pool distribution + Spintax)
+        let mut per_plan = cfg.plan.clone();
+        if let Some(chosen) = pick_pool_item(&name_pool, idx, cfg.plan.randomize_order) {
+            let rendered = render_spintax(chosen);
+            if let Some((f, l)) = rendered.split_once('|') {
+                per_plan.first_name = Some(f.trim().to_string());
+                per_plan.last_name = l.trim().to_string();
+            } else {
+                per_plan.first_name = Some(rendered.trim().to_string());
+                per_plan.last_name = cfg.plan.last_name.clone();
+            }
+        } else if let Some(ref f) = cfg.plan.first_name {
+            per_plan.first_name = Some(render_spintax(f));
+            per_plan.last_name = render_spintax(&cfg.plan.last_name);
+        }
+
+        if let Some(chosen) = pick_pool_item(&about_pool, idx, cfg.plan.randomize_order) {
+            per_plan.about = Some(render_spintax(chosen));
+        } else if let Some(ref ab) = cfg.plan.about {
+            per_plan.about = Some(render_spintax(ab));
+        }
+
+        let avatar_slice: Option<&[u8]> = if avatar_jpegs.is_empty() {
+            None
+        } else {
+            let pos = if cfg.plan.randomize_order {
+                rand::rng().random_range(0..avatar_jpegs.len())
+            } else {
+                idx % avatar_jpegs.len()
+            };
+            Some(avatar_jpegs[pos].as_slice())
+        };
+
+        mgr.evict_history_account(&acc.id).await;
+        let (updated, any_failed) = apply_profile_plan(
+            &acc,
+            &per_plan,
+            avatar_slice,
+            &settings,
+            cancel,
+            |field, state, note| {
+                seq_counter += 1;
+                let fkey = format!("field:{aid}:{field}");
+                mgr.record_item(&task.id, &fkey, seq_counter, &label, field, state, note);
+                if state != "执行中" {
+                    mgr.append_log(&phone, &format!("修改{field}"), state, note);
+                    field_notes.push(format!("{field}:{state}"));
+                }
+            },
+        )
+        .await;
+
+        if let Some(u) = updated {
+            acc.name = u.name;
+            acc.username = u.username;
+            acc.about = u.about;
+            acc.status = u.status;
+            acc.updated_at = now_str();
+            let _ = mgr.storage.upsert_account(&acc);
+            mgr.emit_account(&acc);
+        }
+
+        let summary_state = if any_failed { "失败" } else { "成功" };
+        mgr.record_item(
+            &task.id,
+            &key,
+            idx as i64,
+            &label,
+            "资料汇总",
+            summary_state,
+            field_notes.join("，"),
+        );
+        mgr.recount_task_from_items(task);
+        task.summary = format!("已处理 {} / {} 个账号", idx + 1, cfg.account_ids.len());
+        mgr.save_task_snapshot(task);
+
+        if idx + 1 < cfg.account_ids.len() && cfg.interval > 0 {
+            if !sleep_with_countdown(cfg.interval, cancel, |rem| {
+                task.countdown = if rem > 0 { format!("{rem} 秒") } else { String::new() };
+                mgr.emit_task_countdown(task);
+            })
+            .await
+            {
+                mgr.finish_worker(task, "已停止", "批量修改已停止，已完成的修改仍然生效");
+                return;
+            }
+        }
+    }
+
+    mgr.recount_task_from_items(task);
+    let status = if task.failed > 0 { "完成（有失败）" } else { "已完成" };
+    mgr.finish_worker(task, status, "批量资料修改结束，请在明细中查看每项结果");
+}

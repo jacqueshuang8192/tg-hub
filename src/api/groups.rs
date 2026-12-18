@@ -1,0 +1,217 @@
+//! 群组运营 HTTP 接口（链接整理去重、从主号同步可加群链接、发起批量加群与批量退群任务）。
+
+use std::collections::HashSet;
+
+use axum::Json;
+use axum::extract::{Extension, Path, Query, State};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::api::AppState;
+use crate::auth::AuthPrincipal;
+use crate::error::{AppError, AppResult};
+use crate::models::{BroadcastTarget, TaskKind};
+use crate::tasks::workers::{JoinGroupsTaskConfig, LeaveGroupsTaskConfig};
+use crate::telegram::parser::{format_group_targets, parse_group_targets};
+
+#[derive(Debug, Deserialize)]
+pub struct ParseLinksReq {
+    pub text: String,
+}
+
+pub async fn parse_links(Json(req): Json<ParseLinksReq>) -> AppResult<Json<serde_json::Value>> {
+    let targets = parse_group_targets(&req.text)?;
+    let formatted = format_group_targets(&targets);
+    let folder_count = targets
+        .iter()
+        .filter(|t| t.kind == crate::models::GroupTargetKind::Folder)
+        .count();
+    Ok(Json(json!({
+        "targets": targets,
+        "formatted": formatted,
+        "count": targets.len(),
+        "folder_count": folder_count
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SyncQuery {
+    #[serde(default)]
+    pub include_channels: bool,
+}
+
+/// Extract joinable links from a master account's cached joined groups.
+pub async fn sync_from_master(
+    State(state): State<AppState>,
+    Path(account_id): Path<String>,
+    Query(q): Query<SyncQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    let cached = state
+        .storage
+        .get_joined_groups_cache(&account_id)?
+        .ok_or_else(|| {
+            AppError::bad_request("尚未读取该主号的已加入群组，请先在账号管理或本页点击读取群组。")
+        })?;
+    let (_fetched_at, complete, _note, groups) = cached;
+    if !complete {
+        return Err(AppError::bad_request("主号群组列表读取未完成，请重新读取。"));
+    }
+
+    let mut links = Vec::new();
+    let mut skipped_no_link = 0usize;
+    for g in &groups {
+        if !q.include_channels && g.is_broadcast {
+            continue;
+        }
+        if !g.link.trim().is_empty() {
+            links.push(g.link.clone());
+        } else {
+            skipped_no_link += 1;
+        }
+    }
+
+    let formatted = if links.is_empty() {
+        String::new()
+    } else {
+        let joined = links.join("\n");
+        parse_group_targets(&joined)
+            .map(|ts| format_group_targets(&ts))
+            .unwrap_or(joined)
+    };
+
+    Ok(Json(json!({
+        "master_account_id": account_id,
+        "syncable_count": links.len(),
+        "skipped_no_link": skipped_no_link,
+        "formatted": formatted
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StartJoinReq {
+    pub name: Option<String>,
+    pub account_ids: Vec<String>,
+    pub text: String,
+    pub group_interval: Option<u64>,
+    pub group_interval_max: Option<u64>,
+    pub account_interval: Option<u64>,
+}
+
+pub async fn start_join_task(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<StartJoinReq>,
+) -> AppResult<Json<crate::models::TaskRecord>> {
+    // 保序去重加群账号 ID，避免重复勾选同一账号造成重复加群和进度翻倍
+    let mut seen_ids = HashSet::new();
+    let account_ids: Vec<String> = req
+        .account_ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen_ids.insert(s.clone()))
+        .collect();
+    if account_ids.is_empty() {
+        return Err(AppError::bad_request("请先选择加群账号。"));
+    }
+    let targets = parse_group_targets(&req.text)?;
+    let settings = state.storage.get_settings()?;
+    let group_interval = req.group_interval.unwrap_or(settings.group_interval);
+    if group_interval > 86_400 {
+        return Err(AppError::bad_request("单群加群间隔不能超过 86400 秒。"));
+    }
+    let group_interval_max = req.group_interval_max.or(settings.group_interval_max);
+    if let Some(mx) = group_interval_max {
+        if mx < group_interval || mx > 86_400 {
+            return Err(AppError::bad_request("随机间隔上限必须不小于下限且不超过 86400 秒。"));
+        }
+    }
+    let account_interval = req.account_interval.unwrap_or(settings.account_interval);
+    if account_interval > 86_400 {
+        return Err(AppError::bad_request("切换账号间隔不能超过 86400 秒。"));
+    }
+    let total = account_ids.len().saturating_mul(targets.len());
+    let cfg = JoinGroupsTaskConfig {
+        account_ids,
+        targets,
+        group_interval,
+        group_interval_max,
+        account_interval,
+    };
+    let name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| format!("加群任务 {}", chrono::Local::now().format("%H:%M:%S")));
+
+    let task = state.tasks.start_task(
+        name.clone(),
+        TaskKind::JoinGroups,
+        serde_json::to_value(cfg).unwrap(),
+        total,
+    )?;
+    state.tasks.append_audit_log(
+        "-",
+        "创建批量加群",
+        "成功",
+        &format!("{name}（预计 {total} 项）"),
+        &principal.username,
+    );
+    Ok(Json(task))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StartLeaveReq {
+    pub name: Option<String>,
+    pub targets: Vec<BroadcastTarget>,
+    pub interval: Option<u64>,
+    pub interval_max: Option<u64>,
+}
+
+pub async fn start_leave_task(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<StartLeaveReq>,
+) -> AppResult<Json<crate::models::TaskRecord>> {
+    if req.targets.is_empty() {
+        return Err(AppError::bad_request("请选择需要退出的群组。"));
+    }
+    let interval = req.interval.unwrap_or(5);
+    if !(1..=86400).contains(&interval) {
+        return Err(AppError::bad_request("退群间隔必须为 1–86400 秒。"));
+    }
+    if let Some(mx) = req.interval_max {
+        if mx < interval || mx > 86400 {
+            return Err(AppError::bad_request("随机间隔上限必须不小于下限且不超过 86400 秒。"));
+        }
+    }
+    let total = req.targets.len();
+    let cfg = LeaveGroupsTaskConfig {
+        targets: req.targets,
+        interval,
+        interval_max: req.interval_max,
+    };
+    let name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| format!("批量退群 {}", chrono::Local::now().format("%H:%M:%S")));
+
+    let task = state.tasks.start_task(
+        name.clone(),
+        TaskKind::LeaveGroups,
+        serde_json::to_value(cfg).unwrap(),
+        total,
+    )?;
+    state.tasks.append_audit_log(
+        "-",
+        "创建批量退群",
+        "成功",
+        &format!("{name}（共 {total} 个目标）"),
+        &principal.username,
+    );
+    Ok(Json(task))
+}

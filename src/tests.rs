@@ -1,0 +1,3097 @@
+//! 后端单元测试与真实 MySQL 集成测试套件。
+//!
+//! 覆盖：
+//! - 群组/消息链接解析、代理地址校验、Telethon Session 往返读写
+//! - SQLite / MySQL 双引擎 CRUD、断点恢复、防重账本、日志检索与跨库备份恢复
+//! - `v2` 密码哈希、全局 `token_version` 吊销、上传路径沙箱防目录穿越校验
+//! - 定时调度活跃窗口、Spintax 模板、限流器、SpamBot 分类与头像裁剪
+
+use std::io::Cursor;
+
+use grammers_session::Session;
+use image::{ImageFormat, Rgba, RgbaImage};
+
+use crate::auth::{issue_token, verify_credentials, verify_token};
+use crate::config::AppConfig;
+use crate::models::{GroupTargetKind, ProxyConfig, ProxyType, TaskItemRecord, TaskKind, TaskRecord};
+use crate::storage::{Storage, now_str};
+use crate::telegram::account_ops::{classify_spambot_reply, process_avatar_square_jpeg};
+use crate::telegram::parser::{MessageSource, parse_group_targets, parse_message_link};
+use crate::telegram::proxy::validate_proxy;
+use crate::telegram::session::{
+    TelethonSessionData, build_grammers_session, read_account_metadata, read_telethon_session,
+    save_as_telethon_files, session_fingerprint,
+};
+
+#[test]
+fn test_group_and_message_parsers() {
+    let raw = "@testgroup, https://t.me/+AbCdEf_123\nhttps://t.me/addlist/slug99 tg://join?invite=AbCdEf_123 https://t.me/testgroup";
+    let targets = parse_group_targets(raw).unwrap();
+    // Deduplicated: @testgroup, +AbCdEf_123, addlist/slug99
+    assert_eq!(targets.len(), 3);
+    assert_eq!(targets[0].kind, GroupTargetKind::Public);
+    assert_eq!(targets[1].kind, GroupTargetKind::Invite);
+    assert_eq!(targets[2].kind, GroupTargetKind::Folder);
+
+    match parse_message_link("https://t.me/mychannel/456").unwrap() {
+        MessageSource::Username { username, msg_id } => {
+            assert_eq!(username, "mychannel");
+            assert_eq!(msg_id, 456);
+        }
+        _ => panic!("expected username source"),
+    }
+    match parse_message_link("https://t.me/c/1987654321/42").unwrap() {
+        MessageSource::ChannelId {
+            bare_channel_id,
+            msg_id,
+        } => {
+            assert_eq!(bare_channel_id, 1987654321);
+            assert_eq!(msg_id, 42);
+        }
+        _ => panic!("expected channel id source"),
+    }
+    assert!(parse_message_link("https://t.me/mychannel").is_err());
+}
+
+#[test]
+fn test_proxy_validation() {
+    assert!(
+        validate_proxy(&ProxyConfig {
+            proxy_type: ProxyType::Socks5,
+            addr: "127.0.0.1".into(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+        })
+        .is_ok()
+    );
+    assert!(
+        validate_proxy(&ProxyConfig {
+            proxy_type: ProxyType::Http,
+            addr: "::1".into(),
+            port: 8080,
+            username: "u".into(),
+            password: "p".into(),
+        })
+        .is_ok()
+    );
+    assert!(
+        validate_proxy(&ProxyConfig {
+            proxy_type: ProxyType::Socks5,
+            addr: "127.0.0.1:1080".into(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn test_telethon_session_roundtrip() {
+    let tmp = std::env::temp_dir().join(format!("tg_panel_test_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let key = [0xABu8; 256];
+    let src = TelethonSessionData {
+        dc_id: 2,
+        server_address: "149.154.167.51".into(),
+        port: 443,
+        auth_key: key,
+    };
+    let mem = build_grammers_session(&src);
+    assert_eq!(mem.home_dc_id().unwrap(), 2);
+    assert_eq!(mem.dc_option(2).unwrap().unwrap().auth_key.unwrap(), key);
+
+    let (sp, jp, fp) = save_as_telethon_files(
+        &tmp,
+        "acc1",
+        &mem,
+        2040,
+        "0123456789abcdef0123456789abcdef",
+        "+1234567890",
+        "Alice",
+        "Lee",
+        "alice_tg",
+    )
+    .unwrap();
+    assert_eq!(fp, session_fingerprint(&key));
+
+    let read_back = read_telethon_session(&sp).unwrap();
+    assert_eq!(read_back.dc_id, 2);
+    assert_eq!(read_back.auth_key, key);
+
+    let meta = read_account_metadata(&jp).unwrap();
+    assert_eq!(meta.api_id, 2040);
+    assert_eq!(meta.phone, "+1234567890");
+    assert_eq!(meta.username, "alice_tg");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_spambot_classifier_and_avatar_cropper() {
+    assert_eq!(
+        classify_spambot_reply("Good news, no limits are currently applied to your account.").0,
+        "正常"
+    );
+    assert_eq!(
+        classify_spambot_reply("While the account is limited, you will not be able to send messages to people who do not have your number.").0,
+        "双向受限"
+    );
+    assert_eq!(
+        classify_spambot_reply("Your account is limited indefinitely.").0,
+        "永久受限"
+    );
+
+    let mut img = RgbaImage::new(120, 80);
+    for p in img.pixels_mut() {
+        *p = Rgba([20, 100, 220, 128]);
+    }
+    let mut png_bytes = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut png_bytes, ImageFormat::Png)
+        .unwrap();
+    let jpeg = process_avatar_square_jpeg(png_bytes.get_ref()).unwrap();
+    let decoded = image::load_from_memory(&jpeg).unwrap();
+    assert_eq!(decoded.width(), 80);
+    assert_eq!(decoded.height(), 80);
+}
+
+#[test]
+fn test_storage_recovery_dedup_and_jwt() {
+    let tmp = std::env::temp_dir().join(format!("tg_panel_store_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let db = tmp.join("panel.sqlite3");
+    let dedup = tmp.join("dedup.sqlite3");
+    let logs = tmp.join("tasks.jsonl");
+
+    {
+        let st = Storage::open(db.clone(), dedup.clone(), logs.clone()).unwrap();
+        let now = now_str();
+        let task = TaskRecord {
+            id: "t1".into(),
+            name: "test".into(),
+            kind: TaskKind::Broadcast,
+            status: "执行中".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            hold_until: 0.0,
+            summary: String::new(),
+            countdown: String::new(),
+            total: 1,
+            processed: 0,
+            succeeded: 0,
+            failed: 0,
+            skipped: 0,
+            config: serde_json::json!({}),
+            stats: serde_json::json!({}),
+        };
+        st.create_task(&task).unwrap();
+        st.upsert_task_item(&TaskItemRecord {
+            task_id: "t1".into(),
+            item_key: "r1:t0".into(),
+            seq: 0,
+            account_label: "+1".into(),
+            target_label: "G".into(),
+            state: "发送中".into(),
+            note: String::new(),
+            updated_at: now,
+        })
+        .unwrap();
+
+        assert!(st.dedup_reserve(999, 1).unwrap());
+        assert!(!st.dedup_reserve(999, 1).unwrap());
+        st.dedup_mark_sent(999).unwrap();
+        assert_eq!(st.dedup_stats().unwrap(), (1, 0));
+    }
+
+    // Re-open simulating server crash restart
+    let st2 = Storage::open(db, dedup, logs).unwrap();
+    let recovered = st2.get_task("t1").unwrap().unwrap();
+    assert_eq!(recovered.status, "已中断，待继续");
+    let items = st2.list_task_items("t1").unwrap();
+    assert_eq!(items[0].state, "结果未知");
+
+    // Auth test
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "0123456789abcdef0123456789abcdef".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    assert!(verify_credentials(&cfg, "admin", "secret_password"));
+    assert!(!verify_credentials(&cfg, "admin", "wrong"));
+    let (tok, _) = issue_token(&cfg, "admin").unwrap();
+    assert_eq!(verify_token(&cfg, &tok).unwrap().sub, "admin");
+
+    // Template CRUD & password hash override test
+    let tpl = crate::models::MessageTemplate {
+        id: "tpl1".into(),
+        name: "问候模板".into(),
+        category: "broadcast".into(),
+        content: "{你好|您好} {{rand4}}".into(),
+        created_at: now_str(),
+        updated_at: now_str(),
+    };
+    st2.upsert_template(&tpl).unwrap();
+    assert_eq!(st2.list_templates().unwrap().len(), 1);
+    assert!(st2.delete_template("tpl1").unwrap());
+    assert!(st2.list_templates().unwrap().is_empty());
+
+    let pw_hash = crate::auth::hash_password("new_strong_pass");
+    assert!(crate::auth::verify_password_hash(&pw_hash, "new_strong_pass"));
+    assert!(!crate::auth::verify_password_hash(&pw_hash, "wrong_pass"));
+    st2.set_admin_password_hash(&pw_hash).unwrap();
+    assert!(crate::auth::verify_credentials_with_storage(
+        &cfg,
+        &st2,
+        "admin",
+        "new_strong_pass"
+    ));
+    assert!(!crate::auth::verify_credentials_with_storage(
+        &cfg,
+        &st2,
+        "admin",
+        "secret_password"
+    ));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_spintax_proxy_pool_and_rate_limiter() {
+    use crate::telegram::limiter::pick_interval;
+    use crate::telegram::parser::render_spintax;
+    use crate::telegram::proxy::parse_proxy_lines;
+
+    // Spintax & {{rand4}} & plain brace preservation
+    for _ in 0..20 {
+        let out = render_spintax("{你好|您好}，欢迎{咨询|联系} {保留原样} #{{rand4}}");
+        assert!(out.starts_with("你好，欢迎") || out.starts_with("您好，欢迎"));
+        assert!(out.contains("{保留原样}"));
+        assert!(!out.contains("{{rand4}}"));
+        assert!(!out.contains('|'));
+    }
+    let nested = render_spintax("{Hi {there|friend}|Hello}");
+    assert!(matches!(nested.as_str(), "Hi there" | "Hi friend" | "Hello"));
+
+    // Multi-format proxy pool parsing
+    let raw_proxies = "\
+# comment line
+socks5://u1:p1@1.2.3.4:1080
+http://5.6.7.8:8080
+9.10.11.12:1081:user2:pass2
+user3:pass3@13.14.15.16:9090
+17.18.19.20:7890
+";
+    let parsed = parse_proxy_lines(raw_proxies, ProxyType::Socks5).unwrap();
+    assert_eq!(parsed.len(), 5);
+    assert_eq!(parsed[0].proxy_type, ProxyType::Socks5);
+    assert_eq!(parsed[0].username, "u1");
+    assert_eq!(parsed[1].proxy_type, ProxyType::Http);
+    assert_eq!(parsed[2].addr, "9.10.11.12");
+    assert_eq!(parsed[2].password, "pass2");
+    assert_eq!(parsed[3].username, "user3");
+    assert_eq!(parsed[4].port, 7890);
+
+    // Jitter interval bounds
+    for _ in 0..30 {
+        let d = pick_interval(5, Some(12));
+        assert!((5..=12).contains(&d));
+    }
+    assert_eq!(pick_interval(8, None), 8);
+
+    // Login rate limiter lockout
+    let rl = crate::auth::LoginRateLimiter::new();
+    for _ in 0..4 {
+        assert!(rl.record_failure("10.0.0.1").is_none());
+    }
+    assert!(rl.record_failure("10.0.0.1").is_some());
+    assert!(rl.check_locked("10.0.0.1").is_some());
+    rl.clear("10.0.0.1");
+    assert!(rl.check_locked("10.0.0.1").is_none());
+
+    // History TXT formatter, PeerRef builder & 64-bit access_hash string lossless parsing
+    assert_eq!(
+        crate::telegram::history_ops::parse_access_hash_str(&Some(
+            "-8349281746291847321".into()
+        )),
+        Some(-8349281746291847321i64)
+    );
+    assert!(crate::telegram::history_ops::build_peer_ref(777000, Some(0)).is_ok());
+    assert!(
+        crate::telegram::history_ops::build_peer_ref(
+            -1001234567890,
+            Some(-8349281746291847321i64)
+        )
+        .is_ok()
+    );
+    let txt = crate::telegram::history_ops::format_messages_as_txt(
+        "Telegram 官方通知 (777000)",
+        "+8613800000000",
+        &[crate::telegram::history_ops::ChatMessageItem {
+            id: 42,
+            date_ts: 1700000000,
+            date: "2026-12-14 00:35:00".into(),
+            outgoing: false,
+            sender_id: Some(777000),
+            sender_name: "Telegram 官方通知".into(),
+            sender_username: String::new(),
+            text: "Login code: 12345".into(),
+            media_type: String::new(),
+            media_label: String::new(),
+            media_filename: String::new(),
+            has_image_preview: false,
+            has_video_preview: false,
+            has_audio_preview: false,
+            has_downloadable_media: false,
+            reply_to_id: None,
+            forwarded_from: String::new(),
+            edited: false,
+            views: None,
+        }],
+    );
+    assert!(txt.contains("Login code: 12345"));
+    assert!(txt.contains("#42"));
+}
+
+#[test]
+fn test_string_session_and_keyword_matcher() {
+    use base64::Engine;
+    use crate::models::WatchOptions;
+    use crate::telegram::direct_ops::KeywordMatcher;
+    use crate::telegram::session::parse_telethon_string_session;
+
+    // Build synthetic Telethon v1 IPv4 StringSession: dc=2, ip=149.154.167.51, port=443, 256-byte key
+    let mut raw = Vec::with_capacity(263);
+    raw.push(2u8);
+    raw.extend_from_slice(&[149, 154, 167, 51]);
+    raw.extend_from_slice(&443u16.to_be_bytes());
+    raw.extend_from_slice(&[0xABu8; 256]);
+    let s = format!("1{}", base64::engine::general_purpose::URL_SAFE.encode(&raw));
+    let parsed = parse_telethon_string_session(&s).unwrap();
+    assert_eq!(parsed.dc_id, 2);
+    assert_eq!(parsed.server_address, "149.154.167.51");
+    assert_eq!(parsed.port, 443);
+    assert_eq!(parsed.auth_key, [0xABu8; 256]);
+
+    // Keyword matcher: regex + negative exclude keywords
+    let m = KeywordMatcher::build(&WatchOptions {
+        history_limit: Some(0),
+        keywords: vec![r"\b(USDT|开户)\b".into(), "怎么买".into()],
+        exclude_keywords: vec!["广告".into(), "代发".into()],
+        match_mode: "regex".into(),
+    })
+    .unwrap();
+    assert!(m.is_match("请问 USDT 怎么充值"));
+    assert!(m.is_match("想咨询怎么买会员"));
+    assert!(!m.is_match("专业USDT广告代发联系我"));
+    assert!(!m.is_match("今天天气真不错"));
+}
+
+#[test]
+fn test_scheduler_active_window_and_jobs() {
+    use chrono::{NaiveDate, NaiveTime};
+    use crate::models::ScheduledJob;
+    use crate::scheduler::{is_job_due, is_within_active_window};
+
+    let t_mid = NaiveTime::from_hms_opt(14, 30, 0).unwrap();
+    let t_night = NaiveTime::from_hms_opt(2, 15, 0).unwrap();
+    assert!(is_within_active_window(Some("09:00"), Some("22:30"), t_mid));
+    assert!(!is_within_active_window(Some("09:00"), Some("22:30"), t_night));
+    // Overnight window 22:00..06:00
+    assert!(is_within_active_window(Some("22:00"), Some("06:00"), t_night));
+    assert!(!is_within_active_window(Some("22:00"), Some("06:00"), t_mid));
+
+    let now_dt = NaiveDate::from_ymd_opt(2026, 12, 14)
+        .unwrap()
+        .and_hms_opt(9, 5, 0)
+        .unwrap();
+    let daily = ScheduledJob {
+        id: "j1".into(),
+        name: "daily".into(),
+        job_type: "login_check".into(),
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "09:00".into(),
+        enabled: true,
+        payload: serde_json::json!({}),
+        last_run_at: String::new(),
+        last_status: String::new(),
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    assert!(is_job_due(&daily, now_dt, "2026-12-14", "09:05"));
+    let mut ran_today = daily.clone();
+    ran_today.last_run_at = "2026-12-14 09:01:00".into();
+    assert!(!is_job_due(&ran_today, now_dt, "2026-12-14", "09:05"));
+}
+
+#[test]
+fn test_presets_schedules_dedup_csv_and_cache() {
+    use crate::models::{BroadcastTarget, LogEntry, ScheduledJob, TargetPreset};
+    use crate::storage::{Storage, clean_cache_dirs, format_logs_as_csv, now_str};
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_upg_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("tasks.jsonl"),
+    )
+    .unwrap();
+
+    // Target presets CRUD
+    let now = now_str();
+    storage
+        .upsert_target_preset(&TargetPreset {
+            id: "p1".into(),
+            name: "核心群组".into(),
+            targets: vec![BroadcastTarget {
+                account_id: "a1".into(),
+                account_label: "+86138".into(),
+                group_id: -100123456,
+                group_title: "测试群".into(),
+                group_type: "群组（超级群）".into(),
+                access_hash: None,
+                peer_kind: "channel".into(),
+            }],
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    assert_eq!(storage.list_target_presets().unwrap().len(), 1);
+    assert!(storage.delete_target_preset("p1").unwrap());
+
+    // Scheduled jobs CRUD
+    storage
+        .upsert_scheduled_job(&ScheduledJob {
+            id: "s1".into(),
+            name: "每日体检".into(),
+            job_type: "login_check".into(),
+            schedule_kind: "daily".into(),
+            run_at: String::new(),
+            daily_time: "08:30".into(),
+            enabled: true,
+            payload: serde_json::json!({}),
+            last_run_at: String::new(),
+            last_status: String::new(),
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .unwrap();
+    assert_eq!(storage.list_scheduled_jobs().unwrap().len(), 1);
+    assert!(storage.delete_scheduled_job("s1").unwrap());
+
+    // Dedup blacklist & search & remove
+    assert_eq!(storage.dedup_add_blacklist(&[1001, 1002]).unwrap(), 2);
+    assert!(storage.dedup_contains(1001).unwrap());
+    assert_eq!(storage.dedup_list(Some("1001"), 50).unwrap().len(), 1);
+    assert!(storage.dedup_remove(1001).unwrap());
+    assert!(!storage.dedup_contains(1001).unwrap());
+
+    // CSV escaping
+    let csv = format_logs_as_csv(&[LogEntry {
+        id: "1".into(),
+        time: "2026-12-14 01:00:00".into(),
+        phone: "+8613800000000".into(),
+        op: "群发".into(),
+        state: "成功".into(),
+        note: "含,逗号与\"引号\"".into(),
+        operator: String::new(),
+    }]);
+    assert!(csv.starts_with('\u{feff}'));
+    assert!(csv.contains("\"含,逗号与\"\"引号\"\"\""));
+
+    // Cache cleaner
+    let cache = tmp.join("media_cache");
+    let uploads = tmp.join("uploads");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::create_dir_all(&uploads).unwrap();
+    std::fs::write(cache.join("a.bin"), vec![1u8; 2048]).unwrap();
+    let (removed, freed) = clean_cache_dirs(&cache, &uploads, 500, 7, true, None);
+    assert_eq!(removed, 1);
+    assert_eq!(freed, 2048);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_mysql_url_redaction_and_normalization() {
+    use crate::config::redact_mysql_url;
+    use crate::storage::normalize_mysql_dsn;
+
+    let masked = redact_mysql_url("mysql://tguser:S3cr3t!@db.example.com:3307/tg_panel");
+    assert_eq!(masked, "MySQL · db.example.com:3307/tg_panel");
+    assert!(!masked.contains("S3cr3t"));
+
+    let masked_maria = redact_mysql_url("mariadb://root:pass@127.0.0.1/my_db");
+    assert_eq!(masked_maria, "MySQL · 127.0.0.1:3306/my_db");
+    assert!(!masked_maria.contains("pass"));
+
+    assert_eq!(
+        normalize_mysql_dsn("mariadb://u:p@127.0.0.1:3306/db").unwrap(),
+        "mysql://u:p@127.0.0.1:3306/db"
+    );
+    assert!(normalize_mysql_dsn("postgres://u:p@127.0.0.1/db").is_err());
+    assert!(normalize_mysql_dsn("   ").is_err());
+}
+
+#[test]
+fn test_mysql_storage_full_roundtrip() {
+    let Ok(dsn) = std::env::var("TEST_MYSQL_URL") else {
+        // Skipped unless TEST_MYSQL_URL is provided
+        return;
+    };
+    if dsn.trim().is_empty() {
+        return;
+    }
+
+    use crate::models::{
+        AccountConnection, AccountRecord, AppSettings, BroadcastTarget, JoinedGroupInfo,
+        MessageTemplate, ScheduledJob, TargetPreset,
+    };
+    use crate::storage::test_mysql_dsn;
+
+    // 1. Live DSN test
+    let test_res = test_mysql_dsn(&dsn).unwrap();
+    assert!(test_res.ok, "test_mysql_dsn failed: {}", test_res.message);
+    assert!(!test_res.server_version.is_empty());
+    assert!(!test_res.database.is_empty());
+
+    // 2. Open MySQL storage (auto-creates all 10 tables)
+    let st = Storage::open_mysql(&dsn).unwrap();
+    assert!(st.is_mysql());
+
+    // 3. Settings & admin password hash (with emoji/utf8mb4)
+    let mut settings = AppSettings::default();
+    settings.send_interval = 17;
+    settings.notify_webhook_url = "https://example.com/hook?tag=中文🚀".into();
+    st.save_settings(&settings).unwrap();
+    let loaded_s = st.get_settings().unwrap();
+    assert_eq!(loaded_s.send_interval, 17);
+    assert_eq!(loaded_s.notify_webhook_url, "https://example.com/hook?tag=中文🚀");
+
+    st.set_admin_password_hash("hash_abc_123").unwrap();
+    assert_eq!(
+        st.get_admin_password_hash().unwrap().as_deref(),
+        Some("hash_abc_123")
+    );
+
+    // 4. Accounts CRUD + utf8mb4 emoji + joined groups cache
+    let now = now_str();
+    let acc = AccountRecord {
+        id: "mysql_acc_1".into(),
+        session_path: "/data/sessions/mysql_acc_1.session".into(),
+        json_path: "/data/sessions/mysql_acc_1.json".into(),
+        phone: "+8613900001111".into(),
+        fingerprint: "fp_123".into(),
+        name: "测试号 🚀".into(),
+        username: "test_mysql_bot".into(),
+        status: "可用".into(),
+        about: Some("简介含中文与表情 🎉".into()),
+        restriction_status: "正常".into(),
+        restriction_checked_at: now.clone(),
+        restriction_note: "无限制".into(),
+        restriction_raw: "Good news".into(),
+        connection: AccountConnection::default(),
+        remark: "主号".into(),
+        tags: vec!["核心".into()],
+        is_master: true,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_account(&acc).unwrap();
+    let got = st.get_account("mysql_acc_1").unwrap().unwrap();
+    assert_eq!(got.name, "测试号 🚀");
+    assert_eq!(got.about.as_deref(), Some("简介含中文与表情 🎉"));
+    assert_eq!(got.tags, vec!["核心".to_string()]);
+    assert!(got.is_master);
+
+    // 4b. PanelUser RBAC（含独立 token_version）与 AutoReplyRule CRUD on real MySQL
+    let mut sub_u = crate::models::PanelUser {
+        id: "mysql_u_1".into(),
+        username: "kf_alice".into(),
+        password_hash: crate::auth::hash_password("SubPass#2026"),
+        role: "support".into(),
+        enabled: true,
+        remark: "白班客服".into(),
+        token_version: 1,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_panel_user(&sub_u).unwrap();
+    let got_u = st.get_panel_user_by_username("kf_alice").unwrap().unwrap();
+    assert_eq!(got_u.role, "support");
+    assert_eq!(got_u.remark, "白班客服");
+    assert_eq!(got_u.token_version, 1);
+    sub_u.token_version = 3;
+    st.upsert_panel_user(&sub_u).unwrap();
+    assert_eq!(
+        st.get_panel_user_by_username("kf_alice")
+            .unwrap()
+            .unwrap()
+            .token_version,
+        3
+    );
+    assert!(st.delete_panel_user("mysql_u_1").unwrap());
+
+    let ar = crate::models::AutoReplyRule {
+        id: "mysql_ar_1".into(),
+        name: "报价回复".into(),
+        enabled: true,
+        priority: 5,
+        match_mode: "contains".into(),
+        keywords: vec!["报价".into(), "价格".into()],
+        exclude_keywords: vec!["广告".into()],
+        reply_text: "{您好|你好}，报价如下".into(),
+        image_path: None,
+        notify_on_hit: true,
+        cooldown_minutes: 30,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_auto_reply_rule(&ar).unwrap();
+    let toggled = st.toggle_auto_reply_rule("mysql_ar_1", false).unwrap().unwrap();
+    assert!(!toggled.enabled);
+    assert_eq!(st.list_auto_reply_rules().unwrap().len(), 1);
+    assert!(st.delete_auto_reply_rule("mysql_ar_1").unwrap());
+    assert!(
+        st.find_account_by_phone_or_path("+8613900001111", "/nonexistent")
+            .unwrap()
+            .is_some()
+    );
+
+    st.save_joined_groups(
+        "mysql_acc_1",
+        true,
+        "完整同步",
+        &[JoinedGroupInfo {
+            id: -1001234567890,
+            access_hash: Some(9876543210123456),
+            peer_kind: "channel".into(),
+            title: "MySQL 群组 🔥".into(),
+            username: "mysql_group".into(),
+            link: "https://t.me/mysql_group".into(),
+            group_type: "群组（超级群）".into(),
+            participants_count: Some(128),
+            role: "成员".into(),
+            archived: false,
+            is_creator: false,
+            is_broadcast: false,
+            can_post: true,
+        }],
+    )
+    .unwrap();
+    let cached = st.get_joined_groups_cache("mysql_acc_1").unwrap().unwrap();
+    assert!(cached.1);
+    assert_eq!(cached.3.len(), 1);
+    assert_eq!(cached.3[0].access_hash, Some(9876543210123456));
+
+    // 5. Templates, Presets, Scheduled Jobs
+    st.upsert_template(&MessageTemplate {
+        id: "tpl_1".into(),
+        name: "欢迎话术".into(),
+        category: "broadcast".into(),
+        content: "{你好|哈喽} 世界 🌍".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    assert_eq!(st.list_templates().unwrap().len(), 1);
+
+    st.upsert_target_preset(&TargetPreset {
+        id: "pre_1".into(),
+        name: "核心频道".into(),
+        targets: vec![BroadcastTarget {
+            account_id: "mysql_acc_1".into(),
+            account_label: "+8613900001111".into(),
+            group_id: -1001234567890,
+            group_title: "MySQL 群组 🔥".into(),
+            group_type: "群组（超级群）".into(),
+            access_hash: Some(9876543210123456),
+            peer_kind: "channel".into(),
+        }],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    assert_eq!(st.list_target_presets().unwrap().len(), 1);
+
+    st.upsert_scheduled_job(&ScheduledJob {
+        id: "job_1".into(),
+        name: "单次巡检".into(),
+        job_type: "login_check".into(),
+        schedule_kind: "once".into(),
+        run_at: "2026-12-31 10:00".into(),
+        daily_time: String::new(),
+        enabled: true,
+        payload: serde_json::json!({"account_ids": ["mysql_acc_1"]}),
+        last_run_at: String::new(),
+        last_status: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    st.mark_scheduled_job_ran("job_1", &now, "已触发", true).unwrap();
+    let job_after = st.get_scheduled_job("job_1").unwrap().unwrap();
+    assert!(!job_after.enabled);
+    assert_eq!(job_after.last_status, "已触发");
+
+    // 6. Tasks, TaskItems & Crash Recovery across reopen
+    st.create_task(&TaskRecord {
+        id: "mysql_task_1".into(),
+        name: "群发测试".into(),
+        kind: TaskKind::Broadcast,
+        status: "执行中".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 2,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::json!({"rounds": 1}),
+        stats: serde_json::json!({}),
+    })
+    .unwrap();
+    assert!(st.rename_task("mysql_task_1", "群发测试（重命名）").unwrap());
+
+    st.upsert_task_item(&TaskItemRecord {
+        task_id: "mysql_task_1".into(),
+        item_key: "r1:g1".into(),
+        seq: 1,
+        account_label: "+8613900001111".into(),
+        target_label: "MySQL 群组 🔥".into(),
+        state: "发送中".into(),
+        note: "正在发送".into(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    // Verify empty account_label does not clobber existing label on upsert
+    st.upsert_task_item(&TaskItemRecord {
+        task_id: "mysql_task_1".into(),
+        item_key: "r1:g1".into(),
+        seq: 1,
+        account_label: String::new(),
+        target_label: String::new(),
+        state: "发送中".into(),
+        note: "仍在发送".into(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    let items_before = st.list_task_items("mysql_task_1").unwrap();
+    assert_eq!(items_before[0].account_label, "+8613900001111");
+
+    // Reopen triggers crash recovery
+    let st2 = Storage::open_mysql(&dsn).unwrap();
+    let recovered_task = st2.get_task("mysql_task_1").unwrap().unwrap();
+    assert_eq!(recovered_task.status, "已中断，待继续");
+    assert_eq!(recovered_task.name, "群发测试（重命名）");
+    let recovered_items = st2.list_task_items("mysql_task_1").unwrap();
+    assert_eq!(recovered_items[0].state, "结果未知");
+
+    // 7. Dedup atomic reserve / release / mark_sent / blacklist / search
+    assert!(st2.dedup_reserve(88001, 1).unwrap());
+    assert!(!st2.dedup_reserve(88001, 2).unwrap());
+    st2.dedup_release(88001).unwrap();
+    assert!(st2.dedup_reserve(88001, 2).unwrap());
+    st2.dedup_mark_sent(88001).unwrap();
+    assert_eq!(st2.dedup_add_blacklist(&[88002, 88003]).unwrap(), 2);
+    assert_eq!(st2.dedup_stats().unwrap(), (1, 2));
+    let found_dedup = st2.dedup_list(Some("88002"), 20).unwrap();
+    assert_eq!(found_dedup.len(), 1);
+    assert_eq!(found_dedup[0].status, "blacklist");
+    assert!(st2.dedup_remove(88003).unwrap());
+
+    // 8. Logs, SQL pushdown filtering, 7-day analytics, ping, token version & pruning
+    st2.ping().unwrap();
+    assert_eq!(st2.get_token_version().unwrap(), 1);
+    assert_eq!(st2.bump_token_version().unwrap(), 2);
+    assert_eq!(st2.get_token_version().unwrap(), 2);
+
+    st2.append_log_with_operator("+8613900001111", "群发", "成功", "第1条", "op_bob").unwrap();
+    st2.append_log("+8613900001111", "群发", "失败", "第2条").unwrap();
+    let logs = st2.read_logs(10).unwrap();
+    assert_eq!(logs.len(), 2);
+    assert_eq!(logs[0].note, "第2条"); // newest first
+    assert_eq!(logs[1].operator, "op_bob");
+    let filtered_logs = st2
+        .query_logs(
+            &crate::storage::LogFilter {
+                state: Some("成功".into()),
+                q: Some("op_bob".into()),
+                ..Default::default()
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(filtered_logs.len(), 1);
+    assert_eq!(filtered_logs[0].note, "第1条");
+    assert_eq!(filtered_logs[0].operator, "op_bob");
+    let (daily, acc_stats) = st2.compute_log_stats(7).unwrap();
+    assert_eq!(daily.len(), 7);
+    assert_eq!(acc_stats[0].total, 2);
+
+    // Finished task purge leaves interrupted task intact
+    let mut done_task = recovered_task.clone();
+    done_task.id = "mysql_task_done".into();
+    done_task.status = "已完成".into();
+    st2.create_task(&done_task).unwrap();
+    let purged = st2.delete_finished_tasks(&[]).unwrap();
+    assert_eq!(purged, vec!["mysql_task_done".to_string()]);
+    assert!(st2.get_task("mysql_task_1").unwrap().is_some());
+
+    // Prune logs down to 1 newest entry
+    assert_eq!(st2.prune_old_logs(1).unwrap(), 1);
+    let after_prune = st2.read_logs(10).unwrap();
+    assert_eq!(after_prune.len(), 1);
+    assert_eq!(after_prune[0].note, "第2条");
+
+    // 9. SQLite -> MySQL idempotent migration
+    let tmp = std::env::temp_dir().join(format!("tg_panel_mig_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let sq_db = tmp.join("tg_panel.sqlite3");
+    let sq_dedup = tmp.join("detection_sent.sqlite3");
+    let sq_logs = tmp.join("tasks.jsonl");
+    {
+        let sq = Storage::open(sq_db.clone(), sq_dedup.clone(), sq_logs.clone()).unwrap();
+        let mut acc_sq = acc.clone();
+        acc_sq.id = "sqlite_migrated_acc".into();
+        acc_sq.session_path = "/data/sessions/sqlite_migrated_acc.session".into();
+        acc_sq.phone = "+8613999998888".into();
+        sq.upsert_account(&acc_sq).unwrap();
+        sq.upsert_panel_user(&crate::models::PanelUser {
+            id: "sq_mig_u1".into(),
+            username: "mig_support".into(),
+            password_hash: crate::auth::hash_password("MigPass#1"),
+            role: "support".into(),
+            enabled: true,
+            remark: "迁移客服".into(),
+            token_version: 2,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+        sq.upsert_auto_reply_rule(&ar).unwrap();
+        sq.dedup_reserve(99001, 5).unwrap();
+        sq.dedup_mark_sent(99001).unwrap();
+        sq.append_log("+8613999998888", "迁移测试", "成功", "来自SQLite").unwrap();
+    }
+    let rep1 = st2.migrate_from_sqlite(&sq_db, &sq_dedup, &sq_logs).unwrap();
+    assert_eq!(rep1.accounts, 1);
+    assert_eq!(rep1.auto_reply_rules, 1);
+    assert_eq!(rep1.panel_users, 1);
+    assert_eq!(rep1.dedup_entries, 1);
+    assert_eq!(rep1.logs, 1);
+    assert!(st2.get_account("sqlite_migrated_acc").unwrap().is_some());
+    assert_eq!(
+        st2.get_panel_user_by_username("mig_support")
+            .unwrap()
+            .unwrap()
+            .token_version,
+        2
+    );
+    assert!(st2.dedup_contains(99001).unwrap());
+    // Run a second time -> dedup & logs are idempotent (0 duplicate inserts)
+    let rep2 = st2.migrate_from_sqlite(&sq_db, &sq_dedup, &sq_logs).unwrap();
+    assert_eq!(rep2.dedup_entries, 0);
+    assert_eq!(rep2.logs, 0);
+
+    // 10. MySQL Backup ZIP & size query
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: Some(dsn.clone()),
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let zip_bytes = st2.build_backup_zip_for_config(&cfg).unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes.as_slice())).unwrap();
+    let names: Vec<String> = (0..archive.len())
+        .map(|i| archive.by_index(i).unwrap().name().to_string())
+        .collect();
+    for expected in [
+        "backup_meta.json",
+        "settings.json",
+        "accounts.json",
+        "templates.json",
+        "target_presets.json",
+        "scheduled_jobs.json",
+        "auto_reply_rules.json",
+        "panel_users.json",
+        "tasks.json",
+        "task_items.json",
+        "dedup.json",
+        "tasks.jsonl",
+    ] {
+        assert!(
+            names.iter().any(|n| n == expected),
+            "missing {expected} in MySQL backup zip: {names:?}"
+        );
+    }
+    assert!(st2.mysql_db_bytes() > 0);
+
+    // 11. Cross-engine restore: restore MySQL JSON snapshot ZIP into a brand-new SQLite DB
+    let tmp_restore =
+        std::env::temp_dir().join(format!("tg_panel_xrestore_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_restore).unwrap();
+    let sq_fresh = Storage::open(
+        tmp_restore.join("panel.sqlite3"),
+        tmp_restore.join("dedup.sqlite3"),
+        tmp_restore.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let xrep = sq_fresh.restore_from_backup_zip(&zip_bytes).unwrap();
+    assert_eq!(xrep.source_format, "json_snapshot");
+    assert_eq!(xrep.settings, 1);
+    assert_eq!(xrep.templates, 1);
+    assert_eq!(xrep.target_presets, 1);
+    assert_eq!(xrep.scheduled_jobs, 1);
+    assert_eq!(xrep.auto_reply_rules, 1);
+    assert_eq!(xrep.panel_users, 1);
+    assert!(xrep.dedup_entries >= 2);
+    assert_eq!(sq_fresh.get_settings().unwrap().send_interval, 17);
+    // 验证从 MySQL 快照跨库恢复的子账号保留完整密码哈希与令牌版本
+    let restored_u = sq_fresh
+        .get_panel_user_by_username("mig_support")
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored_u.token_version, 2);
+    assert!(crate::auth::verify_password_hash(
+        &restored_u.password_hash,
+        "MigPass#1"
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_restore);
+
+    // Cleanup assertions
+    assert!(st2.delete_panel_user("sq_mig_u1").unwrap());
+    assert!(st2.delete_auto_reply_rule("mysql_ar_1").unwrap());
+    assert!(st2.delete_template("tpl_1").unwrap());
+    assert!(st2.delete_target_preset("pre_1").unwrap());
+    assert!(st2.delete_scheduled_job("job_1").unwrap());
+    assert!(st2.delete_task("mysql_task_1").unwrap());
+    assert_eq!(
+        st2.delete_accounts(&["mysql_acc_1".into(), "sqlite_migrated_acc".into()])
+            .unwrap(),
+        2
+    );
+    assert!(st2.dedup_clear().unwrap() >= 2);
+    st2.clear_logs().unwrap();
+    assert!(st2.read_logs(10).unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_auth_v2_hash_token_revocation_and_storage_maintenance() {
+    use crate::auth::{
+        hash_password, issue_token_versioned, password_hash_needs_upgrade, verify_password_hash,
+        verify_token_with_version,
+    };
+    use crate::storage::LogFilter;
+
+    // v3 标准 PBKDF2-HMAC-SHA256 哈希 & 旧版 v1 向后兼容 + 自动升级检测
+    let h3 = hash_password("MyStrongP@ss123");
+    assert!(h3.starts_with("v3:"));
+    assert!(!password_hash_needs_upgrade(&h3));
+    assert!(verify_password_hash(&h3, "MyStrongP@ss123"));
+    assert!(!verify_password_hash(&h3, "wrong"));
+
+    // 验证旧版 v1 哈希仍可通过并被标记为需要自动升级
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"abcdef:legacyPass");
+    let legacy_v1 = format!("v1:abcdef:{}", hex::encode(hasher.finalize()));
+    assert!(verify_password_hash(&legacy_v1, "legacyPass"));
+    assert!(password_hash_needs_upgrade(&legacy_v1));
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_sec_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "0123456789abcdef0123456789abcdef".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+
+    // Token revocation via token_version bump
+    let (tok_v1, _) = issue_token_versioned(&cfg, "admin", 1).unwrap();
+    assert!(verify_token_with_version(&cfg, &tok_v1, 1).is_some());
+    assert!(verify_token_with_version(&cfg, &tok_v1, 2).is_none());
+
+    let st = Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap();
+    st.ping().unwrap();
+    assert_eq!(st.get_token_version().unwrap(), 1);
+    assert_eq!(st.bump_token_version().unwrap(), 2);
+    assert_eq!(st.get_token_version().unwrap(), 2);
+
+    // Finished tasks purge covers all terminal statuses while preserving running & interrupted tasks
+    let now = now_str();
+    for (id, status) in [
+        ("t_run", "执行中"),
+        ("t_int", "已中断，待继续"),
+        ("t_ok", "已完成"),
+        ("t_stop", "已停止"),
+        ("t_partial", "完成（有失败）"),
+        ("t_err", "异常结束"),
+    ] {
+        st.create_task(&TaskRecord {
+            id: id.into(),
+            name: id.into(),
+            kind: TaskKind::Broadcast,
+            status: status.into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            hold_until: 0.0,
+            summary: String::new(),
+            countdown: String::new(),
+            total: 1,
+            processed: 0,
+            succeeded: 0,
+            failed: 0,
+            skipped: 0,
+            config: serde_json::json!({}),
+            stats: serde_json::json!({}),
+        })
+        .unwrap();
+    }
+    let purged = st.delete_finished_tasks(&["t_run".into()]).unwrap();
+    assert_eq!(purged.len(), 4);
+    assert!(st.get_task("t_run").unwrap().is_some());
+    assert!(st.get_task("t_int").unwrap().is_some());
+    assert!(st.get_task("t_ok").unwrap().is_none());
+    assert!(st.get_task("t_partial").unwrap().is_none());
+    assert!(st.get_task("t_err").unwrap().is_none());
+
+    // WAL checkpoint backup + SQLite backup restore + alert cooldown dedup
+    let mut s = crate::models::AppSettings::default();
+    s.send_interval = 29;
+    st.save_settings(&s).unwrap();
+    st.dedup_reserve(77001, 1).unwrap();
+    st.dedup_mark_sent(77001).unwrap();
+
+    for i in 1..=5 {
+        st.append_log("+8613800000000", "测试", if i % 2 == 0 { "成功" } else { "失败" }, &format!("msg-{i}"))
+            .unwrap();
+    }
+    let qres = st
+        .query_logs(
+            &LogFilter {
+                state: Some("成功".into()),
+                ..Default::default()
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(qres.len(), 2);
+    assert_eq!(st.prune_old_logs(2).unwrap(), 3);
+    let kept = st.read_logs(10).unwrap();
+    assert_eq!(kept.len(), 2);
+    assert_eq!(kept[0].note, "msg-5");
+
+    let zip_bytes = st.build_backup_zip_for_config(&cfg).unwrap();
+    assert!(!zip_bytes.is_empty());
+
+    let tmp2 = std::env::temp_dir().join(format!("tg_panel_sec_r_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp2).unwrap();
+    let st_restored = Storage::open(
+        tmp2.join("panel.sqlite3"),
+        tmp2.join("dedup.sqlite3"),
+        tmp2.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let rrep = st_restored.restore_from_backup_zip(&zip_bytes).unwrap();
+    assert_eq!(rrep.source_format, "sqlite_backup");
+    assert_eq!(rrep.settings, 1);
+    assert_eq!(rrep.dedup_entries, 1);
+    assert_eq!(st_restored.get_settings().unwrap().send_interval, 29);
+    assert!(st_restored.dedup_contains(77001).unwrap());
+    let _ = std::fs::remove_dir_all(&tmp2);
+
+    // Alert storm cooldown check
+    assert!(crate::notify::should_emit_alert("account_error", "测试告警A"));
+    assert!(!crate::notify::should_emit_alert("account_error", "测试告警A"));
+    assert!(crate::notify::should_emit_alert("account_error", "测试告警B"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_upload_path_sandbox_and_validation() {
+    use crate::config::{
+        resolve_safe_upload_path, validate_content_upload_paths, validate_profile_upload_paths,
+    };
+    use crate::models::{BroadcastContent, ProfilePlan};
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_sandbox_{}", uuid::Uuid::new_v4()));
+    let uploads = tmp.join("uploads");
+    let sub = uploads.join("nested");
+    std::fs::create_dir_all(&sub).unwrap();
+    let inside = uploads.join("img.png");
+    let outside = tmp.join("secret.txt");
+    std::fs::write(&inside, b"pngbytes").unwrap();
+    std::fs::write(&outside, b"secret").unwrap();
+
+    // Allowed: canonical file inside uploads_dir
+    let ok_path = resolve_safe_upload_path(&uploads, &inside.to_string_lossy()).unwrap();
+    assert_eq!(ok_path, std::fs::canonicalize(&inside).unwrap());
+
+    // Rejected: traversal escaping uploads_dir
+    let traversal = uploads.join("..").join("secret.txt");
+    assert!(resolve_safe_upload_path(&uploads, &traversal.to_string_lossy()).is_err());
+
+    // Rejected: absolute path outside uploads_dir
+    assert!(resolve_safe_upload_path(&uploads, &outside.to_string_lossy()).is_err());
+
+    // Rejected: directory path
+    assert!(resolve_safe_upload_path(&uploads, &sub.to_string_lossy()).is_err());
+
+    // Rejected: nonexistent file
+    assert!(
+        resolve_safe_upload_path(&uploads, &uploads.join("missing.jpg").to_string_lossy())
+            .is_err()
+    );
+
+    // Content validation
+    let mut content = BroadcastContent {
+        kind: "photo".into(),
+        text: "hi".into(),
+        image_path: Some(inside.to_string_lossy().to_string()),
+        image_paths: vec![],
+        link: String::new(),
+        parse_mode: "plain".into(),
+        drop_author: false,
+    };
+    assert!(validate_content_upload_paths(&uploads, &content).is_ok());
+
+    content.image_paths = vec![outside.to_string_lossy().to_string()];
+    assert!(validate_content_upload_paths(&uploads, &content).is_err());
+
+    // Profile validation (both avatar_path and avatar_paths)
+    let mut plan = ProfilePlan {
+        first_name: None,
+        last_name: String::new(),
+        about: None,
+        avatar_path: Some(inside.to_string_lossy().to_string()),
+        usernames: std::collections::HashMap::new(),
+        first_names: vec![],
+        abouts: vec![],
+        avatar_paths: vec![inside.to_string_lossy().to_string()],
+        randomize_order: false,
+    };
+    assert!(validate_profile_upload_paths(&uploads, &plan).is_ok());
+    plan.avatar_path = Some(outside.to_string_lossy().to_string());
+    assert!(validate_profile_upload_paths(&uploads, &plan).is_err());
+    plan.avatar_path = None;
+    plan.avatar_paths = vec![outside.to_string_lossy().to_string()];
+    assert!(validate_profile_upload_paths(&uploads, &plan).is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_ip_rate_limit_key_zip_bomb_range_and_utf8_filename() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use axum::http::{HeaderMap, HeaderValue};
+
+    use crate::api::history::{build_content_disposition, parse_byte_range};
+    use crate::auth::resolve_client_ip_key;
+    use crate::models::DedupEntry;
+    use crate::storage::read_zip_entry_limited;
+
+    // 1. 登录限流真实 IP：trust_proxy=false 必须忽略伪造 X-Forwarded-For；trust_proxy=true 优先 X-Real-IP，否则取 XFF 最右侧防伪造
+    let mut headers = HeaderMap::new();
+    headers.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4, 5.6.7.8"));
+    let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)), 54321);
+    assert_eq!(resolve_client_ip_key(&headers, Some(peer), false), "10.0.0.9");
+    assert_eq!(resolve_client_ip_key(&headers, Some(peer), true), "5.6.7.8");
+    headers.insert("x-real-ip", HeaderValue::from_static("9.8.7.6"));
+    assert_eq!(resolve_client_ip_key(&headers, Some(peer), true), "9.8.7.6");
+
+    // 2. ZIP 解压流防炸弹字节上限
+    let ok_data = vec![b'A'; 1024];
+    let read_ok = read_zip_entry_limited(Cursor::new(&ok_data), 1024, "ok.bin").unwrap();
+    assert_eq!(read_ok.len(), 1024);
+    let oversized = vec![b'B'; 1025];
+    assert!(read_zip_entry_limited(Cursor::new(&oversized), 1024, "bomb.bin").is_err());
+
+    // 3. RFC 9110 Range 解析（标准 / 开放尾部 / 后缀 / 越界 416 / 空文件 416）
+    assert_eq!(parse_byte_range("bytes=0-9", 100), Some(Ok((0, 9))));
+    assert_eq!(parse_byte_range("bytes=90-", 100), Some(Ok((90, 99))));
+    assert_eq!(parse_byte_range("bytes=-10", 100), Some(Ok((90, 99))));
+    assert_eq!(parse_byte_range("bytes=-500", 100), Some(Ok((0, 99))));
+    assert_eq!(parse_byte_range("bytes=100-120", 100), Some(Err(())));
+    assert_eq!(parse_byte_range("bytes=50-10", 100), Some(Err(())));
+    assert_eq!(parse_byte_range("bytes=0-1", 0), Some(Err(())));
+    assert_eq!(parse_byte_range("bytes=0-1, 2-3", 100), None);
+
+    // 4. RFC 5987 中文文件名 Content-Disposition 编码
+    let disp = build_content_disposition(false, "测试群聊记录.txt");
+    assert!(disp.starts_with("attachment; filename=\""));
+    assert!(disp.contains("filename*=UTF-8''%E6%B5%8B%E8%AF%95%E7%BE%A4%E8%81%8A%E8%AE%B0%E5%BD%95.txt"));
+
+    // 5. SQLite 单事务批量防重导入幂等验证
+    let tmp = std::env::temp_dir().join(format!("tg_panel_batch_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("p.sqlite3"),
+        tmp.join("d.sqlite3"),
+        tmp.join("l.jsonl"),
+    )
+    .unwrap();
+    let entries: Vec<DedupEntry> = (1..=500)
+        .map(|uid| DedupEntry {
+            user_id: uid,
+            status: "sent".into(),
+            sender_id: 42,
+            updated: now_str(),
+        })
+        .collect();
+    assert_eq!(st.dedup_import_batch(&entries).unwrap(), 500);
+    // 二次幂等导入应插入 0 条
+    assert_eq!(st.dedup_import_batch(&entries).unwrap(), 0);
+    assert_eq!(st.dedup_stats().unwrap(), (500, 0));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_new_features_tags_rbac_autoreply_and_analytics() {
+    use crate::api::accounts::normalize_tags;
+    use crate::auth::role_allows_route;
+    use crate::models::{
+        AccountConnection, AccountRecord, AutoReplyRule, BroadcastTarget, PanelUser, TargetPreset,
+        TaskItemRecord, TaskKind, TaskRecord,
+    };
+    use crate::telegram::direct_ops::match_auto_reply_rule;
+
+    // 1. 账号多标签规范化去重与上限
+    let norm = normalize_tags(&[
+        " 北美号 ".into(),
+        "".into(),
+        "北美号".into(),
+        "VIP".into(),
+        "vip".into(),
+        "养号池".into(),
+    ]);
+    assert_eq!(norm, vec!["北美号", "VIP", "养号池"]);
+
+    // 2. RBAC 路由权限矩阵（admin / operator / support）
+    assert!(role_allows_route("admin", "POST", "/users"));
+    assert!(role_allows_route("admin", "POST", "/accounts/export"));
+    assert!(!role_allows_route("operator", "POST", "/users"));
+    assert!(!role_allows_route("operator", "POST", "/accounts/export"));
+    assert!(!role_allows_route("operator", "PUT", "/settings"));
+    assert!(role_allows_route("operator", "POST", "/broadcast/tasks"));
+    assert!(role_allows_route("operator", "POST", "/direct/scrape"));
+    assert!(role_allows_route("operator", "POST", "/accounts/warmup"));
+    assert!(role_allows_route("support", "GET", "/inbox"));
+    assert!(role_allows_route("support", "POST", "/accounts/a1/messages/send"));
+    assert!(role_allows_route("support", "POST", "/auto-reply/rules"));
+    assert!(!role_allows_route("support", "POST", "/broadcast/tasks"));
+    assert!(!role_allows_route("support", "POST", "/accounts/delete"));
+
+    // 3. 私聊自动回复规则匹配引擎（contains / regex / any + 排除词）
+    let now = now_str();
+    let rule_kw = AutoReplyRule {
+        id: "r1".into(),
+        name: "咨询报价".into(),
+        enabled: true,
+        priority: 1,
+        match_mode: "contains".into(),
+        keywords: vec!["报价".into(), "price".into()],
+        exclude_keywords: vec!["招聘".into()],
+        reply_text: "您好".into(),
+        image_path: None,
+        notify_on_hit: true,
+        cooldown_minutes: 60,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    assert!(match_auto_reply_rule(&rule_kw, "请问最新 PRICE 是多少？"));
+    assert!(!match_auto_reply_rule(&rule_kw, "招聘报价员"));
+
+    let rule_any = AutoReplyRule {
+        id: "r2".into(),
+        name: "兜底欢迎语".into(),
+        enabled: true,
+        priority: 99,
+        match_mode: "any".into(),
+        keywords: vec![],
+        exclude_keywords: vec!["退订".into()],
+        reply_text: "欢迎咨询".into(),
+        image_path: None,
+        notify_on_hit: false,
+        cooldown_minutes: 120,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    assert!(match_auto_reply_rule(&rule_any, "你好在吗"));
+    assert!(!match_auto_reply_rule(&rule_any, "我要退订"));
+
+    // 4. SQLite 持久化：标签、RBAC 子账号、自动回复规则、14天深度分析与死群诊断
+    let tmp = std::env::temp_dir().join(format!("tg_panel_feat7_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("p.sqlite3"),
+        tmp.join("d.sqlite3"),
+        tmp.join("l.jsonl"),
+    )
+    .unwrap();
+
+    let acc1 = AccountRecord {
+        id: "acc_t1".into(),
+        session_path: "/tmp/t1.session".into(),
+        json_path: "/tmp/t1.json".into(),
+        phone: "+15550001".into(),
+        fingerprint: "fp1".into(),
+        name: "一号".into(),
+        username: "u1".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_checked_at: now.clone(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec!["北美号".into(), "老号".into()],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let acc2 = AccountRecord {
+        id: "acc_t2".into(),
+        session_path: "/tmp/t2.session".into(),
+        json_path: "/tmp/t2.json".into(),
+        phone: "+15550002".into(),
+        fingerprint: "fp2".into(),
+        name: "二号".into(),
+        username: "u2".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "双向受限".into(),
+        restriction_checked_at: now.clone(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec!["北美号".into()],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_account(&acc1).unwrap();
+    st.upsert_account(&acc2).unwrap();
+    assert_eq!(st.get_account("acc_t1").unwrap().unwrap().tags, vec!["北美号", "老号"]);
+
+    // PanelUser CRUD
+    st.upsert_panel_user(&PanelUser {
+        id: "u_op".into(),
+        username: "op1".into(),
+        password_hash: crate::auth::hash_password("OpSecret#1"),
+        role: "operator".into(),
+        enabled: true,
+        remark: "运营".into(),
+        token_version: 1,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    assert_eq!(st.list_panel_users().unwrap().len(), 1);
+    assert!(st.get_panel_user_by_username("op1").unwrap().is_some());
+
+    // AutoReplyRule CRUD
+    st.upsert_auto_reply_rule(&rule_kw).unwrap();
+    st.upsert_auto_reply_rule(&rule_any).unwrap();
+    assert_eq!(st.list_auto_reply_rules().unwrap().len(), 2);
+    assert!(!st.toggle_auto_reply_rule("r1", false).unwrap().unwrap().enabled);
+
+    // 写入多分类日志 + 死群失败任务项
+    st.append_log_with_operator("+15550001", "批量群发", "成功", "ok", "op1").unwrap();
+    st.append_log("+15550001", "批量单发", "成功", "dm1").unwrap();
+    st.append_log("+15550001", "自动养号", "成功", "warmup1").unwrap();
+
+    let dead_task = TaskRecord {
+        id: "t_dead".into(),
+        name: "群发测试".into(),
+        kind: TaskKind::Broadcast,
+        status: "已完成".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 3,
+        processed: 3,
+        succeeded: 0,
+        failed: 3,
+        skipped: 0,
+        config: serde_json::json!({}),
+        stats: serde_json::json!({}),
+    };
+    st.create_task(&dead_task).unwrap();
+    for i in 1..=3 {
+        st.upsert_task_item(&TaskItemRecord {
+            task_id: "t_dead".into(),
+            item_key: format!("r{i}::acc_t1::-100999"),
+            seq: i,
+            account_label: "+15550001".into(),
+            target_label: "已禁言测试死群".into(),
+            state: "失败".into(),
+            note: "CHAT_WRITE_FORBIDDEN".into(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    }
+
+    let presets = vec![TargetPreset {
+        id: "pre1".into(),
+        name: "主力群预设".into(),
+        targets: vec![BroadcastTarget {
+            account_id: "acc_t1".into(),
+            account_label: "+15550001".into(),
+            group_id: -100999,
+            group_title: "已禁言测试死群".into(),
+            group_type: "群组（超级群）".into(),
+            access_hash: None,
+            peer_kind: "channel".into(),
+        }],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    }];
+
+    let analytics = st
+        .compute_dashboard_analytics(14, &[acc1, acc2], &presets)
+        .unwrap();
+    assert_eq!(analytics.daily_stats.len(), 14);
+    assert!(analytics.op_breakdown.iter().any(|r| r.category == "批量群发"));
+    assert!(analytics.op_breakdown.iter().any(|r| r.category == "自动养号"));
+    assert_eq!(analytics.today_direct_by_account.get("+15550001"), Some(&1));
+    let na_tag = analytics.tag_health.iter().find(|t| t.tag == "北美号").unwrap();
+    assert_eq!(na_tag.total, 2);
+    assert_eq!(na_tag.restricted, 1);
+    assert_eq!(analytics.dead_groups.len(), 1);
+    assert_eq!(analytics.dead_groups[0].group_title, "已禁言测试死群");
+    assert_eq!(analytics.dead_groups[0].fail_count, 3);
+    assert_eq!(analytics.dead_groups[0].in_presets, 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_csrf_guard_otp_cache_audit_csv_and_vacuum_backup() {
+    use std::sync::Arc;
+
+    use axum::http::{HeaderMap, HeaderValue, Method, header};
+
+    use crate::api::history::extract_otp_from_text;
+    use crate::api::is_csrf_request_allowed;
+    use crate::config::AppConfig;
+    use crate::models::{AutoReplyRule, LogEntry, TaskKind, TaskRecord};
+    use crate::storage::{LogFilter, format_logs_as_csv};
+    use crate::tasks::TaskManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. 同源 CSRF 中间件策略矩阵验证
+    let mut h_cross = HeaderMap::new();
+    h_cross.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+    h_cross.insert(header::ORIGIN, HeaderValue::from_static("http://evil.example"));
+    assert!(is_csrf_request_allowed(&Method::GET, &h_cross, false));
+    assert!(!is_csrf_request_allowed(&Method::POST, &h_cross, false));
+
+    // 跨端口同主机同样必须拦截
+    let mut h_port = HeaderMap::new();
+    h_port.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+    h_port.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:9999"));
+    assert!(!is_csrf_request_allowed(&Method::DELETE, &h_port, false));
+
+    // 标准同源允许通过
+    let mut h_same = HeaderMap::new();
+    h_same.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+    h_same.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:8080"));
+    h_same.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+    assert!(is_csrf_request_allowed(&Method::POST, &h_same, false));
+
+    // Sec-Fetch-Site: cross-site 直接拦截
+    let mut h_sfs = HeaderMap::new();
+    h_sfs.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+    h_sfs.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+    assert!(!is_csrf_request_allowed(&Method::PUT, &h_sfs, false));
+
+    // Bearer 脚本调用放行
+    let mut h_bearer = HeaderMap::new();
+    h_bearer.insert(header::ORIGIN, HeaderValue::from_static("http://evil.example"));
+    h_bearer.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_static("Bearer test-jwt-token"),
+    );
+    assert!(is_csrf_request_allowed(&Method::POST, &h_bearer, false));
+
+    // 反代 X-Forwarded-Host 仅在 trust_proxy=true 时信任
+    let mut h_proxy = HeaderMap::new();
+    h_proxy.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+    h_proxy.insert("x-forwarded-host", HeaderValue::from_static("panel.example.com"));
+    h_proxy.insert(header::ORIGIN, HeaderValue::from_static("https://panel.example.com"));
+    assert!(!is_csrf_request_allowed(&Method::POST, &h_proxy, false));
+    assert!(is_csrf_request_allowed(&Method::POST, &h_proxy, true));
+
+    // 2. OnceLock 预编译 777000 验证码正则验证
+    assert_eq!(
+        extract_otp_from_text("Login code: 54321. Do not give this code to anyone."),
+        Some("54321".to_string())
+    );
+    assert_eq!(
+        extract_otp_from_text("您的登录验证码：889901，请勿泄露"),
+        Some("889901".to_string())
+    );
+    assert_eq!(extract_otp_from_text("普通欢迎通知文本"), None);
+
+    // 3. 日志 CSV 导出包含「操作人」列
+    let csv = format_logs_as_csv(&[LogEntry {
+        id: "l1".into(),
+        time: "2026-12-17 01:00:00".into(),
+        phone: "-".into(),
+        op: "批量删除账号".into(),
+        state: "成功".into(),
+        note: "移除 2 个账号".into(),
+        operator: "op_audit".into(),
+    }]);
+    assert!(csv.starts_with("\u{feff}时间,账号,操作类型,操作人,状态,详细结果\n"));
+    assert!(csv.contains(",op_audit,成功,"));
+
+    // 4. SQLite VACUUM INTO 原子热备份 + 跨库恢复 auto_reply_rules 计数 + operator 检索 + 常驻任务禁止重跑失败项
+    let tmp = std::env::temp_dir().join(format!("tg_panel_opt7_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "secret_12345678901234567890123456".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let now = now_str();
+    st.append_log_with_operator("-", "修改全局设置", "成功", "已保存", "op_audit")
+        .unwrap();
+    let by_op = st
+        .query_logs(
+            &LogFilter {
+                q: Some("op_audit".into()),
+                ..Default::default()
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(by_op.len(), 1);
+    assert_eq!(by_op[0].operator, "op_audit");
+
+    st.upsert_auto_reply_rule(&AutoReplyRule {
+        id: "ar_bak_1".into(),
+        name: "热备测试规则".into(),
+        enabled: true,
+        priority: 3,
+        match_mode: "contains".into(),
+        keywords: vec!["合作".into()],
+        exclude_keywords: vec![],
+        reply_text: "欢迎合作".into(),
+        image_path: None,
+        notify_on_hit: false,
+        cooldown_minutes: 30,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+
+    // 生成 VACUUM INTO 原子热备份 ZIP，并恢复至全新空库验证自动回复规则完整还原
+    let zip_bytes = st.build_backup_zip_for_config(&cfg).unwrap();
+    let tmp2 = std::env::temp_dir().join(format!("tg_panel_opt7_dst_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp2).unwrap();
+    let st_dst = Storage::open(
+        tmp2.join("p.sqlite3"),
+        tmp2.join("d.sqlite3"),
+        tmp2.join("l.jsonl"),
+    )
+    .unwrap();
+    let rep = st_dst.restore_from_backup_zip(&zip_bytes).unwrap();
+    assert_eq!(rep.source_format, "sqlite_backup");
+    assert_eq!(rep.auto_reply_rules, 1);
+    assert_eq!(st_dst.list_auto_reply_rules().unwrap().len(), 1);
+
+    // 验证常驻流式任务禁止误触发 retry_failed_task
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let mgr = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::new(HistoryClientPool::new()),
+        sse_tx,
+    );
+    let ar_task = TaskRecord {
+        id: "t_ar_watch".into(),
+        name: "自动回复监听".into(),
+        kind: TaskKind::AutoReply,
+        status: "已停止".into(),
+        created_at: now.clone(),
+        updated_at: now,
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 0,
+        processed: 0,
+        succeeded: 0,
+        failed: 1,
+        skipped: 0,
+        config: serde_json::json!({}),
+        stats: serde_json::json!({}),
+    };
+    st.create_task(&ar_task).unwrap();
+    let retry_err = mgr.retry_failed_task("t_ar_watch").unwrap_err();
+    assert!(retry_err.to_string().contains("恢复"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&tmp2);
+}
+
+#[test]
+fn test_upload_protection_webhook_ssrf_proxy_status_and_scheduler_guard() {
+    use std::sync::Arc;
+
+    use crate::config::load_or_create_secret;
+    use crate::models::{AutoReplyRule, ScheduledJob, TaskKind, TaskRecord};
+    use crate::notify::validate_webhook_url;
+    use crate::scheduler::{execute_scheduled_job, is_scheduled_job_running};
+    use crate::storage::clean_cache_dirs_with_protected;
+    use crate::tasks::TaskManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+    use crate::telegram::proxy::is_http_connect_ok_status;
+
+    // 1. Webhook SSRF 校验：放行空串与公网/内网常规 Webhook，拦截危险协议、环回与云元数据地址
+    assert!(validate_webhook_url("").is_ok());
+    assert!(validate_webhook_url("https://open.feishu.cn/open-apis/bot/v2/hook/abc").is_ok());
+    assert!(validate_webhook_url("http://192.168.1.50:9000/webhook").is_ok());
+    for bad in [
+        "file:///etc/passwd",
+        "ftp://example.com/hook",
+        "http://localhost:8080/api",
+        "https://api.localhost/hook",
+        "http://127.0.0.1:8080/hook",
+        "http://[::1]:8080/hook",
+        "http://0.0.0.0/hook",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[fe80::1]/hook",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+    ] {
+        assert!(
+            validate_webhook_url(bad).is_err(),
+            "应当拦截危险 Webhook URL: {bad}"
+        );
+    }
+
+    // 2. HTTP CONNECT 200 状态行解析兼容无原因短语与多版本代理响应
+    assert!(is_http_connect_ok_status("HTTP/1.1 200 Connection established"));
+    assert!(is_http_connect_ok_status("HTTP/1.1 200"));
+    assert!(is_http_connect_ok_status("HTTP/1.0 200 OK\r"));
+    assert!(!is_http_connect_ok_status("HTTP/1.1 407 Proxy Authentication Required"));
+    assert!(!is_http_connect_ok_status("HTTP/1.1 2000"));
+    assert!(!is_http_connect_ok_status(""));
+    assert!(!is_http_connect_ok_status("GARBAGE 200"));
+
+    // 3. 上传目录白名单清理：自动回复/定时计划/活跃任务引用的配图受保护，孤儿与已完成任务素材可清理
+    let tmp = std::env::temp_dir().join(format!("tg_panel_hardening_{}", uuid::Uuid::new_v4()));
+    let uploads = tmp.join("uploads");
+    let media_cache = tmp.join("media_cache");
+    std::fs::create_dir_all(&uploads).unwrap();
+    std::fs::create_dir_all(&media_cache).unwrap();
+
+    let ar_img = uploads.join("ar_keep.png");
+    let sched_img = uploads.join("sched_keep.png");
+    let active_img = uploads.join("active_task_keep.png");
+    let done_img = uploads.join("done_task_clean.png");
+    let orphan_img = uploads.join("orphan_clean.png");
+    for p in [&ar_img, &sched_img, &active_img, &done_img, &orphan_img] {
+        std::fs::write(p, b"imgdata").unwrap();
+    }
+
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("p.sqlite3"),
+            tmp.join("d.sqlite3"),
+            tmp.join("l.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = now_str();
+    st.upsert_auto_reply_rule(&AutoReplyRule {
+        id: "ar_prot".into(),
+        name: "配图规则".into(),
+        enabled: true,
+        priority: 1,
+        match_mode: "contains".into(),
+        keywords: vec!["图".into()],
+        exclude_keywords: vec![],
+        reply_text: "看图".into(),
+        image_path: Some(ar_img.to_string_lossy().to_string()),
+        notify_on_hit: false,
+        cooldown_minutes: 60,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+
+    st.upsert_scheduled_job(&ScheduledJob {
+        id: "sched_prot".into(),
+        name: "每日图文".into(),
+        job_type: "broadcast".into(),
+        enabled: true,
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "09:00".into(),
+        payload: serde_json::json!({
+            "content": { "image_paths": [sched_img.to_string_lossy().to_string()] }
+        }),
+        last_run_at: String::new(),
+        last_status: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+
+    st.create_task(&TaskRecord {
+        id: "t_active_prot".into(),
+        name: "断点续跑群发".into(),
+        kind: TaskKind::Broadcast,
+        status: "已中断，待继续".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 1,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::json!({
+            "content": { "image_path": active_img.to_string_lossy().to_string() },
+            "_scheduled_job_id": "sched_prot"
+        }),
+        stats: serde_json::json!({}),
+    })
+    .unwrap();
+
+    st.create_task(&TaskRecord {
+        id: "t_done_clean".into(),
+        name: "已结束群发".into(),
+        kind: TaskKind::Broadcast,
+        status: "已完成".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 1,
+        processed: 1,
+        succeeded: 1,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::json!({
+            "content": { "image_path": done_img.to_string_lossy().to_string() }
+        }),
+        stats: serde_json::json!({}),
+    })
+    .unwrap();
+
+    let protected = st.collect_referenced_upload_paths();
+    let (removed, _freed) = clean_cache_dirs_with_protected(
+        &media_cache,
+        &uploads,
+        7,
+        256,
+        false,
+        Some(0),
+        Some(&protected),
+    );
+    assert_eq!(removed, 2, "应仅清理孤儿文件与已完成任务素材");
+    assert!(ar_img.exists());
+    assert!(sched_img.exists());
+    assert!(active_img.exists());
+    assert!(!done_img.exists());
+    assert!(!orphan_img.exists());
+
+    // 4. 定时计划防重入检查：当来源计划已有运行中任务时，拒绝重叠触发
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let mgr = TaskManager::new(
+        Arc::clone(&st),
+        uploads.clone(),
+        Arc::new(HistoryClientPool::new()),
+        sse_tx,
+    );
+    assert!(!is_scheduled_job_running("sched_prot", &st, &mgr));
+    mgr.insert_running_for_test("t_active_prot");
+    assert!(is_scheduled_job_running("sched_prot", &st, &mgr));
+    let job = st.list_scheduled_jobs().unwrap().into_iter().next().unwrap();
+    let err_msg = execute_scheduled_job(&job, &st, &mgr, true).unwrap_err();
+    assert!(err_msg.contains("仍在运行中"));
+
+    // 5. Unix 下 JWT 持久化密钥文件权限强制收敛至 0600（新建与既有宽松权限加固）
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let secret_path = tmp.join(".jwt_secret");
+        let s1 = load_or_create_secret(&secret_path).unwrap();
+        assert_eq!(s1.len(), 64);
+        let mode1 = std::fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode1, 0o600);
+
+        // 模拟既有密钥文件权限过宽（0644），再次加载时应自动收紧回 0600
+        std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let s2 = load_or_create_secret(&secret_path).unwrap();
+        assert_eq!(s1, s2);
+        let mode2 = std::fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode2, 0o600);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_rbac_hardening_secret_masking_token_isolation_and_pool_sig() {
+    use crate::api::accounts::redact_account_for_role;
+    use crate::api::system::settings_db::redact_settings_for_role;
+    use crate::auth::{issue_token_with_role, role_allows_route, verify_token_claims};
+    use crate::models::{
+        AccountConnection, AccountRecord, AppSettings, ConnectionMode, PanelUser, ProxyType,
+    };
+    use crate::telegram::history_ops::history_connection_signature;
+
+    // 1. RBAC 高危边界收口：禁止 operator 清空审计日志、探测通知渠道、改 2FA 与踢设备
+    assert!(role_allows_route("admin", "DELETE", "/logs"));
+    assert!(role_allows_route("admin", "POST", "/notifications/test"));
+    assert!(role_allows_route("admin", "POST", "/accounts/a1/2fa"));
+    assert!(role_allows_route("admin", "POST", "/accounts/a1/devices/kick"));
+
+    assert!(!role_allows_route("operator", "DELETE", "/logs"));
+    assert!(!role_allows_route("operator", "POST", "/notifications/test"));
+    assert!(!role_allows_route("operator", "POST", "/accounts/a1/2fa"));
+    assert!(!role_allows_route("operator", "GET", "/accounts/a1/2fa"));
+    assert!(!role_allows_route("operator", "POST", "/accounts/a1/devices/kick"));
+    // 常规运营读日志仍放行
+    assert!(role_allows_route("operator", "GET", "/logs"));
+
+    // 2. 全局设置与账号列表按角色脱敏：非 admin 不可见全局代理账密与告警密钥；support 不可见账号代理账密
+    let mut s = AppSettings::default();
+    s.proxy_mode = "proxy".into();
+    s.proxy_user = "corp_user".into();
+    s.proxy_pass = "super_secret_proxy".into();
+    s.notify_webhook_url = "https://open.feishu.cn/open-apis/bot/v2/hook/secret".into();
+    s.notify_tg_bot_token = "123456:BOT_SECRET".into();
+    s.notify_tg_chat_id = "-100998877".into();
+
+    let s_admin = redact_settings_for_role(s.clone(), "admin");
+    assert_eq!(s_admin.proxy_pass, "super_secret_proxy");
+    assert_eq!(s_admin.notify_tg_bot_token, "123456:BOT_SECRET");
+
+    for non_admin in ["operator", "support"] {
+        let masked = redact_settings_for_role(s.clone(), non_admin);
+        assert!(masked.proxy_user.is_empty());
+        assert!(masked.proxy_pass.is_empty());
+        assert!(masked.notify_webhook_url.is_empty());
+        assert!(masked.notify_tg_bot_token.is_empty());
+        assert!(masked.notify_tg_chat_id.is_empty());
+        // 非敏感业务默认值完整保留
+        assert_eq!(masked.send_interval, s.send_interval);
+    }
+
+    let now = now_str();
+    let acc = AccountRecord {
+        id: "acc_sec".into(),
+        session_path: "/tmp/s.session".into(),
+        json_path: "/tmp/s.json".into(),
+        phone: "+15551234".into(),
+        fingerprint: "fp_sec".into(),
+        name: "测试号".into(),
+        username: "u_sec".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_checked_at: now.clone(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        connection: AccountConnection {
+            mode: ConnectionMode::Proxy,
+            proxy_type: ProxyType::Socks5,
+            addr: "1.2.3.4".into(),
+            port: 1080,
+            username: "acc_proxy_u".into(),
+            password: "acc_proxy_p".into(),
+            password_required: false,
+        },
+        remark: String::new(),
+        tags: vec![],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    assert_eq!(
+        redact_account_for_role(acc.clone(), "operator").connection.password,
+        "acc_proxy_p"
+    );
+    let acc_sup = redact_account_for_role(acc.clone(), "support");
+    assert!(acc_sup.connection.username.is_empty());
+    assert!(acc_sup.connection.password.is_empty());
+
+    // 3. 历史连接池签名完整覆盖 proxy_type / proxy_user / proxy_pass
+    let sig_base = history_connection_signature(&acc, &s);
+    let mut s_type = s.clone();
+    s_type.proxy_type = ProxyType::Http;
+    assert_ne!(sig_base, history_connection_signature(&acc, &s_type));
+    let mut s_user = s.clone();
+    s_user.proxy_user = "other_user".into();
+    assert_ne!(sig_base, history_connection_signature(&acc, &s_user));
+    let mut s_pass = s.clone();
+    s_pass.proxy_pass = "other_pass".into();
+    assert_ne!(sig_base, history_connection_signature(&acc, &s_pass));
+
+    // 4. 子账号独立 token_version 持久化与会话隔离（子账号递增版本不影响主管理员全局版本）
+    let tmp = std::env::temp_dir().join(format!("tg_panel_tokiso_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "iso_secret_1234567890123456789012".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let st = Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap();
+    let mut sub = PanelUser {
+        id: "u_iso".into(),
+        username: "sup_iso".into(),
+        password_hash: crate::auth::hash_password("Pass#1234"),
+        role: "support".into(),
+        enabled: true,
+        remark: String::new(),
+        token_version: 1,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_panel_user(&sub).unwrap();
+    let (admin_tok, _) = issue_token_with_role(&cfg, "admin", "admin", 1).unwrap();
+    let (sub_tok_v1, _) = issue_token_with_role(&cfg, "sup_iso", "support", 1).unwrap();
+
+    // 仅递增子账号版本至 2，不改动主管理员全局版本
+    sub.token_version = 2;
+    st.upsert_panel_user(&sub).unwrap();
+    let reloaded_sub = st.get_panel_user_by_username("sup_iso").unwrap().unwrap();
+    assert_eq!(reloaded_sub.token_version, 2);
+    assert_eq!(st.get_token_version().unwrap(), 1);
+
+    // 校验：子账号旧令牌 ver=1 != 2 失效，主管理员令牌 ver=1 == 1 保持有效
+    let admin_claims = verify_token_claims(&cfg, &admin_tok).unwrap();
+    let sub_claims = verify_token_claims(&cfg, &sub_tok_v1).unwrap();
+    assert_eq!(admin_claims.ver, st.get_token_version().unwrap());
+    assert_ne!(sub_claims.ver, reloaded_sub.token_version);
+
+    // 验证 SQLite 备份 ZIP 恢复时也能完整还原团队子账号及其 token_version
+    let sq_zip = st.build_backup_zip_for_config(&cfg).unwrap();
+    let tmp2 = std::env::temp_dir().join(format!("tg_panel_tokiso_r_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp2).unwrap();
+    let st2 = Storage::open(
+        tmp2.join("p.sqlite3"),
+        tmp2.join("d.sqlite3"),
+        tmp2.join("l.jsonl"),
+    )
+    .unwrap();
+    let rrep = st2.restore_from_backup_zip(&sq_zip).unwrap();
+    assert_eq!(rrep.panel_users, 1);
+    let restored = st2.get_panel_user_by_username("sup_iso").unwrap().unwrap();
+    assert_eq!(restored.token_version, 2);
+    assert!(crate::auth::verify_password_hash(&restored.password_hash, "Pass#1234"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&tmp2);
+}
+
+#[test]
+fn test_auth_error_classification_and_profile_recount() {
+    use std::sync::Arc;
+
+    use crate::models::{TaskItemRecord, TaskKind, TaskRecord};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::classify_auth_check_error;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. 代理/网络超时绝不能误判为「登录失效」，仅真正会话注销/封禁才标为「登录失效」
+    assert_eq!(classify_auth_check_error("连接超时，请检查网络或代理"), "连接超时");
+    assert_eq!(classify_auth_check_error("proxy handshake timeout"), "连接超时");
+    assert_eq!(classify_auth_check_error("网络连接中断"), "连接失败");
+    assert_eq!(classify_auth_check_error("登录已失效，请重新导入有效协议号"), "登录失效");
+    assert_eq!(classify_auth_check_error("RPC AUTH_KEY_UNREGISTERED"), "登录失效");
+    assert_eq!(classify_auth_check_error("账号已被封禁或停用"), "登录失效");
+
+    // 2. ProfileEdit 任务进度核算仅计入单号汇总项 acc:{aid}，避免分项明细导致进度超过 100%
+    let tmp = std::env::temp_dir().join(format!("tg_panel_prof_cnt_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("p.sqlite3"),
+            tmp.join("d.sqlite3"),
+            tmp.join("l.jsonl"),
+        )
+        .unwrap(),
+    );
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let mgr = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::new(HistoryClientPool::new()),
+        sse_tx,
+    );
+    let now = now_str();
+    let mut prof_task = TaskRecord {
+        id: "t_prof_1".into(),
+        name: "批量资料修改".into(),
+        kind: TaskKind::ProfileEdit,
+        status: "执行中".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 2,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::json!({}),
+        stats: serde_json::json!({}),
+    };
+    st.create_task(&prof_task).unwrap();
+    // 写入 2 个账号的 4 个字段明细 + 2 条单号汇总项（共 6 条记录）
+    for (seq, key, state) in [
+        (1, "field:a1:姓名", "成功"),
+        (2, "field:a1:头像", "成功"),
+        (3, "acc:a1", "成功"),
+        (4, "field:a2:姓名", "失败"),
+        (5, "field:a2:简介", "成功"),
+        (6, "acc:a2", "失败"),
+    ] {
+        st.upsert_task_item(&TaskItemRecord {
+            task_id: "t_prof_1".into(),
+            item_key: key.into(),
+            seq,
+            account_label: "acc".into(),
+            target_label: "资料".into(),
+            state: state.into(),
+            note: String::new(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    }
+    mgr.recount_task_from_items(&mut prof_task);
+    assert_eq!(prof_task.processed, 2);
+    assert_eq!(prof_task.succeeded, 1);
+    assert_eq!(prof_task.failed, 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_schedule_payload_validation_and_sandbox() {
+    use crate::api::system::templates_schedules::validate_schedule_payload;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_sched_val_{}", uuid::Uuid::new_v4()));
+    let uploads = tmp.join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let ok_img = uploads.join("ok.jpg");
+    let bad_img = tmp.join("escape.jpg");
+    std::fs::write(&ok_img, b"jpg").unwrap();
+    std::fs::write(&bad_img, b"secret").unwrap();
+
+    // 1. 合法定时群发（配图位于 uploads 沙箱内）应放行
+    let valid_bc = serde_json::json!({
+        "targets": [{
+            "account_id": "a1",
+            "account_label": "+1",
+            "group_id": -1001,
+            "group_title": "测试群",
+            "group_type": "超级群",
+            "peer_kind": "channel"
+        }],
+        "content": {
+            "kind": "photo",
+            "text": "hello",
+            "image_path": ok_img.to_string_lossy().to_string(),
+            "image_paths": [],
+            "link": "",
+            "parse_mode": "plain",
+            "drop_author": false
+        },
+        "interval": 10,
+        "rounds": 1,
+        "round_interval": 60,
+        "auto_leave": false,
+        "concurrency": 1
+    });
+    assert!(validate_schedule_payload(&uploads, "broadcast", &valid_bc).is_ok());
+
+    // 2. 越权逃逸路径必须被拦截
+    let mut bad_bc = valid_bc.clone();
+    bad_bc["content"]["image_path"] = serde_json::json!(bad_img.to_string_lossy().to_string());
+    assert!(validate_schedule_payload(&uploads, "broadcast", &bad_bc).is_err());
+
+    // 3. 空目标定时群发必须被拦截
+    let mut empty_bc = valid_bc;
+    empty_bc["targets"] = serde_json::json!([]);
+    assert!(validate_schedule_payload(&uploads, "broadcast", &empty_bc).is_err());
+
+    // 4. 定时养号缺少频道且未开收藏夹保活应被拦截；开启保活后放行
+    let bad_wu = serde_json::json!({
+        "account_ids": ["a1"],
+        "channel_links": [],
+        "save_note_to_self": false
+    });
+    assert!(validate_schedule_payload(&uploads, "warmup", &bad_wu).is_err());
+    let ok_wu = serde_json::json!({
+        "account_ids": ["a1"],
+        "channel_links": ["@telegram"],
+        "save_note_to_self": false
+    });
+    assert!(validate_schedule_payload(&uploads, "warmup", &ok_wu).is_ok());
+
+    // 5. 不支持的任务类型被拒绝
+    assert!(validate_schedule_payload(&uploads, "unknown_type", &serde_json::json!({})).is_err());
+
+    // 6. support 角色资源级任务权限校验：可启停/改名/删除 AutoReply，不可触碰群发/批量停止/清理全部任务
+    assert!(crate::auth::role_allows_route("support", "POST", "/tasks/t1/stop"));
+    assert!(crate::auth::role_allows_route("support", "POST", "/tasks/t1/resume"));
+    assert!(crate::auth::role_allows_route("support", "DELETE", "/tasks/t1"));
+    assert!(!crate::auth::role_allows_route("support", "POST", "/tasks/stop-all"));
+    assert!(!crate::auth::role_allows_route("support", "POST", "/tasks/purge-finished"));
+    assert!(!crate::auth::role_allows_route("support", "POST", "/tasks/t1/clone"));
+    assert!(crate::api::system::ensure_task_mutation_allowed("support", TaskKind::AutoReply).is_ok());
+    assert!(crate::api::system::ensure_task_mutation_allowed("support", TaskKind::Broadcast).is_err());
+    assert!(crate::api::system::ensure_task_mutation_allowed("operator", TaskKind::Broadcast).is_ok());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round4_parser_matcher_image_limits_and_sqlite_indexes() {
+    use crate::models::WatchOptions;
+    use crate::telegram::account_ops::decode_image_safely;
+    use crate::telegram::direct_ops::KeywordMatcher;
+    use crate::telegram::parser::{MessageSource, parse_group_targets, parse_message_link};
+    use crate::telegram::session::read_account_metadata;
+
+    // 1. 公开用户名去重忽略大小写；私有邀请与共享文件夹 token 严格区分大小写
+    let targets = parse_group_targets(
+        "@DemoGroup\n@demogroup\nhttps://t.me/+AbCdEf12\nhttps://t.me/+abcdef12\nhttps://t.me/addlist/FoldA\nhttps://t.me/addlist/folda",
+    )
+    .expect("targets parse");
+    assert_eq!(targets.len(), 5);
+
+    // 2. 论坛话题群三段消息链接与 telegram.dog 域名支持
+    match parse_message_link("https://t.me/c/123456789/12/345").expect("forum private") {
+        MessageSource::ChannelId {
+            bare_channel_id,
+            msg_id,
+        } => {
+            assert_eq!(bare_channel_id, 123456789);
+            assert_eq!(msg_id, 345);
+        }
+        _ => panic!("expected ChannelId"),
+    }
+    match parse_message_link("https://telegram.dog/my_forum/9/88").expect("forum public") {
+        MessageSource::Username { username, msg_id } => {
+            assert_eq!(username, "my_forum");
+            assert_eq!(msg_id, 88);
+        }
+        _ => panic!("expected Username"),
+    }
+
+    // 3. 仅设置排除词时（非关键词模式），空文本（纯图片/贴纸）不被误杀，含排除词被拦截
+    let excl_only = KeywordMatcher::build(&WatchOptions {
+        history_limit: None,
+        keywords: vec![],
+        exclude_keywords: vec!["广告".into()],
+        match_mode: "contains".into(),
+    })
+    .expect("excl_only matcher");
+    assert!(!excl_only.active);
+    assert!(excl_only.is_match(""));
+    assert!(excl_only.is_match("普通聊天消息"));
+    assert!(!excl_only.is_match("这是一条广告信息"));
+
+    let kw_mode = KeywordMatcher::build(&WatchOptions {
+        history_limit: Some(0),
+        keywords: vec!["合作".into()],
+        exclude_keywords: vec!["广告".into()],
+        match_mode: "contains".into(),
+    })
+    .expect("kw matcher");
+    assert!(!kw_mode.is_match(""));
+    assert!(kw_mode.is_match("咨询商务合作"));
+    assert!(!kw_mode.is_match("广告合作"));
+
+    // 4. 安全图片解码器拒绝无效载荷
+    assert!(decode_image_safely(b"not-an-image").is_err());
+
+    // 5. 元数据读取兼容标准字段名（device_model / system_version / lang_code）
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r4_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let json_path = tmp.join("acc.json");
+    std::fs::write(
+        &json_path,
+        r#"{"api_id":2040,"api_hash":"0123456789abcdef0123456789abcdef","phone":"+15550001111","device_model":"MacBookPro","system_version":"macOS 15","lang_code":"zh","system_lang_code":"zh-hans"}"#,
+    )
+    .unwrap();
+    let meta = read_account_metadata(&json_path).expect("read_account_metadata");
+    assert_eq!(meta.device_model, "MacBookPro");
+    assert_eq!(meta.system_version, "macOS 15");
+    assert_eq!(meta.lang_code, "zh");
+    assert_eq!(meta.system_lang_code, "zh-hans");
+
+    // 6. SQLite 引擎补齐高频索引（与 MySQL 对齐）
+    let db_path = tmp.join("panel.sqlite3");
+    let dedup_path = tmp.join("dedup.sqlite3");
+    let logs_path = tmp.join("logs.jsonl");
+    let _store = crate::storage::Storage::open(
+        db_path.clone(),
+        dedup_path.clone(),
+        logs_path,
+    )
+    .expect("open sqlite");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let idx_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_accounts_phone','idx_accounts_created','idx_tasks_created','idx_tasks_status','idx_auto_reply_priority')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(idx_count, 5);
+    let dconn = rusqlite::Connection::open(&dedup_path).unwrap();
+    let didx_count: i64 = dconn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_recipients_updated','idx_recipients_status')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(didx_count, 2);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round5_media_xss_guard_and_proxy_colon_password() {
+    use crate::api::history::sanitize_media_response;
+    use crate::models::ProxyType;
+    use crate::telegram::proxy::parse_proxy_lines;
+
+    // 1. 安全位图/音视频默认允许 inline，显式 download 时转 attachment
+    assert_eq!(
+        sanitize_media_response("image/jpeg", false),
+        ("image/jpeg".to_string(), true)
+    );
+    assert_eq!(
+        sanitize_media_response("image/png; charset=binary", true),
+        ("image/png".to_string(), false)
+    );
+    assert_eq!(
+        sanitize_media_response("video/mp4", false),
+        ("video/mp4".to_string(), true)
+    );
+    assert_eq!(
+        sanitize_media_response("audio/ogg", false),
+        ("audio/ogg".to_string(), true)
+    );
+
+    // 2. HTML / SVG / XML / JS 等主动内容强制降级为 octet-stream 且禁止 inline，阻断同源 XSS
+    for dangerous in [
+        "text/html",
+        "text/html; charset=utf-8",
+        "image/svg+xml",
+        "application/xhtml+xml",
+        "application/xml",
+        "text/javascript",
+    ] {
+        let (ct, inline) = sanitize_media_response(dangerous, false);
+        assert_eq!(ct, "application/octet-stream", "failed for {dangerous}");
+        assert!(!inline, "must disallow inline for {dangerous}");
+    }
+
+    // 3. 普通非媒体文件保留 MIME 但强制 attachment 下载
+    assert_eq!(
+        sanitize_media_response("application/zip", false),
+        ("application/zip".to_string(), false)
+    );
+
+    // 4. 住宅代理 host:port:user:pass 中密码自带冒号应完整保留
+    let proxies = parse_proxy_lines("1.2.3.4:1080:user_us:pass:session123:ttl60", ProxyType::Socks5)
+        .expect("parse residential proxy with colons in password");
+    assert_eq!(proxies.len(), 1);
+    assert_eq!(proxies[0].addr, "1.2.3.4");
+    assert_eq!(proxies[0].port, 1080);
+    assert_eq!(proxies[0].username, "user_us");
+    assert_eq!(proxies[0].password, "pass:session123:ttl60");
+}
+
+#[test]
+fn test_round6_bot_token_and_webhook_ip_guard() {
+    use std::net::IpAddr;
+
+    use crate::notify::{is_forbidden_webhook_ip, validate_telegram_bot_token};
+
+    // 1. 高危回环、未指定与云元数据链路本地 IP 均被拒绝（含 IPv4-mapped IPv6）
+    for blocked in [
+        "127.0.0.1",
+        "127.12.34.56",
+        "169.254.169.254",
+        "0.0.0.0",
+        "::1",
+        "::",
+        "fe80::1",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+    ] {
+        let ip: IpAddr = blocked.parse().unwrap();
+        assert!(is_forbidden_webhook_ip(ip), "must block {blocked}");
+    }
+    // 合法公网与企业内网地址放行
+    for allowed in ["1.1.1.1", "10.0.0.8", "192.168.1.50", "2606:4700:4700::1111"] {
+        let ip: IpAddr = allowed.parse().unwrap();
+        assert!(!is_forbidden_webhook_ip(ip), "must allow {allowed}");
+    }
+
+    // 2. Telegram Bot Token 格式与路径注入校验
+    assert!(validate_telegram_bot_token("").is_ok());
+    assert!(validate_telegram_bot_token("123456789:AAH_valid-Token_09").is_ok());
+    assert!(validate_telegram_bot_token("123456:bad/path").is_err());
+    assert!(validate_telegram_bot_token("123456:bad?query=1").is_err());
+    assert!(validate_telegram_bot_token("123456:bad#frag").is_err());
+    assert!(validate_telegram_bot_token("missing_colon_token").is_err());
+}
+
+#[test]
+fn test_round7_sse_boxing_and_support_logs_rbac() {
+    use crate::auth::role_allows_route;
+    use crate::models::{SseEvent, TaskKind, TaskRecord};
+
+    // 1. support 角色不可再读取包含管理员登录 IP 的系统日志
+    assert!(!role_allows_route("support", "GET", "/logs"));
+    assert!(!role_allows_route("support", "GET", "/logs/export"));
+    assert!(role_allows_route("operator", "GET", "/logs"));
+
+    // 2. SseEvent 装箱优化保持内存紧凑且 JSON 序列化结构完全向后兼容
+    assert!(
+        std::mem::size_of::<SseEvent>() <= 256,
+        "SseEvent enum size regressed: {} bytes",
+        std::mem::size_of::<SseEvent>()
+    );
+    let task = TaskRecord {
+        id: "t-box-1".into(),
+        name: "演示任务".into(),
+        kind: TaskKind::Broadcast,
+        status: "执行中".into(),
+        created_at: "2026-12-17 09:00:00".into(),
+        updated_at: "2026-12-17 09:00:00".into(),
+        hold_until: 0.0,
+        summary: "ok".into(),
+        countdown: String::new(),
+        total: 1,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::json!({}),
+        stats: serde_json::json!({}),
+    };
+    let val = serde_json::to_value(SseEvent::TaskUpdated(Box::new(task))).unwrap();
+    assert_eq!(val["event"], "task_updated");
+    assert_eq!(val["data"]["id"], "t-box-1");
+}
+
+#[test]
+fn test_round9_csp_preservation_sse_rbac_and_ring_logs() {
+    use std::collections::HashSet;
+
+    use axum::http::{HeaderMap, HeaderValue, header};
+
+    use crate::api::{apply_default_security_headers, filter_sse_event_for_role};
+    use crate::models::{
+        AccountConnection, AccountRecord, AutoReplyRule, ConnectionMode, LogEntry, ProxyType,
+        SseEvent, TaskItemRecord, TaskKind, TaskRecord,
+    };
+    use crate::storage::Storage;
+
+    // 1. 路由自定义更严格的 CSP（如媒体代理 sandbox 策略）不可被默认安全头中间件覆盖
+    let mut media_headers = HeaderMap::new();
+    media_headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; media-src 'self'; img-src 'self'; sandbox"),
+    );
+    apply_default_security_headers(&mut media_headers);
+    assert_eq!(
+        media_headers
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "default-src 'none'; media-src 'self'; img-src 'self'; sandbox"
+    );
+    assert_eq!(
+        media_headers
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "nosniff"
+    );
+
+    let mut normal_headers = HeaderMap::new();
+    apply_default_security_headers(&mut normal_headers);
+    assert_eq!(
+        normal_headers
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+    );
+
+    // 2. SSE 事件按 RBAC 角色过滤与脱敏：support 角色不可收到代理账密、系统日志与非自动回复任务
+    let acc = AccountRecord {
+        id: "acc-r9".into(),
+        session_path: "/tmp/a.session".into(),
+        json_path: "/tmp/a.json".into(),
+        phone: "+15550001234".into(),
+        fingerprint: "fp".into(),
+        name: "Demo".into(),
+        username: "demo".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        connection: AccountConnection {
+            mode: ConnectionMode::Proxy,
+            proxy_type: ProxyType::Socks5,
+            addr: "1.2.3.4".into(),
+            port: 1080,
+            username: "secret_user".into(),
+            password: "secret_pass".into(),
+            password_required: false,
+        },
+        remark: String::new(),
+        tags: vec![],
+        is_master: false,
+        created_at: "2026-12-17 09:00:00".into(),
+        updated_at: "2026-12-17 09:00:00".into(),
+    };
+    let mut support_allowed = HashSet::new();
+    match filter_sse_event_for_role(
+        SseEvent::AccountUpdated(Box::new(acc.clone())),
+        "support",
+        &mut support_allowed,
+    ) {
+        Some(SseEvent::AccountUpdated(redacted)) => {
+            assert_eq!(redacted.connection.username, "");
+            assert_eq!(redacted.connection.password, "");
+            assert_eq!(redacted.connection.addr, "1.2.3.4");
+        }
+        other => panic!("expected redacted AccountUpdated, got {other:?}"),
+    }
+    match filter_sse_event_for_role(
+        SseEvent::AccountUpdated(Box::new(acc)),
+        "admin",
+        &mut support_allowed,
+    ) {
+        Some(SseEvent::AccountUpdated(full)) => {
+            assert_eq!(full.connection.username, "secret_user");
+            assert_eq!(full.connection.password, "secret_pass");
+        }
+        other => panic!("expected full AccountUpdated for admin, got {other:?}"),
+    }
+
+    let log_ev = SseEvent::LogAdded(LogEntry {
+        id: "l1".into(),
+        time: "2026-12-17 09:00:00".into(),
+        phone: "-".into(),
+        op: "管理员登录".into(),
+        state: "成功".into(),
+        note: "IP 10.0.0.1".into(),
+        operator: "admin".into(),
+    });
+    assert!(filter_sse_event_for_role(log_ev.clone(), "support", &mut support_allowed).is_none());
+    assert!(filter_sse_event_for_role(log_ev, "operator", &mut support_allowed).is_some());
+
+    let mk_task = |id: &str, kind: TaskKind| TaskRecord {
+        id: id.into(),
+        name: "任务".into(),
+        kind,
+        status: "执行中".into(),
+        created_at: "2026-12-17 09:00:00".into(),
+        updated_at: "2026-12-17 09:00:00".into(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 1,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::json!({}),
+        stats: serde_json::json!({}),
+    };
+    assert!(
+        filter_sse_event_for_role(
+            SseEvent::TaskUpdated(Box::new(mk_task("t-bc", TaskKind::Broadcast))),
+            "support",
+            &mut support_allowed,
+        )
+        .is_none()
+    );
+    assert!(
+        filter_sse_event_for_role(
+            SseEvent::TaskUpdated(Box::new(mk_task("t-ar", TaskKind::AutoReply))),
+            "support",
+            &mut support_allowed,
+        )
+        .is_some()
+    );
+    let mk_item = |task_id: &str| TaskItemRecord {
+        task_id: task_id.into(),
+        item_key: "k1".into(),
+        seq: 1,
+        account_label: "+1".into(),
+        target_label: "target".into(),
+        state: "成功".into(),
+        note: String::new(),
+        updated_at: "2026-12-17 09:00:00".into(),
+    };
+    assert!(
+        filter_sse_event_for_role(
+            SseEvent::TaskItemUpdated(mk_item("t-bc")),
+            "support",
+            &mut support_allowed,
+        )
+        .is_none()
+    );
+    assert!(
+        filter_sse_event_for_role(
+            SseEvent::TaskItemUpdated(mk_item("t-ar")),
+            "support",
+            &mut support_allowed,
+        )
+        .is_some()
+    );
+
+    // 3. SQLite 环形日志读取顺序 + 主键点查开关自动回复规则 + 事务批量黑名单
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r9_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let store = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .expect("open sqlite");
+
+    for i in 1..=10 {
+        store
+            .append_log("-", "测试操作", "成功", &format!("note-{i}"))
+            .unwrap();
+    }
+    let recent3 = store.read_logs(3).unwrap();
+    assert_eq!(recent3.len(), 3);
+    assert_eq!(recent3[0].note, "note-10");
+    assert_eq!(recent3[1].note, "note-9");
+    assert_eq!(recent3[2].note, "note-8");
+    assert_eq!(store.read_logs(0).unwrap().len(), 10);
+
+    let rule = AutoReplyRule {
+        id: "ar-r9".into(),
+        name: "自动回复测试".into(),
+        enabled: true,
+        priority: 10,
+        match_mode: "contains".into(),
+        keywords: vec!["hi".into()],
+        exclude_keywords: vec![],
+        reply_text: "hello".into(),
+        image_path: None,
+        notify_on_hit: false,
+        cooldown_minutes: 5,
+        created_at: "2026-12-17 09:00:00".into(),
+        updated_at: "2026-12-17 09:00:00".into(),
+    };
+    store.upsert_auto_reply_rule(&rule).unwrap();
+    let toggled = store.toggle_auto_reply_rule("ar-r9", false).unwrap().unwrap();
+    assert!(!toggled.enabled);
+    assert_eq!(toggled.name, "自动回复测试");
+    assert!(store.toggle_auto_reply_rule("missing-id", true).unwrap().is_none());
+
+    let added = store.dedup_add_blacklist(&[1001, 1002, -5, 0, 1003]).unwrap();
+    assert_eq!(added, 3);
+    assert!(store.dedup_contains(1002).unwrap());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round10_backup_restore_sanitization() {
+    use std::io::Write;
+
+    use crate::auth::hash_password;
+    use crate::models::{AppSettings, AutoReplyRule, ScheduledJob};
+    use crate::storage::Storage;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r10_{}", uuid::Uuid::new_v4()));
+    let uploads = tmp.join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let valid_img = uploads.join("ok.jpg");
+    let escape_img = tmp.join("victim.session");
+    std::fs::write(&valid_img, b"jpg").unwrap();
+    std::fs::write(&escape_img, b"secret-session").unwrap();
+
+    // 构造携带 SSRF Webhook、非法 Bot Token、逃逸路径及非法角色的伪造 JSON 备份 ZIP
+    let mut bad_settings = AppSettings::default();
+    bad_settings.notify_webhook_url = "http://169.254.169.254/latest/meta-data/".into();
+    bad_settings.notify_tg_bot_token = "123456:bad/path?x=1".into();
+    bad_settings.send_interval = 0;
+
+    let bad_job = ScheduledJob {
+        id: "job-r10".into(),
+        name: "恶意计划".into(),
+        job_type: "broadcast".into(),
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "09:00".into(),
+        enabled: true,
+        payload: serde_json::json!({
+            "targets": [],
+            "content": {
+                "kind": "photo",
+                "text": "hi",
+                "image_path": escape_img.to_string_lossy().to_string(),
+                "image_paths": [
+                    valid_img.to_string_lossy().to_string(),
+                    escape_img.to_string_lossy().to_string()
+                ]
+            }
+        }),
+        last_run_at: String::new(),
+        last_status: String::new(),
+        created_at: "2026-12-17 09:00:00".into(),
+        updated_at: "2026-12-17 09:00:00".into(),
+    };
+
+    let bad_rule = AutoReplyRule {
+        id: "rule-r10".into(),
+        name: "恶意规则".into(),
+        enabled: true,
+        priority: 1,
+        match_mode: "contains".into(),
+        keywords: vec!["hi".into()],
+        exclude_keywords: vec![],
+        reply_text: "ok".into(),
+        image_path: Some(escape_img.to_string_lossy().to_string()),
+        notify_on_hit: false,
+        cooldown_minutes: 5,
+        created_at: "2026-12-17 09:00:00".into(),
+        updated_at: "2026-12-17 09:00:00".into(),
+    };
+
+    let valid_hash = hash_password("pass1234");
+    let users_json = serde_json::json!([
+        {
+            "id": "u-shadow",
+            "username": "Admin",
+            "password_hash": valid_hash,
+            "role": "admin",
+            "enabled": true,
+            "remark": "shadow",
+            "token_version": 1,
+            "created_at": "2026-12-17 09:00:00",
+            "updated_at": "2026-12-17 09:00:00"
+        },
+        {
+            "id": "u-bad-role",
+            "username": "hacker",
+            "password_hash": valid_hash,
+            "role": "superroot",
+            "enabled": true,
+            "remark": "",
+            "token_version": 1,
+            "created_at": "2026-12-17 09:00:00",
+            "updated_at": "2026-12-17 09:00:00"
+        },
+        {
+            "id": "u-ok",
+            "username": "kefu1",
+            "password_hash": valid_hash,
+            "role": "support",
+            "enabled": true,
+            "remark": "客服",
+            "token_version": 1,
+            "created_at": "2026-12-17 09:00:00",
+            "updated_at": "2026-12-17 09:00:00"
+        }
+    ]);
+
+    let mut zip_buf = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_buf));
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("settings.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&bad_settings).unwrap()).unwrap();
+        zw.start_file("scheduled_jobs.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&vec![bad_job]).unwrap()).unwrap();
+        zw.start_file("auto_reply_rules.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&vec![bad_rule]).unwrap()).unwrap();
+        zw.start_file("panel_users.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&users_json).unwrap()).unwrap();
+        zw.finish().unwrap();
+    }
+
+    let store = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .expect("open sqlite");
+
+    let rep = store
+        .restore_from_backup_zip_safe(&zip_buf, Some(&uploads), "admin")
+        .expect("safe restore");
+    assert_eq!(rep.settings, 1);
+    assert_eq!(rep.scheduled_jobs, 1);
+    assert_eq!(rep.auto_reply_rules, 1);
+    assert_eq!(rep.panel_users, 1);
+
+    let restored_settings = store.get_settings().unwrap();
+    assert_eq!(restored_settings.notify_webhook_url, "");
+    assert_eq!(restored_settings.notify_tg_bot_token, "");
+    assert_eq!(restored_settings.send_interval, 1);
+
+    let restored_job = store.get_scheduled_job("job-r10").unwrap().unwrap();
+    assert!(restored_job.payload["content"]["image_path"].is_null());
+    let imgs = restored_job.payload["content"]["image_paths"]
+        .as_array()
+        .unwrap();
+    assert_eq!(imgs.len(), 1);
+    assert_eq!(imgs[0].as_str().unwrap(), valid_img.to_string_lossy());
+
+    let restored_rule = store.list_auto_reply_rules().unwrap().pop().unwrap();
+    assert!(restored_rule.image_path.is_none());
+
+    let restored_users = store.list_panel_users().unwrap();
+    assert_eq!(restored_users.len(), 1);
+    assert_eq!(restored_users[0].username, "kefu1");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round11_photo_probe_manual_schedule_and_atomic_resume() {
+    use std::sync::Arc;
+
+    use crate::models::ScheduledJob;
+    use crate::scheduler::{execute_scheduled_job, is_job_due};
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::telegram::history_ops::{HistoryClientPool, is_telegram_sendable_photo};
+
+    // 1. 零解压图片头探测：合法 PNG 返回 true，非图片与超宽/超长比例返回 false（防图片炸弹与 PHOTO_INVALID_DIMENSIONS）
+    let mut ok_png = Vec::new();
+    let img = image::RgbImage::from_pixel(64, 64, image::Rgb([10, 20, 30]));
+    img.write_to(&mut std::io::Cursor::new(&mut ok_png), image::ImageFormat::Png)
+        .unwrap();
+    assert!(is_telegram_sendable_photo(&ok_png));
+    assert!(!is_telegram_sendable_photo(b"plain text file"));
+
+    let mut tall_png = Vec::new();
+    let tall = image::RgbImage::from_pixel(10, 300, image::Rgb([1, 2, 3]));
+    tall.write_to(&mut std::io::Cursor::new(&mut tall_png), image::ImageFormat::Png)
+        .unwrap();
+    assert!(!is_telegram_sendable_photo(&tall_png));
+
+    // 伪造一个仅修改 IHDR 宽高为 20000x20000 的 PNG 头（不触发像素分配即被拦截）
+    let mut bomb_hdr = ok_png.clone();
+    bomb_hdr[16..20].copy_from_slice(&20_000u32.to_be_bytes());
+    bomb_hdr[20..24].copy_from_slice(&20_000u32.to_be_bytes());
+    assert!(!is_telegram_sendable_photo(&bomb_hdr));
+
+    // 2. 手动试跑定时计划（manual=true）不得覆写 last_run_at，确保原定每日/单次计划不被误跳过
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r11_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("logs.jsonl"),
+        )
+        .expect("open sqlite"),
+    );
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let pool = Arc::new(HistoryClientPool::new());
+    let mgr = TaskManager::new(Arc::clone(&storage), tmp.join("uploads"), pool, sse_tx);
+
+    let job = ScheduledJob {
+        id: "sched-r11".into(),
+        name: "每日登录体检".into(),
+        job_type: "login_check".into(),
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "08:30".into(),
+        enabled: true,
+        payload: serde_json::json!({ "account_ids": [], "interval": 3 }),
+        last_run_at: String::new(),
+        last_status: String::new(),
+        created_at: "2026-12-17 07:00:00".into(),
+        updated_at: "2026-12-17 07:00:00".into(),
+    };
+    storage.upsert_scheduled_job(&job).unwrap();
+    // 无账号时手动试跑会返回 Err("触发失败: ..."), 但绝不应写入 last_run_at
+    let _ = execute_scheduled_job(&job, &storage, &mgr, true);
+    let after = storage.get_scheduled_job("sched-r11").unwrap().unwrap();
+    assert_eq!(after.last_run_at, "");
+    assert!(after.last_status.starts_with("手动试跑 ("));
+    let dt = chrono::NaiveDateTime::parse_from_str("2026-12-17 08:35:00", "%Y-%m-%d %H:%M:%S")
+        .unwrap();
+    assert!(is_job_due(&after, dt, "2026-12-17", "08:35"));
+
+    // 3. TaskManager 原子占位失败后由 RAII 自动释放（不会永久卡死在 running 表）
+    assert!(mgr.resume_task("non-existent-task").is_err());
+    assert!(!mgr.is_running("non-existent-task"));
+    assert!(mgr.retry_failed_task("non-existent-task").is_err());
+    assert!(!mgr.is_running("non-existent-task"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round12_p0_p1_hardening_and_1panel_readiness() {
+    use std::collections::HashSet;
+
+    use axum::body::Body;
+    use axum::http::Request;
+
+    use crate::api::accounts::remove_session_file_safely;
+    use crate::api::filter_sse_event_for_role;
+    use crate::auth::extract_token_from_request;
+    use crate::config::is_default_placeholder_password;
+    use crate::models::{
+        BroadcastTarget, LogEntry, SseEvent, TargetPreset, TaskItemRecord, TaskKind, TaskRecord,
+    };
+    use crate::storage::{Storage, format_logs_as_csv, now_str, strip_broadcast_round_prefix};
+
+    // 1. 默认弱口令识别覆盖 docker-compose 占位密码
+    assert!(is_default_placeholder_password(None));
+    assert!(is_default_placeholder_password(Some("")));
+    assert!(is_default_placeholder_password(Some("admin123")));
+    assert!(is_default_placeholder_password(Some("change_me_strong_password")));
+    assert!(!is_default_placeholder_password(Some("My_Strong_Pass_2026!")));
+
+    // 2. ?token= 查询参数仅限 SSE /events 端点，普通 API 拒绝 URL 传令牌
+    let req_sse = Request::builder()
+        .uri("/events?token=abc.def.ghi")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(extract_token_from_request(&req_sse).as_deref(), Some("abc.def.ghi"));
+    let req_api = Request::builder()
+        .uri("/accounts?token=abc.def.ghi")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(extract_token_from_request(&req_api), None);
+
+    // 3. SSE TaskCountdown 事件按 RBAC 角色隔离
+    let mut allowed = HashSet::from(["ar-1".to_string()]);
+    assert!(
+        filter_sse_event_for_role(
+            SseEvent::TaskCountdown {
+                id: "bc-1".into(),
+                countdown: "5 秒".into(),
+            },
+            "support",
+            &mut allowed
+        )
+        .is_none()
+    );
+    assert!(
+        filter_sse_event_for_role(
+            SseEvent::TaskCountdown {
+                id: "ar-1".into(),
+                countdown: "5 秒".into(),
+            },
+            "support",
+            &mut allowed
+        )
+        .is_some()
+    );
+
+    // 4. 群发轮次前缀剥离 + 跨轮次死群归并与预设精确匹配
+    assert_eq!(strip_broadcast_round_prefix("第1轮 · 跨境电商交流群"), "跨境电商交流群");
+    assert_eq!(strip_broadcast_round_prefix("第12轮 · Test Group"), "Test Group");
+    assert_eq!(strip_broadcast_round_prefix("普通无前缀群"), "普通无前缀群");
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r12_{}", uuid::Uuid::new_v4()));
+    let sessions_dir = tmp.join("sessions");
+    let masters_dir = tmp.join("manual_masters");
+    let outside_dir = tmp.join("outside");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    std::fs::create_dir_all(&masters_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let st = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+    let now = now_str();
+    let bc_task = TaskRecord {
+        id: "bc_r12".into(),
+        name: "多轮群发死群验证".into(),
+        kind: TaskKind::Broadcast,
+        status: "已完成".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 2,
+        processed: 2,
+        succeeded: 0,
+        failed: 2,
+        skipped: 0,
+        config: serde_json::json!({}),
+        stats: serde_json::json!({}),
+    };
+    st.create_task(&bc_task).unwrap();
+    for round in 1..=2 {
+        st.upsert_task_item(&TaskItemRecord {
+            task_id: "bc_r12".into(),
+            item_key: format!("r{round}:t0"),
+            seq: round,
+            account_label: "+8613800001111".into(),
+            target_label: format!("第{round}轮 · 真实轮次死群"),
+            state: "失败".into(),
+            note: "该群组或频道不允许当前账号发送消息".into(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    }
+    let presets = vec![TargetPreset {
+        id: "p_r12".into(),
+        name: "测试预设".into(),
+        targets: vec![BroadcastTarget {
+            account_id: "a1".into(),
+            account_label: "+8613800001111".into(),
+            group_id: -100888777,
+            group_title: "真实轮次死群".into(),
+            group_type: "群组（超级群）".into(),
+            access_hash: None,
+            peer_kind: "channel".into(),
+        }],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    }];
+    let analytics = st.compute_dashboard_analytics(7, &[], &presets).unwrap();
+    assert_eq!(analytics.dead_groups.len(), 1);
+    assert_eq!(analytics.dead_groups[0].group_title, "真实轮次死群");
+    assert_eq!(analytics.dead_groups[0].fail_count, 2);
+    assert_eq!(analytics.dead_groups[0].group_id, Some(-100888777));
+    assert_eq!(analytics.dead_groups[0].in_presets, 1);
+
+    // 5. CSV 公式注入防护（阻断 = / @ / +cmd / -1+2，同时保留合法手机号 +86... 与占位符 -）
+    let csv = format_logs_as_csv(&[
+        LogEntry {
+            id: "c1".into(),
+            time: "2026-12-19 01:00:00".into(),
+            phone: "+8613800138000".into(),
+            op: "=HYPERLINK(\"http://evil\")".into(),
+            state: "成功".into(),
+            note: "+cmd|' /C calc'!A0".into(),
+            operator: "@SUM(A1:A2)".into(),
+        },
+        LogEntry {
+            id: "c2".into(),
+            time: "2026-12-19 01:00:01".into(),
+            phone: "-".into(),
+            op: "普通操作".into(),
+            state: "失败".into(),
+            note: "-1+1".into(),
+            operator: "admin".into(),
+        },
+    ]);
+    assert!(csv.contains(",+8613800138000,"));
+    assert!(csv.contains("'=HYPERLINK("));
+    assert!(csv.contains("'+cmd|"));
+    assert!(csv.contains("'@SUM(A1:A2)"));
+    assert!(csv.contains(",-,普通操作,"));
+    assert!(csv.contains("'-1+1"));
+
+    // 6. 账号文件安全删除同时覆盖 sessions/ 与 manual_masters/，拒绝沙箱外文件
+    let f_sess = sessions_dir.join("a.session");
+    let f_master = masters_dir.join("m.session");
+    let f_outside = outside_dir.join("secret.txt");
+    std::fs::write(&f_sess, b"s").unwrap();
+    std::fs::write(&f_master, b"m").unwrap();
+    std::fs::write(&f_outside, b"x").unwrap();
+    let allowed_roots = [sessions_dir.as_path(), masters_dir.as_path()];
+    assert!(remove_session_file_safely(&allowed_roots, &f_sess.to_string_lossy()));
+    assert!(remove_session_file_safely(&allowed_roots, &f_master.to_string_lossy()));
+    assert!(!remove_session_file_safely(&allowed_roots, &f_outside.to_string_lossy()));
+    assert!(!f_sess.exists());
+    assert!(!f_master.exists());
+    assert!(f_outside.exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

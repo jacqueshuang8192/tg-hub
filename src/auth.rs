@@ -1,0 +1,833 @@
+//! 管理后台鉴权、密码拉伸哈希、JWT 会话签发与登录防爆破限流模块。
+//!
+//! - 密码哈希采用标准 `v3` PBKDF2-HMAC-SHA256（100,000 轮随机盐），向后兼容旧版 `v1` / `v2` 并在登录成功时自动无感升级；
+//! - JWT 载荷携带全局 `ver`（令牌版本号），管理员在线修改密码后递增版本号即可令全网旧会话即时失效；
+//! - [`LoginRateLimiter`] 默认按真实 TCP 对端 IP 统计连续失败次数（仅在 `TRUST_PROXY=true` 时读取反代转发头），防止客户端伪造请求头绕过限流。
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{HeaderMap, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
+use chrono::Utc;
+use hmac::Hmac;
+use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use crate::api::AppState;
+use crate::config::AppConfig;
+use crate::error::{AppError, AppResult};
+use crate::storage::Storage;
+
+pub const AUTH_COOKIE_NAME: &str = "tg_panel_token";
+
+const RATE_WINDOW_SECS: u64 = 600;
+const MAX_FAILED_ATTEMPTS: usize = 5;
+const LOCKOUT_SECS: u64 = 300;
+
+#[derive(Debug, Default)]
+struct AttemptRecord {
+    failed_at: Vec<Instant>,
+    locked_until: Option<Instant>,
+}
+
+/// Per-client-IP login rate limiter to prevent brute-force attacks when exposed on a server.
+#[derive(Default)]
+pub struct LoginRateLimiter {
+    records: Mutex<HashMap<String, AttemptRecord>>,
+}
+
+impl LoginRateLimiter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn check_locked(&self, key: &str) -> Option<u64> {
+        let mut map = self.records.lock().unwrap();
+        let now = Instant::now();
+        if let Some(rec) = map.get_mut(key) {
+            if let Some(until) = rec.locked_until {
+                if until > now {
+                    return Some((until - now).as_secs().max(1));
+                }
+                rec.locked_until = None;
+                rec.failed_at.clear();
+            }
+        }
+        None
+    }
+
+    pub fn record_failure(&self, key: &str) -> Option<u64> {
+        let mut map = self.records.lock().unwrap();
+        let now = Instant::now();
+        let window = Duration::from_secs(RATE_WINDOW_SECS);
+        if map.len() > 1024 {
+            map.retain(|_, rec| {
+                let locked = rec.locked_until.map(|u| u > now).unwrap_or(false);
+                let recent = rec.failed_at.iter().any(|t| now.duration_since(*t) < window);
+                locked || recent
+            });
+        }
+        let rec = map.entry(key.to_string()).or_default();
+        rec.failed_at.retain(|t| now.duration_since(*t) < window);
+        rec.failed_at.push(now);
+        if rec.failed_at.len() >= MAX_FAILED_ATTEMPTS {
+            rec.locked_until = Some(now + Duration::from_secs(LOCKOUT_SECS));
+            return Some(LOCKOUT_SECS);
+        }
+        None
+    }
+
+    pub fn clear(&self, key: &str) {
+        let mut map = self.records.lock().unwrap();
+        map.remove(key);
+    }
+}
+
+/// 根据配置与对端 TCP 地址解析限流客户端键：
+/// - 仅在 `trust_proxy == true` 时读取反代转发头：优先信任反代覆盖写入的 `X-Real-IP`，
+///   否则取 `X-Forwarded-For` 最右侧由可信反代追加的真实对端 IP，防止客户端伪造左侧 XFF 绕过登录防爆破限流；
+/// - 未开启 `trust_proxy` 时始终使用内核提供的真实 TCP 对端 IP。
+pub fn resolve_client_ip_key(
+    headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
+    trust_proxy: bool,
+) -> String {
+    if trust_proxy {
+        if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+            let t = xri.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            if let Some(last) = xff
+                .rsplit(',')
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+            {
+                return last.to_string();
+            }
+        }
+    }
+    peer_addr
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|| "direct".to_string())
+}
+
+fn default_token_ver() -> i64 {
+    1
+}
+
+fn default_role_admin() -> String {
+    "admin".to_string()
+}
+
+/// 注入到已鉴权请求扩展中的当前登录操作者身份（供权限校验、SSE 会话吊销核验与操作日志审计使用）。
+#[derive(Debug, Clone)]
+pub struct AuthPrincipal {
+    pub username: String,
+    pub role: String,
+    /// 是否为环境变量/默认主管理员账号（区分主管理员全局版本号与子账号独立版本号）
+    pub is_primary_admin: bool,
+    /// 签发该 JWT 时的主体令牌版本号，供长连接 SSE 心跳周期复核是否已被改密/禁用/改角色吊销
+    pub token_version: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Claims {
+    pub sub: String,
+    pub iat: i64,
+    pub exp: i64,
+    #[serde(default = "default_token_ver")]
+    pub ver: i64,
+    #[serde(default = "default_role_admin")]
+    pub role: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LoginPayload {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChangePasswordPayload {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LoginResponse {
+    pub username: String,
+    pub role: String,
+    pub token: String,
+    pub expires_at: i64,
+    pub is_default_password: bool,
+}
+
+const HASH_V2_ITERATIONS: u32 = 60_000;
+const HASH_V3_PBKDF2_ITERATIONS: u32 = 100_000;
+
+/// 生成标准 `v3` PBKDF2-HMAC-SHA256（100,000 轮随机盐）密码哈希。
+pub fn hash_password(password: &str) -> String {
+    let mut salt_bytes = [0u8; 16];
+    rand::rng().fill(&mut salt_bytes);
+    let salt = hex::encode(salt_bytes);
+    let digest = compute_pbkdf2_sha256(&salt, password, HASH_V3_PBKDF2_ITERATIONS);
+    format!("v3:{salt}:{digest}")
+}
+
+/// 判断存储的密码哈希是否需要无感升级到最新 `v3` PBKDF2-HMAC-SHA256 格式。
+pub fn password_hash_needs_upgrade(stored: &str) -> bool {
+    !stored.starts_with("v3:")
+}
+
+/// 校验候选密码是否匹配存储哈希（兼容 `v3` PBKDF2 与历史 `v2` / `v1` 格式，使用常量时间比对）。
+pub fn verify_password_hash(stored: &str, candidate: &str) -> bool {
+    let mut parts = stored.splitn(3, ':');
+    let Some(ver) = parts.next() else {
+        return false;
+    };
+    let Some(salt) = parts.next() else {
+        return false;
+    };
+    let Some(expected) = parts.next() else {
+        return false;
+    };
+    if salt.is_empty() || expected.is_empty() {
+        return false;
+    }
+    let actual = match ver {
+        "v3" => compute_pbkdf2_sha256(salt, candidate, HASH_V3_PBKDF2_ITERATIONS),
+        "v2" => compute_stretched_sha256(salt, candidate, HASH_V2_ITERATIONS),
+        "v1" => compute_salted_sha256(salt, candidate),
+        _ => return false,
+    };
+    constant_time_eq(actual.as_bytes(), expected.as_bytes())
+}
+
+fn compute_pbkdf2_sha256(salt: &str, password: &str, iterations: u32) -> String {
+    let mut dk = [0u8; 32];
+    let _ = pbkdf2::pbkdf2::<Hmac<Sha256>>(password.as_bytes(), salt.as_bytes(), iterations, &mut dk);
+    hex::encode(dk)
+}
+
+fn compute_salted_sha256(salt: &str, password: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(salt.as_bytes());
+    hasher.update(b":");
+    hasher.update(password.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn compute_stretched_sha256(salt: &str, password: &str, iterations: u32) -> String {
+    let mut digest = {
+        let mut h = Sha256::new();
+        h.update(b"tgpanel-v2:");
+        h.update(salt.as_bytes());
+        h.update(b":");
+        h.update(password.as_bytes());
+        h.finalize()
+    };
+    for i in 1..iterations {
+        let mut h = Sha256::new();
+        h.update(digest);
+        h.update(salt.as_bytes());
+        h.update(password.as_bytes());
+        h.update(i.to_le_bytes());
+        digest = h.finalize();
+    }
+    hex::encode(digest)
+}
+
+#[allow(dead_code)]
+pub fn issue_token(cfg: &AppConfig, username: &str) -> AppResult<(String, i64)> {
+    issue_token_versioned(cfg, username, 1)
+}
+
+pub fn issue_token_versioned(
+    cfg: &AppConfig,
+    username: &str,
+    token_version: i64,
+) -> AppResult<(String, i64)> {
+    issue_token_with_role(cfg, username, "admin", token_version)
+}
+
+/// 签发携带用户名、角色与全局版本号的 JWT 会话令牌。
+pub fn issue_token_with_role(
+    cfg: &AppConfig,
+    username: &str,
+    role: &str,
+    token_version: i64,
+) -> AppResult<(String, i64)> {
+    let now = Utc::now().timestamp();
+    let exp = now + cfg.session_ttl_hours * 3600;
+    let claims = Claims {
+        sub: username.to_string(),
+        iat: now,
+        exp,
+        ver: token_version,
+        role: role.to_string(),
+    };
+    let token = encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(cfg.jwt_secret.as_bytes()),
+    )
+    .map_err(|e| AppError::internal(format!("生成登录令牌失败: {e}")))?;
+    Ok((token, exp))
+}
+
+#[allow(dead_code)]
+pub fn verify_token(cfg: &AppConfig, token: &str) -> Option<Claims> {
+    verify_token_with_version(cfg, token, 1)
+}
+
+/// 仅校验 JWT 签名与有效期并解析载荷（供主管理员全局版本号与子账号独立版本号分别核验）。
+pub fn verify_token_claims(cfg: &AppConfig, token: &str) -> Option<Claims> {
+    let validation = Validation::default();
+    decode::<Claims>(
+        token,
+        &DecodingKey::from_secret(cfg.jwt_secret.as_bytes()),
+        &validation,
+    )
+    .ok()
+    .map(|d| d.claims)
+}
+
+/// 校验 JWT 签名并比对指定令牌版本号（供单测与兼容调用使用）。
+#[allow(dead_code)]
+pub fn verify_token_with_version(
+    cfg: &AppConfig,
+    token: &str,
+    expected_version: i64,
+) -> Option<Claims> {
+    let claims = verify_token_claims(cfg, token)?;
+    if claims.ver != expected_version {
+        return None;
+    }
+    Some(claims)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[allow(dead_code)]
+pub fn verify_credentials(cfg: &AppConfig, username: &str, password: &str) -> bool {
+    constant_time_eq(username.trim().as_bytes(), cfg.admin_username.as_bytes())
+        && constant_time_eq(password.as_bytes(), cfg.admin_password.as_bytes())
+}
+
+pub fn verify_credentials_with_storage(
+    cfg: &AppConfig,
+    storage: &Storage,
+    username: &str,
+    password: &str,
+) -> bool {
+    if !constant_time_eq(username.trim().as_bytes(), cfg.admin_username.as_bytes()) {
+        return false;
+    }
+    if let Ok(Some(stored_hash)) = storage.get_admin_password_hash() {
+        return verify_password_hash(&stored_hash, password);
+    }
+    constant_time_eq(password.as_bytes(), cfg.admin_password.as_bytes())
+}
+
+pub fn is_using_default_password(cfg: &AppConfig, storage: &Storage) -> bool {
+    if !cfg.is_default_password {
+        return false;
+    }
+    storage
+        .get_admin_password_hash()
+        .ok()
+        .flatten()
+        .is_none()
+}
+
+pub fn extract_token_from_request(req: &Request) -> Option<String> {
+    // 1. Authorization: Bearer <token>
+    if let Some(auth) = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(rest) = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+        {
+            let t = rest.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+
+    // 2. Cookie header
+    if let Some(cookie_hdr) = req.headers().get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+        for part in cookie_hdr.split(';') {
+            let trimmed = part.trim();
+            if let Some(val) = trimmed.strip_prefix(&format!("{AUTH_COOKIE_NAME}=")) {
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+
+    // 3. Query param ?token=... 仅限 SSE 端点（防止普通 API 请求 URL 携带 JWT 泄漏到反向代理/服务端访问日志）
+    let req_path = req.uri().path();
+    if matches!(req_path, "/events" | "/api/events") {
+        if let Some(q) = req.uri().query() {
+            for pair in q.split('&') {
+                if let Some(val) = pair.strip_prefix("token=") {
+                    if !val.is_empty() {
+                        return Some(val.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn build_auth_cookie(cfg: &AppConfig, token: String) -> Cookie<'static> {
+    let mut cookie = Cookie::new(AUTH_COOKIE_NAME, token);
+    cookie.set_path("/");
+    cookie.set_http_only(true);
+    cookie.set_same_site(SameSite::Lax);
+    cookie.set_secure(cfg.cookie_secure);
+    cookie.set_max_age(time::Duration::hours(cfg.session_ttl_hours));
+    cookie
+}
+
+/// 基础登录鉴权中间件：校验 JWT 签名及对应主体版本号（主管理员校验全局版本、子账号校验专属版本），
+/// 并将操作者身份注入请求扩展；同时按角色强制执行 RBAC 访问边界。
+pub async fn require_auth_middleware(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let token = extract_token_from_request(&req);
+    let Some(tok) = token else {
+        return AppError::unauthorized("未登录或登录已过期，请重新登录").into_response();
+    };
+    let Some(claims) = verify_token_claims(&state.config, &tok) else {
+        return AppError::unauthorized("未登录或登录已过期，请重新登录").into_response();
+    };
+
+    // 按主体分别校验令牌版本：主管理员校验全局 token_version；子账号校验自身 panel_users.token_version，互不误伤
+    let is_primary_admin =
+        constant_time_eq(claims.sub.trim().as_bytes(), state.config.admin_username.as_bytes());
+    let effective_role = if is_primary_admin {
+        let expected_ver = state.token_version.load(Ordering::Relaxed);
+        if claims.ver != expected_ver {
+            return AppError::unauthorized("未登录或登录已过期，请重新登录").into_response();
+        }
+        "admin".to_string()
+    } else {
+        let storage_for_user = state.storage.clone();
+        let sub_username = claims.sub.clone();
+        let lookup = tokio::task::spawn_blocking(move || {
+            storage_for_user.get_panel_user_by_username(&sub_username)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten();
+        match lookup {
+            Some(u) if u.enabled && claims.ver == u.token_version => u.role,
+            Some(u) if !u.enabled => {
+                return AppError::unauthorized("当前子账号已被管理员禁用，请重新登录")
+                    .into_response();
+            }
+            _ => {
+                return AppError::unauthorized("登录会话已失效或权限已变更，请重新登录")
+                    .into_response();
+            }
+        }
+    };
+
+    let method = req.method().as_str().to_string();
+    let path = req.uri().path().to_string();
+    if !role_allows_route(&effective_role, &method, &path) {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": format!("当前角色（{}）无权执行此操作，请联系超级管理员", role_label(&effective_role))
+            })),
+        )
+            .into_response();
+    }
+
+    req.extensions_mut().insert(AuthPrincipal {
+        username: claims.sub,
+        role: effective_role,
+        is_primary_admin,
+        token_version: claims.ver,
+    });
+    next.run(req).await
+}
+
+/// 将角色枚举转为中文标签，用于提示与审计展示。
+pub fn role_label(role: &str) -> &'static str {
+    match role {
+        "admin" => "超级管理员",
+        "operator" => "运营员",
+        "support" => "仅客服回复",
+        _ => "受限用户",
+    }
+}
+
+/// 统一 RBAC 路由权限策略表（`path` 为 Axum 嵌套后的 `/...` 相对路径或 `/api/...` 路径）：
+/// - `admin`：全权限；
+/// - `operator`：允许全部日常运营操作，但禁止子账号管理、导出协议号 ZIP、修改全局数据库/系统备份恢复；
+/// - `support`：仅允许查看概览/账号列表/模板/自动回复规则、修改自己密码，以及完整使用聚合收件箱与聊天历史回复。
+pub fn role_allows_route(role: &str, method: &str, raw_path: &str) -> bool {
+    if role == "admin" {
+        return true;
+    }
+    let path = raw_path.strip_prefix("/api").unwrap_or(raw_path);
+
+    // 超级管理员专属路由（子账号管理、协议号导出、系统级存储/MySQL/备份恢复、审计日志清空、告警探针与账号二步验证/踢设备）
+    if path.starts_with("/users")
+        || path == "/accounts/export"
+        || path.starts_with("/system/backup")
+        || path.starts_with("/system/mysql")
+        || path.starts_with("/system/storage/clean")
+        || (path == "/logs" && method == "DELETE")
+        || path == "/notifications/test"
+        || (path.starts_with("/accounts/")
+            && (path.ends_with("/2fa") || path.ends_with("/devices/kick")))
+    {
+        return false;
+    }
+    if role == "operator" {
+        // 运营员可读设置但不可修改全局系统设置
+        if path == "/settings" && method != "GET" {
+            return false;
+        }
+        return true;
+    }
+
+    // support（仅客服回复）：白名单放行（聚合收件箱、聊天历史回复、私聊自动回复规则与个人改密）
+    if path == "/events"
+        || path == "/auth/password"
+        || path == "/dashboard"
+        || path == "/inbox"
+        || path.starts_with("/auto-reply")
+        || path == "/broadcast/image"
+        || path == "/templates/preview"
+        || (path == "/accounts" && method == "GET")
+        || (path == "/settings" && method == "GET")
+        || (path == "/templates" && method == "GET")
+        || (path == "/presets" && method == "GET")
+        || (path == "/schedules" && method == "GET")
+        || (path.starts_with("/tasks") && method == "GET")
+        || (path == "/direct/dedup" && method == "GET")
+    {
+        return true;
+    }
+    // 放行聊天历史相关全部子路径：/accounts/{id}/dialogs* 与 /accounts/{id}/messages*
+    if path.starts_with("/accounts/")
+        && (path.contains("/dialogs") || path.contains("/messages"))
+    {
+        return true;
+    }
+    // 放行单条任务的启停/改名/删除路由进入 Handler，由资源级校验限制 support 仅可操作 AutoReply 任务
+    if path.starts_with("/tasks/")
+        && !matches!(path, "/tasks/stop-all" | "/tasks/purge-finished")
+        && (method == "DELETE"
+            || method == "PATCH"
+            || (method == "POST" && (path.ends_with("/stop") || path.ends_with("/resume"))))
+    {
+        return true;
+    }
+    false
+}
+
+pub async fn login_handler(
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    jar: CookieJar,
+    Json(payload): Json<LoginPayload>,
+) -> AppResult<(CookieJar, Json<LoginResponse>)> {
+    let client_key = resolve_client_ip_key(&headers, Some(peer_addr), state.config.trust_proxy);
+    if let Some(rem) = state.login_limiter.check_locked(&client_key) {
+        return Err(AppError::too_many_requests(format!(
+            "登录失败次数过多，请 {rem} 秒后再试"
+        )));
+    }
+
+    let input_user = payload.username.trim().to_string();
+    let input_pass = payload.password.clone();
+    let cfg_for_auth = state.config.clone();
+    let storage_for_auth = state.storage.clone();
+    let global_ver = state.token_version.load(Ordering::Relaxed);
+
+    // 将 100,000 轮 PBKDF2 密码校验与哈希无感升级卸载至阻塞线程池，防止高并发登录卡顿 Tokio 异步工作线程
+    enum AuthOutcome {
+        Ok {
+            username: String,
+            role: String,
+            token_ver: i64,
+            is_primary: bool,
+        },
+        Disabled,
+        Invalid,
+    }
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        // 1. 优先校验主管理员账号
+        if constant_time_eq(input_user.as_bytes(), cfg_for_auth.admin_username.as_bytes()) {
+            if verify_credentials_with_storage(
+                &cfg_for_auth,
+                &storage_for_auth,
+                &input_user,
+                &input_pass,
+            ) {
+                if let Ok(Some(existing_hash)) = storage_for_auth.get_admin_password_hash() {
+                    if password_hash_needs_upgrade(&existing_hash) {
+                        let upgraded = hash_password(&input_pass);
+                        let _ = storage_for_auth.set_admin_password_hash(&upgraded);
+                    }
+                }
+                return AuthOutcome::Ok {
+                    username: cfg_for_auth.admin_username.clone(),
+                    role: "admin".to_string(),
+                    token_ver: global_ver,
+                    is_primary: true,
+                };
+            }
+            return AuthOutcome::Invalid;
+        }
+        // 2. 校验团队子账号（先验密再判禁用，防止未认证用户名枚举并确保错误密码计入 IP 限流）
+        if let Ok(Some(mut sub_user)) = storage_for_auth.get_panel_user_by_username(&input_user) {
+            if verify_password_hash(&sub_user.password_hash, &input_pass) {
+                if !sub_user.enabled {
+                    return AuthOutcome::Disabled;
+                }
+                if password_hash_needs_upgrade(&sub_user.password_hash) {
+                    sub_user.password_hash = hash_password(&input_pass);
+                    sub_user.updated_at = crate::storage::now_str();
+                    let _ = storage_for_auth.upsert_panel_user(&sub_user);
+                }
+                return AuthOutcome::Ok {
+                    username: sub_user.username,
+                    role: sub_user.role,
+                    token_ver: sub_user.token_version.max(1),
+                    is_primary: false,
+                };
+            }
+        }
+        AuthOutcome::Invalid
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("登录密码校验线程异常: {e}")))?;
+
+    let (username, authed_role, token_ver, is_primary) = match outcome {
+        AuthOutcome::Ok {
+            username,
+            role,
+            token_ver,
+            is_primary,
+        } => (username, role, token_ver, is_primary),
+        AuthOutcome::Disabled => {
+            return Err(AppError::unauthorized("该账号已被管理员禁用"));
+        }
+        AuthOutcome::Invalid => {
+            if let Some(lock_secs) = state.login_limiter.record_failure(&client_key) {
+                return Err(AppError::too_many_requests(format!(
+                    "连续登录失败次数过多，已临时锁定 {lock_secs} 秒"
+                )));
+            }
+            return Err(AppError::unauthorized("用户名或密码不正确"));
+        }
+    };
+
+    state.login_limiter.clear(&client_key);
+    let (token, expires_at) =
+        issue_token_with_role(&state.config, &username, &authed_role, token_ver)?;
+    let cookie = build_auth_cookie(&state.config, token.clone());
+    let is_default_password = is_primary && is_using_default_password(&state.config, &state.storage);
+
+    let _ = state.storage.append_log_with_operator(
+        "-",
+        "控制台登录",
+        "成功",
+        &format!("角色：{} · IP：{client_key}", role_label(&authed_role)),
+        &username,
+    );
+
+    Ok((
+        jar.add(cookie),
+        Json(LoginResponse {
+            username,
+            role: authed_role,
+            token,
+            expires_at,
+            is_default_password,
+        }),
+    ))
+}
+
+/// 退出登录并清除认证 Cookie（对齐 `http_only` / `same_site` / `secure` 属性，确保 HTTPS 反代下也能可靠清除）。
+pub async fn logout_handler(State(state): State<AppState>, jar: CookieJar) -> impl IntoResponse {
+    let mut cookie = Cookie::from(AUTH_COOKIE_NAME);
+    cookie.set_path("/");
+    cookie.set_http_only(true);
+    cookie.set_same_site(SameSite::Lax);
+    cookie.set_secure(state.config.cookie_secure);
+    (jar.remove(cookie), Json(json!({ "ok": true })))
+}
+
+pub async fn me_handler(State(state): State<AppState>, req: Request) -> impl IntoResponse {
+    let expected_ver = state.token_version.load(Ordering::Relaxed);
+    if let Some(tok) = extract_token_from_request(&req) {
+        if let Some(claims) = verify_token_claims(&state.config, &tok) {
+            let is_primary = constant_time_eq(
+                claims.sub.trim().as_bytes(),
+                state.config.admin_username.as_bytes(),
+            );
+            if is_primary {
+                if claims.ver == expected_ver {
+                    return Json(json!({
+                        "authenticated": true,
+                        "username": claims.sub,
+                        "role": "admin",
+                        "is_default_password": is_using_default_password(&state.config, &state.storage),
+                    }));
+                }
+            } else {
+                let storage_for_me = state.storage.clone();
+                let sub_username = claims.sub.clone();
+                let user_opt = tokio::task::spawn_blocking(move || {
+                    storage_for_me.get_panel_user_by_username(&sub_username)
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten();
+                if let Some(u) = user_opt {
+                    if u.enabled && claims.ver == u.token_version {
+                        return Json(json!({
+                            "authenticated": true,
+                            "username": u.username,
+                            "role": u.role,
+                            "is_default_password": false,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    // 未登录态禁止泄露实例是否仍在使用默认密码（防止公网匿名探测弱口令实例）
+    Json(json!({
+        "authenticated": false,
+        "username": null,
+        "role": null,
+        "is_default_password": false,
+    }))
+}
+
+pub async fn change_password_handler(
+    State(state): State<AppState>,
+    axum::extract::Extension(principal): axum::extract::Extension<AuthPrincipal>,
+    jar: CookieJar,
+    Json(payload): Json<ChangePasswordPayload>,
+) -> AppResult<(CookieJar, Json<serde_json::Value>)> {
+    let new_pw = payload.new_password.trim().to_string();
+    if new_pw.chars().count() < 6 {
+        return Err(AppError::bad_request("新密码长度至少 6 位"));
+    }
+    if new_pw.chars().count() > 128 {
+        return Err(AppError::bad_request("新密码长度不能超过 128 位"));
+    }
+
+    let is_primary = constant_time_eq(
+        principal.username.trim().as_bytes(),
+        state.config.admin_username.as_bytes(),
+    );
+
+    let cfg_clone = state.config.clone();
+    let storage_clone = state.storage.clone();
+    let username_clone = principal.username.clone();
+    let current_pw = payload.current_password.clone();
+
+    // 将旧密码 PBKDF2 校验与新密码哈希生成卸载至阻塞线程池，且仅递增当前主体的令牌版本（互不误伤）
+    let next_ver = tokio::task::spawn_blocking(move || -> AppResult<i64> {
+        if is_primary {
+            if !verify_credentials_with_storage(
+                &cfg_clone,
+                &storage_clone,
+                &cfg_clone.admin_username,
+                &current_pw,
+            ) {
+                return Err(AppError::bad_request("当前密码不正确"));
+            }
+            let hashed = hash_password(&new_pw);
+            storage_clone.set_admin_password_hash(&hashed)?;
+            storage_clone.bump_token_version()
+        } else {
+            let mut user = storage_clone
+                .get_panel_user_by_username(&username_clone)?
+                .ok_or_else(|| AppError::not_found("子账号不存在"))?;
+            if !verify_password_hash(&user.password_hash, &current_pw) {
+                return Err(AppError::bad_request("当前密码不正确"));
+            }
+            user.password_hash = hash_password(&new_pw);
+            user.token_version = user.token_version.max(1).saturating_add(1);
+            user.updated_at = crate::storage::now_str();
+            let ver = user.token_version;
+            storage_clone.upsert_panel_user(&user)?;
+            Ok(ver)
+        }
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("改密密码哈希线程异常: {e}")))??;
+
+    if is_primary {
+        state.token_version.store(next_ver, Ordering::Relaxed);
+    }
+    let (token, _) = issue_token_with_role(
+        &state.config,
+        &principal.username,
+        &principal.role,
+        next_ver,
+    )?;
+    let cookie = build_auth_cookie(&state.config, token);
+    let _ = state.storage.append_log_with_operator(
+        "-",
+        "修改登录密码",
+        "成功",
+        "已更新密码并强制注销当前账号在其他设备的旧会话",
+        &principal.username,
+    );
+    Ok((
+        jar.add(cookie),
+        Json(json!({
+            "ok": true,
+            "is_default_password": false
+        })),
+    ))
+}

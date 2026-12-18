@@ -1,0 +1,66 @@
+[package]
+name = "tg-panel-rs"
+version = "0.5.0"
+edition = "2024"
+description = "Self-hosted Telegram multi-account operations & messaging web control panel in Rust"
+
+[dependencies]
+# Async runtime
+tokio = { version = "1.44", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures-util = "0.3"
+async-stream = "0.3"
+
+# Web server & embedded frontend
+axum = { version = "0.8", features = ["multipart", "macros"] }
+axum-extra = { version = "0.10", features = ["cookie"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace", "limit", "compression-gzip"] }
+rust-embed = { version = "8.7", features = ["mime-guess"] }
+mime_guess = "2.0"
+
+# Telegram MTProto (grammers 0.12)
+grammers-client = { version = "0.12.0", features = ["proxy", "parse_invite_link", "markdown", "html"] }
+grammers-crypto = "0.12.0"
+grammers-mtsender = { version = "0.12.0", features = ["proxy"] }
+grammers-session = { version = "0.12.0", default-features = false }
+grammers-tl-types = { version = "0.12.0", features = ["tl-api"] }
+
+# HTTP client for Webhook / Telegram Bot alert notifications
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
+
+# Storage & serialization
+rusqlite = { version = "0.37", features = ["bundled"] }
+mysql = { version = "28", default-features = false, features = ["minimal-rust", "buffer-pool", "rustls-tls-ring"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Auth, crypto & utilities
+jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
+sha1 = "0.11"
+sha2 = "0.11"
+hmac = "0.13"
+pbkdf2 = "0.13"
+num-bigint = "0.5"
+hex = "0.4"
+base64 = "0.22"
+rand = "0.9"
+uuid = { version = "1.16", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+time = "0.3"
+regex = "1.11"
+url = "2.5"
+thiserror = "2.0"
+anyhow = "1.0"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+dotenvy = "0.15"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

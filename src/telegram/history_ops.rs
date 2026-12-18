@@ -1,0 +1,1524 @@
+//! 账号历史消息查看、在线回复/发图与流式媒体缓存代理模块。
+//!
+//! - [`HistoryClientPool`] 按账号缓存长连接客户端，支持空闲主动回收与任务启动前主动让出连接；
+//! - 媒体下载采用「按 `cache_key` 并发去重锁 + `.tmp` 原子重命名落盘」，彻底避免视频 `<video>` 并发 `Range` 请求写坏缓存；
+//! - 支持按对话类型、关键字与时间区间筛选历史消息，以及一键导出 TXT / JSON。
+
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+use chrono::{DateTime, Local};
+use grammers_client::Client;
+use grammers_client::media::Media;
+use grammers_client::message::{InputMessage, Message};
+use grammers_client::peer::{Dialog, Peer};
+use grammers_session::types::{PeerAuth, PeerId, PeerRef};
+use grammers_tl_types as tl;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+
+use crate::error::{AppError, AppResult, safe_invocation_error};
+use crate::models::{AccountRecord, AppSettings};
+use crate::telegram::client::ManagedClient;
+
+/// 历史消息连接池允许同时驻留的最大账号长连接数（超出时按 LRU 淘汰最久未用连接）。
+const MAX_CACHED_HISTORY_CLIENTS: usize = 24;
+
+/// 短期空闲自动回收的账号长连接缓存条目：加速同账号翻页、回复与媒体预览，同时避免陈旧死连接堆积。
+struct CachedHistoryClient {
+    managed: Arc<ManagedClient>,
+    signature: String,
+    peer_refs: HashMap<i64, PeerRef>,
+    last_used: Instant,
+}
+
+/// 跨请求共享的历史消息 / 收件箱 MTProto 连接池。
+///
+/// 内置双重防护：
+/// 1. 按 `account_id` 细粒度异步建连互斥锁（`connect_locks`），避免同账号并发触发对话/消息/收件箱请求时重复建连引发 `AUTH_KEY_DUPLICATED`；
+/// 2. 空闲超时（180s）与最大容量（24 连接）LRU 淘汰机制，防止多账号扫描导致套接字或代理桥接泄漏。
+#[derive(Default)]
+pub struct HistoryClientPool {
+    inner: Mutex<HashMap<String, CachedHistoryClient>>,
+    connect_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+/// 生成账号连接池复用签名：覆盖账号指纹、独立代理与全局代理全部关键参数（含协议类型与认证账密），
+/// 确保任一代理参数或凭据变化都能触发平滑重建连接。
+pub(crate) fn history_connection_signature(
+    account: &AccountRecord,
+    settings: &AppSettings,
+) -> String {
+    format!(
+        "{}:{}:{}:{:?}:{}:{}:{}:{}",
+        account.fingerprint,
+        serde_json::to_string(&account.connection).unwrap_or_default(),
+        settings.proxy_mode,
+        settings.proxy_type,
+        settings.proxy_host,
+        settings.proxy_port,
+        settings.proxy_user,
+        settings.proxy_pass,
+    )
+}
+
+impl HistoryClientPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 获取或创建指定账号的建连互斥锁，确保同一账号同一时刻仅允许一次并发建连握手。
+    fn account_connect_lock(&self, account_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.connect_locks.lock().unwrap();
+        // 清理已无人持有的陈旧锁键，避免账号长期删增后哈希表膨胀
+        if locks.len() > 128 {
+            locks.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        Arc::clone(
+            locks
+                .entry(account_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    /// 获取可复用的账号长连接；若不存在或代理配置已变更，则在按号互斥锁保护下重新握手并按 LRU 控容入池。
+    pub async fn get_or_connect(
+        &self,
+        account: &AccountRecord,
+        settings: &AppSettings,
+    ) -> AppResult<Arc<ManagedClient>> {
+        let sig = history_connection_signature(account, settings);
+
+        // 快速路径：直接命中未过期的有效缓存，无需等待建连锁
+        {
+            let mut map = self.inner.lock().await;
+            map.retain(|_, v| v.last_used.elapsed() < Duration::from_secs(180));
+            if let Some(entry) = map.get_mut(&account.id) {
+                if entry.signature == sig {
+                    entry.last_used = Instant::now();
+                    return Ok(Arc::clone(&entry.managed));
+                }
+            }
+        }
+
+        // 慢速路径：按账号加异步锁并做二次检查，彻底杜绝并发重复握手引发 AUTH_KEY_DUPLICATED
+        let acc_lock = self.account_connect_lock(&account.id);
+        let _connect_guard = acc_lock.lock().await;
+
+        {
+            let mut map = self.inner.lock().await;
+            if let Some(entry) = map.get_mut(&account.id) {
+                if entry.signature == sig && entry.last_used.elapsed() < Duration::from_secs(180) {
+                    entry.last_used = Instant::now();
+                    return Ok(Arc::clone(&entry.managed));
+                }
+            }
+        }
+
+        let managed = ManagedClient::connect_account(account, settings).await?;
+        managed.ensure_authorized().await?;
+        let arc = Arc::new(managed);
+
+        let mut map = self.inner.lock().await;
+        map.retain(|_, v| v.last_used.elapsed() < Duration::from_secs(180));
+        // 若池容量已满且待插入账号不在池中，按 LRU 淘汰最久未使用的连接
+        if !map.contains_key(&account.id) && map.len() >= MAX_CACHED_HISTORY_CLIENTS {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        map.insert(
+            account.id.clone(),
+            CachedHistoryClient {
+                managed: Arc::clone(&arc),
+                signature: sig,
+                peer_refs: HashMap::new(),
+                last_used: Instant::now(),
+            },
+        );
+        Ok(arc)
+    }
+
+    pub async fn save_peer_refs(&self, account_id: &str, refs: HashMap<i64, PeerRef>) {
+        let mut map = self.inner.lock().await;
+        if let Some(entry) = map.get_mut(account_id) {
+            // 限制单账号内存 peer_refs 上限为 2000 条，防止 7×24 长期检索/收件箱巡检导致哈希表无界增长
+            if entry.peer_refs.len().saturating_add(refs.len()) > 2000 {
+                entry.peer_refs.clear();
+            }
+            entry.peer_refs.extend(refs);
+            entry.last_used = Instant::now();
+        }
+    }
+
+    /// Resolve an exact `PeerRef`: prefers the untouched server-cached `PeerRef` from dialogs
+    /// (immune to any JS precision issues), falling back to lossless string-parsed `access_hash`.
+    pub async fn resolve_peer_ref(
+        &self,
+        account_id: &str,
+        dialog_id: i64,
+        access_hash: Option<i64>,
+    ) -> AppResult<PeerRef> {
+        {
+            let mut map = self.inner.lock().await;
+            if let Some(entry) = map.get_mut(account_id) {
+                entry.last_used = Instant::now();
+                if let Some(&pref) = entry.peer_refs.get(&dialog_id) {
+                    return Ok(pref);
+                }
+            }
+        }
+        build_peer_ref(dialog_id, access_hash)
+    }
+
+    pub async fn evict(&self, account_id: &str) {
+        self.inner.lock().await.remove(account_id);
+        let mut locks = self.connect_locks.lock().unwrap();
+        if let Some(l) = locks.get(account_id) {
+            if Arc::strong_count(l) == 1 {
+                locks.remove(account_id);
+            }
+        }
+    }
+
+    /// 主动回收超时未使用的空闲连接及无人持有的锁键，防止 MTProto 套接字与 HTTP 代理桥接滞留。
+    pub async fn evict_idle(&self, max_idle: Duration) -> usize {
+        let mut map = self.inner.lock().await;
+        let before = map.len();
+        map.retain(|_, v| v.last_used.elapsed() < max_idle);
+        let removed = before.saturating_sub(map.len());
+        drop(map);
+        let mut locks = self.connect_locks.lock().unwrap();
+        locks.retain(|_, v| Arc::strong_count(v) > 1);
+        removed
+    }
+
+    pub async fn clear_all(&self) {
+        self.inner.lock().await.clear();
+        let mut locks = self.connect_locks.lock().unwrap();
+        locks.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DialogSummary {
+    pub dialog_id: i64,
+    /// Decimal string to preserve full 64-bit i64 precision across JavaScript JSON.
+    pub access_hash: Option<String>,
+    /// "private" | "group" | "channel" | "bot"
+    pub dialog_type: String,
+    pub peer_kind: String,
+    pub title: String,
+    pub username: String,
+    pub phone: String,
+    pub is_bot: bool,
+    pub is_official: bool,
+    pub is_self: bool,
+    pub unread_count: i32,
+    pub pinned: bool,
+    pub archived: bool,
+    pub can_send: bool,
+    pub last_message_id: i32,
+    pub last_message_text: String,
+    pub last_message_time: String,
+    pub last_message_ts: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessageItem {
+    pub id: i32,
+    pub date_ts: i64,
+    pub date: String,
+    pub outgoing: bool,
+    pub sender_id: Option<i64>,
+    pub sender_name: String,
+    pub sender_username: String,
+    pub text: String,
+    pub media_type: String,
+    pub media_label: String,
+    pub media_filename: String,
+    pub has_image_preview: bool,
+    pub has_video_preview: bool,
+    pub has_audio_preview: bool,
+    pub has_downloadable_media: bool,
+    pub reply_to_id: Option<i32>,
+    pub forwarded_from: String,
+    pub edited: bool,
+    pub views: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MessagesPage {
+    pub messages: Vec<ChatMessageItem>,
+    pub oldest_id: Option<i32>,
+    pub newest_id: Option<i32>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HistoryQuery {
+    pub limit: usize,
+    pub offset_id: i32,
+    /// Only return messages strictly newer than `min_id` (used for lightweight live polling)
+    pub min_id: i32,
+    pub query: Option<String>,
+    pub date_from: Option<i64>,
+    pub date_to: Option<i64>,
+}
+
+pub fn parse_access_hash_str(raw: &Option<String>) -> Option<i64> {
+    raw.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<i64>().ok())
+}
+
+pub fn build_peer_ref(dialog_id: i64, access_hash: Option<i64>) -> AppResult<PeerRef> {
+    let id = PeerId::from_bot_api_dialog_id(dialog_id)
+        .ok_or_else(|| AppError::bad_request("无效的对话 ID"))?;
+    let auth = access_hash
+        .map(PeerAuth::from_hash)
+        .unwrap_or_else(PeerAuth::default);
+    Ok(PeerRef { id, auth })
+}
+
+fn format_unix_ts(ts: i64) -> String {
+    DateTime::from_timestamp(ts, 0)
+        .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_default()
+}
+
+fn format_bytes_human(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+struct MediaMetaInfo {
+    media_type: String,
+    media_label: String,
+    media_filename: String,
+    has_image_preview: bool,
+    has_video_preview: bool,
+    has_audio_preview: bool,
+    has_downloadable_media: bool,
+}
+
+fn describe_media(media: Option<Media>) -> MediaMetaInfo {
+    match media {
+        None => MediaMetaInfo {
+            media_type: String::new(),
+            media_label: String::new(),
+            media_filename: String::new(),
+            has_image_preview: false,
+            has_video_preview: false,
+            has_audio_preview: false,
+            has_downloadable_media: false,
+        },
+        Some(Media::Photo(_)) => MediaMetaInfo {
+            media_type: "photo".into(),
+            media_label: "[图片]".into(),
+            media_filename: "photo.jpg".into(),
+            has_image_preview: true,
+            has_video_preview: false,
+            has_audio_preview: false,
+            has_downloadable_media: true,
+        },
+        Some(Media::Sticker(s)) => {
+            let em = s.emoji().trim();
+            let mime = s.document.mime_type().unwrap_or("image/webp");
+            let is_static_img = !s.is_animated() && mime.starts_with("image/");
+            let is_video = mime.starts_with("video/");
+            let label = if em.is_empty() {
+                "[贴纸]".into()
+            } else {
+                format!("[贴纸 {em}]")
+            };
+            MediaMetaInfo {
+                media_type: "sticker".into(),
+                media_label: label,
+                media_filename: s.document.name().unwrap_or("sticker.webp").to_string(),
+                has_image_preview: is_static_img,
+                has_video_preview: is_video,
+                has_audio_preview: false,
+                has_downloadable_media: true,
+            }
+        }
+        Some(Media::Document(doc)) => {
+            let mime = doc.mime_type().unwrap_or("");
+            let is_img = mime.starts_with("image/");
+            let is_vid = mime.starts_with("video/");
+            let is_aud = mime.starts_with("audio/");
+            let kind = if is_vid {
+                ("video", "视频")
+            } else if is_aud {
+                ("audio", "语音/音频")
+            } else if is_img {
+                ("photo", "图片")
+            } else {
+                ("document", "文件")
+            };
+            let name = doc.name().unwrap_or("").trim().to_string();
+            let size_part = doc
+                .size()
+                .map(|sz| format!(" · {}", format_bytes_human(sz)))
+                .unwrap_or_default();
+            let label = if name.is_empty() {
+                format!("[{}{size_part}]", kind.1)
+            } else {
+                format!("[{}: {name}{size_part}]", kind.1)
+            };
+            let within_stream_cap = doc.size().map(|sz| sz <= MAX_MEDIA_DOWNLOAD_BYTES).unwrap_or(true);
+            MediaMetaInfo {
+                media_type: kind.0.into(),
+                media_label: label,
+                media_filename: if name.is_empty() {
+                    format!("{}.bin", kind.0)
+                } else {
+                    name
+                },
+                has_image_preview: is_img && within_stream_cap,
+                has_video_preview: is_vid && within_stream_cap,
+                has_audio_preview: is_aud && within_stream_cap,
+                has_downloadable_media: true,
+            }
+        }
+        Some(Media::Contact(_)) => MediaMetaInfo {
+            media_type: "contact".into(),
+            media_label: "[名片]".into(),
+            media_filename: String::new(),
+            has_image_preview: false,
+            has_video_preview: false,
+            has_audio_preview: false,
+            has_downloadable_media: false,
+        },
+        Some(Media::Poll(_)) => MediaMetaInfo {
+            media_type: "poll".into(),
+            media_label: "[投票]".into(),
+            media_filename: String::new(),
+            has_image_preview: false,
+            has_video_preview: false,
+            has_audio_preview: false,
+            has_downloadable_media: false,
+        },
+        Some(Media::Geo(_)) | Some(Media::GeoLive(_)) => MediaMetaInfo {
+            media_type: "geo".into(),
+            media_label: "[位置]".into(),
+            media_filename: String::new(),
+            has_image_preview: false,
+            has_video_preview: false,
+            has_audio_preview: false,
+            has_downloadable_media: false,
+        },
+        Some(Media::Venue(_)) => MediaMetaInfo {
+            media_type: "geo".into(),
+            media_label: "[地点]".into(),
+            media_filename: String::new(),
+            has_image_preview: false,
+            has_video_preview: false,
+            has_audio_preview: false,
+            has_downloadable_media: false,
+        },
+        Some(Media::Dice(_)) => MediaMetaInfo {
+            media_type: "dice".into(),
+            media_label: "[动态表情]".into(),
+            media_filename: String::new(),
+            has_image_preview: false,
+            has_video_preview: false,
+            has_audio_preview: false,
+            has_downloadable_media: false,
+        },
+        Some(Media::WebPage(_)) => MediaMetaInfo {
+            media_type: "webpage".into(),
+            media_label: "[网页预览]".into(),
+            media_filename: String::new(),
+            has_image_preview: false,
+            has_video_preview: false,
+            has_audio_preview: false,
+            has_downloadable_media: false,
+        },
+        Some(_) => MediaMetaInfo {
+            media_type: "media".into(),
+            media_label: "[媒体消息]".into(),
+            media_filename: String::new(),
+            has_image_preview: false,
+            has_video_preview: false,
+            has_audio_preview: false,
+            has_downloadable_media: false,
+        },
+    }
+}
+
+fn describe_service_action(action: &tl::enums::MessageAction) -> String {
+    match action {
+        tl::enums::MessageAction::ChatCreate(c) => format!("[创建了群组：{}]", c.title),
+        tl::enums::MessageAction::ChatEditTitle(c) => format!("[修改群名称为：{}]", c.title),
+        tl::enums::MessageAction::ChatEditPhoto(_) => "[更新了群头像]".into(),
+        tl::enums::MessageAction::ChatDeletePhoto => "[移除了群头像]".into(),
+        tl::enums::MessageAction::ChatAddUser(_) => "[邀请成员加入群组]".into(),
+        tl::enums::MessageAction::ChatDeleteUser(_) => "[成员退出或被移出群组]".into(),
+        tl::enums::MessageAction::ChatJoinedByLink(_) => "[通过邀请链接加入了群组]".into(),
+        tl::enums::MessageAction::ChannelCreate(c) => format!("[创建了频道：{}]", c.title),
+        tl::enums::MessageAction::PinMessage => "[置顶了一条消息]".into(),
+        tl::enums::MessageAction::PhoneCall(_) => "[语音/视频通话]".into(),
+        tl::enums::MessageAction::ContactSignUp => "[联系人加入了 Telegram]".into(),
+        _ => "[系统通知消息]".into(),
+    }
+}
+
+fn message_to_item(msg: &Message) -> ChatMessageItem {
+    let ts = msg.date().as_second();
+    let media_info = describe_media(msg.media());
+    let mut text = msg.text().to_string();
+    if text.is_empty() {
+        if let Some(act) = msg.action() {
+            text = describe_service_action(act);
+        }
+    }
+
+    let sender_id = msg.sender_id().and_then(|p| p.bare_id());
+    let (sender_name, sender_username) = match msg.sender() {
+        Some(Peer::User(u)) => {
+            let bare = u.id().bare_id().unwrap_or(0);
+            let name = if bare == 777000 {
+                "Telegram 官方通知".to_string()
+            } else {
+                let f = u.full_name();
+                if f.trim().is_empty() {
+                    format!("用户 {bare}")
+                } else {
+                    f
+                }
+            };
+            (name, u.username().unwrap_or_default().to_string())
+        }
+        Some(Peer::Channel(c)) => (
+            c.title().to_string(),
+            c.username().unwrap_or_default().to_string(),
+        ),
+        Some(Peer::Group(g)) => (
+            g.title().unwrap_or("群组").to_string(),
+            g.username().unwrap_or_default().to_string(),
+        ),
+        Some(_) => ("频道/社区".to_string(), String::new()),
+        None => {
+            if msg.outgoing() {
+                ("我".to_string(), String::new())
+            } else if let Some(author) = msg.post_author() {
+                (author.to_string(), String::new())
+            } else if let Some(sid) = sender_id {
+                if sid == 777000 {
+                    ("Telegram 官方通知".to_string(), String::new())
+                } else {
+                    (format!("ID {sid}"), String::new())
+                }
+            } else {
+                ("频道/系统".to_string(), String::new())
+            }
+        }
+    };
+
+    let forwarded_from = match msg.forward_header() {
+        Some(tl::enums::MessageFwdHeader::Header(h)) => {
+            if let Some(name) = h.from_name {
+                name
+            } else if let Some(post_auth) = h.post_author {
+                post_auth
+            } else if h.from_id.is_some() {
+                "转发消息".to_string()
+            } else {
+                String::new()
+            }
+        }
+        None => String::new(),
+    };
+
+    ChatMessageItem {
+        id: msg.id(),
+        date_ts: ts,
+        date: format_unix_ts(ts),
+        outgoing: msg.outgoing(),
+        sender_id,
+        sender_name,
+        sender_username,
+        text,
+        media_type: media_info.media_type,
+        media_label: media_info.media_label,
+        media_filename: media_info.media_filename,
+        has_image_preview: media_info.has_image_preview,
+        has_video_preview: media_info.has_video_preview,
+        has_audio_preview: media_info.has_audio_preview,
+        has_downloadable_media: media_info.has_downloadable_media,
+        reply_to_id: msg.reply_to_message_id(),
+        forwarded_from,
+        edited: msg.edit_date().is_some(),
+        views: msg.view_count(),
+    }
+}
+
+fn dialog_to_summary(dialog: &Dialog) -> Option<DialogSummary> {
+    let peer_ref = dialog.peer_ref();
+    let dialog_id = peer_ref.id.bot_api_dialog_id()?;
+
+    let (unread_count, pinned, archived) = match &dialog.raw {
+        tl::enums::Dialog::Dialog(d) => (d.unread_count, d.pinned, d.folder_id == Some(1)),
+        _ => (0, false, false),
+    };
+
+    let (
+        dialog_type,
+        peer_kind,
+        access_hash,
+        title,
+        username,
+        phone,
+        is_bot,
+        is_official,
+        is_self,
+        can_send,
+    ) = match dialog.peer() {
+        Peer::User(u) => {
+            let bare = u.id().bare_id().unwrap_or(0);
+            let is_official = bare == 777000;
+            let is_bot = u.is_bot();
+            let is_self = u.is_self();
+            let (access_hash, phone_raw) = match &u.raw {
+                tl::enums::User::User(raw) => (raw.access_hash, raw.phone.clone().unwrap_or_default()),
+                tl::enums::User::Empty(_) => (None, String::new()),
+            };
+            let title = if is_official {
+                "Telegram 官方通知 (777000)".to_string()
+            } else if is_self {
+                "收藏夹 (Saved Messages)".to_string()
+            } else {
+                let f = u.full_name();
+                if f.trim().is_empty() {
+                    if u.deleted() {
+                        format!("已注销账号 ({bare})")
+                    } else {
+                        format!("用户 {bare}")
+                    }
+                } else {
+                    f
+                }
+            };
+            let dtype = if is_bot || is_official {
+                "bot"
+            } else {
+                "private"
+            };
+            let phone = if phone_raw.is_empty() || phone_raw.starts_with('+') {
+                phone_raw
+            } else {
+                format!("+{phone_raw}")
+            };
+            (
+                dtype.to_string(),
+                "user".to_string(),
+                access_hash,
+                title,
+                u.username().unwrap_or_default().to_string(),
+                phone,
+                is_bot,
+                is_official,
+                is_self,
+                !u.deleted() && !is_official,
+            )
+        }
+        Peer::Channel(ch) => {
+            let raw = &ch.raw;
+            if raw.left {
+                return None;
+            }
+            let is_broadcast = raw.broadcast;
+            let can_post = if is_broadcast {
+                raw.creator
+                    || raw
+                        .admin_rights
+                        .as_ref()
+                        .map(|tl::enums::ChatAdminRights::Rights(r)| r.post_messages)
+                        .unwrap_or(false)
+            } else {
+                true
+            };
+            let title = if raw.title.is_empty() {
+                if is_broadcast { "未命名频道" } else { "未命名群组" }.to_string()
+            } else {
+                raw.title.clone()
+            };
+            (
+                if is_broadcast { "channel" } else { "group" }.to_string(),
+                "channel".to_string(),
+                raw.access_hash,
+                title,
+                ch.username().unwrap_or_default().to_string(),
+                String::new(),
+                false,
+                false,
+                false,
+                can_post,
+            )
+        }
+        Peer::Group(g) => match &g.raw {
+            tl::enums::Chat::Channel(raw) => {
+                if raw.left {
+                    return None;
+                }
+                (
+                    "group".to_string(),
+                    "channel".to_string(),
+                    raw.access_hash,
+                    if raw.title.is_empty() {
+                        "未命名群组".to_string()
+                    } else {
+                        raw.title.clone()
+                    },
+                    g.username().unwrap_or_default().to_string(),
+                    String::new(),
+                    false,
+                    false,
+                    false,
+                    true,
+                )
+            }
+            tl::enums::Chat::Chat(raw) => {
+                if raw.left || raw.deactivated {
+                    return None;
+                }
+                (
+                    "group".to_string(),
+                    "chat".to_string(),
+                    None,
+                    if raw.title.is_empty() {
+                        "未命名群组".to_string()
+                    } else {
+                        raw.title.clone()
+                    },
+                    String::new(),
+                    String::new(),
+                    false,
+                    false,
+                    false,
+                    true,
+                )
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+
+    let (last_message_id, last_message_text, last_message_ts, last_message_time) =
+        if let Some(ref lm) = dialog.last_message {
+            let item = message_to_item(lm);
+            let preview = if !item.text.trim().is_empty() {
+                item.text.replace('\n', " ")
+            } else if !item.media_label.is_empty() {
+                item.media_label
+            } else {
+                String::new()
+            };
+            let short: String = preview.chars().take(120).collect();
+            (item.id, short, item.date_ts, item.date)
+        } else {
+            (0, String::new(), 0, String::new())
+        };
+
+    Some(DialogSummary {
+        dialog_id,
+        access_hash: access_hash.map(|h| h.to_string()),
+        dialog_type,
+        peer_kind,
+        title,
+        username,
+        phone,
+        is_bot,
+        is_official,
+        is_self,
+        unread_count,
+        pinned,
+        archived,
+        can_send,
+        last_message_id,
+        last_message_text,
+        last_message_time,
+        last_message_ts,
+    })
+}
+
+/// Fetch all dialogs (private DMs, bots & 777000 official, groups, channels) for an account,
+/// returning both JSON-safe summaries and exact verbatim `PeerRef`s for server-side caching.
+pub async fn fetch_all_dialogs(
+    client: &Client,
+    limit: usize,
+) -> AppResult<(Vec<DialogSummary>, HashMap<i64, PeerRef>)> {
+    let mut dialogs = client.iter_dialogs();
+    let cap = limit.clamp(10, 500);
+    let mut out = Vec::new();
+    let mut refs = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+
+    while out.len() < cap {
+        match tokio::time::timeout(Duration::from_secs(20), dialogs.next()).await {
+            Ok(Ok(Some(d))) => {
+                let pref = d.peer_ref();
+                if let Some(summary) = dialog_to_summary(&d) {
+                    if seen.insert(summary.dialog_id) {
+                        refs.insert(summary.dialog_id, pref);
+                        out.push(summary);
+                    }
+                }
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => {
+                if out.is_empty() {
+                    return Err(AppError::bad_request(safe_invocation_error(&e)));
+                }
+                break;
+            }
+            Err(_) => {
+                if out.is_empty() {
+                    return Err(AppError::bad_request("读取对话列表超时，请检查网络或代理"));
+                }
+                break;
+            }
+        }
+    }
+
+    // Sort: pinned first, then most recent message timestamp descending
+    out.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then_with(|| b.last_message_ts.cmp(&a.last_message_ts))
+    });
+    Ok((out, refs))
+}
+
+/// Fetch messages from a dialog with optional keyword search, time range filter, and offset_id pagination.
+pub async fn fetch_dialog_messages(
+    client: &Client,
+    peer_ref: PeerRef,
+    q: &HistoryQuery,
+) -> AppResult<MessagesPage> {
+    let limit = q.limit.clamp(1, 2000);
+    let want_more_check = limit + 1;
+
+    let search_kw = q
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let mut collected: Vec<ChatMessageItem> = Vec::with_capacity(limit.min(200));
+    let mut hit_lower_bound = false;
+    let mut exhausted = false;
+
+    if let Some(kw) = search_kw {
+        let mut iter = client.search_messages(peer_ref).query(&kw);
+        if q.offset_id > 0 {
+            iter = iter.offset_id(q.offset_id);
+        }
+        // Scan up to a generous ceiling to handle date filtering cleanly
+        let mut scanned = 0usize;
+        let max_scan = (limit * 4).clamp(200, 4000);
+
+        while collected.len() < want_more_check && scanned < max_scan {
+            match tokio::time::timeout(Duration::from_secs(20), iter.next()).await {
+                Ok(Ok(Some(msg))) => {
+                    if q.min_id > 0 && msg.id() <= q.min_id {
+                        exhausted = true;
+                        break;
+                    }
+                    scanned += 1;
+                    let ts = msg.date().as_second();
+                    if let Some(to) = q.date_to {
+                        if ts > to {
+                            continue;
+                        }
+                    }
+                    if let Some(from) = q.date_from {
+                        if ts < from {
+                            hit_lower_bound = true;
+                            break;
+                        }
+                    }
+                    collected.push(message_to_item(&msg));
+                }
+                Ok(Ok(None)) => {
+                    exhausted = true;
+                    break;
+                }
+                Ok(Err(e)) => return Err(AppError::bad_request(safe_invocation_error(&e))),
+                Err(_) => return Err(AppError::bad_request("搜索聊天历史超时")),
+            }
+        }
+    } else {
+        let mut iter = client.iter_messages(peer_ref);
+        if q.offset_id > 0 {
+            iter = iter.offset_id(q.offset_id);
+        } else if let Some(to) = q.date_to {
+            if let Ok(od) = i32::try_from(to.saturating_add(1)) {
+                iter = iter.offset_date(od);
+            }
+        }
+
+        let mut scanned = 0usize;
+        let max_scan = (limit * 3).clamp(200, 4000);
+        while collected.len() < want_more_check && scanned < max_scan {
+            match tokio::time::timeout(Duration::from_secs(20), iter.next()).await {
+                Ok(Ok(Some(msg))) => {
+                    if q.min_id > 0 && msg.id() <= q.min_id {
+                        exhausted = true;
+                        break;
+                    }
+                    scanned += 1;
+                    let ts = msg.date().as_second();
+                    if let Some(to) = q.date_to {
+                        if ts > to {
+                            continue;
+                        }
+                    }
+                    if let Some(from) = q.date_from {
+                        if ts < from {
+                            hit_lower_bound = true;
+                            break;
+                        }
+                    }
+                    collected.push(message_to_item(&msg));
+                }
+                Ok(Ok(None)) => {
+                    exhausted = true;
+                    break;
+                }
+                Ok(Err(e)) => return Err(AppError::bad_request(safe_invocation_error(&e))),
+                Err(_) => return Err(AppError::bad_request("读取历史消息超时")),
+            }
+        }
+    }
+
+    let has_more = if hit_lower_bound || exhausted {
+        false
+    } else {
+        collected.len() > limit
+    };
+    if collected.len() > limit {
+        collected.truncate(limit);
+    }
+
+    // `collected` is newest -> oldest; compute cursors then reverse to chronological oldest -> newest
+    let newest_id = collected.first().map(|m| m.id);
+    let oldest_id = collected.last().map(|m| m.id);
+    collected.reverse();
+
+    Ok(MessagesPage {
+        messages: collected,
+        oldest_id,
+        newest_id,
+        has_more,
+    })
+}
+
+/// Send a message or reply inside a dialog and return the created `ChatMessageItem`.
+pub async fn send_dialog_reply(
+    client: &Client,
+    peer_ref: PeerRef,
+    text: &str,
+    reply_to_id: Option<i32>,
+) -> AppResult<ChatMessageItem> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::bad_request("请输入要发送的消息内容"));
+    }
+    if trimmed.encode_utf16().count() > 4096 {
+        return Err(AppError::bad_request("消息内容不能超过 4096 字符单位"));
+    }
+
+    let input = InputMessage::new()
+        .text(trimmed.to_string())
+        .reply_to(reply_to_id);
+
+    let sent = tokio::time::timeout(Duration::from_secs(20), client.send_message(peer_ref, input))
+        .await
+        .map_err(|_| AppError::bad_request("发送消息超时，请刷新聊天记录确认是否送达"))?
+        .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+
+    let mut item = message_to_item(&sent);
+    if item.sender_name.is_empty() || item.sender_name == "频道/系统" {
+        item.sender_name = "我".into();
+    }
+    item.outgoing = true;
+    Ok(item)
+}
+
+/// 仅通过读取图像文件头判断字节流是否为可作为 Telegram 压缩图片发送的合法静态图（O(1) 内存，零像素解压，防图片炸弹 OOM 与异步线程卡顿）。
+/// 同时按 Telegram 服务端图片尺寸限制校验宽高和不超过 10000 像素，超宽/超长图自动回退为原始文件发送，避免 `PHOTO_INVALID_DIMENSIONS`。
+pub(crate) fn is_telegram_sendable_photo(bytes: &[u8]) -> bool {
+    let Ok(reader) = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format() else {
+        return false;
+    };
+    let Some(fmt) = reader.format() else {
+        return false;
+    };
+    if !matches!(
+        fmt,
+        image::ImageFormat::Jpeg
+            | image::ImageFormat::Png
+            | image::ImageFormat::WebP
+            | image::ImageFormat::Bmp
+    ) {
+        return false;
+    }
+    let Ok((w, h)) = reader.into_dimensions() else {
+        return false;
+    };
+    if w == 0 || h == 0 || w.saturating_add(h) > 10_000 {
+        return false;
+    }
+    // 宽高比超过 20:1 时 Telegram 会拒绝作为 Photo 发送，自动回退 Document 原文件发送
+    let (big, small) = if w >= h { (w, h) } else { (h, w) };
+    big <= small.saturating_mul(20)
+}
+
+/// Send a photo OR generic document/file (with optional caption and quote-reply) inside a dialog.
+pub async fn send_dialog_media(
+    client: &Client,
+    peer_ref: PeerRef,
+    caption: &str,
+    reply_to_id: Option<i32>,
+    filename: &str,
+    bytes: &[u8],
+    force_document: bool,
+) -> AppResult<ChatMessageItem> {
+    if bytes.is_empty() {
+        return Err(AppError::bad_request("请选择要发送的图片或文件"));
+    }
+    if bytes.len() > MAX_MEDIA_DOWNLOAD_BYTES {
+        return Err(AppError::bad_request("单个附件不能超过 25 MB"));
+    }
+    let is_image = !force_document && is_telegram_sendable_photo(bytes);
+
+    let trimmed = caption.trim();
+    if trimmed.encode_utf16().count() > 1024 {
+        return Err(AppError::bad_request("附件配文不能超过 1024 字符单位"));
+    }
+
+    let upload_name = if filename.trim().is_empty() {
+        if is_image {
+            "image.jpg".to_string()
+        } else {
+            "attachment.bin".to_string()
+        }
+    } else {
+        filename.trim().to_string()
+    };
+    let mut cursor = Cursor::new(bytes);
+    let uploaded = tokio::time::timeout(
+        Duration::from_secs(45),
+        client.upload_stream(&mut cursor, bytes.len(), upload_name),
+    )
+    .await
+    .map_err(|_| AppError::bad_request("上传附件超时，请稍后再试"))?
+    .map_err(|e| AppError::bad_request(format!("上传附件失败: {e}")))?;
+
+    let base = InputMessage::new()
+        .text(trimmed.to_string())
+        .reply_to(reply_to_id);
+    let input = if is_image {
+        base.photo(uploaded)
+    } else {
+        base.document(uploaded)
+    };
+
+    let sent = tokio::time::timeout(Duration::from_secs(30), client.send_message(peer_ref, input))
+        .await
+        .map_err(|_| AppError::bad_request("发送附件超时，请刷新聊天确认是否送达"))?
+        .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+
+    let mut item = message_to_item(&sent);
+    if item.sender_name.is_empty() || item.sender_name == "频道/系统" {
+        item.sender_name = "我".into();
+    }
+    item.outgoing = true;
+    Ok(item)
+}
+
+/// Mark a dialog's messages as read on Telegram.
+pub async fn mark_dialog_read(client: &Client, peer_ref: PeerRef) -> AppResult<()> {
+    tokio::time::timeout(Duration::from_secs(15), client.mark_as_read(peer_ref))
+        .await
+        .map_err(|_| AppError::bad_request("标记已读超时"))?
+        .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+    Ok(())
+}
+
+/// Delete a message inside a dialog (revokes for both sides when supported by Telegram).
+pub async fn delete_dialog_message(
+    client: &Client,
+    peer_ref: PeerRef,
+    msg_id: i32,
+) -> AppResult<usize> {
+    let n = tokio::time::timeout(
+        Duration::from_secs(15),
+        client.delete_messages(peer_ref, &[msg_id]),
+    )
+    .await
+    .map_err(|_| AppError::bad_request("撤回消息超时"))?
+    .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+    Ok(n)
+}
+
+/// Resolve a `@username` or `t.me/username` to open or start a direct chat/group/channel dialog.
+pub async fn resolve_peer_to_dialog(
+    client: &Client,
+    raw_input: &str,
+) -> AppResult<(DialogSummary, PeerRef)> {
+    let cleaned = raw_input
+        .trim()
+        .trim_start_matches("https://t.me/")
+        .trim_start_matches("http://t.me/")
+        .trim_start_matches("t.me/")
+        .trim_start_matches('@')
+        .split(['/', '?'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if cleaned.len() < 3 {
+        return Err(AppError::bad_request("请输入有效的 @用户名（至少 3 个字符）"));
+    }
+
+    let peer = tokio::time::timeout(Duration::from_secs(20), client.resolve_username(cleaned))
+        .await
+        .map_err(|_| AppError::bad_request("查找用户名超时"))?
+        .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?
+        .ok_or_else(|| AppError::not_found(format!("未找到用户或群组 @{cleaned}")))?;
+
+    let pref = peer
+        .to_ref()
+        .await
+        .map_err(|e| AppError::bad_request(format!("获取目标访问凭据失败: {e}")))?
+        .ok_or_else(|| AppError::bad_request("无法获取该目标的访问凭据"))?;
+    let dialog_id = pref
+        .id
+        .bot_api_dialog_id()
+        .ok_or_else(|| AppError::bad_request("无效的目标对话 ID"))?;
+
+    let (dialog_type, peer_kind, access_hash, title, username, phone, is_bot, is_official, is_self, can_send) =
+        match &peer {
+            Peer::User(u) => {
+                let bare = u.id().bare_id().unwrap_or(0);
+                let is_official = bare == 777000;
+                let (ah, phone_raw) = match &u.raw {
+                    tl::enums::User::User(raw) => (raw.access_hash, raw.phone.clone().unwrap_or_default()),
+                    tl::enums::User::Empty(_) => (None, String::new()),
+                };
+                let title = {
+                    let f = u.full_name();
+                    if f.trim().is_empty() {
+                        format!("@{cleaned}")
+                    } else {
+                        f
+                    }
+                };
+                let dtype = if u.is_bot() || is_official { "bot" } else { "private" };
+                (
+                    dtype.to_string(),
+                    "user".to_string(),
+                    ah,
+                    title,
+                    u.username().unwrap_or(cleaned).to_string(),
+                    phone_raw,
+                    u.is_bot(),
+                    is_official,
+                    u.is_self(),
+                    !u.deleted() && !is_official,
+                )
+            }
+            Peer::Channel(ch) => {
+                let raw = &ch.raw;
+                let can_post = if raw.broadcast {
+                    raw.creator
+                        || raw
+                            .admin_rights
+                            .as_ref()
+                            .map(|tl::enums::ChatAdminRights::Rights(r)| r.post_messages)
+                            .unwrap_or(false)
+                } else {
+                    true
+                };
+                (
+                    if raw.broadcast { "channel" } else { "group" }.to_string(),
+                    "channel".to_string(),
+                    raw.access_hash,
+                    raw.title.clone(),
+                    ch.username().unwrap_or(cleaned).to_string(),
+                    String::new(),
+                    false,
+                    false,
+                    false,
+                    can_post,
+                )
+            }
+            Peer::Group(g) => (
+                "group".to_string(),
+                "channel".to_string(),
+                None,
+                g.title().unwrap_or(cleaned).to_string(),
+                g.username().unwrap_or(cleaned).to_string(),
+                String::new(),
+                false,
+                false,
+                false,
+                true,
+            ),
+            _ => return Err(AppError::bad_request("不支持的对话目标类型")),
+        };
+
+    Ok((
+        DialogSummary {
+            dialog_id,
+            access_hash: access_hash.map(|h| h.to_string()),
+            dialog_type,
+            peer_kind,
+            title,
+            username,
+            phone,
+            is_bot,
+            is_official,
+            is_self,
+            unread_count: 0,
+            pinned: false,
+            archived: false,
+            can_send,
+            last_message_id: 0,
+            last_message_text: String::new(),
+            last_message_time: String::new(),
+            last_message_ts: chrono::Local::now().timestamp(),
+        },
+        pref,
+    ))
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadedMedia {
+    pub bytes: Vec<u8>,
+    pub content_type: String,
+    pub filename: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CachedMediaMeta {
+    content_type: String,
+    filename: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedMediaFile {
+    pub bin_path: PathBuf,
+    pub total_bytes: usize,
+    pub content_type: String,
+    pub filename: String,
+}
+
+const MAX_MEDIA_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
+
+pub fn media_cache_paths(
+    cache_dir: &Path,
+    account_id: &str,
+    dialog_id: i64,
+    msg_id: i32,
+) -> (String, PathBuf, PathBuf) {
+    let safe_acc: String = account_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(36)
+        .collect();
+    let cache_key = format!("{safe_acc}_{dialog_id}_{msg_id}");
+    let bin_path = cache_dir.join(format!("{cache_key}.bin"));
+    let meta_path = cache_dir.join(format!("{cache_key}.json"));
+    (cache_key, bin_path, meta_path)
+}
+
+/// 仅检查磁盘媒体缓存元信息与文件长度（零文件内容读入内存），用于 Range 拖动按需定位读取并避免触发 Telegram 建连。
+pub async fn lookup_cached_media_file(
+    cache_dir: &Path,
+    account_id: &str,
+    dialog_id: i64,
+    msg_id: i32,
+) -> Option<CachedMediaFile> {
+    let (_key, bin_path, meta_path) = media_cache_paths(cache_dir, account_id, dialog_id, msg_id);
+    if !bin_path.is_file() || !meta_path.is_file() {
+        return None;
+    }
+    let meta_len = tokio::fs::metadata(&bin_path).await.ok()?.len();
+    if meta_len == 0 || meta_len > (MAX_MEDIA_DOWNLOAD_BYTES as u64) {
+        return None;
+    }
+    let meta_str = tokio::fs::read_to_string(&meta_path).await.ok()?;
+    let meta = serde_json::from_str::<CachedMediaMeta>(&meta_str).ok()?;
+    Some(CachedMediaFile {
+        bin_path,
+        total_bytes: meta_len as usize,
+        content_type: meta.content_type,
+        filename: meta.filename,
+    })
+}
+
+/// 按闭区间 `[start, end]` 从磁盘缓存文件精准读取分段字节，避免大视频每次 Range 请求全量加载至内存。
+pub async fn read_file_byte_range(path: &Path, start: usize, end: usize) -> AppResult<Vec<u8>> {
+    let len = end.saturating_sub(start).saturating_add(1);
+    let mut file = tokio::fs::File::open(path).await?;
+    file.seek(std::io::SeekFrom::Start(start as u64)).await?;
+    let mut buf = Vec::with_capacity(len.min(4 * 1024 * 1024));
+    file.take(len as u64).read_to_end(&mut buf).await?;
+    Ok(buf)
+}
+
+async fn acquire_media_download_lock(cache_key: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let table = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = table.lock().await;
+    if map.len() > 256 {
+        map.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    Arc::clone(
+        map.entry(cache_key.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+async fn try_read_media_cache(bin_path: &Path, meta_path: &Path) -> Option<DownloadedMedia> {
+    if !bin_path.is_file() || !meta_path.is_file() {
+        return None;
+    }
+    let (Ok(bytes), Ok(meta_str)) = (
+        tokio::fs::read(bin_path).await,
+        tokio::fs::read_to_string(meta_path).await,
+    ) else {
+        return None;
+    };
+    let Ok(meta) = serde_json::from_str::<CachedMediaMeta>(&meta_str) else {
+        return None;
+    };
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(DownloadedMedia {
+        bytes,
+        content_type: meta.content_type,
+        filename: meta.filename,
+    })
+}
+
+/// Download media bytes for a specific message (with atomic local disk cache & per-key concurrency dedup).
+pub async fn fetch_message_media(
+    client: &Client,
+    account_id: &str,
+    dialog_id: i64,
+    peer_ref: PeerRef,
+    msg_id: i32,
+    cache_dir: &Path,
+) -> AppResult<DownloadedMedia> {
+    let (cache_key, bin_path, meta_path) =
+        media_cache_paths(cache_dir, account_id, dialog_id, msg_id);
+
+    // Fast path: serve directly from completed atomic cache without waiting on download lock
+    if let Some(hit) = try_read_media_cache(&bin_path, &meta_path).await {
+        return Ok(hit);
+    }
+
+    // Deduplicate concurrent Range/<img> fetches for the exact same media
+    let key_lock = acquire_media_download_lock(&cache_key).await;
+    let _dl_guard = key_lock.lock().await;
+    if let Some(hit) = try_read_media_cache(&bin_path, &meta_path).await {
+        return Ok(hit);
+    }
+
+    let msgs = tokio::time::timeout(
+        Duration::from_secs(20),
+        client.get_messages_by_id(peer_ref, &[msg_id]),
+    )
+    .await
+    .map_err(|_| AppError::bad_request("拉取消息媒体信息超时"))?
+    .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+
+    let msg = msgs
+        .into_iter()
+        .next()
+        .flatten()
+        .ok_or_else(|| AppError::not_found("消息不存在或不可访问"))?;
+
+    let media = msg
+        .media()
+        .ok_or_else(|| AppError::not_found("该消息不包含媒体附件"))?;
+
+    let (content_type, filename) = match &media {
+        Media::Photo(_) => ("image/jpeg".to_string(), format!("photo_{msg_id}.jpg")),
+        Media::Sticker(s) => {
+            let mime = s.document.mime_type().unwrap_or("image/webp").to_string();
+            let ext = if mime.contains("png") {
+                "png"
+            } else if mime.contains("webm") {
+                "webm"
+            } else {
+                "webp"
+            };
+            (mime, format!("sticker_{msg_id}.{ext}"))
+        }
+        Media::Document(doc) => {
+            let mime = doc
+                .mime_type()
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            let name = doc
+                .name()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("file_{msg_id}.bin"));
+            if let Some(sz) = doc.size() {
+                if sz > MAX_MEDIA_DOWNLOAD_BYTES {
+                    return Err(AppError::bad_request(
+                        "附件超过 25 MB 在线预览限制，请在 Telegram 客户端中下载",
+                    ));
+                }
+            }
+            (mime, name)
+        }
+        _ => {
+            return Err(AppError::bad_request("该类型媒体暂不支持直接下载预览"));
+        }
+    };
+
+    let mut download = client.iter_download(&media);
+    let mut bytes = Vec::new();
+    let download_res = tokio::time::timeout(Duration::from_secs(35), async {
+        while let Some(chunk) = download
+            .next()
+            .await
+            .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?
+        {
+            if bytes.len() + chunk.len() > MAX_MEDIA_DOWNLOAD_BYTES {
+                return Err(AppError::bad_request("附件超过 25 MB 限制"));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok::<(), AppError>(())
+    })
+    .await;
+
+    match download_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(e),
+        Err(_) => return Err(AppError::bad_request("下载聊天媒体超时")),
+    }
+
+    if bytes.is_empty() {
+        return Err(AppError::not_found("未能获取到有效媒体内容"));
+    }
+
+    // Refine content type if generic octet-stream is actually an image
+    let final_ct = if content_type == "application/octet-stream" {
+        if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+            "image/jpeg".to_string()
+        } else if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+            "image/png".to_string()
+        } else if bytes.starts_with(b"RIFF") && bytes.len() > 12 && &bytes[8..12] == b"WEBP" {
+            "image/webp".to_string()
+        } else if bytes.starts_with(b"GIF8") {
+            "image/gif".to_string()
+        } else {
+            content_type
+        }
+    } else {
+        content_type
+    };
+
+    // Atomic best-effort persist to local disk cache (`.tmp` + `rename` prevents partial reads)
+    let _ = tokio::fs::create_dir_all(cache_dir).await;
+    let nonce = uuid::Uuid::new_v4();
+    let bin_tmp = cache_dir.join(format!("{cache_key}.{nonce}.bin.tmp"));
+    let meta_tmp = cache_dir.join(format!("{cache_key}.{nonce}.json.tmp"));
+    if tokio::fs::write(&bin_tmp, &bytes).await.is_ok()
+        && tokio::fs::rename(&bin_tmp, &bin_path).await.is_ok()
+    {
+        let meta = CachedMediaMeta {
+            content_type: final_ct.clone(),
+            filename: filename.clone(),
+        };
+        if let Ok(meta_json) = serde_json::to_string(&meta) {
+            if tokio::fs::write(&meta_tmp, meta_json).await.is_ok() {
+                if tokio::fs::rename(&meta_tmp, &meta_path).await.is_err() {
+                    let _ = tokio::fs::remove_file(&meta_tmp).await;
+                }
+            } else {
+                let _ = tokio::fs::remove_file(&meta_tmp).await;
+            }
+        }
+    } else {
+        let _ = tokio::fs::remove_file(&bin_tmp).await;
+    }
+
+    Ok(DownloadedMedia {
+        bytes,
+        content_type: final_ct,
+        filename,
+    })
+}
+
+/// Format chat messages cleanly for plain-text `.txt` export.
+pub fn format_messages_as_txt(title: &str, account_phone: &str, messages: &[ChatMessageItem]) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("对话名称: {title}\n"));
+    out.push_str(&format!("所属账号: {account_phone}\n"));
+    out.push_str(&format!("导出条数: {}\n", messages.len()));
+    out.push_str(&format!(
+        "导出时间: {}\n",
+        Local::now().format("%Y-%m-%d %H:%M:%S")
+    ));
+    out.push_str("========================================\n\n");
+
+    for m in messages {
+        let dir = if m.outgoing { "我" } else { m.sender_name.as_str() };
+        let uname = if m.sender_username.is_empty() {
+            String::new()
+        } else {
+            format!(" (@{})", m.sender_username)
+        };
+        let reply_part = m
+            .reply_to_id
+            .map(|rid| format!(" [回复 #{rid}]"))
+            .unwrap_or_default();
+        let fwd_part = if m.forwarded_from.is_empty() {
+            String::new()
+        } else {
+            format!(" [转发自: {}]", m.forwarded_from)
+        };
+        out.push_str(&format!(
+            "[{}] #{} {dir}{uname}{reply_part}{fwd_part}:\n",
+            m.date, m.id
+        ));
+        if !m.media_label.is_empty() {
+            out.push_str(&format!("  {}\n", m.media_label));
+        }
+        if !m.text.is_empty() {
+            for line in m.text.lines() {
+                out.push_str(&format!("  {line}\n"));
+            }
+        }
+        out.push('\n');
+    }
+    out
+}

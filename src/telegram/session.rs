@@ -1,0 +1,711 @@
+//! Telethon `.session`（SQLite）、`StringSession` 及 Telegram Desktop `tdata.zip` 编解码模块。
+//!
+//! - 支持在内存 `grammers_session::MemorySession` 与标准 Telethon `.session` + `.json` 元数据文件之间无损互转；
+//! - 计算稳定 `session_fingerprint` 用于导入去重，避免同一协议号被重复录入。
+
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+use std::path::Path;
+use std::sync::Arc;
+
+use base64::Engine;
+use grammers_session::Session;
+use grammers_session::SessionData;
+use grammers_session::storages::MemorySession;
+use grammers_session::types::DcOption;
+use hmac::Hmac;
+use rusqlite::{Connection, OpenFlags, params};
+use serde_json::{Value, json};
+use sha1::Sha1;
+use sha2::{Digest, Sha256, Sha512};
+
+use crate::error::{AppError, AppResult};
+
+pub fn default_dc_ip(dc_id: i32) -> &'static str {
+    match dc_id {
+        1 => "149.154.175.53",
+        2 => "149.154.167.51",
+        3 => "149.154.175.100",
+        4 => "149.154.167.91",
+        5 => "91.108.56.130",
+        _ => "149.154.167.51",
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TelethonSessionData {
+    pub dc_id: i32,
+    pub server_address: String,
+    pub port: u16,
+    pub auth_key: [u8; 256],
+}
+
+#[derive(Debug, Clone)]
+pub struct AccountMetadata {
+    pub api_id: i32,
+    pub api_hash: String,
+    pub phone: String,
+    pub name: String,
+    pub username: String,
+    pub device_model: String,
+    pub system_version: String,
+    pub app_version: String,
+    pub lang_code: String,
+    pub system_lang_code: String,
+}
+
+/// Read Telethon OR Pyrogram SQLite `.session` (read-only) -> dc_id, server_address, port, 256-byte auth_key.
+pub fn read_telethon_session(session_path: &Path) -> AppResult<TelethonSessionData> {
+    if !session_path.is_file() {
+        return Err(AppError::bad_request("session 文件不存在"));
+    }
+    let conn = Connection::open_with_flags(
+        session_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| AppError::bad_request("不支持或已损坏的 session（支持 Telethon / Pyrogram SQLite 格式）"))?;
+
+    // Primary: Telethon SQLite schema
+    let telethon_res: rusqlite::Result<(i32, String, i64, Vec<u8>)> = conn.query_row(
+        "SELECT dc_id, server_address, port, auth_key FROM sessions LIMIT 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    );
+
+    let (dc_id, server_address, port_raw, key_bytes) = match telethon_res {
+        Ok(row) => row,
+        Err(_) => {
+            // Fallback: Pyrogram SQLite schema (`dc_id, auth_key`)
+            let pyro: (i32, Vec<u8>) = conn
+                .query_row("SELECT dc_id, auth_key FROM sessions LIMIT 1", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .map_err(|_| {
+                    AppError::bad_request("不支持或已损坏的 session（缺少 sessions 表或记录）")
+                })?;
+            (pyro.0, default_dc_ip(pyro.0).to_string(), 443, pyro.1)
+        }
+    };
+
+    if key_bytes.len() != 256 {
+        return Err(AppError::bad_request("session 缺少有效 256 字节登录密钥"));
+    }
+    let mut auth_key = [0u8; 256];
+    auth_key.copy_from_slice(&key_bytes);
+
+    let port = u16::try_from(port_raw)
+        .ok()
+        .filter(|p| *p > 0)
+        .unwrap_or(443);
+
+    Ok(TelethonSessionData {
+        dc_id,
+        server_address,
+        port,
+        auth_key,
+    })
+}
+
+/// Parse a Telethon v1 StringSession (`1` + URL-safe base64 of dc_id + IPv4/IPv6 + port + 256-byte auth_key).
+pub fn parse_telethon_string_session(raw: &str) -> AppResult<TelethonSessionData> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 100 {
+        return Err(AppError::bad_request("StringSession 长度无效"));
+    }
+    let Some(body) = trimmed.strip_prefix('1') else {
+        return Err(AppError::bad_request(
+            "仅支持 Telethon v1 StringSession（需以字符 1 开头）",
+        ));
+    };
+    let decoded = base64::engine::general_purpose::URL_SAFE
+        .decode(body)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body))
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(body))
+        .map_err(|_| AppError::bad_request("StringSession Base64 解码失败"))?;
+
+    // Valid lengths: 1 + 4 + 2 + 256 = 263 (IPv4) OR 1 + 16 + 2 + 256 = 275 (IPv6)
+    if decoded.len() != 263 && decoded.len() != 275 {
+        return Err(AppError::bad_request(format!(
+            "StringSession 数据结构长度异常（{} 字节）",
+            decoded.len()
+        )));
+    }
+    let dc_id = decoded[0] as i32;
+    let (server_address, port_offset) = if decoded.len() == 263 {
+        let ip = Ipv4Addr::new(decoded[1], decoded[2], decoded[3], decoded[4]);
+        (ip.to_string(), 5)
+    } else {
+        let mut octets = [0u8; 16];
+        octets.copy_from_slice(&decoded[1..17]);
+        (Ipv6Addr::from(octets).to_string(), 17)
+    };
+    let port = u16::from_be_bytes([decoded[port_offset], decoded[port_offset + 1]]);
+    let mut auth_key = [0u8; 256];
+    auth_key.copy_from_slice(&decoded[port_offset + 2..port_offset + 258]);
+
+    Ok(TelethonSessionData {
+        dc_id,
+        server_address,
+        port: if port == 0 { 443 } else { port },
+        auth_key,
+    })
+}
+
+/// Write raw `TelethonSessionData` to a standard Telethon `.session` + `.json` pair.
+pub fn save_raw_telethon_files(
+    dir: &Path,
+    stem: &str,
+    telethon: &TelethonSessionData,
+    api_id: i32,
+    api_hash: &str,
+    phone: &str,
+    first_name: &str,
+    last_name: &str,
+    username: &str,
+) -> AppResult<(std::path::PathBuf, std::path::PathBuf, String)> {
+    let mem = build_grammers_session(telethon);
+    save_as_telethon_files(
+        dir,
+        stem,
+        &mem,
+        api_id,
+        api_hash,
+        phone,
+        first_name,
+        last_name,
+        username,
+    )
+}
+
+// ---------- Telegram Desktop `tdata` ZIP Parser ----------
+
+fn read_tdf_payload(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < 24 || &bytes[0..4] != b"TDF$" {
+        return None;
+    }
+    Some(&bytes[8..bytes.len() - 16])
+}
+
+fn read_qbytearray<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    if *pos + 4 > buf.len() {
+        return None;
+    }
+    let len = u32::from_be_bytes(buf[*pos..*pos + 4].try_into().ok()?);
+    *pos += 4;
+    if len == 0xFFFF_FFFF {
+        return Some(&[]);
+    }
+    let n = len as usize;
+    if *pos + n > buf.len() {
+        return None;
+    }
+    let slice = &buf[*pos..*pos + n];
+    *pos += n;
+    Some(slice)
+}
+
+fn tdata_create_local_key(passcode: &[u8], salt: &[u8]) -> [u8; 256] {
+    let mut h = Sha512::new();
+    h.update(salt);
+    h.update(passcode);
+    h.update(salt);
+    let digest = h.finalize();
+    let iters = if passcode.is_empty() { 1 } else { 100_000 };
+    let mut key = [0u8; 256];
+    let _ = pbkdf2::pbkdf2::<Hmac<Sha512>>(&digest, salt, iters, &mut key);
+    key
+}
+
+fn tdata_decrypt_local(encrypted: &[u8], key: &[u8; 256]) -> Option<Vec<u8>> {
+    if encrypted.len() < 32 || (encrypted.len() - 16) % 16 != 0 {
+        return None;
+    }
+    let msg_key = &encrypted[0..16];
+    let x = 8usize;
+
+    let mut ha = Sha1::new();
+    ha.update(msg_key);
+    ha.update(&key[x..x + 32]);
+    let sha1_a = ha.finalize();
+
+    let mut hb = Sha1::new();
+    hb.update(&key[32 + x..48 + x]);
+    hb.update(msg_key);
+    hb.update(&key[48 + x..64 + x]);
+    let sha1_b = hb.finalize();
+
+    let mut hc = Sha1::new();
+    hc.update(&key[64 + x..96 + x]);
+    hc.update(msg_key);
+    let sha1_c = hc.finalize();
+
+    let mut hd = Sha1::new();
+    hd.update(msg_key);
+    hd.update(&key[96 + x..128 + x]);
+    let sha1_d = hd.finalize();
+
+    let mut aes_key = [0u8; 32];
+    aes_key[0..8].copy_from_slice(&sha1_a[0..8]);
+    aes_key[8..20].copy_from_slice(&sha1_b[8..20]);
+    aes_key[20..32].copy_from_slice(&sha1_c[4..16]);
+
+    let mut aes_iv = [0u8; 32];
+    aes_iv[0..12].copy_from_slice(&sha1_a[8..20]);
+    aes_iv[12..20].copy_from_slice(&sha1_b[0..8]);
+    aes_iv[20..24].copy_from_slice(&sha1_c[16..20]);
+    aes_iv[24..32].copy_from_slice(&sha1_d[0..8]);
+
+    let mut plain = encrypted[16..].to_vec();
+    grammers_crypto::aes::ige_decrypt(&mut plain, &aes_key, &aes_iv);
+
+    let mut check = Sha1::new();
+    check.update(&plain);
+    let check_hash = check.finalize();
+    if &check_hash[0..16] != msg_key {
+        return None;
+    }
+    if plain.len() < 4 {
+        return None;
+    }
+    let data_len = u32::from_le_bytes(plain[0..4].try_into().ok()?) as usize;
+    if data_len < 4 || data_len > plain.len() {
+        return None;
+    }
+    Some(plain[4..data_len].to_vec())
+}
+
+fn parse_tdata_mtp_block(data: &[u8]) -> Option<TelethonSessionData> {
+    let mut pos = 0usize;
+    if data.len() < 8 {
+        return None;
+    }
+    let block_id = u32::from_be_bytes(data[pos..pos + 4].try_into().ok()?);
+    pos += 4;
+    // 75 (0x4B) = dbiMtpAuthorization
+    if block_id != 75 {
+        return None;
+    }
+    let inner = read_qbytearray(data, &mut pos)?;
+    if inner.len() < 12 {
+        return None;
+    }
+    let mut ipos = 0usize;
+    let first = u32::from_be_bytes(inner[ipos..ipos + 4].try_into().ok()?);
+    let second = u32::from_be_bytes(inner[ipos + 4..ipos + 8].try_into().ok()?);
+    let main_dc_id: i32 = if first == 0xFFFF_FFFF && second == 0xFFFF_FFFF {
+        // Modern 64-bit user_id layout: [u32::MAX, u32::MAX, u64 user_id, i32 main_dc_id]
+        ipos += 8;
+        if ipos + 12 > inner.len() {
+            return None;
+        }
+        ipos += 8; // skip user_id
+        let dc = i32::from_be_bytes(inner[ipos..ipos + 4].try_into().ok()?);
+        ipos += 4;
+        dc
+    } else {
+        // Legacy 32-bit user_id layout: [i32 user_id, i32 main_dc_id]
+        ipos += 4;
+        let dc = i32::from_be_bytes(inner[ipos..ipos + 4].try_into().ok()?);
+        ipos += 4;
+        dc
+    };
+
+    if ipos + 4 > inner.len() {
+        return None;
+    }
+    let key_count = u32::from_be_bytes(inner[ipos..ipos + 4].try_into().ok()?) as usize;
+    ipos += 4;
+
+    let mut keys: HashMap<i32, [u8; 256]> = HashMap::new();
+    for _ in 0..key_count.min(16) {
+        if ipos + 4 + 256 > inner.len() {
+            break;
+        }
+        let dc = i32::from_be_bytes(inner[ipos..ipos + 4].try_into().ok()?);
+        ipos += 4;
+        let mut ak = [0u8; 256];
+        ak.copy_from_slice(&inner[ipos..ipos + 256]);
+        ipos += 256;
+        keys.insert(dc, ak);
+    }
+
+    let (chosen_dc, chosen_key) = if let Some(&k) = keys.get(&main_dc_id) {
+        (main_dc_id, k)
+    } else {
+        let (&dc, &k) = keys.iter().next()?;
+        (dc, k)
+    };
+
+    Some(TelethonSessionData {
+        dc_id: chosen_dc,
+        server_address: default_dc_ip(chosen_dc).to_string(),
+        port: 443,
+        auth_key: chosen_key,
+    })
+}
+
+/// 判断文件名是否为 Telegram Desktop 账号授权密钥文件（如 `D877F783D5D3EF8Cs` 或 16 位十六进制 + `s`）。
+fn is_tdata_account_key_file(fname: &str) -> bool {
+    if fname.starts_with("key_data") {
+        return false;
+    }
+    fname.starts_with("D877F783D5D3EF8C")
+        || (fname.len() == 17
+            && fname.ends_with('s')
+            && fname[..16].chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Extract Telegram Desktop `tdata` accounts from a ZIP archive (supports empty passcode by default).
+/// 仅解压关键密钥文件（`key_datas` / 账号授权文件），自动跳过 `user_data/cache`、`emoji` 等大体积缓存，避免真实 tdata 包触发解压上限。
+pub fn parse_tdata_zip(zip_bytes: &[u8], passcode: &str) -> AppResult<Vec<TelethonSessionData>> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| AppError::bad_request(format!("无法打开 tdata ZIP: {e}")))?;
+
+    const MAX_TDATA_SCAN_ENTRIES: usize = 20_000;
+    const MAX_TDATA_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
+    const MAX_TDATA_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+    let mut total_unpacked: u64 = 0;
+    let mut files: HashMap<String, Vec<u8>> = HashMap::new();
+    for i in 0..archive.len().min(MAX_TDATA_SCAN_ENTRIES) {
+        let Ok(entry) = archive.by_index(i) else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let norm = entry.name().replace('\\', "/");
+        if norm.contains("__MACOSX/") {
+            continue;
+        }
+        let base = norm.rsplit('/').next().unwrap_or("").to_string();
+        if base.is_empty() || base.starts_with("._") {
+            continue;
+        }
+        // 前置文件名过滤：仅对密钥与账号授权文件执行解压，跳过庞大的表情/媒体缓存
+        let is_needed = base == "key_datas" || base == "key_data" || is_tdata_account_key_file(&base);
+        if !is_needed {
+            continue;
+        }
+        let remaining = MAX_TDATA_TOTAL_BYTES.saturating_sub(total_unpacked);
+        let limit = MAX_TDATA_ENTRY_BYTES.min(remaining);
+        if limit == 0 {
+            return Err(AppError::bad_request(
+                "tdata 压缩包中关键密钥文件累计体积超过 32 MB 安全上限，已拒绝解析",
+            ));
+        }
+        let buf = crate::storage::read_zip_entry_limited(entry, limit, &base)?;
+        total_unpacked = total_unpacked.saturating_add(buf.len() as u64);
+        files.insert(base, buf);
+    }
+
+    // Find `key_datas` (or `key_data`)
+    let key_file = files
+        .get("key_datas")
+        .or_else(|| files.get("key_data"))
+        .ok_or_else(|| AppError::bad_request("tdata 压缩包中未找到 key_datas 文件"))?;
+    let payload = read_tdf_payload(key_file)
+        .ok_or_else(|| AppError::bad_request("tdata key_datas 文件头无效"))?;
+
+    let mut pos = 0usize;
+    let salt = read_qbytearray(payload, &mut pos)
+        .ok_or_else(|| AppError::bad_request("无法读取 tdata salt"))?;
+    let key_enc = read_qbytearray(payload, &mut pos)
+        .ok_or_else(|| AppError::bad_request("无法读取 tdata 加密密钥"))?;
+
+    let pass_key = tdata_create_local_key(passcode.as_bytes(), salt);
+    let local_key_vec = tdata_decrypt_local(key_enc, &pass_key)
+        .ok_or_else(|| AppError::bad_request("tdata 解密失败（如设置了本地密码请先清除或提供密码）"))?;
+    if local_key_vec.len() < 256 {
+        return Err(AppError::bad_request("tdata 本地密钥长度不足 256 字节"));
+    }
+    let mut local_key = [0u8; 256];
+    local_key.copy_from_slice(&local_key_vec[0..256]);
+
+    // Locate account key files (e.g. `D877F783D5D3EF8Cs`, `D877F783D5D3EF8C0`, or any 17-char hex+s file)
+    let mut found = Vec::new();
+    let mut seen_fps = std::collections::HashSet::new();
+    for (fname, raw) in &files {
+        if !is_tdata_account_key_file(fname) {
+            continue;
+        }
+        let Some(tdf) = read_tdf_payload(raw) else {
+            continue;
+        };
+        let mut p = 0usize;
+        // Account file stores one or more QByteArrays; usually first is encrypted MTP block
+        while p < tdf.len() {
+            let Some(enc_block) = read_qbytearray(tdf, &mut p) else {
+                break;
+            };
+            if let Some(plain_block) = tdata_decrypt_local(enc_block, &local_key) {
+                if let Some(sess) = parse_tdata_mtp_block(&plain_block) {
+                    let fp = session_fingerprint(&sess.auth_key);
+                    if seen_fps.insert(fp) {
+                        found.push(sess);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    if found.is_empty() {
+        return Err(AppError::bad_request(
+            "未在 tdata 压缩包中解析到有效账号授权文件（请确认包含 key_datas 与 D877F783D5D3EF8Cs）",
+        ));
+    }
+    Ok(found)
+}
+
+/// Read companion `.json` metadata file alongside `.session`.
+pub fn read_account_metadata(json_path: &Path) -> AppResult<AccountMetadata> {
+    if !json_path.is_file() {
+        return Err(AppError::bad_request("缺少同名 JSON 文件"));
+    }
+    let raw = std::fs::read_to_string(json_path)
+        .map_err(|_| AppError::bad_request("无法读取同名 JSON 文件"))?;
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    let val: Value = serde_json::from_str(trimmed)
+        .map_err(|_| AppError::bad_request("JSON 格式无效"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| AppError::bad_request("JSON 根节点必须为对象"))?;
+
+    let api_id = obj
+        .get("app_id")
+        .or_else(|| obj.get("api_id"))
+        .and_then(|v| match v {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        })
+        .and_then(|n| i32::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .ok_or_else(|| AppError::bad_request("JSON 缺少有效 app_id / api_id"))?;
+
+    let api_hash = obj
+        .get("app_hash")
+        .or_else(|| obj.get("api_hash"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    // 校验 32 位十六进制 API Hash（无正则编译开销）
+    if api_hash.len() != 32 || !api_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::bad_request("JSON 无效或缺少有效 app_hash / api_hash（需 32 位十六进制）"));
+    }
+
+    let get_str = |k: &str| {
+        obj.get(k)
+            .and_then(|v| match v {
+                Value::String(s) => Some(s.trim().to_string()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    let get_first_str = |keys: &[&str], fallback: &str| {
+        for k in keys {
+            let v = get_str(k);
+            if !v.is_empty() {
+                return v;
+            }
+        }
+        fallback.to_string()
+    };
+
+    let phone = get_str("phone");
+    let first = get_str("first_name");
+    let last = get_str("last_name");
+    let name = [first, last]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let username = get_str("username");
+
+    // 兼容 Telethon 厂商格式（device/sdk/lang_pack）与标准字段名（device_model/system_version/lang_code）
+    let device_model = get_first_str(&["device", "device_model"], "Desktop");
+    let system_version = get_first_str(&["sdk", "system_version"], "Windows 11");
+    let app_version = get_first_str(&["app_version"], "5.8.3");
+    let lang_code = get_first_str(&["lang_pack", "lang_code"], "en");
+    let system_lang_code = get_first_str(&["system_lang_pack", "system_lang_code"], &lang_code);
+
+    Ok(AccountMetadata {
+        api_id,
+        api_hash,
+        phone,
+        name,
+        username,
+        device_model,
+        system_version,
+        app_version,
+        lang_code,
+        system_lang_code,
+    })
+}
+
+pub fn session_fingerprint(auth_key: &[u8; 256]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(auth_key);
+    hex::encode(hasher.finalize())
+}
+
+/// Convert Telethon SQLite session into a grammers `MemorySession` with the DC auth_key pre-loaded.
+pub fn build_grammers_session(telethon: &TelethonSessionData) -> Arc<MemorySession> {
+    let mut data = SessionData::default();
+    data.home_dc = telethon.dc_id;
+
+    let parsed_ip: Option<IpAddr> = telethon.server_address.trim().parse().ok();
+    let entry = data
+        .dc_options
+        .entry(telethon.dc_id)
+        .or_insert_with(|| {
+            let v4 = match parsed_ip {
+                Some(IpAddr::V4(ip)) => SocketAddrV4::new(ip, telethon.port),
+                _ => SocketAddrV4::new(Ipv4Addr::new(149, 154, 167, 51), telethon.port),
+            };
+            let v6 = match parsed_ip {
+                Some(IpAddr::V6(ip)) => SocketAddrV6::new(ip, telethon.port, 0, 0),
+                _ => SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0),
+            };
+            DcOption {
+                id: telethon.dc_id,
+                ipv4: v4,
+                ipv6: v6,
+                auth_key: None,
+            }
+        });
+
+    if let Some(ip) = parsed_ip {
+        match ip {
+            IpAddr::V4(v4) => {
+                entry.ipv4 = SocketAddrV4::new(v4, telethon.port);
+            }
+            IpAddr::V6(v6) => {
+                entry.ipv6 = SocketAddrV6::new(v6, telethon.port, 0, 0);
+            }
+        }
+    }
+    entry.auth_key = Some(telethon.auth_key);
+
+    Arc::new(MemorySession::from(data))
+}
+
+/// Export an authorized grammers `MemorySession` into a standard Telethon-compatible SQLite `.session` + `.json`.
+pub fn save_as_telethon_files(
+    dir: &Path,
+    stem: &str,
+    session: &MemorySession,
+    api_id: i32,
+    api_hash: &str,
+    phone: &str,
+    first_name: &str,
+    last_name: &str,
+    username: &str,
+) -> AppResult<(std::path::PathBuf, std::path::PathBuf, String)> {
+    std::fs::create_dir_all(dir)?;
+    let dc_id = session
+        .home_dc_id()
+        .map_err(|e| AppError::internal(format!("读取会话 DC 失败: {e}")))?;
+    let dc_opt = session
+        .dc_option(dc_id)
+        .map_err(|e| AppError::internal(format!("读取 DC 配置失败: {e}")))?
+        .ok_or_else(|| AppError::internal("登录会话缺少 DC 配置"))?;
+    let auth_key = dc_opt
+        .auth_key
+        .ok_or_else(|| AppError::internal("登录会话缺少授权密钥"))?;
+
+    let session_path = dir.join(format!("{stem}.session"));
+    let json_path = dir.join(format!("{stem}.json"));
+    let tmp_session = dir.join(format!("{stem}.session.tmp"));
+    let _ = std::fs::remove_file(&tmp_session);
+
+    let write_res: AppResult<()> = (|| {
+        let conn = Connection::open(&tmp_session)?;
+        conn.execute_batch(
+            "CREATE TABLE version (version integer primary key);
+             INSERT INTO version VALUES (7);
+             CREATE TABLE sessions (
+                 dc_id integer primary key,
+                 server_address text,
+                 port integer,
+                 auth_key blob,
+                 takeout_id integer
+             );
+             CREATE TABLE entities (
+                 id integer primary key,
+                 hash integer not null,
+                 username text,
+                 phone integer,
+                 name text,
+                 date integer
+             );
+             CREATE TABLE sent_files (
+                 md5_digest blob,
+                 file_size integer,
+                 type integer,
+                 id integer,
+                 hash integer,
+                 primary key(md5_digest, file_size, type)
+             );
+             CREATE TABLE update_state (
+                 id integer primary key,
+                 pts integer,
+                 qts integer,
+                 date integer,
+                 seq integer
+             );",
+        )?;
+        conn.execute(
+            "INSERT INTO sessions(dc_id, server_address, port, auth_key, takeout_id) VALUES (?1, ?2, ?3, ?4, NULL)",
+            params![
+                dc_id,
+                dc_opt.ipv4.ip().to_string(),
+                dc_opt.ipv4.port() as i64,
+                auth_key.as_slice()
+            ],
+        )?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_session);
+        return Err(e);
+    }
+    #[cfg(unix)]
+    {
+        // 会话文件内含 256 字节 MTProto auth_key，收紧至 0600 仅属主可读写
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_session, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp_session, &session_path)?;
+
+    let meta = json!({
+        "app_id": api_id,
+        "app_hash": api_hash,
+        "phone": phone,
+        "first_name": first_name,
+        "last_name": last_name,
+        "username": username,
+        "device": "Desktop",
+        "sdk": "Windows 11",
+        "app_version": "5.8.3",
+        "lang_pack": "en",
+        "system_lang_pack": "en"
+    });
+    let tmp_json = dir.join(format!("{stem}.json.tmp"));
+    if let Err(e) = std::fs::write(&tmp_json, serde_json::to_string_pretty(&meta).unwrap()) {
+        let _ = std::fs::remove_file(&tmp_json);
+        return Err(e.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_json, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp_json, &json_path)?;
+
+    let fp = session_fingerprint(&auth_key);
+    Ok((session_path, json_path, fp))
+}

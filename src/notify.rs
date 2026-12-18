@@ -1,0 +1,336 @@
+//! 外部告警通知模块（通用 Webhook 与 Telegram Bot 推送）。
+//!
+//! - 复用全局 HTTP 客户端并支持遵循全局 SOCKS5 / HTTP 代理访问 Telegram Bot API；
+//! - 内置 30 秒同事件去重冷却窗口（[`should_emit_alert`]），避免账号异常或群发失败高峰期触发告警风暴；
+//! - 后台异步触发，绝不阻塞主任务调度循环。
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use tracing::{debug, warn};
+use url::Url;
+
+use crate::error::{AppError, AppResult};
+use crate::models::{AppSettings, ProxyType};
+use crate::storage::{Storage, now_str};
+use crate::telegram::proxy::global_proxy_from_settings;
+
+/// 同类告警冷却时间（秒）：防止异常高峰期重复轰炸通知渠道。
+const ALERT_COOLDOWN_SECS: u64 = 30;
+
+/// 判断给定 IP 地址是否属于 Webhook 禁止访问的高危地址（回环、链路本地/云元数据、未指定地址）。
+pub fn is_forbidden_webhook_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                mapped.is_loopback() || mapped.is_link_local() || mapped.is_unspecified()
+            } else {
+                v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        }
+    }
+}
+
+/// 校验 Webhook 目标地址合法性并阻断高危 SSRF 目标。
+///
+/// 规则：
+/// 1. 仅允许 `http://` 或 `https://` 协议；
+/// 2. 拒绝本机回环地址（`127.0.0.0/8`、`::1`、`localhost`）、未指定地址（`0.0.0.0`、`::`）
+///    以及云厂商元数据/链路本地网段（`169.254.0.0/16`、`fe80::/10`、`metadata.google.internal`）；
+/// 3. 保留普通局域网私有网段（如 `10.x` / `192.168.x`）以兼容企业内网自建通知网关。
+pub fn validate_webhook_url(raw: &str) -> AppResult<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let parsed =
+        Url::parse(trimmed).map_err(|_| AppError::bad_request("Webhook 地址格式无效，请填写完整的 http(s):// 链接"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        _ => {
+            return Err(AppError::bad_request(
+                "Webhook 仅支持 http:// 或 https:// 协议",
+            ));
+        }
+    }
+    let Some(host_raw) = parsed.host_str() else {
+        return Err(AppError::bad_request("Webhook 地址缺少有效主机名"));
+    };
+    let host_clean = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if host_clean == "localhost"
+        || host_clean.ends_with(".localhost")
+        || host_clean == "metadata.google.internal"
+        || host_clean == "metadata.goog"
+        || host_clean == "instance-data"
+    {
+        return Err(AppError::bad_request(
+            "安全限制：Webhook 不允许指向本机回环或云元数据域名",
+        ));
+    }
+    if let Ok(ip) = host_clean.parse::<IpAddr>() {
+        if is_forbidden_webhook_ip(ip) {
+            return Err(AppError::bad_request(
+                "安全限制：Webhook 不允许指向本机回环（127.0.0.1/::1）或云元数据链路本地地址（169.254.x.x）",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 发起 Webhook 请求前的 DNS 解析防重绑定校验：检查域名实际解析出的所有 IP，阻断指向回环或云元数据网段的恶意域名。
+async fn validate_webhook_resolved_ips(raw: &str) -> AppResult<()> {
+    let parsed = Url::parse(raw.trim())
+        .map_err(|_| AppError::bad_request("Webhook 地址格式无效"))?;
+    let Some(host_raw) = parsed.host_str() else {
+        return Err(AppError::bad_request("Webhook 地址缺少有效主机名"));
+    };
+    let host_clean = host_raw.trim_start_matches('[').trim_end_matches(']');
+    if host_clean.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    if let Ok(Ok(addrs)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((host_clean, port)),
+    )
+    .await
+    {
+        for sa in addrs {
+            if is_forbidden_webhook_ip(sa.ip()) {
+                return Err(AppError::bad_request(
+                    "安全限制：Webhook 域名解析到了本机回环或云元数据地址，已拒绝推送",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 校验 Telegram Bot Token 格式安全性，防止路径注入字符（`/`、`?`、`#`、`@` 或空白）破坏官方 API URL。
+pub fn validate_telegram_bot_token(token: &str) -> AppResult<()> {
+    let t = token.trim();
+    if t.is_empty() {
+        return Ok(());
+    }
+    if t.len() > 128
+        || !t.contains(':')
+        || t.chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@' | '\\'))
+    {
+        return Err(AppError::bad_request(
+            "Telegram Bot Token 格式无效（标准格式如 123456:ABC-DEF...，不可包含空白或路径符号）",
+        ));
+    }
+    Ok(())
+}
+
+/// 返回进程级复用的直连 HTTP 客户端（禁用自动重定向防止 302 跳转内网 SSRF），用于推送 Webhook。
+fn shared_direct_client() -> AppResult<reqwest::Client> {
+    static DIRECT_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    match DIRECT_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(c) => Ok(c.clone()),
+        Err(e) => Err(AppError::internal(format!("创建通知客户端失败: {e}"))),
+    }
+}
+
+/// 构建用于访问 Telegram Bot API 的 HTTP 客户端（若配置了全局代理则自动走代理隧道）。
+fn build_telegram_bot_client(settings: &AppSettings) -> AppResult<reqwest::Client> {
+    if let Ok(Some(proxy_cfg)) = global_proxy_from_settings(settings) {
+        let scheme = match proxy_cfg.proxy_type {
+            ProxyType::Socks5 => "socks5h",
+            ProxyType::Http => "http",
+        };
+        let host = if proxy_cfg.addr.contains(':') && !proxy_cfg.addr.starts_with('[') {
+            format!("[{}]", proxy_cfg.addr)
+        } else {
+            proxy_cfg.addr.clone()
+        };
+        let proxy_url = format!("{scheme}://{host}:{}", proxy_cfg.port);
+        if let Ok(mut p) = reqwest::Proxy::all(&proxy_url) {
+            if !proxy_cfg.username.is_empty() || !proxy_cfg.password.is_empty() {
+                p = p.basic_auth(&proxy_cfg.username, &proxy_cfg.password);
+            }
+            if let Ok(c) = reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
+                .proxy(p)
+                .build()
+            {
+                return Ok(c);
+            }
+        }
+    }
+    shared_direct_client()
+}
+
+/// 判断 `(event, title)` 告警是否应当立即发送；若在 30 秒冷却期内则返回 `false` 抑制风暴。
+pub fn should_emit_alert(event: &str, title: &str) -> bool {
+    static COOLDOWN_MAP: OnceLock<Mutex<HashMap<(String, String), Instant>>> = OnceLock::new();
+    let map_lock = COOLDOWN_MAP.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map_lock.lock().unwrap();
+    let now = Instant::now();
+    let cooldown = Duration::from_secs(ALERT_COOLDOWN_SECS);
+    if map.len() > 256 {
+        map.retain(|_, ts| now.duration_since(*ts) < cooldown);
+    }
+    let key = (event.to_string(), title.to_string());
+    if let Some(prev) = map.get(&key) {
+        if now.duration_since(*prev) < cooldown {
+            return false;
+        }
+    }
+    map.insert(key, now);
+    true
+}
+
+/// 异步非阻塞告警派发入口（不阻塞主任务），支持以下事件类型：
+/// - `"account_error"`：账号会话失效 / 封禁 / 连接失败
+/// - `"rate_limit"`：触发 `PEER_FLOOD` 或严重限流中止
+/// - `"task_done"`：任务执行结束
+/// - `"keyword_hit"`：关键词监控命中目标用户
+pub fn emit_alert_async(
+    storage: Arc<Storage>,
+    event: &'static str,
+    title: String,
+    body: String,
+) {
+    if !should_emit_alert(event, &title) {
+        debug!("alert suppressed by 30s cooldown: ({event}) {title}");
+        return;
+    }
+    tokio::spawn(async move {
+        let Ok(settings) = storage.get_settings() else {
+            return;
+        };
+        if !settings.notify_enabled {
+            return;
+        }
+        if !settings.notify_events.is_empty()
+            && !settings.notify_events.iter().any(|e| e == event)
+        {
+            return;
+        }
+        if let Err(e) = send_notification(&settings, event, &title, &body).await {
+            warn!("alert notification ({event}) failed: {e}");
+        }
+    });
+}
+
+/// Synchronously deliver a notification using configured Webhook and/or Telegram Bot.
+/// Telegram Bot requests automatically honor the configured global SOCKS5/HTTP proxy.
+pub async fn send_notification(
+    settings: &AppSettings,
+    event: &str,
+    title: &str,
+    body: &str,
+) -> AppResult<String> {
+    let webhook = settings.notify_webhook_url.trim();
+    let bot_token = settings.notify_tg_bot_token.trim();
+    let chat_id = settings.notify_tg_chat_id.trim();
+
+    if webhook.is_empty() && (bot_token.is_empty() || chat_id.is_empty()) {
+        return Err(AppError::bad_request(
+            "请至少配置一个 Webhook 地址或 Telegram Bot Token + Chat ID",
+        ));
+    }
+
+    let direct_client = shared_direct_client()?;
+    let now = now_str();
+    let full_text = format!("【TG 控制台 · {title}】\n{body}\n时间：{now}");
+    let mut delivered = Vec::new();
+    let mut errors = Vec::new();
+
+    if !webhook.is_empty() {
+        validate_webhook_url(webhook)?;
+        validate_webhook_resolved_ips(webhook).await?;
+        let lower = webhook.to_ascii_lowercase();
+        let payload = if lower.contains("open.feishu.cn") || lower.contains("open.larksuite.com") {
+            json!({
+                "msg_type": "text",
+                "content": { "text": full_text }
+            })
+        } else if lower.contains("oapi.dingtalk.com") || lower.contains("qyapi.weixin.qq.com") {
+            json!({
+                "msgtype": "text",
+                "text": { "content": full_text }
+            })
+        } else if lower.contains("discord.com/api/webhooks") {
+            json!({ "content": full_text })
+        } else {
+            json!({
+                "event": event,
+                "title": title,
+                "message": body,
+                "text": full_text,
+                "time": now
+            })
+        };
+
+        match direct_client.post(webhook).json(&payload).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                delivered.push("Webhook 推送成功".to_string());
+            }
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                let txt = resp.text().await.unwrap_or_default();
+                let snippet: String = txt.chars().take(120).collect();
+                errors.push(format!("Webhook 返回 HTTP {code}: {snippet}"));
+            }
+            Err(e) => errors.push(format!("Webhook 请求失败: {}", e.without_url())),
+        }
+    }
+
+    if !bot_token.is_empty() && !chat_id.is_empty() {
+        validate_telegram_bot_token(bot_token)?;
+        let tg_client = build_telegram_bot_client(settings)?;
+        let url = format!("https://api.telegram.org/bot{bot_token}/sendMessage");
+        let payload = json!({
+            "chat_id": chat_id,
+            "text": full_text,
+            "disable_web_page_preview": true
+        });
+        match tg_client.post(&url).json(&payload).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let suffix = if settings.proxy_mode == "proxy" {
+                    "（经全局代理）"
+                } else {
+                    ""
+                };
+                delivered.push(format!("Telegram Bot 推送成功{suffix}"));
+            }
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                let txt = resp.text().await.unwrap_or_default();
+                let snippet: String = txt.chars().take(120).collect();
+                errors.push(format!("Telegram Bot 返回 HTTP {code}: {snippet}"));
+            }
+            // 使用 without_url() 剥离请求 URL 中的明文 Bot Token，防止凭据泄露至日志或界面报错
+            Err(e) => errors.push(format!("Telegram Bot 请求失败: {}", e.without_url())),
+        }
+    }
+
+    if delivered.is_empty() {
+        return Err(AppError::bad_request(errors.join("；")));
+    }
+    if !errors.is_empty() {
+        return Ok(format!(
+            "{}（部分失败：{}）",
+            delivered.join("，"),
+            errors.join("；")
+        ));
+    }
+    Ok(delivered.join("，"))
+}

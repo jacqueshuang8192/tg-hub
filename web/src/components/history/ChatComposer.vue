@@ -1,0 +1,332 @@
+<script setup lang="ts">
+/**
+ * 历史消息页底部回复输入栏组件。
+ *
+ * 支持：引用回复提示条、图片/文件选择、剪贴板 Ctrl+V 粘贴截图与文件、拖拽上传附件、
+ * 快捷话术模板插入以及只读对话（如 777000 官方通知或无权限频道）提示。
+ */
+import { onBeforeUnmount, ref, watch } from 'vue'
+import { BookText, FileText, ImagePlus, Paperclip, Send, X } from 'lucide-vue-next'
+import { api, type ChatMessageItem, type DialogSummary } from '../../api/client'
+import { store, toast } from '../../stores/app'
+
+const props = defineProps<{
+  accountId: string
+  dialog: DialogSummary
+  replyTarget: ChatMessageItem | null
+}>()
+
+const emit = defineEmits<{
+  (e: 'clear-reply'): void
+  (e: 'sent', payload: { message: ChatMessageItem; previewText: string }): void
+}>()
+
+const replyText = ref('')
+const pendingImage = ref<File | null>(null)
+const pendingImagePreview = ref('')
+const pendingAsFile = ref(false)
+const fileInputRef = ref<HTMLInputElement | null>(null)
+const docInputRef = ref<HTMLInputElement | null>(null)
+const showQuickTemplates = ref(false)
+const sending = ref(false)
+const dragOver = ref(false)
+
+/** 切换对话或账号时自动重置输入框与待发送附件。 */
+watch(
+  () => `${props.accountId}:${props.dialog.dialog_id}`,
+  () => {
+    replyText.value = ''
+    showQuickTemplates.value = false
+    clearPendingAttachment()
+  },
+)
+
+/** 单附件最大允许体积（与后端 25 MB 限制保持一致，提前在客户端即时拦截超大文件）。 */
+const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
+
+function setPendingAttachment(file: File, asFile = false) {
+  if (file.size > MAX_ATTACHMENT_BYTES) {
+    toast('附件体积超过 25 MB 上限，请压缩后再发送', 'error')
+    if (fileInputRef.value) fileInputRef.value.value = ''
+    if (docInputRef.value) docInputRef.value.value = ''
+    return
+  }
+  clearPendingAttachment()
+  pendingImage.value = file
+  pendingAsFile.value = asFile || !file.type.startsWith('image/')
+  if (!pendingAsFile.value && file.type.startsWith('image/')) {
+    pendingImagePreview.value = URL.createObjectURL(file)
+  }
+}
+
+function clearPendingAttachment() {
+  if (pendingImagePreview.value) {
+    URL.revokeObjectURL(pendingImagePreview.value)
+  }
+  pendingImage.value = null
+  pendingImagePreview.value = ''
+  pendingAsFile.value = false
+  if (fileInputRef.value) fileInputRef.value.value = ''
+  if (docInputRef.value) docInputRef.value.value = ''
+}
+
+function onPickImage(e: Event) {
+  const file = (e.target as HTMLInputElement).files?.[0]
+  if (file) setPendingAttachment(file, false)
+}
+
+function onPickDocument(e: Event) {
+  const file = (e.target as HTMLInputElement).files?.[0]
+  if (file) setPendingAttachment(file, true)
+}
+
+function onComposerPaste(e: ClipboardEvent) {
+  const items = e.clipboardData?.items
+  if (items) {
+    for (const item of Array.from(items)) {
+      if (item.type.startsWith('image/')) {
+        const f = item.getAsFile()
+        if (f) {
+          e.preventDefault()
+          setPendingAttachment(f, false)
+          toast('已从剪贴板粘贴图片，按 Enter 或点击发送', 'info')
+          return
+        }
+      }
+    }
+  }
+  const files = e.clipboardData?.files
+  if (files && files.length > 0) {
+    const f = files[0]
+    e.preventDefault()
+    setPendingAttachment(f, !f.type.startsWith('image/'))
+    toast(
+      f.type.startsWith('image/') ? '已粘贴图片，按 Enter 或点击发送' : `已粘贴附件 ${f.name}`,
+      'info',
+    )
+  }
+}
+
+function onComposerDrop(e: DragEvent) {
+  dragOver.value = false
+  if (!props.dialog.can_send) return
+  const f = e.dataTransfer?.files?.[0]
+  if (!f) return
+  setPendingAttachment(f, !f.type.startsWith('image/'))
+  toast(f.type.startsWith('image/') ? '已拖入待发送图片' : `已拖入附件 ${f.name}`, 'info')
+}
+
+async function sendReply() {
+  // 防止发送中连按 Enter 触发重复发送
+  if (!props.accountId || sending.value) return
+  const body = replyText.value.trim()
+  if (!body && !pendingImage.value) return
+
+  sending.value = true
+  try {
+    let sentMsg: ChatMessageItem
+    const wasAsFile = pendingAsFile.value
+    if (pendingImage.value) {
+      const fd = new FormData()
+      fd.append('dialog_id', String(props.dialog.dialog_id))
+      if (props.dialog.access_hash !== null && props.dialog.access_hash !== undefined) {
+        fd.append('access_hash', String(props.dialog.access_hash))
+      }
+      if (props.replyTarget) {
+        fd.append('reply_to_id', String(props.replyTarget.id))
+      }
+      if (wasAsFile) {
+        fd.append('as_file', '1')
+      }
+      fd.append('text', body)
+      fd.append('dialog_title', props.dialog.title)
+      fd.append('file', pendingImage.value, pendingImage.value.name || 'attachment.bin')
+      const res = await api.sendAccountMedia(props.accountId, fd)
+      sentMsg = res.message
+    } else {
+      const res = await api.sendAccountReply(props.accountId, {
+        dialog_id: props.dialog.dialog_id,
+        access_hash: props.dialog.access_hash,
+        text: body,
+        reply_to_id: props.replyTarget?.id ?? null,
+        dialog_title: props.dialog.title,
+      })
+      sentMsg = res.message
+    }
+
+    const previewText = body ? body.slice(0, 120) : wasAsFile ? '[文件]' : '[图片]'
+    replyText.value = ''
+    clearPendingAttachment()
+    emit('clear-reply')
+    emit('sent', { message: sentMsg, previewText })
+  } catch (e: any) {
+    toast(e.message || '发送失败', 'error')
+  } finally {
+    sending.value = false
+  }
+}
+
+function onComposerKeydown(e: KeyboardEvent) {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault()
+    sendReply()
+  }
+}
+
+onBeforeUnmount(() => {
+  clearPendingAttachment()
+})
+</script>
+
+<template>
+  <div
+    class="border-t border-[var(--line-subtle)] bg-[var(--surface)] p-3 transition-colors"
+    :class="dragOver ? 'ring-2 ring-inset ring-[var(--accent)] bg-[var(--accent-soft)]' : ''"
+    @dragover.prevent="dragOver = true"
+    @dragleave.self="dragOver = false"
+    @drop.prevent="onComposerDrop"
+  >
+    <!-- 引用回复条 -->
+    <div
+      v-if="replyTarget"
+      class="mb-2 flex items-center justify-between gap-2 rounded-[5px] bg-[var(--accent-soft)] px-3 py-1.5 text-xs text-[var(--accent)]"
+    >
+      <span class="truncate">
+        引用回复 #{{ replyTarget.id }} · {{ replyTarget.outgoing ? '我' : replyTarget.sender_name }}：
+        {{ (replyTarget.text || replyTarget.media_label).slice(0, 60) }}
+      </span>
+      <button type="button" class="shrink-0 hover:opacity-75" @click="emit('clear-reply')">
+        <X class="h-3.5 w-3.5" />
+      </button>
+    </div>
+
+    <!-- 待发送图片 / 文件附件预览 -->
+    <div
+      v-if="pendingImage"
+      class="mb-2 flex items-center justify-between gap-3 rounded-[5px] bg-[var(--surface-alt)] px-3 py-2 text-xs"
+    >
+      <div class="flex min-w-0 items-center gap-2.5">
+        <img
+          v-if="pendingImagePreview"
+          :src="pendingImagePreview"
+          alt="待发送图片预览"
+          class="h-11 w-11 shrink-0 rounded-[4px] object-cover"
+        />
+        <div
+          v-else
+          class="flex h-11 w-11 shrink-0 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--ink)]"
+        >
+          <FileText class="h-5 w-5" />
+        </div>
+        <div class="min-w-0">
+          <div class="truncate font-medium text-[var(--ink)]">{{ pendingImage.name || '剪贴板图片.png' }}</div>
+          <div class="tabular-nums text-[11px] text-[var(--muted)]">
+            {{ Math.max(1, Math.round(pendingImage.size / 1024)) }} KB ·
+            {{ pendingAsFile ? '作为文件附件发送' : '作为图片发送' }}（可附加文字配文）
+          </div>
+        </div>
+      </div>
+      <button
+        type="button"
+        class="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[4px] text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+        title="移除附件"
+        @click="clearPendingAttachment"
+      >
+        <X class="h-3.5 w-3.5" />
+      </button>
+    </div>
+
+    <!-- 快捷话术模板弹出面板 -->
+    <div
+      v-if="showQuickTemplates"
+      class="mb-2 max-h-36 overflow-y-auto rounded-[5px] bg-[var(--surface-alt)] p-2"
+    >
+      <div class="mb-1.5 flex items-center justify-between px-1 text-[11px] font-semibold text-[var(--muted)]">
+        <span>快捷话术模板（点击填入）</span>
+        <button type="button" @click="showQuickTemplates = false"><X class="h-3 w-3" /></button>
+      </div>
+      <div v-if="store.templates.length === 0" class="px-1 py-2 text-xs text-[var(--muted)]">
+        暂无已保存模板，可在「批量群发 / 单发」文案栏保存常用回复。
+      </div>
+      <div v-else class="flex flex-wrap gap-1.5">
+        <button
+          v-for="tpl in store.templates"
+          :key="tpl.id"
+          type="button"
+          class="btn btn-xs !bg-[var(--surface)]"
+          @click="
+            () => {
+              replyText = replyText ? `${replyText}\n${tpl.content}` : tpl.content
+              showQuickTemplates = false
+            }
+          "
+        >
+          {{ tpl.name }}
+        </button>
+      </div>
+    </div>
+
+    <div
+      v-if="!dialog.can_send"
+      class="rounded-[5px] bg-[var(--surface-alt)] px-3.5 py-2.5 text-xs text-[var(--muted)]"
+    >
+      当前对话为只读通知（如 777000 官方通知或无发布权限的广播频道），仅支持查看图片/消息与导出历史。
+    </div>
+
+    <div v-else class="flex items-end gap-1.5">
+      <input
+        ref="fileInputRef"
+        type="file"
+        accept="image/*"
+        class="hidden"
+        @change="onPickImage"
+      />
+      <input ref="docInputRef" type="file" class="hidden" @change="onPickDocument" />
+      <button
+        type="button"
+        class="btn h-10 w-10 shrink-0 !p-0"
+        title="选择图片发送（也支持直接粘贴截图）"
+        @click="fileInputRef?.click()"
+      >
+        <ImagePlus class="h-4 w-4" />
+      </button>
+      <button
+        type="button"
+        class="btn h-10 w-10 shrink-0 !p-0"
+        title="发送文件附件（最大 25 MB）"
+        @click="docInputRef?.click()"
+      >
+        <Paperclip class="h-4 w-4" />
+      </button>
+      <button
+        type="button"
+        class="btn h-10 w-10 shrink-0 !p-0"
+        :class="showQuickTemplates ? '!bg-[var(--accent)] !text-white' : ''"
+        title="插入常用话术模板"
+        @click="showQuickTemplates = !showQuickTemplates"
+      >
+        <BookText class="h-4 w-4" />
+      </button>
+      <textarea
+        v-model="replyText"
+        rows="1"
+        class="textarea min-h-[40px] max-h-28 flex-1 resize-none py-2.5 leading-snug"
+        :placeholder="
+          pendingImage
+            ? '输入附件配文（可选，Enter 发送）…'
+            : '输入回复内容，支持 Ctrl+V 粘贴截图或拖拽图片/文件…（Enter 发送，Shift+Enter 换行）'
+        "
+        @keydown="onComposerKeydown"
+        @paste="onComposerPaste"
+      ></textarea>
+      <button
+        class="btn btn-accent h-10 shrink-0 px-4"
+        :disabled="sending || (!replyText.trim() && !pendingImage)"
+        @click="sendReply"
+      >
+        <Send class="h-3.5 w-3.5" />
+        <span>{{ sending ? '发送中…' : '发送' }}</span>
+      </button>
+    </div>
+  </div>
+</template>

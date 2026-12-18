@@ -1,0 +1,930 @@
+//! 私信单发、群成员流式采集与多群实时发言/关键词监听器。
+//!
+//! - 支持 `contains` 与正则 (`regex`) 双模式关键词匹配及负面排除词过滤；
+//! - 监听循环内置连续 8 次拉取失败/超时自动断线熔断，并将内存去重集合 `seen_users` 上限约束在 20,000 条。
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use grammers_client::Client;
+use grammers_client::media::Media;
+use grammers_client::peer::{Peer, User};
+use grammers_session::types::{PeerAuth, PeerId, PeerKind, PeerRef};
+use grammers_tl_types as tl;
+use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{
+    AppError, AppResult, extract_wait_error, is_auth_invalid_error, is_uncertain_network_error,
+    safe_invocation_error,
+};
+use crate::models::{
+    AutoReplyRule, BroadcastContent, DirectRecipient, JoinedGroupInfo, ScrapedLead, WatchOptions,
+};
+use crate::storage::Storage;
+use crate::telegram::broadcast_ops::{
+    ResolvedForward, build_formatted_message, forward_message_with_options, send_photo_with_cache,
+};
+use crate::telegram::group_ops::load_dialog_map;
+use crate::telegram::parser::render_spintax;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReadProgress {
+    pub phase: String,
+    pub scanned: usize,
+    pub filtered: usize,
+    pub duplicate: usize,
+    pub bots: usize,
+    pub unavailable: usize,
+    pub matched: usize,
+    pub unmatched: usize,
+    pub read_complete: bool,
+}
+
+/// Find target group in account's dialogs and verify permissions (refuses broadcast channels;
+/// when `require_members` is true, verifies `can_view_participants` without bypassing hidden lists).
+pub async fn find_group_for_direct(
+    client: &Client,
+    group_id: i64,
+    require_members: bool,
+    cancel: &CancellationToken,
+) -> AppResult<(JoinedGroupInfo, PeerRef)> {
+    let dialogs = load_dialog_map(client, cancel).await?;
+    let (info, peer_ref) = dialogs
+        .get(&group_id)
+        .cloned()
+        .ok_or_else(|| AppError::bad_request("当前账号未加入该群，或读取已停止"))?;
+
+    if info.is_broadcast {
+        return Err(AppError::bad_request(
+            "频道不能作为此功能的成员或聊天读取目标，请选择群组；频道评论请选关联的讨论群。",
+        ));
+    }
+
+    if require_members && peer_ref.id.kind() == PeerKind::Channel {
+        let full = tokio::time::timeout(
+            Duration::from_secs(20),
+            client.invoke(&tl::functions::channels::GetFullChannel {
+                channel: peer_ref.into(),
+            }),
+        )
+        .await
+        .map_err(|_| AppError::bad_request("检查群组权限超时"))?
+        .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+
+        let tl::enums::messages::ChatFull::Full(cf) = full;
+        if let tl::enums::ChatFull::ChannelFull(chf) = cf.full_chat {
+            if !chf.can_view_participants {
+                return Err(AppError::bad_request(
+                    "当前账号无权查看该群成员，不尝试绕过隐藏设置",
+                ));
+            }
+        }
+    }
+
+    Ok((info, peer_ref))
+}
+
+fn user_to_recipient(user: &User, own_id: i64) -> Result<DirectRecipient, &'static str> {
+    if user.is_bot() {
+        return Err("bot");
+    }
+    if user.deleted() || user.is_self() {
+        return Err("filtered");
+    }
+    let bare_id = user.id().bare_id().ok_or("unavailable")?;
+    if bare_id == own_id {
+        return Err("filtered");
+    }
+    let (access_hash, min) = match &user.raw {
+        tl::enums::User::User(u) => (u.access_hash, u.min),
+        tl::enums::User::Empty(_) => return Err("unavailable"),
+    };
+    let name = {
+        let f = user.full_name();
+        if f.trim().is_empty() {
+            "未设置姓名".to_string()
+        } else {
+            f
+        }
+    };
+    let username = user.username().unwrap_or_default().to_string();
+    Ok(DirectRecipient {
+        user_id: bare_id,
+        access_hash,
+        name,
+        username,
+        min,
+    })
+}
+
+/// Stream visible members of a group into `tx`, honoring `cancel` and reporting `ReadProgress`.
+pub async fn stream_group_members<F>(
+    client: Client,
+    peer_ref: PeerRef,
+    own_id: i64,
+    tx: mpsc::Sender<DirectRecipient>,
+    cancel: CancellationToken,
+    mut on_progress: F,
+) -> AppResult<()>
+where
+    F: FnMut(&ReadProgress),
+{
+    let mut prog = ReadProgress {
+        phase: "读取成员".into(),
+        ..Default::default()
+    };
+    on_progress(&prog);
+
+    let mut seen = HashSet::new();
+    let mut iter = client.iter_participants(peer_ref);
+
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        match tokio::time::timeout(Duration::from_secs(25), iter.next()).await {
+            Ok(Ok(Some(part))) => {
+                prog.scanned += 1;
+                match user_to_recipient(&part.user, own_id) {
+                    Ok(rec) => {
+                        if !seen.insert(rec.user_id) {
+                            prog.duplicate += 1;
+                        } else if tx.send(rec).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err("bot") => {
+                        prog.bots += 1;
+                        prog.filtered += 1;
+                    }
+                    Err("unavailable") => {
+                        prog.unavailable += 1;
+                        prog.filtered += 1;
+                    }
+                    Err(_) => {
+                        prog.filtered += 1;
+                    }
+                }
+                if prog.scanned % 10 == 0 {
+                    on_progress(&prog);
+                }
+            }
+            Ok(Ok(None)) => {
+                prog.read_complete = true;
+                prog.phase = "读取结束".into();
+                on_progress(&prog);
+                break;
+            }
+            Ok(Err(e)) => {
+                return Err(AppError::bad_request(safe_invocation_error(&e)));
+            }
+            Err(_) => {
+                return Err(AppError::bad_request("读取群成员超时"));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Match text against include keywords (substring or regex) and exclude keywords.
+pub struct KeywordMatcher {
+    pub active: bool,
+    pub is_regex: bool,
+    pub include_plain: Vec<String>,
+    pub include_regex: Vec<Regex>,
+    pub exclude_plain: Vec<String>,
+}
+
+impl KeywordMatcher {
+    pub fn build(watch: &WatchOptions) -> AppResult<Self> {
+        let include_raw: Vec<String> = watch
+            .keywords
+            .iter()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .collect();
+        let exclude_plain: Vec<String> = watch
+            .exclude_keywords
+            .iter()
+            .map(|k| k.trim().to_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect();
+        let active = !include_raw.is_empty();
+        let is_regex = watch.match_mode.eq_ignore_ascii_case("regex");
+        let mut include_regex = Vec::new();
+        let mut include_plain = Vec::new();
+
+        if is_regex {
+            for pat in &include_raw {
+                // 限制单条正则 DFA 编译体积上限（2 MB），防止恶意超大重复表达式耗尽内存
+                let re = RegexBuilder::new(pat)
+                    .case_insensitive(true)
+                    .size_limit(2 * 1024 * 1024)
+                    .build()
+                    .map_err(|e| AppError::bad_request(format!("关键词正则表达式无效 ({pat}): {e}")))?;
+                include_regex.push(re);
+            }
+        } else {
+            include_plain = include_raw.into_iter().map(|s| s.to_lowercase()).collect();
+        }
+
+        Ok(Self {
+            active,
+            is_regex,
+            include_plain,
+            include_regex,
+            exclude_plain,
+        })
+    }
+
+    /// 评估消息文本是否命中规则：
+    /// - 若存在排除词且文本非空并包含排除词，直接拒绝；
+    /// - 若未开启关键词触发（仅配置排除词），纯媒体/无文本消息不含排除词，默认放行；
+    /// - 若开启关键词触发，则空文本无法命中，返回 `false`。
+    pub fn is_match(&self, text: &str) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return !self.active;
+        }
+        let lower = trimmed.to_lowercase();
+        if !self.exclude_plain.is_empty()
+            && self.exclude_plain.iter().any(|ex| lower.contains(ex))
+        {
+            return false;
+        }
+        if !self.active {
+            return true;
+        }
+        if self.is_regex {
+            self.include_regex.iter().any(|re| re.is_match(trimmed))
+        } else {
+            self.include_plain.iter().any(|kw| lower.contains(kw))
+        }
+    }
+}
+
+/// Scan group message history (per `watch.history_limit`) then poll forward continuously for new messages.
+/// Extracts human message authors, optionally filters by include/exclude keywords (substring or regex),
+/// deduplicates via `Storage` (`detection_sent.sqlite3`), and pushes eligible recipients to `tx`.
+pub async fn watch_chat_authors<F>(
+    client: Client,
+    peer_ref: PeerRef,
+    own_ids: HashSet<i64>,
+    watch: WatchOptions,
+    storage: Arc<Storage>,
+    tx: mpsc::Sender<DirectRecipient>,
+    cancel: CancellationToken,
+    mut on_progress: F,
+) -> AppResult<()>
+where
+    F: FnMut(&ReadProgress),
+{
+    let matcher = KeywordMatcher::build(&watch)?;
+    let keyword_mode = matcher.active;
+
+    if keyword_mode && watch.history_limit != Some(0) {
+        return Err(AppError::bad_request("关键词检测仅支持新消息"));
+    }
+
+    let mut prog = ReadProgress {
+        phase: "准备读取".into(),
+        ..Default::default()
+    };
+    on_progress(&prog);
+
+    let mut seen_users = HashSet::new();
+
+    // 1. Establish latest message ID boundary
+    let mut boundary_id: i32 = 0;
+    {
+        let mut latest_iter = client.iter_messages(peer_ref).limit(1);
+        if let Ok(Ok(Some(msg))) =
+            tokio::time::timeout(Duration::from_secs(20), latest_iter.next()).await
+        {
+            boundary_id = msg.id();
+        }
+    }
+
+    // 2. Read historical messages if requested (None = all history, Some(n>0) = recent n)
+    if watch.history_limit != Some(0) {
+        prog.phase = "读取历史聊天".into();
+        on_progress(&prog);
+
+        let mut iter = client.iter_messages(peer_ref);
+        if let Some(lim) = watch.history_limit {
+            if lim > 0 {
+                iter = iter.limit(lim as usize);
+            }
+        }
+
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            match tokio::time::timeout(Duration::from_secs(25), iter.next()).await {
+                Ok(Ok(Some(msg))) => {
+                    if msg.id() > boundary_id {
+                        boundary_id = msg.id();
+                    }
+                    prog.scanned += 1;
+                    process_message_author(
+                        &msg,
+                        &own_ids,
+                        &matcher,
+                        false,
+                        &storage,
+                        &mut seen_users,
+                        &mut prog,
+                        &tx,
+                    )
+                    .await;
+                    if prog.scanned % 20 == 0 {
+                        on_progress(&prog);
+                    }
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
+                    if let Some(wait) = extract_wait_error(&e) {
+                        let secs = match wait {
+                            crate::error::WaitKind::FloodWait(s)
+                            | crate::error::WaitKind::SlowModeWait(s) => s,
+                        };
+                        tokio::select! {
+                            _ = cancel.cancelled() => return Ok(()),
+                            _ = tokio::time::sleep(Duration::from_secs(secs.min(60))) => continue,
+                        }
+                    }
+                    return Err(AppError::bad_request(safe_invocation_error(&e)));
+                }
+                Err(_) => return Err(AppError::bad_request("读取历史聊天超时")),
+            }
+        }
+    }
+
+    // 3. Continuous forward polling for new messages (id > cursor_id)
+    let mut cursor_id = boundary_id;
+    let mut consecutive_poll_errors: u32 = 0;
+    let mut last_poll_err = String::new();
+    prog.phase = if keyword_mode {
+        "检测关键词".into()
+    } else {
+        "检测新消息".into()
+    };
+    on_progress(&prog);
+
+    while !cancel.is_cancelled() {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+        }
+        if cancel.is_cancelled() {
+            break;
+        }
+
+        // Drain all new messages with id > cursor_id in batches of up to 100
+        let mut batch = Vec::new();
+        let mut iter = client.iter_messages(peer_ref).limit(100);
+        let mut fetch_err: Option<String> = None;
+        let mut poll_failed = false;
+
+        loop {
+            if cancel.is_cancelled() {
+                break;
+            }
+            match tokio::time::timeout(Duration::from_secs(20), iter.next()).await {
+                Ok(Ok(Some(msg))) => {
+                    if msg.id() <= cursor_id {
+                        break;
+                    }
+                    batch.push(msg);
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
+                    if let Some(wait) = extract_wait_error(&e) {
+                        let secs = match wait {
+                            crate::error::WaitKind::FloodWait(s)
+                            | crate::error::WaitKind::SlowModeWait(s) => s,
+                        };
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(secs.min(60))) => break,
+                        }
+                    }
+                    let msg = safe_invocation_error(&e);
+                    if is_auth_invalid_error(&e) {
+                        fetch_err = Some(msg);
+                    } else {
+                        poll_failed = true;
+                        last_poll_err = msg;
+                    }
+                    break;
+                }
+                Err(_) => {
+                    poll_failed = true;
+                    last_poll_err = "拉取新消息超时".to_string();
+                    break;
+                }
+            }
+        }
+
+        if let Some(err_msg) = fetch_err {
+            return Err(AppError::bad_request(err_msg));
+        }
+
+        if poll_failed {
+            consecutive_poll_errors = consecutive_poll_errors.saturating_add(1);
+            if consecutive_poll_errors >= 8 {
+                return Err(AppError::bad_request(format!(
+                    "群聊监听连续 {consecutive_poll_errors} 次网络异常，已停止监听以防假活（最后错误：{last_poll_err}）"
+                )));
+            }
+        } else {
+            consecutive_poll_errors = 0;
+        }
+
+        if !batch.is_empty() {
+            // Process oldest-to-newest
+            batch.reverse();
+            for msg in &batch {
+                if msg.id() > cursor_id {
+                    cursor_id = msg.id();
+                }
+                prog.scanned += 1;
+                process_message_author(
+                    msg,
+                    &own_ids,
+                    &matcher,
+                    keyword_mode,
+                    &storage,
+                    &mut seen_users,
+                    &mut prog,
+                    &tx,
+                )
+                .await;
+            }
+            on_progress(&prog);
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_message_author(
+    msg: &grammers_client::message::Message,
+    own_ids: &HashSet<i64>,
+    matcher: &KeywordMatcher,
+    keyword_mode: bool,
+    storage: &Storage,
+    seen_users: &mut HashSet<i64>,
+    prog: &mut ReadProgress,
+    tx: &mpsc::Sender<DirectRecipient>,
+) {
+    // Skip service messages
+    if msg.action().is_some() {
+        prog.filtered += 1;
+        return;
+    }
+
+    // Keyword & exclude-keyword filter
+    if keyword_mode {
+        if !matcher.is_match(msg.text()) {
+            prog.unmatched += 1;
+            return;
+        }
+        prog.matched += 1;
+    } else if !matcher.exclude_plain.is_empty() && !matcher.is_match(msg.text()) {
+        prog.filtered += 1;
+        return;
+    }
+
+    let sender = match msg.sender() {
+        Some(Peer::User(u)) => u,
+        _ => {
+            prog.unavailable += 1;
+            prog.filtered += 1;
+            return;
+        }
+    };
+
+    if sender.is_bot() {
+        prog.bots += 1;
+        prog.filtered += 1;
+        return;
+    }
+    if sender.deleted() || sender.is_self() {
+        prog.filtered += 1;
+        return;
+    }
+    let Some(uid) = sender.id().bare_id() else {
+        prog.unavailable += 1;
+        prog.filtered += 1;
+        return;
+    };
+    if own_ids.contains(&uid) {
+        prog.filtered += 1;
+        return;
+    }
+
+    // Deduplicate in-memory and against persistent SQLite ledger
+    if seen_users.contains(&uid) || storage.dedup_contains(uid).unwrap_or(false) {
+        prog.duplicate += 1;
+        return;
+    }
+
+    let (access_hash, min) = match &sender.raw {
+        tl::enums::User::User(u) => (u.access_hash, u.min),
+        tl::enums::User::Empty(_) => {
+            prog.unavailable += 1;
+            prog.filtered += 1;
+            return;
+        }
+    };
+
+    let name = {
+        let f = sender.full_name();
+        if f.trim().is_empty() {
+            "未设置姓名".to_string()
+        } else {
+            f
+        }
+    };
+    let username = sender.username().unwrap_or_default().to_string();
+
+    // Bound in-memory seen_users cache in 7x24 runs (persistent dedup ledger remains authoritative)
+    if seen_users.len() > 20_000 {
+        seen_users.clear();
+    }
+    seen_users.insert(uid);
+    let _ = tx
+        .send(DirectRecipient {
+            user_id: uid,
+            access_hash,
+            name,
+            username,
+            min,
+        })
+        .await;
+}
+
+/// Resolve a recipient's `PeerRef` on the sender client.
+/// If `same_account` is false (read/send split), resolves strictly via sender's own `resolve_username`
+/// and verifies user_id match — never borrowing the reader account's `access_hash`.
+pub async fn resolve_recipient_peer(
+    sender_client: &Client,
+    recipient: &DirectRecipient,
+    same_account: bool,
+) -> Result<PeerRef, String> {
+    if same_account {
+        if let (Some(pid), Some(ah)) = (PeerId::user(recipient.user_id), recipient.access_hash) {
+            if !recipient.min {
+                return Ok(PeerRef {
+                    id: pid,
+                    auth: PeerAuth::from_hash(ah),
+                });
+            }
+        }
+        if !recipient.username.is_empty() {
+            if let Ok(Ok(Some(Peer::User(u)))) = tokio::time::timeout(
+                Duration::from_secs(15),
+                sender_client.resolve_username(&recipient.username),
+            )
+            .await
+            {
+                if u.id().bare_id() == Some(recipient.user_id) {
+                    if let Ok(Some(r)) = u.to_ref().await {
+                        return Ok(r);
+                    }
+                }
+            }
+        }
+        return Err("发送账号无法识别该成员".into());
+    }
+
+    // Separate sender account: must independently resolve username and verify user_id
+    if recipient.username.is_empty() {
+        return Err("发送账号无法独立识别该成员（无公开用户名，未使用读取账号的访问凭据）".into());
+    }
+    match tokio::time::timeout(
+        Duration::from_secs(15),
+        sender_client.resolve_username(&recipient.username),
+    )
+    .await
+    {
+        Ok(Ok(Some(Peer::User(u)))) => {
+            if u.id().bare_id() != Some(recipient.user_id) {
+                return Err("发送账号解析到的成员身份不匹配或不可用".into());
+            }
+            u.to_ref()
+                .await
+                .ok()
+                .flatten()
+                .ok_or_else(|| "发送账号无法独立识别该成员".into())
+        }
+        Ok(Ok(_)) => Err("发送账号解析到的目标不是用户".into()),
+        Ok(Err(e)) => Err(safe_invocation_error(&e)),
+        Err(_) => Err("解析目标成员超时".into()),
+    }
+}
+
+pub enum DirectSendOutcome {
+    Sent(String),
+    #[allow(dead_code)]
+    Skipped(String),
+    FailedContinue(String),
+    StopWithReason(String, String), // (item_state, note)
+}
+
+/// Send one direct message (text, photo+caption with `copy_media` reuse, or forward with optional drop_author).
+#[allow(clippy::too_many_arguments)]
+pub async fn send_one_direct(
+    sender_client: &Client,
+    recipient_peer: PeerRef,
+    content: &BroadcastContent,
+    preloaded_images: &[(String, Vec<u8>)],
+    image_seq: usize,
+    photo_cache: &mut HashMap<usize, Media>,
+    forward_src: Option<&ResolvedForward>,
+) -> DirectSendOutcome {
+    let parse_mode = content.parse_mode.as_str();
+    let photo_idx = if !preloaded_images.is_empty() {
+        Some(image_seq % preloaded_images.len())
+    } else {
+        None
+    };
+    let cached_media = photo_idx.and_then(|idx| photo_cache.get(&idx).cloned());
+
+    let res = tokio::time::timeout(Duration::from_secs(30), async {
+        match content.kind.as_str() {
+            "text" => {
+                let rendered = render_spintax(&content.text);
+                sender_client
+                    .send_message(recipient_peer, build_formatted_message(&rendered, parse_mode))
+                    .await
+                    .map(|_| None)
+            }
+            "photo" => {
+                let Some(idx) = photo_idx else {
+                    return Err(grammers_mtsender::InvocationError::Dropped("未找到待发送图片"));
+                };
+                let (fname, bytes) = &preloaded_images[idx];
+                let rendered = render_spintax(&content.text);
+                send_photo_with_cache(
+                    sender_client,
+                    recipient_peer,
+                    &rendered,
+                    parse_mode,
+                    fname,
+                    bytes,
+                    cached_media.as_ref(),
+                )
+                .await
+            }
+            "forward" => {
+                // 安全判空，避免异常状态触发工作线程 panic
+                let Some(src) = forward_src else {
+                    return Err(grammers_mtsender::InvocationError::Dropped(
+                        "转发源消息尚未解析",
+                    ));
+                };
+                forward_message_with_options(sender_client, recipient_peer, src, content.drop_author)
+                    .await
+                    .map(|_| None)
+            }
+            _ => Err(grammers_mtsender::InvocationError::Dropped(
+                "仅支持文字、图片+配文或转发频道消息",
+            )),
+        }
+    })
+    .await;
+
+    match res {
+        Ok(Ok(maybe_media)) => {
+            if let (Some(idx), Some(m)) = (photo_idx, maybe_media) {
+                photo_cache.insert(idx, m);
+            }
+            DirectSendOutcome::Sent("Telegram 已确认发送".into())
+        }
+        Err(_) => DirectSendOutcome::StopWithReason(
+            "结果未知".into(),
+            "发送超时或连接中断，可能已送达；已停止，未自动重发".into(),
+        ),
+        Ok(Err(e)) => {
+            let msg = safe_invocation_error(&e);
+            if extract_wait_error(&e).is_some() {
+                return DirectSendOutcome::StopWithReason("失败".into(), format!("{msg}；遇到限流已停止"));
+            }
+            if is_auth_invalid_error(&e) {
+                return DirectSendOutcome::StopWithReason("失败".into(), msg);
+            }
+            if matches!(&e, grammers_mtsender::InvocationError::Rpc(rpc) if rpc.name == "PEER_FLOOD")
+            {
+                return DirectSendOutcome::StopWithReason("失败".into(), msg);
+            }
+            if is_uncertain_network_error(&e) {
+                return DirectSendOutcome::StopWithReason(
+                    "结果未知".into(),
+                    format!("{msg}；可能已送达；已停止，未自动重发"),
+                );
+            }
+            if matches!(
+                &e,
+                grammers_mtsender::InvocationError::Rpc(rpc)
+                    if matches!(
+                        rpc.name.as_str(),
+                        "USER_PRIVACY_RESTRICTED" | "USER_IS_BLOCKED" | "INPUT_USER_DEACTIVATED" | "PEER_ID_INVALID"
+                    )
+            ) {
+                return DirectSendOutcome::FailedContinue(msg);
+            }
+            DirectSendOutcome::FailedContinue(msg)
+        }
+    }
+}
+
+/// 评估单条私聊自动回复规则是否命中来信正文（支持 `any` 兜底欢迎语、`contains` 与 `regex` 及排除词）。
+pub fn match_auto_reply_rule(rule: &AutoReplyRule, text: &str) -> bool {
+    if !rule.enabled {
+        return false;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    if rule
+        .exclude_keywords
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .any(|ex| lower.contains(&ex))
+    {
+        return false;
+    }
+    if rule.match_mode.eq_ignore_ascii_case("any") {
+        return true;
+    }
+    let wo = WatchOptions {
+        history_limit: None,
+        keywords: rule.keywords.clone(),
+        exclude_keywords: rule.exclude_keywords.clone(),
+        match_mode: rule.match_mode.clone(),
+    };
+    KeywordMatcher::build(&wo)
+        .map(|m| m.active && m.is_match(trimmed))
+        .unwrap_or(false)
+}
+
+/// 群成员 / 活跃发言者线索采集参数。
+#[derive(Debug, Clone)]
+pub struct ScrapeOptions {
+    /// `"members"`（可见群成员）或 `"active_senders"`（近期消息活跃发言者）
+    pub source: String,
+    pub limit: usize,
+    pub require_username: bool,
+    pub exclude_bots: bool,
+    pub exclude_admins: bool,
+    pub exclude_dedup: bool,
+}
+
+/// 线索采集汇总统计。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScrapeStats {
+    pub scanned: usize,
+    pub kept: usize,
+    pub filtered_bot: usize,
+    pub filtered_admin: usize,
+    pub filtered_no_username: usize,
+    pub filtered_dedup: usize,
+}
+
+/// 从指定群组采集高质量用户线索（不绕过群成员隐藏设置），支持过滤机器人、管理员、无用户名与防重库老用户。
+pub async fn scrape_group_leads(
+    client: &Client,
+    group_peer: PeerRef,
+    own_id: i64,
+    opts: &ScrapeOptions,
+    storage: &Storage,
+) -> AppResult<(Vec<ScrapedLead>, ScrapeStats)> {
+    let limit = opts.limit.clamp(10, 1000);
+    let mut leads = Vec::new();
+    let mut stats = ScrapeStats::default();
+    let mut seen: HashSet<i64> = HashSet::new();
+
+    if opts.source.eq_ignore_ascii_case("active_senders") {
+        let mut iter = client.iter_messages(group_peer).limit(limit.saturating_mul(3).min(2000));
+        while leads.len() < limit {
+            match tokio::time::timeout(Duration::from_secs(20), iter.next()).await {
+                Ok(Ok(Some(msg))) => {
+                    stats.scanned += 1;
+                    let Some(Peer::User(u)) = msg.sender() else {
+                        continue;
+                    };
+                    if u.deleted() || u.is_self() {
+                        continue;
+                    }
+                    let Some(uid) = u.id().bare_id() else {
+                        continue;
+                    };
+                    if uid == own_id || !seen.insert(uid) {
+                        continue;
+                    }
+                    if opts.exclude_bots && u.is_bot() {
+                        stats.filtered_bot += 1;
+                        continue;
+                    }
+                    let username = u.username().unwrap_or_default().to_string();
+                    if opts.require_username && username.is_empty() {
+                        stats.filtered_no_username += 1;
+                        continue;
+                    }
+                    if opts.exclude_dedup && storage.dedup_contains(uid).unwrap_or(false) {
+                        stats.filtered_dedup += 1;
+                        continue;
+                    }
+                    let access_hash = match &u.raw {
+                        tl::enums::User::User(raw) => raw.access_hash,
+                        tl::enums::User::Empty(_) => None,
+                    };
+                    leads.push(ScrapedLead {
+                        user_id: uid,
+                        access_hash,
+                        username,
+                        name: u.full_name(),
+                        phone: u.phone().unwrap_or_default().to_string(),
+                        is_admin: false,
+                        source: "active_sender".to_string(),
+                    });
+                    stats.kept += 1;
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => return Err(AppError::bad_request(safe_invocation_error(&e))),
+                Err(_) => break,
+            }
+        }
+    } else {
+        let mut iter = client.iter_participants(group_peer);
+        while leads.len() < limit && stats.scanned < limit.saturating_mul(4).min(4000) {
+            match tokio::time::timeout(Duration::from_secs(20), iter.next()).await {
+                Ok(Ok(Some(part))) => {
+                    stats.scanned += 1;
+                    let u = &part.user;
+                    if u.deleted() || u.is_self() {
+                        continue;
+                    }
+                    let Some(uid) = u.id().bare_id() else {
+                        continue;
+                    };
+                    if uid == own_id || !seen.insert(uid) {
+                        continue;
+                    }
+                    if opts.exclude_bots && u.is_bot() {
+                        stats.filtered_bot += 1;
+                        continue;
+                    }
+                    let is_admin = !matches!(
+                        part.role,
+                        grammers_client::peer::Role::User(_)
+                    );
+                    if opts.exclude_admins && is_admin {
+                        stats.filtered_admin += 1;
+                        continue;
+                    }
+                    let username = u.username().unwrap_or_default().to_string();
+                    if opts.require_username && username.is_empty() {
+                        stats.filtered_no_username += 1;
+                        continue;
+                    }
+                    if opts.exclude_dedup && storage.dedup_contains(uid).unwrap_or(false) {
+                        stats.filtered_dedup += 1;
+                        continue;
+                    }
+                    let access_hash = match &u.raw {
+                        tl::enums::User::User(raw) => raw.access_hash,
+                        tl::enums::User::Empty(_) => None,
+                    };
+                    leads.push(ScrapedLead {
+                        user_id: uid,
+                        access_hash,
+                        username,
+                        name: u.full_name(),
+                        phone: u.phone().unwrap_or_default().to_string(),
+                        is_admin,
+                        source: "member".to_string(),
+                    });
+                    stats.kept += 1;
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => return Err(AppError::bad_request(safe_invocation_error(&e))),
+                Err(_) => break,
+            }
+        }
+    }
+
+    Ok((leads, stats))
+}

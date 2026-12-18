@@ -1,0 +1,1210 @@
+<script setup lang="ts">
+/**
+ * 系统设置视图：涵盖全局代理与测速、任务默认参数、告警通知测试、管理员在线改密、MySQL 连通/迁移、缓存清理及 ZIP 备份/跨库恢复。
+ */
+import { computed, onMounted, ref, watch } from 'vue'
+import {
+  Activity,
+  ArrowRightLeft,
+  Bell,
+  BellOff,
+  CheckCircle2,
+  Copy,
+  Database,
+  Download,
+  Globe,
+  HardDrive,
+  KeyRound,
+  Save,
+  Send,
+  Server,
+  ShieldAlert,
+  ShieldCheck,
+  SlidersHorizontal,
+  Trash2,
+  Upload,
+  UserPlus,
+  Users,
+} from 'lucide-vue-next'
+import {
+  api,
+  roleLabel,
+  type AppSettings,
+  type MysqlTestResult,
+  type PanelUser,
+  type ProxyTestResult,
+  type StorageUsageStats,
+  type UserRole,
+} from '../api/client'
+import { askConfirm, refreshAll, refreshPanelUsers, store, toast } from '../stores/app'
+
+const draft = ref<AppSettings>({
+  proxy_mode: 'direct',
+  proxy_type: 'socks5',
+  proxy_host: '127.0.0.1',
+  proxy_port: 1080,
+  proxy_user: '',
+  proxy_pass: '',
+  save_proxy_password: true,
+  account_interval: 3,
+  group_interval: 10,
+  group_interval_max: null,
+  send_interval: 10,
+  send_interval_max: null,
+  send_rounds: 1,
+  round_interval: 60,
+  broadcast_auto_leave: false,
+  username_prefix: '',
+  username_length: 10,
+  username_suffix: 'digits',
+  archive_exclusions: [],
+  notify_enabled: false,
+  notify_webhook_url: '',
+  notify_tg_bot_token: '',
+  notify_tg_chat_id: '',
+  notify_events: ['account_error', 'rate_limit', 'task_done', 'keyword_hit'],
+  media_cache_max_mb: 500,
+  media_cache_max_days: 7,
+})
+const exclText = ref('')
+const saving = ref(false)
+const testingNotify = ref(false)
+const storageStats = ref<StorageUsageStats | null>(null)
+const cleaningCache = ref(false)
+const restoringBackup = ref(false)
+const restoreInputRef = ref<HTMLInputElement | null>(null)
+
+const NOTIFY_EVENT_OPTIONS = [
+  { key: 'account_error', label: '账号掉线 / 连接异常' },
+  { key: 'rate_limit', label: '触发限流停止' },
+  { key: 'task_done', label: '任务执行完成' },
+  { key: 'keyword_hit', label: '关键词命中目标客户' },
+]
+
+function toggleNotifyEvent(key: string) {
+  const cur = new Set(draft.value.notify_events || [])
+  if (cur.has(key)) cur.delete(key)
+  else cur.add(key)
+  draft.value.notify_events = Array.from(cur)
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${bytes} B`
+}
+
+async function loadStorageStats() {
+  try {
+    storageStats.value = await api.getStorageStats()
+  } catch {
+    // ignore
+  }
+}
+
+async function runCleanStorage(clearAllMedia: boolean) {
+  if (clearAllMedia) {
+    const ok = await askConfirm({
+      title: '清空全部媒体缓存',
+      message: '清空 data/media_cache 下的全部历史图片与媒体缓存？下次查看图片时会重新从 Telegram 下载，不会影响账号或聊天记录。',
+      confirmText: '确认清空',
+    })
+    if (!ok) return
+  }
+  cleaningCache.value = true
+  try {
+    const res = await api.cleanStorage(clearAllMedia, false)
+    storageStats.value = res.stats
+    toast(`清理完成：释放 ${res.removed_files} 个文件（${formatBytes(res.freed_bytes)}）`, 'success')
+  } catch (e: any) {
+    toast(e.message || '清理失败', 'error')
+  } finally {
+    cleaningCache.value = false
+  }
+}
+
+function downloadBackup() {
+  window.open('/api/system/backup', '_blank', 'noopener,noreferrer')
+}
+
+function triggerRestoreUpload() {
+  restoreInputRef.value?.click()
+}
+
+async function onRestoreFileSelected(e: Event) {
+  const input = e.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  const ok = await askConfirm({
+    title: '上传备份 ZIP 恢复配置与数据',
+    message: `将从「${file.name}」恢复全局设置、话术模板、目标组方案、定时计划与私信防重账本（自动兼容 SQLite 备份包与 MySQL 快照包，不影响现有账号文件与运行中任务）。确认继续？`,
+    confirmText: '开始恢复',
+  })
+  if (!ok) return
+  restoringBackup.value = true
+  try {
+    const res = await api.restoreBackupZip(file)
+    toast(res.message || '恢复完成', 'success')
+    await refreshAll()
+    await loadStorageStats()
+  } catch (err: any) {
+    toast(err.message || '恢复备份失败', 'error')
+  } finally {
+    restoringBackup.value = false
+  }
+}
+
+async function sendTestNotify() {
+  testingNotify.value = true
+  try {
+    const res = await api.testNotification({
+      notify_webhook_url: draft.value.notify_webhook_url,
+      notify_tg_bot_token: draft.value.notify_tg_bot_token,
+      notify_tg_chat_id: draft.value.notify_tg_chat_id,
+    })
+    toast(res.message, 'success')
+  } catch (e: any) {
+    toast(e.message || '测试推送失败', 'error')
+  } finally {
+    testingNotify.value = false
+  }
+}
+
+onMounted(() => {
+  if (store.role === 'admin') {
+    loadStorageStats()
+    refreshPanelUsers()
+  }
+})
+
+// RBAC 团队子账号管理状态（仅 admin 可见与操作）
+const isAdmin = computed(() => store.role === 'admin')
+const newUserForm = ref<{
+  username: string
+  password: string
+  role: UserRole
+  remark: string
+}>({
+  username: '',
+  password: '',
+  role: 'operator',
+  remark: '',
+})
+const creatingUser = ref(false)
+const updatingUserId = ref<string | null>(null)
+const resetPassTargetId = ref<string | null>(null)
+const resetPassValue = ref('')
+
+async function submitCreateUser() {
+  const uname = newUserForm.value.username.trim()
+  if (uname.length < 2) return toast('子账号用户名至少 2 位', 'error')
+  if (newUserForm.value.password.trim().length < 6) return toast('子账号密码至少 6 位', 'error')
+  creatingUser.value = true
+  try {
+    await api.createUser({
+      username: uname,
+      password: newUserForm.value.password.trim(),
+      role: newUserForm.value.role,
+      remark: newUserForm.value.remark.trim(),
+    })
+    toast(`已创建子账号 ${uname}（${roleLabel(newUserForm.value.role)}）`, 'success')
+    newUserForm.value = { username: '', password: '', role: 'operator', remark: '' }
+    await refreshPanelUsers()
+  } catch (e: any) {
+    toast(e.message || '创建子账号失败', 'error')
+  } finally {
+    creatingUser.value = false
+  }
+}
+
+async function toggleSubUserEnabled(u: PanelUser) {
+  updatingUserId.value = u.id
+  try {
+    await api.updateUser(u.id, { enabled: !u.enabled })
+    toast(`${u.username} 已${!u.enabled ? '启用' : '禁用并强制下线'}`, 'success')
+    await refreshPanelUsers()
+  } catch (e: any) {
+    toast(e.message || '更新失败', 'error')
+  } finally {
+    updatingUserId.value = null
+  }
+}
+
+async function changeSubUserRole(u: PanelUser, role: UserRole) {
+  if (u.role === role) return
+  updatingUserId.value = u.id
+  try {
+    await api.updateUser(u.id, { role })
+    toast(`${u.username} 角色已更新为 ${roleLabel(role)}`, 'success')
+    await refreshPanelUsers()
+  } catch (e: any) {
+    toast(e.message || '更新角色失败', 'error')
+  } finally {
+    updatingUserId.value = null
+  }
+}
+
+async function submitResetSubUserPassword(u: PanelUser) {
+  if (resetPassValue.value.trim().length < 6) {
+    return toast('重置密码长度至少 6 位', 'error')
+  }
+  updatingUserId.value = u.id
+  try {
+    await api.updateUser(u.id, { password: resetPassValue.value.trim() })
+    toast(`已重置 ${u.username} 密码并作废其旧会话`, 'success')
+    resetPassTargetId.value = null
+    resetPassValue.value = ''
+  } catch (e: any) {
+    toast(e.message || '重置密码失败', 'error')
+  } finally {
+    updatingUserId.value = null
+  }
+}
+
+async function removeSubUser(u: PanelUser) {
+  const ok = await askConfirm({
+    title: `删除子账号「${u.username}」`,
+    message: '删除后该成员将立即无法登录控制台，此操作不可撤销。确认删除？',
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    await api.deleteUser(u.id)
+    toast(`已删除子账号 ${u.username}`, 'success')
+    await refreshPanelUsers()
+  } catch (e: any) {
+    toast(e.message || '删除失败', 'error')
+  }
+}
+
+// Proxy test state
+const testingProxy = ref(false)
+const testResult = ref<ProxyTestResult | null>(null)
+
+// MySQL connectivity tester & SQLite migration state
+const mysqlInputMode = ref<'fields' | 'dsn'>('fields')
+const mysqlHost = ref('127.0.0.1')
+const mysqlPort = ref(3306)
+const mysqlUser = ref('tgpanel')
+const mysqlPass = ref('')
+const mysqlDb = ref('tg_panel')
+const mysqlDsn = ref('')
+const testingMysql = ref(false)
+const mysqlTestResult = ref<MysqlTestResult | null>(null)
+const migratingSqlite = ref(false)
+
+const isMysqlBackend = computed(() => store.dashboard?.db_backend === 'mysql')
+
+function buildMysqlEnvString(): string {
+  if (mysqlInputMode.value === 'dsn') {
+    return mysqlDsn.value.trim()
+  }
+  const host = mysqlHost.value.trim() || '127.0.0.1'
+  const port = Number(mysqlPort.value) || 3306
+  const user = encodeURIComponent(mysqlUser.value.trim() || 'root')
+  const pass = mysqlPass.value ? `:${encodeURIComponent(mysqlPass.value)}` : ''
+  const db = mysqlDb.value.trim().replace(/^\/+/, '')
+  const hostFmt = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
+  return db ? `mysql://${user}${pass}@${hostFmt}:${port}/${db}` : `mysql://${user}${pass}@${hostFmt}:${port}`
+}
+
+async function runMysqlTest() {
+  testingMysql.value = true
+  mysqlTestResult.value = null
+  try {
+    mysqlTestResult.value =
+      mysqlInputMode.value === 'dsn'
+        ? await api.testMysql({ dsn: mysqlDsn.value.trim() })
+        : await api.testMysql({
+            host: mysqlHost.value.trim(),
+            port: Number(mysqlPort.value) || 3306,
+            user: mysqlUser.value.trim(),
+            password: mysqlPass.value,
+            database: mysqlDb.value.trim(),
+          })
+  } catch (e: any) {
+    mysqlTestResult.value = {
+      ok: false,
+      latency_ms: 0,
+      server_version: '',
+      database: '',
+      message: e.message || 'MySQL 连通测试失败',
+    }
+  } finally {
+    testingMysql.value = false
+  }
+}
+
+async function copyMysqlEnv() {
+  const url = buildMysqlEnvString()
+  if (!url) return toast('请先填写 MySQL 连接信息', 'error')
+  try {
+    await navigator.clipboard.writeText(`DATABASE_URL=${url}`)
+    toast('已复制 DATABASE_URL 环境变量配置到剪贴板', 'success')
+  } catch {
+    toast('复制失败，请手动复制连接地址', 'error')
+  }
+}
+
+async function copyCreateDbSql() {
+  const db = (mysqlDb.value.trim().replace(/[^a-zA-Z0-9_]/g, '') || 'tg_panel')
+  const sql = `CREATE DATABASE IF NOT EXISTS \`${db}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;`
+  try {
+    await navigator.clipboard.writeText(sql)
+    toast('已复制建库 SQL 到剪贴板', 'success')
+  } catch {
+    toast('复制失败，请手动创建 utf8mb4 数据库', 'error')
+  }
+}
+
+async function runSqliteMigration() {
+  const ok = await askConfirm({
+    title: '从本地 SQLite 导入到当前 MySQL',
+    message:
+      '将只读读取数据目录中现有的 SQLite 数据库与日志文件，并幂等写入当前连接的 MySQL（已存在的防重与日志会自动去重，不会删除本地 SQLite 文件）。确认继续？',
+    confirmText: '开始导入',
+  })
+  if (!ok) return
+  migratingSqlite.value = true
+  try {
+    const res = await api.migrateFromSqlite()
+    toast(res.message || '迁移完成', 'success')
+    await refreshAll()
+    await loadStorageStats()
+  } catch (e: any) {
+    toast(e.message || '迁移失败', 'error')
+  } finally {
+    migratingSqlite.value = false
+  }
+}
+
+// Change admin password state
+const curPass = ref('')
+const newPass = ref('')
+const confirmPass = ref('')
+const changingPass = ref(false)
+
+watch(
+  () => store.settings,
+  (s) => {
+    if (s) {
+      draft.value = { ...s }
+      exclText.value = (s.archive_exclusions || []).join('\n')
+    }
+  },
+  { immediate: true },
+)
+
+function parseOptionalNum(v: unknown): number | null {
+  if (v === '' || v === null || v === undefined) return null
+  const n = Number(v)
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : null
+}
+
+async function save() {
+  saving.value = true
+  try {
+    const payload: AppSettings = {
+      ...draft.value,
+      group_interval_max: parseOptionalNum(draft.value.group_interval_max),
+      send_interval_max: parseOptionalNum(draft.value.send_interval_max),
+      archive_exclusions: exclText.value
+        .split('\n')
+        .map((x) => x.trim())
+        .filter(Boolean),
+    }
+    const saved = await api.saveSettings(payload)
+    store.settings = saved
+    toast('全局设置已保存，对下一次启动的任务生效', 'success')
+  } catch (e: any) {
+    toast(e.message || '保存失败', 'error')
+  } finally {
+    saving.value = false
+  }
+}
+
+async function runProxyTest() {
+  testingProxy.value = true
+  testResult.value = null
+  try {
+    testResult.value = await api.testProxy({
+      mode: draft.value.proxy_mode === 'proxy' ? 'proxy' : 'direct',
+      proxy_type: draft.value.proxy_type,
+      addr: draft.value.proxy_host,
+      port: Number(draft.value.proxy_port),
+      username: draft.value.proxy_user,
+      password: draft.value.proxy_pass,
+    })
+  } catch (e: any) {
+    testResult.value = {
+      ok: false,
+      latency_ms: 0,
+      target: 'Telegram DC2',
+      message: e.message || '测速失败',
+    }
+  } finally {
+    testingProxy.value = false
+  }
+}
+
+async function submitPasswordChange() {
+  if (!curPass.value) return toast('请输入当前密码', 'error')
+  if (newPass.value.trim().length < 6) return toast('新密码长度至少 6 位', 'error')
+  if (newPass.value !== confirmPass.value) return toast('两次输入的新密码不一致', 'error')
+  changingPass.value = true
+  try {
+    const res = await api.changePassword(curPass.value, newPass.value.trim())
+    store.isDefaultPassword = res.is_default_password
+    curPass.value = ''
+    newPass.value = ''
+    confirmPass.value = ''
+    toast('后台登录密码已更新并立即生效（无需重启容器）', 'success')
+  } catch (e: any) {
+    toast(e.message || '修改密码失败', 'error')
+  } finally {
+    changingPass.value = false
+  }
+}
+</script>
+
+<template>
+  <div v-if="!isAdmin" class="mx-auto max-w-xl space-y-2">
+    <div class="card space-y-3 p-5">
+      <div class="flex items-start gap-2.5">
+        <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
+          <ShieldCheck class="h-4 w-4" />
+        </div>
+        <div>
+          <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">
+            个人账号与权限说明 · {{ store.username }}（{{ roleLabel(store.role) }}）
+          </h3>
+          <p class="mt-1 text-xs leading-relaxed text-[var(--muted)]">
+            全局代理、MySQL 数据库、磁盘备份及团队子账号管理仅限超级管理员操作。您可以在下方修改当前登录密码。
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <div class="card space-y-3.5 p-5">
+      <div class="flex items-start gap-2.5">
+        <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
+          <KeyRound class="h-4 w-4" />
+        </div>
+        <div>
+          <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">修改我的登录密码</h3>
+          <p class="mt-0.5 text-xs text-[var(--muted)]">提交后立即生效，其他设备的旧会话将自动退出。</p>
+        </div>
+      </div>
+      <form class="space-y-2.5" @submit.prevent="submitPasswordChange">
+        <input v-model="curPass" type="password" class="input" autocomplete="current-password" placeholder="当前登录密码" />
+        <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <input v-model="newPass" type="password" class="input" autocomplete="new-password" placeholder="新密码（至少 6 位）" />
+          <input v-model="confirmPass" type="password" class="input" autocomplete="new-password" placeholder="确认新密码" />
+        </div>
+        <div class="flex justify-end pt-1">
+          <button type="submit" class="btn btn-primary btn-sm" :disabled="changingPass">
+            {{ changingPass ? '提交中…' : '更新登录密码' }}
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div v-else class="grid grid-cols-1 items-start gap-2 xl:grid-cols-12">
+    <div class="card space-y-5 p-5 xl:col-span-7">
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div class="flex items-start gap-3">
+          <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-[6px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
+            <Globe class="h-4.5 w-4.5" />
+          </div>
+          <div>
+            <h3 class="text-[14.5px] font-semibold text-slate-900">全局网络与代理设置</h3>
+            <p class="mt-0.5 text-xs text-slate-500">
+              未配置独立代理的账号将继承此设置。Docker 容器访问宿主机代理请填写宿主机 IP 或
+              <code class="mono rounded bg-slate-100 px-1 py-0.5 text-[11px] text-slate-700">host.docker.internal</code>。
+            </p>
+          </div>
+        </div>
+        <button class="btn btn-sm" :disabled="testingProxy" @click="runProxyTest">
+          <Activity class="h-3.5 w-3.5" :class="{ 'animate-pulse text-[#1e56d9]': testingProxy }" />
+          {{ testingProxy ? '测速中…' : '测试连通性' }}
+        </button>
+      </div>
+
+      <div
+        v-if="testResult"
+        class="flex items-center justify-between gap-3 rounded-[6px] px-3.5 py-2.5 text-xs"
+        :class="
+          testResult.ok
+            ? 'bg-[#dcf2e7] text-[#0a6b48] dark:bg-emerald-500/15 dark:text-emerald-200'
+            : 'bg-[#fae2e4] text-[#b4222f] dark:bg-rose-500/15 dark:text-rose-200'
+        "
+      >
+        <div class="flex items-center gap-2">
+          <CheckCircle2 v-if="testResult.ok" class="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+          <ShieldAlert v-else class="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
+          <span>{{ testResult.message }}</span>
+        </div>
+        <span v-if="testResult.latency_ms > 0" class="mono tabular-nums shrink-0 font-semibold">
+          {{ testResult.latency_ms }} ms
+        </span>
+      </div>
+
+      <div class="flex flex-wrap items-end gap-5">
+        <div>
+          <label class="mb-1.5 block text-xs font-medium text-slate-600">连接方式</label>
+          <div class="segmented">
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'segmented-btn-active': draft.proxy_mode === 'direct' }"
+              @click="
+                () => {
+                  draft.proxy_mode = 'direct'
+                  testResult = null
+                }
+              "
+            >
+              直连（不使用代理）
+            </button>
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'segmented-btn-active': draft.proxy_mode === 'proxy' }"
+              @click="
+                () => {
+                  draft.proxy_mode = 'proxy'
+                  testResult = null
+                }
+              "
+            >
+              使用全局代理
+            </button>
+          </div>
+        </div>
+
+        <div v-if="draft.proxy_mode === 'proxy'">
+          <label class="mb-1.5 block text-xs font-medium text-slate-600">代理协议</label>
+          <div class="segmented">
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'segmented-btn-active': draft.proxy_type === 'socks5' }"
+              @click="draft.proxy_type = 'socks5'"
+            >
+              SOCKS5 直通
+            </button>
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'segmented-btn-active': draft.proxy_type === 'http' }"
+              @click="draft.proxy_type = 'http'"
+            >
+              HTTP CONNECT
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="draft.proxy_mode === 'proxy'" class="surface-muted grid grid-cols-1 gap-3.5 p-4 md:grid-cols-2">
+        <div>
+          <label class="mb-1.5 block text-xs font-medium text-slate-600">代理地址（IP 或域名）</label>
+          <input v-model="draft.proxy_host" class="input mono" placeholder="127.0.0.1" />
+        </div>
+        <div>
+          <label class="mb-1.5 block text-xs font-medium text-slate-600">代理端口</label>
+          <input v-model.number="draft.proxy_port" type="number" min="1" max="65535" class="input tabular-nums" />
+        </div>
+        <div>
+          <label class="mb-1.5 block text-xs font-medium text-slate-600">代理用户名（可选）</label>
+          <input v-model="draft.proxy_user" class="input" placeholder="无认证留空" />
+        </div>
+        <div>
+          <label class="mb-1.5 block text-xs font-medium text-slate-600">代理密码（可选）</label>
+          <input v-model="draft.proxy_pass" type="password" class="input" placeholder="无认证留空" />
+        </div>
+        <label class="col-span-full flex cursor-pointer items-center gap-2 pt-0.5 text-xs text-slate-600">
+          <input type="checkbox" v-model="draft.save_proxy_password" />
+          <span>持久化保存代理密码到服务器数据卷（方便容器无人值守重启后自动恢复任务）</span>
+        </label>
+      </div>
+
+      <div class="border-t border-[var(--line-subtle)] pt-5">
+        <div class="mb-3.5 flex items-center gap-2">
+          <SlidersHorizontal class="h-4 w-4 text-slate-400" />
+          <h4 class="text-[13.5px] font-semibold text-slate-800">默认执行间隔与随机抖动上限</h4>
+        </div>
+        <div class="grid grid-cols-2 gap-3.5 md:grid-cols-3">
+          <div>
+            <label class="mb-1.5 block text-xs font-medium text-slate-600">账号间隔（秒）</label>
+            <input v-model.number="draft.account_interval" type="number" min="0" class="input tabular-nums" />
+          </div>
+          <div>
+            <label class="mb-1.5 block text-xs font-medium text-slate-600">加群间隔（秒）</label>
+            <input v-model.number="draft.group_interval" type="number" min="0" class="input tabular-nums" />
+          </div>
+          <div>
+            <label class="mb-1.5 block text-xs font-medium text-slate-600">加群随机上限（选填）</label>
+            <input
+              v-model="draft.group_interval_max"
+              type="number"
+              min="0"
+              class="input tabular-nums"
+              placeholder="留空为固定间隔"
+            />
+          </div>
+          <div>
+            <label class="mb-1.5 block text-xs font-medium text-slate-600">群发单条间隔（秒）</label>
+            <input v-model.number="draft.send_interval" type="number" min="1" class="input tabular-nums" />
+          </div>
+          <div>
+            <label class="mb-1.5 block text-xs font-medium text-slate-600">群发随机上限（选填）</label>
+            <input
+              v-model="draft.send_interval_max"
+              type="number"
+              min="1"
+              class="input tabular-nums"
+              placeholder="留空为固定间隔"
+            />
+          </div>
+          <div>
+            <label class="mb-1.5 block text-xs font-medium text-slate-600">群发默认轮数</label>
+            <input v-model.number="draft.send_rounds" type="number" min="0" class="input tabular-nums" />
+          </div>
+          <div>
+            <label class="mb-1.5 block text-xs font-medium text-slate-600">群发轮次间隔（秒）</label>
+            <input v-model.number="draft.round_interval" type="number" min="0" class="input tabular-nums" />
+          </div>
+        </div>
+      </div>
+
+      <div class="border-t border-[var(--line-subtle)] pt-5">
+        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <Bell class="h-4 w-4 text-[var(--accent)]" />
+            <h4 class="text-[13.5px] font-semibold text-slate-800">远程告警推送（Webhook / 飞书 / 钉钉 / 企业微信 / Telegram Bot）</h4>
+          </div>
+          <label class="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700">
+            <input type="checkbox" v-model="draft.notify_enabled" />
+            <span>启用自动推送</span>
+          </label>
+        </div>
+        <div class="surface-muted space-y-3 p-4">
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-600">Webhook URL（自动识别飞书 / 钉钉 / 企微 / Discord / 通用 JSON）</label>
+            <input
+              v-model="draft.notify_webhook_url"
+              class="input mono !bg-[var(--surface)]"
+              placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+            />
+          </div>
+          <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-600">Telegram Bot Token（可选，自动走全局代理）</label>
+              <input
+                v-model="draft.notify_tg_bot_token"
+                type="password"
+                class="input mono !bg-[var(--surface)]"
+                placeholder="123456:ABC-DEF..."
+              />
+            </div>
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-600">接收通知 Chat ID（可选，同事件 30 秒冷却防刷屏）</label>
+              <input
+                v-model="draft.notify_tg_chat_id"
+                class="input mono !bg-[var(--surface)]"
+                placeholder="例如 123456789 或 -100..."
+              />
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div class="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+              <label
+                v-for="ev in NOTIFY_EVENT_OPTIONS"
+                :key="ev.key"
+                class="flex cursor-pointer items-center gap-1.5"
+              >
+                <input
+                  type="checkbox"
+                  :checked="(draft.notify_events || []).includes(ev.key)"
+                  @change="toggleNotifyEvent(ev.key)"
+                />
+                <span>{{ ev.label }}</span>
+              </label>
+            </div>
+            <button type="button" class="btn btn-xs" :disabled="testingNotify" @click="sendTestNotify">
+              <Send class="h-3 w-3" />
+              {{ testingNotify ? '推送中…' : '发送测试通知' }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="flex items-center justify-between border-t border-[var(--line-subtle)] pt-4">
+        <span class="text-xs text-slate-400">修改后对下一次新创建的任务生效</span>
+        <button class="btn btn-primary" :disabled="saving" @click="save">
+          <Save class="h-3.5 w-3.5" />
+          {{ saving ? '保存中…' : '保存全部设置' }}
+        </button>
+      </div>
+    </div>
+
+    <div class="min-w-0 space-y-2 xl:col-span-5">
+      <!-- Online Password Change Card -->
+      <div class="card space-y-3.5 p-5">
+        <div class="flex items-start justify-between gap-2">
+          <div class="flex items-start gap-2.5">
+            <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
+              <KeyRound class="h-4 w-4" />
+            </div>
+            <div>
+              <h3 class="text-[14.5px] font-semibold text-slate-900">管理后台密码安全</h3>
+              <p class="mt-0.5 text-xs text-slate-500">
+                在线改密（100,000 轮 PBKDF2-HMAC-SHA256 加盐拉伸哈希），提交后立即生效并自动作废其他设备的旧登录会话。
+              </p>
+            </div>
+          </div>
+          <span v-if="store.isDefaultPassword" class="badge badge-amber shrink-0">默认密码</span>
+          <span v-else class="badge badge-green shrink-0">已自定义</span>
+        </div>
+
+        <form class="space-y-2.5" @submit.prevent="submitPasswordChange">
+          <input
+            v-model="curPass"
+            type="password"
+            class="input"
+            autocomplete="current-password"
+            placeholder="当前登录密码"
+          />
+          <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <input
+              v-model="newPass"
+              type="password"
+              class="input"
+              autocomplete="new-password"
+              placeholder="新密码（至少 6 位）"
+            />
+            <input
+              v-model="confirmPass"
+              type="password"
+              class="input"
+              autocomplete="new-password"
+              placeholder="确认新密码"
+            />
+          </div>
+          <div class="flex justify-end pt-1">
+            <button type="submit" class="btn btn-primary btn-sm" :disabled="changingPass">
+              {{ changingPass ? '提交中…' : '更新后台密码' }}
+            </button>
+          </div>
+        </form>
+      </div>
+
+      <!-- 团队多角色子账号管理（RBAC） -->
+      <div class="card space-y-3.5 p-5">
+        <div class="flex items-start justify-between gap-2">
+          <div class="flex items-start gap-2.5">
+            <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
+              <Users class="h-4 w-4" />
+            </div>
+            <div>
+              <h3 class="text-[14.5px] font-semibold text-slate-900">团队多角色子账号（RBAC）</h3>
+              <p class="mt-0.5 text-xs text-slate-500">
+                支持 <span class="font-medium text-slate-700">运营员</span>（日常群发/采集/养号，禁导出协议号与改系统库）与
+                <span class="font-medium text-slate-700">仅客服回复</span>（仅聚合收件箱、聊天回复与自动回复）。
+              </p>
+            </div>
+          </div>
+          <span class="badge badge-blue shrink-0 tabular-nums">{{ store.panelUsers.length }} 位成员</span>
+        </div>
+
+        <form class="surface-muted grid grid-cols-1 gap-2.5 p-3 sm:grid-cols-2" @submit.prevent="submitCreateUser">
+          <input
+            v-model="newUserForm.username"
+            class="input !bg-[var(--surface)] text-xs"
+            placeholder="用户名（字母/数字/_/-）"
+          />
+          <input
+            v-model="newUserForm.password"
+            type="password"
+            class="input !bg-[var(--surface)] text-xs"
+            placeholder="初始密码（至少 6 位）"
+          />
+          <select v-model="newUserForm.role" class="select !bg-[var(--surface)] text-xs">
+            <option value="operator">运营员（禁导出与系统设置）</option>
+            <option value="support">仅客服回复（仅收件箱与回复）</option>
+            <option value="admin">超级管理员（全部权限）</option>
+          </select>
+          <input
+            v-model="newUserForm.remark"
+            class="input !bg-[var(--surface)] text-xs"
+            placeholder="备注（如：白班客服 / 推广组）"
+          />
+          <div class="sm:col-span-2 flex justify-end">
+            <button type="submit" class="btn btn-primary btn-xs" :disabled="creatingUser">
+              <UserPlus class="h-3.5 w-3.5" />
+              {{ creatingUser ? '创建中…' : '新增子账号' }}
+            </button>
+          </div>
+        </form>
+
+        <div
+          v-if="store.panelUsers.length === 0"
+          class="rounded-[6px] bg-[var(--surface-alt)] px-3.5 py-4 text-center text-xs text-[var(--muted)]"
+        >
+          暂未创建子账号，当前仅主管理员 <code class="mono">{{ store.username }}</code> 可登录。
+        </div>
+        <div v-else class="space-y-2">
+          <div
+            v-for="u in store.panelUsers"
+            :key="u.id"
+            class="rounded-[6px] bg-[var(--surface-alt)] px-3 py-2.5 text-xs"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="min-w-0">
+                <div class="flex items-center gap-1.5">
+                  <span class="mono font-semibold text-[var(--ink)]">{{ u.username }}</span>
+                  <span class="badge" :class="u.enabled ? 'badge-green' : 'badge-red'">
+                    {{ u.enabled ? '启用' : '已禁用' }}
+                  </span>
+                  <span v-if="u.remark" class="truncate text-[11px] text-[var(--muted)]">
+                    · {{ u.remark }}
+                  </span>
+                </div>
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <select
+                  :value="u.role"
+                  class="select !h-7 !w-auto !py-0 !text-[11px]"
+                  :disabled="updatingUserId === u.id"
+                  @change="changeSubUserRole(u, ($event.target as HTMLSelectElement).value as UserRole)"
+                >
+                  <option value="operator">运营员</option>
+                  <option value="support">仅客服回复</option>
+                  <option value="admin">超级管理员</option>
+                </select>
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  :disabled="updatingUserId === u.id"
+                  @click="toggleSubUserEnabled(u)"
+                >
+                  {{ u.enabled ? '禁用' : '启用' }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  @click="
+                    () => {
+                      resetPassTargetId = resetPassTargetId === u.id ? null : u.id
+                      resetPassValue = ''
+                    }
+                  "
+                >
+                  改密
+                </button>
+                <button type="button" class="btn btn-danger btn-xs" @click="removeSubUser(u)">
+                  <Trash2 class="h-3 w-3" />
+                </button>
+              </div>
+            </div>
+            <div v-if="resetPassTargetId === u.id" class="mt-2 flex items-center gap-1.5">
+              <input
+                v-model="resetPassValue"
+                type="password"
+                class="input !h-7 !bg-[var(--surface)] text-xs"
+                placeholder="输入新密码（至少 6 位）"
+              />
+              <button
+                type="button"
+                class="btn btn-primary btn-xs shrink-0"
+                :disabled="updatingUserId === u.id"
+                @click="submitResetSubUserPassword(u)"
+              >
+                保存
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card space-y-3.5 p-5">
+        <div class="flex items-start gap-2.5">
+          <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
+            <BellOff class="h-4 w-4" />
+          </div>
+          <div>
+            <h3 class="text-[14.5px] font-semibold text-slate-900">静音归档 · 不归档白名单</h3>
+            <p class="mt-0.5 text-xs text-slate-500">
+              执行“全部静音并归档”时，下列群组/频道仍会被静音，但保留在主对话列表中（每行一个）。
+            </p>
+          </div>
+        </div>
+        <textarea
+          v-model="exclText"
+          rows="4"
+          class="textarea mono text-xs"
+          placeholder="@group_username&#10;https://t.me/+invite_hash"
+        ></textarea>
+      </div>
+
+      <!-- MySQL / MariaDB Database Support -->
+      <div class="card min-w-0 space-y-3.5 overflow-hidden p-5">
+        <div class="flex items-start justify-between gap-2">
+          <div class="flex min-w-0 flex-1 items-start gap-2.5">
+            <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
+              <Database class="h-4 w-4" />
+            </div>
+            <div class="min-w-0 flex-1">
+              <h3 class="text-[14.5px] font-semibold text-slate-900">MySQL / MariaDB 数据库支持</h3>
+              <p class="mt-0.5 truncate text-xs text-slate-500" :title="store.dashboard?.db_label || 'SQLite'">
+                当前存储：{{ store.dashboard?.db_label || 'SQLite（内置）' }}
+              </p>
+            </div>
+          </div>
+          <span v-if="isMysqlBackend" class="badge badge-green shrink-0">MySQL 运行中</span>
+          <span v-else class="badge badge-slate shrink-0">SQLite 默认</span>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="segmented">
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'segmented-btn-active': mysqlInputMode === 'fields' }"
+              @click="mysqlInputMode = 'fields'"
+            >
+              分项参数
+            </button>
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'segmented-btn-active': mysqlInputMode === 'dsn' }"
+              @click="mysqlInputMode = 'dsn'"
+            >
+              完整 DSN
+            </button>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button type="button" class="btn btn-xs" title="复制 utf8mb4 建库语句" @click="copyCreateDbSql">
+              建库 SQL
+            </button>
+            <button type="button" class="btn btn-xs" @click="copyMysqlEnv">
+              <Copy class="h-3 w-3" />
+              复制 DSN
+            </button>
+            <button
+              type="button"
+              class="btn btn-primary btn-xs"
+              :disabled="testingMysql"
+              @click="runMysqlTest"
+            >
+              <Activity class="h-3 w-3" :class="{ 'animate-pulse': testingMysql }" />
+              {{ testingMysql ? '测试中…' : '测试连通性' }}
+            </button>
+          </div>
+        </div>
+
+        <div v-if="mysqlInputMode === 'fields'" class="surface-muted grid grid-cols-2 gap-2.5 p-3">
+          <div>
+            <label class="mb-1 block text-[11px] font-medium text-slate-600">主机地址</label>
+            <input v-model="mysqlHost" class="input mono text-xs" placeholder="127.0.0.1" />
+          </div>
+          <div>
+            <label class="mb-1 block text-[11px] font-medium text-slate-600">端口</label>
+            <input v-model.number="mysqlPort" type="number" min="1" max="65535" class="input tabular-nums text-xs" />
+          </div>
+          <div>
+            <label class="mb-1 block text-[11px] font-medium text-slate-600">用户名</label>
+            <input v-model="mysqlUser" class="input mono text-xs" placeholder="tgpanel" />
+          </div>
+          <div>
+            <label class="mb-1 block text-[11px] font-medium text-slate-600">密码</label>
+            <input v-model="mysqlPass" type="password" class="input text-xs" placeholder="数据库密码" />
+          </div>
+          <div class="col-span-2">
+            <label class="mb-1 block text-[11px] font-medium text-slate-600">数据库名（需预先建库）</label>
+            <input v-model="mysqlDb" class="input mono text-xs" placeholder="tg_panel" />
+          </div>
+        </div>
+        <div v-else class="surface-muted p-3">
+          <label class="mb-1 block text-[11px] font-medium text-slate-600">MySQL / MariaDB 连接地址</label>
+          <input
+            v-model="mysqlDsn"
+            class="input mono text-xs"
+            placeholder="mysql://tgpanel:password@127.0.0.1:3306/tg_panel"
+          />
+        </div>
+
+        <div
+          v-if="mysqlTestResult"
+          class="flex items-center justify-between gap-2.5 rounded-[6px] px-3 py-2 text-xs"
+          :class="
+            mysqlTestResult.ok
+              ? 'bg-[#dcf2e7] text-[#0a6b48] dark:bg-emerald-500/15 dark:text-emerald-200'
+              : 'bg-[#fae2e4] text-[#b4222f] dark:bg-rose-500/15 dark:text-rose-200'
+          "
+        >
+          <div class="flex items-center gap-2 min-w-0">
+            <CheckCircle2 v-if="mysqlTestResult.ok" class="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+            <ShieldAlert v-else class="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
+            <span class="break-all">{{ mysqlTestResult.message }}</span>
+          </div>
+          <span v-if="mysqlTestResult.latency_ms > 0" class="mono tabular-nums shrink-0 font-semibold">
+            {{ mysqlTestResult.latency_ms }} ms
+          </span>
+        </div>
+
+        <div
+          v-if="isMysqlBackend && store.dashboard?.has_local_sqlite"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-[6px] bg-[var(--accent-soft)] px-3 py-2.5 text-xs"
+        >
+          <span class="text-[var(--ink)]">检测到数据目录存在旧版 SQLite 数据，可一键无损迁移到当前 MySQL。</span>
+          <button
+            type="button"
+            class="btn btn-primary btn-xs shrink-0"
+            :disabled="migratingSqlite"
+            @click="runSqliteMigration"
+          >
+            <ArrowRightLeft class="h-3 w-3" />
+            {{ migratingSqlite ? '导入中…' : '从 SQLite 一键导入' }}
+          </button>
+        </div>
+
+        <p v-else class="text-[11.5px] leading-relaxed text-slate-500">
+          在 <code class="mono text-slate-700">.env</code> 设置
+          <code class="mono text-slate-700">DATABASE_URL=mysql://...</code>
+          重启即可自动建表并切换，或使用
+          <code class="mono text-slate-700">docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d</code>
+          一键启动内置 MySQL 8.4。
+        </p>
+      </div>
+
+      <!-- Storage Cache Maintenance & Full Database Backup -->
+      <div class="card min-w-0 space-y-3.5 p-5">
+        <div class="flex flex-wrap items-start justify-between gap-2">
+          <div class="flex min-w-0 flex-1 items-start gap-2.5">
+            <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
+              <HardDrive class="h-4 w-4" />
+            </div>
+            <div class="min-w-0 flex-1">
+              <h3 class="text-[14.5px] font-semibold text-slate-900">磁盘缓存维护与整库备份</h3>
+              <p class="mt-0.5 text-xs text-slate-500">
+                支持下载 {{ isMysqlBackend ? 'MySQL 全量快照' : 'SQLite 数据库' }}备份，或上传备份 ZIP 跨库恢复设置、模板、计划与防重账本。
+              </p>
+            </div>
+          </div>
+          <div class="flex shrink-0 items-center gap-1.5">
+            <input
+              ref="restoreInputRef"
+              type="file"
+              accept=".zip"
+              class="hidden"
+              @change="onRestoreFileSelected"
+            />
+            <button
+              class="btn btn-xs"
+              :disabled="restoringBackup"
+              title="上传本系统导出的 SQLite 或 MySQL 备份 ZIP 进行一键恢复"
+              @click="triggerRestoreUpload"
+            >
+              <Upload class="h-3 w-3" />
+              {{ restoringBackup ? '恢复中…' : '上传恢复' }}
+            </button>
+            <button class="btn btn-primary btn-xs" @click="downloadBackup">
+              <Download class="h-3 w-3" />
+              下载备份
+            </button>
+          </div>
+        </div>
+
+        <div v-if="storageStats" class="surface-muted grid grid-cols-3 gap-2 p-3 text-center text-xs">
+          <div>
+            <div class="text-[11px] text-slate-500">媒体缓存</div>
+            <div class="tabular-nums mt-0.5 font-semibold text-slate-900">
+              {{ formatBytes(storageStats.media_cache_bytes) }}
+            </div>
+            <div class="tabular-nums text-[10.5px] text-slate-400">{{ storageStats.media_cache_files }} 文件</div>
+          </div>
+          <div>
+            <div class="text-[11px] text-slate-500">上传资源</div>
+            <div class="tabular-nums mt-0.5 font-semibold text-slate-900">
+              {{ formatBytes(storageStats.uploads_bytes) }}
+            </div>
+            <div class="tabular-nums text-[10.5px] text-slate-400">{{ storageStats.uploads_files }} 文件</div>
+          </div>
+          <div>
+            <div class="text-[11px] text-slate-500">数据库与日志</div>
+            <div class="tabular-nums mt-0.5 font-semibold text-slate-900">
+              {{ formatBytes(storageStats.db_bytes) }}
+            </div>
+            <div class="tabular-nums text-[10.5px] text-slate-400">
+              {{ isMysqlBackend ? 'MySQL InnoDB' : 'SQLite + JSONL' }}
+            </div>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-600">缓存上限（MB）</label>
+            <input v-model.number="draft.media_cache_max_mb" type="number" min="20" max="20480" class="input tabular-nums" />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-600">自动保留天数</label>
+            <input v-model.number="draft.media_cache_max_days" type="number" min="1" max="365" class="input tabular-nums" />
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-end gap-2">
+          <button class="btn btn-xs" :disabled="cleaningCache" @click="runCleanStorage(false)">
+            按策略清理过期缓存
+          </button>
+          <button class="btn btn-danger btn-xs" :disabled="cleaningCache" @click="runCleanStorage(true)">
+            <Trash2 class="h-3 w-3" />
+            清空全部媒体缓存
+          </button>
+        </div>
+      </div>
+
+      <div class="card space-y-3 p-5">
+        <div class="flex items-center gap-2">
+          <Server class="h-4 w-4 text-slate-400" />
+          <h3 class="text-[14.5px] font-semibold text-slate-900">服务端运行信息</h3>
+        </div>
+        <div class="surface-muted divide-y divide-[var(--line-subtle)] px-3.5 text-xs">
+          <div class="flex items-center justify-between py-2.5">
+            <span class="text-slate-500">服务引擎版本</span>
+            <span class="font-medium text-slate-800">v{{ store.dashboard?.version || '0.5.0' }} · Rust / Axum</span>
+          </div>
+          <div class="flex items-center justify-between gap-4 py-2.5">
+            <span class="shrink-0 text-slate-500">存储引擎</span>
+            <code
+              class="mono truncate rounded bg-[var(--surface)] px-1.5 py-0.5 text-[11px] text-[var(--ink)]"
+              :title="store.dashboard?.db_label || 'SQLite'"
+            >
+              {{ store.dashboard?.db_label || 'SQLite' }}
+            </code>
+          </div>
+          <div class="flex items-center justify-between gap-4 py-2.5">
+            <span class="shrink-0 text-slate-500">数据持久化目录</span>
+            <code class="mono truncate rounded bg-[var(--surface)] px-1.5 py-0.5 text-[11px] text-[var(--ink)]">
+              {{ store.dashboard?.data_dir || '/data' }}
+            </code>
+          </div>
+          <div class="flex items-center justify-between py-2.5">
+            <span class="text-slate-500">当前管理账号</span>
+            <span class="font-medium text-slate-800">{{ store.username }}</span>
+          </div>
+        </div>
+        <p class="text-[11.5px] leading-relaxed text-slate-400">
+          运行任务期间请勿使用其他程序同时操作相同的
+          <code class="mono text-slate-500">.session</code>
+          文件，以免触发 Telegram <code class="mono text-slate-500">AUTH_KEY_DUPLICATED</code> 强制掉线。
+        </p>
+      </div>
+    </div>
+  </div>
+</template>
