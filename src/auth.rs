@@ -669,6 +669,7 @@ pub fn role_allows_route(role: &str, method: &str, raw_path: &str) -> bool {
         || path == "/accounts/batch-security"
         || path.starts_with("/system/backup")
         || path.starts_with("/system/mysql")
+        || path.starts_with("/system/metrics")
         || path.starts_with("/system/storage/clean")
         || (path == "/logs" && method == "DELETE")
         || path == "/notifications/test"

@@ -5216,3 +5216,157 @@ fn test_round22_ai_summary_parser_and_rbac() {
     assert!(role_allows_route("operator", "POST", "/api/inbox/summarize"));
     assert!(role_allows_route("support", "POST", "/api/inbox/summarize"));
 }
+
+#[test]
+fn test_round23_scoped_rbac_next_run_and_metrics() {
+    use std::collections::HashSet;
+    use chrono::NaiveDateTime;
+    use crate::api::system::logs_backup::{SystemMetricsSnapshot, format_prometheus_metrics};
+    use crate::api::system::{extract_task_account_ids, task_allowed_for_principal};
+    use crate::auth::{AuthPrincipal, role_allows_route};
+    use crate::models::{ScheduledJob, TaskKind, TaskRecord};
+    use crate::scheduler::compute_next_run_at;
+
+    // 1. 从不同任务形态的 config JSON 中准确提取全部引用的 Telegram 账号 ID
+    let cfg_broadcast = serde_json::json!({
+        "targets": [
+            { "account_id": "acc_a", "group_id": 1001 },
+            { "account_id": "acc_b", "group_id": 1002 },
+            { "account_id": "acc_a", "group_id": 1003 }
+        ]
+    });
+    assert_eq!(
+        extract_task_account_ids(&cfg_broadcast),
+        vec!["acc_a".to_string(), "acc_b".to_string()]
+    );
+
+    let cfg_relay = serde_json::json!({
+        "source_account_id": "acc_src",
+        "publisher_account_id": "acc_pub"
+    });
+    assert_eq!(
+        extract_task_account_ids(&cfg_relay),
+        vec!["acc_src".to_string(), "acc_pub".to_string()]
+    );
+
+    // 2. 标签隔离模式下的任务越权拦截：单队任务放行、跨队/全局无账号任务拦截
+    let scoped_op = AuthPrincipal {
+        username: "op_team_a".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["TeamA".into()],
+    };
+    let allowed_set: HashSet<String> = HashSet::from(["acc_a".into()]);
+    let mk_task = |kind: TaskKind, config: serde_json::Value| TaskRecord {
+        id: "t1".into(),
+        name: "test".into(),
+        kind,
+        status: "已完成".into(),
+        total: 1,
+        processed: 1,
+        hold_until: 0.0,
+        succeeded: 1,
+        failed: 0,
+        skipped: 0,
+        summary: String::new(),
+        countdown: String::new(),
+        config,
+        stats: serde_json::json!({}),
+        created_at: "2026-12-20 00:00:00".into(),
+        updated_at: "2026-12-20 00:00:00".into(),
+    };
+    assert!(task_allowed_for_principal(
+        &mk_task(TaskKind::LoginCheck, serde_json::json!({ "account_ids": ["acc_a"] })),
+        &scoped_op,
+        &allowed_set,
+    ));
+    assert!(!task_allowed_for_principal(
+        &mk_task(TaskKind::Broadcast, cfg_broadcast),
+        &scoped_op,
+        &allowed_set,
+    ));
+    assert!(!task_allowed_for_principal(
+        &mk_task(TaskKind::ProxyCheck, serde_json::json!({})),
+        &scoped_op,
+        &allowed_set,
+    ));
+
+    // 3. compute_next_run_at：覆盖禁用、单次待执行/已完成、每日抖动、当日已跑滚动次日、星期过滤
+    let now = NaiveDateTime::parse_from_str("2026-12-21 10:00:00", "%Y-%m-%d %H:%M:%S").unwrap(); // 周一
+    let base_job = ScheduledJob {
+        id: "sched-r23".into(),
+        name: "测试计划".into(),
+        job_type: "login_check".into(),
+        schedule_kind: "once".into(),
+        run_at: "2026-12-21 15:30".into(),
+        daily_time: String::new(),
+        enabled: true,
+        payload: serde_json::json!({}),
+        last_run_at: String::new(),
+        last_status: String::new(),
+        created_at: "2026-12-20 00:00:00".into(),
+        updated_at: "2026-12-20 00:00:00".into(),
+    };
+    assert_eq!(
+        compute_next_run_at(&base_job, now).as_deref(),
+        Some("2026-12-21 15:30")
+    );
+    let mut once_done = base_job.clone();
+    once_done.last_run_at = "2026-12-21 15:30:02".into();
+    assert_eq!(compute_next_run_at(&once_done, now), None);
+
+    let mut disabled = base_job.clone();
+    disabled.enabled = false;
+    assert_eq!(compute_next_run_at(&disabled, now), None);
+
+    let daily_ran_today = ScheduledJob {
+        schedule_kind: "daily".into(),
+        daily_time: "09:00".into(),
+        last_run_at: "2026-12-21 09:00:05".into(),
+        payload: serde_json::json!({ "weekdays": [1, 3], "jitter_minutes": 0 }), // 周一、周三
+        ..base_job.clone()
+    };
+    // 周一已执行，下一次应自动滚动至周三（2026-12-23）
+    assert_eq!(
+        compute_next_run_at(&daily_ran_today, now).as_deref(),
+        Some("2026-12-23 09:00")
+    );
+
+    // 4. /api/system/metrics 仅限 admin 访问 + Prometheus 文本格式输出校验
+    assert!(role_allows_route("admin", "GET", "/api/system/metrics"));
+    assert!(!role_allows_route("operator", "GET", "/api/system/metrics"));
+    assert!(!role_allows_route("support", "GET", "/api/system/metrics"));
+
+    let snap = SystemMetricsSnapshot {
+        version: "0.5.0".into(),
+        uptime_seconds: 3661,
+        db_backend: "sqlite".into(),
+        accounts_total: 12,
+        accounts_valid: 10,
+        accounts_restricted: 1,
+        accounts_invalid: 1,
+        tasks_running: 2,
+        tasks_total: 25,
+        schedules_enabled: 3,
+        pool_connections: 4,
+        pool_active_leases: 2,
+        proxies_total: 8,
+        proxies_ok: 7,
+        proxies_failed: 1,
+        leads_total: 150,
+        leads_replied: 32,
+        leads_converted: 11,
+        dedup_sent: 240,
+        dedup_pending: 5,
+        webhook_recent_ok: 18,
+        webhook_recent_failed: 1,
+    };
+    let prom = format_prometheus_metrics(&snap);
+    assert!(prom.contains("tghub_uptime_seconds 3661"));
+    assert!(prom.contains("tghub_accounts_total{state=\"valid\"} 10"));
+    assert!(prom.contains("tghub_mtproto_pool_active_leases 2"));
+    assert!(prom.contains("tghub_crm_leads_total{stage=\"converted\"} 11"));
+    assert!(prom.contains("tghub_webhook_recent_deliveries{outcome=\"failed\"} 1"));
+}

@@ -330,6 +330,14 @@ location ^~ / {
    - 容器会自动优雅停机（服务端会立即断开在线 SSE、保存任务断点并完成 SQLite WAL 刷盘）后以新镜像启动。
 3. 查看容器日志与 `/api/health` 确认升级完成。
 
+### 3. 监控采集与 Open API / Webhook 对接
+
+- **存活探针（公开接口）**：`GET /api/health` 返回服务状态、数据库引擎与运行时长，可直接接入 1Panel 监控或 Uptime Kuma。
+- **运行指标（管理员 / API Key）**：在 **「软件设置 → 开放 API Key」** 创建 `admin` 角色的长期密钥（`tghub_...`）后，可通过请求头 `X-API-Key: tghub_...` 采集：
+  - JSON 指标：`GET /api/system/metrics`（涵盖账号健康统计、运行任务数、MTProto 连接池水位、代理池健康度、CRM 线索漏斗、防重账本与近期 Webhook 投递统计）
+  - Prometheus 指标：`GET /api/system/metrics?format=prometheus`（原生 `text/plain; version=0.0.4`，可直接供 Prometheus / Grafana 抓取）
+- **出站业务事件 Webhook**：在 **「软件设置 → 出站业务事件 Webhook」** 配置接收端地址与密钥，服务端会自动附带 `X-TGHub-Signature: sha256=<HMAC>` 请求头推送 `inbound_dm`、`lead_created`、`lead_status_changed`、`task_finished`、`account_error` 等结构化 JSON 事件，并可在「投递流水」中查看最近 50 条投递记录并一键重放。
+
 ---
 
 ## 七、常见问题排查（1Panel 专属）

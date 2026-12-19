@@ -277,6 +277,7 @@ pub async fn assign_proxies_from_pool(
     if req.account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选需要分配代理的账号"));
     }
+    principal.ensure_account_ids_access(&state.storage, &req.account_ids)?;
     let pool = state.storage.list_proxy_pool()?;
     let healthy: Vec<ProxyPoolEntry> = if req.prefer_healthy {
         let ok_only: Vec<ProxyPoolEntry> = pool
@@ -406,6 +407,9 @@ pub async fn replace_failed_proxies(
     let mut details: Vec<serde_json::Value> = Vec::new();
 
     for mut acc in accounts {
+        if !principal.allows_account(&acc) {
+            continue;
+        }
         let Some(old_ep) = account_proxy_endpoint_key(&acc.connection) else {
             continue;
         };
@@ -454,5 +458,43 @@ pub async fn replace_failed_proxies(
     Ok(Json(json!({
         "replaced": replaced,
         "details": details,
+    })))
+}
+
+/// 批量清理状态为 `failed` 且当前未绑定任何账号的闲置失效代理节点（安全保护仍在使用的节点）。
+pub async fn prune_failed_proxies(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> AppResult<Json<serde_json::Value>> {
+    let pool = state.storage.list_proxy_pool()?;
+    let accounts = state.storage.list_accounts()?;
+    let bound_counts = compute_proxy_bound_counts(&accounts);
+    let mut removed = 0usize;
+    let mut skipped_bound = 0usize;
+    for p in pool {
+        if p.status != "failed" {
+            continue;
+        }
+        let bound = bound_counts.get(&p.endpoint_key()).copied().unwrap_or(0);
+        if bound > 0 {
+            skipped_bound += 1;
+            continue;
+        }
+        if state.storage.delete_proxy_pool_entry(&p.id)? {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "批量清理失效代理",
+            "成功",
+            &format!("已移除 {removed} 条未绑号失效代理（跳过仍在绑号中的 {skipped_bound} 条）"),
+            &principal.username,
+        );
+    }
+    Ok(Json(json!({
+        "removed": removed,
+        "skipped_bound": skipped_bound,
     })))
 }

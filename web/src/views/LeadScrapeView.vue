@@ -20,6 +20,7 @@ import {
   RotateCcw,
   Search,
   Send,
+  ShieldBan,
   Sparkles,
   Trash2,
   Upload,
@@ -90,6 +91,7 @@ const selectedPoolIds = ref<Set<number>>(new Set())
 const batchStatus = ref<'' | LeadCrmStatus>('')
 const batchTag = ref('')
 const batchBusy = ref(false)
+const knownPoolTags = ref<{ tag: string; count: number }[]>([])
 const editingNoteLead = ref<LeadPoolEntry | null>(null)
 const editingNoteDraft = ref('')
 const editingTagDraft = ref('')
@@ -411,6 +413,17 @@ async function loadLeadPool(silent = false) {
     poolEntries.value = res.entries
     poolTotal.value = res.total
     if (res.funnel) funnel.value = res.funnel
+    // 当未按标签筛选时更新标签分布统计，避免点击某个标签芯片后其它标签芯片消失
+    if (!poolTagFilter.value.trim()) {
+      const m = new Map<string, number>()
+      for (const e of res.entries) {
+        const t = (e.tag || '').trim()
+        if (t) m.set(t, (m.get(t) || 0) + 1)
+      }
+      knownPoolTags.value = Array.from(m.entries())
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .map(([tag, count]) => ({ tag, count }))
+    }
     const visibleSet = new Set(res.entries.map((e) => e.user_id))
     selectedPoolIds.value = new Set(
       Array.from(selectedPoolIds.value).filter((id) => visibleSet.has(id)),
@@ -502,6 +515,60 @@ async function applyBatchCrm() {
   } finally {
     batchBusy.value = false
   }
+}
+
+async function batchBlacklistSelected() {
+  const ids = Array.from(selectedPoolIds.value)
+  if (ids.length === 0) return toast('请先勾选需要拉黑的线索', 'error')
+  const ok = await askConfirm({
+    title: '批量加入全局防重黑名单',
+    message: `将选中的 ${ids.length} 位客户写入全局防重黑名单（此后私发、监控及自动追单均永久跳过），并同步将 CRM 状态标为「无效/跳过」。确认执行？`,
+    confirmText: '确认批量拉黑',
+    danger: true,
+  })
+  if (!ok) return
+  batchBusy.value = true
+  try {
+    const bl = await api.dedupAddBlacklist(ids.join('\n'))
+    const upd = await api.batchUpdateLeadPool({ user_ids: ids, status: 'ignored' })
+    if (upd.funnel) funnel.value = upd.funnel
+    selectedPoolIds.value = new Set()
+    await loadLeadPool(true)
+    toast(`已拉黑 ${bl.added} 位客户并更新 ${upd.updated} 条 CRM 状态为「无效/跳过」`, 'success')
+  } catch (err: any) {
+    toast(err.message || '批量拉黑失败', 'error')
+  } finally {
+    batchBusy.value = false
+  }
+}
+
+async function batchDeleteSelected() {
+  const ids = Array.from(selectedPoolIds.value)
+  if (ids.length === 0) return toast('请先勾选需要移除的线索', 'error')
+  const ok = await askConfirm({
+    title: '批量移除已选线索',
+    message: `确定从本地 CRM 线索池永久移除选中的 ${ids.length} 条记录？不会影响全局防重库历史记录。`,
+    confirmText: '确认移除',
+    danger: true,
+  })
+  if (!ok) return
+  batchBusy.value = true
+  try {
+    const res = await api.deleteLeadPool(ids)
+    poolTotal.value = res.total
+    selectedPoolIds.value = new Set()
+    await loadLeadPool(true)
+    toast(`已批量移除 ${res.removed} 条线索`, 'success')
+  } catch (err: any) {
+    toast(err.message || '批量移除失败', 'error')
+  } finally {
+    batchBusy.value = false
+  }
+}
+
+function clickPoolTagChip(tag: string) {
+  poolTagFilter.value = poolTagFilter.value.trim() === tag ? '' : tag
+  loadLeadPool(false)
 }
 
 async function removePoolLead(uid: number) {
@@ -1100,6 +1167,41 @@ function activityBadgeClass(label?: string): string {
             </button>
           </div>
 
+          <!-- 分组标签快捷筛选芯片栏 -->
+          <div
+            v-if="knownPoolTags.length > 0"
+            class="flex flex-wrap items-center gap-1.5 border-t border-[var(--line-subtle)] pt-2.5 text-xs"
+          >
+            <span class="mr-0.5 text-[11.5px] font-medium text-[var(--muted)]">线索标签：</span>
+            <button
+              type="button"
+              class="cursor-pointer rounded-[4px] px-2 py-0.5 text-[11.5px] font-medium transition-colors"
+              :class="
+                poolTagFilter.trim() === ''
+                  ? 'bg-[var(--ink-field)] text-[var(--ink-field-text)]'
+                  : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
+              "
+              @click="clickPoolTagChip('')"
+            >
+              全部
+            </button>
+            <button
+              v-for="item in knownPoolTags.slice(0, 14)"
+              :key="item.tag"
+              type="button"
+              class="cursor-pointer rounded-[4px] px-2 py-0.5 text-[11.5px] font-medium transition-colors"
+              :class="
+                poolTagFilter.trim() === item.tag
+                  ? 'bg-[var(--accent)] text-white'
+                  : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
+              "
+              @click="clickPoolTagChip(item.tag)"
+            >
+              #{{ item.tag }}
+              <span class="tabular-nums opacity-75">({{ item.count }})</span>
+            </button>
+          </div>
+
           <!-- 勾选批量操作栏 -->
           <div
             v-if="selectedPoolIds.size > 0"
@@ -1120,6 +1222,24 @@ function activityBadgeClass(label?: string): string {
             />
             <button class="btn btn-primary btn-xs" :disabled="batchBusy" @click="applyBatchCrm">
               {{ batchBusy ? '更新中…' : '批量应用' }}
+            </button>
+            <button
+              class="btn btn-xs"
+              :disabled="batchBusy"
+              title="将已选线索写入全局防重黑名单并标为无效/跳过"
+              @click="batchBlacklistSelected"
+            >
+              <ShieldBan class="h-3 w-3 text-amber-600" />
+              批量拉黑
+            </button>
+            <button
+              class="btn btn-danger btn-xs"
+              :disabled="batchBusy"
+              title="从本地 CRM 线索池批量移除已勾选记录"
+              @click="batchDeleteSelected"
+            >
+              <Trash2 class="h-3 w-3" />
+              批量移除
             </button>
             <button class="btn btn-ghost btn-xs ml-auto" @click="selectedPoolIds = new Set()">取消勾选</button>
           </div>

@@ -20,11 +20,11 @@ pub use kb_apikeys::{
 pub use logs_backup::{
     clean_storage, clear_logs, delete_local_backup, download_backup_zip, download_local_backup,
     export_logs, export_logs_csv, get_storage_stats, list_local_backups, list_logs,
-    restore_backup_zip, restore_local_backup, run_local_backup,
+    restore_backup_zip, restore_local_backup, run_local_backup, system_metrics,
 };
 pub use proxies::{
-    assign_proxies_from_pool, delete_proxy, import_proxies, list_proxies, replace_failed_proxies,
-    test_proxies,
+    assign_proxies_from_pool, delete_proxy, import_proxies, list_proxies, prune_failed_proxies,
+    replace_failed_proxies, test_proxies,
 };
 pub use settings_db::{
     get_settings, list_event_webhook_logs, migrate_from_sqlite_handler, replay_event_webhook_log,
@@ -74,10 +74,23 @@ pub async fn dashboard_handler(
             .into_iter()
             .filter(|a| principal_for_dash.allows_account(a))
             .collect();
-        let tasks = if is_support {
+        let allowed_account_ids: std::collections::HashSet<String> =
+            accounts.iter().map(|a| a.id.clone()).collect();
+        let tasks: Vec<TaskRecord> = if is_support {
             storage.list_tasks(Some(&[TaskKind::AutoReply]))?
         } else {
             storage.list_tasks(None)?
+        }
+        .into_iter()
+        .filter(|t| task_allowed_for_principal(t, &principal_for_dash, &allowed_account_ids))
+        .collect();
+        let scoped_running_count = if is_support || principal_for_dash.is_account_scoped() {
+            tasks
+                .iter()
+                .filter(|t| t.status == "执行中" || t.status == "正在停止")
+                .count()
+        } else {
+            running_count
         };
         let presets = if is_support {
             Vec::new()
@@ -136,7 +149,7 @@ pub async fn dashboard_handler(
             "accounts_valid": valid_accounts,
             "accounts_restricted": restricted_accounts,
             "tasks_total": tasks.len(),
-            "tasks_running": running_count,
+            "tasks_running": scoped_running_count,
             "tasks_recoverable": interrupted_tasks,
             "schedules_active": active_schedules,
             "auto_reply_rules_active": active_auto_reply_rules,
@@ -189,7 +202,15 @@ pub async fn list_tasks(
         })
     };
     let tasks = state.storage.list_tasks(filter.as_deref())?;
-    Ok(Json(tasks))
+    if !principal.is_account_scoped() {
+        return Ok(Json(tasks));
+    }
+    let allowed_ids = allowed_account_id_set(&state, &principal)?;
+    let filtered = tasks
+        .into_iter()
+        .filter(|t| task_allowed_for_principal(t, &principal, &allowed_ids))
+        .collect();
+    Ok(Json(filtered))
 }
 
 pub async fn get_task(
@@ -201,7 +222,7 @@ pub async fn get_task(
         .storage
         .get_task(&id)?
         .ok_or_else(|| AppError::not_found("任务不存在"))?;
-    ensure_task_mutation_allowed(&principal.role, task.kind)?;
+    ensure_task_record_allowed(&state, &principal, &task)?;
     Ok(Json(task))
 }
 
@@ -219,6 +240,84 @@ pub struct RenameTaskReq {
     pub name: String,
 }
 
+/// 从任意任务配置 JSON 中提取其引用的全部 Telegram 账号 ID（覆盖群发/私发/监听/养号/加群/退群/拉人/搬运/体检/资料等全部任务形态）。
+pub(crate) fn extract_task_account_ids(config: &serde_json::Value) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut push_id = |raw: &str| {
+        let s = raw.trim();
+        if !s.is_empty() && seen.insert(s.to_string()) {
+            out.push(s.to_string());
+        }
+    };
+    let Some(obj) = config.as_object() else {
+        return out;
+    };
+    for key in [
+        "account_id",
+        "source_account_id",
+        "publisher_account_id",
+        "reader_account_id",
+    ] {
+        if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+            push_id(s);
+        }
+    }
+    for key in [
+        "account_ids",
+        "sender_account_ids",
+        "listener_account_ids",
+        "publisher_account_ids",
+    ] {
+        if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    push_id(s);
+                }
+            }
+        }
+    }
+    for key in ["targets", "watch_targets"] {
+        if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.get("account_id").and_then(|v| v.as_str()) {
+                    push_id(s);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 判断给定任务是否在当前主体的角色及标签白名单权限范围内。
+pub(crate) fn task_allowed_for_principal(
+    task: &TaskRecord,
+    principal: &AuthPrincipal,
+    allowed_account_ids: &std::collections::HashSet<String>,
+) -> bool {
+    if principal.role == "support" && task.kind != TaskKind::AutoReply {
+        return false;
+    }
+    if !principal.is_account_scoped() {
+        return true;
+    }
+    let refs = extract_task_account_ids(&task.config);
+    !refs.is_empty() && refs.iter().all(|id| allowed_account_ids.contains(id))
+}
+
+fn allowed_account_id_set(
+    state: &AppState,
+    principal: &AuthPrincipal,
+) -> AppResult<std::collections::HashSet<String>> {
+    Ok(state
+        .storage
+        .list_accounts()?
+        .into_iter()
+        .filter(|a| principal.allows_account(a))
+        .map(|a| a.id)
+        .collect())
+}
+
 /// 资源级 RBAC 校验：`support`（仅客服）角色仅允许启停/改名/删除「私聊自动回复」任务，禁止改动群发/单发/养号等任务。
 pub(crate) fn ensure_task_mutation_allowed(
     role: &str,
@@ -232,15 +331,33 @@ pub(crate) fn ensure_task_mutation_allowed(
     Ok(())
 }
 
+fn ensure_task_record_allowed(
+    state: &AppState,
+    principal: &AuthPrincipal,
+    task: &TaskRecord,
+) -> AppResult<()> {
+    ensure_task_mutation_allowed(&principal.role, task.kind)?;
+    if principal.is_account_scoped() {
+        let allowed_ids = allowed_account_id_set(state, principal)?;
+        if !task_allowed_for_principal(task, principal, &allowed_ids) {
+            return Err(AppError::forbidden(format!(
+                "当前子账号仅授权访问标签 [{}] 下的任务，无权查看或操作此任务",
+                principal.allowed_tags.join(" / ")
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn ensure_task_id_allowed(state: &AppState, principal: &AuthPrincipal, id: &str) -> AppResult<()> {
-    if principal.role != "support" {
+    if principal.role != "support" && !principal.is_account_scoped() {
         return Ok(());
     }
     let task = state
         .storage
         .get_task(id)?
         .ok_or_else(|| AppError::not_found("任务不存在"))?;
-    ensure_task_mutation_allowed(&principal.role, task.kind)
+    ensure_task_record_allowed(state, principal, &task)
 }
 
 pub async fn rename_task(
@@ -300,14 +417,28 @@ pub async fn delete_task(
     Ok(Json(json!({ "ok": true })))
 }
 
-pub async fn stop_all_tasks(State(state): State<AppState>) -> AppResult<Json<serde_json::Value>> {
+pub async fn stop_all_tasks(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "账号标签隔离模式下的子账号不可执行全局批量停止，请针对有权限的单条任务操作",
+        ));
+    }
     let count = state.tasks.stop_all();
     Ok(Json(json!({ "stopping": count })))
 }
 
 pub async fn purge_finished_tasks(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "账号标签隔离模式下的子账号不可执行全局清理，请针对有权限的单条任务操作",
+        ));
+    }
     let deleted = state.tasks.purge_finished_tasks()?;
     Ok(Json(json!({ "deleted": deleted })))
 }

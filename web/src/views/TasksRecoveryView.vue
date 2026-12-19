@@ -144,6 +144,22 @@ function formatScheduleCycle(j: ScheduledJob): string {
   return `每日 ${j.daily_time}${jText}${wdText}`
 }
 
+function formatNextRunCountdown(nextRunAt?: string): string {
+  if (!nextRunAt) return ''
+  const normalized = nextRunAt.replace(' ', 'T')
+  const targetMs = Date.parse(normalized)
+  if (Number.isNaN(targetMs)) return ''
+  const diffMins = Math.round((targetMs - Date.now()) / 60000)
+  if (diffMins <= 0) return '即将触发'
+  if (diffMins < 60) return `${diffMins} 分钟后`
+  const hours = Math.floor(diffMins / 60)
+  const mins = diffMins % 60
+  if (hours < 24) return mins > 0 ? `${hours} 小时 ${mins} 分后` : `${hours} 小时后`
+  const days = Math.floor(hours / 24)
+  const remH = hours % 24
+  return remH > 0 ? `${days} 天 ${remH} 小时后` : `${days} 天后`
+}
+
 function isFinishedStatus(status: string): boolean {
   return !['执行中', '正在停止', '已中断，待继续'].includes(status)
 }
@@ -392,6 +408,18 @@ async function stopAll() {
               <td><span class="badge badge-blue">{{ jobTypeLabel(j.job_type) }}</span></td>
               <td class="mono text-xs text-slate-600">
                 <div>{{ formatScheduleCycle(j) }}</div>
+                <div
+                  v-if="j.enabled && j.next_run_at"
+                  class="mt-0.5 flex flex-wrap items-center gap-1.5 font-sans text-[11px] text-[var(--muted)]"
+                >
+                  <span class="tabular-nums">下次：{{ j.next_run_at }}</span>
+                  <span
+                    v-if="formatNextRunCountdown(j.next_run_at)"
+                    class="rounded bg-[var(--accent-soft)] px-1.5 py-0 text-[10.5px] font-medium text-[var(--accent)] tabular-nums"
+                  >
+                    {{ formatNextRunCountdown(j.next_run_at) }}
+                  </span>
+                </div>
                 <div
                   v-if="Array.isArray(j.payload?.account_tags) && j.payload.account_tags.length > 0"
                   class="mt-0.5 font-sans text-[11px] text-[var(--accent)]"

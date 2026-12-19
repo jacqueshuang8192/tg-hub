@@ -493,6 +493,70 @@ pub fn is_job_due(
     }
 }
 
+/// 推算定时计划的下一次预计本地触发时间（`YYYY-MM-DD HH:MM`），供管理界面展示与倒计时提示。
+/// 已禁用计划、已执行完毕的单次计划或时间格式非法的计划返回 `None`。
+pub fn compute_next_run_at(job: &ScheduledJob, now_dt: NaiveDateTime) -> Option<String> {
+    if !job.enabled {
+        return None;
+    }
+    match job.schedule_kind.as_str() {
+        "once" => {
+            if !job.last_run_at.trim().is_empty() {
+                return None;
+            }
+            let raw = job.run_at.trim().replace('T', " ");
+            let target = NaiveDateTime::parse_from_str(&raw, "%Y-%m-%d %H:%M")
+                .or_else(|_| NaiveDateTime::parse_from_str(&raw, "%Y-%m-%d %H:%M:%S"))
+                .ok()?;
+            Some(target.format("%Y-%m-%d %H:%M").to_string())
+        }
+        "daily" => {
+            let target_hm = job.daily_time.trim();
+            if target_hm.len() != 5 || NaiveTime::parse_from_str(target_hm, "%H:%M").is_err() {
+                return None;
+            }
+            let allowed_wds: Vec<u32> = job
+                .payload
+                .get("weekdays")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_u64())
+                        .filter(|&d| (1..=7).contains(&d))
+                        .map(|d| d as u32)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let jitter = job
+                .payload
+                .get("jitter_minutes")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                .min(180) as u32;
+            let today = now_dt.date();
+            for offset in 0..=8 {
+                let cand_date = today + ChronoDuration::days(offset);
+                if !allowed_wds.is_empty()
+                    && !allowed_wds.contains(&cand_date.weekday().number_from_monday())
+                {
+                    continue;
+                }
+                let date_str = cand_date.format("%Y-%m-%d").to_string();
+                if offset == 0 && job.last_run_at.starts_with(&date_str) {
+                    continue;
+                }
+                let eff_hm = effective_daily_trigger_hm(&job.id, target_hm, &date_str, jitter)
+                    .unwrap_or_else(|| target_hm.to_string());
+                let eff_time = NaiveTime::parse_from_str(&eff_hm, "%H:%M").ok()?;
+                let cand_dt = cand_date.and_time(eff_time);
+                return Some(cand_dt.format("%Y-%m-%d %H:%M").to_string());
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// 在任务配置 JSON 中注入来源计划标记 `_scheduled_job_id`，便于防重入并发检查。
 fn tag_scheduled_payload(mut val: serde_json::Value, job_id: &str) -> serde_json::Value {
     if let Some(obj) = val.as_object_mut() {

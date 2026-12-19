@@ -59,6 +59,7 @@ const page = ref(1)
 const pageSize = ref(10)
 const selectedIds = ref<Set<string>>(new Set())
 const exporting = ref(false)
+const batchRefreshingGroups = ref(false)
 
 /** 统计各独立代理 IP:Port 被多少账号共享（防多号共 IP 连坐风控）。 */
 function proxyEndpointKey(a: AccountRecord): string {
@@ -618,6 +619,30 @@ async function runBatchProxyTest() {
   }
 }
 
+async function runBatchRefreshGroups() {
+  if (batchRefreshingGroups.value) return
+  const ids = Array.from(selectedIds.value)
+  const targetCount = ids.length > 0 ? ids.length : store.accounts.length
+  if (targetCount === 0) return toast('当前没有可刷新群组的账号', 'info')
+  batchRefreshingGroups.value = true
+  try {
+    const res = await api.batchRefreshGroups(ids)
+    const okList = res.results.filter((r) => r.ok)
+    const failCount = res.results.length - okList.length
+    const totalGroups = okList.reduce((acc, r) => acc + (r.count || 0), 0)
+    toast(
+      `已刷新 ${res.results.length} 个账号已加群缓存：成功 ${okList.length}（共 ${totalGroups} 个群组/频道）${
+        failCount > 0 ? `，失败 ${failCount}` : ''
+      }`,
+      failCount > 0 && okList.length === 0 ? 'error' : 'success',
+    )
+  } catch (e: any) {
+    toast(e.message || '批量刷新群组缓存失败', 'error')
+  } finally {
+    batchRefreshingGroups.value = false
+  }
+}
+
 function selectFailedProxyAccounts() {
   if (!batchTestData.value) return
   const failed = batchTestData.value.results.filter((r) => !r.ok).map((r) => r.account_id)
@@ -902,6 +927,21 @@ async function runMuteArchive(saveExcl: boolean) {
           >
             <Activity class="h-3.5 w-3.5" />
             {{ selectedIds.size > 0 ? `代理测速 (${selectedIds.size})` : '全部代理测速' }}
+          </button>
+          <button
+            class="btn"
+            :disabled="store.accounts.length === 0 || batchRefreshingGroups"
+            title="并发拉取已选（或全部）账号已加入群组列表并写入本地缓存，便于群发选群与死群治理"
+            @click="runBatchRefreshGroups"
+          >
+            <FolderOpen class="h-3.5 w-3.5" :class="{ 'animate-pulse': batchRefreshingGroups }" />
+            {{
+              batchRefreshingGroups
+                ? '同步群组中…'
+                : selectedIds.size > 0
+                  ? `刷新群组 (${selectedIds.size})`
+                  : '批量刷新群组'
+            }}
           </button>
           <button class="btn" :disabled="selectedIds.size === 0" @click="openBatchRemark">
             <Pencil class="h-3.5 w-3.5" />

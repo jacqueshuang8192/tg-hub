@@ -3,7 +3,7 @@
  * 任务实时进度明细弹窗：通过 SSE 订阅逐条子项状态、支持在线改名、按状态筛选、停止/恢复/克隆及过滤导出 CSV。
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { Check, FileSpreadsheet, Pencil, Play, RefreshCw, Search, Square, X } from 'lucide-vue-next'
+import { Check, Copy, FileSpreadsheet, Pencil, Play, RefreshCw, RotateCcw, Search, Square, X } from 'lucide-vue-next'
 import { api, statusBadgeClass, taskKindName, type TaskItemRecord } from '../api/client'
 import { onTaskItemEvent, store, toast } from '../stores/app'
 import AppSelect from './AppSelect.vue'
@@ -148,6 +148,14 @@ const distinctStates = computed(() => {
 })
 
 const isRunning = computed(() => task.value && ['执行中', '正在停止'].includes(task.value.status))
+const canRetryFailed = computed(
+  () =>
+    canMutateTask.value &&
+    !isRunning.value &&
+    Boolean(task.value) &&
+    (task.value?.failed ?? 0) > 0 &&
+    !['auto_reply', 'direct_watch', 'direct_keyword', 'channel_relay'].includes(task.value!.kind),
+)
 
 async function stop() {
   if (!task.value) return
@@ -166,6 +174,28 @@ async function resume() {
     toast('任务已恢复执行（自动跳过已完成与结果未知项）', 'success')
   } catch (e: any) {
     toast(e.message, 'error')
+  }
+}
+
+async function cloneCurrent() {
+  if (!task.value) return
+  try {
+    const next = await api.cloneTask(task.value.id)
+    toast('已复刻当前任务配置并启动新任务', 'success')
+    store.detailTaskId = next.id
+  } catch (e: any) {
+    toast(e.message || '克隆任务失败', 'error')
+  }
+}
+
+async function retryFailedCurrent() {
+  if (!task.value) return
+  try {
+    const next = await api.retryFailedTask(task.value.id)
+    toast('已启动「仅重跑失败项」任务', 'success')
+    store.detailTaskId = next.id
+  } catch (e: any) {
+    toast(e.message || '重跑失败项失败', 'error')
   }
 }
 </script>
@@ -217,7 +247,25 @@ async function resume() {
             </span>
           </p>
         </div>
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            v-if="canRetryFailed"
+            class="btn btn-sm"
+            title="仅针对明确失败的目标项创建重跑任务（自动跳过已完成与结果未知项）"
+            @click="retryFailedCurrent"
+          >
+            <RotateCcw class="h-3.5 w-3.5 text-amber-600" />
+            仅重跑失败
+          </button>
+          <button
+            v-if="canMutateTask && store.role !== 'support'"
+            class="btn btn-sm"
+            title="复用当前任务全部参数启动一次新任务"
+            @click="cloneCurrent"
+          >
+            <Copy class="h-3.5 w-3.5" />
+            克隆配置
+          </button>
           <button v-if="canMutateTask && isRunning" class="btn btn-danger btn-sm" @click="stop">
             <Square class="h-3 w-3 fill-current" />
             停止任务

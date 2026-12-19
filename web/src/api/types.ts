@@ -231,6 +231,7 @@ export interface ScheduledJob {
   payload: Record<string, any>
   last_run_at: string
   last_status: string
+  next_run_at?: string
   created_at: string
   updated_at: string
 }

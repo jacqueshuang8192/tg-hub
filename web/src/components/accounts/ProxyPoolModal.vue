@@ -6,7 +6,7 @@
  * 按「最少绑号 + 最低延迟」均衡分配给已勾选账号，以及坏代理一键平滑故障迁移。
  */
 import { ref, watch } from 'vue'
-import { Activity, ArrowRightLeft, Globe, Plus, RefreshCw, Trash2, X } from 'lucide-vue-next'
+import { Activity, ArrowRightLeft, Download, Globe, Plus, RefreshCw, Trash2, X } from 'lucide-vue-next'
 import { api, type ProxyPoolItem, type ProxyType } from '../../api/client'
 import { askConfirm, toast } from '../../stores/app'
 import AppSelect from '../AppSelect.vue'
@@ -22,6 +22,7 @@ const loading = ref(false)
 const testing = ref(false)
 const importing = ref(false)
 const replacing = ref(false)
+const pruning = ref(false)
 const assigning = ref(false)
 const showImport = ref(false)
 
@@ -129,6 +130,56 @@ async function replaceFailed(deadProxyId?: string) {
   }
 }
 
+async function pruneFailed() {
+  const ok = await askConfirm({
+    title: '清理未绑号的失效代理',
+    message: '将永久删除所有状态为「已失效」且当前未绑定任何账号的代理节点（仍在绑号中的失效代理会受保护保留，建议先执行故障迁移）。确认清理？',
+    confirmText: '确认清理',
+    danger: true,
+  })
+  if (!ok) return
+  pruning.value = true
+  try {
+    const res = await api.pruneFailedProxies()
+    if (res.removed === 0) {
+      toast(
+        res.skipped_bound > 0
+          ? `未删除节点：${res.skipped_bound} 条失效代理仍绑定着账号，请先点击「坏代理一键故障迁移」`
+          : '没有可清理的闲置失效代理',
+        'info',
+      )
+    } else {
+      toast(
+        `已清理 ${res.removed} 条闲置失效代理${res.skipped_bound > 0 ? `（保留 ${res.skipped_bound} 条仍绑号节点）` : ''}`,
+        'success',
+      )
+      await loadProxies()
+    }
+  } catch (e: any) {
+    toast(e.message || '清理失败', 'error')
+  } finally {
+    pruning.value = false
+  }
+}
+
+function exportHealthyProxies() {
+  const okList = proxies.value.filter((p) => p.status === 'ok')
+  if (okList.length === 0) return toast('当前没有测速健康的代理节点可导出', 'info')
+  const lines = okList.map((p) =>
+    p.username ? `${p.proxy_type}://${p.username}@${p.addr}:${p.port}` : p.endpoint,
+  )
+  const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/plain;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `tg-healthy-proxies-${Date.now()}.txt`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+  toast(`已导出 ${okList.length} 条健康代理节点清单（密码已脱敏）`, 'success')
+}
+
 async function removeProxy(p: ProxyPoolItem) {
   try {
     await api.deleteProxy(p.id)
@@ -200,6 +251,25 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
           >
             <ArrowRightLeft class="h-3.5 w-3.5" />
             {{ replacing ? '迁移中…' : `坏代理一键故障迁移 (${summary.failed})` }}
+          </button>
+          <button
+            v-if="summary.failed > 0"
+            class="btn btn-xs"
+            :disabled="pruning"
+            title="批量删除状态为已失效且当前未绑任何账号的闲置代理"
+            @click="pruneFailed"
+          >
+            <Trash2 class="h-3.5 w-3.5 text-rose-600" />
+            {{ pruning ? '清理中…' : '清理闲置失效' }}
+          </button>
+          <button
+            v-if="summary.ok > 0"
+            class="btn btn-xs"
+            title="导出健康可用代理节点清单（TXT，密码脱敏）"
+            @click="exportHealthyProxies"
+          >
+            <Download class="h-3.5 w-3.5" />
+            导出健康节点 ({{ summary.ok }})
           </button>
         </div>
         <button class="btn btn-xs" :disabled="loading" @click="loadProxies">

@@ -284,7 +284,12 @@ pub async fn leave_dead_groups(
         .collect();
     let id_set: std::collections::HashSet<i64> = req.group_ids.iter().copied().collect();
 
-    let accounts = state.storage.list_accounts()?;
+    let accounts: Vec<crate::models::AccountRecord> = state
+        .storage
+        .list_accounts()?
+        .into_iter()
+        .filter(|a| principal.allows_account(a))
+        .collect();
     let mut seen_pairs: std::collections::HashSet<(String, i64)> = std::collections::HashSet::new();
     let mut targets: Vec<BroadcastTarget> = Vec::new();
     let mut skipped_creators = 0usize;
@@ -386,8 +391,30 @@ pub async fn leave_dead_groups(
 
 // ---------- Scheduled Jobs (Once / Daily Unattended Automation) ----------
 
-pub async fn list_schedules(State(state): State<AppState>) -> AppResult<Json<Vec<ScheduledJob>>> {
-    Ok(Json(state.storage.list_scheduled_jobs()?))
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ScheduledJobView {
+    #[serde(flatten)]
+    pub job: ScheduledJob,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<String>,
+}
+
+fn attach_next_run(job: ScheduledJob, now_dt: chrono::NaiveDateTime) -> ScheduledJobView {
+    let next_run_at = crate::scheduler::compute_next_run_at(&job, now_dt);
+    ScheduledJobView { job, next_run_at }
+}
+
+pub async fn list_schedules(
+    State(state): State<AppState>,
+) -> AppResult<Json<Vec<ScheduledJobView>>> {
+    let now_dt = chrono::Local::now().naive_local();
+    let list = state
+        .storage
+        .list_scheduled_jobs()?
+        .into_iter()
+        .map(|j| attach_next_run(j, now_dt))
+        .collect();
+    Ok(Json(list))
 }
 
 #[derive(Debug, Deserialize)]
@@ -560,7 +587,7 @@ pub async fn save_schedule(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<SaveScheduleReq>,
-) -> AppResult<Json<ScheduledJob>> {
+) -> AppResult<Json<ScheduledJobView>> {
     let name = req.name.trim();
     if name.is_empty() {
         return Err(AppError::bad_request("请填写定时任务名称"));
@@ -622,7 +649,10 @@ pub async fn save_schedule(
         &format!("{}（{} / {}）", job.name, job.job_type, job.schedule_kind),
         &principal.username,
     );
-    Ok(Json(job))
+    Ok(Json(attach_next_run(
+        job,
+        chrono::Local::now().naive_local(),
+    )))
 }
 
 #[derive(Debug, Deserialize)]
@@ -634,7 +664,7 @@ pub async fn toggle_schedule(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<ToggleScheduleReq>,
-) -> AppResult<Json<ScheduledJob>> {
+) -> AppResult<Json<ScheduledJobView>> {
     let mut job = state
         .storage
         .get_scheduled_job(&id)?
@@ -642,7 +672,10 @@ pub async fn toggle_schedule(
     job.enabled = req.enabled;
     job.updated_at = now_str();
     state.storage.upsert_scheduled_job(&job)?;
-    Ok(Json(job))
+    Ok(Json(attach_next_run(
+        job,
+        chrono::Local::now().naive_local(),
+    )))
 }
 
 pub async fn delete_schedule(

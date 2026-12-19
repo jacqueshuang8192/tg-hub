@@ -144,6 +144,17 @@ impl HistoryClientPool {
         map.get(account_id).map(Self::is_entry_busy).unwrap_or(false)
     }
 
+    /// 返回当前连接池实时水位：`(已缓存长连接数, 活跃任务租约总数)`，供监控指标接口采集。
+    pub async fn pool_stats(&self) -> (usize, usize) {
+        let map = self.inner.lock().await;
+        let cached = map.len();
+        let leases: usize = map
+            .values()
+            .map(|e| e.active_leases.load(Ordering::Acquire))
+            .sum();
+        (cached, leases)
+    }
+
     /// 获取或创建指定账号的建连互斥锁，确保同一账号同一时刻仅允许一次并发建连握手。
     fn account_connect_lock(&self, account_id: &str) -> Arc<Mutex<()>> {
         let mut locks = self.connect_locks.lock().unwrap();

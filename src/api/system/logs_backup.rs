@@ -37,16 +37,59 @@ fn to_log_filter(q: &LogsQuery) -> LogFilter {
     }
 }
 
+/// 按账号标签隔离策略过滤操作日志：仅保留属于受权账号手机号或当前操作人自身产生的日志条目。
+fn filter_logs_for_principal(
+    storage: &Storage,
+    principal: &AuthPrincipal,
+    logs: Vec<LogEntry>,
+) -> Vec<LogEntry> {
+    if !principal.is_account_scoped() {
+        return logs;
+    }
+    let allowed_phones: std::collections::HashSet<String> = storage
+        .list_accounts()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| principal.allows_account(a))
+        .map(|a| a.phone.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let me = principal.username.trim().to_ascii_lowercase();
+    logs.into_iter()
+        .filter(|entry| {
+            let p = entry.phone.trim().to_ascii_lowercase();
+            let op_match = !me.is_empty() && entry.operator.trim().to_ascii_lowercase() == me;
+            if p.is_empty() || p == "-" {
+                op_match
+            } else {
+                allowed_phones.contains(&p)
+            }
+        })
+        .collect()
+}
+
 pub async fn list_logs(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Query(q): Query<LogsQuery>,
 ) -> AppResult<Json<Vec<LogEntry>>> {
     let limit = q.limit.unwrap_or(500).min(5000);
     let filter = to_log_filter(&q);
     let storage = state.storage.clone();
-    let rows = tokio::task::spawn_blocking(move || storage.query_logs(&filter, limit))
-        .await
-        .map_err(|e| AppError::internal(format!("查询日志线程异常: {e}")))??;
+    let is_scoped = principal.is_account_scoped();
+    let fetch_limit = if is_scoped {
+        (limit.saturating_mul(4)).min(10_000)
+    } else {
+        limit
+    };
+    let rows = tokio::task::spawn_blocking(move || -> AppResult<Vec<LogEntry>> {
+        let raw = storage.query_logs(&filter, fetch_limit)?;
+        let mut filtered = filter_logs_for_principal(&storage, &principal, raw);
+        filtered.truncate(limit);
+        Ok(filtered)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("查询日志线程异常: {e}")))??;
     Ok(Json(rows))
 }
 
@@ -65,15 +108,17 @@ pub async fn clear_logs(
     Ok(Json(json!({ "ok": true })))
 }
 
-/// 导出最多 50,000 条筛选后的操作日志为 JSON（数据库查询与大体积序列化下放阻塞线程池）。
+/// 导出最多 50,000 条筛选后的操作日志为 JSON（数据库查询与大体积序列化下放阻塞线程池，并遵守标签隔离）。
 pub async fn export_logs(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Query(q): Query<LogsQuery>,
 ) -> AppResult<impl IntoResponse> {
     let filter = to_log_filter(&q);
     let storage = state.storage.clone();
     let body = tokio::task::spawn_blocking(move || -> AppResult<String> {
-        let logs = storage.query_logs(&filter, 50_000)?;
+        let raw = storage.query_logs(&filter, 50_000)?;
+        let logs = filter_logs_for_principal(&storage, &principal, raw);
         Ok(serde_json::to_string_pretty(&logs).unwrap_or_else(|_| "[]".into()))
     })
     .await
@@ -90,15 +135,17 @@ pub async fn export_logs(
     ))
 }
 
-/// 导出最多 50,000 条筛选后的操作日志为防公式注入 CSV（下放阻塞线程池）。
+/// 导出最多 50,000 条筛选后的操作日志为防公式注入 CSV（下放阻塞线程池，并遵守标签隔离）。
 pub async fn export_logs_csv(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Query(q): Query<LogsQuery>,
 ) -> AppResult<impl IntoResponse> {
     let filter = to_log_filter(&q);
     let storage = state.storage.clone();
     let csv = tokio::task::spawn_blocking(move || -> AppResult<String> {
-        let logs = storage.query_logs(&filter, 50_000)?;
+        let raw = storage.query_logs(&filter, 50_000)?;
+        let logs = filter_logs_for_principal(&storage, &principal, raw);
         Ok(format_logs_as_csv(&logs))
     })
     .await
@@ -309,7 +356,7 @@ pub async fn restore_backup_zip(
     }
 
     let msg = format!(
-        "恢复完成（{}）：全局设置 {} 项、模板 {} 条、目标组 {} 条、定时计划 {} 条、自动回复规则 {} 条、团队子账号 {} 个、防重记录 {} 条、每日配额 {} 条、线索池 {} 条、客服会话备注 {} 条、代理资产池 {} 条",
+        "恢复完成（{}）：全局设置 {} 项、模板 {} 条、目标组 {} 条、定时计划 {} 条、自动回复规则 {} 条、AI 知识库 {} 条、团队子账号 {} 个、防重记录 {} 条、每日配额 {} 条、线索池 {} 条、客服会话备注 {} 条、代理资产池 {} 条",
         if report.source_format == "json_snapshot" {
             "MySQL JSON 快照"
         } else {
@@ -320,6 +367,7 @@ pub async fn restore_backup_zip(
         report.target_presets,
         report.scheduled_jobs,
         report.auto_reply_rules,
+        report.knowledge_base,
         report.panel_users,
         report.dedup_entries,
         report.daily_quotas,
@@ -583,12 +631,13 @@ pub async fn restore_local_backup(
         }
     }
     let msg = format!(
-        "已从本地快照 {safe_name} 恢复：设置 {}、模板 {}、预设 {}、定时 {}、自动回复 {}、子账号 {}、防重 {}、配额 {}、线索池 {}、会话备注 {}、代理池 {}",
+        "已从本地快照 {safe_name} 恢复：设置 {}、模板 {}、预设 {}、定时 {}、自动回复 {}、知识库 {}、子账号 {}、防重 {}、配额 {}、线索池 {}、会话备注 {}、代理池 {}",
         report.settings,
         report.templates,
         report.target_presets,
         report.scheduled_jobs,
         report.auto_reply_rules,
+        report.knowledge_base,
         report.panel_users,
         report.dedup_entries,
         report.daily_quotas,
@@ -608,4 +657,189 @@ pub async fn restore_local_backup(
         "report": report,
         "message": msg,
     })))
+}
+
+// ---------- 运行时监控指标（JSON / Prometheus 文本格式，供 1Panel / Grafana / Uptime Kuma 采集） ----------
+
+#[derive(Debug, Deserialize)]
+pub struct MetricsQuery {
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SystemMetricsSnapshot {
+    pub version: String,
+    pub uptime_seconds: u64,
+    pub db_backend: String,
+    pub accounts_total: usize,
+    pub accounts_valid: usize,
+    pub accounts_restricted: usize,
+    pub accounts_invalid: usize,
+    pub tasks_running: usize,
+    pub tasks_total: usize,
+    pub schedules_enabled: usize,
+    pub pool_connections: usize,
+    pub pool_active_leases: usize,
+    pub proxies_total: usize,
+    pub proxies_ok: usize,
+    pub proxies_failed: usize,
+    pub leads_total: usize,
+    pub leads_replied: usize,
+    pub leads_converted: usize,
+    pub dedup_sent: usize,
+    pub dedup_pending: usize,
+    pub webhook_recent_ok: usize,
+    pub webhook_recent_failed: usize,
+}
+
+/// 将运行时监控快照格式化为标准 Prometheus / OpenMetrics 文本格式（0 第三方依赖）。
+pub(crate) fn format_prometheus_metrics(m: &SystemMetricsSnapshot) -> String {
+    format!(
+        "# HELP tghub_uptime_seconds Process uptime in seconds.\n\
+         # TYPE tghub_uptime_seconds gauge\n\
+         tghub_uptime_seconds {}\n\
+         # HELP tghub_accounts_total Total managed Telegram accounts by health state.\n\
+         # TYPE tghub_accounts_total gauge\n\
+         tghub_accounts_total{{state=\"all\"}} {}\n\
+         tghub_accounts_total{{state=\"valid\"}} {}\n\
+         tghub_accounts_total{{state=\"restricted\"}} {}\n\
+         tghub_accounts_total{{state=\"invalid\"}} {}\n\
+         # HELP tghub_tasks_running Currently active background tasks.\n\
+         # TYPE tghub_tasks_running gauge\n\
+         tghub_tasks_running {}\n\
+         tghub_tasks_total {}\n\
+         tghub_schedules_enabled {}\n\
+         # HELP tghub_mtproto_pool_connections Cached MTProto sessions and active task leases.\n\
+         # TYPE tghub_mtproto_pool_connections gauge\n\
+         tghub_mtproto_pool_connections {}\n\
+         tghub_mtproto_pool_active_leases {}\n\
+         # HELP tghub_proxies_total Proxy pool nodes by health status.\n\
+         # TYPE tghub_proxies_total gauge\n\
+         tghub_proxies_total{{status=\"all\"}} {}\n\
+         tghub_proxies_total{{status=\"ok\"}} {}\n\
+         tghub_proxies_total{{status=\"failed\"}} {}\n\
+         # HELP tghub_crm_leads_total CRM lead funnel counters.\n\
+         # TYPE tghub_crm_leads_total gauge\n\
+         tghub_crm_leads_total{{stage=\"all\"}} {}\n\
+         tghub_crm_leads_total{{stage=\"replied\"}} {}\n\
+         tghub_crm_leads_total{{stage=\"converted\"}} {}\n\
+         # HELP tghub_dedup_entries_total Global direct-message dedup ledger entries.\n\
+         # TYPE tghub_dedup_entries_total gauge\n\
+         tghub_dedup_entries_total{{state=\"sent\"}} {}\n\
+         tghub_dedup_entries_total{{state=\"pending\"}} {}\n\
+         # HELP tghub_webhook_recent_deliveries Recent outbound business webhook outcomes (last 50).\n\
+         # TYPE tghub_webhook_recent_deliveries gauge\n\
+         tghub_webhook_recent_deliveries{{outcome=\"ok\"}} {}\n\
+         tghub_webhook_recent_deliveries{{outcome=\"failed\"}} {}\n",
+        m.uptime_seconds,
+        m.accounts_total,
+        m.accounts_valid,
+        m.accounts_restricted,
+        m.accounts_invalid,
+        m.tasks_running,
+        m.tasks_total,
+        m.schedules_enabled,
+        m.pool_connections,
+        m.pool_active_leases,
+        m.proxies_total,
+        m.proxies_ok,
+        m.proxies_failed,
+        m.leads_total,
+        m.leads_replied,
+        m.leads_converted,
+        m.dedup_sent,
+        m.dedup_pending,
+        m.webhook_recent_ok,
+        m.webhook_recent_failed,
+    )
+}
+
+/// 管理员监控指标接口：默认返回 JSON，传 `?format=prometheus` 返回 Prometheus 文本格式（便于 1Panel / Grafana / Uptime Kuma 接入）。
+pub async fn system_metrics(
+    State(state): State<AppState>,
+    Query(q): Query<MetricsQuery>,
+) -> AppResult<axum::response::Response> {
+    use axum::response::IntoResponse as _;
+
+    let uptime_seconds = state.started_at.elapsed().as_secs();
+    let tasks_running = state.tasks.running_ids().len();
+    let (pool_connections, pool_active_leases) = state.history_pool.pool_stats().await;
+    let webhook_logs = crate::notify::list_webhook_deliveries();
+    let webhook_recent_ok = webhook_logs.iter().filter(|d| d.ok).count();
+    let webhook_recent_failed = webhook_logs.len().saturating_sub(webhook_recent_ok);
+    let storage = state.storage.clone();
+
+    let snap = tokio::task::spawn_blocking(move || -> AppResult<SystemMetricsSnapshot> {
+        let accounts = storage.list_accounts().unwrap_or_default();
+        let accounts_valid = accounts.iter().filter(|a| a.status == "可用").count();
+        let accounts_restricted = accounts
+            .iter()
+            .filter(|a| a.restriction_status == "双向受限" || a.restriction_status == "永久受限")
+            .count();
+        let accounts_invalid = accounts
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a.status.as_str(),
+                    "登录失效" | "连接失败" | "检测失败" | "连接超时"
+                )
+            })
+            .count();
+        let tasks_total = storage.list_tasks(None).map(|v| v.len()).unwrap_or(0);
+        let schedules_enabled = storage
+            .list_scheduled_jobs()
+            .map(|v| v.into_iter().filter(|j| j.enabled).count())
+            .unwrap_or(0);
+        let proxies = storage.list_proxy_pool().unwrap_or_default();
+        let proxies_ok = proxies.iter().filter(|p| p.status == "ok").count();
+        let proxies_failed = proxies.iter().filter(|p| p.status == "failed").count();
+        let funnel = storage.lead_funnel_stats().ok();
+        let (dedup_sent, dedup_pending) = storage.dedup_stats().unwrap_or((0, 0));
+
+        Ok(SystemMetricsSnapshot {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            uptime_seconds,
+            db_backend: if storage.is_mysql() {
+                "mysql".to_string()
+            } else {
+                "sqlite".to_string()
+            },
+            accounts_total: accounts.len(),
+            accounts_valid,
+            accounts_restricted,
+            accounts_invalid,
+            tasks_running,
+            tasks_total,
+            schedules_enabled,
+            pool_connections,
+            pool_active_leases,
+            proxies_total: proxies.len(),
+            proxies_ok,
+            proxies_failed,
+            leads_total: funnel.as_ref().map(|f| f.total).unwrap_or(0),
+            leads_replied: funnel.as_ref().map(|f| f.replied).unwrap_or(0),
+            leads_converted: funnel.as_ref().map(|f| f.converted).unwrap_or(0),
+            dedup_sent,
+            dedup_pending,
+            webhook_recent_ok,
+            webhook_recent_failed,
+        })
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("系统指标聚合线程异常: {e}")))??;
+
+    if q.format
+        .as_deref()
+        .map(|f| matches!(f.trim().to_ascii_lowercase().as_str(), "prometheus" | "prom" | "text"))
+        .unwrap_or(false)
+    {
+        let body = format_prometheus_metrics(&snap);
+        return Ok((
+            [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+            body,
+        )
+            .into_response());
+    }
+    Ok(Json(snap).into_response())
 }
