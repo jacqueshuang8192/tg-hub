@@ -9,15 +9,19 @@ import {
   Bell,
   BellOff,
   CheckCircle2,
+  Code2,
   Copy,
   Database,
   Download,
   Globe,
   HardDrive,
+  History,
   KeyRound,
   Link2,
   Plus,
   Power,
+  RefreshCw,
+  RotateCcw,
   Save,
   Send,
   Server,
@@ -40,6 +44,7 @@ import {
   type ProxyTestResult,
   type StorageUsageStats,
   type UserRole,
+  type WebhookDeliveryRecord,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import { askConfirm, refreshAll, refreshPanelUsers, store, toast } from '../stores/app'
@@ -131,6 +136,98 @@ function toggleEventWebhookType(key: string) {
   draft.value.event_webhook_events = Array.from(cur)
 }
 
+// 出站 JSON Webhook 投递流水 & 开放 API 接入文档状态
+const webhookLogs = ref<WebhookDeliveryRecord[]>([])
+const showWebhookLogs = ref(false)
+const loadingWebhookLogs = ref(false)
+const replayingWebhookId = ref('')
+const showApiDocsModal = ref(false)
+const apiDocsTab = ref<'curl' | 'webhook'>('curl')
+
+const apiBaseOrigin = computed(() =>
+  typeof window !== 'undefined' && window.location?.origin
+    ? window.location.origin
+    : 'http://127.0.0.1:8080',
+)
+
+const apiCurlGuide = computed(() => {
+  const base = apiBaseOrigin.value
+  return `# 1. 查询号池列表（受 API Key 角色与标签范围隔离约束）
+curl -s "${base}/api/accounts" \\
+  -H "X-API-Key: tghub_YOUR_API_KEY"
+
+# 2. 外部表单 / n8n 写入潜在客户至 CRM 线索池
+curl -s -X POST "${base}/api/direct/leads/import" \\
+  -H "Content-Type: application/json" \\
+  -H "X-API-Key: tghub_YOUR_API_KEY" \\
+  -d '{"text":"@alice_vip\\n@bob_trader","tag":"官网表单","note":"来自广告落地页"}'
+
+# 3. 触发 AI 企业知识库在线检索与拟稿
+curl -s -X POST "${base}/api/kb/test" \\
+  -H "Content-Type: application/json" \\
+  -H "X-API-Key: tghub_YOUR_API_KEY" \\
+  -d '{"query":"你们套餐怎么收费，支持USDT吗？","with_ai":true}'
+
+# 4. 通过 Bearer 令牌订阅 SSE 实时事件流
+curl -N "${base}/api/events" \\
+  -H "Authorization: Bearer tghub_YOUR_API_KEY"`
+})
+
+const webhookVerifyGuide = `# Node.js (Express / n8n Code Node) 校验 X-TGHub-Signature-256
+const crypto = require('crypto');
+
+function verifyTgHubSignature(rawBodyBuffer, signatureHeader, secret) {
+  const expected = 'sha256=' + crypto
+    .createHmac('sha256', secret)
+    .update(rawBodyBuffer)
+    .digest('hex');
+  return crypto.timingSafeEqual(
+    Buffer.from(expected),
+    Buffer.from(signatureHeader || '')
+  );
+}
+
+# Python (FastAPI / Flask) 校验 X-TGHub-Signature-256
+import hmac, hashlib
+
+def verify_tghub_signature(raw_body: bytes, signature_header: str, secret: str) -> bool:
+    expected = "sha256=" + hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature_header or "")`
+
+async function copyDocSnippet(text: string, label: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    toast(`已复制${label}到剪贴板`, 'success')
+  } catch {
+    toast('复制失败，请手动选中复制', 'error')
+  }
+}
+
+async function loadWebhookLogs(silent = false) {
+  loadingWebhookLogs.value = true
+  try {
+    webhookLogs.value = await api.listEventWebhookLogs()
+  } catch (e: any) {
+    if (!silent) toast(e.message || '加载 Webhook 投递流水失败', 'error')
+  } finally {
+    loadingWebhookLogs.value = false
+  }
+}
+
+async function replayWebhookLog(id: string) {
+  replayingWebhookId.value = id
+  try {
+    const res = await api.replayEventWebhookLog(id)
+    toast(res.message || '已重新投递该事件', 'success')
+    await loadWebhookLogs(true)
+  } catch (e: any) {
+    toast(e.message || '重试投递失败', 'error')
+    await loadWebhookLogs(true)
+  } finally {
+    replayingWebhookId.value = ''
+  }
+}
+
 async function sendTestEventWebhook() {
   testingEventWebhook.value = true
   try {
@@ -139,8 +236,10 @@ async function sendTestEventWebhook() {
       event_webhook_secret: draft.value.event_webhook_secret,
     })
     toast(res.message || '出站 JSON 事件 Webhook 测试成功', 'success')
+    await loadWebhookLogs(true)
   } catch (e: any) {
     toast(e.message || '事件 Webhook 测试失败', 'error')
+    await loadWebhookLogs(true)
   } finally {
     testingEventWebhook.value = false
   }
@@ -426,6 +525,7 @@ onMounted(() => {
     loadLocalBackups()
     refreshPanelUsers()
     loadApiKeys()
+    loadWebhookLogs(true)
   }
 })
 
@@ -1178,15 +1278,30 @@ async function submitPasswordChange() {
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            class="btn btn-xs"
-            :disabled="testingEventWebhook || !draft.event_webhook_url?.trim()"
-            @click="sendTestEventWebhook"
-          >
-            <Send class="h-3 w-3" />
-            {{ testingEventWebhook ? '推送中…' : '发送测试 JSON' }}
-          </button>
+          <div class="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              class="btn btn-xs"
+              @click="
+                () => {
+                  showWebhookLogs = !showWebhookLogs
+                  if (showWebhookLogs) loadWebhookLogs(true)
+                }
+              "
+            >
+              <History class="h-3 w-3" />
+              投递流水 ({{ webhookLogs.length }})
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="testingEventWebhook || !draft.event_webhook_url?.trim()"
+              @click="sendTestEventWebhook"
+            >
+              <Send class="h-3 w-3" />
+              {{ testingEventWebhook ? '推送中…' : '发送测试 JSON' }}
+            </button>
+          </div>
         </div>
         <div class="surface-muted space-y-3 p-4 text-xs">
           <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -1222,6 +1337,58 @@ async function submitPasswordChange() {
               />
               <span>{{ ev.label }}</span>
             </label>
+          </div>
+          <div v-if="showWebhookLogs" class="space-y-2 border-t border-[var(--line-subtle)] pt-3">
+            <div class="flex items-center justify-between">
+              <span class="font-semibold text-[var(--ink)]">
+                最近投递记录（最多保留 50 条，支持失败事件一键重放）
+              </span>
+              <button
+                type="button"
+                class="btn btn-xs"
+                :disabled="loadingWebhookLogs"
+                @click="loadWebhookLogs(false)"
+              >
+                <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': loadingWebhookLogs }" />
+                刷新
+              </button>
+            </div>
+            <div
+              v-if="webhookLogs.length === 0"
+              class="rounded bg-[var(--surface)] px-3 py-4 text-center text-[11.5px] text-[var(--muted)]"
+            >
+              暂无出站 JSON 事件投递记录（触发业务事件或点击「发送测试 JSON」后在此查看状态码与耗时）。
+            </div>
+            <div v-else class="max-h-56 space-y-1.5 overflow-y-auto pr-0.5">
+              <div
+                v-for="wl in webhookLogs"
+                :key="wl.id"
+                class="flex flex-wrap items-center justify-between gap-2 rounded bg-[var(--surface)] px-2.5 py-2 text-[11.5px]"
+              >
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="badge" :class="wl.ok ? 'badge-green' : 'badge-red'">
+                      {{ wl.http_status ? `HTTP ${wl.http_status}` : wl.ok ? '成功' : '网络异常' }}
+                    </span>
+                    <code class="mono font-semibold text-[var(--ink)]">{{ wl.event }}</code>
+                    <span class="tabular-nums text-[10.5px] text-[var(--muted)]">{{ wl.latency_ms }} ms</span>
+                    <span class="tabular-nums text-[10.5px] text-[var(--muted)]">{{ wl.time }}</span>
+                  </div>
+                  <div v-if="wl.error" class="mt-0.5 truncate text-[11px] text-rose-600 dark:text-rose-300" :title="wl.error">
+                    {{ wl.error }}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-xs shrink-0"
+                  :disabled="replayingWebhookId === wl.id"
+                  @click="replayWebhookLog(wl.id)"
+                >
+                  <RotateCcw class="h-3 w-3" />
+                  {{ replayingWebhookId === wl.id ? '重放中…' : '重放' }}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -1628,7 +1795,22 @@ async function submitPasswordChange() {
               </p>
             </div>
           </div>
-          <span class="badge badge-blue shrink-0 tabular-nums">{{ apiKeys.length }} 个密钥</span>
+          <div class="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              class="btn btn-xs"
+              @click="
+                () => {
+                  apiDocsTab = 'curl'
+                  showApiDocsModal = true
+                }
+              "
+            >
+              <Code2 class="h-3 w-3 text-[var(--accent)]" />
+              接入文档
+            </button>
+            <span class="badge badge-blue tabular-nums">{{ apiKeys.length }} 个密钥</span>
+          </div>
         </div>
 
         <div
@@ -2080,6 +2262,81 @@ async function submitPasswordChange() {
           <code class="mono text-slate-500">.session</code>
           文件，以免触发 Telegram <code class="mono text-slate-500">AUTH_KEY_DUPLICATED</code> 强制掉线。
         </p>
+      </div>
+    </div>
+
+    <!-- 开放 API 与 Webhook HMAC 验签接入文档弹窗 -->
+    <div
+      v-if="showApiDocsModal"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="showApiDocsModal = false"
+    >
+      <div class="modal-panel max-h-[88dvh] w-full max-w-2xl space-y-4 overflow-y-auto p-6">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 class="flex items-center gap-1.5 text-[15.5px] font-semibold text-[var(--ink)]">
+              <Code2 class="h-4.5 w-4.5 text-[var(--accent)]" />
+              TG-Hub 开放 API 与 Webhook 自动化接入指南
+            </h3>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
+              支持通过 <code>X-API-Key</code> 或 <code>Authorization: Bearer</code> 从 n8n / Zapier / Python / ERP 自动化调度全站接口。
+            </p>
+          </div>
+          <div class="segmented">
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'segmented-btn-active': apiDocsTab === 'curl' }"
+              @click="apiDocsTab = 'curl'"
+            >
+              REST API (cURL)
+            </button>
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'segmented-btn-active': apiDocsTab === 'webhook' }"
+              @click="apiDocsTab = 'webhook'"
+            >
+              Webhook HMAC 验签
+            </button>
+          </div>
+        </div>
+
+        <div v-if="apiDocsTab === 'curl'" class="space-y-2.5 text-xs">
+          <div class="flex items-center justify-between">
+            <span class="font-medium text-[var(--ink-secondary)]">常用自动化 cURL 调用示例（跨源调用已自动放行 CSRF 校验）：</span>
+            <button
+              type="button"
+              class="btn btn-primary btn-xs"
+              @click="copyDocSnippet(apiCurlGuide, 'cURL 示例')"
+            >
+              <Copy class="h-3 w-3" />
+              复制全部示例
+            </button>
+          </div>
+          <pre class="mono overflow-x-auto whitespace-pre rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3.5 text-[11.5px] leading-relaxed text-[var(--ink)]">{{ apiCurlGuide }}</pre>
+        </div>
+
+        <div v-else class="space-y-2.5 text-xs">
+          <div class="flex items-center justify-between">
+            <span class="font-medium text-[var(--ink-secondary)]">出站 JSON 事件请求头：<code>X-TGHub-Event</code> 与 <code>X-TGHub-Signature-256</code></span>
+            <button
+              type="button"
+              class="btn btn-primary btn-xs"
+              @click="copyDocSnippet(webhookVerifyGuide, 'HMAC 验签代码')"
+            >
+              <Copy class="h-3 w-3" />
+              复制验签代码
+            </button>
+          </div>
+          <pre class="mono overflow-x-auto whitespace-pre rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3.5 text-[11.5px] leading-relaxed text-[var(--ink)]">{{ webhookVerifyGuide }}</pre>
+        </div>
+
+        <div class="flex justify-end pt-1">
+          <button type="button" class="btn" @click="showApiDocsModal = false">关闭</button>
+        </div>
       </div>
     </div>
   </div>

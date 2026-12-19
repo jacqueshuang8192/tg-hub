@@ -643,6 +643,8 @@ pub(super) async fn run_auto_reply(
                                                 bytes_ref,
                                                 cached_ref,
                                                 Some(msg_id),
+                                                rule.no_webpage,
+                                                false,
                                             )
                                             .await
                                             .map(|(_, m)| m)

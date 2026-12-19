@@ -6,7 +6,7 @@
  * 顺序文本替换（如替换 @handle）、自动剥离外链水印、无痕复制转发、追加自有尾部文案以及 AI 自动洗稿。
  */
 import { computed, ref } from 'vue'
-import { FolderOpen, Play, Repeat, Sparkles, Square, Trash2 } from 'lucide-vue-next'
+import { FlaskConical, FolderOpen, Play, Repeat, Sparkles, Square, Trash2 } from 'lucide-vue-next'
 import {
   api,
   statusBadgeClass,
@@ -40,6 +40,48 @@ const appendFooter = ref('')
 const aiRewrite = ref(false)
 const aiPrompt = ref('')
 const launching = ref(false)
+
+// 在线洗稿与过滤规则试跑预览状态
+const showPreviewBox = ref(false)
+const sampleText = ref('')
+const previewBusy = ref(false)
+const previewResult = ref<{
+  passed: boolean
+  modified: boolean
+  output_text: string
+  ai_used: boolean
+  ai_error: string | null
+  reason: string
+} | null>(null)
+
+async function runRelayPreview() {
+  if (previewBusy.value) return
+  if (!sampleText.value.trim()) return toast('请先粘贴一条源频道示例消息', 'error')
+  previewBusy.value = true
+  try {
+    previewResult.value = await api.previewRelayPipeline({
+      sample_text: sampleText.value,
+      source_title: sources.value[0]?.group_title || '示例源频道',
+      include_keywords: includeKeywordsText.value
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      exclude_keywords: excludeKeywordsText.value
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      replacements: parseReplacements(),
+      strip_links: stripLinks.value,
+      append_footer: appendFooter.value.trim(),
+      ai_rewrite: aiRewrite.value,
+      ai_prompt: aiPrompt.value.trim(),
+    })
+  } catch (e: any) {
+    toast(e.message || '预览洗稿规则失败', 'error')
+  } finally {
+    previewBusy.value = false
+  }
+}
 
 const relayTasks = computed(() => store.tasks.filter((t) => t.kind === 'channel_relay'))
 
@@ -153,13 +195,19 @@ async function del(id: string) {
             <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">7×24 频道 / 群组实时搬运与 AI 洗稿</h3>
           </div>
           <p class="mt-0.5 text-xs text-[var(--muted)]">
-            持续监听源频道/源群新帖并实时分发至自有矩阵；容器重启自动断点续传，支持无痕复制、外链剥离、品牌词替换与大模型自动洗稿翻译。
+            持续监听源频道/源群新帖（支持多图相册组与跨号媒体直传）；容器重启自动断点续传，支持无痕复制、外链剥离、品牌词替换与大模型自动洗稿翻译。
           </p>
         </div>
-        <button class="btn btn-primary shrink-0" :disabled="launching" @click="startRelay">
-          <Play class="h-3.5 w-3.5" />
-          {{ launching ? '启动中…' : '启动实时搬运' }}
-        </button>
+        <div class="flex shrink-0 items-center gap-2">
+          <button type="button" class="btn" @click="showPreviewBox = !showPreviewBox">
+            <FlaskConical class="h-3.5 w-3.5 text-[var(--accent)]" />
+            {{ showPreviewBox ? '收起规则预览' : '测试过滤与洗稿' }}
+          </button>
+          <button class="btn btn-primary" :disabled="launching" @click="startRelay">
+            <Play class="h-3.5 w-3.5" />
+            {{ launching ? '启动中…' : '启动实时搬运' }}
+          </button>
+        </div>
       </div>
 
       <!-- 源与目标选择 -->
@@ -308,6 +356,56 @@ async function del(id: string) {
               placeholder="例如：将英文快讯精准翻译为简练中文财经播报，保留所有数字和币种符号"
             />
           </div>
+        </div>
+      </div>
+
+      <!-- 在线过滤与洗稿规则模拟器 -->
+      <div
+        v-if="showPreviewBox"
+        class="space-y-3 rounded-[8px] border border-[var(--accent-ring)] bg-[var(--accent-soft)]/35 p-4 text-xs"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-1.5 font-semibold text-[var(--ink)]">
+            <FlaskConical class="h-3.5 w-3.5 text-[var(--accent)]" />
+            <span>在线试跑过滤、替换与 AI 洗稿效果（不触发真实发送）</span>
+          </div>
+          <button
+            type="button"
+            class="btn btn-primary btn-xs"
+            :disabled="previewBusy || !sampleText.trim()"
+            @click="runRelayPreview"
+          >
+            <Play class="h-3 w-3" />
+            {{ previewBusy ? '试跑中…' : '运行模拟测试' }}
+          </button>
+        </div>
+        <textarea
+          v-model="sampleText"
+          rows="3"
+          class="textarea !bg-[var(--surface)] text-xs"
+          placeholder="粘贴一条源频道原始消息，例如：BTC 突破 100000 美元！更多快讯关注 @old_channel https://t.me/old_channel"
+        ></textarea>
+        <div
+          v-if="previewResult"
+          class="space-y-2 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface)] p-3"
+        >
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="badge" :class="previewResult.passed ? 'badge-green' : 'badge-amber'">
+              {{ previewResult.passed ? '允许搬运' : '已拦截跳过' }}
+            </span>
+            <span v-if="previewResult.ai_used" class="badge badge-blue">已应用 AI 洗稿</span>
+            <span class="text-[11.5px] text-[var(--muted)]">{{ previewResult.reason }}</span>
+          </div>
+          <div
+            v-if="previewResult.ai_error"
+            class="rounded bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-800 dark:bg-amber-500/15 dark:text-amber-200"
+          >
+            AI 洗稿未生效（已自动降级为规则洗稿输出）：{{ previewResult.ai_error }}
+          </div>
+          <pre
+            v-if="previewResult.passed"
+            class="max-h-48 overflow-y-auto whitespace-pre-wrap rounded bg-[var(--surface-alt)] p-2.5 text-xs text-[var(--ink)]"
+          >{{ previewResult.output_text }}</pre>
         </div>
       </div>
     </div>

@@ -79,25 +79,52 @@ fn extract_sent_msg_id_from_updates(updates: &tl::enums::Updates) -> Option<i32>
     }
 }
 
-/// Forward a single message, optionally dropping original attribution (`drop_author`)
-/// and/or posting into a specific forum topic (`top_msg_id`), returning the newly sent `msg_id` if known.
+/// Forward a single message, optionally dropping original attribution (`drop_author`),
+/// sending silently (`silent`), and/or posting into a specific forum topic (`top_msg_id`),
+/// returning the newly sent `msg_id` if known.
 pub async fn forward_message_with_options(
     client: &Client,
     target_peer: PeerRef,
     src: &ResolvedForward,
     drop_author: bool,
     top_msg_id: Option<i32>,
+    silent: bool,
 ) -> Result<Option<i32>, InvocationError> {
-    if !drop_author && top_msg_id.is_none() {
+    forward_messages_batch_with_options(
+        client,
+        target_peer,
+        src.source_peer,
+        &[src.msg_id],
+        drop_author,
+        top_msg_id,
+        silent,
+    )
+    .await
+}
+
+/// 批量原生转发同一源频道的一条或多条消息（支持相册组 `grouped_id` 合并转发、无痕去来源、话题 ID 与静默发送）。
+pub async fn forward_messages_batch_with_options(
+    client: &Client,
+    target_peer: PeerRef,
+    source_peer: PeerRef,
+    msg_ids: &[i32],
+    drop_author: bool,
+    top_msg_id: Option<i32>,
+    silent: bool,
+) -> Result<Option<i32>, InvocationError> {
+    if msg_ids.is_empty() {
+        return Ok(None);
+    }
+    if !drop_author && top_msg_id.is_none() && !silent {
         let msgs = client
-            .forward_messages(target_peer, &[src.msg_id], src.source_peer)
+            .forward_messages(target_peer, msg_ids, source_peer)
             .await?;
         let sent_id = msgs.into_iter().flatten().next().map(|m| m.id());
         return Ok(sent_id);
     }
-    let rand_id: i64 = rand::rng().random();
+    let random_id: Vec<i64> = (0..msg_ids.len()).map(|_| rand::rng().random()).collect();
     let req = tl::functions::messages::ForwardMessages {
-        silent: false,
+        silent,
         background: false,
         with_my_score: false,
         drop_author,
@@ -105,9 +132,9 @@ pub async fn forward_message_with_options(
         noforwards: false,
         allow_paid_floodskip: false,
         from_ephemeral: false,
-        from_peer: src.source_peer.into(),
-        id: vec![src.msg_id],
-        random_id: vec![rand_id],
+        from_peer: source_peer.into(),
+        id: msg_ids.to_vec(),
+        random_id,
         to_peer: target_peer.into(),
         top_msg_id,
         reply_to: None,
@@ -288,9 +315,15 @@ pub async fn send_photo_with_cache(
     bytes: &[u8],
     cached: Option<&Media>,
     reply_to_id: Option<i32>,
+    no_webpage: bool,
+    silent: bool,
 ) -> Result<(i32, Option<Media>), InvocationError> {
     if let Some(media) = cached {
-        let mut msg_req = build_formatted_message(rendered_text, parse_mode).copy_media(media);
+        let mut msg_req = apply_message_options(
+            build_formatted_message(rendered_text, parse_mode).copy_media(media),
+            no_webpage,
+            silent,
+        );
         if reply_to_id.is_some() {
             msg_req = msg_req.reply_to(reply_to_id);
         }
@@ -311,7 +344,11 @@ pub async fn send_photo_with_cache(
         .upload_stream(&mut cursor, bytes.len(), fname.to_string())
         .await
         .map_err(InvocationError::Io)?;
-    let mut msg_req = build_formatted_message(rendered_text, parse_mode).photo(uploaded);
+    let mut msg_req = apply_message_options(
+        build_formatted_message(rendered_text, parse_mode).photo(uploaded),
+        no_webpage,
+        silent,
+    );
     if reply_to_id.is_some() {
         msg_req = msg_req.reply_to(reply_to_id);
     }
@@ -476,6 +513,8 @@ where
                         bytes,
                         cached_media.as_ref(),
                         topic_id,
+                        no_webpage,
+                        silent,
                     )
                     .await
                     .map(|(mid, med)| (Some(mid), med))
@@ -502,9 +541,16 @@ where
                     let Some(src) = forward_src else {
                         return Err(InvocationError::Dropped("转发源消息尚未解析"));
                     };
-                    forward_message_with_options(client, target_peer, src, drop_author, topic_id)
-                        .await
-                        .map(|mid| (mid, None))
+                    forward_message_with_options(
+                        client,
+                        target_peer,
+                        src,
+                        drop_author,
+                        topic_id,
+                        silent,
+                    )
+                    .await
+                    .map(|mid| (mid, None))
                 }
                 _ => Err(InvocationError::Dropped("unsupported content mode")),
             }

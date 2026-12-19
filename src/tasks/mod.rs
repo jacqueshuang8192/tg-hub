@@ -562,7 +562,10 @@ impl TaskManager {
         // 常驻流式监听类任务并非固定有限队列，不支持「仅重跑失败项」，引导用户使用「恢复」
         if matches!(
             task.kind,
-            TaskKind::AutoReply | TaskKind::DirectWatch | TaskKind::DirectKeyword
+            TaskKind::AutoReply
+                | TaskKind::DirectWatch
+                | TaskKind::DirectKeyword
+                | TaskKind::ChannelRelay
         ) {
             return Err(AppError::bad_request(
                 "实时监听类任务请直接使用「恢复」继续监听，无需「仅重跑失败项」",

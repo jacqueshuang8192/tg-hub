@@ -50,6 +50,7 @@ import type {
   TwoFaStatus,
   UnifiedInboxItem,
   UserRole,
+  WebhookDeliveryRecord,
 } from './types'
 
 export * from './formatters'
@@ -199,6 +200,12 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  listEventWebhookLogs: () => request<WebhookDeliveryRecord[]>('/api/notifications/event-webhook-logs'),
+  replayEventWebhookLog: (id: string) =>
+    request<{ ok: boolean; message: string }>(
+      `/api/notifications/event-webhook-logs/${encodeURIComponent(id)}/replay`,
+      { method: 'POST' },
+    ),
   // AI Knowledge Base (FAQ)
   listKb: () => request<KnowledgeBaseEntry[]>('/api/kb'),
   saveKb: (payload: {
@@ -1005,6 +1012,38 @@ export const api = {
     active_end?: string | null
   }) =>
     request<TaskRecord>('/api/relay/tasks', { method: 'POST', body: JSON.stringify(payload) }),
+  previewRelayPipeline: (payload: {
+    sample_text: string
+    source_title?: string
+    include_keywords?: string[]
+    exclude_keywords?: string[]
+    replacements?: TextReplacementRule[]
+    strip_links?: boolean
+    append_footer?: string
+    ai_rewrite?: boolean
+    ai_prompt?: string
+  }) =>
+    request<{
+      passed: boolean
+      modified: boolean
+      output_text: string
+      ai_used: boolean
+      ai_error: string | null
+      reason: string
+    }>('/api/relay/preview', { method: 'POST', body: JSON.stringify(payload) }),
+  testSendBroadcast: (payload: {
+    account_id: string
+    content: BroadcastContent
+    sample_group_title?: string
+    sample_name?: string
+    sample_username?: string
+  }) =>
+    request<{
+      ok: boolean
+      account_label: string
+      rendered_preview: string
+      message: string
+    }>('/api/broadcast/test-send', { method: 'POST', body: JSON.stringify(payload) }),
   createBroadcastTask: (payload: {
     name?: string
     targets: BroadcastTarget[]

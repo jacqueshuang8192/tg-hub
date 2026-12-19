@@ -8,6 +8,7 @@ import {
   Copy,
   Database,
   Download,
+  Eye,
   FileUp,
   FolderOpen,
   ImagePlus,
@@ -153,6 +154,56 @@ const simulateTyping = ref<boolean>(
 // 防连点提交锁，避免连续点击创建重复私信/监听任务
 const submitting = ref(false)
 const aiGeneratingVariants = ref(false)
+
+// 收藏夹试投预览弹窗状态
+const showTestSend = ref(false)
+const testSendAccountId = ref('')
+const testSending = ref(false)
+const healthyAccounts = computed(() => store.accounts.filter((a) => a.status !== '登录失效'))
+
+function openTestSendModal() {
+  if (!testSendAccountId.value || !healthyAccounts.value.some((a) => a.id === testSendAccountId.value)) {
+    testSendAccountId.value =
+      senderPoolIds.value[0] ||
+      (props.mode === 'list' ? listReaderAccountId.value : pickedGroups.value[0]?.account_id) ||
+      healthyAccounts.value[0]?.id ||
+      ''
+  }
+  showTestSend.value = true
+}
+
+async function submitTestSend() {
+  if (testSending.value) return
+  if (!testSendAccountId.value) return toast('请先选择用于接收预览的账号', 'error')
+  testSending.value = true
+  try {
+    const res = await api.testSendBroadcast({
+      account_id: testSendAccountId.value,
+      content: {
+        kind: contentMode.value,
+        text: text.value,
+        image_path: contentMode.value === 'photo' ? uploadedImages.value[0]?.path || null : null,
+        image_paths: contentMode.value === 'photo' ? uploadedImages.value.map((x) => x.path) : [],
+        file_path: contentMode.value === 'document' ? uploadedMedia.value?.path || null : null,
+        file_name: contentMode.value === 'document' ? uploadedMedia.value?.filename || '' : '',
+        link: link.value.trim(),
+        parse_mode: parseMode.value,
+        drop_author: dropAuthor.value,
+        no_webpage: noWebpage.value,
+        silent: silent.value,
+      },
+      sample_group_title: pickedGroups.value[0]?.group_title || '示例群组',
+      sample_name: '测试客户',
+      sample_username: 'demo_client',
+    })
+    showTestSend.value = false
+    toast(res.message || '预览消息已发往收藏夹', 'success')
+  } catch (e: any) {
+    toast(e.message || '收藏夹预览发送失败', 'error')
+  } finally {
+    testSending.value = false
+  }
+}
 
 async function generateAiAltVariants() {
   if (aiGeneratingVariants.value) return
@@ -1151,10 +1202,23 @@ async function del(id: string) {
             <span>我确认本次将接收消息的人员已同意接收此次私信（单号遇限流自动切换号池或冷却，绝不重复重发）</span>
           </label>
         </div>
-        <button class="btn btn-primary shrink-0" :disabled="submitting" @click="submit">
-          <Send class="h-3.5 w-3.5" />
-          {{ submitting ? '创建中…' : captureOnly ? '创建仅采集监控任务' : modeMeta.button }}
-        </button>
+        <div class="flex shrink-0 flex-wrap items-center gap-2">
+          <button
+            v-if="!captureOnly"
+            type="button"
+            class="btn"
+            :disabled="healthyAccounts.length === 0"
+            title="发 1 条完整渲染效果到自己账号的「收藏夹」，先核对私信排版与附件再批量发送"
+            @click="openTestSendModal"
+          >
+            <Eye class="h-3.5 w-3.5 text-[var(--accent)]" />
+            收藏夹预览
+          </button>
+          <button class="btn btn-primary" :disabled="submitting" @click="submit">
+            <Send class="h-3.5 w-3.5" />
+            {{ submitting ? '创建中…' : captureOnly ? '创建仅采集监控任务' : modeMeta.button }}
+          </button>
+        </div>
       </div>
     </div>
 
@@ -1319,6 +1383,35 @@ async function del(id: string) {
               </tr>
             </tbody>
           </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- 收藏夹试投预览弹窗 -->
+    <div v-if="showTestSend" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="showTestSend = false">
+      <div class="modal-panel w-full max-w-md space-y-3.5 p-6">
+        <div class="flex items-center gap-2">
+          <Eye class="h-4.5 w-4.5 text-[var(--accent)]" />
+          <h3 class="text-[15px] font-semibold text-[var(--ink)]">发往收藏夹（Saved Messages）预览</h3>
+        </div>
+        <p class="text-xs text-[var(--muted)]">
+          将当前私信内容（含变量渲染、配图、视频/PDF 附件或频道转发）试投 1 条至所选账号自己的收藏夹，零客户打扰。
+        </p>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">选择预览接收账号</label>
+          <AppSelect
+            v-model="testSendAccountId"
+            :options="healthyAccounts.map((a) => ({ value: a.id, label: `${accountLabel(a)} (${a.status})` }))"
+            placeholder="请选择健康账号…"
+            empty-text="暂无可用账号"
+          />
+        </div>
+        <div class="flex justify-end gap-2 pt-1">
+          <button class="btn" @click="showTestSend = false">取消</button>
+          <button class="btn btn-primary" :disabled="testSending || !testSendAccountId" @click="submitTestSend">
+            <Send class="h-3.5 w-3.5" />
+            {{ testSending ? '试投中…' : '立即发往收藏夹' }}
+          </button>
         </div>
       </div>
     </div>

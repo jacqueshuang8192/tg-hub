@@ -273,7 +273,10 @@ pub async fn test_event_webhook_handler(
         settings.event_webhook_url = u;
     }
     if let Some(s) = req.event_webhook_secret {
-        settings.event_webhook_secret = s;
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && !trimmed.contains('*') {
+            settings.event_webhook_secret = s;
+        }
     }
     let msg = crate::notify::send_business_event_webhook(
         &settings,
@@ -284,6 +287,23 @@ pub async fn test_event_webhook_handler(
         }),
     )
     .await?;
+    Ok(Json(json!({ "ok": true, "message": msg })))
+}
+
+/// 查询最近 50 条出站 JSON 业务事件 Webhook 投递流水（含 HTTP 状态码、耗时、错误信息与原始载荷）。
+pub async fn list_event_webhook_logs() -> AppResult<Json<Vec<crate::notify::WebhookDeliveryRecord>>> {
+    Ok(Json(crate::notify::list_webhook_deliveries()))
+}
+
+/// 一键重放指定的历史出站 JSON 业务事件至当前配置的 Webhook URL。
+pub async fn replay_event_webhook_log(
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let rec = crate::notify::get_webhook_delivery(&id)
+        .ok_or_else(|| AppError::not_found("该 Webhook 投递记录不存在或已过期滚动清除"))?;
+    let settings = state.storage.get_settings()?;
+    let msg = crate::notify::send_business_event_webhook(&settings, &rec.event, rec.data).await?;
     Ok(Json(json!({ "ok": true, "message": msg })))
 }
 

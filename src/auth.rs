@@ -142,6 +142,8 @@ pub struct AuthPrincipal {
     pub is_primary_admin: bool,
     /// 签发该 JWT 时的主体令牌版本号，供长连接 SSE 心跳周期复核是否已被改密/禁用/改角色吊销
     pub token_version: i64,
+    /// 若通过开放 API Key 鉴权则记录对应密钥 ID（供 SSE 存活复核及禁止改密校验）
+    pub api_key_id: Option<String>,
     /// 子账号允许访问的 Telegram 账号分组标签白名单（`admin` 或空数组表示不限）
     pub allowed_tags: Vec<String>,
 }
@@ -564,6 +566,7 @@ pub async fn require_auth_middleware(
             role: rec.role,
             is_primary_admin: false,
             token_version: 1,
+            api_key_id: Some(rec.id),
             allowed_tags,
         });
         return next.run(req).await;
@@ -633,6 +636,7 @@ pub async fn require_auth_middleware(
         role: effective_role,
         is_primary_admin,
         token_version: claims.ver,
+        api_key_id: None,
         allowed_tags,
     });
     next.run(req).await
@@ -670,6 +674,7 @@ pub fn role_allows_route(role: &str, method: &str, raw_path: &str) -> bool {
         || path == "/notifications/test"
         || path == "/notifications/daily-digest"
         || path == "/notifications/event-webhook-test"
+        || path.starts_with("/notifications/event-webhook-logs")
         || path == "/settings/translate-test"
         || (path.starts_with("/accounts/")
             && (path.ends_with("/2fa") || path.ends_with("/devices/kick")))
@@ -933,6 +938,9 @@ pub async fn change_password_handler(
     jar: CookieJar,
     Json(payload): Json<ChangePasswordPayload>,
 ) -> AppResult<(CookieJar, Json<serde_json::Value>)> {
+    if principal.api_key_id.is_some() {
+        return Err(AppError::forbidden("开放 API Key 不支持调用改密接口"));
+    }
     let new_pw = payload.new_password.trim().to_string();
     if new_pw.chars().count() < 6 {
         return Err(AppError::bad_request("新密码长度至少 6 位"));

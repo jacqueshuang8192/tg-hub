@@ -11,7 +11,15 @@ use crate::auth::AuthPrincipal;
 use crate::error::{AppError, AppResult};
 use crate::models::{BroadcastContent, BroadcastTarget, TaskKind};
 use crate::tasks::workers::BroadcastTaskConfig;
-use crate::telegram::parser::validate_broadcast_content;
+use crate::telegram::broadcast_ops::{
+    apply_message_options, build_formatted_message, forward_message_with_options,
+    preload_content_images, resolve_forward_source, send_document_with_cache,
+    send_photo_with_cache,
+};
+use crate::telegram::group_ops::load_dialog_map;
+use crate::telegram::parser::{
+    TemplateContext, render_message_template, validate_broadcast_content,
+};
 
 /// 上传群发/私信/自动回复配图：在阻塞线程池完成格式校验、解码验证、磁盘落盘与 Base64 预览生成。
 pub async fn upload_image(
@@ -291,4 +299,178 @@ pub async fn create_task(
         &principal.username,
     );
     Ok(Json(task))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TestSendBroadcastReq {
+    pub account_id: String,
+    pub content: BroadcastContent,
+    #[serde(default)]
+    pub sample_group_title: String,
+    #[serde(default)]
+    pub sample_name: String,
+    #[serde(default)]
+    pub sample_username: String,
+}
+
+/// 群发/私信发前试投预览：将完整渲染后的文本、配图、视频/PDF 或频道转发消息单次发往所选账号的「收藏夹 (Saved Messages)」，零群组/客户打扰。
+pub async fn test_send_to_saved_messages(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<TestSendBroadcastReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc_id = req.account_id.trim();
+    if acc_id.is_empty() {
+        return Err(AppError::bad_request("请选择用于接收预览消息的账号"));
+    }
+    let acc = state
+        .storage
+        .get_account(acc_id)?
+        .ok_or_else(|| AppError::not_found("所选预览账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    validate_broadcast_content(&req.content, true)?;
+    crate::config::validate_content_upload_paths(&state.config.uploads_dir(), &req.content)?;
+
+    let settings = state.storage.get_settings()?;
+    let preloaded = preload_content_images(&state.config.uploads_dir(), &req.content).await?;
+    let lease = state.tasks.acquire_account_session(&acc, &settings).await?;
+    let client = lease.client();
+
+    let me = tokio::time::timeout(std::time::Duration::from_secs(15), client.get_me())
+        .await
+        .map_err(|_| AppError::bad_request("读取账号自身会话超时"))?
+        .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
+    let me_peer = me
+        .to_ref()
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| AppError::bad_request("无法定位该账号的收藏夹 (Saved Messages)"))?;
+
+    let sample_group = if req.sample_group_title.trim().is_empty() {
+        "测试目标群组"
+    } else {
+        req.sample_group_title.trim()
+    };
+    let sample_name = if req.sample_name.trim().is_empty() {
+        "测试客户"
+    } else {
+        req.sample_name.trim()
+    };
+    let sample_uname = if req.sample_username.trim().is_empty() {
+        "demo_user"
+    } else {
+        req.sample_username.trim().trim_start_matches('@')
+    };
+    let ctx = TemplateContext {
+        name: sample_name,
+        username: sample_uname,
+        group_title: sample_group,
+        keyword: "示例词",
+    };
+    let rendered = if req.content.kind != "forward" {
+        render_message_template(&req.content.text, &ctx)
+    } else {
+        String::new()
+    };
+    let parse_mode = req.content.parse_mode.as_str();
+
+    match req.content.kind.as_str() {
+        "text" => {
+            let input = apply_message_options(
+                build_formatted_message(&rendered, parse_mode),
+                req.content.no_webpage,
+                req.content.silent,
+            );
+            tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                client.send_message(me_peer, input),
+            )
+            .await
+            .map_err(|_| AppError::bad_request("试投预览发送超时"))?
+            .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
+        }
+        "photo" => {
+            let (fname, bytes) = preloaded
+                .first()
+                .ok_or_else(|| AppError::bad_request("请先上传至少一张配图"))?;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(45),
+                send_photo_with_cache(
+                    client,
+                    me_peer,
+                    &rendered,
+                    parse_mode,
+                    fname,
+                    bytes,
+                    None,
+                    None,
+                    req.content.no_webpage,
+                    req.content.silent,
+                ),
+            )
+            .await
+            .map_err(|_| AppError::bad_request("试投配图上传超时"))?
+            .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
+        }
+        "document" => {
+            let (fname, bytes) = preloaded
+                .first()
+                .ok_or_else(|| AppError::bad_request("请先上传视频或文档附件"))?;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                send_document_with_cache(
+                    client,
+                    me_peer,
+                    &rendered,
+                    parse_mode,
+                    fname,
+                    bytes,
+                    None,
+                    None,
+                    req.content.no_webpage,
+                    req.content.silent,
+                ),
+            )
+            .await
+            .map_err(|_| AppError::bad_request("试投附件上传超时"))?
+            .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
+        }
+        "forward" => {
+            let dummy_cancel = tokio_util::sync::CancellationToken::new();
+            let dialogs = load_dialog_map(client, &dummy_cancel)
+                .await
+                .unwrap_or_default();
+            let src = resolve_forward_source(client, &req.content.link, &dialogs).await?;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(25),
+                forward_message_with_options(
+                    client,
+                    me_peer,
+                    &src,
+                    req.content.drop_author,
+                    None,
+                    req.content.silent,
+                ),
+            )
+            .await
+            .map_err(|_| AppError::bad_request("试投转发超时"))?
+            .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
+        }
+        _ => return Err(AppError::bad_request("不支持的消息内容类型")),
+    }
+
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "收藏夹试投预览",
+        "成功",
+        &format!("已向 {} 收藏夹发送 {} 预览消息", acc.display_label(), req.content.kind),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "account_label": acc.display_label(),
+        "rendered_preview": rendered,
+        "message": format!("已将渲染预览消息发往「{}」的收藏夹 (Saved Messages)，请在 Telegram 中核验排版与附件效果", acc.display_label()),
+    })))
 }

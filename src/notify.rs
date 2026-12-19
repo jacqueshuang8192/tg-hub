@@ -1050,6 +1050,65 @@ pub async fn rewrite_relay_text_with_ai(
     Ok(out.chars().take(3800).collect())
 }
 
+/// 出站结构化 JSON 业务事件 Webhook 投递记录（保留最近 50 条供控制台联调排错与一键重放）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WebhookDeliveryRecord {
+    pub id: String,
+    pub time: String,
+    pub event: String,
+    pub url: String,
+    pub ok: bool,
+    pub http_status: Option<u16>,
+    pub latency_ms: u64,
+    pub error: String,
+    pub data: serde_json::Value,
+}
+
+const MAX_WEBHOOK_DELIVERY_LOGS: usize = 50;
+
+fn webhook_delivery_ring() -> &'static Mutex<std::collections::VecDeque<WebhookDeliveryRecord>> {
+    static RING: OnceLock<Mutex<std::collections::VecDeque<WebhookDeliveryRecord>>> = OnceLock::new();
+    RING.get_or_init(|| Mutex::new(std::collections::VecDeque::with_capacity(MAX_WEBHOOK_DELIVERY_LOGS)))
+}
+
+/// 脱敏展示 URL（去除 query 参数中可能携带的 token/key，仅保留 scheme://host[:port]/path）。
+fn redact_webhook_url_for_log(raw: &str) -> String {
+    if let Ok(mut parsed) = reqwest::Url::parse(raw.trim()) {
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let _ = parsed.set_password(None);
+        parsed.to_string()
+    } else {
+        raw.trim().chars().take(120).collect()
+    }
+}
+
+pub(crate) fn record_webhook_delivery(rec: WebhookDeliveryRecord) {
+    let mut ring = webhook_delivery_ring()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if ring.len() >= MAX_WEBHOOK_DELIVERY_LOGS {
+        ring.pop_back();
+    }
+    ring.push_front(rec);
+}
+
+/// 返回最近 50 条出站 JSON 业务事件投递流水（按时间倒序）。
+pub fn list_webhook_deliveries() -> Vec<WebhookDeliveryRecord> {
+    let ring = webhook_delivery_ring()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    ring.iter().cloned().collect()
+}
+
+/// 按 ID 查找单条出站 JSON 业务事件投递记录（用于一键重试重放）。
+pub fn get_webhook_delivery(id: &str) -> Option<WebhookDeliveryRecord> {
+    let ring = webhook_delivery_ring()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    ring.iter().find(|r| r.id == id).cloned()
+}
+
 /// 使用 HMAC-SHA256 对出站业务事件 JSON 请求体签名，返回 `sha256=<hex>`（供 n8n / 自建 ERP / CRM 验签）。
 pub fn sign_webhook_payload(secret: &str, body: &[u8]) -> String {
     use hmac::{Hmac, KeyInit, Mac};
@@ -1061,7 +1120,7 @@ pub fn sign_webhook_payload(secret: &str, body: &[u8]) -> String {
     format!("sha256={}", hex::encode(result))
 }
 
-/// 同步投递一条结构化 JSON 业务事件至 `settings.event_webhook_url`（内置 SSRF 校验与 HMAC-SHA256 签名头）。
+/// 同步投递一条结构化 JSON 业务事件至 `settings.event_webhook_url`（内置 SSRF 校验、HMAC-SHA256 签名头与投递审计流水）。
 pub async fn send_business_event_webhook(
     settings: &AppSettings,
     event: &str,
@@ -1074,6 +1133,8 @@ pub async fn send_business_event_webhook(
     validate_webhook_url(url)?;
     validate_webhook_resolved_ips(url).await?;
 
+    let started = Instant::now();
+    let safe_url = redact_webhook_url_for_log(url);
     let envelope = json!({
         "event": event,
         "source": "tg-hub",
@@ -1094,19 +1155,72 @@ pub async fn send_business_event_webhook(
         let sig = sign_webhook_payload(secret, &body_bytes);
         req = req.header("X-TGHub-Signature-256", sig);
     }
-    let resp = tokio::time::timeout(Duration::from_secs(12), req.body(body_bytes).send())
-        .await
-        .map_err(|_| AppError::bad_request("业务事件 Webhook 投递超时 (12s)"))?
-        .map_err(|e| AppError::bad_request(format!("业务事件 Webhook 投递失败: {}", e.without_url())))?;
+    let send_res = tokio::time::timeout(Duration::from_secs(12), req.body(body_bytes).send()).await;
+    let latency_ms = started.elapsed().as_millis() as u64;
+
+    let resp = match send_res {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            let msg = format!("业务事件 Webhook 投递失败: {}", e.without_url());
+            record_webhook_delivery(WebhookDeliveryRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                time: crate::storage::now_str(),
+                event: event.to_string(),
+                url: safe_url,
+                ok: false,
+                http_status: None,
+                latency_ms,
+                error: msg.clone(),
+                data,
+            });
+            return Err(AppError::bad_request(msg));
+        }
+        Err(_) => {
+            let msg = "业务事件 Webhook 投递超时 (12s)".to_string();
+            record_webhook_delivery(WebhookDeliveryRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                time: crate::storage::now_str(),
+                event: event.to_string(),
+                url: safe_url,
+                ok: false,
+                http_status: None,
+                latency_ms,
+                error: msg.clone(),
+                data,
+            });
+            return Err(AppError::bad_request(msg));
+        }
+    };
     let status = resp.status();
+    let code = status.as_u16();
     if !status.is_success() {
-        let snippet: String = resp.text().await.unwrap_or_default().chars().take(120).collect();
-        return Err(AppError::bad_request(format!(
-            "业务事件 Webhook 返回 HTTP {}: {snippet}",
-            status.as_u16()
-        )));
+        let snippet: String = resp.text().await.unwrap_or_default().chars().take(160).collect();
+        let msg = format!("业务事件 Webhook 返回 HTTP {code}: {snippet}");
+        record_webhook_delivery(WebhookDeliveryRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            time: crate::storage::now_str(),
+            event: event.to_string(),
+            url: safe_url,
+            ok: false,
+            http_status: Some(code),
+            latency_ms,
+            error: msg.clone(),
+            data,
+        });
+        return Err(AppError::bad_request(msg));
     }
-    Ok(format!("业务事件 [{event}] 已投递成功 (HTTP {})", status.as_u16()))
+    record_webhook_delivery(WebhookDeliveryRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        time: crate::storage::now_str(),
+        event: event.to_string(),
+        url: safe_url,
+        ok: true,
+        http_status: Some(code),
+        latency_ms,
+        error: String::new(),
+        data,
+    });
+    Ok(format!("业务事件 [{event}] 已投递成功 (HTTP {code} · {latency_ms}ms)"))
 }
 
 /// 非阻塞异步投递结构化 JSON 业务事件（若未配置 URL 或未订阅该事件则静默忽略）。

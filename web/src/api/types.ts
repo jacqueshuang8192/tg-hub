@@ -634,6 +634,18 @@ export interface TextReplacementRule {
   replace: string
 }
 
+export interface WebhookDeliveryRecord {
+  id: string
+  time: string
+  event: string
+  url: string
+  ok: boolean
+  http_status: number | null
+  latency_ms: number
+  error: string
+  data: Record<string, any>
+}
+
 export interface SourceRoiRow {
   source_group: string
   total: number

@@ -103,6 +103,14 @@ pub fn build_router(state: AppState) -> Router {
             "/notifications/event-webhook-test",
             post(system::test_event_webhook_handler),
         )
+        .route(
+            "/notifications/event-webhook-logs",
+            get(system::list_event_webhook_logs),
+        )
+        .route(
+            "/notifications/event-webhook-logs/{id}/replay",
+            post(system::replay_event_webhook_log),
+        )
         .route("/settings/translate-test", post(system::test_translate_handler))
         // AI Knowledge Base / FAQ
         .route("/kb", get(system::list_kb).post(system::save_kb))
@@ -232,7 +240,9 @@ pub fn build_router(state: AppState) -> Router {
         // Broadcast & 7x24 Channel Relay
         .route("/broadcast/image", post(broadcast::upload_image))
         .route("/broadcast/media", post(broadcast::upload_media))
+        .route("/broadcast/test-send", post(broadcast::test_send_to_saved_messages))
         .route("/broadcast/tasks", post(broadcast::create_task))
+        .route("/relay/preview", post(growth::preview_relay_pipeline))
         .route("/relay/tasks", post(growth::create_relay_task))
         // Direct messages, lead scraping, persistent lead pool, auto-reply & dedup ledger
         .route("/direct/tasks", post(direct::create_task))
@@ -330,9 +340,14 @@ pub fn is_csrf_request_allowed(method: &Method, headers: &HeaderMap, trust_proxy
     if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
         return true;
     }
-    // 显式 Bearer 令牌调用不依赖浏览器自动附带的 Cookie
+    // 显式 Bearer 令牌或 X-API-Key 调用不依赖浏览器自动附带的 Cookie
     if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
         if auth.trim_start().starts_with("Bearer ") {
+            return true;
+        }
+    }
+    if let Some(api_key) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+        if !api_key.trim().is_empty() {
             return true;
         }
     }
@@ -481,8 +496,15 @@ pub(crate) fn filter_sse_event_for_role(
     }
 }
 
-/// 核验 SSE 长连接对应主体的令牌版本是否仍有效（管理员改密或子账号被禁用/改角色/改密时即时断开推送流）。
+/// 核验 SSE 长连接对应主体的令牌版本或开放 API Key 是否仍有效（改密/禁用子账号或吊销 API Key 时即时断开推送流）。
 fn is_sse_principal_active(state: &AppState, principal: &AuthPrincipal) -> bool {
+    if let Some(ref kid) = principal.api_key_id {
+        return state
+            .storage
+            .list_api_keys()
+            .map(|keys| keys.iter().any(|k| k.id == *kid && k.enabled))
+            .unwrap_or(false);
+    }
     if principal.is_primary_admin {
         return state.token_version.load(Ordering::Relaxed) == principal.token_version;
     }

@@ -27,9 +27,9 @@ pub use proxies::{
     test_proxies,
 };
 pub use settings_db::{
-    get_settings, migrate_from_sqlite_handler, save_settings, send_daily_digest_handler,
-    test_event_webhook_handler, test_mysql_handler, test_notification, test_proxy_handler,
-    test_translate_handler,
+    get_settings, list_event_webhook_logs, migrate_from_sqlite_handler, replay_event_webhook_log,
+    save_settings, send_daily_digest_handler, test_event_webhook_handler, test_mysql_handler,
+    test_notification, test_proxy_handler, test_translate_handler,
 };
 pub use templates_schedules::{
     clean_dead_groups_from_presets, delete_preset, delete_schedule, delete_template,
@@ -274,15 +274,19 @@ pub async fn resume_task(
 
 pub async fn clone_task(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
 ) -> AppResult<Json<TaskRecord>> {
+    ensure_task_id_allowed(&state, &principal, &id)?;
     Ok(Json(state.tasks.clone_task(&id)?))
 }
 
 pub async fn retry_failed_task(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
 ) -> AppResult<Json<TaskRecord>> {
+    ensure_task_id_allowed(&state, &principal, &id)?;
     Ok(Json(state.tasks.retry_failed_task(&id)?))
 }
 

@@ -23,9 +23,9 @@ pub(crate) use broadcast_tasks::is_broadcast_round_fully_skipped;
 pub use growth_ops_tasks::{
     CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig, SpamAppealTaskConfig,
 };
-pub use relay_tasks::{ChannelRelayTaskConfig, TextReplacementRule};
+pub use relay_tasks::{ChannelRelayTaskConfig, TextReplacementRule, apply_relay_text_pipeline};
 #[cfg(test)]
-pub use relay_tasks::apply_relay_text_pipeline;
+pub use relay_tasks::group_relay_units;
 pub use warmup_tasks::WarmupTaskConfig;
 pub(crate) use warmup_tasks::resolve_warmup_account_ids;
 

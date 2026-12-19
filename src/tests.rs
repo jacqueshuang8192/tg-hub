@@ -4698,6 +4698,7 @@ fn test_round19_enterprise_ops_suite() {
         role: "support".into(),
         is_primary_admin: false,
         token_version: 1,
+        api_key_id: None,
         allowed_tags: loaded_u.allowed_tags,
     };
     assert!(p_scoped.is_account_scoped());
@@ -5104,4 +5105,88 @@ fn test_round20_abc_full_suite() {
 
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&tmp2);
+}
+
+#[test]
+fn test_round21_relay_v2_csrf_apikey_webhook_logs() {
+    use crate::api::is_csrf_request_allowed;
+    use crate::auth::role_allows_route;
+    use crate::notify::{
+        WebhookDeliveryRecord, get_webhook_delivery, list_webhook_deliveries,
+        record_webhook_delivery,
+    };
+    use crate::tasks::workers::group_relay_units;
+    use axum::http::{HeaderMap, HeaderValue, Method};
+
+    // 1. X-API-Key 跨源调用放行 CSRF 校验（不依赖浏览器自动附带的 Cookie）
+    let mut headers = HeaderMap::new();
+    headers.insert("origin", HeaderValue::from_static("https://n8n.example.com"));
+    headers.insert("host", HeaderValue::from_static("panel.example.com"));
+    headers.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+    assert!(!is_csrf_request_allowed(&Method::POST, &headers, false));
+    headers.insert("x-api-key", HeaderValue::from_static("tghub_testkey123"));
+    assert!(is_csrf_request_allowed(&Method::POST, &headers, false));
+
+    // 2. Webhook 投递流水接口仅限超级管理员访问
+    assert!(role_allows_route(
+        "admin",
+        "GET",
+        "/api/notifications/event-webhook-logs"
+    ));
+    assert!(role_allows_route(
+        "admin",
+        "POST",
+        "/api/notifications/event-webhook-logs/123/replay"
+    ));
+    assert!(!role_allows_route(
+        "operator",
+        "GET",
+        "/api/notifications/event-webhook-logs"
+    ));
+    assert!(!role_allows_route(
+        "support",
+        "GET",
+        "/api/notifications/event-webhook-logs"
+    ));
+    assert!(role_allows_route(
+        "operator",
+        "POST",
+        "/api/broadcast/test-send"
+    ));
+    assert!(role_allows_route("operator", "POST", "/api/relay/preview"));
+
+    // 3. 频道搬运相册组（grouped_id）归并算法：连续同组合为一单元，独立消息不合并
+    let msgs = vec![
+        (101i32, None),
+        (102, Some(999i64)),
+        (103, Some(999i64)),
+        (104, Some(999i64)),
+        (105, None),
+        (106, Some(888i64)),
+        (107, Some(888i64)),
+    ];
+    let units = group_relay_units(msgs, |m| m.1);
+    assert_eq!(units.len(), 4);
+    assert_eq!(units[0].len(), 1);
+    assert_eq!(units[1].len(), 3);
+    assert_eq!(units[2].len(), 1);
+    assert_eq!(units[3].len(), 2);
+
+    // 4. 出站 Webhook 投递流水环状记录与按 ID 检索重放
+    let rec_id = format!("wh-r21-{}", uuid::Uuid::new_v4());
+    record_webhook_delivery(WebhookDeliveryRecord {
+        id: rec_id.clone(),
+        time: "2026-12-20 01:30:00".into(),
+        event: "lead_created".into(),
+        url: "https://crm.example.com/hook".into(),
+        ok: true,
+        http_status: Some(200),
+        latency_ms: 42,
+        error: String::new(),
+        data: serde_json::json!({ "user_id": 778899 }),
+    });
+    let found = get_webhook_delivery(&rec_id).expect("delivery record should be retrievable");
+    assert_eq!(found.event, "lead_created");
+    assert_eq!(found.http_status, Some(200));
+    assert!(list_webhook_deliveries().iter().any(|r| r.id == rec_id));
 }

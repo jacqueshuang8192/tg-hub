@@ -17,7 +17,7 @@ use crate::error::{AppError, AppResult};
 use crate::models::{BroadcastTarget, TaskKind, TaskRecord};
 use crate::tasks::workers::{
     ChannelRelayTaskConfig, CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig,
-    SpamAppealTaskConfig, TextReplacementRule,
+    SpamAppealTaskConfig, TextReplacementRule, apply_relay_text_pipeline,
 };
 use crate::telegram::parser::parse_message_link;
 
@@ -162,6 +162,94 @@ pub async fn create_relay_task(
         &principal.username,
     );
     Ok(Json(task))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PreviewRelayReq {
+    pub sample_text: String,
+    #[serde(default)]
+    pub source_title: String,
+    #[serde(default)]
+    pub include_keywords: Vec<String>,
+    #[serde(default)]
+    pub exclude_keywords: Vec<String>,
+    #[serde(default)]
+    pub replacements: Vec<TextReplacementRule>,
+    #[serde(default)]
+    pub strip_links: bool,
+    #[serde(default)]
+    pub append_footer: String,
+    #[serde(default)]
+    pub ai_rewrite: bool,
+    #[serde(default)]
+    pub ai_prompt: String,
+}
+
+/// 在线测试频道搬运的过滤规则、文本替换、外链剥离、品牌尾巴与可选 AI 洗稿效果（不触发真实发送）。
+pub async fn preview_relay_pipeline(
+    State(state): State<AppState>,
+    Json(req): Json<PreviewRelayReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let sample = req.sample_text.trim();
+    if sample.is_empty() {
+        return Err(AppError::bad_request("请先粘贴一条源频道示例文案再测试"));
+    }
+    let src_title = if req.source_title.trim().is_empty() {
+        "示例源频道"
+    } else {
+        req.source_title.trim()
+    };
+    let Some((mut output_text, mut modified)) = apply_relay_text_pipeline(
+        sample,
+        &req.include_keywords,
+        &req.exclude_keywords,
+        &req.replacements,
+        req.strip_links,
+        &req.append_footer,
+        src_title,
+    ) else {
+        return Ok(Json(serde_json::json!({
+            "passed": false,
+            "modified": false,
+            "output_text": "",
+            "ai_used": false,
+            "ai_error": serde_json::Value::Null,
+            "reason": "未通过关键词白名单或命中了广告/排除词，该帖将被自动跳过",
+        })));
+    };
+
+    let mut ai_used = false;
+    let mut ai_error: Option<String> = None;
+    if req.ai_rewrite && !output_text.trim().is_empty() {
+        let settings = state.storage.get_settings().unwrap_or_default();
+        match crate::notify::rewrite_relay_text_with_ai(&settings, &output_text, &req.ai_prompt).await
+        {
+            Ok(rewritten) if !rewritten.trim().is_empty() => {
+                output_text = rewritten;
+                modified = true;
+                ai_used = true;
+            }
+            Err(e) => {
+                ai_error = Some(e.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    Ok(Json(serde_json::json!({
+        "passed": true,
+        "modified": modified,
+        "output_text": output_text,
+        "ai_used": ai_used,
+        "ai_error": ai_error,
+        "reason": if ai_used {
+            "通过过滤并已完成 AI 洗稿改写"
+        } else if modified {
+            "通过过滤并已应用文本替换 / 外链剥离 / 品牌尾巴"
+        } else {
+            "通过过滤（文案无改动，同号搬运将走原生无痕转发）"
+        },
+    })))
 }
 
 // ---------- 2. Group Member Inviter ----------

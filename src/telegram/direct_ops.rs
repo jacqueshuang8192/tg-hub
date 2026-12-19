@@ -781,6 +781,8 @@ where
                         bytes,
                         cached_media.as_ref(),
                         None,
+                        content.no_webpage,
+                        content.silent,
                     )
                     .await
                     .map(|(_, med)| med)
@@ -818,6 +820,7 @@ where
                         src,
                         content.drop_author,
                         None,
+                        content.silent,
                     )
                     .await
                     .map(|_| None)
