@@ -43,6 +43,7 @@ import {
   type PanelUser,
   type ProxyTestResult,
   type StorageUsageStats,
+  type SystemMetricsSnapshot,
   type UserRole,
   type WebhookDeliveryRecord,
 } from '../api/client'
@@ -519,10 +520,57 @@ async function runTranslateTest() {
   }
 }
 
+// 运行时监控遥测与 Prometheus 采集配置（仅 admin 可见）
+const systemMetrics = ref<SystemMetricsSnapshot | null>(null)
+const loadingMetrics = ref(false)
+
+async function loadSystemMetrics(silent = false) {
+  loadingMetrics.value = true
+  try {
+    systemMetrics.value = await api.getSystemMetrics()
+  } catch (e: any) {
+    if (!silent) toast(e.message || '加载系统运行遥测失败', 'error')
+  } finally {
+    loadingMetrics.value = false
+  }
+}
+
+function formatUptime(secs: number): string {
+  const s = Math.max(0, Math.floor(secs || 0))
+  const d = Math.floor(s / 86400)
+  const h = Math.floor((s % 86400) / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  if (d > 0) return `${d} 天 ${h} 小时`
+  if (h > 0) return `${h} 小时 ${m} 分`
+  if (m > 0) return `${m} 分 ${s % 60} 秒`
+  return `${s} 秒`
+}
+
+async function copyPrometheusSnippet() {
+  const origin = window.location.origin
+  const snippet = `# prometheus.yml scrape_configs 示例（先在上方签发 admin 角色 API Key）
+- job_name: 'tg-hub'
+  metrics_path: '/api/system/metrics'
+  params:
+    format: ['prometheus']
+  static_configs:
+    - targets: ['${origin.replace(/^https?:\/\//, '')}']
+  authorization:
+    type: 'Bearer'
+    credentials: 'tghub_YOUR_ADMIN_API_KEY'`
+  try {
+    await navigator.clipboard.writeText(snippet)
+    toast('已复制 Prometheus 抓取配置片段到剪贴板', 'success')
+  } catch {
+    toast('复制失败，请手动查看 /api/system/metrics?format=prometheus', 'info')
+  }
+}
+
 onMounted(() => {
   if (store.role === 'admin') {
     loadStorageStats()
     loadLocalBackups()
+    loadSystemMetrics(true)
     refreshPanelUsers()
     loadApiKeys()
     loadWebhookLogs(true)
@@ -921,7 +969,8 @@ async function submitPasswordChange() {
   </div>
 
   <div v-else class="grid grid-cols-1 items-start gap-3.5 xl:grid-cols-12">
-    <div class="card space-y-5 p-5 xl:col-span-7">
+    <div class="min-w-0 space-y-3.5 xl:col-span-7">
+    <div class="card space-y-5 p-5">
       <div class="flex flex-wrap items-start justify-between gap-3">
         <div class="flex items-start gap-3">
           <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-[6px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
@@ -1503,6 +1552,103 @@ async function submitPasswordChange() {
           <Save class="h-3.5 w-3.5" />
           {{ saving ? '保存中…' : '保存全部设置' }}
         </button>
+      </div>
+    </div>
+
+      <!-- Live System Telemetry & Prometheus Monitoring (Admin only, wide column) -->
+      <div v-if="isAdmin" class="card min-w-0 space-y-3.5 p-5">
+        <div class="flex flex-wrap items-start justify-between gap-2.5">
+          <div class="flex min-w-0 flex-1 items-start gap-2.5">
+            <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
+              <Activity class="h-4 w-4" />
+            </div>
+            <div class="min-w-0 flex-1">
+              <h3 class="text-[14.5px] font-semibold text-slate-900">实时运行遥测与 Prometheus 监控</h3>
+              <p class="mt-0.5 text-xs text-slate-500">
+                支持 1Panel / Uptime Kuma / Grafana 通过
+                <code class="mono text-[11px] text-slate-700">/api/system/metrics?format=prometheus</code>
+                采集运行时指标。
+              </p>
+            </div>
+          </div>
+          <div class="flex shrink-0 items-center gap-1.5">
+            <button
+              class="btn btn-xs"
+              title="复制 Prometheus scrape_configs 配置片段"
+              @click="copyPrometheusSnippet"
+            >
+              <Copy class="h-3 w-3" />
+              Prometheus 配置
+            </button>
+            <button class="btn btn-xs" :disabled="loadingMetrics" @click="loadSystemMetrics(false)">
+              <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': loadingMetrics }" />
+              刷新遥测
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-if="systemMetrics"
+          class="grid grid-cols-2 gap-2.5 sm:grid-cols-3"
+        >
+          <div class="rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2.5">
+            <div class="text-[11px] text-[var(--muted)]">运行时长 · 引擎</div>
+            <div class="mt-1 tabular-nums text-sm font-semibold text-[var(--ink)]">
+              {{ formatUptime(systemMetrics.uptime_seconds) }}
+            </div>
+            <div class="mt-0.5 text-[11px] text-[var(--muted)]">
+              v{{ systemMetrics.version }} · {{ systemMetrics.db_backend.toUpperCase() }}
+            </div>
+          </div>
+          <div class="rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2.5">
+            <div class="text-[11px] text-[var(--muted)]">MTProto 连接池水位</div>
+            <div class="mt-1 tabular-nums text-sm font-semibold text-[var(--ink)]">
+              {{ systemMetrics.pool_connections }} 连接 · {{ systemMetrics.pool_active_leases }} 租约
+            </div>
+            <div class="mt-0.5 text-[11px] text-[var(--muted)]">
+              运行中任务 {{ systemMetrics.tasks_running }} · 定时 {{ systemMetrics.schedules_enabled }}
+            </div>
+          </div>
+          <div class="rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2.5">
+            <div class="text-[11px] text-[var(--muted)]">账号矩阵健康分布</div>
+            <div class="mt-1 tabular-nums text-sm font-semibold text-emerald-700 dark:text-emerald-400">
+              可用 {{ systemMetrics.accounts_valid }} / {{ systemMetrics.accounts_total }}
+            </div>
+            <div class="mt-0.5 tabular-nums text-[11px] text-[var(--muted)]">
+              受限 {{ systemMetrics.accounts_restricted }} · 异常 {{ systemMetrics.accounts_invalid }}
+            </div>
+          </div>
+          <div class="rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2.5">
+            <div class="text-[11px] text-[var(--muted)]">代理资产池健康</div>
+            <div class="mt-1 tabular-nums text-sm font-semibold text-[var(--ink)]">
+              健康 {{ systemMetrics.proxies_ok }} / {{ systemMetrics.proxies_total }}
+            </div>
+            <div class="mt-0.5 tabular-nums text-[11px]" :class="systemMetrics.proxies_failed > 0 ? 'text-rose-600' : 'text-[var(--muted)]'">
+              已失效 {{ systemMetrics.proxies_failed }} 条
+            </div>
+          </div>
+          <div class="rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2.5">
+            <div class="text-[11px] text-[var(--muted)]">CRM 线索与防重账本</div>
+            <div class="mt-1 tabular-nums text-sm font-semibold text-[var(--ink)]">
+              线索 {{ systemMetrics.leads_total }} · 转化 {{ systemMetrics.leads_converted }}
+            </div>
+            <div class="mt-0.5 tabular-nums text-[11px] text-[var(--muted)]">
+              防重已发 {{ systemMetrics.dedup_sent }} · 已回复 {{ systemMetrics.leads_replied }}
+            </div>
+          </div>
+          <div class="rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2.5">
+            <div class="text-[11px] text-[var(--muted)]">近 50 次 Webhook 投递</div>
+            <div class="mt-1 tabular-nums text-sm font-semibold text-[var(--ink)]">
+              成功 {{ systemMetrics.webhook_recent_ok }} · 失败 {{ systemMetrics.webhook_recent_failed }}
+            </div>
+            <div class="mt-0.5 text-[11px] text-[var(--muted)]">
+              历史任务总计 {{ systemMetrics.tasks_total }} 条
+            </div>
+          </div>
+        </div>
+        <div v-else class="rounded-[6px] bg-[var(--surface-alt)] px-3 py-4 text-center text-xs text-[var(--muted)]">
+          {{ loadingMetrics ? '正在读取服务端运行指标…' : '暂无遥测数据，点击右上角「刷新遥测」' }}
+        </div>
       </div>
     </div>
 

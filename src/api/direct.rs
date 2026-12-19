@@ -1546,6 +1546,7 @@ pub struct DedupBlacklistReq {
 /// 批量导入防重黑名单（同时支持数字 `user_id` 与 `@username` / `t.me/username` 自动解析）。
 pub async fn dedup_add_blacklist(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<DedupBlacklistReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     let mut seen_ids = HashSet::new();
@@ -1594,20 +1595,23 @@ pub async fn dedup_add_blacklist(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            state.storage.get_account(aid)?
+            let found = state.storage.get_account(aid)?;
+            if let Some(ref acc) = found {
+                principal.ensure_account_access(acc)?;
+            }
+            found
         } else {
-            state
+            let scoped_accs: Vec<crate::models::AccountRecord> = state
                 .storage
                 .list_accounts()?
                 .into_iter()
+                .filter(|a| principal.allows_account(a))
+                .collect();
+            scoped_accs
+                .iter()
                 .find(|a| a.status == "可用")
-                .or_else(|| {
-                    state
-                        .storage
-                        .list_accounts()
-                        .ok()
-                        .and_then(|v| v.into_iter().find(|a| a.status != "登录失效"))
-                })
+                .cloned()
+                .or_else(|| scoped_accs.into_iter().find(|a| a.status != "登录失效"))
         };
         if let Some(acc) = resolver_acc {
             let settings = state.storage.get_settings()?;

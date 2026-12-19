@@ -142,8 +142,91 @@ pub async fn generate_ai_variants(
 
 // ---------- Target Presets (Reusable Broadcast Target Groups) ----------
 
-pub async fn list_presets(State(state): State<AppState>) -> AppResult<Json<Vec<TargetPreset>>> {
-    Ok(Json(state.storage.list_target_presets()?))
+fn allowed_account_ids_for_principal(
+    state: &AppState,
+    principal: &AuthPrincipal,
+) -> AppResult<std::collections::HashSet<String>> {
+    Ok(state
+        .storage
+        .list_accounts()?
+        .into_iter()
+        .filter(|a| principal.allows_account(a))
+        .map(|a| a.id)
+        .collect())
+}
+
+fn preset_allowed_for_principal(
+    preset: &TargetPreset,
+    principal: &AuthPrincipal,
+    allowed_ids: &std::collections::HashSet<String>,
+) -> bool {
+    if !principal.is_account_scoped() {
+        return true;
+    }
+    !preset.targets.is_empty()
+        && preset
+            .targets
+            .iter()
+            .all(|t| allowed_ids.contains(&t.account_id))
+}
+
+/// 校验定时计划是否符合当前主体的账号标签隔离权限：
+/// - 超级管理员与未配置标签白名单的成员默认放行；
+/// - 标签隔离模式下禁止创建/操作全局 `proxy_check` 与未指定账号/标签的通配计划，
+///   且载荷中引用的全部账号 ID 与动态 `account_tags` 必须全部落入当前主体的授权标签范围内。
+pub(crate) fn schedule_allowed_for_principal(
+    job_type: &str,
+    payload: &serde_json::Value,
+    principal: &AuthPrincipal,
+    allowed_account_ids: &std::collections::HashSet<String>,
+) -> bool {
+    if !principal.is_account_scoped() {
+        return true;
+    }
+    if job_type == "proxy_check" {
+        return false;
+    }
+    let ref_ids = crate::api::system::extract_task_account_ids(payload);
+    let ref_tags: Vec<String> = payload
+        .get("account_tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if ref_ids.is_empty() && ref_tags.is_empty() {
+        return false;
+    }
+    let ids_ok = ref_ids.iter().all(|id| allowed_account_ids.contains(id));
+    let tags_ok = ref_tags.iter().all(|tag| {
+        principal
+            .allowed_tags
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(tag))
+    });
+    ids_ok && tags_ok
+}
+
+pub async fn list_presets(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> AppResult<Json<Vec<TargetPreset>>> {
+    let list = state.storage.list_target_presets()?;
+    if !principal.is_account_scoped() {
+        return Ok(Json(list));
+    }
+    let allowed_ids = allowed_account_ids_for_principal(&state, &principal)?;
+    Ok(Json(
+        list.into_iter()
+            .filter(|p| preset_allowed_for_principal(p, &principal, &allowed_ids))
+            .collect(),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -155,6 +238,7 @@ pub struct SavePresetReq {
 
 pub async fn save_preset(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<SavePresetReq>,
 ) -> AppResult<Json<TargetPreset>> {
     let name = req.name.trim();
@@ -164,6 +248,9 @@ pub async fn save_preset(
     if req.targets.is_empty() {
         return Err(AppError::bad_request("请至少选择一个目标群组/频道"));
     }
+    let target_acc_ids: Vec<String> = req.targets.iter().map(|t| t.account_id.clone()).collect();
+    principal.ensure_account_ids_access(&state.storage, &target_acc_ids)?;
+
     let now = now_str();
     let preset_id = req
         .id
@@ -172,12 +259,21 @@ pub async fn save_preset(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    // 编辑已有目标预设时保留原创建时间
-    let created_at = state
+    // 编辑已有目标预设时校验原预设是否越权，并保留原创建时间
+    let existing = state
         .storage
         .list_target_presets()
         .ok()
-        .and_then(|list| list.into_iter().find(|p| p.id == preset_id))
+        .and_then(|list| list.into_iter().find(|p| p.id == preset_id));
+    if let Some(ref prev) = existing {
+        if principal.is_account_scoped() {
+            let allowed_ids = allowed_account_ids_for_principal(&state, &principal)?;
+            if !preset_allowed_for_principal(prev, &principal, &allowed_ids) {
+                return Err(AppError::forbidden("无权覆盖其他分组的目标组预设方案"));
+            }
+        }
+    }
+    let created_at = existing
         .map(|p| p.created_at)
         .unwrap_or_else(|| now.clone());
     let preset = TargetPreset {
@@ -193,8 +289,22 @@ pub async fn save_preset(
 
 pub async fn delete_preset(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        let allowed_ids = allowed_account_ids_for_principal(&state, &principal)?;
+        if let Some(prev) = state
+            .storage
+            .list_target_presets()?
+            .into_iter()
+            .find(|p| p.id == id)
+        {
+            if !preset_allowed_for_principal(&prev, &principal, &allowed_ids) {
+                return Err(AppError::forbidden("无权删除其他分组的目标组预设方案"));
+            }
+        }
+    }
     let ok = state.storage.delete_target_preset(&id)?;
     if !ok {
         return Err(AppError::not_found("目标组方案不存在"));
@@ -219,11 +329,21 @@ pub async fn clean_dead_groups_from_presets(
     if req.group_ids.is_empty() && req.group_titles.is_empty() {
         return Err(AppError::bad_request("请指定要清理的死群 ID 或名称"));
     }
+    let allowed_ids = if principal.is_account_scoped() {
+        Some(allowed_account_ids_for_principal(&state, &principal)?)
+    } else {
+        None
+    };
     let presets = state.storage.list_target_presets()?;
     let mut updated_presets = 0usize;
     let mut removed_targets = 0usize;
     let now = now_str();
     for mut p in presets {
+        if let Some(ref allow) = allowed_ids {
+            if !preset_allowed_for_principal(&p, &principal, allow) {
+                continue;
+            }
+        }
         let before = p.targets.len();
         p.targets.retain(|t| {
             let match_id = req.group_ids.contains(&t.group_id);
@@ -406,12 +526,24 @@ fn attach_next_run(job: ScheduledJob, now_dt: chrono::NaiveDateTime) -> Schedule
 
 pub async fn list_schedules(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
 ) -> AppResult<Json<Vec<ScheduledJobView>>> {
     let now_dt = chrono::Local::now().naive_local();
+    let allowed_ids = if principal.is_account_scoped() {
+        Some(allowed_account_ids_for_principal(&state, &principal)?)
+    } else {
+        None
+    };
     let list = state
         .storage
         .list_scheduled_jobs()?
         .into_iter()
+        .filter(|j| {
+            allowed_ids
+                .as_ref()
+                .map(|allow| schedule_allowed_for_principal(&j.job_type, &j.payload, &principal, allow))
+                .unwrap_or(true)
+        })
         .map(|j| attach_next_run(j, now_dt))
         .collect();
     Ok(Json(list))
@@ -593,6 +725,15 @@ pub async fn save_schedule(
         return Err(AppError::bad_request("请填写定时任务名称"));
     }
     validate_schedule_payload(&state.config.uploads_dir(), &req.job_type, &req.payload)?;
+    if principal.is_account_scoped() {
+        let allowed_ids = allowed_account_ids_for_principal(&state, &principal)?;
+        if !schedule_allowed_for_principal(&req.job_type, &req.payload, &principal, &allowed_ids) {
+            return Err(AppError::forbidden(format!(
+                "账号标签隔离模式下仅允许为授权标签 [{}] 下的账号或标签创建定时计划（禁止全局通配与代理池巡检）",
+                principal.allowed_tags.join(" / ")
+            )));
+        }
+    }
     match req.schedule_kind.as_str() {
         "once" => {
             let norm = req.run_at.trim().replace('T', " ");
@@ -621,8 +762,21 @@ pub async fn save_schedule(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    // 编辑既有定时计划时保留原创建时间及最近执行记录，避免修改每日计划名称后当天重复触发
+    // 编辑既有定时计划时校验原计划权限并保留原创建时间及最近执行记录，避免修改每日计划名称后当天重复触发
     let existing = state.storage.get_scheduled_job(&job_id).ok().flatten();
+    if let Some(ref prev) = existing {
+        if principal.is_account_scoped() {
+            let allowed_ids = allowed_account_ids_for_principal(&state, &principal)?;
+            if !schedule_allowed_for_principal(
+                &prev.job_type,
+                &prev.payload,
+                &principal,
+                &allowed_ids,
+            ) {
+                return Err(AppError::forbidden("无权修改其他分组的定时计划"));
+            }
+        }
+    }
     let (created_at, last_run_at, last_status) = match existing {
         Some(prev) => (prev.created_at, prev.last_run_at, prev.last_status),
         None => (now.clone(), String::new(), String::new()),
@@ -662,6 +816,7 @@ pub struct ToggleScheduleReq {
 
 pub async fn toggle_schedule(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
     Json(req): Json<ToggleScheduleReq>,
 ) -> AppResult<Json<ScheduledJobView>> {
@@ -669,6 +824,12 @@ pub async fn toggle_schedule(
         .storage
         .get_scheduled_job(&id)?
         .ok_or_else(|| AppError::not_found("定时任务不存在"))?;
+    if principal.is_account_scoped() {
+        let allowed_ids = allowed_account_ids_for_principal(&state, &principal)?;
+        if !schedule_allowed_for_principal(&job.job_type, &job.payload, &principal, &allowed_ids) {
+            return Err(AppError::forbidden("无权启停其他分组的定时计划"));
+        }
+    }
     job.enabled = req.enabled;
     job.updated_at = now_str();
     state.storage.upsert_scheduled_job(&job)?;
@@ -684,6 +845,19 @@ pub async fn delete_schedule(
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
     let existing = state.storage.get_scheduled_job(&id)?;
+    if let Some(ref job) = existing {
+        if principal.is_account_scoped() {
+            let allowed_ids = allowed_account_ids_for_principal(&state, &principal)?;
+            if !schedule_allowed_for_principal(
+                &job.job_type,
+                &job.payload,
+                &principal,
+                &allowed_ids,
+            ) {
+                return Err(AppError::forbidden("无权删除其他分组的定时计划"));
+            }
+        }
+    }
     let ok = state.storage.delete_scheduled_job(&id)?;
     if !ok {
         return Err(AppError::not_found("定时任务不存在"));
@@ -709,6 +883,12 @@ pub async fn run_schedule_now(
         .storage
         .get_scheduled_job(&id)?
         .ok_or_else(|| AppError::not_found("定时任务不存在"))?;
+    if principal.is_account_scoped() {
+        let allowed_ids = allowed_account_ids_for_principal(&state, &principal)?;
+        if !schedule_allowed_for_principal(&job.job_type, &job.payload, &principal, &allowed_ids) {
+            return Err(AppError::forbidden("无权手动试跑其他分组的定时计划"));
+        }
+    }
     match execute_scheduled_job(&job, &state.storage, &state.tasks, true) {
         Ok(msg) => {
             state.tasks.append_audit_log(

@@ -5370,3 +5370,83 @@ fn test_round23_scoped_rbac_next_run_and_metrics() {
     assert!(prom.contains("tghub_crm_leads_total{stage=\"converted\"} 11"));
     assert!(prom.contains("tghub_webhook_recent_deliveries{outcome=\"failed\"} 1"));
 }
+
+#[test]
+fn test_round24_schedule_preset_scoped_rbac() {
+    use std::collections::HashSet;
+    use crate::api::system::templates_schedules::schedule_allowed_for_principal;
+    use crate::auth::AuthPrincipal;
+
+    let scoped_op = AuthPrincipal {
+        username: "op_eu".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["EU".into(), "VIP".into()],
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let allowed_ids: HashSet<String> = HashSet::from(["acc_eu_1".into(), "acc_eu_2".into()]);
+
+    // 1. 标签隔离模式下禁止全局 proxy_check 与空账号/空标签通配定时计划
+    assert!(!schedule_allowed_for_principal(
+        "proxy_check",
+        &serde_json::json!({ "auto_replace": true }),
+        &scoped_op,
+        &allowed_ids,
+    ));
+    assert!(!schedule_allowed_for_principal(
+        "login_check",
+        &serde_json::json!({ "account_ids": [], "account_tags": [] }),
+        &scoped_op,
+        &allowed_ids,
+    ));
+
+    // 2. 仅绑定授权标签（忽略大小写）或授权账号 ID 的定时计划放行
+    assert!(schedule_allowed_for_principal(
+        "login_check",
+        &serde_json::json!({ "account_ids": [], "account_tags": ["eu"] }),
+        &scoped_op,
+        &allowed_ids,
+    ));
+    assert!(schedule_allowed_for_principal(
+        "broadcast",
+        &serde_json::json!({ "targets": [{ "account_id": "acc_eu_1", "group_id": 100 }] }),
+        &scoped_op,
+        &allowed_ids,
+    ));
+
+    // 3. 混入越权标签或越权账号的定时计划必须拒绝
+    assert!(!schedule_allowed_for_principal(
+        "warmup",
+        &serde_json::json!({ "account_ids": [], "account_tags": ["EU", "US"] }),
+        &scoped_op,
+        &allowed_ids,
+    ));
+    assert!(!schedule_allowed_for_principal(
+        "broadcast",
+        &serde_json::json!({
+            "targets": [
+                { "account_id": "acc_eu_1", "group_id": 100 },
+                { "account_id": "acc_us_9", "group_id": 200 }
+            ]
+        }),
+        &scoped_op,
+        &allowed_ids,
+    ));
+
+    // 4. 管理员不受标签隔离限制
+    assert!(schedule_allowed_for_principal(
+        "proxy_check",
+        &serde_json::json!({}),
+        &admin,
+        &HashSet::new(),
+    ));
+}

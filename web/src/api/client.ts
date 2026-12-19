@@ -43,6 +43,7 @@ import type {
   ScrapeStats,
   SqliteMigrationReport,
   StorageUsageStats,
+  SystemMetricsSnapshot,
   TargetPreset,
   TaskItemRecord,
   TaskKind,
@@ -291,8 +292,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  getSystemMetrics: () =>
-    request<Record<string, any>>('/api/system/metrics'),
+  getSystemMetrics: () => request<SystemMetricsSnapshot>('/api/system/metrics'),
   getStorageStats: () => request<StorageUsageStats>('/api/system/storage'),
   cleanStorage: (clear_all_media: boolean, clear_uploads = false) =>
     request<{ removed_files: number; freed_bytes: number; stats: StorageUsageStats }>(

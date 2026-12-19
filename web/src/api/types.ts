@@ -289,6 +289,31 @@ export interface StorageUsageStats {
   total_bytes: number
 }
 
+export interface SystemMetricsSnapshot {
+  version: string
+  uptime_seconds: number
+  db_backend: string
+  accounts_total: number
+  accounts_valid: number
+  accounts_restricted: number
+  accounts_invalid: number
+  tasks_running: number
+  tasks_total: number
+  schedules_enabled: number
+  pool_connections: number
+  pool_active_leases: number
+  proxies_total: number
+  proxies_ok: number
+  proxies_failed: number
+  leads_total: number
+  leads_replied: number
+  leads_converted: number
+  dedup_sent: number
+  dedup_pending: number
+  webhook_recent_ok: number
+  webhook_recent_failed: number
+}
+
 export interface BatchProxyResultRow {
   account_id: string
   phone: string

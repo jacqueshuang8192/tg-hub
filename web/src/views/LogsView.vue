@@ -11,6 +11,8 @@ import { askConfirm, store, toast } from '../stores/app'
 const search = ref('')
 const phoneFilter = ref('')
 const stateFilter = ref('')
+const operatorFilter = ref('')
+const quickPreset = ref<'all' | 'errors' | 'mine' | 'audit'>('all')
 const dateFrom = ref('')
 const dateTo = ref('')
 const page = ref(1)
@@ -25,11 +27,35 @@ const distinctPhones = computed(() => {
   return Array.from(s)
 })
 
+const distinctOperators = computed(() => {
+  const s = new Set<string>()
+  for (const l of store.logs) {
+    if (l.operator?.trim()) s.add(l.operator.trim())
+  }
+  return Array.from(s).sort()
+})
+
+const ERROR_STATES = new Set(['失败', '结果未知', '双向受限', '永久受限', '登录失效', '连接失败', '检测失败'])
+const AUDIT_OP_KEYWORDS = ['登录', '改密', '备份', '恢复', '删除', '清空', '子账号', 'API', '加固', '设置', '迁移']
+
 const filtered = computed(() => {
   const q = search.value.trim().toLowerCase()
+  const me = (store.username || '').trim().toLowerCase()
   return store.logs.filter((l) => {
+    if (quickPreset.value === 'errors' && !ERROR_STATES.has(l.state)) return false
+    if (quickPreset.value === 'mine' && (!me || (l.operator || '').trim().toLowerCase() !== me)) {
+      return false
+    }
+    if (
+      quickPreset.value === 'audit' &&
+      !l.operator &&
+      !AUDIT_OP_KEYWORDS.some((kw) => l.op.includes(kw))
+    ) {
+      return false
+    }
     if (phoneFilter.value && l.phone !== phoneFilter.value) return false
     if (stateFilter.value && l.state !== stateFilter.value) return false
+    if (operatorFilter.value && (l.operator || '').trim() !== operatorFilter.value) return false
     if (dateFrom.value && l.time.slice(0, 10) < dateFrom.value) return false
     if (dateTo.value && l.time.slice(0, 10) > dateTo.value) return false
     if (!q) return true
@@ -42,6 +68,23 @@ const filtered = computed(() => {
     )
   })
 })
+
+const filteredSummary = computed(() => {
+  let ok = 0
+  let fail = 0
+  let skip = 0
+  for (const l of filtered.value) {
+    if (l.state === '成功' || l.state === '正常') ok += 1
+    else if (ERROR_STATES.has(l.state)) fail += 1
+    else skip += 1
+  }
+  return { ok, fail, skip }
+})
+
+function setQuickPreset(preset: 'all' | 'errors' | 'mine' | 'audit') {
+  quickPreset.value = preset
+  page.value = 1
+}
 
 const totalPages = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize.value)))
 // 筛选或清空日志后自动回退越界页码，避免停留在空白页
@@ -87,6 +130,8 @@ async function resetFilters() {
   search.value = ''
   phoneFilter.value = ''
   stateFilter.value = ''
+  operatorFilter.value = ''
+  quickPreset.value = 'all'
   dateFrom.value = ''
   dateTo.value = ''
   page.value = 1
@@ -164,11 +209,21 @@ function exportCsv() {
             fit
             @change="page = 1"
           />
+          <AppSelect
+            v-if="distinctOperators.length > 0"
+            v-model="operatorFilter"
+            :options="[
+              { value: '', label: '全部操作人' },
+              ...distinctOperators.map((op) => ({ value: op, label: `@${op}` })),
+            ]"
+            fit
+            @change="page = 1"
+          />
           <input v-model="dateFrom" type="date" class="input !w-auto !text-xs" title="开始日期" @change="page = 1" />
           <span class="text-xs text-slate-400">~</span>
           <input v-model="dateTo" type="date" class="input !w-auto !text-xs" title="结束日期" @change="page = 1" />
           <button
-            v-if="search || phoneFilter || stateFilter || dateFrom || dateTo"
+            v-if="search || phoneFilter || stateFilter || operatorFilter || quickPreset !== 'all' || dateFrom || dateTo"
             class="btn btn-ghost btn-xs"
             @click="resetFilters"
           >
@@ -204,6 +259,64 @@ function exportCsv() {
             <Trash2 class="h-3.5 w-3.5" />
             清除记录
           </button>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] pt-2.5 text-xs">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            class="cursor-pointer rounded-[4px] px-2.5 py-0.5 text-[11.5px] font-medium transition-colors"
+            :class="
+              quickPreset === 'all'
+                ? 'bg-[var(--ink-field)] text-[var(--ink-field-text)]'
+                : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
+            "
+            @click="setQuickPreset('all')"
+          >
+            全部流水
+          </button>
+          <button
+            type="button"
+            class="cursor-pointer rounded-[4px] px-2.5 py-0.5 text-[11.5px] font-medium transition-colors"
+            :class="
+              quickPreset === 'errors'
+                ? 'bg-rose-600 text-white'
+                : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
+            "
+            @click="setQuickPreset('errors')"
+          >
+            仅看失败 / 异常
+          </button>
+          <button
+            type="button"
+            class="cursor-pointer rounded-[4px] px-2.5 py-0.5 text-[11.5px] font-medium transition-colors"
+            :class="
+              quickPreset === 'mine'
+                ? 'bg-[var(--accent)] text-white'
+                : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
+            "
+            @click="setQuickPreset('mine')"
+          >
+            我的操作
+          </button>
+          <button
+            type="button"
+            class="cursor-pointer rounded-[4px] px-2.5 py-0.5 text-[11.5px] font-medium transition-colors"
+            :class="
+              quickPreset === 'audit'
+                ? 'bg-[var(--ink-field)] text-[var(--ink-field-text)]'
+                : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
+            "
+            @click="setQuickPreset('audit')"
+          >
+            安全与管理审计
+          </button>
+        </div>
+        <div class="flex flex-wrap items-center gap-2.5 tabular-nums text-[11.5px] text-[var(--muted)]">
+          <span>成功 <strong class="text-emerald-700 dark:text-emerald-400">{{ filteredSummary.ok }}</strong></span>
+          <span>失败/异常 <strong class="text-rose-600 dark:text-rose-400">{{ filteredSummary.fail }}</strong></span>
+          <span>其他/跳过 <strong class="text-[var(--ink)]">{{ filteredSummary.skip }}</strong></span>
         </div>
       </div>
     </div>
