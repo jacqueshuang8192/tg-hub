@@ -9,6 +9,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { BookText, FileText, ImagePlus, Languages, Paperclip, Send, Sparkles, X } from 'lucide-vue-next'
 import { api, type ChatMessageItem, type DialogSummary } from '../../api/client'
 import { store, toast } from '../../stores/app'
+import AppSelect from '../AppSelect.vue'
 
 const props = defineProps<{
   accountId: string
@@ -366,17 +367,20 @@ onBeforeUnmount(() => {
         class="flex h-10 shrink-0 items-center overflow-hidden rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]"
         title="根据当前聊天上下文与知识库规则，让 AI 起草一条人工审阅回复"
       >
-        <select
+        <AppSelect
           v-if="aiPromptRules.length > 0"
           v-model="selectedAiRuleId"
-          class="h-full max-w-[96px] bg-transparent px-1.5 text-[11px] font-medium text-[var(--ink)] outline-none"
+          :options="[
+            { value: '', label: '默认人设' },
+            ...aiPromptRules.map((r) => ({ value: r.id, label: r.name })),
+          ]"
+          size="inline"
+          fit
+          align="right"
+          :menu-min-width="156"
+          class="max-w-[116px]"
           title="选择套用的自动回复知识库人设"
-        >
-          <option value="">默认人设</option>
-          <option v-for="r in aiPromptRules" :key="r.id" :value="r.id">
-            {{ r.name }}
-          </option>
-        </select>
+        />
         <button
           type="button"
           class="inline-flex h-full items-center gap-1 px-2.5 text-[11.5px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)] disabled:opacity-40"
@@ -393,24 +397,29 @@ onBeforeUnmount(() => {
         class="flex h-10 shrink-0 items-center overflow-hidden rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]"
         title="将输入框文案一键翻译成目标语言"
       >
-        <select
+        <AppSelect
           v-model="translateTargetLang"
-          class="h-full bg-transparent px-1.5 text-[11px] font-medium text-[var(--ink)] outline-none"
-        >
-          <option value="en">EN</option>
-          <option value="ru">RU</option>
-          <option value="es">ES</option>
-          <option value="ja">JA</option>
-          <option value="ko">KO</option>
-          <option value="vi">VI</option>
-          <option value="th">TH</option>
-          <option value="id">ID</option>
-          <option value="zh-TW">繁</option>
-          <option value="zh-CN">简</option>
-        </select>
+          :options="[
+            { value: 'en', label: 'EN', hint: 'English' },
+            { value: 'ru', label: 'RU', hint: 'Русский' },
+            { value: 'es', label: 'ES', hint: 'Español' },
+            { value: 'ja', label: 'JA', hint: '日本語' },
+            { value: 'ko', label: 'KO', hint: '한국어' },
+            { value: 'vi', label: 'VI', hint: 'Tiếng Việt' },
+            { value: 'th', label: 'TH', hint: 'ไทย' },
+            { value: 'id', label: 'ID', hint: 'Bahasa Indonesia' },
+            { value: 'zh-TW', label: '繁', hint: '繁體中文' },
+            { value: 'zh-CN', label: '简', hint: '简体中文' },
+          ]"
+          size="inline"
+          fit
+          align="right"
+          :searchable="false"
+          :menu-min-width="136"
+        />
         <button
           type="button"
-          class="inline-flex h-full items-center justify-center border-l border-[var(--line)] px-2 text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--accent)] disabled:opacity-40"
+          class="inline-flex h-full items-center justify-center border-l border-[var(--line-subtle)] px-2 text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--accent)] disabled:opacity-40"
           :disabled="translatingDraft || !replyText.trim()"
           title="将输入内容翻译为左侧所选语种"
           @click="translateDraftText"

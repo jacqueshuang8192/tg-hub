@@ -320,11 +320,12 @@ body::before {
   .select,
   .textarea {
     width: 100%;
-    background: var(--field-bg);
+    background-color: var(--field-bg);
     border: 1px solid var(--line-subtle);
     border-radius: var(--radius);
     padding: 8.5px 12px;
     font-size: 13px;
+    line-height: 1.4;
     color: var(--ink);
     outline: none;
     transition:
@@ -342,10 +343,13 @@ body::before {
   .textarea:hover:not(:disabled) {
     border-color: var(--line);
   }
+  .select:hover:not(:disabled) {
+    background-color: var(--surface-hover);
+  }
   .input:focus,
   .select:focus,
   .textarea:focus {
-    background: var(--surface);
+    background-color: var(--surface);
     border-color: var(--accent);
     box-shadow: 0 0 0 3px var(--accent-soft);
   }
@@ -357,8 +361,56 @@ body::before {
   }
   .surface-muted .input,
   .surface-muted .select,
-  .surface-muted .textarea {
-    background: var(--surface);
+  .surface-muted .textarea,
+  .surface-muted .app-select-field {
+    background-color: var(--surface);
+  }
+  select.select::picker-icon,
+  select.select-inline::picker-icon {
+    display: none;
+  }
+
+  /* Bespoke Precision Select Dropdowns (zero jagged OS arrows, guaranteed right gutter) */
+  .select {
+    appearance: none;
+    -webkit-appearance: none;
+    -moz-appearance: none;
+    cursor: pointer;
+    padding-right: 32px !important;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    overflow: hidden;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2374726a' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 10px center;
+    background-size: 14px 14px;
+  }
+  .select:focus {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%230d8a72' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  }
+
+  /* Embedded Inline Select (for compound pills like AI Draft & Translate selector) */
+  .select-inline {
+    appearance: none;
+    -webkit-appearance: none;
+    -moz-appearance: none;
+    cursor: pointer;
+    background-color: transparent;
+    padding: 0 22px 0 9px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    overflow: hidden;
+    outline: none;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2374726a' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 6px center;
+    background-size: 12px 12px;
+  }
+
+  select option,
+  select optgroup {
+    background-color: var(--surface);
+    color: var(--ink);
   }
 
   input[type="checkbox"],
@@ -534,6 +586,26 @@ body::before {
   transform: translateY(-4px);
 }
 
+/* AppSelect Popover Spring Transitions */
+.app-select-pop-down-enter-active,
+.app-select-pop-down-leave-active,
+.app-select-pop-up-enter-active,
+.app-select-pop-up-leave-active {
+  transition:
+    opacity 130ms var(--ease-spring),
+    transform 150ms var(--ease-spring);
+}
+.app-select-pop-down-enter-from,
+.app-select-pop-down-leave-to {
+  opacity: 0;
+  transform: translateY(-4px) scale(0.985);
+}
+.app-select-pop-up-enter-from,
+.app-select-pop-up-leave-to {
+  opacity: 0;
+  transform: translateY(4px) scale(0.985);
+}
+
 @keyframes fadeIn {
   from {
     opacity: 0;
@@ -633,6 +705,24 @@ html.dark .badge-blue {
 }
 html.dark .modal-backdrop {
   background: rgba(6, 7, 9, 0.72);
+}
+html.dark .app-select-menu {
+  background-color: #181b20;
+  border-color: rgba(255, 255, 255, 0.13);
+}
+html.dark .select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%239b9a92' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+html.dark .select:focus {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2314b89a' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+html.dark .select-inline {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%239b9a92' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+html.dark select option,
+html.dark select optgroup {
+  background-color: #181b20;
+  color: #f3f2ee;
 }
 html.dark ::-webkit-scrollbar-thumb {
   background: rgba(255, 255, 255, 0.16);

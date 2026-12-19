@@ -5,6 +5,7 @@
 import { computed, ref } from 'vue'
 import { CalendarClock, Copy, Pencil, Play, Plus, RotateCcw, Search, Square, Trash2 } from 'lucide-vue-next'
 import { api, statusBadgeClass, taskKindName, type ScheduledJob, type TaskKind } from '../api/client'
+import AppSelect from '../components/AppSelect.vue'
 import { askConfirm, refreshSchedules, store, toast } from '../stores/app'
 
 const kindFilter = ref<'all' | TaskKind>('all')
@@ -507,22 +508,26 @@ async function stopAll() {
               placeholder="搜索任务名称 / 状态 / 摘要…"
             />
           </div>
-          <select v-model="kindFilter" class="select !w-40">
-            <option value="all">全部任务类型</option>
-            <option value="broadcast">批量群发</option>
-            <option value="join_groups">批量加群</option>
-            <option value="leave_groups">批量退群</option>
-            <option value="direct_batch">批量单发</option>
-            <option value="direct_watch">检测私发</option>
-            <option value="direct_keyword">关键词检测</option>
-            <option value="direct_list">名单私发</option>
-            <option value="auto_reply">私聊自动回复</option>
-            <option value="warmup">自动养号</option>
-            <option value="profile_edit">批量修改资料</option>
-            <option value="login_check">登录检测</option>
-            <option value="restriction_check">双向检测</option>
-            <option value="mute_archive">静音归档</option>
-          </select>
+          <AppSelect
+            v-model="kindFilter"
+            :options="[
+              { value: 'all', label: '全部任务类型' },
+              { value: 'broadcast', label: '批量群发' },
+              { value: 'join_groups', label: '批量加群' },
+              { value: 'leave_groups', label: '批量退群' },
+              { value: 'direct_batch', label: '批量单发' },
+              { value: 'direct_watch', label: '检测私发' },
+              { value: 'direct_keyword', label: '关键词检测' },
+              { value: 'direct_list', label: '名单私发' },
+              { value: 'auto_reply', label: '私聊自动回复' },
+              { value: 'warmup', label: '自动养号' },
+              { value: 'profile_edit', label: '批量修改资料' },
+              { value: 'login_check', label: '登录检测' },
+              { value: 'restriction_check', label: '双向检测' },
+              { value: 'mute_archive', label: '静音归档' },
+            ]"
+            class="!w-44"
+          />
         </div>
         <span class="tabular-nums text-xs text-slate-500">共 {{ filtered.length }} 条任务</span>
       </div>
@@ -619,18 +624,24 @@ async function stopAll() {
         <div class="grid grid-cols-2 gap-3">
           <div>
             <label class="mb-1 block text-xs font-medium text-slate-600">巡检类型</label>
-            <select v-model="newSchedJobType" class="select">
-              <option value="login_check">全号登录检测</option>
-              <option value="restriction_check">全号 @SpamBot 双向检测</option>
-              <option value="proxy_check">代理池巡检 + 自动切坏代理</option>
-            </select>
+            <AppSelect
+              v-model="newSchedJobType"
+              :options="[
+                { value: 'login_check', label: '全号登录检测' },
+                { value: 'restriction_check', label: '全号 @SpamBot 双向检测' },
+                { value: 'proxy_check', label: '代理池巡检 + 自动切坏代理' },
+              ]"
+            />
           </div>
           <div>
             <label class="mb-1 block text-xs font-medium text-slate-600">执行方式</label>
-            <select v-model="newSchedKind" class="select">
-              <option value="daily">每日定时</option>
-              <option value="once">单次执行</option>
-            </select>
+            <AppSelect
+              v-model="newSchedKind"
+              :options="[
+                { value: 'daily', label: '每日定时' },
+                { value: 'once', label: '单次执行' },
+              ]"
+            />
           </div>
         </div>
         <div v-if="newSchedKind === 'daily'" class="space-y-2.5">
@@ -645,12 +656,16 @@ async function stopAll() {
             </div>
             <div>
               <label class="mb-1 block text-xs font-medium text-slate-600">并发数</label>
-              <select v-model.number="newSchedConcurrency" class="select">
-                <option :value="1">1</option>
-                <option :value="2">2</option>
-                <option :value="3">3</option>
-                <option :value="5">5</option>
-              </select>
+              <AppSelect
+                v-model="newSchedConcurrency"
+                :options="[
+                  { value: 1, label: '1' },
+                  { value: 2, label: '2' },
+                  { value: 3, label: '3' },
+                  { value: 5, label: '5' },
+                ]"
+                tabular
+              />
             </div>
           </div>
           <div class="flex flex-wrap items-center gap-1.5 text-xs">
@@ -725,10 +740,13 @@ async function stopAll() {
         </div>
         <div>
           <label class="mb-1 block text-xs font-medium text-slate-600">调度方式</label>
-          <select v-model="editSchedKind" class="select">
-            <option value="daily">每日定时循环</option>
-            <option value="once">单次定时执行</option>
-          </select>
+          <AppSelect
+            v-model="editSchedKind"
+            :options="[
+              { value: 'daily', label: '每日定时循环' },
+              { value: 'once', label: '单次定时执行' },
+            ]"
+          />
         </div>
         <div v-if="editSchedKind === 'daily'" class="space-y-2.5">
           <div class="grid grid-cols-2 gap-3">

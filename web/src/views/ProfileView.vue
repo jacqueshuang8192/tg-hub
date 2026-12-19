@@ -5,6 +5,7 @@
 import { computed, ref, watch } from 'vue'
 import { ImagePlus, Search, Shuffle, Sparkles, X } from 'lucide-vue-next'
 import { accountLabel, api, statusBadgeClass } from '../api/client'
+import AppSelect from '../components/AppSelect.vue'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
 import { askConfirm, store, toast } from '../stores/app'
 
@@ -442,10 +443,13 @@ const profileTasks = computed(() =>
               </div>
               <div>
                 <label class="mb-1 block text-xs text-slate-500">随机字符池</label>
-                <select v-model="suffixMode" class="select">
-                  <option value="digits">纯数字后缀</option>
-                  <option value="alnum">字母 + 数字</option>
-                </select>
+                <AppSelect
+                  v-model="suffixMode"
+                  :options="[
+                    { value: 'digits', label: '纯数字后缀' },
+                    { value: 'alnum', label: '字母 + 数字' },
+                  ]"
+                />
               </div>
             </div>
             <div class="flex flex-wrap items-center justify-between gap-2 text-xs">

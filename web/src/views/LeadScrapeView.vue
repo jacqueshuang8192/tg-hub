@@ -31,6 +31,7 @@ import {
   type ScrapedLead,
   type ScrapeStats,
 } from '../api/client'
+import AppSelect from '../components/AppSelect.vue'
 import TargetPickerModal from '../components/TargetPickerModal.vue'
 import { askConfirm, store, toast } from '../stores/app'
 
@@ -559,12 +560,15 @@ function activityBadgeClass(label?: string): string {
 
           <div class="md:col-span-2">
             <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">活跃度筛选</label>
-            <select v-model="activityFilter" class="select">
-              <option value="all">全部活跃度</option>
-              <option value="online_or_recently">仅在线 / 近期活跃</option>
-              <option value="within_week">一周内活跃</option>
-              <option value="within_month">一月内活跃</option>
-            </select>
+            <AppSelect
+              v-model="activityFilter"
+              :options="[
+                { value: 'all', label: '全部活跃度' },
+                { value: 'online_or_recently', label: '仅在线 / 近期活跃' },
+                { value: 'within_week', label: '一周内活跃' },
+                { value: 'within_month', label: '一月内活跃' },
+              ]"
+            />
           </div>
 
           <div class="md:col-span-2">
@@ -885,10 +889,13 @@ function activityBadgeClass(label?: string): string {
             class="flex flex-wrap items-center gap-2 rounded-[6px] bg-[var(--accent-soft)] px-3 py-2 text-xs"
           >
             <span class="font-semibold text-[var(--accent)] tabular-nums">已选 {{ selectedPoolIds.size }} 条：</span>
-            <select v-model="batchStatus" class="select !w-auto !bg-[var(--surface)] !py-1 !text-xs">
-              <option value="">不改状态…</option>
-              <option v-for="o in CRM_STATUS_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
-            </select>
+            <AppSelect
+              v-model="batchStatus"
+              :options="[{ value: '', label: '不改状态…' }, ...CRM_STATUS_OPTIONS]"
+              size="xs"
+              surface="card"
+              fit
+            />
             <input
               v-model="batchTag"
               class="input !w-36 !bg-[var(--surface)] !py-1 !text-xs"
@@ -946,13 +953,13 @@ function activityBadgeClass(label?: string): string {
                   </div>
                 </td>
                 <td>
-                  <select
-                    :value="e.status"
-                    class="select !w-auto !py-1 !text-xs"
-                    @change="updateLeadStatus(e, ($event.target as HTMLSelectElement).value as LeadCrmStatus)"
-                  >
-                    <option v-for="o in CRM_STATUS_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
-                  </select>
+                  <AppSelect
+                    :model-value="e.status"
+                    :options="CRM_STATUS_OPTIONS"
+                    size="xs"
+                    fit
+                    @update:model-value="updateLeadStatus(e, $event)"
+                  />
                 </td>
                 <td>
                   <div class="max-w-[160px] truncate text-xs text-[var(--ink-secondary)]">
@@ -1016,12 +1023,13 @@ function activityBadgeClass(label?: string): string {
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div>
             <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">解析探测账号（仅解析 @用户名时使用）</label>
-            <select v-model="importAccountId" class="select text-xs">
-              <option value="">自动选用首个健康号</option>
-              <option v-for="a in healthyAccounts" :key="a.id" :value="a.id">
-                {{ accountLabel(a) }}
-              </option>
-            </select>
+            <AppSelect
+              v-model="importAccountId"
+              :options="[
+                { value: '', label: '自动选用首个健康号' },
+                ...healthyAccounts.map((a) => ({ value: a.id, label: accountLabel(a) })),
+              ]"
+            />
           </div>
           <div>
             <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">统一来源标签</label>

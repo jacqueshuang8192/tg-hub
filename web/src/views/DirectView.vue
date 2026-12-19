@@ -26,6 +26,7 @@ import {
   type DedupEntry,
   type TaskKind,
 } from '../api/client'
+import AppSelect from '../components/AppSelect.vue'
 import MessageTemplateBar from '../components/MessageTemplateBar.vue'
 import TargetPickerModal from '../components/TargetPickerModal.vue'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
@@ -618,12 +619,12 @@ async function del(id: string) {
           <label class="mb-1.5 block text-xs font-medium text-slate-600">
             解析账号（用于解析 @用户名 或数字 ID）
           </label>
-          <select v-model="listReaderAccountId" class="select">
-            <option value="">请选择解析账号…</option>
-            <option v-for="a in store.accounts" :key="a.id" :value="a.id">
-              {{ accountLabel(a) }} ({{ a.status }})
-            </option>
-          </select>
+          <AppSelect
+            v-model="listReaderAccountId"
+            :options="store.accounts.map((a) => ({ value: a.id, label: `${accountLabel(a)} (${a.status})` }))"
+            placeholder="请选择解析账号…"
+            empty-text="暂无可用账号"
+          />
         </div>
         <div v-else>
           <label class="mb-1.5 block text-xs font-medium text-slate-600">
@@ -756,10 +757,17 @@ async function del(id: string) {
         <div class="space-y-1.5">
           <div class="flex items-center justify-between gap-2">
             <label class="text-xs font-medium text-slate-600">触发关键词（每行一个）</label>
-            <select v-model="matchMode" class="select !w-auto !py-1 !text-xs">
-              <option value="contains">包含匹配（不区分大小写）</option>
-              <option value="regex">正则表达式（Regex）</option>
-            </select>
+            <AppSelect
+              v-model="matchMode"
+              :options="[
+                { value: 'contains', label: '包含匹配（不区分大小写）' },
+                { value: 'regex', label: '正则表达式（Regex）' },
+              ]"
+              size="xs"
+              fit
+              align="right"
+              :menu-min-width="210"
+            />
           </div>
           <textarea
             v-model="keywordsText"
@@ -888,11 +896,17 @@ async function del(id: string) {
             <code v-pre>{{name}}</code> / <code v-pre>{{first_name}}</code> / <code v-pre>{{username}}</code> /
             <code v-pre>{{group_title}}</code> / <code v-pre>{{keyword}}</code>）
           </label>
-          <select v-model="parseMode" class="select !w-auto !py-1 !text-xs">
-            <option value="plain">纯文本</option>
-            <option value="markdown">Markdown</option>
-            <option value="html">HTML</option>
-          </select>
+          <AppSelect
+            v-model="parseMode"
+            :options="[
+              { value: 'plain', label: '纯文本' },
+              { value: 'markdown', label: 'Markdown' },
+              { value: 'html', label: 'HTML' },
+            ]"
+            size="xs"
+            fit
+            align="right"
+          />
         </div>
         <MessageTemplateBar v-model="text" category="direct" />
         <textarea v-model="text" rows="3" class="textarea" placeholder="请输入要发送的私信内容，支持 {词A|词B} 随机化与 {{name}} 变量…"></textarea>
@@ -946,11 +960,17 @@ async function del(id: string) {
         </div>
         <div class="flex flex-wrap items-center justify-between gap-2">
           <MessageTemplateBar v-model="text" category="direct" />
-          <select v-model="parseMode" class="select !w-auto !py-1 !text-xs">
-            <option value="plain">纯文本配文</option>
-            <option value="markdown">Markdown 配文</option>
-            <option value="html">HTML 配文</option>
-          </select>
+          <AppSelect
+            v-model="parseMode"
+            :options="[
+              { value: 'plain', label: '纯文本配文' },
+              { value: 'markdown', label: 'Markdown 配文' },
+              { value: 'html', label: 'HTML 配文' },
+            ]"
+            size="xs"
+            fit
+            align="right"
+          />
         </div>
         <textarea v-model="text" rows="2" class="textarea" placeholder="图片配文（选填，最多 1024 字符单位）"></textarea>
       </div>

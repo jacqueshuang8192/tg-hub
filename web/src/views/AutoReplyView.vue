@@ -22,6 +22,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import { accountLabel, api, statusBadgeClass, type AutoReplyRule } from '../api/client'
+import AppSelect from '../components/AppSelect.vue'
 import MessageTemplateBar from '../components/MessageTemplateBar.vue'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
 import { askConfirm, refreshAutoReplyRules, store, toast } from '../stores/app'
@@ -320,11 +321,14 @@ function matchModeLabel(m: string): string {
             </div>
             <div class="sm:col-span-4">
               <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">匹配方式</label>
-              <select v-model="ruleMatchMode" class="select">
-                <option value="contains">关键词包含（不区分大小写）</option>
-                <option value="regex">正则表达式（Regex）</option>
-                <option value="any">任意私聊兜底欢迎语</option>
-              </select>
+              <AppSelect
+                v-model="ruleMatchMode"
+                :options="[
+                  { value: 'contains', label: '关键词包含（不区分大小写）' },
+                  { value: 'regex', label: '正则表达式（Regex）' },
+                  { value: 'any', label: '任意私聊兜底欢迎语' },
+                ]"
+              />
             </div>
             <div class="sm:col-span-3">
               <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">优先级（小优先）</label>
@@ -339,7 +343,7 @@ function matchModeLabel(m: string): string {
               </label>
               <textarea
                 v-model="ruleKeywordsText"
-                rows="3"
+                rows="4"
                 class="textarea mono text-xs"
                 :placeholder="ruleMatchMode === 'regex' ? '多少钱|怎么(买|付|开户)' : '价格\n报价\n怎么买\n客服'"
               ></textarea>
@@ -350,7 +354,7 @@ function matchModeLabel(m: string): string {
               </label>
               <textarea
                 v-model="ruleExcludeText"
-                rows="3"
+                rows="4"
                 class="textarea text-xs"
                 placeholder="广告&#10;推广"
               ></textarea>
@@ -387,11 +391,17 @@ function matchModeLabel(m: string): string {
                 {{ ruleAiEnabled ? 'AI 故障兜底话术（强烈建议填写，支持 Spintax 与变量）' : '自动回复内容' }}（支持 <code>{你好|您好}</code> 与
                 <code v-pre>{{name}}</code> / <code v-pre>{{username}}</code> / <code v-pre>{{keyword}}</code>）
               </label>
-              <select v-model="ruleParseMode" class="select !w-auto !py-1 !text-xs">
-                <option value="plain">纯文本</option>
-                <option value="markdown">Markdown</option>
-                <option value="html">HTML</option>
-              </select>
+              <AppSelect
+                v-model="ruleParseMode"
+                :options="[
+                  { value: 'plain', label: '纯文本' },
+                  { value: 'markdown', label: 'Markdown' },
+                  { value: 'html', label: 'HTML' },
+                ]"
+                size="xs"
+                fit
+                align="right"
+              />
             </div>
             <MessageTemplateBar v-model="ruleReplyText" category="direct" />
             <textarea

@@ -5,6 +5,7 @@
 import { computed, ref, watch } from 'vue'
 import { CalendarClock, FolderSync, SearchCheck, Sparkles, Trash2 } from 'lucide-vue-next'
 import { accountLabel, api, statusBadgeClass, type LinkPrecheckResponse } from '../api/client'
+import AppSelect from '../components/AppSelect.vue'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
 import {
   createDraftController,
@@ -524,13 +525,19 @@ async function del(id: string) {
             </label>
             <label class="flex items-center gap-1.5">
               并发数
-              <select v-model.number="concurrency" class="select tabular-nums !w-auto !py-1 !text-xs">
-                <option :value="1">1（串行）</option>
-                <option :value="2">2 号并发</option>
-                <option :value="3">3 号并发</option>
-                <option :value="4">4 号并发</option>
-                <option :value="5">5 号并发</option>
-              </select>
+              <AppSelect
+                v-model="concurrency"
+                :options="[
+                  { value: 1, label: '1（串行）' },
+                  { value: 2, label: '2 号并发' },
+                  { value: 3, label: '3 号并发' },
+                  { value: 4, label: '4 号并发' },
+                  { value: 5, label: '5 号并发' },
+                ]"
+                size="xs"
+                fit
+                tabular
+              />
             </label>
             <label
               class="flex items-center gap-1.5"
@@ -603,15 +610,15 @@ async function del(id: string) {
           <span class="text-[11px] text-slate-400">探测号：{{ precheckResult.account_label }}</span>
         </div>
         <div class="flex flex-wrap items-center gap-1.5">
-          <select
+          <AppSelect
             v-model="precheckProbeAccountId"
-            class="select !w-auto !py-1 !text-xs"
+            :options="healthyAccounts.map((a) => ({ value: a.id, label: accountLabel(a) }))"
+            placeholder="选择探测账号…"
+            empty-text="暂无健康账号"
+            size="xs"
+            fit
             title="切换探测账号"
-          >
-            <option v-for="a in healthyAccounts" :key="a.id" :value="a.id">
-              {{ accountLabel(a) }}
-            </option>
-          </select>
+          />
           <button
             v-if="precheckResult.invalid_count > 0"
             type="button"
@@ -742,10 +749,13 @@ async function del(id: string) {
           <div class="grid grid-cols-2 gap-3">
             <div>
               <label class="mb-1 block text-xs font-medium text-slate-600">调度周期</label>
-              <select v-model="schedKind" class="select">
-                <option value="daily">每日循环执行</option>
-                <option value="once">单次定时执行</option>
-              </select>
+              <AppSelect
+                v-model="schedKind"
+                :options="[
+                  { value: 'daily', label: '每日循环执行' },
+                  { value: 'once', label: '单次定时执行' },
+                ]"
+              />
             </div>
             <div v-if="schedKind === 'daily'">
               <label class="mb-1 block text-xs font-medium text-slate-600">每日触发时间</label>
@@ -829,12 +839,12 @@ async function del(id: string) {
         <div class="mt-4 space-y-3">
           <div>
             <label class="mb-1 block text-xs font-medium text-slate-600">选择主号</label>
-            <select v-model="syncMasterId" class="select">
-              <option value="">请选择主号…</option>
-              <option v-for="a in store.accounts" :key="a.id" :value="a.id">
-                {{ accountLabel(a) }} {{ a.is_master ? '(主号)' : '' }}
-              </option>
-            </select>
+            <AppSelect
+              v-model="syncMasterId"
+              :options="store.accounts.map((a) => ({ value: a.id, label: `${accountLabel(a)}${a.is_master ? ' (主号)' : ''}` }))"
+              placeholder="请选择主号…"
+              empty-text="暂无可用账号"
+            />
           </div>
           <label class="flex cursor-pointer items-center gap-2 text-xs text-slate-700">
             <input type="checkbox" v-model="syncIncludeChannels" />

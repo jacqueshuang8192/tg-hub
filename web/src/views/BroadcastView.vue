@@ -5,6 +5,7 @@
 import { computed, ref, watch } from 'vue'
 import { CalendarClock, Copy, FolderOpen, ImagePlus, RotateCcw, Send, Sparkles, X } from 'lucide-vue-next'
 import { api, statusBadgeClass, type BroadcastTarget } from '../api/client'
+import AppSelect from '../components/AppSelect.vue'
 import MessageTemplateBar from '../components/MessageTemplateBar.vue'
 import TargetPickerModal from '../components/TargetPickerModal.vue'
 import {
@@ -461,18 +462,18 @@ async function del(id: string) {
 
       <!-- Segmented Send Mode + Name -->
       <div class="grid grid-cols-1 gap-3.5 md:grid-cols-12">
-        <div class="md:col-span-5">
+        <div class="md:col-span-6">
           <label class="mb-1.5 block text-xs font-medium text-slate-600">发送模式</label>
           <div class="segmented w-full">
             <button
               v-for="m in [
-                { k: 'text', l: '纯文字 / 富文本' },
+                { k: 'text', l: '文字 / 富文本' },
                 { k: 'forward', l: '转发频道消息' },
                 { k: 'photo', l: '图片 + 配文' },
               ]"
               :key="m.k"
               type="button"
-              class="segmented-btn flex-1"
+              class="segmented-btn flex-1 whitespace-nowrap"
               :class="mode === m.k ? 'segmented-btn-active' : ''"
               @click="mode = m.k as any"
             >
@@ -480,7 +481,7 @@ async function del(id: string) {
             </button>
           </div>
         </div>
-        <div class="md:col-span-7">
+        <div class="md:col-span-6">
           <label class="mb-1.5 block text-xs font-medium text-slate-600">任务名称（可选）</label>
           <input v-model="taskName" class="input" placeholder="留空自动生成，例如：群发任务 12:30:00" />
         </div>
@@ -513,13 +514,18 @@ async function del(id: string) {
         </div>
         <div>
           <label class="mb-1 block text-xs font-medium text-slate-600">多号并发数（1–5）</label>
-          <select v-model.number="concurrency" class="select tabular-nums">
-            <option :value="1">1（串行最稳）</option>
-            <option :value="2">2 个账号并发</option>
-            <option :value="3">3 个账号并发</option>
-            <option :value="4">4 个账号并发</option>
-            <option :value="5">5 个账号并发</option>
-          </select>
+          <AppSelect
+            v-model="concurrency"
+            :options="[
+              { value: 1, label: '1 并发', hint: '串行最稳妥' },
+              { value: 2, label: '2 号并发' },
+              { value: 3, label: '3 号并发' },
+              { value: 4, label: '4 号并发' },
+              { value: 5, label: '5 号并发' },
+            ]"
+            :menu-min-width="148"
+            tabular
+          />
         </div>
         <div>
           <label class="mb-1 block text-xs font-medium text-slate-600">活跃时段（留空全天）</label>
@@ -556,11 +562,18 @@ async function del(id: string) {
               {{ showAltTexts ? '隐藏多文案轮播池' : `多文案轮播池${parsedAltTexts.length ? ` (+${parsedAltTexts.length})` : ''}` }}
             </button>
             <span class="text-slate-400">格式：</span>
-            <select v-model="parseMode" class="select !w-auto !py-1 !text-xs">
-              <option value="plain">纯文本</option>
-              <option value="markdown">Markdown（**加粗** / [链接](url)）</option>
-              <option value="html">HTML（&lt;b&gt;加粗&lt;/b&gt; / &lt;a href&gt;）</option>
-            </select>
+            <AppSelect
+              v-model="parseMode"
+              :options="[
+                { value: 'plain', label: '纯文本' },
+                { value: 'markdown', label: 'Markdown（**加粗** / [链接](url)）' },
+                { value: 'html', label: 'HTML（<b>加粗</b> / <a href>）' },
+              ]"
+              size="xs"
+              fit
+              align="right"
+              :menu-min-width="230"
+            />
           </div>
         </div>
         <MessageTemplateBar v-model="text" category="broadcast" />
@@ -633,11 +646,17 @@ async function del(id: string) {
             >
               {{ showAltTexts ? '隐藏多配文轮播' : `多配文轮播${parsedAltTexts.length ? ` (+${parsedAltTexts.length})` : ''}` }}
             </button>
-            <select v-model="parseMode" class="select !w-auto !py-1 !text-xs">
-              <option value="plain">纯文本配文</option>
-              <option value="markdown">Markdown 配文</option>
-              <option value="html">HTML 配文</option>
-            </select>
+            <AppSelect
+              v-model="parseMode"
+              :options="[
+                { value: 'plain', label: '纯文本配文' },
+                { value: 'markdown', label: 'Markdown 配文' },
+                { value: 'html', label: 'HTML 配文' },
+              ]"
+              size="xs"
+              fit
+              align="right"
+            />
           </div>
         </div>
         <textarea v-model="text" rows="3" class="textarea" placeholder="图片配文（选填，最多 1024 字符单位，支持 {词A|词B} 与 {{group_title}} 变量）"></textarea>

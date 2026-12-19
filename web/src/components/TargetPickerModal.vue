@@ -12,6 +12,7 @@ import {
   type TargetPreset,
 } from '../api/client'
 import { refreshPresets, store, toast } from '../stores/app'
+import AppSelect from './AppSelect.vue'
 
 const props = defineProps<{
   open: boolean
@@ -27,6 +28,12 @@ const emit = defineEmits<{
 }>()
 
 const activeAccountId = ref('')
+const accountOptions = computed(() =>
+  store.accounts.map((acc) => ({
+    value: acc.id,
+    label: `${accountLabel(acc)} (${acc.status})`,
+  })),
+)
 const groupsByAccount = ref<
   Record<string, { fetched_at: string; complete: boolean; note: string; groups: JoinedGroupInfo[] }>
 >({})
@@ -437,11 +444,13 @@ function confirm() {
       <!-- Controls + Batch Refresh + Filters -->
       <div class="space-y-2 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-6 py-3">
         <div class="flex flex-wrap items-center gap-2">
-          <select v-model="activeAccountId" class="select !w-64">
-            <option v-for="acc in store.accounts" :key="acc.id" :value="acc.id">
-              {{ accountLabel(acc) }} ({{ acc.status }})
-            </option>
-          </select>
+          <AppSelect
+            v-model="activeAccountId"
+            :options="accountOptions"
+            placeholder="选择账号…"
+            empty-text="暂无可用账号"
+            class="!w-64"
+          />
           <button class="btn btn-primary btn-sm" :disabled="loadingAccount || !activeAccountId" @click="refreshLive">
             <RefreshCw class="h-3.5 w-3.5" :class="loadingAccount ? 'animate-spin' : ''" />
             {{ loadingAccount ? '正在拉取…' : '刷新当前号' }}

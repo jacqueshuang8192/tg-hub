@@ -11,6 +11,7 @@ import { Activity, CheckCircle2, Phone, QrCode, RefreshCw, ShieldAlert } from 'l
 import { api, type AccountConnection, type ProxyTestResult } from '../../api/client'
 import { toast } from '../../stores/app'
 import { renderQrSvg } from '../../utils/qrSvg'
+import AppSelect from '../AppSelect.vue'
 
 const props = defineProps<{
   open: boolean
@@ -432,10 +433,13 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <div v-if="conn.mode === 'proxy'" class="surface-muted grid grid-cols-2 gap-2.5 p-3">
-            <select v-model="conn.proxy_type" class="select">
-              <option value="socks5">SOCKS5</option>
-              <option value="http">HTTP CONNECT</option>
-            </select>
+            <AppSelect
+              v-model="conn.proxy_type"
+              :options="[
+                { value: 'socks5', label: 'SOCKS5' },
+                { value: 'http', label: 'HTTP CONNECT' },
+              ]"
+            />
             <input
               v-model.number="conn.port"
               type="number"

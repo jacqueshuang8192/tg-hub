@@ -8,6 +8,7 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { KeyRound, Laptop, ShieldCheck, ShieldOff } from 'lucide-vue-next'
 import { api } from '../../api/client'
 import { askConfirm, store, toast } from '../../stores/app'
+import AppSelect from '../AppSelect.vue'
 
 const props = defineProps<{
   open: boolean
@@ -230,11 +231,15 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
           </div>
           <div>
             <label class="mb-1 block font-medium text-slate-600">执行并发数</label>
-            <select v-model.number="concurrency" class="select">
-              <option :value="1">1 并发（最稳妥）</option>
-              <option :value="2">2 并发（独立代理推荐）</option>
-              <option :value="3">3 并发</option>
-            </select>
+            <AppSelect
+              v-model="concurrency"
+              :options="[
+                { value: 1, label: '1 并发（最稳妥）' },
+                { value: 2, label: '2 并发（独立代理推荐）' },
+                { value: 3, label: '3 并发' },
+              ]"
+              tabular
+            />
           </div>
         </div>
       </div>

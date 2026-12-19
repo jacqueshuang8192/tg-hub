@@ -7,6 +7,7 @@
 import { ref, watch } from 'vue'
 import { api, type AccountConnection, type ProxyType } from '../../api/client'
 import { toast } from '../../stores/app'
+import AppSelect from '../AppSelect.vue'
 
 const props = defineProps<{
   open: boolean
@@ -101,10 +102,15 @@ async function submit() {
         <template v-if="mode === 'pool'">
           <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
             <span>每行一条代理，支持多种常见格式：</span>
-            <select v-model="defaultType" class="select !w-auto !py-1 !text-xs">
-              <option value="socks5">无协议前缀默认 SOCKS5</option>
-              <option value="http">无协议前缀默认 HTTP</option>
-            </select>
+            <AppSelect
+              v-model="defaultType"
+              :options="[
+                { value: 'socks5', label: '无协议前缀默认 SOCKS5' },
+                { value: 'http', label: '无协议前缀默认 HTTP' },
+              ]"
+              size="xs"
+              fit
+            />
           </div>
           <textarea
             v-model="proxyLines"
@@ -136,10 +142,13 @@ async function submit() {
             </button>
           </div>
           <div v-if="singleConn.mode === 'proxy'" class="surface-muted grid grid-cols-2 gap-2.5 p-3">
-            <select v-model="singleConn.proxy_type" class="select">
-              <option value="socks5">SOCKS5</option>
-              <option value="http">HTTP CONNECT</option>
-            </select>
+            <AppSelect
+              v-model="singleConn.proxy_type"
+              :options="[
+                { value: 'socks5', label: 'SOCKS5' },
+                { value: 'http', label: 'HTTP CONNECT' },
+              ]"
+            />
             <input v-model.number="singleConn.port" type="number" class="input tabular-nums" placeholder="端口" />
             <input v-model="singleConn.addr" class="input mono col-span-2" placeholder="代理 IP 或域名" />
             <input v-model="singleConn.username" class="input" placeholder="用户名（可选）" />

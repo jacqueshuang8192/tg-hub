@@ -16,6 +16,7 @@ import {
   Trash2,
 } from 'lucide-vue-next'
 import { accountLabel, api, statusBadgeClass, type ScheduledJob } from '../api/client'
+import AppSelect from '../components/AppSelect.vue'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
 import { askConfirm, refreshSchedules, store, toast } from '../stores/app'
 
@@ -369,12 +370,20 @@ async function deleteWarmupTask(id: string) {
             </label>
             <label class="flex items-center gap-1.5 text-[var(--muted)] sm:col-span-3">
               并发数
-              <select v-model.number="concurrency" class="select !w-auto !bg-[var(--surface)] !py-1 !text-xs">
-                <option :value="1">1</option>
-                <option :value="2">2</option>
-                <option :value="3">3</option>
-                <option :value="5">5</option>
-              </select>
+              <AppSelect
+                v-model="concurrency"
+                :options="[
+                  { value: 1, label: '1' },
+                  { value: 2, label: '2' },
+                  { value: 3, label: '3' },
+                  { value: 5, label: '5' },
+                ]"
+                size="xs"
+                surface="card"
+                fit
+                tabular
+                :menu-min-width="88"
+              />
             </label>
           </div>
 

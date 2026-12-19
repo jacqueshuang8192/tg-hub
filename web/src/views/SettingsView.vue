@@ -37,6 +37,7 @@ import {
   type StorageUsageStats,
   type UserRole,
 } from '../api/client'
+import AppSelect from '../components/AppSelect.vue'
 import { askConfirm, refreshAll, refreshPanelUsers, store, toast } from '../stores/app'
 
 const draft = ref<AppSettings>({
@@ -870,9 +871,13 @@ async function submitPasswordChange() {
           <div class="grid grid-cols-1 gap-3 md:grid-cols-3">
             <div>
               <label class="mb-1 block font-medium text-slate-600">接口协议</label>
-              <select
+              <AppSelect
                 v-model="draft.translate_provider"
-                class="select !bg-[var(--surface)]"
+                :options="[
+                  { value: 'openai', label: 'OpenAI 兼容（OpenAI / DeepSeek / OpenRouter / OneAPI）' },
+                  { value: 'deepl', label: 'DeepL API（Free / Pro）' },
+                ]"
+                surface="card"
                 @change="
                   () => {
                     if (draft.translate_provider === 'deepl' && (!draft.translate_api_url || draft.translate_api_url.includes('openai'))) {
@@ -882,10 +887,7 @@ async function submitPasswordChange() {
                     }
                   }
                 "
-              >
-                <option value="openai">OpenAI 兼容（OpenAI / DeepSeek / OpenRouter / OneAPI）</option>
-                <option value="deepl">DeepL API（Free / Pro）</option>
-              </select>
+              />
             </div>
             <div v-if="draft.translate_provider !== 'deepl'">
               <label class="mb-1 block font-medium text-slate-600">模型名称</label>
@@ -897,14 +899,18 @@ async function submitPasswordChange() {
             </div>
             <div>
               <label class="mb-1 block font-medium text-slate-600">收件箱默认译入语种</label>
-              <select v-model="draft.translate_default_target" class="select !bg-[var(--surface)]">
-                <option value="zh-CN">简体中文 (zh-CN)</option>
-                <option value="zh-TW">繁體中文 (zh-TW)</option>
-                <option value="en">English (en)</option>
-                <option value="ru">Русский (ru)</option>
-                <option value="es">Español (es)</option>
-                <option value="ja">日本語 (ja)</option>
-              </select>
+              <AppSelect
+                v-model="draft.translate_default_target"
+                :options="[
+                  { value: 'zh-CN', label: '简体中文 (zh-CN)' },
+                  { value: 'zh-TW', label: '繁體中文 (zh-TW)' },
+                  { value: 'en', label: 'English (en)' },
+                  { value: 'ru', label: 'Русский (ru)' },
+                  { value: 'es', label: 'Español (es)' },
+                  { value: 'ja', label: '日本語 (ja)' },
+                ]"
+                surface="card"
+              />
             </div>
           </div>
           <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -1037,11 +1043,15 @@ async function submitPasswordChange() {
             class="input !bg-[var(--surface)] text-xs"
             placeholder="初始密码（至少 6 位）"
           />
-          <select v-model="newUserForm.role" class="select !bg-[var(--surface)] text-xs">
-            <option value="operator">运营员（禁导出与系统设置）</option>
-            <option value="support">仅客服回复（仅收件箱与回复）</option>
-            <option value="admin">超级管理员（全部权限）</option>
-          </select>
+          <AppSelect
+            v-model="newUserForm.role"
+            :options="[
+              { value: 'operator', label: '运营员（禁导出与系统设置）' },
+              { value: 'support', label: '仅客服回复（仅收件箱与回复）' },
+              { value: 'admin', label: '超级管理员（全部权限）' },
+            ]"
+            surface="card"
+          />
           <input
             v-model="newUserForm.remark"
             class="input !bg-[var(--surface)] text-xs"
@@ -1080,16 +1090,19 @@ async function submitPasswordChange() {
                 </div>
               </div>
               <div class="flex flex-wrap items-center gap-1.5">
-                <select
-                  :value="u.role"
-                  class="select !h-7 !w-auto !py-0 !text-[11px]"
+                <AppSelect
+                  :model-value="u.role"
+                  :options="[
+                    { value: 'operator', label: '运营员' },
+                    { value: 'support', label: '仅客服回复' },
+                    { value: 'admin', label: '超级管理员' },
+                  ]"
+                  size="xs"
+                  fit
+                  align="right"
                   :disabled="updatingUserId === u.id"
-                  @change="changeSubUserRole(u, ($event.target as HTMLSelectElement).value as UserRole)"
-                >
-                  <option value="operator">运营员</option>
-                  <option value="support">仅客服回复</option>
-                  <option value="admin">超级管理员</option>
-                </select>
+                  @update:model-value="changeSubUserRole(u, $event)"
+                />
                 <button
                   type="button"
                   class="btn btn-xs"

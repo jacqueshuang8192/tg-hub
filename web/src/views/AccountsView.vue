@@ -36,6 +36,7 @@ import {
   type JoinedGroupInfo,
   type ProxyTestResult,
 } from '../api/client'
+import AppSelect from '../components/AppSelect.vue'
 import AccountSecurityModal from '../components/accounts/AccountSecurityModal.vue'
 import BatchProxyModal from '../components/accounts/BatchProxyModal.vue'
 import BatchSecurityModal from '../components/accounts/BatchSecurityModal.vue'
@@ -755,16 +756,19 @@ async function runMuteArchive(saveExcl: boolean) {
             {{ exportingString ? '导出中…' : '导出 StringSession' }}
           </button>
           <div class="mx-0.5 hidden h-5 w-px bg-slate-200 sm:block"></div>
-          <select
-            v-model.number="checkConcurrency"
-            class="select !w-auto !py-1.5 !text-xs"
+          <AppSelect
+            v-model="checkConcurrency"
+            :options="[
+              { value: 1, label: '体检 1并发' },
+              { value: 2, label: '体检 2并发' },
+              { value: 3, label: '体检 3并发' },
+              { value: 5, label: '体检 5并发' },
+            ]"
+            size="sm"
+            fit
+            tabular
             title="登录检测与双向检测并发账号数（独立代理建议 3–5 并发，可提速 3–5 倍）"
-          >
-            <option :value="1">体检 1并发</option>
-            <option :value="2">体检 2并发</option>
-            <option :value="3">体检 3并发</option>
-            <option :value="5">体检 5并发</option>
-          </select>
+          />
           <button class="btn" :disabled="selectedIds.size === 0" @click="startLoginCheck">
             <RefreshCw class="h-3.5 w-3.5" />
             检测登录 <span v-if="selectedIds.size" class="tabular-nums">({{ selectedIds.size }})</span>
@@ -830,17 +834,19 @@ async function runMuteArchive(saveExcl: boolean) {
               @input="page = 1"
             />
           </div>
-          <select
+          <AppSelect
             v-model="statusFilter"
-            class="select !w-auto"
+            :options="[
+              { value: 'all', label: `全部状态 (${store.accounts.length})` },
+              { value: 'valid', label: '仅看可用' },
+              { value: 'restricted', label: '双向 / 永久受限' },
+              { value: 'invalid', label: '登录失效 / 连接失败' },
+              { value: 'unchecked', label: '尚未检测' },
+            ]"
+            fit
+            :menu-min-width="180"
             @change="page = 1"
-          >
-            <option value="all">全部状态 ({{ store.accounts.length }})</option>
-            <option value="valid">仅看可用</option>
-            <option value="restricted">双向 / 永久受限</option>
-            <option value="invalid">登录失效 / 连接失败</option>
-            <option value="unchecked">尚未检测</option>
-          </select>
+          />
         </div>
 
         <div class="flex flex-wrap items-center gap-1.5">
@@ -1132,16 +1138,20 @@ async function runMuteArchive(saveExcl: boolean) {
             <span class="tabular-nums">
               第 {{ page }} / {{ totalPages }} 页 · 共 {{ filtered.length }} 个账号 · 已勾选 {{ selectedIds.size }} 个
             </span>
-            <select
-              v-model.number="pageSize"
-              class="select !w-auto !py-1 !text-xs"
+            <AppSelect
+              v-model="pageSize"
+              :options="[
+                { value: 10, label: '10 条/页' },
+                { value: 20, label: '20 条/页' },
+                { value: 50, label: '50 条/页' },
+                { value: 100, label: '100 条/页' },
+              ]"
+              size="xs"
+              fit
+              align="right"
+              tabular
               @change="page = 1"
-            >
-              <option :value="10">10 条/页</option>
-              <option :value="20">20 条/页</option>
-              <option :value="50">50 条/页</option>
-              <option :value="100">100 条/页</option>
-            </select>
+            />
           </div>
           <div class="flex gap-1.5">
             <button class="btn btn-xs" :disabled="page <= 1" @click="page--">上一页</button>
@@ -1238,19 +1248,25 @@ async function runMuteArchive(saveExcl: boolean) {
             </div>
             <div class="sm:col-span-2">
               <label class="mb-1 block text-xs font-medium text-slate-600">默认连接方式</label>
-              <select v-model="importConn.mode" class="select">
-                <option value="global">跟随全局设置</option>
-                <option value="direct">直连（不用代理）</option>
-                <option value="proxy">独立代理</option>
-              </select>
+              <AppSelect
+                v-model="importConn.mode"
+                :options="[
+                  { value: 'global', label: '跟随全局设置' },
+                  { value: 'direct', label: '直连（不用代理）' },
+                  { value: 'proxy', label: '独立代理' },
+                ]"
+              />
             </div>
           </div>
 
           <div v-if="importConn.mode === 'proxy'" class="surface-muted grid grid-cols-2 gap-2.5 p-3">
-            <select v-model="importConn.proxy_type" class="select">
-              <option value="socks5">SOCKS5</option>
-              <option value="http">HTTP</option>
-            </select>
+            <AppSelect
+              v-model="importConn.proxy_type"
+              :options="[
+                { value: 'socks5', label: 'SOCKS5' },
+                { value: 'http', label: 'HTTP' },
+              ]"
+            />
             <input v-model.number="importConn.port" type="number" class="input tabular-nums" placeholder="端口" />
             <input v-model="importConn.addr" class="input col-span-2" placeholder="代理 IP 或域名" />
             <input v-model="importConn.username" class="input" placeholder="用户名（可选）" />
@@ -1342,10 +1358,13 @@ async function runMuteArchive(saveExcl: boolean) {
           </div>
           <template v-if="connDraft.mode === 'proxy'">
             <div class="grid grid-cols-2 gap-2.5">
-              <select v-model="connDraft.proxy_type" class="select">
-                <option value="socks5">SOCKS5</option>
-                <option value="http">HTTP CONNECT</option>
-              </select>
+              <AppSelect
+                v-model="connDraft.proxy_type"
+                :options="[
+                  { value: 'socks5', label: 'SOCKS5' },
+                  { value: 'http', label: 'HTTP CONNECT' },
+                ]"
+              />
               <input v-model.number="connDraft.port" type="number" class="input tabular-nums" placeholder="端口" />
             </div>
             <input v-model="connDraft.addr" class="input mono" placeholder="代理 IP 或域名，如 127.0.0.1" />

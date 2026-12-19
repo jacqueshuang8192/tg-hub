@@ -5,6 +5,7 @@
 import { computed, ref, watch } from 'vue'
 import { Download, FileSpreadsheet, RefreshCw, Search, Trash2 } from 'lucide-vue-next'
 import { api, statusBadgeClass } from '../api/client'
+import AppSelect from '../components/AppSelect.vue'
 import { askConfirm, store, toast } from '../stores/app'
 
 const search = ref('')
@@ -140,19 +141,29 @@ function exportCsv() {
               @input="page = 1"
             />
           </div>
-          <select v-model="phoneFilter" class="select !w-auto" @change="page = 1">
-            <option value="">全部账号</option>
-            <option v-for="p in distinctPhones" :key="p" :value="p">{{ p }}</option>
-          </select>
-          <select v-model="stateFilter" class="select !w-auto" @change="page = 1">
-            <option value="">全部状态</option>
-            <option value="成功">成功</option>
-            <option value="失败">失败</option>
-            <option value="跳过">跳过</option>
-            <option value="结果未知">结果未知</option>
-            <option value="正常">正常</option>
-            <option value="双向受限">双向受限</option>
-          </select>
+          <AppSelect
+            v-model="phoneFilter"
+            :options="[
+              { value: '', label: '全部账号' },
+              ...distinctPhones.map((p) => ({ value: p, label: p })),
+            ]"
+            fit
+            @change="page = 1"
+          />
+          <AppSelect
+            v-model="stateFilter"
+            :options="[
+              { value: '', label: '全部状态' },
+              { value: '成功', label: '成功' },
+              { value: '失败', label: '失败' },
+              { value: '跳过', label: '跳过' },
+              { value: '结果未知', label: '结果未知' },
+              { value: '正常', label: '正常' },
+              { value: '双向受限', label: '双向受限' },
+            ]"
+            fit
+            @change="page = 1"
+          />
           <input v-model="dateFrom" type="date" class="input !w-auto !text-xs" title="开始日期" @change="page = 1" />
           <span class="text-xs text-slate-400">~</span>
           <input v-model="dateTo" type="date" class="input !w-auto !text-xs" title="结束日期" @change="page = 1" />
@@ -235,15 +246,19 @@ function exportCsv() {
       <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] bg-[var(--surface-alt)] px-5 py-3 text-xs text-slate-500">
         <div class="flex items-center gap-2.5">
           <span class="tabular-nums">第 {{ page }} / {{ totalPages }} 页</span>
-          <select
-            v-model.number="pageSize"
-            class="select !w-auto !py-1 !text-xs"
+          <AppSelect
+            v-model="pageSize"
+            :options="[
+              { value: 20, label: '20 条/页' },
+              { value: 50, label: '50 条/页' },
+              { value: 100, label: '100 条/页' },
+            ]"
+            size="xs"
+            fit
+            align="right"
+            tabular
             @change="page = 1"
-          >
-            <option :value="20">20 条/页</option>
-            <option :value="50">50 条/页</option>
-            <option :value="100">100 条/页</option>
-          </select>
+          />
         </div>
         <div class="flex gap-2">
           <button class="btn btn-xs" :disabled="page <= 1" @click="page--">上一页</button>

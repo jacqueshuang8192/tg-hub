@@ -9,6 +9,7 @@ import { ref, watch } from 'vue'
 import { Activity, ArrowRightLeft, Globe, Plus, RefreshCw, Trash2, X } from 'lucide-vue-next'
 import { api, type ProxyPoolItem, type ProxyType } from '../../api/client'
 import { askConfirm, toast } from '../../stores/app'
+import AppSelect from '../AppSelect.vue'
 
 const props = defineProps<{
   open: boolean
@@ -213,10 +214,16 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
           <span class="font-medium text-[var(--ink)]">每行一条代理（支持 `socks5://user:pass@ip:port` / `ip:port:user:pass` / `ip:port`）</span>
           <div class="flex items-center gap-2">
             <input v-model="importNote" class="input !w-36 !bg-[var(--surface)] !py-1 !text-xs" placeholder="批次备注/地区…" />
-            <select v-model="importType" class="select !w-auto !bg-[var(--surface)] !py-1 !text-xs">
-              <option value="socks5">默认 SOCKS5</option>
-              <option value="http">默认 HTTP</option>
-            </select>
+            <AppSelect
+              v-model="importType"
+              :options="[
+                { value: 'socks5', label: '默认 SOCKS5' },
+                { value: 'http', label: '默认 HTTP' },
+              ]"
+              size="xs"
+              surface="card"
+              fit
+            />
           </div>
         </div>
         <textarea

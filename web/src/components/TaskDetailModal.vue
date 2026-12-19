@@ -6,6 +6,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Check, FileSpreadsheet, Pencil, Play, RefreshCw, Search, Square, X } from 'lucide-vue-next'
 import { api, statusBadgeClass, taskKindName, type TaskItemRecord } from '../api/client'
 import { onTaskItemEvent, store, toast } from '../stores/app'
+import AppSelect from './AppSelect.vue'
 
 const items = ref<TaskItemRecord[]>([])
 const loading = ref(false)
@@ -259,9 +260,12 @@ async function resume() {
               @input="page = 1"
             />
           </div>
-          <select v-model="stateFilter" class="select !w-36" @change="page = 1">
-            <option v-for="s in distinctStates" :key="s" :value="s">{{ s }}</option>
-          </select>
+          <AppSelect
+            v-model="stateFilter"
+            :options="distinctStates.map((s) => ({ value: s, label: s }))"
+            class="!w-36"
+            @change="page = 1"
+          />
           <button
             class="btn btn-xs"
             :disabled="filtered.length === 0"

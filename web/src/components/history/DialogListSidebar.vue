@@ -28,6 +28,7 @@ import {
   type UnifiedInboxItem,
 } from '../../api/client'
 import { store, toast } from '../../stores/app'
+import AppSelect from '../AppSelect.vue'
 import {
   dialogAvatarClass,
   dialogTypeLabel,
@@ -447,16 +448,15 @@ async function startNewChatByUsername() {
       <!-- 模式 A：单号会话头部控件 -->
       <template v-if="props.sidebarMode === 'single'">
         <div class="flex items-center gap-1.5">
-          <select
-            :value="selectedAccountId"
-            class="select flex-1 !py-1.5 !text-[12.5px]"
-            @change="emit('update:selectedAccountId', ($event.target as HTMLSelectElement).value)"
-          >
-            <option value="">请选择要查看的 Telegram 账号…</option>
-            <option v-for="a in store.accounts" :key="a.id" :value="a.id">
-              {{ accountLabel(a) }} ({{ a.status }})
-            </option>
-          </select>
+          <AppSelect
+            :model-value="selectedAccountId"
+            :options="store.accounts.map((a) => ({ value: a.id, label: `${accountLabel(a)} (${a.status})` }))"
+            placeholder="选择 Telegram 账号…"
+            empty-text="暂无已接入账号，请先在账号管理中导入或登录"
+            size="sm"
+            class="min-w-0 flex-1"
+            @update:model-value="emit('update:selectedAccountId', $event)"
+          />
           <button
             class="btn btn-sm shrink-0 !px-2.5"
             :class="showNewChat ? '!bg-[var(--accent)] !text-white' : ''"
@@ -544,25 +544,23 @@ async function startNewChatByUsername() {
               <input v-model="inboxPrivateOnly" type="checkbox" />
               <span>仅私聊</span>
             </label>
-            <label
-              class="flex cursor-pointer items-center gap-1 text-[var(--ink-secondary)]"
-              title="开启后每 30 秒静默刷新收件箱"
-            >
-              <input v-model="inboxAutoPoll" type="checkbox" />
-              <span>30s自动</span>
-            </label>
           </div>
-          <div class="flex items-center gap-1">
-            <select
-              v-model.number="inboxPollSecs"
-              class="select !h-7 !w-auto !py-0 !pl-2 !pr-5 !text-[11px]"
+          <div class="flex items-center gap-1.5">
+            <AppSelect
+              v-model="inboxPollSecs"
+              :options="[
+                { value: 20, label: '20s 巡检' },
+                { value: 30, label: '30s 巡检' },
+                { value: 60, label: '60s 巡检' },
+                { value: 0, label: '手动刷新' },
+              ]"
+              size="xs"
+              fit
+              align="right"
+              :menu-min-width="112"
+              tabular
               title="聚合收件箱后台自动巡检频率（切后台标签页同样生效，配合提醒音实时弹窗）"
-            >
-              <option :value="20">20s 巡检</option>
-              <option :value="30">30s 巡检</option>
-              <option :value="60">60s 巡检</option>
-              <option :value="0">手动刷新</option>
-            </select>
+            />
             <button
               type="button"
               class="btn btn-xs"
@@ -585,18 +583,18 @@ async function startNewChatByUsername() {
         </div>
 
         <div class="flex items-center gap-1.5">
-          <select
+          <AppSelect
             v-if="availableAccountTags.length > 0"
             v-model="inboxTagFilter"
-            class="select !w-32 shrink-0 !py-1.5 !text-xs"
+            :options="[
+              { value: '', label: '全部账号组' },
+              ...availableAccountTags.map(([tg, cnt]) => ({ value: tg, label: `#${tg} (${cnt})` })),
+              { value: '__untagged__', label: '未分组账号' },
+            ]"
+            size="sm"
+            class="!w-32 shrink-0"
             title="按账号标签筛选收件箱扫描范围（号池超过 48 号时建议按标签分组值守）"
-          >
-            <option value="">全部账号组</option>
-            <option v-for="[tg, cnt] in availableAccountTags" :key="tg" :value="tg">
-              #{{ tg }} ({{ cnt }})
-            </option>
-            <option value="__untagged__">未分组账号</option>
-          </select>
+          />
           <div class="relative flex-1">
             <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
             <input

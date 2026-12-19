@@ -6,6 +6,7 @@ import { computed, ref } from 'vue'
 import { BookmarkPlus, BookOpen, Shuffle, Sparkles, Trash2, X } from 'lucide-vue-next'
 import { api, type MessageTemplate } from '../api/client'
 import { askConfirm, refreshTemplates, store, toast } from '../stores/app'
+import AppSelect from './AppSelect.vue'
 
 const props = defineProps<{
   modelValue: string
@@ -29,12 +30,15 @@ const availableTemplates = computed(() =>
   store.templates.filter((t) => t.category === 'all' || t.category === props.category),
 )
 
+const templateOptions = computed(() =>
+  availableTemplates.value.map((t) => ({ value: t.id, label: t.name })),
+)
+
 const hasSpintax = computed(
   () => /\{[^{}]*\|[^{}]*\}/.test(props.modelValue) || props.modelValue.includes('{{rand4}}'),
 )
 
-function applyTemplate(e: Event) {
-  const id = (e.target as HTMLSelectElement).value
+function applyTemplate(id: string) {
   if (!id) return
   const found = store.templates.find((t) => t.id === id)
   if (found) {
@@ -42,7 +46,6 @@ function applyTemplate(e: Event) {
     previews.value = []
     toast(`已套用模板「${found.name}」`, 'info')
   }
-  ;(e.target as HTMLSelectElement).value = ''
 }
 
 function openSave() {
@@ -111,12 +114,16 @@ function insertExample() {
   <div class="space-y-2">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex flex-wrap items-center gap-1.5">
-        <select class="select !w-auto !py-1 !text-xs" @change="applyTemplate">
-          <option value="">套用已存模板 ({{ availableTemplates.length }})</option>
-          <option v-for="t in availableTemplates" :key="t.id" :value="t.id">
-            {{ t.name }}
-          </option>
-        </select>
+        <AppSelect
+          :model-value="''"
+          :options="templateOptions"
+          :placeholder="`套用已存模板 (${availableTemplates.length})`"
+          empty-text="暂无已存模板，可先点击右侧「存为模板」"
+          size="xs"
+          fit
+          :menu-min-width="200"
+          @change="applyTemplate"
+        />
         <button type="button" class="btn btn-xs" @click="openSave">
           <BookmarkPlus class="h-3 w-3" />
           存为模板

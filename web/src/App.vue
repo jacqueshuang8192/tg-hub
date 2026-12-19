@@ -598,8 +598,8 @@ onBeforeUnmount(() => {
 
     <!-- 右侧主工作列 -->
     <div class="flex min-w-0 flex-1 flex-col gap-3">
-      <!-- 磨砂悬浮顶栏（sticky + backdrop-blur-xl） -->
-      <div class="sticky top-0 z-20 -mt-2.5 pt-2.5 sm:-mt-3 sm:pt-3">
+      <!-- 磨砂悬浮顶栏（sticky + 顶边防漏遮罩 + backdrop-blur-xl） -->
+      <div class="sticky top-0 z-20 -mt-2.5 rounded-b-[14px] bg-[var(--bg)] pt-2.5 sm:-mt-3 sm:pt-3 after:pointer-events-none after:absolute after:inset-x-2 after:top-full after:h-3 after:bg-gradient-to-b after:from-[var(--bg)]/55 after:to-transparent">
         <header
           class="flex h-15 shrink-0 items-center justify-between gap-4 rounded-[14px] border border-[var(--line-subtle)] bg-[var(--surface-glass)] px-4 shadow-[var(--shadow-card)] backdrop-blur-xl sm:px-5"
         >
