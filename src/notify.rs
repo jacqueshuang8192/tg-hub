@@ -1247,3 +1247,202 @@ pub fn emit_business_event_async(
         }
     });
 }
+
+/// 聚合收件箱 AI 对话摘要与客户线索意向评级结果。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct InboxSummaryResult {
+    pub summary: String,
+    /// `high` | `medium` | `low`
+    pub intent_level: String,
+    /// `replied` | `converted` | `ignored` | `contacted`
+    pub suggested_status: String,
+    pub suggested_tags: Vec<String>,
+    pub next_action: String,
+    pub model: String,
+}
+
+/// 解析大模型返回的对话摘要 JSON（兼容 ```json 代码块包裹与非严格格式降级）。
+pub fn parse_ai_summary_response(raw: &str, model: &str) -> InboxSummaryResult {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```JSON")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    let json_slice = if let (Some(l), Some(r)) = (cleaned.find('{'), cleaned.rfind('}')) {
+        if r >= l { &cleaned[l..=r] } else { cleaned }
+    } else {
+        cleaned
+    };
+
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_slice) {
+        let summary = v
+            .get("summary")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("已读取对话记录，建议人工确认客户最新诉求。")
+            .chars()
+            .take(500)
+            .collect();
+        let intent_raw = v
+            .get("intent_level")
+            .and_then(|s| s.as_str())
+            .unwrap_or("medium")
+            .trim()
+            .to_ascii_lowercase();
+        let intent_level = match intent_raw.as_str() {
+            "high" | "高" | "高意向" => "high",
+            "low" | "低" | "低意向" | "无意向" => "low",
+            _ => "medium",
+        }
+        .to_string();
+        let status_raw = v
+            .get("suggested_status")
+            .and_then(|s| s.as_str())
+            .unwrap_or("replied")
+            .trim()
+            .to_ascii_lowercase();
+        let suggested_status = match status_raw.as_str() {
+            "converted" | "已转化" => "converted",
+            "ignored" | "无效" => "ignored",
+            "contacted" | "已私信" => "contacted",
+            _ => "replied",
+        }
+        .to_string();
+        let suggested_tags: Vec<String> = v
+            .get("suggested_tags")
+            .and_then(|a| a.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .map(|s| s.trim().trim_start_matches('#').chars().take(24).collect::<String>())
+                    .filter(|s| !s.is_empty())
+                    .take(5)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let next_action = v
+            .get("next_action")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .chars()
+            .take(240)
+            .collect();
+        return InboxSummaryResult {
+            summary,
+            intent_level,
+            suggested_status,
+            suggested_tags,
+            next_action,
+            model: model.to_string(),
+        };
+    }
+
+    // 兜底：当模型未严格输出 JSON 时直接把前 400 字作为摘要返回
+    InboxSummaryResult {
+        summary: cleaned.chars().take(400).collect(),
+        intent_level: "medium".into(),
+        suggested_status: "replied".into(),
+        suggested_tags: Vec::new(),
+        next_action: String::new(),
+        model: model.to_string(),
+    }
+}
+
+/// 借助 OpenAI 兼容大模型对当前客户私聊上下文做中文核心摘要、意向评级与下一步跟进建议。
+pub async fn summarize_inbox_conversation(
+    settings: &AppSettings,
+    customer_name: &str,
+    recent_turns: &[(bool, String)],
+) -> AppResult<InboxSummaryResult> {
+    if !settings.translate_enabled {
+        return Err(AppError::bad_request(
+            "尚未开启 AI / 翻译引擎，请管理员前往「系统设置」配置 OpenAI 兼容模型接口",
+        ));
+    }
+    if settings.translate_provider.trim().eq_ignore_ascii_case("deepl") {
+        return Err(AppError::bad_request(
+            "AI 对话摘要需使用 OpenAI 兼容大模型协议（DeepL 仅支持翻译）",
+        ));
+    }
+    if recent_turns.is_empty() {
+        return Err(AppError::bad_request("当前对话暂无可总结的文本消息"));
+    }
+    let api_url = settings.translate_api_url.trim();
+    if api_url.is_empty() {
+        return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
+    }
+    validate_webhook_url(api_url)?;
+    validate_webhook_resolved_ips(api_url).await?;
+
+    let model = if settings.translate_model.trim().is_empty() {
+        "gpt-4o-mini"
+    } else {
+        settings.translate_model.trim()
+    };
+
+    let mut transcript = String::new();
+    for (outgoing, txt) in recent_turns.iter().rev().take(20).rev() {
+        let speaker = if *outgoing { "客服" } else { "客户" };
+        let clipped: String = txt.trim().chars().take(360).collect();
+        if !clipped.is_empty() {
+            transcript.push_str(&format!("{speaker}: {clipped}\n"));
+        }
+    }
+
+    let sys_prompt = "你是资深海外私域销售与客服主管。请阅读客户与客服的 Telegram 聊天记录（可能是外语），输出精炼的中文客户洞察 JSON，便于换班客服或 CRM 一键建档。\n\
+严格仅输出单个 JSON 对象，不要包含额外说明，字段定义如下：\n\
+{\n\
+  \"summary\": \"2-3句中文核心摘要，包含客户诉求、关注点与当前卡点\",\n\
+  \"intent_level\": \"high | medium | low\",\n\
+  \"suggested_status\": \"replied | converted | ignored | contacted\",\n\
+  \"suggested_tags\": [\"最多3个简短中文标签，如 高意向/询价/待付款/竞品对比\"],\n\
+  \"next_action\": \"1句具体可执行的下一步跟进建议\"\n\
+}";
+
+    let user_msg = format!("客户称呼：{customer_name}\n\n最近聊天记录：\n{transcript}");
+    let payload = json!({
+        "model": model,
+        "temperature": 0.3,
+        "max_tokens": 500,
+        "messages": [
+            { "role": "system", "content": sys_prompt },
+            { "role": "user", "content": user_msg }
+        ]
+    });
+
+    let client = build_telegram_bot_client(settings)?;
+    let mut req = client.post(api_url).json(&payload);
+    let api_key = settings.translate_api_key.trim();
+    if !api_key.is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+    let resp = tokio::time::timeout(Duration::from_secs(24), req.send())
+        .await
+        .map_err(|_| AppError::bad_request("AI 对话摘要生成超时 (24s)"))?
+        .map_err(|e| AppError::bad_request(format!("AI 接口请求失败: {}", e.without_url())))?;
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(140).collect();
+        return Err(AppError::bad_request(format!(
+            "AI 摘要接口返回 HTTP {code}: {snippet}"
+        )));
+    }
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::bad_request(format!("解析 AI 摘要响应失败: {e}")))?;
+    let content = val
+        .get("choices")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|s| s.as_str())
+        .ok_or_else(|| AppError::bad_request("AI 摘要接口未返回有效内容"))?;
+    Ok(parse_ai_summary_response(content, model))
+}

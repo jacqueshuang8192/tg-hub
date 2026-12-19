@@ -17,6 +17,7 @@ import {
   Inbox,
   LogOut,
   Radio,
+  Repeat,
   Send,
   Settings,
   ShieldAlert,
@@ -27,7 +28,7 @@ import {
   UserPlus,
   Users,
 } from 'lucide-vue-next'
-import { api, statusBadgeClass, taskKindName } from '../api/client'
+import { api, computeAccountHealthScore, statusBadgeClass, taskKindName } from '../api/client'
 import { askConfirm, refreshDashboard, refreshPresets, store, toast } from '../stores/app'
 
 const emit = defineEmits<{ (e: 'navigate', tab: string): void }>()
@@ -64,6 +65,27 @@ const todayQuotaTotals = computed(() => {
     invites += q.group_invites || 0
   }
   return { direct, broadcast, joins, invites, total: direct + broadcast + joins + invites }
+})
+
+const avgAccountHealth = computed(() => {
+  if (store.accounts.length === 0) return null
+  const density = new Map<string, number>()
+  for (const a of store.accounts) {
+    if (a.connection.mode === 'proxy' && a.connection.addr) {
+      const k = `${a.connection.proxy_type}://${a.connection.addr.toLowerCase()}:${a.connection.port}`
+      density.set(k, (density.get(k) || 0) + 1)
+    }
+  }
+  const qMap = new Map(todayQuotas.value.map((q) => [q.account_id, q]))
+  let sum = 0
+  for (const a of store.accounts) {
+    const k =
+      a.connection.mode === 'proxy' && a.connection.addr
+        ? `${a.connection.proxy_type}://${a.connection.addr.toLowerCase()}:${a.connection.port}`
+        : ''
+    sum += computeAccountHealthScore(a, k ? density.get(k) || 0 : 0, qMap.get(a.id)).score
+  }
+  return Math.round(sum / store.accounts.length)
 })
 
 function quotaMaxRatio(q: {
@@ -212,8 +234,16 @@ const allWorkflows = [
     key: 'broadcast',
     icon: Send,
     title: '多轮群发与 AI 防重变体',
-    desc: '纯文/多图/转发轮播，AI 一键扩写多套防重文案，覆盖式发新删旧',
+    desc: '纯文/多图/视频PDF/转发轮播，支持收藏夹试投预览与 AI 扩写防重文案',
     action: '新建群发',
+    roles: ['admin', 'operator'],
+  },
+  {
+    key: 'channel_relay',
+    icon: Repeat,
+    title: '7×24 频道搬运与 AI 洗稿',
+    desc: '监听源频道/源群自动搬运（支持相册组与跨号媒体）、关键词清洗与大模型洗稿翻译',
+    action: '配置搬运',
     roles: ['admin', 'operator'],
   },
   {
@@ -328,13 +358,17 @@ const isSupportRole = computed(() => store.role === 'support')
             <div class="tabular-nums text-[52px] font-bold leading-none tracking-[-0.04em]">
               {{ store.dashboard?.accounts_total ?? 0 }}
             </div>
-            <div class="mt-3 flex items-center gap-2.5 whitespace-nowrap text-[12px] text-white/75 tabular-nums">
+            <div class="mt-3 flex flex-wrap items-center gap-2 whitespace-nowrap text-[12px] text-white/75 tabular-nums">
               <span class="inline-flex items-center gap-1">
                 <span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
                 可用 {{ store.dashboard?.accounts_valid ?? 0 }}
               </span>
               <span class="text-white/30">·</span>
               <span>受限 {{ store.dashboard?.accounts_restricted ?? 0 }}</span>
+              <template v-if="avgAccountHealth !== null">
+                <span class="text-white/30">·</span>
+                <span class="text-emerald-300">均分 {{ avgAccountHealth }}</span>
+              </template>
             </div>
           </div>
         </button>

@@ -22,6 +22,7 @@ import type {
   DialogNoteRecord,
   DialogSummary,
   InboxAgentInfo,
+  InboxSummaryResult,
   JoinedGroupInfo,
   KnowledgeBaseEntry,
   LeadCrmStatus,
@@ -272,6 +273,17 @@ export const api = {
     recent_messages?: { outgoing: boolean; text: string }[]
   }) =>
     request<{ draft: string; model: string; matched_kb_titles?: string[] }>('/api/inbox/ai-draft', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  summarizeInboxDialog: (payload: {
+    account_id: string
+    dialog_id: number
+    access_hash?: string | null
+    sender_name?: string
+    recent_messages?: { outgoing: boolean; text: string }[]
+  }) =>
+    request<InboxSummaryResult>('/api/inbox/summarize', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

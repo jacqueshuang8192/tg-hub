@@ -1546,3 +1546,76 @@ pub async fn ai_draft_inbox_reply(
         "matched_kb_titles": matched_kb_titles,
     })))
 }
+
+#[derive(Debug, Deserialize)]
+pub struct SummarizeInboxReq {
+    pub account_id: String,
+    pub dialog_id: i64,
+    pub access_hash: Option<String>,
+    #[serde(default)]
+    pub sender_name: String,
+    #[serde(default)]
+    pub recent_messages: Vec<AiDraftHistoryTurn>,
+}
+
+/// 聚合收件箱 AI 对话摘要与客户意向评级接口（支持 admin / operator / support，自动校验账号分组隔离权限）。
+pub async fn summarize_inbox_dialog(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<SummarizeInboxReq>,
+) -> AppResult<Json<crate::notify::InboxSummaryResult>> {
+    let settings = state.storage.get_settings()?;
+    if !req.account_id.trim().is_empty() {
+        if let Some(acc) = state.storage.get_account(req.account_id.trim())? {
+            principal.ensure_account_access(&acc)?;
+        }
+    }
+
+    let mut history: Vec<(bool, String)> = req
+        .recent_messages
+        .into_iter()
+        .filter(|m| !m.text.trim().is_empty())
+        .map(|m| (m.outgoing, m.text))
+        .collect();
+    if history.len() > 20 {
+        history = history.split_off(history.len() - 20);
+    }
+
+    if history.is_empty() && !req.account_id.trim().is_empty() && req.dialog_id != 0 {
+        if let Ok(Some(acc)) = state.storage.get_account(req.account_id.trim()) {
+            if let Ok(managed) = state.history_pool.get_or_connect(&acc, &settings).await {
+                let ah = parse_access_hash_str(&req.access_hash);
+                if let Ok(pref) = state
+                    .history_pool
+                    .resolve_peer_ref(&acc.id, req.dialog_id, ah)
+                    .await
+                {
+                    let hq = HistoryQuery {
+                        limit: 20,
+                        offset_id: 0,
+                        min_id: 0,
+                        query: None,
+                        date_from: None,
+                        date_to: None,
+                    };
+                    if let Ok(page) = fetch_dialog_messages(&managed.client, pref, &hq).await {
+                        for m in page.messages {
+                            if !m.text.trim().is_empty() {
+                                history.push((m.outgoing, m.text));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let customer_name = if req.sender_name.trim().is_empty() {
+        "客户"
+    } else {
+        req.sender_name.trim()
+    };
+    let result =
+        crate::notify::summarize_inbox_conversation(&settings, customer_name, &history).await?;
+    Ok(Json(result))
+}

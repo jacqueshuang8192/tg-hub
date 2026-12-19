@@ -646,6 +646,15 @@ export interface WebhookDeliveryRecord {
   data: Record<string, any>
 }
 
+export interface InboxSummaryResult {
+  summary: string
+  intent_level: 'high' | 'medium' | 'low'
+  suggested_status: LeadCrmStatus
+  suggested_tags: string[]
+  next_action: string
+  model: string
+}
+
 export interface SourceRoiRow {
   source_group: string
   total: number

@@ -213,6 +213,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/inbox/quick-blacklist", post(history::quick_blacklist_inbox_user))
         .route("/inbox/translate", post(history::translate_inbox_text))
         .route("/inbox/ai-draft", post(history::ai_draft_inbox_reply))
+        .route("/inbox/summarize", post(history::summarize_inbox_dialog))
         .route("/accounts/{id}/dialogs", get(history::list_dialogs))
         .route("/accounts/{id}/dialogs/read", post(history::mark_read))
         .route("/accounts/{id}/dialogs/resolve", post(history::resolve_dialog))

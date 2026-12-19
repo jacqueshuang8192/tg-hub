@@ -7,6 +7,7 @@
  */
 import { computed, nextTick, ref, watch } from 'vue'
 import { Search } from 'lucide-vue-next'
+import { taskKindName } from '../../api/client'
 import { store, toggleTheme } from '../../stores/app'
 
 export interface PaletteNavItem {
@@ -60,6 +61,68 @@ const items = computed<PaletteEntry[]>(() => {
       title: nav.label,
       desc: nav.subtitle,
       run: () => emit('select-tab', nav.key),
+    })
+  }
+
+  // 直达运行中任务明细
+  for (const t of store.tasks
+    .filter((x) => ['执行中', '正在停止'].includes(x.status))
+    .slice(0, 6)) {
+    list.push({
+      id: `task:${t.id}`,
+      group: '运行中任务',
+      title: t.name,
+      desc: `${taskKindName(t.kind)} · ${t.summary || t.status}`,
+      run: () => {
+        store.detailTaskId = t.id
+      },
+    })
+  }
+
+  // 定时计划快搜
+  for (const j of store.schedules.slice(0, 6)) {
+    list.push({
+      id: `sched:${j.id}`,
+      group: '定时计划',
+      title: j.name,
+      desc: `${j.enabled ? '已启用' : '已暂停'} · ${j.schedule_kind === 'daily' ? `每日 ${j.daily_time}` : j.run_at}`,
+      run: () => emit('select-tab', 'tasks'),
+    })
+  }
+
+  // 高频子模块直达
+  if (store.role !== 'support') {
+    list.push(
+      {
+        id: 'sub:kb',
+        group: '子模块直达',
+        title: 'AI 企业知识库 (FAQ) 与在线模拟器',
+        desc: '配置标准报价/售后口径，自动注入 7×24 自动回复与收件箱 AI 草稿',
+        run: () => emit('select-tab', 'auto_reply'),
+      },
+      {
+        id: 'sub:invite',
+        group: '子模块直达',
+        title: '批量拉人进群（多号轮询池）',
+        desc: '在「批量加群 → 批量拉人进群」将采集线索分批拉入营销大群',
+        run: () => emit('select-tab', 'join'),
+      },
+      {
+        id: 'sub:engage',
+        group: '子模块直达',
+        title: '定向帖子氛围组（浏览 / 点赞 / 投票 / 评论）',
+        desc: '在「自动养号 → 定向帖子氛围组」对指定频道帖协同增温互动',
+        run: () => emit('select-tab', 'warmup'),
+      },
+    )
+  }
+  if (store.role === 'admin') {
+    list.push({
+      id: 'sub:apikeys',
+      group: '子模块直达',
+      title: '开放 API Key 与出站 JSON Webhook 集成',
+      desc: '签发 tghub_ 自动化令牌、查看 HMAC-SHA256 验签文档与 Webhook 投递流水',
+      run: () => emit('select-tab', 'settings'),
     })
   }
 

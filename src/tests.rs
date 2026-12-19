@@ -5190,3 +5190,29 @@ fn test_round21_relay_v2_csrf_apikey_webhook_logs() {
     assert_eq!(found.http_status, Some(200));
     assert!(list_webhook_deliveries().iter().any(|r| r.id == rec_id));
 }
+
+#[test]
+fn test_round22_ai_summary_parser_and_rbac() {
+    use crate::auth::role_allows_route;
+    use crate::notify::parse_ai_summary_response;
+
+    // 1. 解析带 markdown 代码围栏的 JSON 对话摘要与客户意向评级
+    let fenced = "```json\n{\n  \"summary\": \"客户咨询专业版月付方案，明确询问 USDT-TRC20 收款地址。\",\n  \"intent_level\": \"HIGH\",\n  \"suggested_status\": \"replied\",\n  \"suggested_tags\": [\"#高意向\", \"USDT付款\", \"专业版\"],\n  \"next_action\": \"立即发送收款地址并在 10 分钟后跟进到账情况\"\n}\n```";
+    let parsed = parse_ai_summary_response(fenced, "gpt-4o-mini");
+    assert!(parsed.summary.contains("专业版"));
+    assert_eq!(parsed.intent_level, "high");
+    assert_eq!(parsed.suggested_status, "replied");
+    assert_eq!(parsed.suggested_tags, vec!["高意向", "USDT付款", "专业版"]);
+    assert!(parsed.next_action.contains("收款地址"));
+
+    // 2. 非法枚举值自动归一化 + 纯文本优雅降级
+    let fallback = parse_ai_summary_response("客户暂时只需要了解基础功能，暂无采购预算。", "deepseek-chat");
+    assert!(fallback.summary.contains("基础功能"));
+    assert_eq!(fallback.intent_level, "medium");
+    assert_eq!(fallback.suggested_status, "replied");
+
+    // 3. RBAC 放行 admin / operator / support 使用收件箱 AI 摘要评级接口
+    assert!(role_allows_route("admin", "POST", "/api/inbox/summarize"));
+    assert!(role_allows_route("operator", "POST", "/api/inbox/summarize"));
+    assert!(role_allows_route("support", "POST", "/api/inbox/summarize"));
+}

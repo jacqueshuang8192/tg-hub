@@ -26,8 +26,10 @@ import {
   RefreshCw,
   Search,
   Shield,
+  Sparkles,
   Trash2,
   UserCheck,
+  X,
   ZoomIn,
 } from 'lucide-vue-next'
 import {
@@ -37,6 +39,7 @@ import {
   type DialogNoteRecord,
   type DialogSummary,
   type InboxAgentInfo,
+  type InboxSummaryResult,
   type LeadCrmStatus,
   type LeadPoolEntry,
   type UnifiedInboxItem,
@@ -736,13 +739,79 @@ const translatedMap = ref<Record<number, string>>({})
 const translatingMsgId = ref<number | null>(null)
 const translateEnabled = computed(() => Boolean(store.settings?.translate_enabled))
 
+// AI 对话摘要与客户意向评级状态（切对话自动清空）
+const aiSummary = ref<InboxSummaryResult | null>(null)
+const summarizingDialog = ref(false)
+const savingSummaryToCrm = ref(false)
+
 watch(
   () => `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}`,
   () => {
     translatedMap.value = {}
     translatingMsgId.value = null
+    aiSummary.value = null
+    summarizingDialog.value = false
   },
 )
+
+async function runAiSummary() {
+  if (!activeDialog.value || !selectedAccountId.value || summarizingDialog.value) return
+  summarizingDialog.value = true
+  try {
+    const recent = messages.value
+      .filter((m) => m.text?.trim())
+      .slice(-20)
+      .map((m) => ({ outgoing: m.outgoing, text: m.text }))
+    aiSummary.value = await api.summarizeInboxDialog({
+      account_id: selectedAccountId.value,
+      dialog_id: activeDialog.value.dialog_id,
+      access_hash: activeDialog.value.access_hash,
+      sender_name: activeDialog.value.title,
+      recent_messages: recent,
+    })
+  } catch (e: any) {
+    toast(e.message || 'AI 对话摘要生成失败', 'error')
+  } finally {
+    summarizingDialog.value = false
+  }
+}
+
+async function applyAiSummaryToCrm() {
+  if (!aiSummary.value || !activeDialog.value || savingSummaryToCrm.value) return
+  savingSummaryToCrm.value = true
+  try {
+    const s = aiSummary.value
+    const noteText = s.next_action ? `${s.summary}｜下一步：${s.next_action}` : s.summary
+    const primaryTag = s.suggested_tags[0] || ''
+    const res = await api.quickSaveInboxLead({
+      user_id: activeDialog.value.dialog_id,
+      username: activeDialog.value.username || undefined,
+      name: activeDialog.value.title,
+      phone: activeDialog.value.phone || undefined,
+      status: s.suggested_status,
+      tag: primaryTag || undefined,
+      note: noteText,
+    })
+    if (res.lead) activeLead.value = res.lead
+    toast('已将 AI 对话摘要、意向标签与建议阶段写入 CRM 档案', 'success')
+  } catch (e: any) {
+    toast(e.message || '写入 CRM 失败', 'error')
+  } finally {
+    savingSummaryToCrm.value = false
+  }
+}
+
+function intentBadgeClass(level: string): string {
+  if (level === 'high') return 'badge-green'
+  if (level === 'low') return 'badge-gray'
+  return 'badge-amber'
+}
+
+function intentLabel(level: string): string {
+  if (level === 'high') return '高意向'
+  if (level === 'low') return '低意向'
+  return '中意向'
+}
 
 async function translateMessage(msg: ChatMessageItem) {
   if (!msg.text?.trim() || translatingMsgId.value === msg.id) return
@@ -1008,6 +1077,16 @@ onBeforeUnmount(() => {
             />
             <button
               class="btn btn-xs"
+              :class="aiSummary ? '!bg-violet-100 !text-violet-700 dark:!bg-violet-500/20 dark:!text-violet-200' : ''"
+              :disabled="summarizingDialog || messages.length === 0"
+              title="使用大模型提炼本段聊天核心摘要、客户意向等级与建议下一步动作（支持一键写入 CRM）"
+              @click="runAiSummary"
+            >
+              <Sparkles class="h-3 w-3 text-violet-500" :class="{ 'animate-spin': summarizingDialog }" />
+              {{ summarizingDialog ? '提炼中…' : 'AI 摘要' }}
+            </button>
+            <button
+              class="btn btn-xs"
               :class="showCrmBar || activeDialogNote?.note ? '!bg-[var(--accent-soft)] !text-[var(--accent)]' : ''"
               title="展开客户备注与线索快捷建档/拉黑工具条"
               @click="showCrmBar = !showCrmBar"
@@ -1093,6 +1172,53 @@ onBeforeUnmount(() => {
               @update:model-value="quickSaveCustomerToPool"
             />
           </div>
+        </div>
+
+        <!-- AI 对话摘要与客户意向评级卡片 -->
+        <div
+          v-if="aiSummary"
+          class="space-y-1.5 border-b border-violet-300/60 bg-violet-50/75 px-4 py-2.5 text-xs dark:border-violet-500/30 dark:bg-violet-500/10"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <Sparkles class="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
+              <span class="font-semibold text-violet-900 dark:text-violet-100">AI 对话洞察</span>
+              <span class="badge" :class="intentBadgeClass(aiSummary.intent_level)">
+                {{ intentLabel(aiSummary.intent_level) }}
+              </span>
+              <span
+                v-for="tg in aiSummary.suggested_tags"
+                :key="tg"
+                class="badge badge-blue !py-0 !text-[10.5px]"
+              >
+                #{{ tg }}
+              </span>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <button
+                v-if="isPrivateCustomerDialog"
+                type="button"
+                class="btn btn-primary btn-xs"
+                :disabled="savingSummaryToCrm"
+                @click="applyAiSummaryToCrm"
+              >
+                <Database class="h-3 w-3" />
+                {{ savingSummaryToCrm ? '写入中…' : '一键写入 CRM' }}
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs !px-1.5"
+                title="收起 AI 摘要"
+                @click="aiSummary = null"
+              >
+                <X class="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+          <p class="leading-relaxed text-[var(--ink)]">{{ aiSummary.summary }}</p>
+          <p v-if="aiSummary.next_action" class="text-[11.5px] font-medium text-violet-800 dark:text-violet-200">
+            建议下一步：{{ aiSummary.next_action }}
+          </p>
         </div>
 
         <!-- 客服协同备注 & 快捷 CRM 建档栏 -->

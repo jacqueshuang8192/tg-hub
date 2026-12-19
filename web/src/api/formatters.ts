@@ -2,7 +2,13 @@
  * 控制台通用展示格式化工具（账号标签、代理连接摘要、任务中文名称与状态徽章样式映射）。
  */
 
-import type { AccountConnection, AccountRecord, TaskKind, UserRole } from './types'
+import type {
+  AccountConnection,
+  AccountDailyQuotaSummary,
+  AccountRecord,
+  TaskKind,
+  UserRole,
+} from './types'
 
 /** 格式化账号展示标签：优先附加【备注】便于运维快速辨识。 */
 export function accountLabel(a: AccountRecord): string {
@@ -76,4 +82,94 @@ export function statusBadgeClass(status: string): string {
   )
     return 'badge-red'
   return 'badge-gray'
+}
+
+export interface AccountHealthAssessment {
+  score: number
+  grade: '优秀' | '良好' | '预警' | '高危'
+  badgeClass: string
+  reasons: string[]
+}
+
+/**
+ * 综合评估单个 Telegram 账号的健康度评分（0–100）：
+ * 涵盖登录态、@SpamBot 双向受限态、同代理 IP 拥挤度、今日日配额消耗率与资料完善度。
+ */
+export function computeAccountHealthScore(
+  a: AccountRecord,
+  proxyShareCount = 0,
+  quota?: AccountDailyQuotaSummary | null,
+): AccountHealthAssessment {
+  let score = 100
+  const reasons: string[] = []
+
+  if (a.status === '登录失效') {
+    score -= 65
+    reasons.push('登录失效 (-65)')
+  } else if (['连接失败', '连接超时', '检测失败'].includes(a.status)) {
+    score -= 40
+    reasons.push(`${a.status} (-40)`)
+  } else if (a.status === '未检测') {
+    score -= 12
+    reasons.push('尚未做登录检测 (-12)')
+  }
+
+  if (a.restriction_status === '永久受限') {
+    score -= 55
+    reasons.push('永久受限 (-55)')
+  } else if (a.restriction_status === '双向受限') {
+    score -= 35
+    reasons.push('双向受限 (-35)')
+  } else if (!a.restriction_status || a.restriction_status === '未检测') {
+    score -= 5
+    reasons.push('未检测双向状态 (-5)')
+  }
+
+  if (proxyShareCount >= 5) {
+    score -= 20
+    reasons.push(`同代理 IP 共享 ≥5 号（×${proxyShareCount}）(-20)`)
+  } else if (proxyShareCount >= 3) {
+    score -= 8
+    reasons.push(`同代理 IP 共享 ${proxyShareCount} 号 (-8)`)
+  }
+
+  if (quota) {
+    const ratios: number[] = []
+    if (quota.direct_limit && quota.direct_limit > 0) ratios.push(quota.direct_sent / quota.direct_limit)
+    if (quota.broadcast_limit && quota.broadcast_limit > 0)
+      ratios.push(quota.broadcast_sent / quota.broadcast_limit)
+    if (quota.join_limit && quota.join_limit > 0) ratios.push(quota.group_joins / quota.join_limit)
+    if (quota.invite_limit && quota.invite_limit > 0)
+      ratios.push((quota.group_invites || 0) / quota.invite_limit)
+    const maxRatio = ratios.length > 0 ? Math.max(...ratios) : 0
+    if (maxRatio >= 1) {
+      score -= 15
+      reasons.push('今日配额已触顶 (-15)')
+    } else if (maxRatio >= 0.8) {
+      score -= 8
+      reasons.push('今日配额已用 ≥80% (-8)')
+    }
+  }
+
+  if (!a.username?.trim()) {
+    score -= 5
+    reasons.push('未设置公开 @用户名 (-5)')
+  }
+
+  const clamped = Math.max(0, Math.min(100, score))
+  if (clamped >= 85) {
+    return {
+      score: clamped,
+      grade: '优秀',
+      badgeClass: 'badge-green',
+      reasons: reasons.length ? reasons : ['状态健康，可放心参与高频调度'],
+    }
+  }
+  if (clamped >= 65) {
+    return { score: clamped, grade: '良好', badgeClass: 'badge-blue', reasons }
+  }
+  if (clamped >= 45) {
+    return { score: clamped, grade: '预警', badgeClass: 'badge-amber', reasons }
+  }
+  return { score: clamped, grade: '高危', badgeClass: 'badge-red', reasons }
 }

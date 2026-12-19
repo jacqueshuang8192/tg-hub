@@ -30,9 +30,11 @@ import {
 import {
   accountLabel,
   api,
+  computeAccountHealthScore,
   connectionLabel,
   statusBadgeClass,
   type AccountConnection,
+  type AccountDailyQuotaSummary,
   type AccountRecord,
   type BatchProxyResultRow,
   type JoinedGroupInfo,
@@ -49,7 +51,7 @@ import { askConfirm, store, toast } from '../stores/app'
 const emit = defineEmits<{ (e: 'open-history', accountId: string): void }>()
 
 const search = ref('')
-const statusFilter = ref<'all' | 'valid' | 'restricted' | 'invalid' | 'unchecked'>('all')
+const statusFilter = ref<'all' | 'valid' | 'restricted' | 'invalid' | 'unchecked' | 'low_health'>('all')
 const tagFilter = ref('')
 const proxyHostFilter = ref('')
 const checkConcurrency = ref<number>(3)
@@ -80,6 +82,20 @@ const crowdedProxies = computed(() =>
     .filter(([, count]) => count >= 5)
     .sort((a, b) => b[1] - a[1]),
 )
+
+const todayQuotaMap = computed(() => {
+  const m = new Map<string, AccountDailyQuotaSummary>()
+  for (const q of store.dashboard?.today_quotas || []) {
+    m.set(q.account_id, q)
+  }
+  return m
+})
+
+function accountHealth(a: AccountRecord) {
+  const ep = proxyEndpointKey(a)
+  const shareCnt = ep ? proxyDensityMap.value.get(ep) || 0 : 0
+  return computeAccountHealthScore(a, shareCnt, todayQuotaMap.value.get(a.id))
+}
 
 function exportFilteredCsv() {
   if (filtered.value.length === 0) return toast('当前筛选结果为空', 'info')
@@ -354,6 +370,7 @@ const filtered = computed(() => {
     )
       return false
     if (statusFilter.value === 'unchecked' && a.status !== '未检测') return false
+    if (statusFilter.value === 'low_health' && accountHealth(a).score >= 65) return false
     if (tagFilter.value === '__untagged__') {
       if ((a.tags || []).length > 0) return false
     } else if (tagFilter.value) {
@@ -927,6 +944,7 @@ async function runMuteArchive(saveExcl: boolean) {
             :options="[
               { value: 'all', label: `全部状态 (${store.accounts.length})` },
               { value: 'valid', label: '仅看可用' },
+              { value: 'low_health', label: '健康分预警 (<65)' },
               { value: 'restricted', label: '双向 / 永久受限' },
               { value: 'invalid', label: '登录失效 / 连接失败' },
               { value: 'unchecked', label: '尚未检测' },
@@ -1154,7 +1172,16 @@ async function runMuteArchive(saveExcl: boolean) {
                   </div>
                 </td>
                 <td>
-                  <span class="badge" :class="statusBadgeClass(a.status)">{{ a.status }}</span>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="badge" :class="statusBadgeClass(a.status)">{{ a.status }}</span>
+                    <span
+                      class="badge tabular-nums cursor-help"
+                      :class="accountHealth(a).badgeClass"
+                      :title="`综合健康分 ${accountHealth(a).score}/100（${accountHealth(a).grade}）：${accountHealth(a).reasons.join('；')}`"
+                    >
+                      {{ accountHealth(a).score }}分
+                    </span>
+                  </div>
                 </td>
                 <td>
                   <template v-if="a.restriction_status">
