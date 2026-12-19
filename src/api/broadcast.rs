@@ -68,6 +68,70 @@ pub async fn upload_image(
     Err(AppError::bad_request("请选择要发送的图片"))
 }
 
+/// 上传群发/私信/自动回复通用的视频、PDF 或文档附件（上限 25 MB，安全落盘至 `DATA_DIR/uploads/`）。
+pub async fn upload_media(
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> AppResult<Json<serde_json::Value>> {
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::bad_request(format!("上传解析失败: {e}")))?
+    {
+        let raw_name = field.file_name().unwrap_or("attachment.bin").to_string();
+        let bytes = field
+            .bytes()
+            .await
+            .map_err(|e| AppError::bad_request(format!("读取附件失败: {e}")))?;
+        if bytes.is_empty() {
+            continue;
+        }
+        if bytes.len() > 25 * 1024 * 1024 {
+            return Err(AppError::bad_request("单个附件体积不能超过 25 MB"));
+        }
+        let clean_name: String = raw_name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("attachment.bin")
+            .chars()
+            .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+            .take(100)
+            .collect();
+        let display_name = if clean_name.trim().is_empty() {
+            "attachment.bin".to_string()
+        } else {
+            clean_name
+        };
+        let ext = std::path::Path::new(&display_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| s.len() <= 8 && s.chars().all(|c| c.is_ascii_alphanumeric()))
+            .unwrap_or_else(|| "bin".to_string());
+        let is_video = matches!(ext.as_str(), "mp4" | "mov" | "mkv" | "webm" | "avi");
+        let uploads_dir = state.config.uploads_dir();
+        let raw = bytes.to_vec();
+        let size = raw.len();
+        let stored_fname = format!("media_{}.{ext}", uuid::Uuid::new_v4());
+        let dest = uploads_dir.join(&stored_fname);
+        tokio::task::spawn_blocking(move || {
+            let _ = std::fs::create_dir_all(&uploads_dir);
+            std::fs::write(&dest, &raw)?;
+            Ok::<_, AppError>(dest.to_string_lossy().to_string())
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("写入附件线程异常: {e}")))??;
+
+        return Ok(Json(json!({
+            "path": state.config.uploads_dir().join(&stored_fname).to_string_lossy().to_string(),
+            "filename": display_name,
+            "size": size,
+            "is_video": is_video,
+        })));
+    }
+    Err(AppError::bad_request("请选择要上传的视频或文档文件"))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CreateBroadcastReq {
     pub name: Option<String>,
@@ -153,7 +217,11 @@ pub async fn create_task(
     }
 
     let slowmode_skip_secs = req.slowmode_skip_secs.unwrap_or(60).min(86_400);
-    let max_units = if req.content.kind == "photo" { 1024 } else { 4096 };
+    let max_units = if req.content.kind == "photo" || req.content.kind == "document" {
+        1024
+    } else {
+        4096
+    };
     let alt_texts: Vec<String> = req
         .alt_texts
         .into_iter()

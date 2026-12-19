@@ -413,6 +413,50 @@ pub fn is_using_default_password(cfg: &AppConfig, storage: &Storage) -> bool {
         .is_none()
 }
 
+/// 生成长期开放 API Key（格式 `tghub_<48位随机十六进制>`），返回 `(明文密钥, 展示前缀, SHA-256 哈希)`。
+pub fn generate_api_key() -> (String, String, String) {
+    let mut raw_bytes = [0u8; 24];
+    rand::rng().fill(&mut raw_bytes);
+    let body = hex::encode(raw_bytes);
+    let raw = format!("tghub_{body}");
+    let prefix = format!("tghub_{}", &body[..8]);
+    let hash = hash_api_key(&raw);
+    (raw, prefix, hash)
+}
+
+/// 计算 API Key 的 SHA-256 十六进制哈希（数据库绝不存明文密钥）。
+pub fn hash_api_key(raw: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(raw.trim().as_bytes());
+    hex::encode(h.finalize())
+}
+
+/// 从请求头提取长期 API Key（支持 `X-API-Key: tghub_...` 或 `Authorization: Bearer tghub_...`）。
+pub fn extract_api_key_from_request(req: &Request) -> Option<String> {
+    if let Some(v) = req.headers().get("x-api-key").and_then(|h| h.to_str().ok()) {
+        let t = v.trim();
+        if t.starts_with("tghub_") && t.len() >= 20 {
+            return Some(t.to_string());
+        }
+    }
+    if let Some(auth) = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(rest) = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+        {
+            let t = rest.trim();
+            if t.starts_with("tghub_") && t.len() >= 20 {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
 pub fn extract_token_from_request(req: &Request) -> Option<String> {
     // 1. Authorization: Bearer <token>
     if let Some(auth) = req
@@ -477,6 +521,54 @@ pub async fn require_auth_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
+    // 0. 优先识别开放 API Key（`X-API-Key: tghub_...` 或 `Authorization: Bearer tghub_...`）
+    if let Some(raw_key) = extract_api_key_from_request(&req) {
+        let key_hash = hash_api_key(&raw_key);
+        let st_lookup = state.storage.clone();
+        let rec_opt = tokio::task::spawn_blocking(move || st_lookup.get_api_key_by_hash(&key_hash))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+        let Some(rec) = rec_opt else {
+            return AppError::unauthorized("无效的 API Key，请检查密钥是否已吊销或拼写错误")
+                .into_response();
+        };
+        if !rec.enabled {
+            return AppError::unauthorized("该 API Key 已被禁用，请在控制台重新启用")
+                .into_response();
+        }
+        let method = req.method().as_str().to_string();
+        let path = req.uri().path().to_string();
+        if !role_allows_route(&rec.role, &method, &path) {
+            return (
+                axum::http::StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": format!("当前 API Key 角色（{}）无权访问此接口", role_label(&rec.role))
+                })),
+            )
+                .into_response();
+        }
+        let st_touch = state.storage.clone();
+        let key_id = rec.id.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = st_touch.touch_api_key_last_used(&key_id);
+        });
+        let allowed_tags = if rec.role == "admin" {
+            Vec::new()
+        } else {
+            rec.allowed_tags
+        };
+        req.extensions_mut().insert(AuthPrincipal {
+            username: format!("apikey:{}", rec.name),
+            role: rec.role,
+            is_primary_admin: false,
+            token_version: 1,
+            allowed_tags,
+        });
+        return next.run(req).await;
+    }
+
     let token = extract_token_from_request(&req);
     let Some(tok) = token else {
         return AppError::unauthorized("未登录或登录已过期，请重新登录").into_response();
@@ -566,8 +658,9 @@ pub fn role_allows_route(role: &str, method: &str, raw_path: &str) -> bool {
     }
     let path = raw_path.strip_prefix("/api").unwrap_or(raw_path);
 
-    // 超级管理员专属路由（子账号管理、协议号导出、批量安全加固、系统级存储/MySQL/备份恢复、审计日志清空、告警与翻译探针、单号二步验证/踢设备）
+    // 超级管理员专属路由（子账号管理、API Key 管理、协议号导出、批量安全加固、系统级存储/MySQL/备份恢复、审计日志清空、告警与翻译探针、单号二步验证/踢设备）
     if path.starts_with("/users")
+        || path.starts_with("/api-keys")
         || path.starts_with("/accounts/export")
         || path == "/accounts/batch-security"
         || path.starts_with("/system/backup")
@@ -576,6 +669,7 @@ pub fn role_allows_route(role: &str, method: &str, raw_path: &str) -> bool {
         || (path == "/logs" && method == "DELETE")
         || path == "/notifications/test"
         || path == "/notifications/daily-digest"
+        || path == "/notifications/event-webhook-test"
         || path == "/settings/translate-test"
         || (path.starts_with("/accounts/")
             && (path.ends_with("/2fa") || path.ends_with("/devices/kick")))
@@ -590,7 +684,7 @@ pub fn role_allows_route(role: &str, method: &str, raw_path: &str) -> bool {
         return true;
     }
 
-    // support（仅客服回复）：白名单放行（聚合收件箱、聊天历史回复、私聊自动回复规则与个人改密）
+    // support（仅客服回复）：白名单放行（聚合收件箱、聊天历史回复、私聊自动回复规则、只读知识库与个人改密）
     if path == "/events"
         || path == "/auth/password"
         || path == "/dashboard"
@@ -598,7 +692,10 @@ pub fn role_allows_route(role: &str, method: &str, raw_path: &str) -> bool {
         || path.starts_with("/inbox/")
         || path.starts_with("/auto-reply")
         || path == "/broadcast/image"
+        || path == "/broadcast/media"
         || path == "/templates/preview"
+        || (path == "/kb" && method == "GET")
+        || (path == "/kb/test" && method == "POST")
         || (path == "/accounts" && method == "GET")
         || (path == "/settings" && method == "GET")
         || (path == "/templates" && method == "GET")

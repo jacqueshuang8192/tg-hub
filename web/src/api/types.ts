@@ -73,13 +73,17 @@ export interface BroadcastTarget {
 }
 
 export interface BroadcastContent {
-  kind: 'text' | 'photo' | 'forward'
+  kind: 'text' | 'photo' | 'document' | 'forward'
   text: string
   image_path?: string | null
   image_paths?: string[]
+  file_path?: string | null
+  file_name?: string
   link: string
   parse_mode?: 'plain' | 'markdown' | 'html'
   drop_author?: boolean
+  no_webpage?: boolean
+  silent?: boolean
 }
 
 export type TaskKind =
@@ -99,6 +103,11 @@ export type TaskKind =
   | 'warmup'
   | 'proxy_check'
   | 'security_harden'
+  | 'channel_relay'
+  | 'invite_group'
+  | 'post_engage'
+  | 'spam_appeal'
+  | 'clean_dialogs'
 
 export interface TaskRecord {
   id: string
@@ -180,10 +189,14 @@ export interface AppSettings {
   global_daily_direct_limit?: number
   global_daily_broadcast_limit?: number
   global_daily_join_limit?: number
+  global_daily_invite_limit?: number
   new_account_protect_days?: number
   new_account_quota_percent?: number
   daily_digest_enabled?: boolean
   daily_digest_time?: string
+  event_webhook_url?: string
+  event_webhook_secret?: string
+  event_webhook_events?: string[]
 }
 
 export interface LocalBackupInfo {
@@ -203,7 +216,14 @@ export interface TargetPreset {
 export interface ScheduledJob {
   id: string
   name: string
-  job_type: 'broadcast' | 'login_check' | 'restriction_check' | 'warmup' | 'join_groups' | 'proxy_check'
+  job_type:
+    | 'broadcast'
+    | 'login_check'
+    | 'restriction_check'
+    | 'warmup'
+    | 'join_groups'
+    | 'proxy_check'
+    | 'lead_followup'
   schedule_kind: 'once' | 'daily'
   run_at: string
   daily_time: string
@@ -410,6 +430,8 @@ export interface AutoReplyRule {
   reply_text: string
   parse_mode?: 'plain' | 'markdown' | 'html'
   image_path?: string | null
+  file_path?: string | null
+  no_webpage?: boolean
   notify_on_hit: boolean
   cooldown_minutes: number
   ai_enabled?: boolean
@@ -575,10 +597,41 @@ export interface AccountDailyQuotaSummary {
   direct_sent: number
   broadcast_sent: number
   group_joins: number
+  group_invites?: number
   direct_limit?: number
   broadcast_limit?: number
   join_limit?: number
+  invite_limit?: number
   is_new_protected?: boolean
+}
+
+export interface KnowledgeBaseEntry {
+  id: string
+  title: string
+  category: string
+  keywords: string[]
+  content: string
+  always_include: boolean
+  enabled: boolean
+  priority: number
+  created_at: string
+  updated_at: string
+}
+
+export interface ApiKeyRecord {
+  id: string
+  name: string
+  key_prefix: string
+  role: UserRole
+  allowed_tags: string[]
+  enabled: boolean
+  last_used_at: string
+  created_at: string
+}
+
+export interface TextReplacementRule {
+  find: string
+  replace: string
 }
 
 export interface SourceRoiRow {

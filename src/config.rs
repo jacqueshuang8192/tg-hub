@@ -313,20 +313,30 @@ pub fn validate_content_upload_paths(
     uploads_dir: &Path,
     content: &crate::models::BroadcastContent,
 ) -> crate::error::AppResult<()> {
-    if content.kind != "photo" {
-        return Ok(());
-    }
-    for p in &content.image_paths {
-        if !p.trim().is_empty() {
-            let _ = resolve_safe_upload_path(uploads_dir, p)?;
+    match content.kind.as_str() {
+        "photo" => {
+            for p in &content.image_paths {
+                if !p.trim().is_empty() {
+                    let _ = resolve_safe_upload_path(uploads_dir, p)?;
+                }
+            }
+            if let Some(ref single) = content.image_path {
+                if !single.trim().is_empty() {
+                    let _ = resolve_safe_upload_path(uploads_dir, single)?;
+                }
+            }
+            Ok(())
         }
-    }
-    if let Some(ref single) = content.image_path {
-        if !single.trim().is_empty() {
-            let _ = resolve_safe_upload_path(uploads_dir, single)?;
+        "document" => {
+            if let Some(ref fp) = content.file_path {
+                if !fp.trim().is_empty() {
+                    let _ = resolve_safe_upload_path(uploads_dir, fp)?;
+                }
+            }
+            Ok(())
         }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 pub fn validate_profile_upload_paths(

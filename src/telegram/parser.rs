@@ -330,6 +330,23 @@ pub fn validate_broadcast_content(content: &BroadcastContent, allow_photo: bool)
             }
             Ok(())
         }
+        "document" if allow_photo => {
+            let has_doc = content
+                .file_path
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if !has_doc {
+                return Err(AppError::bad_request("请先上传视频、PDF 或文档附件。"));
+            }
+            let units: usize = content.text.encode_utf16().count();
+            if units > 1024 {
+                return Err(AppError::bad_request(
+                    "附件配文最多 1024 个字符单位（部分表情占 2 个）。",
+                ));
+            }
+            Ok(())
+        }
         _ => Err(AppError::bad_request("不支持的发送模式。")),
     }
 }

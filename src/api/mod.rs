@@ -8,6 +8,7 @@ pub mod accounts;
 pub mod broadcast;
 pub mod direct;
 pub mod groups;
+pub mod growth;
 pub mod history;
 pub mod profile;
 pub mod system;
@@ -98,7 +99,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/proxies/{id}", delete(system::delete_proxy))
         .route("/notifications/test", post(system::test_notification))
         .route("/notifications/daily-digest", post(system::send_daily_digest_handler))
+        .route(
+            "/notifications/event-webhook-test",
+            post(system::test_event_webhook_handler),
+        )
         .route("/settings/translate-test", post(system::test_translate_handler))
+        // AI Knowledge Base / FAQ
+        .route("/kb", get(system::list_kb).post(system::save_kb))
+        .route("/kb/test", post(system::test_kb))
+        .route("/kb/{id}", delete(system::delete_kb))
+        // Open API Keys (Personal Access Tokens, admin only)
+        .route("/api-keys", get(system::list_api_keys).post(system::create_api_key))
+        .route("/api-keys/{id}/toggle", patch(system::toggle_api_key))
+        .route("/api-keys/{id}", delete(system::delete_api_key))
         .route("/system/storage", get(system::get_storage_stats))
         .route("/system/storage/clean", post(system::clean_storage))
         .route("/system/backup", get(system::download_backup_zip))
@@ -156,6 +169,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/accounts/batch-test-proxy", post(accounts::batch_test_proxy))
         .route("/accounts/batch-refresh-groups", post(accounts::batch_refresh_groups))
         .route("/accounts/warmup", post(accounts::start_warmup_task))
+        .route("/accounts/engage", post(growth::start_engage_task))
+        .route("/accounts/appeal-restriction", post(growth::start_spam_appeal_task))
+        .route("/accounts/clean-dialogs", post(growth::start_clean_dialogs_task))
         .route("/accounts/delete", post(accounts::delete_accounts))
         .route("/accounts/check-login", post(accounts::start_login_check))
         .route("/accounts/check-restrictions", post(accounts::start_restriction_check))
@@ -211,10 +227,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/groups/precheck", post(groups::precheck_links))
         .route("/groups/sync/{account_id}", get(groups::sync_from_master))
         .route("/groups/join", post(groups::start_join_task))
+        .route("/groups/invite", post(growth::start_invite_task))
         .route("/groups/leave", post(groups::start_leave_task))
-        // Broadcast
+        // Broadcast & 7x24 Channel Relay
         .route("/broadcast/image", post(broadcast::upload_image))
+        .route("/broadcast/media", post(broadcast::upload_media))
         .route("/broadcast/tasks", post(broadcast::create_task))
+        .route("/relay/tasks", post(growth::create_relay_task))
         // Direct messages, lead scraping, persistent lead pool, auto-reply & dedup ledger
         .route("/direct/tasks", post(direct::create_task))
         .route("/direct/scrape", post(direct::scrape_leads))

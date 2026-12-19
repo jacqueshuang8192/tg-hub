@@ -538,6 +538,19 @@ pub(crate) fn validate_schedule_payload(
             }
         }
         "proxy_check" => {}
+        "lead_followup" => {
+            let pl: crate::scheduler::LeadFollowupSchedulePayload =
+                serde_json::from_value(payload.clone())
+                    .map_err(|e| AppError::bad_request(format!("定时沉默追单配置无效: {e}")))?;
+            if pl.silent_hours == 0 || pl.silent_hours > 24 * 90 {
+                return Err(AppError::bad_request("沉默时长阈值需在 1–2160 小时之间"));
+            }
+            crate::telegram::parser::validate_broadcast_content(&pl.content, true)?;
+            crate::config::validate_content_upload_paths(uploads_dir, &pl.content)?;
+            if !(1..=3600).contains(&pl.interval) {
+                return Err(AppError::bad_request("追单发送间隔需在 1–3600 秒之间"));
+            }
+        }
         _ => return Err(AppError::bad_request("不支持的定时任务类型")),
     }
     Ok(())

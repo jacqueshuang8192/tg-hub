@@ -11,10 +11,10 @@ use mysql::{Conn, Opts, OptsBuilder, Pool, PoolConstraints, PoolOpts, PooledConn
 
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AccountConnection, AccountRecord, AppSettings, AutoReplyRule, BroadcastTarget, DailyQuotaKind,
-    DailyQuotaRow, DedupEntry, DialogNoteRecord, JoinedGroupInfo, LeadFunnelStats, LeadPoolEntry,
-    LogEntry, MessageTemplate, PanelUser, ProxyPoolEntry, ProxyType, ScheduledJob, TargetPreset,
-    TaskItemRecord, TaskKind, TaskRecord,
+    AccountConnection, AccountRecord, ApiKeyRecord, AppSettings, AutoReplyRule, BroadcastTarget,
+    DailyQuotaKind, DailyQuotaRow, DedupEntry, DialogNoteRecord, JoinedGroupInfo,
+    KnowledgeBaseEntry, LeadFunnelStats, LeadPoolEntry, LogEntry, MessageTemplate, PanelUser,
+    ProxyPoolEntry, ProxyType, ScheduledJob, TargetPreset, TaskItemRecord, TaskKind, TaskRecord,
 };
 
 use super::sqlite_store::SqliteSnapshot;
@@ -287,6 +287,8 @@ impl MysqlStore {
                 reply_text LONGTEXT NOT NULL,
                 parse_mode VARCHAR(32) NOT NULL DEFAULT 'plain',
                 image_path TEXT NULL,
+                file_path TEXT NULL,
+                no_webpage TINYINT(1) NOT NULL DEFAULT 0,
                 notify_on_hit TINYINT(1) NOT NULL DEFAULT 0,
                 cooldown_minutes BIGINT NOT NULL DEFAULT 60,
                 ai_enabled TINYINT(1) NOT NULL DEFAULT 0,
@@ -356,9 +358,35 @@ impl MysqlStore {
                 direct_sent BIGINT NOT NULL DEFAULT 0,
                 broadcast_sent BIGINT NOT NULL DEFAULT 0,
                 group_joins BIGINT NOT NULL DEFAULT 0,
+                group_invites BIGINT NOT NULL DEFAULT 0,
                 updated_at VARCHAR(32) NOT NULL,
                 PRIMARY KEY (account_id, day),
                 KEY idx_daily_quotas_day (day)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+            "CREATE TABLE IF NOT EXISTS knowledge_base (
+                id VARCHAR(191) NOT NULL PRIMARY KEY,
+                title VARCHAR(255) NOT NULL,
+                category VARCHAR(64) NOT NULL DEFAULT '',
+                keywords_json LONGTEXT NOT NULL,
+                content LONGTEXT NOT NULL,
+                always_include TINYINT(1) NOT NULL DEFAULT 0,
+                enabled TINYINT(1) NOT NULL DEFAULT 1,
+                priority INT NOT NULL DEFAULT 10,
+                created_at VARCHAR(32) NOT NULL,
+                updated_at VARCHAR(32) NOT NULL,
+                KEY idx_kb_priority (priority)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+            "CREATE TABLE IF NOT EXISTS api_keys (
+                id VARCHAR(191) NOT NULL PRIMARY KEY,
+                name VARCHAR(255) NOT NULL,
+                key_prefix VARCHAR(32) NOT NULL,
+                key_hash VARCHAR(128) NOT NULL,
+                role VARCHAR(32) NOT NULL DEFAULT 'operator',
+                allowed_tags_json VARCHAR(1024) NOT NULL DEFAULT '[]',
+                enabled TINYINT(1) NOT NULL DEFAULT 1,
+                last_used_at VARCHAR(32) NOT NULL DEFAULT '',
+                created_at VARCHAR(32) NOT NULL,
+                UNIQUE KEY uk_api_keys_hash (key_hash)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
         ];
 
@@ -387,6 +415,15 @@ impl MysqlStore {
         );
         let _ = conn.query_drop(
             "ALTER TABLE auto_reply_rules ADD COLUMN ai_prompt LONGTEXT NULL",
+        );
+        let _ = conn.query_drop(
+            "ALTER TABLE auto_reply_rules ADD COLUMN file_path TEXT NULL",
+        );
+        let _ = conn.query_drop(
+            "ALTER TABLE auto_reply_rules ADD COLUMN no_webpage TINYINT(1) NOT NULL DEFAULT 0",
+        );
+        let _ = conn.query_drop(
+            "ALTER TABLE account_daily_quotas ADD COLUMN group_invites BIGINT NOT NULL DEFAULT 0",
         );
         let _ = conn.query_drop(
             "ALTER TABLE lead_pool ADD COLUMN status VARCHAR(32) NOT NULL DEFAULT 'new'",
@@ -853,15 +890,17 @@ impl MysqlStore {
         let d_direct = if kind == DailyQuotaKind::Direct { delta as i64 } else { 0 };
         let d_broadcast = if kind == DailyQuotaKind::Broadcast { delta as i64 } else { 0 };
         let d_join = if kind == DailyQuotaKind::GroupJoin { delta as i64 } else { 0 };
+        let d_invite = if kind == DailyQuotaKind::GroupInvite { delta as i64 } else { 0 };
         let now = now_str();
         let mut conn = self.conn()?;
         conn.exec_drop(
-            "INSERT INTO account_daily_quotas(account_id, day, direct_sent, broadcast_sent, group_joins, updated_at)
-             VALUES(?, ?, ?, ?, ?, ?)
+            "INSERT INTO account_daily_quotas(account_id, day, direct_sent, broadcast_sent, group_joins, group_invites, updated_at)
+             VALUES(?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
                 direct_sent = direct_sent + ?,
                 broadcast_sent = broadcast_sent + ?,
                 group_joins = group_joins + ?,
+                group_invites = group_invites + ?,
                 updated_at = ?",
             (
                 account_id,
@@ -869,10 +908,12 @@ impl MysqlStore {
                 d_direct,
                 d_broadcast,
                 d_join,
+                d_invite,
                 &now,
                 d_direct,
                 d_broadcast,
                 d_join,
+                d_invite,
                 &now,
             ),
         )?;
@@ -880,6 +921,7 @@ impl MysqlStore {
             DailyQuotaKind::Direct => "direct_sent",
             DailyQuotaKind::Broadcast => "broadcast_sent",
             DailyQuotaKind::GroupJoin => "group_joins",
+            DailyQuotaKind::GroupInvite => "group_invites",
         };
         let val: Option<i64> = conn.exec_first(
             &format!("SELECT {col} FROM account_daily_quotas WHERE account_id = ? AND day = ?"),
@@ -894,7 +936,7 @@ impl MysqlStore {
     ) -> AppResult<std::collections::HashMap<String, DailyQuotaRow>> {
         let mut conn = self.conn()?;
         let rows: Vec<DailyQuotaRow> = conn.exec_map(
-            "SELECT account_id, day, direct_sent, broadcast_sent, group_joins, updated_at
+            "SELECT account_id, day, direct_sent, broadcast_sent, group_joins, COALESCE(group_invites, 0), updated_at
              FROM account_daily_quotas WHERE day = ?",
             (day,),
             |mut r: Row| DailyQuotaRow {
@@ -903,7 +945,8 @@ impl MysqlStore {
                 direct_sent: col_i64(&mut r, 2).max(0) as usize,
                 broadcast_sent: col_i64(&mut r, 3).max(0) as usize,
                 group_joins: col_i64(&mut r, 4).max(0) as usize,
-                updated_at: col_str(&mut r, 5),
+                group_invites: col_i64(&mut r, 5).max(0) as usize,
+                updated_at: col_str(&mut r, 6),
             },
         )?;
         let mut map = std::collections::HashMap::new();
@@ -925,7 +968,7 @@ impl MysqlStore {
     pub fn list_all_daily_quotas(&self) -> AppResult<Vec<DailyQuotaRow>> {
         let mut conn = self.conn()?;
         let rows: Vec<DailyQuotaRow> = conn.query_map(
-            "SELECT account_id, day, direct_sent, broadcast_sent, group_joins, updated_at
+            "SELECT account_id, day, direct_sent, broadcast_sent, group_joins, COALESCE(group_invites, 0), updated_at
              FROM account_daily_quotas ORDER BY day DESC",
             |mut r: Row| DailyQuotaRow {
                 account_id: col_str(&mut r, 0),
@@ -933,7 +976,8 @@ impl MysqlStore {
                 direct_sent: col_i64(&mut r, 2).max(0) as usize,
                 broadcast_sent: col_i64(&mut r, 3).max(0) as usize,
                 group_joins: col_i64(&mut r, 4).max(0) as usize,
-                updated_at: col_str(&mut r, 5),
+                group_invites: col_i64(&mut r, 5).max(0) as usize,
+                updated_at: col_str(&mut r, 6),
             },
         )?;
         Ok(rows)
@@ -945,12 +989,13 @@ impl MysqlStore {
         }
         let mut conn = self.conn()?;
         conn.exec_drop(
-            "INSERT INTO account_daily_quotas(account_id, day, direct_sent, broadcast_sent, group_joins, updated_at)
-             VALUES(?, ?, ?, ?, ?, ?)
+            "INSERT INTO account_daily_quotas(account_id, day, direct_sent, broadcast_sent, group_joins, group_invites, updated_at)
+             VALUES(?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
                 direct_sent = GREATEST(direct_sent, VALUES(direct_sent)),
                 broadcast_sent = GREATEST(broadcast_sent, VALUES(broadcast_sent)),
                 group_joins = GREATEST(group_joins, VALUES(group_joins)),
+                group_invites = GREATEST(group_invites, VALUES(group_invites)),
                 updated_at = VALUES(updated_at)",
             (
                 &row.account_id,
@@ -958,6 +1003,7 @@ impl MysqlStore {
                 row.direct_sent as i64,
                 row.broadcast_sent as i64,
                 row.group_joins as i64,
+                row.group_invites as i64,
                 &row.updated_at,
             ),
         )?;
@@ -1540,7 +1586,8 @@ impl MysqlStore {
         let rows: Vec<AutoReplyRule> = conn.query_map(
             "SELECT id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
                     reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at,
-                    COALESCE(parse_mode, 'plain'), COALESCE(ai_enabled, 0), COALESCE(ai_prompt, '')
+                    COALESCE(parse_mode, 'plain'), COALESCE(ai_enabled, 0), COALESCE(ai_prompt, ''),
+                    file_path, COALESCE(no_webpage, 0)
              FROM auto_reply_rules ORDER BY priority ASC, updated_at DESC",
             map_auto_reply_rule_row,
         )?;
@@ -1553,12 +1600,17 @@ impl MysqlStore {
         let enabled = if rule.enabled { 1i64 } else { 0i64 };
         let notify = if rule.notify_on_hit { 1i64 } else { 0i64 };
         let ai_en = if rule.ai_enabled { 1i64 } else { 0i64 };
+        let no_wp = if rule.no_webpage { 1i64 } else { 0i64 };
         let pm = if matches!(rule.parse_mode.as_str(), "markdown" | "html") {
             rule.parse_mode.clone()
         } else {
             "plain".to_string()
         };
         let img_val: Value = match &rule.image_path {
+            Some(s) => s.clone().into(),
+            None => Value::NULL,
+        };
+        let file_val: Value = match &rule.file_path {
             Some(s) => s.clone().into(),
             None => Value::NULL,
         };
@@ -1573,6 +1625,8 @@ impl MysqlStore {
             rule.reply_text.clone().into(),
             pm.clone().into(),
             img_val.clone(),
+            file_val.clone(),
+            no_wp.into(),
             notify.into(),
             (rule.cooldown_minutes as i64).into(),
             ai_en.into(),
@@ -1589,6 +1643,8 @@ impl MysqlStore {
             rule.reply_text.clone().into(),
             pm.into(),
             img_val,
+            file_val,
+            no_wp.into(),
             notify.into(),
             (rule.cooldown_minutes as i64).into(),
             ai_en.into(),
@@ -1599,12 +1655,12 @@ impl MysqlStore {
         conn.exec_drop(
             "INSERT INTO auto_reply_rules(
                 id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
-                reply_text, parse_mode, image_path, notify_on_hit, cooldown_minutes,
+                reply_text, parse_mode, image_path, file_path, no_webpage, notify_on_hit, cooldown_minutes,
                 ai_enabled, ai_prompt, created_at, updated_at
-             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
              ON DUPLICATE KEY UPDATE
                 name=?, enabled=?, priority=?, match_mode=?, keywords_json=?, exclude_keywords_json=?,
-                reply_text=?, parse_mode=?, image_path=?, notify_on_hit=?, cooldown_minutes=?,
+                reply_text=?, parse_mode=?, image_path=?, file_path=?, no_webpage=?, notify_on_hit=?, cooldown_minutes=?,
                 ai_enabled=?, ai_prompt=?, updated_at=?",
             params,
         )?;
@@ -1625,7 +1681,8 @@ impl MysqlStore {
         let row: Option<Row> = conn.exec_first(
             "SELECT id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
                     reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at,
-                    COALESCE(parse_mode, 'plain'), COALESCE(ai_enabled, 0), COALESCE(ai_prompt, '')
+                    COALESCE(parse_mode, 'plain'), COALESCE(ai_enabled, 0), COALESCE(ai_prompt, ''),
+                    file_path, COALESCE(no_webpage, 0)
              FROM auto_reply_rules WHERE id = ?",
             (id,),
         )?;
@@ -2539,17 +2596,28 @@ impl MysqlStore {
         if !snap.proxy_pool.is_empty() {
             report.proxy_pool += self.upsert_proxy_pool_entries(&snap.proxy_pool).unwrap_or(0);
         }
+        for kb in &snap.knowledge_base {
+            if self.upsert_kb_entry(kb).is_ok() {
+                report.knowledge_base += 1;
+            }
+        }
+        for k in &snap.api_keys {
+            if self.upsert_api_key(k).is_ok() {
+                report.api_keys += 1;
+            }
+        }
 
         if !snap.daily_quotas.is_empty() {
             let mut conn = self.conn()?;
             let mut tx = conn.start_transaction(TxOpts::default())?;
             let stmt = tx.prep(
-                "INSERT INTO account_daily_quotas(account_id, day, direct_sent, broadcast_sent, group_joins, updated_at)
-                 VALUES(?, ?, ?, ?, ?, ?)
+                "INSERT INTO account_daily_quotas(account_id, day, direct_sent, broadcast_sent, group_joins, group_invites, updated_at)
+                 VALUES(?, ?, ?, ?, ?, ?, ?)
                  ON DUPLICATE KEY UPDATE
                     direct_sent = GREATEST(direct_sent, VALUES(direct_sent)),
                     broadcast_sent = GREATEST(broadcast_sent, VALUES(broadcast_sent)),
                     group_joins = GREATEST(group_joins, VALUES(group_joins)),
+                    group_invites = GREATEST(group_invites, VALUES(group_invites)),
                     updated_at = VALUES(updated_at)",
             )?;
             for q in &snap.daily_quotas {
@@ -2561,6 +2629,7 @@ impl MysqlStore {
                         q.direct_sent as i64,
                         q.broadcast_sent as i64,
                         q.group_joins as i64,
+                        q.group_invites as i64,
                         &q.updated_at,
                     ),
                 )?;
@@ -2569,6 +2638,140 @@ impl MysqlStore {
         }
 
         Ok(report)
+    }
+
+    // ---------- AI Knowledge Base (FAQ) ----------
+
+    pub fn list_kb_entries(&self) -> AppResult<Vec<KnowledgeBaseEntry>> {
+        let mut conn = self.conn()?;
+        let rows: Vec<KnowledgeBaseEntry> = conn.query_map(
+            "SELECT id, title, category, keywords_json, content, always_include, enabled, priority, created_at, updated_at
+             FROM knowledge_base ORDER BY priority ASC, updated_at DESC",
+            map_kb_row,
+        )?;
+        Ok(rows)
+    }
+
+    pub fn upsert_kb_entry(&self, entry: &KnowledgeBaseEntry) -> AppResult<()> {
+        let kw_json = serde_json::to_string(&entry.keywords).unwrap_or_else(|_| "[]".into());
+        let always_inc = if entry.always_include { 1i64 } else { 0i64 };
+        let enabled = if entry.enabled { 1i64 } else { 0i64 };
+        let params: Vec<Value> = vec![
+            entry.id.clone().into(),
+            entry.title.clone().into(),
+            entry.category.clone().into(),
+            kw_json.clone().into(),
+            entry.content.clone().into(),
+            always_inc.into(),
+            enabled.into(),
+            (entry.priority as i64).into(),
+            entry.created_at.clone().into(),
+            entry.updated_at.clone().into(),
+            entry.title.clone().into(),
+            entry.category.clone().into(),
+            kw_json.into(),
+            entry.content.clone().into(),
+            always_inc.into(),
+            enabled.into(),
+            (entry.priority as i64).into(),
+            entry.updated_at.clone().into(),
+        ];
+        let mut conn = self.conn()?;
+        conn.exec_drop(
+            "INSERT INTO knowledge_base(
+                id, title, category, keywords_json, content, always_include, enabled, priority, created_at, updated_at
+             ) VALUES(?,?,?,?,?,?,?,?,?,?)
+             ON DUPLICATE KEY UPDATE
+                title=?, category=?, keywords_json=?, content=?, always_include=?, enabled=?, priority=?, updated_at=?",
+            params,
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_kb_entry(&self, id: &str) -> AppResult<bool> {
+        let mut conn = self.conn()?;
+        conn.exec_drop("DELETE FROM knowledge_base WHERE id = ?", (id,))?;
+        Ok(conn.affected_rows() > 0)
+    }
+
+    // ---------- Open API Keys ----------
+
+    pub fn list_api_keys(&self) -> AppResult<Vec<ApiKeyRecord>> {
+        let mut conn = self.conn()?;
+        let rows: Vec<ApiKeyRecord> = conn.query_map(
+            "SELECT id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at
+             FROM api_keys ORDER BY created_at DESC",
+            map_api_key_row,
+        )?;
+        Ok(rows)
+    }
+
+    pub fn upsert_api_key(&self, rec: &ApiKeyRecord) -> AppResult<()> {
+        let tags_json = serde_json::to_string(&rec.allowed_tags).unwrap_or_else(|_| "[]".into());
+        let enabled = if rec.enabled { 1i64 } else { 0i64 };
+        let params: Vec<Value> = vec![
+            rec.id.clone().into(),
+            rec.name.clone().into(),
+            rec.key_prefix.clone().into(),
+            rec.key_hash.clone().into(),
+            rec.role.clone().into(),
+            tags_json.clone().into(),
+            enabled.into(),
+            rec.last_used_at.clone().into(),
+            rec.created_at.clone().into(),
+            rec.name.clone().into(),
+            rec.role.clone().into(),
+            tags_json.into(),
+            enabled.into(),
+        ];
+        let mut conn = self.conn()?;
+        conn.exec_drop(
+            "INSERT INTO api_keys(id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at)
+             VALUES(?,?,?,?,?,?,?,?,?)
+             ON DUPLICATE KEY UPDATE name=?, role=?, allowed_tags_json=?, enabled=?",
+            params,
+        )?;
+        Ok(())
+    }
+
+    pub fn get_api_key_by_hash(&self, key_hash: &str) -> AppResult<Option<ApiKeyRecord>> {
+        let mut conn = self.conn()?;
+        let row: Option<Row> = conn.exec_first(
+            "SELECT id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at
+             FROM api_keys WHERE key_hash = ?",
+            (key_hash,),
+        )?;
+        Ok(row.map(map_api_key_row))
+    }
+
+    pub fn touch_api_key_last_used(&self, id: &str) -> AppResult<()> {
+        let mut conn = self.conn()?;
+        conn.exec_drop(
+            "UPDATE api_keys SET last_used_at = ? WHERE id = ?",
+            (now_str(), id),
+        )?;
+        Ok(())
+    }
+
+    pub fn toggle_api_key(&self, id: &str, enabled: bool) -> AppResult<Option<ApiKeyRecord>> {
+        let mut conn = self.conn()?;
+        let en = if enabled { 1i64 } else { 0i64 };
+        conn.exec_drop("UPDATE api_keys SET enabled = ? WHERE id = ?", (en, id))?;
+        if conn.affected_rows() == 0 {
+            return Ok(None);
+        }
+        let row: Option<Row> = conn.exec_first(
+            "SELECT id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at
+             FROM api_keys WHERE id = ?",
+            (id,),
+        )?;
+        Ok(row.map(map_api_key_row))
+    }
+
+    pub fn delete_api_key(&self, id: &str) -> AppResult<bool> {
+        let mut conn = self.conn()?;
+        conn.exec_drop("DELETE FROM api_keys WHERE id = ?", (id,))?;
+        Ok(conn.affected_rows() > 0)
     }
 }
 
@@ -2668,12 +2871,45 @@ fn map_auto_reply_rule_row(mut r: Row) -> AutoReplyRule {
             }
         },
         image_path: col_opt_str(&mut r, 8),
+        file_path: col_opt_str(&mut r, 16),
+        no_webpage: col_bool(&mut r, 17),
         notify_on_hit: col_bool(&mut r, 9),
         cooldown_minutes: col_i64(&mut r, 10).max(0) as u64,
         ai_enabled: col_bool(&mut r, 14),
         ai_prompt: col_str(&mut r, 15),
         created_at: col_str(&mut r, 11),
         updated_at: col_str(&mut r, 12),
+    }
+}
+
+fn map_kb_row(mut r: Row) -> KnowledgeBaseEntry {
+    let kw_json = col_str(&mut r, 3);
+    KnowledgeBaseEntry {
+        id: col_str(&mut r, 0),
+        title: col_str(&mut r, 1),
+        category: col_str(&mut r, 2),
+        keywords: serde_json::from_str(&kw_json).unwrap_or_default(),
+        content: col_str(&mut r, 4),
+        always_include: col_bool(&mut r, 5),
+        enabled: col_bool(&mut r, 6),
+        priority: col_i64(&mut r, 7) as i32,
+        created_at: col_str(&mut r, 8),
+        updated_at: col_str(&mut r, 9),
+    }
+}
+
+fn map_api_key_row(mut r: Row) -> ApiKeyRecord {
+    let tags_json = col_str(&mut r, 5);
+    ApiKeyRecord {
+        id: col_str(&mut r, 0),
+        name: col_str(&mut r, 1),
+        key_prefix: col_str(&mut r, 2),
+        key_hash: col_str(&mut r, 3),
+        role: col_str(&mut r, 4),
+        allowed_tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+        enabled: col_bool(&mut r, 6),
+        last_used_at: col_str(&mut r, 7),
+        created_at: col_str(&mut r, 8),
     }
 }
 

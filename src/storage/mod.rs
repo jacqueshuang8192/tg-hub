@@ -19,12 +19,13 @@ use zip::write::SimpleFileOptions;
 use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AccountDailyQuotaSummary, AccountRecord, AccountStatRow, AppSettings, AutoReplyRule,
-    ConnectionMode, DailyQuotaKind, DailyQuotaRow, DailyStatPoint, DeadGroupDiagnostic, DedupEntry,
-    DialogNoteRecord, FailureReasonRow, JoinedGroupInfo, LeadFunnelStats, LeadPoolEntry, LogEntry,
-    MessageTemplate, OpBreakdownRow, OperatorWorkloadRow, PanelUser, ProxyOverloadRow,
-    ProxyPoolEntry, ScheduledJob, SourceRoiRow, StorageUsageStats, TagHealthRow, TargetPreset,
-    TaskItemRecord, TaskKind, TaskRecord, effective_account_daily_limit, is_account_new_protected,
+    AccountDailyQuotaSummary, AccountRecord, AccountStatRow, ApiKeyRecord, AppSettings,
+    AutoReplyRule, ConnectionMode, DailyQuotaKind, DailyQuotaRow, DailyStatPoint,
+    DeadGroupDiagnostic, DedupEntry, DialogNoteRecord, FailureReasonRow, JoinedGroupInfo,
+    KnowledgeBaseEntry, LeadFunnelStats, LeadPoolEntry, LogEntry, MessageTemplate, OpBreakdownRow,
+    OperatorWorkloadRow, PanelUser, ProxyOverloadRow, ProxyPoolEntry, ScheduledJob, SourceRoiRow,
+    StorageUsageStats, TagHealthRow, TargetPreset, TaskItemRecord, TaskKind, TaskRecord,
+    effective_account_daily_limit, is_account_new_protected,
 };
 
 pub use mysql_store::{normalize_mysql_dsn, test_mysql_dsn};
@@ -62,6 +63,10 @@ pub struct SqliteMigrationReport {
     pub dialog_notes: usize,
     #[serde(default)]
     pub proxy_pool: usize,
+    #[serde(default)]
+    pub knowledge_base: usize,
+    #[serde(default)]
+    pub api_keys: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -84,6 +89,57 @@ pub struct BackupRestoreReport {
     pub dialog_notes: usize,
     #[serde(default)]
     pub proxy_pool: usize,
+    #[serde(default)]
+    pub knowledge_base: usize,
+    #[serde(default)]
+    pub api_keys: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ApiKeyBackupRecord {
+    id: String,
+    name: String,
+    key_prefix: String,
+    key_hash: String,
+    role: String,
+    #[serde(default)]
+    allowed_tags: Vec<String>,
+    enabled: bool,
+    #[serde(default)]
+    last_used_at: String,
+    created_at: String,
+}
+
+impl From<&ApiKeyRecord> for ApiKeyBackupRecord {
+    fn from(k: &ApiKeyRecord) -> Self {
+        Self {
+            id: k.id.clone(),
+            name: k.name.clone(),
+            key_prefix: k.key_prefix.clone(),
+            key_hash: k.key_hash.clone(),
+            role: k.role.clone(),
+            allowed_tags: k.allowed_tags.clone(),
+            enabled: k.enabled,
+            last_used_at: k.last_used_at.clone(),
+            created_at: k.created_at.clone(),
+        }
+    }
+}
+
+impl From<ApiKeyBackupRecord> for ApiKeyRecord {
+    fn from(r: ApiKeyBackupRecord) -> Self {
+        Self {
+            id: r.id,
+            name: r.name,
+            key_prefix: r.key_prefix,
+            key_hash: r.key_hash,
+            role: r.role,
+            allowed_tags: r.allowed_tags,
+            enabled: r.enabled,
+            last_used_at: r.last_used_at,
+            created_at: r.created_at,
+        }
+    }
 }
 
 /// 仅供整库备份 ZIP 序列化使用的团队子账号快照结构（包含密码哈希与令牌版本，区别于对外 HTTP API 的脱敏 [`PanelUser`]）。
@@ -405,6 +461,8 @@ impl Storage {
                 let lead_pool = mysql.list_leads(None, None, None, 50_000).unwrap_or_default();
                 let dialog_notes = mysql.list_dialog_notes(None).unwrap_or_default();
                 let proxy_pool = mysql.list_proxy_pool().unwrap_or_default();
+                let knowledge_base = mysql.list_kb_entries().unwrap_or_default();
+                let api_keys = mysql.list_api_keys().unwrap_or_default();
 
                 let meta = serde_json::json!({
                     "engine": "mysql",
@@ -424,6 +482,8 @@ impl Storage {
                         "lead_pool": lead_pool.len(),
                         "dialog_notes": dialog_notes.len(),
                         "proxy_pool": proxy_pool.len(),
+                        "knowledge_base": knowledge_base.len(),
+                        "api_keys": api_keys.len(),
                         "logs": logs.len(),
                     }
                 });
@@ -466,6 +526,10 @@ impl Storage {
                     write_json(&mut zw, opts, "lead_pool.json", &lead_pool)?;
                     write_json(&mut zw, opts, "dialog_notes.json", &dialog_notes)?;
                     write_json(&mut zw, opts, "proxy_pool.json", &proxy_pool)?;
+                    write_json(&mut zw, opts, "knowledge_base.json", &knowledge_base)?;
+                    let api_key_records: Vec<ApiKeyBackupRecord> =
+                        api_keys.iter().map(ApiKeyBackupRecord::from).collect();
+                    write_json(&mut zw, opts, "api_keys.json", &api_key_records)?;
 
                     let mut logs_jsonl = String::new();
                     for l in logs.iter().rev() {
@@ -856,34 +920,45 @@ impl Storage {
             settings.translate_api_url = "https://api.openai.com/v1/chat/completions".into();
             settings.translate_enabled = false;
         }
+        if crate::notify::validate_webhook_url(&settings.event_webhook_url).is_err() {
+            settings.event_webhook_url.clear();
+        }
         settings
     }
 
-    /// 清理待恢复的定时计划：仅放行受支持的类型，且若指定了 `uploads_dir` 则剥离沙箱外的图片路径，防越权读取宿主文件。
+    /// 清理待恢复的定时计划：仅放行受支持的类型，且若指定了 `uploads_dir` 则剥离沙箱外的图片/附件路径，防越权读取宿主文件。
     fn sanitize_restored_job(
         mut job: ScheduledJob,
         uploads_dir: Option<&Path>,
     ) -> Option<ScheduledJob> {
         if !matches!(
             job.job_type.as_str(),
-            "broadcast" | "warmup" | "join_groups" | "login_check" | "restriction_check" | "proxy_check"
+            "broadcast"
+                | "warmup"
+                | "join_groups"
+                | "login_check"
+                | "restriction_check"
+                | "proxy_check"
+                | "lead_followup"
         ) || !matches!(job.schedule_kind.as_str(), "once" | "daily")
         {
             return None;
         }
         if let Some(dir) = uploads_dir {
-            if job.job_type == "broadcast" {
+            if matches!(job.job_type.as_str(), "broadcast" | "lead_followup") {
                 if let Some(content) = job
                     .payload
                     .get_mut("content")
                     .and_then(|v| v.as_object_mut())
                 {
-                    if let Some(img) = content.get("image_path").and_then(|v| v.as_str()) {
-                        let trimmed = img.trim();
-                        if !trimmed.is_empty()
-                            && crate::config::resolve_safe_upload_path(dir, trimmed).is_err()
-                        {
-                            content.insert("image_path".into(), serde_json::Value::Null);
+                    for key in ["image_path", "file_path"] {
+                        if let Some(p) = content.get(key).and_then(|v| v.as_str()) {
+                            let trimmed = p.trim();
+                            if !trimmed.is_empty()
+                                && crate::config::resolve_safe_upload_path(dir, trimmed).is_err()
+                            {
+                                content.insert(key.into(), serde_json::Value::Null);
+                            }
                         }
                     }
                     if let Some(arr) = content.get_mut("image_paths").and_then(|v| v.as_array_mut())
@@ -902,12 +977,20 @@ impl Storage {
         Some(job)
     }
 
-    /// 清理待恢复的自动回复规则：若配图路径逃逸 `uploads_dir` 沙箱则自动置空。
+    /// 清理待恢复的自动回复规则：若配图或附件路径逃逸 `uploads_dir` 沙箱则自动置空。
     fn sanitize_restored_rule(mut rule: AutoReplyRule, uploads_dir: Option<&Path>) -> AutoReplyRule {
-        if let (Some(dir), Some(img)) = (uploads_dir, &rule.image_path) {
-            let trimmed = img.trim();
-            if !trimmed.is_empty() && crate::config::resolve_safe_upload_path(dir, trimmed).is_err() {
-                rule.image_path = None;
+        if let Some(dir) = uploads_dir {
+            if let Some(img) = &rule.image_path {
+                let trimmed = img.trim();
+                if !trimmed.is_empty() && crate::config::resolve_safe_upload_path(dir, trimmed).is_err() {
+                    rule.image_path = None;
+                }
+            }
+            if let Some(fp) = &rule.file_path {
+                let trimmed = fp.trim();
+                if !trimmed.is_empty() && crate::config::resolve_safe_upload_path(dir, trimmed).is_err() {
+                    rule.file_path = None;
+                }
             }
         }
         rule
@@ -1073,6 +1156,28 @@ impl Storage {
                     report.proxy_pool += self.upsert_proxy_pool_entries(&list).unwrap_or(0);
                 }
             }
+            if let Some(bytes) = read_entry(&mut archive, "knowledge_base.json")? {
+                if let Ok(list) = serde_json::from_slice::<Vec<KnowledgeBaseEntry>>(&bytes) {
+                    for kb in &list {
+                        if self.upsert_kb_entry(kb).is_ok() {
+                            report.knowledge_base += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "api_keys.json")? {
+                if let Ok(list) = serde_json::from_slice::<Vec<ApiKeyBackupRecord>>(&bytes) {
+                    for rec in list {
+                        let key: ApiKeyRecord = rec.into();
+                        if !key.key_hash.trim().is_empty()
+                            && matches!(key.role.as_str(), "admin" | "operator" | "support")
+                            && self.upsert_api_key(&key).is_ok()
+                        {
+                            report.api_keys += 1;
+                        }
+                    }
+                }
+            }
             return Ok(report);
         }
 
@@ -1159,6 +1264,19 @@ impl Storage {
         }
         if !snap.proxy_pool.is_empty() {
             report.proxy_pool += self.upsert_proxy_pool_entries(&snap.proxy_pool).unwrap_or(0);
+        }
+        for kb in &snap.knowledge_base {
+            if self.upsert_kb_entry(kb).is_ok() {
+                report.knowledge_base += 1;
+            }
+        }
+        for key in &snap.api_keys {
+            if !key.key_hash.trim().is_empty()
+                && matches!(key.role.as_str(), "admin" | "operator" | "support")
+                && self.upsert_api_key(key).is_ok()
+            {
+                report.api_keys += 1;
+            }
         }
         Ok(report)
     }
@@ -1454,6 +1572,73 @@ impl Storage {
         }
     }
 
+    // ---------- AI Knowledge Base (FAQ) ----------
+
+    pub fn list_kb_entries(&self) -> AppResult<Vec<KnowledgeBaseEntry>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.list_kb_entries(),
+            DbBackend::Mysql(m) => m.list_kb_entries(),
+        }
+    }
+
+    pub fn upsert_kb_entry(&self, entry: &KnowledgeBaseEntry) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.upsert_kb_entry(entry),
+            DbBackend::Mysql(m) => m.upsert_kb_entry(entry),
+        }
+    }
+
+    pub fn delete_kb_entry(&self, id: &str) -> AppResult<bool> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.delete_kb_entry(id),
+            DbBackend::Mysql(m) => m.delete_kb_entry(id),
+        }
+    }
+
+    // ---------- Open API Keys ----------
+
+    pub fn list_api_keys(&self) -> AppResult<Vec<ApiKeyRecord>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.list_api_keys(),
+            DbBackend::Mysql(m) => m.list_api_keys(),
+        }
+    }
+
+    pub fn upsert_api_key(&self, rec: &ApiKeyRecord) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.upsert_api_key(rec),
+            DbBackend::Mysql(m) => m.upsert_api_key(rec),
+        }
+    }
+
+    pub fn get_api_key_by_hash(&self, key_hash: &str) -> AppResult<Option<ApiKeyRecord>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.get_api_key_by_hash(key_hash),
+            DbBackend::Mysql(m) => m.get_api_key_by_hash(key_hash),
+        }
+    }
+
+    pub fn touch_api_key_last_used(&self, id: &str) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.touch_api_key_last_used(id),
+            DbBackend::Mysql(m) => m.touch_api_key_last_used(id),
+        }
+    }
+
+    pub fn toggle_api_key(&self, id: &str, enabled: bool) -> AppResult<Option<ApiKeyRecord>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.toggle_api_key(id, enabled),
+            DbBackend::Mysql(m) => m.toggle_api_key(id, enabled),
+        }
+    }
+
+    pub fn delete_api_key(&self, id: &str) -> AppResult<bool> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.delete_api_key(id),
+            DbBackend::Mysql(m) => m.delete_api_key(id),
+        }
+    }
+
     /// 扫描全部自动回复规则、定时任务计划及活跃/待恢复任务中仍在引用的 `uploads/` 素材路径集合。
     ///
     /// 用于在自动/手动清理过期上传文件时形成保护白名单，避免挂机超过 30 天后误删长期在用配图或头像。
@@ -1479,7 +1664,7 @@ impl Storage {
                     for (k, v) in map {
                         if matches!(
                             k.as_str(),
-                            "image_path" | "image_paths" | "avatar_path" | "avatar_paths"
+                            "image_path" | "image_paths" | "file_path" | "avatar_path" | "avatar_paths"
                         ) {
                             match v {
                                 serde_json::Value::String(s) => out(s),
@@ -1506,10 +1691,13 @@ impl Storage {
             }
         }
 
-        // 1. 保护所有私聊自动回复规则配图
+        // 1. 保护所有私聊自动回复规则配图与附件
         if let Ok(rules) = self.list_auto_reply_rules() {
             for r in rules {
                 if let Some(ref p) = r.image_path {
+                    push_path(p);
+                }
+                if let Some(ref p) = r.file_path {
                     push_path(p);
                 }
             }
@@ -1766,6 +1954,14 @@ impl Storage {
                 &settings,
                 now_dt,
             ),
+            invite_limit: effective_account_daily_limit(
+                0,
+                settings.global_daily_invite_limit,
+                acc,
+                &settings,
+                now_dt,
+            ),
+            group_invites: 0,
             is_new_protected: is_account_new_protected(acc, &settings, now_dt),
         };
         let phone_to_acc: HashMap<&str, &AccountRecord> = accounts
@@ -1786,7 +1982,11 @@ impl Storage {
                 .map(|a| (a.id.as_str(), a))
                 .collect();
             for (aid, row) in quotas {
-                if row.direct_sent == 0 && row.broadcast_sent == 0 && row.group_joins == 0 {
+                if row.direct_sent == 0
+                    && row.broadcast_sent == 0
+                    && row.group_joins == 0
+                    && row.group_invites == 0
+                {
                     continue;
                 }
                 if let Some(&acc) = id_to_acc.get(aid.as_str()) {
@@ -1802,16 +2002,22 @@ impl Storage {
                     slot.direct_sent = slot.direct_sent.max(row.direct_sent);
                     slot.broadcast_sent = slot.broadcast_sent.max(row.broadcast_sent);
                     slot.group_joins = slot.group_joins.max(row.group_joins);
+                    slot.group_invites = slot.group_invites.max(row.group_invites);
                 }
             }
         }
         let mut today_quotas: Vec<AccountDailyQuotaSummary> = today_quota_map
             .into_values()
-            .filter(|q| q.direct_sent > 0 || q.broadcast_sent > 0 || q.group_joins > 0)
+            .filter(|q| {
+                q.direct_sent > 0
+                    || q.broadcast_sent > 0
+                    || q.group_joins > 0
+                    || q.group_invites > 0
+            })
             .collect();
         today_quotas.sort_by(|a, b| {
-            let ta = a.direct_sent + a.broadcast_sent + a.group_joins;
-            let tb = b.direct_sent + b.broadcast_sent + b.group_joins;
+            let ta = a.direct_sent + a.broadcast_sent + a.group_joins + a.group_invites;
+            let tb = b.direct_sent + b.broadcast_sent + b.group_joins + b.group_invites;
             tb.cmp(&ta).then_with(|| a.phone.cmp(&b.phone))
         });
 
@@ -1840,7 +2046,17 @@ impl Storage {
         account_stats.sort_by(|a, b| b.total.cmp(&a.total));
         account_stats.truncate(12);
 
-        let category_order = ["批量群发", "私信触达", "私聊自动回复", "加群/退群", "自动养号", "检测与资料"];
+        let category_order = [
+            "批量群发",
+            "私信触达",
+            "私聊自动回复",
+            "频道搬运",
+            "加群/退群",
+            "拉人进群",
+            "自动养号",
+            "帖子互动",
+            "检测与资料",
+        ];
         let op_breakdown: Vec<OpBreakdownRow> = category_order
             .into_iter()
             .filter_map(|cat| {
@@ -2237,14 +2453,25 @@ pub fn strip_broadcast_round_prefix(label: &str) -> &str {
 fn classify_op_category(op: &str) -> &'static str {
     if op.contains("群发") {
         "批量群发"
+    } else if op.contains("搬运") {
+        "频道搬运"
     } else if op.contains("自动回复") {
         "私聊自动回复"
-    } else if op.contains("单发") || op.contains("私发") || op.contains("关键词") || op.contains("在线回复") || op.contains("在线发附件") {
+    } else if op.contains("单发")
+        || op.contains("私发")
+        || op.contains("关键词")
+        || op.contains("在线回复")
+        || op.contains("在线发附件")
+    {
         "私信触达"
+    } else if op.contains("拉人") {
+        "拉人进群"
     } else if op.contains("加群") || op.contains("退群") || op.contains("静音") {
         "加群/退群"
     } else if op.contains("养号") {
         "自动养号"
+    } else if op.contains("互动") || op.contains("氛围") {
+        "帖子互动"
     } else {
         "检测与资料"
     }

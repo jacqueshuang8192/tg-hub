@@ -19,8 +19,8 @@ use crate::models::{AccountRecord, ScheduledJob, TaskKind};
 use crate::storage::{Storage, clean_cache_dirs_with_protected, now_str};
 use crate::tasks::TaskManager;
 use crate::tasks::workers::{
-    AccountIdsTaskConfig, BroadcastTaskConfig, JoinGroupsTaskConfig, ProxyCheckTaskConfig,
-    WarmupTaskConfig,
+    AccountIdsTaskConfig, BroadcastTaskConfig, DirectTaskConfig, JoinGroupsTaskConfig,
+    ProxyCheckTaskConfig, WarmupTaskConfig,
 };
 use crate::telegram::account_ops::PhoneLoginManager;
 use crate::telegram::history_ops::HistoryClientPool;
@@ -524,6 +524,112 @@ pub(crate) fn is_scheduled_job_running(
     false
 }
 
+/// 定时 CRM 沉默线索自动追单计划载荷（`job_type == "lead_followup"`）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LeadFollowupSchedulePayload {
+    /// 沉默阈值（小时，默认 48）
+    #[serde(default = "default_fu_silent_hours")]
+    pub silent_hours: u64,
+    /// 允许已追单的最大次数（例如 `1` 表示仅追单已追 0 次或 1 次的线索）
+    #[serde(default = "default_fu_max_followups")]
+    pub max_followups: u32,
+    /// 可选线索分组标签过滤
+    #[serde(default)]
+    pub tag_filter: String,
+    /// 单次触发最多拉取的沉默线索条数（默认 100，上限 1000）
+    #[serde(default = "default_fu_max_leads")]
+    pub max_leads_per_run: usize,
+    /// 可选指定发送号 ID 列表
+    #[serde(default)]
+    pub sender_account_ids: Vec<String>,
+    /// 可选按账号分组标签动态匹配健康发送号
+    #[serde(default)]
+    pub account_tags: Vec<String>,
+    /// 单发送号每日私信上限（0 表示仅受全局安全护栏控制）
+    #[serde(default)]
+    pub daily_limit_per_account: usize,
+    /// 追单消息内容（支持文字 / 图片 / 视频附件 / 转发）
+    pub content: crate::models::BroadcastContent,
+    #[serde(default)]
+    pub alt_texts: Vec<String>,
+    #[serde(default = "default_fu_interval")]
+    pub interval: u64,
+    #[serde(default)]
+    pub interval_max: Option<u64>,
+    #[serde(default)]
+    pub active_start: Option<String>,
+    #[serde(default)]
+    pub active_end: Option<String>,
+    #[serde(default = "default_fu_true")]
+    pub simulate_typing: bool,
+}
+
+fn default_fu_silent_hours() -> u64 {
+    48
+}
+fn default_fu_max_followups() -> u32 {
+    1
+}
+fn default_fu_max_leads() -> usize {
+    100
+}
+fn default_fu_interval() -> u64 {
+    20
+}
+fn default_fu_true() -> bool {
+    true
+}
+
+/// 从 CRM 线索池中筛选满足沉默追单条件的客户目标列表（排除黑名单与非 `contacted` 线索）。
+pub fn select_due_silent_lead_targets(
+    storage: &Storage,
+    silent_hours: u64,
+    max_followups: u32,
+    tag_filter: &str,
+    max_leads: usize,
+    now_dt: NaiveDateTime,
+) -> Vec<String> {
+    let tag_opt = if tag_filter.trim().is_empty() {
+        None
+    } else {
+        Some(tag_filter.trim())
+    };
+    let entries = storage
+        .list_leads(tag_opt, Some("contacted"), None, 5000)
+        .unwrap_or_default();
+    let cutoff = now_dt - ChronoDuration::hours(silent_hours.max(1) as i64);
+    let mut out = Vec::new();
+    for e in entries {
+        if e.status != "contacted" || e.follow_up_count > max_followups {
+            continue;
+        }
+        if storage.dedup_is_blacklisted(e.user_id).unwrap_or(false) {
+            continue;
+        }
+        let ts_raw = if !e.last_contacted_at.trim().is_empty() {
+            e.last_contacted_at.trim()
+        } else {
+            e.updated_at.trim()
+        };
+        let is_silent = NaiveDateTime::parse_from_str(ts_raw, "%Y-%m-%d %H:%M:%S")
+            .map(|dt| dt <= cutoff)
+            .unwrap_or(false);
+        if !is_silent {
+            continue;
+        }
+        let target = if !e.username.trim().is_empty() {
+            format!("@{}", e.username.trim().trim_start_matches('@'))
+        } else {
+            e.user_id.to_string()
+        };
+        out.push(target);
+        if out.len() >= max_leads.clamp(1, 1000) {
+            break;
+        }
+    }
+    out
+}
+
 /// 派发执行一条定时计划任务（含跨请求防并发重入互斥锁、任务启动及执行状态回写）。
 ///
 /// 当 `manual == true`（手动试跑）时，保留原有的 `last_run_at` 不变，仅更新 `last_status`，
@@ -729,6 +835,86 @@ pub(crate) fn execute_scheduled_job(
             tasks
                 .start_task(name, TaskKind::ProxyCheck, tagged, total)
                 .map(|t| format!("已启动代理池巡检任务 ({})", &t.id[..8]))
+        }
+        "lead_followup" => {
+            match serde_json::from_value::<LeadFollowupSchedulePayload>(job.payload.clone()) {
+                Ok(pl) => {
+                    let all_accounts = storage.list_accounts().unwrap_or_default();
+                    let sender_ids: Vec<String> = if !pl.account_tags.is_empty() {
+                        resolve_account_ids_by_tags(&all_accounts, &pl.account_tags)
+                    } else if !pl.sender_account_ids.is_empty() {
+                        let invalid: std::collections::HashSet<&str> = all_accounts
+                            .iter()
+                            .filter(|a| a.status == "登录失效")
+                            .map(|a| a.id.as_str())
+                            .collect();
+                        pl.sender_account_ids
+                            .into_iter()
+                            .filter(|id| !invalid.contains(id.as_str()))
+                            .collect()
+                    } else {
+                        all_accounts
+                            .iter()
+                            .filter(|a| a.status != "登录失效")
+                            .map(|a| a.id.clone())
+                            .collect()
+                    };
+                    if sender_ids.is_empty() {
+                        Err(crate::error::AppError::bad_request(
+                            "定时追单无可用健康发送账号",
+                        ))
+                    } else {
+                        let targets = select_due_silent_lead_targets(
+                            storage,
+                            pl.silent_hours,
+                            pl.max_followups,
+                            &pl.tag_filter,
+                            pl.max_leads_per_run,
+                            Local::now().naive_local(),
+                        );
+                        if targets.is_empty() {
+                            Ok("本轮暂无满足沉默条件的待追单线索，已跳过".to_string())
+                        } else {
+                            let total = targets.len();
+                            let primary_sender = sender_ids[0].clone();
+                            let dcfg = DirectTaskConfig {
+                                reader_account_id: primary_sender.clone(),
+                                sender_account_id: primary_sender,
+                                sender_account_ids: sender_ids,
+                                daily_limit_per_account: pl.daily_limit_per_account,
+                                group_id: 0,
+                                group_title: format!("定时沉默追单 ({total}人)"),
+                                extra_groups: Vec::new(),
+                                custom_targets: targets,
+                                content: pl.content,
+                                interval: pl.interval.clamp(1, 3600),
+                                interval_max: pl.interval_max,
+                                watch_options: None,
+                                use_dedup_ledger: true,
+                                active_start: pl.active_start,
+                                active_end: pl.active_end,
+                                alt_texts: pl.alt_texts,
+                                save_to_lead_pool: true,
+                                lead_tag: pl.tag_filter,
+                                capture_only: false,
+                                simulate_typing: pl.simulate_typing,
+                                followup_mode: true,
+                            };
+                            let name = format!("[定时追单] {} ({total}人)", job.name);
+                            let tagged = tag_scheduled_payload(
+                                serde_json::to_value(dcfg).unwrap_or_default(),
+                                &job.id,
+                            );
+                            tasks
+                                .start_task(name, TaskKind::DirectList, tagged, total)
+                                .map(|t| format!("已启动沉默追单 {total} 人 ({})", &t.id[..8]))
+                        }
+                    }
+                }
+                Err(e) => Err(crate::error::AppError::bad_request(format!(
+                    "定时沉默追单配置无效: {e}"
+                ))),
+            }
         }
         other => Err(crate::error::AppError::bad_request(format!(
             "不支持的定时任务类型: {other}"

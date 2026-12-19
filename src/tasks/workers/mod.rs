@@ -12,12 +12,20 @@ mod auto_reply_tasks;
 mod broadcast_tasks;
 mod direct_tasks;
 mod group_tasks;
+mod growth_ops_tasks;
 mod profile_tasks;
+mod relay_tasks;
 mod warmup_tasks;
 
 pub use auto_reply_tasks::AutoReplyTaskConfig;
 #[cfg(test)]
 pub(crate) use broadcast_tasks::is_broadcast_round_fully_skipped;
+pub use growth_ops_tasks::{
+    CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig, SpamAppealTaskConfig,
+};
+pub use relay_tasks::{ChannelRelayTaskConfig, TextReplacementRule};
+#[cfg(test)]
+pub use relay_tasks::apply_relay_text_pipeline;
 pub use warmup_tasks::WarmupTaskConfig;
 pub(crate) use warmup_tasks::resolve_warmup_account_ids;
 
@@ -328,6 +336,19 @@ pub async fn run_task(
         TaskKind::ProxyCheck => account_tasks::run_proxy_check(&mgr, &mut task, &cancel).await,
         TaskKind::SecurityHarden => {
             account_tasks::run_security_harden(&mgr, &mut task, &skip_keys, &cancel).await
+        }
+        TaskKind::ChannelRelay => relay_tasks::run_channel_relay(&mgr, &mut task, &cancel).await,
+        TaskKind::InviteGroup => {
+            growth_ops_tasks::run_invite_group(&mgr, &mut task, &skip_keys, &cancel).await
+        }
+        TaskKind::PostEngage => {
+            growth_ops_tasks::run_post_engage(&mgr, &mut task, &skip_keys, &cancel).await
+        }
+        TaskKind::SpamAppeal => {
+            growth_ops_tasks::run_spam_appeal(&mgr, &mut task, &skip_keys, &cancel).await
+        }
+        TaskKind::CleanDialogs => {
+            growth_ops_tasks::run_clean_dialogs(&mgr, &mut task, &skip_keys, &cancel).await
         }
     }
 }

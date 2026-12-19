@@ -69,7 +69,9 @@ function toggleEditSchedTag(t: string) {
 }
 
 function supportsDynamicTags(jobType: ScheduledJob['job_type']) {
-  return ['login_check', 'restriction_check', 'warmup', 'join_groups'].includes(jobType)
+  return ['login_check', 'restriction_check', 'warmup', 'join_groups', 'lead_followup'].includes(
+    jobType,
+  )
 }
 
 async function saveEditedSchedule() {
@@ -176,6 +178,7 @@ function jobTypeLabel(t: ScheduledJob['job_type']) {
   if (t === 'warmup') return '自动养号'
   if (t === 'join_groups') return '定时加群'
   if (t === 'proxy_check') return '代理池巡检'
+  if (t === 'lead_followup') return 'CRM 沉默追单'
   return '双向体检'
 }
 
@@ -513,7 +516,9 @@ async function stopAll() {
             :options="[
               { value: 'all', label: '全部任务类型' },
               { value: 'broadcast', label: '批量群发' },
+              { value: 'channel_relay', label: '频道搬运' },
               { value: 'join_groups', label: '批量加群' },
+              { value: 'invite_group', label: '批量拉人进群' },
               { value: 'leave_groups', label: '批量退群' },
               { value: 'direct_batch', label: '批量单发' },
               { value: 'direct_watch', label: '检测私发' },
@@ -521,9 +526,14 @@ async function stopAll() {
               { value: 'direct_list', label: '名单私发' },
               { value: 'auto_reply', label: '私聊自动回复' },
               { value: 'warmup', label: '自动养号' },
+              { value: 'post_engage', label: '帖子互动氛围' },
               { value: 'profile_edit', label: '批量修改资料' },
               { value: 'login_check', label: '登录检测' },
               { value: 'restriction_check', label: '双向检测' },
+              { value: 'spam_appeal', label: '受限申诉' },
+              { value: 'clean_dialogs', label: '批量清会话' },
+              { value: 'proxy_check', label: '代理池巡检' },
+              { value: 'security_harden', label: '安全加固' },
               { value: 'mute_archive', label: '静音归档' },
             ]"
             class="!w-44"
@@ -578,7 +588,7 @@ async function stopAll() {
                     v-if="
                       !['执行中', '正在停止'].includes(t.status) &&
                       t.failed > 0 &&
-                      !['auto_reply', 'direct_watch', 'direct_keyword'].includes(t.kind)
+                      !['auto_reply', 'direct_watch', 'direct_keyword', 'channel_relay'].includes(t.kind)
                     "
                     class="btn btn-xs"
                     title="仅重跑明确失败的条目"

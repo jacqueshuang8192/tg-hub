@@ -1525,9 +1525,15 @@ pub async fn ai_draft_inbox_reply(
         req.sender_name.trim()
     };
 
+    let kb_all = state.storage.list_kb_entries().unwrap_or_default();
+    let kb_matched = crate::notify::select_relevant_kb_entries(&kb_all, &latest_incoming, 5);
+    let kb_context = crate::notify::format_kb_context(&kb_matched);
+    let matched_kb_titles: Vec<String> = kb_matched.into_iter().map(|k| k.title).collect();
+
     let draft = crate::notify::generate_ai_auto_reply(
         &settings,
         &prompt,
+        &kb_context,
         &history,
         sender_name,
         &latest_incoming,
@@ -1537,5 +1543,6 @@ pub async fn ai_draft_inbox_reply(
     Ok(Json(json!({
         "draft": draft,
         "model": settings.translate_model,
+        "matched_kb_titles": matched_kb_titles,
     })))
 }

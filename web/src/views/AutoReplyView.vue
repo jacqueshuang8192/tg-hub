@@ -9,23 +9,34 @@
 import { computed, onMounted, ref } from 'vue'
 import {
   Bell,
+  BookOpen,
   Bot,
+  FileUp,
   ImagePlus,
   Pencil,
   Play,
   Plus,
   Power,
   RotateCcw,
+  Search,
   Sparkles,
   Square,
   Trash2,
   X,
 } from 'lucide-vue-next'
-import { accountLabel, api, statusBadgeClass, type AutoReplyRule } from '../api/client'
+import {
+  accountLabel,
+  api,
+  statusBadgeClass,
+  type AutoReplyRule,
+  type KnowledgeBaseEntry,
+} from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import MessageTemplateBar from '../components/MessageTemplateBar.vue'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
 import { askConfirm, refreshAutoReplyRules, store, toast } from '../stores/app'
+
+const activeTab = ref<'rules' | 'kb'>('rules')
 
 // 规则编辑器状态
 const editingId = ref<string | null>(null)
@@ -38,13 +49,43 @@ const ruleReplyText = ref('')
 const ruleParseMode = ref<'plain' | 'markdown' | 'html'>('plain')
 const ruleImagePath = ref<string | null>(null)
 const ruleImagePreview = ref<string>('')
+const ruleFilePath = ref<string | null>(null)
+const ruleFileName = ref<string>('')
+const ruleNoWebpage = ref(false)
 const ruleCooldown = ref(60)
 const ruleNotifyOnHit = ref(false)
 const ruleAiEnabled = ref(false)
 const ruleAiPrompt = ref('')
 const ruleEnabled = ref(true)
 const uploadingImg = ref(false)
+const uploadingMedia = ref(false)
 const savingRule = ref(false)
+
+// AI 企业知识库 (FAQ) 状态
+const kbEntries = ref<KnowledgeBaseEntry[]>([])
+const kbLoading = ref(false)
+const kbEditingId = ref<string | null>(null)
+const kbTitle = ref('')
+const kbCategory = ref('产品与定价')
+const kbPriority = ref(10)
+const kbKeywordsText = ref('')
+const kbContent = ref('')
+const kbAlwaysInclude = ref(false)
+const kbEnabled = ref(true)
+const kbSaving = ref(false)
+
+// 知识库在线匹配模拟器状态
+const kbTestQuery = ref('')
+const kbTestWithAi = ref(false)
+const kbTestPrompt = ref('')
+const kbTesting = ref(false)
+const kbTestResult = ref<{
+  matched: KnowledgeBaseEntry[]
+  context: string
+  ai_reply: string | null
+} | null>(null)
+
+const enabledKbCount = computed(() => kbEntries.value.filter((k) => k.enabled).length)
 
 // 启动自动回复监听任务表单
 const taskName = ref('')
@@ -66,7 +107,123 @@ const enabledRuleCount = computed(() => store.autoReplyRules.filter((r) => r.ena
 
 onMounted(() => {
   refreshAutoReplyRules()
+  loadKbEntries(true)
 })
+
+async function loadKbEntries(silent = false) {
+  kbLoading.value = true
+  try {
+    kbEntries.value = await api.listKb()
+  } catch (e: any) {
+    if (!silent) toast(e.message || '加载知识库失败', 'error')
+  } finally {
+    kbLoading.value = false
+  }
+}
+
+function resetKbForm() {
+  kbEditingId.value = null
+  kbTitle.value = ''
+  kbCategory.value = '产品与定价'
+  kbPriority.value = 10
+  kbKeywordsText.value = ''
+  kbContent.value = ''
+  kbAlwaysInclude.value = false
+  kbEnabled.value = true
+}
+
+function editKbEntry(entry: KnowledgeBaseEntry) {
+  kbEditingId.value = entry.id
+  kbTitle.value = entry.title
+  kbCategory.value = entry.category || ''
+  kbPriority.value = entry.priority
+  kbKeywordsText.value = (entry.keywords || []).join('\n')
+  kbContent.value = entry.content
+  kbAlwaysInclude.value = !!entry.always_include
+  kbEnabled.value = entry.enabled
+}
+
+async function submitKbEntry() {
+  if (!kbTitle.value.trim()) return toast('请填写知识条目标题', 'error')
+  if (!kbContent.value.trim()) return toast('请填写标准业务口径或 FAQ 答案内容', 'error')
+  const keywords = kbKeywordsText.value
+    .split(/[\n,，]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  kbSaving.value = true
+  try {
+    await api.saveKb({
+      id: kbEditingId.value || undefined,
+      title: kbTitle.value.trim(),
+      category: kbCategory.value.trim(),
+      keywords,
+      content: kbContent.value.trim(),
+      always_include: kbAlwaysInclude.value,
+      enabled: kbEnabled.value,
+      priority: Number(kbPriority.value) || 10,
+    })
+    toast(kbEditingId.value ? '知识条目已更新（AI 自动回复与收件箱实时生效）' : '知识条目已添加', 'success')
+    resetKbForm()
+    await loadKbEntries(true)
+  } catch (e: any) {
+    toast(e.message || '保存知识条目失败', 'error')
+  } finally {
+    kbSaving.value = false
+  }
+}
+
+async function toggleKbEntry(entry: KnowledgeBaseEntry) {
+  try {
+    await api.saveKb({
+      id: entry.id,
+      title: entry.title,
+      category: entry.category,
+      keywords: entry.keywords,
+      content: entry.content,
+      always_include: entry.always_include,
+      enabled: !entry.enabled,
+      priority: entry.priority,
+    })
+    await loadKbEntries(true)
+    toast(`知识条目「${entry.title}」已${!entry.enabled ? '启用' : '停用'}`, 'info')
+  } catch (e: any) {
+    toast(e.message || '切换失败', 'error')
+  }
+}
+
+async function removeKbEntry(entry: KnowledgeBaseEntry) {
+  const ok = await askConfirm({
+    title: `删除知识条目「${entry.title}」`,
+    message: '删除后 AI 自动回复与统一收件箱 AI 草稿将不再引用该条知识。确认删除？',
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    await api.deleteKb(entry.id)
+    if (kbEditingId.value === entry.id) resetKbForm()
+    await loadKbEntries(true)
+    toast('知识条目已删除', 'success')
+  } catch (e: any) {
+    toast(e.message || '删除失败', 'error')
+  }
+}
+
+async function runKbTest() {
+  if (!kbTestQuery.value.trim()) return toast('请输入模拟客户提问内容', 'error')
+  kbTesting.value = true
+  try {
+    kbTestResult.value = await api.testKb({
+      query: kbTestQuery.value.trim(),
+      with_ai: kbTestWithAi.value,
+      rule_prompt: kbTestPrompt.value.trim() || undefined,
+    })
+  } catch (e: any) {
+    toast(e.message || '模拟匹配失败', 'error')
+  } finally {
+    kbTesting.value = false
+  }
+}
 
 function resetRuleForm() {
   editingId.value = null
@@ -79,6 +236,9 @@ function resetRuleForm() {
   ruleParseMode.value = 'plain'
   ruleImagePath.value = null
   ruleImagePreview.value = ''
+  ruleFilePath.value = null
+  ruleFileName.value = ''
+  ruleNoWebpage.value = false
   ruleCooldown.value = 60
   ruleNotifyOnHit.value = false
   ruleAiEnabled.value = false
@@ -98,11 +258,33 @@ function loadRuleForEdit(r: AutoReplyRule) {
     r.parse_mode === 'markdown' || r.parse_mode === 'html' ? r.parse_mode : 'plain'
   ruleImagePath.value = r.image_path || null
   ruleImagePreview.value = ''
+  ruleFilePath.value = r.file_path || null
+  ruleFileName.value = r.file_path ? r.file_path.split('/').pop() || '已附文件' : ''
+  ruleNoWebpage.value = !!r.no_webpage
   ruleCooldown.value = r.cooldown_minutes
   ruleNotifyOnHit.value = r.notify_on_hit
   ruleAiEnabled.value = !!r.ai_enabled
   ruleAiPrompt.value = r.ai_prompt || ''
   ruleEnabled.value = r.enabled
+}
+
+async function onUploadRuleMedia(e: Event) {
+  const f = (e.target as HTMLInputElement).files?.[0]
+  if (!f) return
+  uploadingMedia.value = true
+  try {
+    const fd = new FormData()
+    fd.append('file', f, f.name)
+    const res = await api.uploadBroadcastMedia(fd)
+    ruleFilePath.value = res.path
+    ruleFileName.value = res.filename || f.name
+    toast(`规则附件「${ruleFileName.value}」上传成功`, 'success')
+  } catch (err: any) {
+    toast(err.message || '附件上传失败', 'error')
+  } finally {
+    uploadingMedia.value = false
+    ;(e.target as HTMLInputElement).value = ''
+  }
 }
 
 async function onUploadRuleImage(e: Event) {
@@ -137,8 +319,13 @@ async function submitRule() {
   if (ruleMatchMode.value !== 'any' && keywords.length === 0) {
     return toast('非兜底模式请至少填写一个触发关键词', 'error')
   }
-  if (!ruleAiEnabled.value && !ruleReplyText.value.trim() && !ruleImagePath.value) {
-    return toast('请填写回复文案或上传配图（或开启 AI 智能回复）', 'error')
+  if (
+    !ruleAiEnabled.value &&
+    !ruleReplyText.value.trim() &&
+    !ruleImagePath.value &&
+    !ruleFilePath.value
+  ) {
+    return toast('请填写回复文案、上传配图或附件（或开启 AI 智能回复）', 'error')
   }
   savingRule.value = true
   try {
@@ -153,6 +340,8 @@ async function submitRule() {
       reply_text: ruleReplyText.value.trim(),
       parse_mode: ruleParseMode.value,
       image_path: ruleImagePath.value,
+      file_path: ruleFilePath.value,
+      no_webpage: ruleNoWebpage.value,
       notify_on_hit: ruleNotifyOnHit.value,
       cooldown_minutes: Math.max(0, Number(ruleCooldown.value) || 0),
       ai_enabled: ruleAiEnabled.value,
@@ -297,6 +486,44 @@ function matchModeLabel(m: string): string {
 
 <template>
   <div class="space-y-3.5">
+    <!-- 顶部分段切换：自动回复规则与监听 vs AI 企业知识库 (FAQ) -->
+    <div class="card flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
+      <div>
+        <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">7×24 智能自动回复与 AI 企业知识库</h3>
+        <p class="mt-0.5 text-xs text-[var(--muted)]">
+          支持关键词 / 正则 / AI 拟人自动应答与视频/PDF 附件回复；右侧「AI 企业知识库」实时共享注入 7×24 自动回复与收件箱 AI 草稿。
+        </p>
+      </div>
+      <div class="segmented">
+        <button
+          type="button"
+          class="segmented-btn"
+          :class="{ 'segmented-btn-active': activeTab === 'rules' }"
+          @click="activeTab = 'rules'"
+        >
+          <Bot class="mr-1 inline h-3.5 w-3.5" />
+          自动回复规则
+          <span class="badge badge-blue ml-1.5 tabular-nums">{{ enabledRuleCount }}</span>
+        </button>
+        <button
+          type="button"
+          class="segmented-btn"
+          :class="{ 'segmented-btn-active': activeTab === 'kb' }"
+          @click="
+            () => {
+              activeTab = 'kb'
+              loadKbEntries(true)
+            }
+          "
+        >
+          <BookOpen class="mr-1 inline h-3.5 w-3.5" />
+          AI 企业知识库 (FAQ)
+          <span class="badge badge-green ml-1.5 tabular-nums">{{ enabledKbCount }}</span>
+        </button>
+      </div>
+    </div>
+
+    <template v-if="activeTab === 'rules'">
     <div class="grid grid-cols-1 gap-3.5 xl:grid-cols-12">
       <!-- 左 7 列：自动回复规则编辑与列表 -->
       <div class="space-y-3.5 xl:col-span-7">
@@ -369,7 +596,7 @@ function matchModeLabel(m: string): string {
                 <span>启用 AI 拟人智能回复（读取最近 6 条对话上下文）</span>
               </label>
               <span class="text-[11px] text-[var(--muted)]">
-                复用「系统设置 → 翻译与 AI 模型」接口配置；超时/故障时自动降级为下方静态话术
+                自动检索「AI 企业知识库」中匹配 FAQ 注入上下文；超时/故障自动降级为下方静态话术
               </span>
             </div>
             <div v-if="ruleAiEnabled">
@@ -431,8 +658,35 @@ function matchModeLabel(m: string): string {
             </div>
             <label class="btn btn-xs cursor-pointer">
               <ImagePlus class="h-3.5 w-3.5" />
-              {{ uploadingImg ? '上传中…' : ruleImagePath ? '更换配图' : '附加回复配图（可选）' }}
+              {{ uploadingImg ? '上传中…' : ruleImagePath ? '更换配图' : '附加配图' }}
               <input type="file" accept="image/*" class="hidden" @change="onUploadRuleImage" />
+            </label>
+
+            <div v-if="ruleFilePath" class="flex items-center gap-1.5 rounded-[6px] bg-[var(--surface-alt)] px-2.5 py-1.5 text-xs">
+              <FileUp class="h-3.5 w-3.5 text-[var(--accent)]" />
+              <span class="mono max-w-[160px] truncate text-[11px] text-[var(--ink)]">{{ ruleFileName || '已附文件' }}</span>
+              <button
+                type="button"
+                class="text-rose-500 hover:text-rose-700"
+                @click="
+                  () => {
+                    ruleFilePath = null
+                    ruleFileName = ''
+                  }
+                "
+              >
+                <X class="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <label class="btn btn-xs cursor-pointer" title="附加视频（内联播放）或 PDF/报价单等文档，上限 25MB">
+              <FileUp class="h-3.5 w-3.5" />
+              {{ uploadingMedia ? '上传中…' : ruleFilePath ? '更换视频/PDF' : '附加视频/PDF' }}
+              <input
+                type="file"
+                accept="video/*,audio/*,.pdf,.zip,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt"
+                class="hidden"
+                @change="onUploadRuleMedia"
+              />
             </label>
 
             <div class="flex items-center gap-1.5 text-xs">
@@ -446,6 +700,11 @@ function matchModeLabel(m: string): string {
                 title="同一客户触发后冷却分钟数，防止循环回复"
               />
             </div>
+
+            <label class="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--ink-secondary)]">
+              <input v-model="ruleNoWebpage" type="checkbox" />
+              <span>关闭链接预览</span>
+            </label>
 
             <label class="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--ink-secondary)]">
               <input v-model="ruleNotifyOnHit" type="checkbox" />
@@ -501,6 +760,8 @@ function matchModeLabel(m: string): string {
                   <span v-if="r.parse_mode && r.parse_mode !== 'plain'" class="badge badge-gray uppercase">
                     {{ r.parse_mode }}
                   </span>
+                  <span v-if="r.file_path" class="badge badge-blue">视频/文件附件</span>
+                  <span v-if="r.no_webpage" class="badge badge-gray">无链接预览</span>
                   <span v-if="r.notify_on_hit" class="badge badge-amber">命中告警</span>
                   <span class="text-[11px] text-[var(--muted)]">冷却 {{ r.cooldown_minutes }} 分钟</span>
                 </div>
@@ -760,5 +1021,226 @@ function matchModeLabel(m: string): string {
         </table>
       </div>
     </div>
+    </template>
+
+    <!-- Tab 2: AI 企业知识库 (FAQ) -->
+    <template v-else>
+      <div class="grid grid-cols-1 gap-3.5 xl:grid-cols-12">
+        <!-- 左 7 列：知识库条目管理 -->
+        <div class="space-y-3.5 xl:col-span-7">
+          <div class="card space-y-3.5 p-5">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <BookOpen class="h-4.5 w-4.5 text-[var(--accent)]" />
+                <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">
+                  {{ kbEditingId ? '编辑企业知识条目' : '新增企业知识库 / FAQ 条目' }}
+                </h3>
+              </div>
+              <button v-if="kbEditingId" type="button" class="btn btn-xs" @click="resetKbForm">
+                取消编辑
+              </button>
+            </div>
+
+            <div class="grid grid-cols-1 gap-3 sm:grid-cols-12">
+              <div class="sm:col-span-5">
+                <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">知识标题</label>
+                <input v-model="kbTitle" class="input" placeholder="例如：2026 套餐价格与支付方式" />
+              </div>
+              <div class="sm:col-span-4">
+                <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">分类标签</label>
+                <input v-model="kbCategory" class="input" placeholder="如：产品与定价 / 售后 / 品牌口径" />
+              </div>
+              <div class="sm:col-span-3">
+                <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">优先级（小优先）</label>
+                <input v-model.number="kbPriority" type="number" min="1" max="999" class="input tabular-nums" />
+              </div>
+            </div>
+
+            <div>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+                命中检索关键词（每行或逗号分隔，客户消息含任一词即召回该知识）
+              </label>
+              <textarea
+                v-model="kbKeywordsText"
+                rows="2"
+                class="textarea mono text-xs"
+                placeholder="价格, 报价, 套餐, USDT, 多少钱, price, pricing"
+              ></textarea>
+            </div>
+
+            <div>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+                标准业务口径 / FAQ 知识正文（自动注入大模型 System Prompt，严防 AI 编造价格与政策）
+              </label>
+              <textarea
+                v-model="kbContent"
+                rows="4"
+                class="textarea text-xs"
+                placeholder="基础版 29U/月（最多 10 号），专业版 79U/月（不限账号 + AI 客服）；仅支持 USDT-TRC20 与支付宝，下单后 5 分钟内人工开通。"
+              ></textarea>
+            </div>
+
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <div class="flex flex-wrap items-center gap-4 text-xs">
+                <label class="flex cursor-pointer items-center gap-1.5 text-[var(--ink)]">
+                  <input v-model="kbAlwaysInclude" type="checkbox" />
+                  <span>常驻核心背景（每次 AI 回复均强制携带）</span>
+                </label>
+                <label class="flex cursor-pointer items-center gap-1.5 text-[var(--ink-secondary)]">
+                  <input v-model="kbEnabled" type="checkbox" />
+                  <span>启用</span>
+                </label>
+              </div>
+              <button type="button" class="btn btn-primary btn-sm" :disabled="kbSaving" @click="submitKbEntry">
+                <Plus class="h-3.5 w-3.5" />
+                {{ kbSaving ? '保存中…' : kbEditingId ? '保存知识条目' : '添加知识条目' }}
+              </button>
+            </div>
+          </div>
+
+          <div class="card space-y-3 p-5">
+            <div class="flex items-center justify-between">
+              <h3 class="text-[14px] font-semibold text-[var(--ink)]">
+                已收录知识库条目
+                <span class="tabular-nums text-xs font-normal text-[var(--muted)]">
+                  （启用 {{ enabledKbCount }} / 共 {{ kbEntries.length }} 条）
+                </span>
+              </h3>
+            </div>
+            <div v-if="kbLoading" class="py-8 text-center text-xs text-[var(--muted)]">加载知识库中…</div>
+            <div
+              v-else-if="kbEntries.length === 0"
+              class="rounded-[6px] bg-[var(--surface-alt)] p-6 text-center text-xs text-[var(--muted)]"
+            >
+              暂无企业知识库条目。建议添加产品报价、付款方式、售后政策与品牌人设，所有 AI 客服将共享准确口径。
+            </div>
+            <div v-else class="space-y-2">
+              <div
+                v-for="k in kbEntries"
+                :key="k.id"
+                class="rounded-[6px] bg-[var(--surface-alt)] p-3.5 text-xs"
+                :class="!k.enabled ? 'opacity-60' : ''"
+              >
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="badge badge-gray mono">P{{ k.priority }}</span>
+                    <span class="font-semibold text-[var(--ink)]">{{ k.title }}</span>
+                    <span v-if="k.category" class="badge badge-blue">{{ k.category }}</span>
+                    <span v-if="k.always_include" class="badge badge-amber">常驻必带</span>
+                  </div>
+                  <div class="flex items-center gap-1">
+                    <button
+                      type="button"
+                      class="btn btn-xs"
+                      :class="k.enabled ? '!bg-[#dcf2e7] !text-[#0a6b48]' : ''"
+                      @click="toggleKbEntry(k)"
+                    >
+                      <Power class="h-3 w-3" />
+                      {{ k.enabled ? '已启用' : '已停用' }}
+                    </button>
+                    <button type="button" class="btn btn-xs" @click="editKbEntry(k)">
+                      <Pencil class="h-3 w-3" />
+                    </button>
+                    <button type="button" class="btn btn-danger btn-xs" @click="removeKbEntry(k)">
+                      <Trash2 class="h-3 w-3" />
+                    </button>
+                  </div>
+                </div>
+                <div v-if="k.keywords.length > 0" class="mt-2 flex flex-wrap gap-1">
+                  <span
+                    v-for="kw in k.keywords"
+                    :key="kw"
+                    class="mono rounded-[4px] bg-[var(--surface)] px-1.5 py-0.5 text-[11px] text-[var(--ink)]"
+                  >
+                    {{ kw }}
+                  </span>
+                </div>
+                <p class="mt-2 whitespace-pre-wrap text-[var(--ink-secondary)]">{{ k.content }}</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 右 5 列：知识库检索与 AI 话术在线模拟器 -->
+        <div class="card h-fit space-y-3.5 p-5 xl:col-span-5">
+          <div>
+            <h3 class="flex items-center gap-1.5 text-[14.5px] font-semibold text-[var(--ink)]">
+              <Search class="h-4 w-4 text-[var(--accent)]" />
+              知识库检索与 AI 回复在线模拟器
+            </h3>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
+              输入客户典型提问，立即预览系统会命中哪些 FAQ 知识条目及拼装后的知识上下文，可选调用大模型模拟最终回复。
+            </p>
+          </div>
+
+          <div>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">模拟客户提问</label>
+            <textarea
+              v-model="kbTestQuery"
+              rows="3"
+              class="textarea text-xs"
+              placeholder="例如：你们专业版套餐多少钱？支持 USDT 付款吗？"
+            ></textarea>
+          </div>
+
+          <label class="flex cursor-pointer items-center gap-2 text-xs text-[var(--ink)]">
+            <input v-model="kbTestWithAi" type="checkbox" />
+            <Sparkles class="h-3.5 w-3.5 text-violet-500" />
+            <span>同时调用大模型生成最终模拟回复（需先在系统设置配置 AI Key）</span>
+          </label>
+
+          <div v-if="kbTestWithAi">
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+              附加人设提示词（选填）
+            </label>
+            <input
+              v-model="kbTestPrompt"
+              class="input text-xs"
+              placeholder="留空使用默认专业客服人设"
+            />
+          </div>
+
+          <button
+            type="button"
+            class="btn btn-primary w-full justify-center"
+            :disabled="kbTesting || !kbTestQuery.trim()"
+            @click="runKbTest"
+          >
+            <Search class="h-3.5 w-3.5" />
+            {{ kbTesting ? '检索模拟中…' : '执行知识库命中测试' }}
+          </button>
+
+          <div v-if="kbTestResult" class="space-y-3 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3.5 text-xs">
+            <div class="flex items-center justify-between">
+              <span class="font-semibold text-[var(--ink)]">
+                命中知识条目（{{ kbTestResult.matched.length }} 条）
+              </span>
+              <span class="badge badge-blue">最多召回 4 条</span>
+            </div>
+            <div v-if="kbTestResult.matched.length === 0" class="text-[var(--muted)]">
+              未命中任何启用中的知识条目（请检查关键词覆盖或勾选「常驻核心背景」）。
+            </div>
+            <div v-else class="flex flex-wrap gap-1.5">
+              <span v-for="m in kbTestResult.matched" :key="m.id" class="badge badge-green">
+                {{ m.title }}
+              </span>
+            </div>
+            <div v-if="kbTestResult.context" class="space-y-1">
+              <div class="text-[11px] font-medium text-[var(--muted)]">实际注入大模型的知识上下文：</div>
+              <pre class="max-h-48 overflow-y-auto whitespace-pre-wrap rounded bg-[var(--surface)] p-2.5 text-[11px] text-[var(--ink-secondary)]">{{ kbTestResult.context }}</pre>
+            </div>
+            <div v-if="kbTestResult.ai_reply" class="space-y-1 border-t border-[var(--line-subtle)] pt-2.5">
+              <div class="flex items-center gap-1 text-[11px] font-semibold text-violet-600 dark:text-violet-300">
+                <Sparkles class="h-3 w-3" />
+                AI 模拟最终回复：
+              </div>
+              <div class="whitespace-pre-wrap rounded bg-[var(--surface)] p-2.5 text-xs text-[var(--ink)]">
+                {{ kbTestResult.ai_reply }}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </template>
   </div>
 </template>

@@ -225,7 +225,7 @@ pub struct BroadcastTarget {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BroadcastContent {
-    /// "text" | "photo" | "forward"
+    /// "text" | "photo" | "document" | "forward"
     pub kind: String,
     #[serde(default)]
     pub text: String,
@@ -234,6 +234,12 @@ pub struct BroadcastContent {
     /// Optional pool of multiple image paths for rotation/randomization
     #[serde(default)]
     pub image_paths: Vec<String>,
+    /// Optional uploaded video / PDF / document file path under DATA_DIR/uploads
+    #[serde(default)]
+    pub file_path: Option<String>,
+    /// Optional original filename for uploaded document/video
+    #[serde(default)]
+    pub file_name: String,
     #[serde(default)]
     pub link: String,
     /// "plain" | "markdown" | "html"
@@ -242,6 +248,12 @@ pub struct BroadcastContent {
     /// Forward without attribution header (copy-forward)
     #[serde(default)]
     pub drop_author: bool,
+    /// Disable URL webpage card preview when sending text messages
+    #[serde(default)]
+    pub no_webpage: bool,
+    /// Send silently without notification sound
+    #[serde(default)]
+    pub silent: bool,
 }
 
 fn default_parse_mode() -> String {
@@ -306,6 +318,16 @@ pub enum TaskKind {
     ProxyCheck,
     /// 批量账号安全加固（隐私保护 / 踢出旧设备 / 2FA 云密码）
     SecurityHarden,
+    /// 频道 / 群组 7×24 实时监听搬运与 AI 洗稿转发
+    ChannelRelay,
+    /// 批量拉人进群（多号轮询 + 日配额护栏）
+    InviteGroup,
+    /// 定向频道帖子氛围组与互动增温（浏览 / 表情 / 投票 / 讨论区评论）
+    PostEngage,
+    /// 受限账号向 `@SpamBot` 一键自动申诉解封
+    SpamAppeal,
+    /// 回收账号批量清理私聊/机器人/已注销对话
+    CleanDialogs,
 }
 
 impl TaskKind {
@@ -327,6 +349,11 @@ impl TaskKind {
             Self::Warmup => "warmup",
             Self::ProxyCheck => "proxy_check",
             Self::SecurityHarden => "security_harden",
+            Self::ChannelRelay => "channel_relay",
+            Self::InviteGroup => "invite_group",
+            Self::PostEngage => "post_engage",
+            Self::SpamAppeal => "spam_appeal",
+            Self::CleanDialogs => "clean_dialogs",
         }
     }
 
@@ -348,6 +375,11 @@ impl TaskKind {
             "warmup" => Some(Self::Warmup),
             "proxy_check" => Some(Self::ProxyCheck),
             "security_harden" => Some(Self::SecurityHarden),
+            "channel_relay" => Some(Self::ChannelRelay),
+            "invite_group" => Some(Self::InviteGroup),
+            "post_engage" => Some(Self::PostEngage),
+            "spam_appeal" => Some(Self::SpamAppeal),
+            "clean_dialogs" => Some(Self::CleanDialogs),
             _ => None,
         }
     }
@@ -371,6 +403,11 @@ impl TaskKind {
             Self::Warmup => "自动养号",
             Self::ProxyCheck => "代理池巡检",
             Self::SecurityHarden => "批量安全加固",
+            Self::ChannelRelay => "频道实时搬运",
+            Self::InviteGroup => "批量拉人进群",
+            Self::PostEngage => "定向帖子互动",
+            Self::SpamAppeal => "SpamBot申诉",
+            Self::CleanDialogs => "清理历史会话",
         }
     }
 }
@@ -510,6 +547,9 @@ pub struct AppSettings {
     /// 全局单号每日加群上限（0 表示不限）
     #[serde(default)]
     pub global_daily_join_limit: usize,
+    /// 全局单号每日拉人进群上限（0 表示不限）
+    #[serde(default)]
+    pub global_daily_invite_limit: usize,
     /// 新号孵化保护天数（0 表示关闭；导入未满 N 天或带有「新号/new/warmup/孵化」标签的账号自动按折算比例限额）
     #[serde(default)]
     pub new_account_protect_days: u32,
@@ -521,6 +561,23 @@ pub struct AppSettings {
     pub daily_digest_enabled: bool,
     #[serde(default = "default_daily_digest_time")]
     pub daily_digest_time: String,
+    // Outbound structured JSON business event webhook (HMAC-SHA256 signed for n8n/ERP/CRM)
+    #[serde(default)]
+    pub event_webhook_url: String,
+    #[serde(default)]
+    pub event_webhook_secret: String,
+    #[serde(default = "default_event_webhook_events")]
+    pub event_webhook_events: Vec<String>,
+}
+
+fn default_event_webhook_events() -> Vec<String> {
+    vec![
+        "inbound_dm".to_string(),
+        "lead_created".to_string(),
+        "lead_status_changed".to_string(),
+        "task_finished".to_string(),
+        "account_error".to_string(),
+    ]
 }
 
 fn default_new_account_quota_pct() -> u8 {
@@ -637,10 +694,14 @@ impl Default for AppSettings {
             global_daily_direct_limit: 0,
             global_daily_broadcast_limit: 0,
             global_daily_join_limit: 0,
+            global_daily_invite_limit: 0,
             new_account_protect_days: 0,
             new_account_quota_percent: default_new_account_quota_pct(),
             daily_digest_enabled: false,
             daily_digest_time: default_daily_digest_time(),
+            event_webhook_url: String::new(),
+            event_webhook_secret: String::new(),
+            event_webhook_events: default_event_webhook_events(),
         }
     }
 }
@@ -738,6 +799,7 @@ pub enum DailyQuotaKind {
     Direct,
     Broadcast,
     GroupJoin,
+    GroupInvite,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -747,10 +809,12 @@ pub struct DailyQuotaRow {
     pub direct_sent: usize,
     pub broadcast_sent: usize,
     pub group_joins: usize,
+    #[serde(default)]
+    pub group_invites: usize,
     pub updated_at: String,
 }
 
-/// 首页看板展示用的单账号今日三维配额汇总（私信 / 群发 / 加群 + 全局护栏上限与新号保护标识）。
+/// 首页看板展示用的单账号今日四维配额汇总（私信 / 群发 / 加群 / 拉人 + 全局护栏上限与新号保护标识）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountDailyQuotaSummary {
     pub account_id: String,
@@ -760,11 +824,15 @@ pub struct AccountDailyQuotaSummary {
     pub broadcast_sent: usize,
     pub group_joins: usize,
     #[serde(default)]
+    pub group_invites: usize,
+    #[serde(default)]
     pub direct_limit: usize,
     #[serde(default)]
     pub broadcast_limit: usize,
     #[serde(default)]
     pub join_limit: usize,
+    #[serde(default)]
+    pub invite_limit: usize,
     #[serde(default)]
     pub is_new_protected: bool,
 }
@@ -897,6 +965,12 @@ pub struct AutoReplyRule {
     /// 可选配图路径（必须位于 `DATA_DIR/uploads/` 内）
     #[serde(default)]
     pub image_path: Option<String>,
+    /// 可选视频 / PDF / 文件附件路径（必须位于 `DATA_DIR/uploads/` 内）
+    #[serde(default)]
+    pub file_path: Option<String>,
+    /// 回复文本包含链接时禁用网页预览卡片
+    #[serde(default)]
+    pub no_webpage: bool,
     /// 命中该规则时是否推送 Webhook / Telegram Bot 告警提醒人工介入
     #[serde(default)]
     pub notify_on_hit: bool,
@@ -1142,6 +1216,47 @@ pub struct ProxyOverloadRow {
     pub bound_accounts: usize,
     pub account_labels: Vec<String>,
     pub pool_status: String,
+}
+
+/// AI 企业知识库 / FAQ 条目（供 7×24 自动回复与客服收件箱 AI 拟稿共同检索注入，避免自由发挥乱报价）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KnowledgeBaseEntry {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    pub content: String,
+    /// 常驻注入（如品牌介绍、红线规则，无需命中关键词也始终携带给大模型）
+    #[serde(default)]
+    pub always_include: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_rule_priority")]
+    pub priority: i32,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 长期开放 API Key（Personal Access Token）：数据库仅存 SHA-256 哈希，绑定 RBAC 角色与标签范围。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiKeyRecord {
+    pub id: String,
+    pub name: String,
+    /// 前缀展示用（如 `tghub_a1b2c3d4`）
+    pub key_prefix: String,
+    #[serde(skip_serializing, default)]
+    pub key_hash: String,
+    /// `"admin"` | `"operator"` | `"support"`
+    pub role: String,
+    #[serde(default)]
+    pub allowed_tags: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub last_used_at: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

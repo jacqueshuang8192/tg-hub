@@ -10,9 +10,11 @@ import {
   Activity,
   CheckCircle2,
   Download,
+  Eraser,
   FolderOpen,
   Globe,
   KeyRound,
+  LifeBuoy,
   MessageSquare,
   Pencil,
   Phone,
@@ -148,6 +150,74 @@ const batchTestData = ref<{
 const securityAccount = ref<AccountRecord | null>(null)
 // 批量账号安全加固弹窗开关
 const showBatchSecurity = ref(false)
+// @SpamBot 一键申诉弹窗状态
+const showSpamAppeal = ref(false)
+const appealText = ref(
+  'Hello Telegram Support, I believe my account was limited by mistake. I only communicate with consenting contacts and follow Telegram Terms of Service. Please review and lift the restriction. Thank you!',
+)
+const appealInterval = ref(5)
+const startingAppeal = ref(false)
+
+// 批量清理历史私聊会话弹窗状态（号商回收/换手清痕）
+const showCleanDialogs = ref(false)
+const cleanScope = ref<'deleted_users' | 'bots_only' | 'private_all'>('deleted_users')
+const cleanRevoke = ref(false)
+const cleanMaxPerAccount = ref(100)
+const startingClean = ref(false)
+
+async function submitSpamAppeal() {
+  const ids = Array.from(selectedIds.value)
+  if (ids.length === 0) return toast('请先勾选需要申诉的账号', 'error')
+  startingAppeal.value = true
+  try {
+    const task = await api.startSpamAppealTask({
+      account_ids: ids,
+      appeal_text: appealText.value.trim() || undefined,
+      interval: Math.max(1, Number(appealInterval.value) || 5),
+    })
+    showSpamAppeal.value = false
+    toast(`已启动 @SpamBot 批量自动申诉任务（${ids.length} 个账号）`, 'success')
+    store.detailTaskId = task.id
+  } catch (e: any) {
+    toast(e.message || '启动申诉任务失败', 'error')
+  } finally {
+    startingAppeal.value = false
+  }
+}
+
+async function submitCleanDialogs() {
+  const ids = Array.from(selectedIds.value)
+  if (ids.length === 0) return toast('请先勾选需要清理会话的账号', 'error')
+  const scopeLabel =
+    cleanScope.value === 'deleted_users'
+      ? '已注销账号 (Deleted Account)'
+      : cleanScope.value === 'bots_only'
+        ? '机器人会话 (排除 @SpamBot)'
+        : '全部普通私聊会话'
+  const ok = await askConfirm({
+    title: '确认启动批量清理历史会话',
+    message: `将对 ${ids.length} 个账号清理「${scopeLabel}」（单号上限 ${cleanMaxPerAccount.value} 个，${cleanRevoke.value ? '双向删除对方记录' : '仅删除本号侧会话'}）。\n系统内置白名单将永久保护 Telegram 777000 官方通知、@SpamBot 及 Saved Messages。`,
+    confirmText: '开始清理',
+    danger: cleanScope.value === 'private_all',
+  })
+  if (!ok) return
+  startingClean.value = true
+  try {
+    const task = await api.startCleanDialogsTask({
+      account_ids: ids,
+      scope: cleanScope.value,
+      revoke: cleanRevoke.value,
+      max_per_account: Math.max(1, Math.min(500, Number(cleanMaxPerAccount.value) || 100)),
+    })
+    showCleanDialogs.value = false
+    toast(`已启动批量清理历史会话任务（${ids.length} 个账号）`, 'success')
+    store.detailTaskId = task.id
+  } catch (e: any) {
+    toast(e.message || '启动清理任务失败', 'error')
+  } finally {
+    startingClean.value = false
+  }
+}
 // StringSession 导出结果弹窗
 const exportingString = ref(false)
 const exportedStringData = ref<{
@@ -776,6 +846,24 @@ async function runMuteArchive(saveExcl: boolean) {
           <button class="btn" :disabled="selectedIds.size === 0" @click="startRestrictionCheck">
             <ShieldCheck class="h-3.5 w-3.5" />
             批量检测双向
+          </button>
+          <button
+            class="btn"
+            :disabled="selectedIds.size === 0"
+            title="针对双向受限账号批量向 @SpamBot 提交多步自动申诉解封"
+            @click="showSpamAppeal = true"
+          >
+            <LifeBuoy class="h-3.5 w-3.5 text-amber-600" />
+            @SpamBot 申诉
+          </button>
+          <button
+            class="btn"
+            :disabled="selectedIds.size === 0"
+            title="批量清理已注销死号、旧机器人或历史私聊会话（永久保护 777000 与 @SpamBot）"
+            @click="showCleanDialogs = true"
+          >
+            <Eraser class="h-3.5 w-3.5" />
+            清理会话
           </button>
           <button class="btn" :disabled="selectedIds.size === 0" @click="openBatchProxy">
             <Globe class="h-3.5 w-3.5" />
@@ -1646,6 +1734,89 @@ async function runMuteArchive(saveExcl: boolean) {
       :account-ids="Array.from(selectedIds)"
       @close="showBatchSecurity = false"
     />
+
+    <!-- @SpamBot 批量自动申诉弹窗 -->
+    <div
+      v-if="showSpamAppeal"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="showSpamAppeal = false"
+    >
+      <div class="modal-panel w-full max-w-lg space-y-3.5 p-6">
+        <div class="flex items-center gap-2">
+          <LifeBuoy class="h-4.5 w-4.5 text-amber-600" />
+          <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">
+            @SpamBot 批量自动申诉解封（已选 {{ selectedIds.size }} 个账号）
+          </h3>
+        </div>
+        <p class="text-xs text-[var(--muted)]">
+          自动依次向官方 <code>@SpamBot</code> 发送 <code>/start</code> → 点击申诉按钮（「This is a mistake / Yes / No! Never did that!」）→ 提交下方英文申诉理由并记录官方反馈，若账号实际无限制将自动跳过并刷新为无限制状态。
+        </p>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">英文申诉理由正文</label>
+          <textarea v-model="appealText" rows="4" class="textarea text-xs"></textarea>
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">账号间切换间隔（秒）</label>
+          <input v-model.number="appealInterval" type="number" min="1" max="300" class="input !w-28 tabular-nums text-xs" />
+        </div>
+        <div class="flex justify-end gap-2 pt-1">
+          <button class="btn" @click="showSpamAppeal = false">取消</button>
+          <button class="btn btn-primary" :disabled="startingAppeal" @click="submitSpamAppeal">
+            <LifeBuoy class="h-3.5 w-3.5" />
+            {{ startingAppeal ? '启动中…' : '立即发起批量申诉' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 批量清理历史私聊会话弹窗 -->
+    <div
+      v-if="showCleanDialogs"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="showCleanDialogs = false"
+    >
+      <div class="modal-panel w-full max-w-md space-y-3.5 p-6">
+        <div class="flex items-center gap-2">
+          <Eraser class="h-4.5 w-4.5 text-[var(--accent)]" />
+          <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">
+            批量清理历史会话（已选 {{ selectedIds.size }} 个账号）
+          </h3>
+        </div>
+        <p class="text-xs text-[var(--muted)]">
+          适用于老号换手整理、清除已注销死号或僵尸机器人对话；系统内置硬编码白名单，<strong>永久保护 777000 官方验证码、@SpamBot 及收藏夹（Saved Messages）</strong>，不触碰群组与频道。
+        </p>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">清理范围</label>
+          <AppSelect
+            v-model="cleanScope"
+            :options="[
+              { value: 'deleted_users', label: '仅清理已注销账号（Deleted Account）' },
+              { value: 'bots_only', label: '仅清理机器人会话（保留 @SpamBot）' },
+              { value: 'private_all', label: '清理全部普通私聊（高危，保留 777000 / SpamBot）' },
+            ]"
+          />
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">单账号最多清理会话数（1–500）</label>
+          <input v-model.number="cleanMaxPerAccount" type="number" min="1" max="500" class="input !w-32 tabular-nums text-xs" />
+        </div>
+        <label class="flex cursor-pointer items-center gap-2 text-xs text-[var(--ink-secondary)]">
+          <input v-model="cleanRevoke" type="checkbox" />
+          <span>同时为对方删除聊天记录（Revoke，双边撤回）</span>
+        </label>
+        <div class="flex justify-end gap-2 pt-1">
+          <button class="btn" @click="showCleanDialogs = false">取消</button>
+          <button class="btn btn-primary" :disabled="startingClean" @click="submitCleanDialogs">
+            <Eraser class="h-3.5 w-3.5" />
+            {{ startingClean ? '启动中…' : '开始清理会话' }}
+          </button>
+        </div>
+      </div>
+    </div>
 
     <!-- StringSession 导出结果弹窗 -->
     <div

@@ -26,6 +26,7 @@ import {
   PanelLeftOpen,
   Radio,
   RefreshCw,
+  Repeat,
   Search,
   Send,
   Settings,
@@ -60,6 +61,7 @@ import DashboardView from './views/DashboardView.vue'
 const AccountsView = defineAsyncComponent(() => import('./views/AccountsView.vue'))
 const AutoReplyView = defineAsyncComponent(() => import('./views/AutoReplyView.vue'))
 const BroadcastView = defineAsyncComponent(() => import('./views/BroadcastView.vue'))
+const ChannelRelayView = defineAsyncComponent(() => import('./views/ChannelRelayView.vue'))
 const DirectView = defineAsyncComponent(() => import('./views/DirectView.vue'))
 const HistoryView = defineAsyncComponent(() => import('./views/HistoryView.vue'))
 const JoinGroupsView = defineAsyncComponent(() => import('./views/JoinGroupsView.vue'))
@@ -170,8 +172,15 @@ const allNavGroups: NavGroup[] = [
       {
         key: 'broadcast',
         label: '批量群发',
-        subtitle: '多轮群发、AI 多变体改写、覆盖式发新删旧与失败自动退群',
+        subtitle: '多轮群发、视频/文件附件、AI 防重变体、覆盖式发新删旧与失败自动退群',
         icon: Send,
+        roles: ['admin', 'operator'],
+      },
+      {
+        key: 'channel_relay',
+        label: '频道搬运',
+        subtitle: '7×24 监听源频道/源群新帖，支持无痕转发、外链剥离、品牌替换与 AI 自动洗稿',
+        icon: Repeat,
         roles: ['admin', 'operator'],
       },
       {
@@ -740,6 +749,7 @@ onBeforeUnmount(() => {
           <AutoReplyView v-else-if="activeTab === 'auto_reply'" key="auto_reply" />
           <JoinGroupsView v-else-if="activeTab === 'join'" key="join" />
           <BroadcastView v-else-if="activeTab === 'broadcast'" key="broadcast" />
+          <ChannelRelayView v-else-if="activeTab === 'channel_relay'" key="channel_relay" />
           <LeaveGroupsView v-else-if="activeTab === 'leave'" key="leave" />
           <LeadScrapeView v-else-if="activeTab === 'leads'" key="leads" @navigate="selectTab" />
           <DirectView v-else-if="activeTab === 'direct_list'" key="direct_list" mode="list" />

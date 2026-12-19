@@ -14,10 +14,10 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::error::AppResult;
 use crate::models::{
-    AccountConnection, AccountRecord, AppSettings, AutoReplyRule, BroadcastTarget, DailyQuotaKind,
-    DailyQuotaRow, DedupEntry, DialogNoteRecord, JoinedGroupInfo, LeadFunnelStats, LeadPoolEntry,
-    LogEntry, MessageTemplate, PanelUser, ProxyPoolEntry, ProxyType, ScheduledJob, TargetPreset,
-    TaskItemRecord, TaskKind, TaskRecord,
+    AccountConnection, AccountRecord, ApiKeyRecord, AppSettings, AutoReplyRule, BroadcastTarget,
+    DailyQuotaKind, DailyQuotaRow, DedupEntry, DialogNoteRecord, JoinedGroupInfo,
+    KnowledgeBaseEntry, LeadFunnelStats, LeadPoolEntry, LogEntry, MessageTemplate, PanelUser,
+    ProxyPoolEntry, ProxyType, ScheduledJob, TargetPreset, TaskItemRecord, TaskKind, TaskRecord,
 };
 
 use super::now_str;
@@ -48,6 +48,8 @@ pub struct SqliteSnapshot {
     pub lead_pool: Vec<LeadPoolEntry>,
     pub dialog_notes: Vec<DialogNoteRecord>,
     pub proxy_pool: Vec<ProxyPoolEntry>,
+    pub knowledge_base: Vec<KnowledgeBaseEntry>,
+    pub api_keys: Vec<ApiKeyRecord>,
 }
 
 impl SqliteStore {
@@ -186,6 +188,8 @@ impl SqliteStore {
                  reply_text TEXT NOT NULL DEFAULT '',
                  parse_mode TEXT NOT NULL DEFAULT 'plain',
                  image_path TEXT,
+                 file_path TEXT,
+                 no_webpage INTEGER NOT NULL DEFAULT 0,
                  notify_on_hit INTEGER NOT NULL DEFAULT 0,
                  cooldown_minutes INTEGER NOT NULL DEFAULT 60,
                  ai_enabled INTEGER NOT NULL DEFAULT 0,
@@ -258,10 +262,38 @@ impl SqliteStore {
                  direct_sent INTEGER NOT NULL DEFAULT 0,
                  broadcast_sent INTEGER NOT NULL DEFAULT 0,
                  group_joins INTEGER NOT NULL DEFAULT 0,
+                 group_invites INTEGER NOT NULL DEFAULT 0,
                  updated_at TEXT NOT NULL,
                  PRIMARY KEY (account_id, day)
              );
              CREATE INDEX IF NOT EXISTS idx_daily_quotas_day ON account_daily_quotas(day);
+
+             CREATE TABLE IF NOT EXISTS knowledge_base (
+                 id TEXT PRIMARY KEY,
+                 title TEXT NOT NULL,
+                 category TEXT NOT NULL DEFAULT '',
+                 keywords_json TEXT NOT NULL DEFAULT '[]',
+                 content TEXT NOT NULL DEFAULT '',
+                 always_include INTEGER NOT NULL DEFAULT 0,
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 priority INTEGER NOT NULL DEFAULT 10,
+                 created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_kb_priority ON knowledge_base(priority);
+
+             CREATE TABLE IF NOT EXISTS api_keys (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 key_prefix TEXT NOT NULL,
+                 key_hash TEXT NOT NULL UNIQUE,
+                 role TEXT NOT NULL DEFAULT 'operator',
+                 allowed_tags_json TEXT NOT NULL DEFAULT '[]',
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 last_used_at TEXT NOT NULL DEFAULT '',
+                 created_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);
              ",
         )?;
 
@@ -301,6 +333,18 @@ impl SqliteStore {
         );
         let _ = conn.execute(
             "ALTER TABLE auto_reply_rules ADD COLUMN ai_prompt TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE auto_reply_rules ADD COLUMN file_path TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE auto_reply_rules ADD COLUMN no_webpage INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE account_daily_quotas ADD COLUMN group_invites INTEGER NOT NULL DEFAULT 0",
             [],
         );
         let _ = conn.execute(
@@ -393,6 +437,8 @@ impl SqliteStore {
             lead_pool: Vec::new(),
             dialog_notes: Vec::new(),
             proxy_pool: Vec::new(),
+            knowledge_base: Vec::new(),
+            api_keys: Vec::new(),
         };
 
         if db_path.is_file() {
@@ -633,10 +679,23 @@ impl SqliteStore {
             }
 
             if table_exists("account_daily_quotas") {
-                let mut stmt = conn.prepare(
-                    "SELECT account_id, day, direct_sent, broadcast_sent, group_joins, updated_at
-                     FROM account_daily_quotas ORDER BY day DESC",
-                )?;
+                let has_invites_col = conn
+                    .prepare("PRAGMA table_info(account_daily_quotas)")
+                    .ok()
+                    .and_then(|mut s| {
+                        s.query_map([], |r| r.get::<_, String>(1))
+                            .ok()
+                            .map(|it| it.flatten().any(|c| c == "group_invites"))
+                    })
+                    .unwrap_or(false);
+                let sql = if has_invites_col {
+                    "SELECT account_id, day, direct_sent, broadcast_sent, group_joins, COALESCE(group_invites, 0), updated_at
+                     FROM account_daily_quotas ORDER BY day DESC"
+                } else {
+                    "SELECT account_id, day, direct_sent, broadcast_sent, group_joins, 0, updated_at
+                     FROM account_daily_quotas ORDER BY day DESC"
+                };
+                let mut stmt = conn.prepare(sql)?;
                 let rows = stmt.query_map([], |r| {
                     Ok(DailyQuotaRow {
                         account_id: r.get(0)?,
@@ -644,7 +703,8 @@ impl SqliteStore {
                         direct_sent: r.get::<_, i64>(2)?.max(0) as usize,
                         broadcast_sent: r.get::<_, i64>(3)?.max(0) as usize,
                         group_joins: r.get::<_, i64>(4)?.max(0) as usize,
-                        updated_at: r.get(5)?,
+                        group_invites: r.get::<_, i64>(5)?.max(0) as usize,
+                        updated_at: r.get(6)?,
                     })
                 })?;
                 for row in rows {
@@ -711,6 +771,26 @@ impl SqliteStore {
                 )?;
                 for row in stmt.query_map([], map_proxy_pool_row)? {
                     snap.proxy_pool.push(row?);
+                }
+            }
+
+            if table_exists("knowledge_base") {
+                let mut stmt = conn.prepare(
+                    "SELECT id, title, category, keywords_json, content, always_include, enabled, priority, created_at, updated_at
+                     FROM knowledge_base ORDER BY priority ASC, updated_at DESC",
+                )?;
+                for row in stmt.query_map([], map_kb_row)? {
+                    snap.knowledge_base.push(row?);
+                }
+            }
+
+            if table_exists("api_keys") {
+                let mut stmt = conn.prepare(
+                    "SELECT id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at
+                     FROM api_keys ORDER BY created_at DESC",
+                )?;
+                for row in stmt.query_map([], map_api_key_row)? {
+                    snap.api_keys.push(row?);
                 }
             }
         }
@@ -1163,22 +1243,25 @@ impl SqliteStore {
         let d_direct = if kind == DailyQuotaKind::Direct { delta as i64 } else { 0 };
         let d_broadcast = if kind == DailyQuotaKind::Broadcast { delta as i64 } else { 0 };
         let d_join = if kind == DailyQuotaKind::GroupJoin { delta as i64 } else { 0 };
+        let d_invite = if kind == DailyQuotaKind::GroupInvite { delta as i64 } else { 0 };
         let now = now_str();
         let conn = self.db.lock().unwrap();
         conn.execute(
-            "INSERT INTO account_daily_quotas(account_id, day, direct_sent, broadcast_sent, group_joins, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO account_daily_quotas(account_id, day, direct_sent, broadcast_sent, group_joins, group_invites, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(account_id, day) DO UPDATE SET
                 direct_sent = direct_sent + excluded.direct_sent,
                 broadcast_sent = broadcast_sent + excluded.broadcast_sent,
                 group_joins = group_joins + excluded.group_joins,
+                group_invites = group_invites + excluded.group_invites,
                 updated_at = excluded.updated_at",
-            params![account_id, day, d_direct, d_broadcast, d_join, now],
+            params![account_id, day, d_direct, d_broadcast, d_join, d_invite, now],
         )?;
         let col = match kind {
             DailyQuotaKind::Direct => "direct_sent",
             DailyQuotaKind::Broadcast => "broadcast_sent",
             DailyQuotaKind::GroupJoin => "group_joins",
+            DailyQuotaKind::GroupInvite => "group_invites",
         };
         let val: i64 = conn
             .query_row(
@@ -1196,7 +1279,7 @@ impl SqliteStore {
     ) -> AppResult<std::collections::HashMap<String, DailyQuotaRow>> {
         let conn = self.db.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT account_id, day, direct_sent, broadcast_sent, group_joins, updated_at
+            "SELECT account_id, day, direct_sent, broadcast_sent, group_joins, COALESCE(group_invites, 0), updated_at
              FROM account_daily_quotas WHERE day = ?1",
         )?;
         let rows = stmt.query_map(params![day], |r| {
@@ -1206,7 +1289,8 @@ impl SqliteStore {
                 direct_sent: r.get::<_, i64>(2)?.max(0) as usize,
                 broadcast_sent: r.get::<_, i64>(3)?.max(0) as usize,
                 group_joins: r.get::<_, i64>(4)?.max(0) as usize,
-                updated_at: r.get(5)?,
+                group_invites: r.get::<_, i64>(5)?.max(0) as usize,
+                updated_at: r.get(6)?,
             })
         })?;
         let mut map = std::collections::HashMap::new();
@@ -1229,7 +1313,7 @@ impl SqliteStore {
     pub fn list_all_daily_quotas(&self) -> AppResult<Vec<DailyQuotaRow>> {
         let conn = self.db.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT account_id, day, direct_sent, broadcast_sent, group_joins, updated_at
+            "SELECT account_id, day, direct_sent, broadcast_sent, group_joins, COALESCE(group_invites, 0), updated_at
              FROM account_daily_quotas ORDER BY day DESC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -1239,7 +1323,8 @@ impl SqliteStore {
                 direct_sent: r.get::<_, i64>(2)?.max(0) as usize,
                 broadcast_sent: r.get::<_, i64>(3)?.max(0) as usize,
                 group_joins: r.get::<_, i64>(4)?.max(0) as usize,
-                updated_at: r.get(5)?,
+                group_invites: r.get::<_, i64>(5)?.max(0) as usize,
+                updated_at: r.get(6)?,
             })
         })?;
         let mut out = Vec::new();
@@ -1255,12 +1340,13 @@ impl SqliteStore {
         }
         let conn = self.db.lock().unwrap();
         conn.execute(
-            "INSERT INTO account_daily_quotas(account_id, day, direct_sent, broadcast_sent, group_joins, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO account_daily_quotas(account_id, day, direct_sent, broadcast_sent, group_joins, group_invites, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(account_id, day) DO UPDATE SET
                 direct_sent = MAX(direct_sent, excluded.direct_sent),
                 broadcast_sent = MAX(broadcast_sent, excluded.broadcast_sent),
                 group_joins = MAX(group_joins, excluded.group_joins),
+                group_invites = MAX(group_invites, excluded.group_invites),
                 updated_at = excluded.updated_at",
             params![
                 row.account_id,
@@ -1268,6 +1354,7 @@ impl SqliteStore {
                 row.direct_sent as i64,
                 row.broadcast_sent as i64,
                 row.group_joins as i64,
+                row.group_invites as i64,
                 row.updated_at
             ],
         )?;
@@ -1789,7 +1876,8 @@ impl SqliteStore {
         let mut stmt = conn.prepare(
             "SELECT id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
                     reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at,
-                    COALESCE(parse_mode, 'plain'), COALESCE(ai_enabled, 0), COALESCE(ai_prompt, '')
+                    COALESCE(parse_mode, 'plain'), COALESCE(ai_enabled, 0), COALESCE(ai_prompt, ''),
+                    file_path, COALESCE(no_webpage, 0)
              FROM auto_reply_rules ORDER BY priority ASC, updated_at DESC",
         )?;
         let rows = stmt.query_map([], map_auto_reply_rule_row)?;
@@ -1812,9 +1900,9 @@ impl SqliteStore {
         conn.execute(
             "INSERT INTO auto_reply_rules(
                 id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
-                reply_text, parse_mode, image_path, notify_on_hit, cooldown_minutes,
+                reply_text, parse_mode, image_path, file_path, no_webpage, notify_on_hit, cooldown_minutes,
                 ai_enabled, ai_prompt, created_at, updated_at
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
              ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name,
                 enabled=excluded.enabled,
@@ -1825,6 +1913,8 @@ impl SqliteStore {
                 reply_text=excluded.reply_text,
                 parse_mode=excluded.parse_mode,
                 image_path=excluded.image_path,
+                file_path=excluded.file_path,
+                no_webpage=excluded.no_webpage,
                 notify_on_hit=excluded.notify_on_hit,
                 cooldown_minutes=excluded.cooldown_minutes,
                 ai_enabled=excluded.ai_enabled,
@@ -1841,6 +1931,8 @@ impl SqliteStore {
                 rule.reply_text,
                 pm,
                 rule.image_path,
+                rule.file_path,
+                if rule.no_webpage { 1 } else { 0 },
                 if rule.notify_on_hit { 1 } else { 0 },
                 rule.cooldown_minutes as i64,
                 if rule.ai_enabled { 1 } else { 0 },
@@ -1866,7 +1958,8 @@ impl SqliteStore {
             .query_row(
                 "SELECT id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
                         reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at,
-                        COALESCE(parse_mode, 'plain'), COALESCE(ai_enabled, 0), COALESCE(ai_prompt, '')
+                        COALESCE(parse_mode, 'plain'), COALESCE(ai_enabled, 0), COALESCE(ai_prompt, ''),
+                        file_path, COALESCE(no_webpage, 0)
                  FROM auto_reply_rules WHERE id = ?1",
                 params![id],
                 map_auto_reply_rule_row,
@@ -2422,6 +2515,150 @@ impl SqliteStore {
         Ok(n > 0)
     }
 
+    // ---------- AI Knowledge Base (FAQ) ----------
+
+    pub fn list_kb_entries(&self) -> AppResult<Vec<KnowledgeBaseEntry>> {
+        let conn = self.db.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, category, keywords_json, content, always_include, enabled, priority, created_at, updated_at
+             FROM knowledge_base ORDER BY priority ASC, updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], map_kb_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_kb_entry(&self, entry: &KnowledgeBaseEntry) -> AppResult<()> {
+        let kw_json = serde_json::to_string(&entry.keywords).unwrap_or_else(|_| "[]".into());
+        let conn = self.db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_base(
+                id, title, category, keywords_json, content, always_include, enabled, priority, created_at, updated_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+             ON CONFLICT(id) DO UPDATE SET
+                title=excluded.title,
+                category=excluded.category,
+                keywords_json=excluded.keywords_json,
+                content=excluded.content,
+                always_include=excluded.always_include,
+                enabled=excluded.enabled,
+                priority=excluded.priority,
+                updated_at=excluded.updated_at",
+            params![
+                entry.id,
+                entry.title,
+                entry.category,
+                kw_json,
+                entry.content,
+                if entry.always_include { 1 } else { 0 },
+                if entry.enabled { 1 } else { 0 },
+                entry.priority,
+                entry.created_at,
+                entry.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_kb_entry(&self, id: &str) -> AppResult<bool> {
+        let conn = self.db.lock().unwrap();
+        let n = conn.execute("DELETE FROM knowledge_base WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    // ---------- Open API Keys ----------
+
+    pub fn list_api_keys(&self) -> AppResult<Vec<ApiKeyRecord>> {
+        let conn = self.db.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at
+             FROM api_keys ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], map_api_key_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_api_key(&self, rec: &ApiKeyRecord) -> AppResult<()> {
+        let tags_json = serde_json::to_string(&rec.allowed_tags).unwrap_or_else(|_| "[]".into());
+        let conn = self.db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO api_keys(id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(id) DO UPDATE SET
+                name=excluded.name,
+                role=excluded.role,
+                allowed_tags_json=excluded.allowed_tags_json,
+                enabled=excluded.enabled",
+            params![
+                rec.id,
+                rec.name,
+                rec.key_prefix,
+                rec.key_hash,
+                rec.role,
+                tags_json,
+                if rec.enabled { 1 } else { 0 },
+                rec.last_used_at,
+                rec.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_api_key_by_hash(&self, key_hash: &str) -> AppResult<Option<ApiKeyRecord>> {
+        let conn = self.db.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at
+                 FROM api_keys WHERE key_hash = ?1",
+                params![key_hash],
+                map_api_key_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn touch_api_key_last_used(&self, id: &str) -> AppResult<()> {
+        let conn = self.db.lock().unwrap();
+        conn.execute(
+            "UPDATE api_keys SET last_used_at = ?2 WHERE id = ?1",
+            params![id, now_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn toggle_api_key(&self, id: &str, enabled: bool) -> AppResult<Option<ApiKeyRecord>> {
+        let conn = self.db.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE api_keys SET enabled = ?2 WHERE id = ?1",
+            params![id, if enabled { 1 } else { 0 }],
+        )?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let row = conn
+            .query_row(
+                "SELECT id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at
+                 FROM api_keys WHERE id = ?1",
+                params![id],
+                map_api_key_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn delete_api_key(&self, id: &str) -> AppResult<bool> {
+        let conn = self.db.lock().unwrap();
+        let n = conn.execute("DELETE FROM api_keys WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
     // ---------- Task Logs (tasks.jsonl) ----------
 
     pub fn append_log(&self, phone: &str, op: &str, state: &str, note: &str) -> AppResult<LogEntry> {
@@ -2741,6 +2978,8 @@ fn map_auto_reply_rule_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AutoReplyR
     let parse_mode: String = r.get(13).unwrap_or_else(|_| "plain".to_string());
     let ai_enabled: i32 = r.get(14).unwrap_or(0);
     let ai_prompt: String = r.get(15).unwrap_or_default();
+    let file_path: Option<String> = r.get(16).unwrap_or(None);
+    let no_webpage: i32 = r.get(17).unwrap_or(0);
     Ok(AutoReplyRule {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -2756,12 +2995,48 @@ fn map_auto_reply_rule_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AutoReplyR
             parse_mode
         },
         image_path: r.get(8)?,
+        file_path,
+        no_webpage: no_webpage != 0,
         notify_on_hit: notify != 0,
         cooldown_minutes: cd.max(0) as u64,
         ai_enabled: ai_enabled != 0,
         ai_prompt,
         created_at: r.get(11)?,
         updated_at: r.get(12)?,
+    })
+}
+
+fn map_kb_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<KnowledgeBaseEntry> {
+    let kw_json: String = r.get(3)?;
+    let always_inc: i32 = r.get(5)?;
+    let enabled: i32 = r.get(6)?;
+    Ok(KnowledgeBaseEntry {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        category: r.get(2)?,
+        keywords: serde_json::from_str(&kw_json).unwrap_or_default(),
+        content: r.get(4)?,
+        always_include: always_inc != 0,
+        enabled: enabled != 0,
+        priority: r.get(7)?,
+        created_at: r.get(8)?,
+        updated_at: r.get(9)?,
+    })
+}
+
+fn map_api_key_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApiKeyRecord> {
+    let tags_json: String = r.get(5)?;
+    let enabled: i32 = r.get(6)?;
+    Ok(ApiKeyRecord {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        key_prefix: r.get(2)?,
+        key_hash: r.get(3)?,
+        role: r.get(4)?,
+        allowed_tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+        enabled: enabled != 0,
+        last_used_at: r.get(7)?,
+        created_at: r.get(8)?,
     })
 }
 

@@ -960,6 +960,18 @@ pub async fn import_lead_pool(
         ),
         &principal.username,
     );
+    if imported > 0 {
+        crate::notify::emit_business_event_async(
+            state.storage.clone(),
+            "lead_created",
+            json!({
+                "source": "import",
+                "count": imported,
+                "tag": tag_clean,
+                "operator": principal.username,
+            }),
+        );
+    }
     Ok(Json(json!({
         "imported": imported,
         "direct_ids": direct_ids.len(),
@@ -1008,6 +1020,18 @@ pub async fn update_lead_pool_item(
         return Err(AppError::not_found("线索记录不存在"));
     }
     let funnel = state.storage.lead_funnel_stats()?;
+    if let Some(st) = status {
+        crate::notify::emit_business_event_async(
+            state.storage.clone(),
+            "lead_status_changed",
+            json!({
+                "user_id": user_id,
+                "status": st,
+                "tag": tag,
+                "note": note,
+            }),
+        );
+    }
     Ok(Json(json!({ "ok": true, "funnel": funnel })))
 }
 
@@ -1153,6 +1177,10 @@ pub struct SaveAutoReplyRuleReq {
     #[serde(default)]
     pub image_path: Option<String>,
     #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub no_webpage: bool,
+    #[serde(default)]
     pub notify_on_hit: bool,
     #[serde(default = "default_ar_cooldown")]
     pub cooldown_minutes: u64,
@@ -1185,9 +1213,10 @@ pub async fn save_auto_reply_rule(
     if !req.ai_enabled
         && reply_text.is_empty()
         && req.image_path.as_deref().unwrap_or("").trim().is_empty()
+        && req.file_path.as_deref().unwrap_or("").trim().is_empty()
     {
         return Err(AppError::bad_request(
-            "请填写回复文案或上传配图（或启用 AI 智能回复）",
+            "请填写回复文案或上传配图/附件（或启用 AI 智能回复）",
         ));
     }
     let match_mode = match req.match_mode.as_str() {
@@ -1220,6 +1249,9 @@ pub async fn save_auto_reply_rule(
         KeywordMatcher::build(&wo)?;
     }
     if let Some(p) = req.image_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        crate::config::resolve_safe_upload_path(&state.config.uploads_dir(), p)?;
+    }
+    if let Some(p) = req.file_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         crate::config::resolve_safe_upload_path(&state.config.uploads_dir(), p)?;
     }
 
@@ -1258,6 +1290,11 @@ pub async fn save_auto_reply_rule(
             .image_path
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
+        file_path: req
+            .file_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        no_webpage: req.no_webpage,
         notify_on_hit: req.notify_on_hit,
         cooldown_minutes: req.cooldown_minutes.min(10080),
         ai_enabled: req.ai_enabled,

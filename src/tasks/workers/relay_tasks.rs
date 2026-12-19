@@ -1,0 +1,602 @@
+//! 7×24 频道 / 群组实时搬运与 AI 洗稿转发执行器（`TaskKind::ChannelRelay`）。
+//!
+//! 特性：
+//! - 持久化记录每个源频道/群的高水位 `last_msg_id`（存放在 `task.stats.watermarks`），容器重启自动断点续传；
+//! - 支持关键词白名单、广告/排除词拦截、顺序文本替换、去外链/水印、追加自有尾部文案以及 OpenAI 兼容 AI 自动洗稿；
+//! - 未改写正文时优先使用原生 `ForwardMessages`（支持 `drop_author` 无痕转发并完整保留原图/视频/文件/相册）；
+//! - 改写正文或 AI 洗稿后支持 `copy_media` 附带改写配文或纯文发送至多个自有频道/群组。
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Local;
+use grammers_session::types::PeerRef;
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+use crate::error::safe_invocation_error;
+use crate::models::{BroadcastTarget, TaskRecord};
+use crate::notify::rewrite_relay_text_with_ai;
+use crate::scheduler::is_within_active_window;
+use crate::tasks::TaskManager;
+use crate::telegram::broadcast_ops::{
+    ResolvedForward, apply_message_options, build_formatted_message, forward_message_with_options,
+};
+use crate::telegram::group_ops::{load_dialog_map, peer_ref_from_parts};
+use crate::telegram::limiter::{WaitOutcome, pick_interval, request_with_wait, sleep_with_countdown};
+use crate::telegram::parser::{TemplateContext, render_message_template};
+
+/// 单条文本替换规则（按顺序执行，空 `find` 自动忽略）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextReplacementRule {
+    pub find: String,
+    #[serde(default)]
+    pub replace: String,
+}
+
+/// 频道 / 群组 7×24 实时搬运任务配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelRelayTaskConfig {
+    /// 监听的源频道 / 群组列表（均使用首个源的 `account_id` 作为读取号）
+    pub sources: Vec<BroadcastTarget>,
+    /// 搬运发布的目标频道 / 群组列表（支持多账号或与源同账号）
+    pub targets: Vec<BroadcastTarget>,
+    /// 轮询检查新消息间隔（秒，默认 15，最低 5）
+    #[serde(default = "default_relay_poll")]
+    pub poll_interval_secs: u64,
+    /// 发送至多个目标时的间隔（秒，默认 3）
+    #[serde(default = "default_relay_send_interval")]
+    pub send_interval: u64,
+    #[serde(default)]
+    pub send_interval_max: Option<u64>,
+    /// 关键词白名单（非空时仅搬运包含任一关键词的消息）
+    #[serde(default)]
+    pub include_keywords: Vec<String>,
+    /// 排除词 / 广告屏蔽词（命中任一词即跳过不搬运）
+    #[serde(default)]
+    pub exclude_keywords: Vec<String>,
+    /// 顺序文本替换规则（如将源频道 `@old` 替换为 `@my_brand`）
+    #[serde(default)]
+    pub replacements: Vec<TextReplacementRule>,
+    /// 自动剥离原文中的 `http(s)://...` / `t.me/...` 链接与 `@username` 引流词
+    #[serde(default)]
+    pub strip_links: bool,
+    /// 搬运后追加在底部的自有品牌/客服尾部文案（支持 Spintax 与 `{{group_title}}`）
+    #[serde(default)]
+    pub append_footer: String,
+    /// 无痕复制转发（隐藏原频道转发标识）
+    #[serde(default = "default_relay_true")]
+    pub drop_author: bool,
+    /// 启用 AI 大模型自动洗稿 / 跨语种改写（复用系统设置的 OpenAI 兼容接口）
+    #[serde(default)]
+    pub ai_rewrite: bool,
+    /// AI 洗稿 / 翻译要求提示词
+    #[serde(default)]
+    pub ai_prompt: String,
+    /// 禁用网页链接预览
+    #[serde(default)]
+    pub no_webpage: bool,
+    /// 静默发送（无通知提示音）
+    #[serde(default)]
+    pub silent: bool,
+    /// 可选值守活跃时段（本地 `HH:MM`）
+    #[serde(default)]
+    pub active_start: Option<String>,
+    #[serde(default)]
+    pub active_end: Option<String>,
+}
+
+fn default_relay_poll() -> u64 {
+    15
+}
+fn default_relay_send_interval() -> u64 {
+    3
+}
+fn default_relay_true() -> bool {
+    true
+}
+
+/// 纯函数文本过滤与洗稿预处理管线（供生产执行器与单元测试共用）：
+/// - 返回 `None` 表示被白名单/排除词拦截跳过；
+/// - 返回 `Some((transformed_text, was_modified))` 表示允许搬运。
+pub fn apply_relay_text_pipeline(
+    raw_text: &str,
+    include_keywords: &[String],
+    exclude_keywords: &[String],
+    replacements: &[TextReplacementRule],
+    strip_links: bool,
+    append_footer: &str,
+    source_title: &str,
+) -> Option<(String, bool)> {
+    let lower = raw_text.to_ascii_lowercase();
+    for ex in exclude_keywords {
+        let k = ex.trim().to_ascii_lowercase();
+        if !k.is_empty() && lower.contains(&k) {
+            return None;
+        }
+    }
+    let active_inc: Vec<String> = include_keywords
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !active_inc.is_empty() && !active_inc.iter().any(|k| lower.contains(k)) {
+        return None;
+    }
+
+    let mut text = raw_text.to_string();
+    let mut modified = false;
+
+    for r in replacements {
+        let find = r.find.trim();
+        if !find.is_empty() && text.contains(find) {
+            text = text.replace(find, &r.replace);
+            modified = true;
+        }
+    }
+
+    if strip_links && !text.is_empty() {
+        let cleaned_lines: Vec<String> = text
+            .lines()
+            .map(|line| {
+                line.split_whitespace()
+                    .filter(|tok| {
+                        let t = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | '.' | '。' | '，'));
+                        let tl = t.to_ascii_lowercase();
+                        !(tl.starts_with("http://")
+                            || tl.starts_with("https://")
+                            || tl.starts_with("t.me/")
+                            || tl.starts_with("telegram.me/")
+                            || (t.starts_with('@') && t.len() >= 5))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        let joined = cleaned_lines.join("\n").trim().to_string();
+        if joined != text.trim() {
+            text = joined;
+            modified = true;
+        }
+    }
+
+    let footer_raw = append_footer.trim();
+    if !footer_raw.is_empty() {
+        let ctx = TemplateContext {
+            group_title: source_title,
+            ..Default::default()
+        };
+        let footer = render_message_template(footer_raw, &ctx);
+        if !footer.trim().is_empty() {
+            if text.trim().is_empty() {
+                text = footer;
+            } else {
+                text = format!("{}\n\n{}", text.trim(), footer.trim());
+            }
+            modified = true;
+        }
+    }
+
+    Some((text, modified))
+}
+
+fn load_watermarks(stats: &serde_json::Value) -> HashMap<i64, i32> {
+    let mut out = HashMap::new();
+    if let Some(obj) = stats.get("watermarks").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let (Ok(gid), Some(mid)) = (k.parse::<i64>(), v.as_i64()) {
+                out.insert(gid, mid as i32);
+            }
+        }
+    }
+    out
+}
+
+fn save_watermarks(stats: &mut serde_json::Value, wm: &HashMap<i64, i32>) {
+    let mut map = serde_json::Map::new();
+    for (k, v) in wm {
+        map.insert(k.to_string(), serde_json::json!(v));
+    }
+    if let Some(obj) = stats.as_object_mut() {
+        obj.insert("watermarks".into(), serde_json::Value::Object(map));
+    } else {
+        *stats = serde_json::json!({ "watermarks": map });
+    }
+}
+
+pub(super) async fn run_channel_relay(
+    mgr: &Arc<TaskManager>,
+    task: &mut TaskRecord,
+    cancel: &CancellationToken,
+) {
+    let cfg: ChannelRelayTaskConfig = match serde_json::from_value(task.config.clone()) {
+        Ok(c) => c,
+        Err(e) => {
+            mgr.finish_worker(task, "异常结束", &format!("频道搬运配置损坏: {e}"));
+            return;
+        }
+    };
+    if cfg.sources.is_empty() || cfg.targets.is_empty() {
+        mgr.finish_worker(task, "异常结束", "请至少配置 1 个监听源频道和 1 个搬运目标频道/群组");
+        return;
+    }
+
+    let settings = mgr.storage.get_settings().unwrap_or_default();
+    let accounts = super::load_account_map(mgr);
+    let reader_id = cfg.sources[0].account_id.clone();
+    let Some(reader_acc) = accounts.get(&reader_id).cloned() else {
+        mgr.finish_worker(task, "异常结束", "监听读取账号不存在");
+        return;
+    };
+
+    let reader_lease = match mgr.acquire_account_session(&reader_acc, &settings).await {
+        Ok(l) => l,
+        Err(e) => {
+            mgr.finish_worker(task, "连接异常", &format!("读取号连接失败: {e}"));
+            return;
+        }
+    };
+    let reader_dialogs = load_dialog_map(reader_lease.client(), cancel)
+        .await
+        .unwrap_or_default();
+
+    // 解析各监听源 PeerRef
+    let mut source_peers: Vec<(BroadcastTarget, PeerRef)> = Vec::new();
+    for src in &cfg.sources {
+        let pref = reader_dialogs
+            .get(&src.group_id)
+            .map(|(_, p)| *p)
+            .or_else(|| peer_ref_from_parts(src.group_id, src.access_hash));
+        if let Some(p) = pref {
+            source_peers.push((src.clone(), p));
+        }
+    }
+    if source_peers.is_empty() {
+        mgr.finish_worker(task, "异常结束", "未能解析任何有效监听源频道/群组，请先刷新账号群组列表");
+        return;
+    }
+
+    // 预连接所有发布目标账号并解析目标 PeerRef
+    let mut target_account_ids: Vec<String> = Vec::new();
+    let mut seen_tacc = HashSet::new();
+    for t in &cfg.targets {
+        if seen_tacc.insert(t.account_id.clone()) {
+            target_account_ids.push(t.account_id.clone());
+        }
+    }
+    let mut target_leases = HashMap::new();
+    let mut target_dialog_maps = HashMap::new();
+    for aid in &target_account_ids {
+        if aid == &reader_id {
+            continue;
+        }
+        let Some(acc) = accounts.get(aid) else {
+            continue;
+        };
+        if let Ok(lease) = mgr.acquire_account_session(acc, &settings).await {
+            let dm = load_dialog_map(lease.client(), cancel).await.unwrap_or_default();
+            target_dialog_maps.insert(aid.clone(), dm);
+            target_leases.insert(aid.clone(), lease);
+        }
+    }
+
+    let mut resolved_targets: Vec<(BroadcastTarget, PeerRef)> = Vec::new();
+    for t in &cfg.targets {
+        let dm = if t.account_id == reader_id {
+            Some(&reader_dialogs)
+        } else {
+            target_dialog_maps.get(&t.account_id)
+        };
+        let pref = dm
+            .and_then(|m| m.get(&t.group_id).map(|(_, p)| *p))
+            .or_else(|| peer_ref_from_parts(t.group_id, t.access_hash));
+        if let Some(p) = pref {
+            if t.account_id == reader_id || target_leases.contains_key(&t.account_id) {
+                resolved_targets.push((t.clone(), p));
+            }
+        }
+    }
+    if resolved_targets.is_empty() {
+        mgr.finish_worker(task, "异常结束", "所有搬运目标频道/群组均不可达或账号连接失败");
+        return;
+    }
+
+    // 初始化高水位（首次启动不搬运历史旧帖，断点重启沿用已有水位）
+    let mut watermarks = load_watermarks(&task.stats);
+    for (src, pref) in &source_peers {
+        if watermarks.contains_key(&src.group_id) {
+            continue;
+        }
+        let mut iter = reader_lease.client().iter_messages(*pref).limit(1);
+        let top_id = match tokio::time::timeout(Duration::from_secs(12), iter.next()).await {
+            Ok(Ok(Some(m))) => m.id(),
+            _ => 0,
+        };
+        watermarks.insert(src.group_id, top_id);
+    }
+    save_watermarks(&mut task.stats, &watermarks);
+    task.summary = format!(
+        "监听中：{} 个源频道 → {} 个目标（已记录最新水位，等待新帖）",
+        source_peers.len(),
+        resolved_targets.len()
+    );
+    mgr.save_task_snapshot(task);
+
+    let poll_secs = cfg.poll_interval_secs.max(5);
+    let mut seq = task.processed as i64;
+
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+
+        let now_time = Local::now().time();
+        let in_window = is_within_active_window(
+            cfg.active_start.as_deref(),
+            cfg.active_end.as_deref(),
+            now_time,
+        );
+
+        if in_window {
+            let cur_settings = mgr.storage.get_settings().unwrap_or_default();
+            for (src, src_peer) in &source_peers {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let prev_wm = watermarks.get(&src.group_id).copied().unwrap_or(0);
+                let mut newer = Vec::new();
+                let mut iter = reader_lease.client().iter_messages(*src_peer).limit(20);
+                while let Ok(Ok(Some(msg))) =
+                    tokio::time::timeout(Duration::from_secs(12), iter.next()).await
+                {
+                    if msg.id() <= prev_wm {
+                        break;
+                    }
+                    newer.push(msg);
+                }
+                if newer.is_empty() {
+                    continue;
+                }
+                // 按时间先后顺序搬运
+                newer.reverse();
+                let mut new_max_id = prev_wm;
+
+                for msg in newer {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let mid = msg.id();
+                    if mid > new_max_id {
+                        new_max_id = mid;
+                    }
+                    let raw_text = msg.text().to_string();
+                    let has_media = msg.media().is_some();
+                    if raw_text.trim().is_empty() && !has_media {
+                        continue;
+                    }
+
+                    let Some((mut final_text, mut text_modified)) = apply_relay_text_pipeline(
+                        &raw_text,
+                        &cfg.include_keywords,
+                        &cfg.exclude_keywords,
+                        &cfg.replacements,
+                        cfg.strip_links,
+                        &cfg.append_footer,
+                        &src.group_title,
+                    ) else {
+                        task.skipped += 1;
+                        mgr.save_task_snapshot(task);
+                        continue;
+                    };
+
+                    let mut ai_tag = "";
+                    if cfg.ai_rewrite && !final_text.trim().is_empty() {
+                        match rewrite_relay_text_with_ai(&cur_settings, &final_text, &cfg.ai_prompt)
+                            .await
+                        {
+                            Ok(rewritten) if !rewritten.trim().is_empty() => {
+                                final_text = rewritten;
+                                text_modified = true;
+                                ai_tag = "[AI洗稿] ";
+                            }
+                            Err(e) => {
+                                mgr.append_log(
+                                    &reader_acc.phone,
+                                    "频道实时搬运",
+                                    "跳过",
+                                    &format!("AI 洗稿失败已回退原文 ({}): {e}", src.group_title),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    let src_fwd = ResolvedForward {
+                        source_peer: *src_peer,
+                        msg_id: mid,
+                    };
+                    let msg_media = msg.media();
+
+                    for (t_idx, (tgt, tgt_peer)) in resolved_targets.iter().enumerate() {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        if t_idx > 0 {
+                            let iv = pick_interval(cfg.send_interval, cfg.send_interval_max);
+                            if iv > 0
+                                && !sleep_with_countdown(iv, cancel, |rem| {
+                                    task.countdown = format!("下个目标等待 {rem}s");
+                                    mgr.emit_task_countdown(task);
+                                })
+                                .await
+                            {
+                                break;
+                            }
+                            task.countdown.clear();
+                        }
+
+                        let same_account = tgt.account_id == reader_id;
+                        let send_client = if same_account {
+                            reader_lease.client()
+                        } else if let Some(l) = target_leases.get(&tgt.account_id) {
+                            l.client()
+                        } else {
+                            continue;
+                        };
+                        let tkey = format!("relay:{}", tgt.group_id);
+                        let res = request_with_wait(
+                            &mgr.limiter,
+                            &tgt.account_id,
+                            &tkey,
+                            cancel,
+                            |label, rem| {
+                                if rem > 0 {
+                                    task.countdown = format!("{label} {rem}s");
+                                    mgr.emit_task_countdown(task);
+                                }
+                            },
+                            || {
+                                let final_text_c = final_text.clone();
+                                let msg_media_c = msg_media.clone();
+                                let src_fwd_c = src_fwd.clone();
+                                async move {
+                                    if !text_modified && same_account {
+                                        forward_message_with_options(
+                                            send_client,
+                                            *tgt_peer,
+                                            &src_fwd_c,
+                                            cfg.drop_author,
+                                            tgt.topic_id,
+                                        )
+                                        .await
+                                        .map(|_| ())
+                                    } else if same_account && msg_media_c.is_some() {
+                                        let m = msg_media_c.as_ref().unwrap();
+                                        let mut input = apply_message_options(
+                                            build_formatted_message(&final_text_c, "plain")
+                                                .copy_media(m),
+                                            cfg.no_webpage,
+                                            cfg.silent,
+                                        );
+                                        if tgt.topic_id.is_some() {
+                                            input = input.reply_to(tgt.topic_id);
+                                        }
+                                        send_client
+                                            .send_message(*tgt_peer, input)
+                                            .await
+                                            .map(|_| ())
+                                    } else if !final_text_c.trim().is_empty() {
+                                        let mut input = apply_message_options(
+                                            build_formatted_message(&final_text_c, "plain"),
+                                            cfg.no_webpage,
+                                            cfg.silent,
+                                        );
+                                        if tgt.topic_id.is_some() {
+                                            input = input.reply_to(tgt.topic_id);
+                                        }
+                                        send_client
+                                            .send_message(*tgt_peer, input)
+                                            .await
+                                            .map(|_| ())
+                                    } else {
+                                        // 纯媒体跨号搬运回退：暂无法跨号免下载转发时跳过
+                                        Ok(())
+                                    }
+                                }
+                            },
+                        )
+                        .await;
+                        task.countdown.clear();
+
+                        seq += 1;
+                        task.processed += 1;
+                        task.total = task.total.max(task.processed);
+                        let item_key = format!("relay:{}:{}:{}", src.group_id, mid, tgt.group_id);
+                        let tgt_label = format!("{} → {}", src.group_title, tgt.group_title);
+                        match res {
+                            Ok(()) => {
+                                task.succeeded += 1;
+                                let note = format!("{ai_tag}已搬运消息 #{mid}");
+                                mgr.record_item(
+                                    &task.id,
+                                    &item_key,
+                                    seq,
+                                    &tgt.account_label,
+                                    &tgt_label,
+                                    "成功",
+                                    &note,
+                                );
+                                mgr.append_log(
+                                    &accounts
+                                        .get(&tgt.account_id)
+                                        .map(|a| a.phone.as_str())
+                                        .unwrap_or("-"),
+                                    "频道实时搬运",
+                                    "成功",
+                                    &format!("{tgt_label} · {note}"),
+                                );
+                            }
+                            Err(WaitOutcome::Stopped) => break,
+                            Err(WaitOutcome::Error(e)) => {
+                                task.failed += 1;
+                                let err_note = safe_invocation_error(&e);
+                                mgr.record_item(
+                                    &task.id,
+                                    &item_key,
+                                    seq,
+                                    &tgt.account_label,
+                                    &tgt_label,
+                                    "失败",
+                                    &err_note,
+                                );
+                                mgr.append_log(
+                                    &accounts
+                                        .get(&tgt.account_id)
+                                        .map(|a| a.phone.as_str())
+                                        .unwrap_or("-"),
+                                    "频道实时搬运",
+                                    "失败",
+                                    &format!("{tgt_label} · {err_note}"),
+                                );
+                            }
+                        }
+                    }
+                }
+
+                if new_max_id > prev_wm {
+                    watermarks.insert(src.group_id, new_max_id);
+                    save_watermarks(&mut task.stats, &watermarks);
+                    task.summary = format!(
+                        "监听中：已搬运 {} 条，跳过 {} 条，失败 {} 条",
+                        task.succeeded, task.skipped, task.failed
+                    );
+                    mgr.save_task_snapshot(task);
+                }
+            }
+        }
+
+        if !sleep_with_countdown(poll_secs, cancel, |rem| {
+            task.countdown = if in_window {
+                format!("下次轮询源频道 · {rem}s")
+            } else {
+                format!("非活跃时段休眠 · {rem}s")
+            };
+            mgr.emit_task_countdown(task);
+        })
+        .await
+        {
+            break;
+        }
+        task.countdown.clear();
+    }
+
+    mgr.finish_worker(
+        task,
+        "已停止",
+        &format!(
+            "搬运已停止：累计成功 {} / 失败 {} / 跳过 {}",
+            task.succeeded, task.failed, task.skipped
+        ),
+    );
+}

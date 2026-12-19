@@ -27,6 +27,8 @@ pub fn redact_settings_for_role(mut settings: AppSettings, role: &str) -> AppSet
         settings.notify_tg_bot_token.clear();
         settings.notify_tg_chat_id.clear();
         settings.translate_api_key.clear();
+        settings.event_webhook_url.clear();
+        settings.event_webhook_secret.clear();
     }
     settings
 }
@@ -52,6 +54,9 @@ pub async fn save_settings(
     if !settings.translate_api_url.trim().is_empty() {
         validate_webhook_url(&settings.translate_api_url)?;
     }
+    if !settings.event_webhook_url.trim().is_empty() {
+        validate_webhook_url(&settings.event_webhook_url)?;
+    }
     if settings.auto_backup_enabled
         && chrono::NaiveTime::parse_from_str(settings.auto_backup_time.trim(), "%H:%M").is_err()
     {
@@ -68,6 +73,7 @@ pub async fn save_settings(
     if settings.global_daily_direct_limit > 100_000
         || settings.global_daily_broadcast_limit > 100_000
         || settings.global_daily_join_limit > 10_000
+        || settings.global_daily_invite_limit > 10_000
     {
         return Err(AppError::bad_request("全局单号每日安全配额上限数值超出允许范围"));
     }
@@ -249,6 +255,36 @@ pub async fn send_daily_digest_handler(
         "title": title,
         "preview": body,
     })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TestEventWebhookReq {
+    pub event_webhook_url: Option<String>,
+    pub event_webhook_secret: Option<String>,
+}
+
+/// 立即向配置的出站 JSON 业务事件 Webhook 发送一条带 HMAC-SHA256 签名的测试事件（供 n8n / ERP / 自建 CRM 联调验证）。
+pub async fn test_event_webhook_handler(
+    State(state): State<AppState>,
+    Json(req): Json<TestEventWebhookReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let mut settings = state.storage.get_settings()?;
+    if let Some(u) = req.event_webhook_url {
+        settings.event_webhook_url = u;
+    }
+    if let Some(s) = req.event_webhook_secret {
+        settings.event_webhook_secret = s;
+    }
+    let msg = crate::notify::send_business_event_webhook(
+        &settings,
+        "test",
+        json!({
+            "message": "TG-Hub 结构化 JSON 业务事件 Webhook 联调测试成功",
+            "signed": !settings.event_webhook_secret.trim().is_empty(),
+        }),
+    )
+    .await?;
+    Ok(Json(json!({ "ok": true, "message": msg })))
 }
 
 #[derive(Debug, Deserialize)]

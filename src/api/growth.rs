@@ -1,0 +1,464 @@
+//! 高级增长与账号运维 HTTP 接口：
+//! - `POST /api/relay/tasks`：创建并启动 7×24 频道/群组实时搬运与 AI 洗稿任务
+//! - `POST /api/groups/invite`：创建并启动多号轮询批量拉人进群任务
+//! - `POST /api/accounts/engage`：创建并启动定向频道帖子氛围组/互动增温任务
+//! - `POST /api/accounts/appeal-restriction`：创建并启动受限号向 `@SpamBot` 一键申诉解封任务
+//! - `POST /api/accounts/clean-dialogs`：创建并启动回收号批量清理私聊/机器人/已注销会话任务
+
+use std::collections::HashSet;
+
+use axum::Json;
+use axum::extract::{Extension, State};
+use serde::Deserialize;
+
+use crate::api::AppState;
+use crate::auth::AuthPrincipal;
+use crate::error::{AppError, AppResult};
+use crate::models::{BroadcastTarget, TaskKind, TaskRecord};
+use crate::tasks::workers::{
+    ChannelRelayTaskConfig, CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig,
+    SpamAppealTaskConfig, TextReplacementRule,
+};
+use crate::telegram::parser::parse_message_link;
+
+// ---------- 1. 7x24 Channel / Group Auto-Relay ----------
+
+#[derive(Debug, Deserialize)]
+pub struct CreateRelayReq {
+    pub name: Option<String>,
+    pub sources: Vec<BroadcastTarget>,
+    pub targets: Vec<BroadcastTarget>,
+    #[serde(default = "default_poll_15")]
+    pub poll_interval_secs: u64,
+    #[serde(default = "default_iv_3")]
+    pub send_interval: u64,
+    #[serde(default)]
+    pub send_interval_max: Option<u64>,
+    #[serde(default)]
+    pub include_keywords: Vec<String>,
+    #[serde(default)]
+    pub exclude_keywords: Vec<String>,
+    #[serde(default)]
+    pub replacements: Vec<TextReplacementRule>,
+    #[serde(default)]
+    pub strip_links: bool,
+    #[serde(default)]
+    pub append_footer: String,
+    #[serde(default = "default_true_req")]
+    pub drop_author: bool,
+    #[serde(default)]
+    pub ai_rewrite: bool,
+    #[serde(default)]
+    pub ai_prompt: String,
+    #[serde(default)]
+    pub no_webpage: bool,
+    #[serde(default)]
+    pub silent: bool,
+    #[serde(default)]
+    pub active_start: Option<String>,
+    #[serde(default)]
+    pub active_end: Option<String>,
+}
+
+fn default_poll_15() -> u64 {
+    15
+}
+fn default_iv_3() -> u64 {
+    3
+}
+fn default_true_req() -> bool {
+    true
+}
+
+pub async fn create_relay_task(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<CreateRelayReq>,
+) -> AppResult<Json<TaskRecord>> {
+    if req.sources.is_empty() {
+        return Err(AppError::bad_request("请至少选择一个监听源频道 / 群组"));
+    }
+    if req.targets.is_empty() {
+        return Err(AppError::bad_request("请至少选择一个搬运发布的目标频道 / 群组"));
+    }
+    let primary_reader = req.sources[0].account_id.clone();
+    let sources: Vec<BroadcastTarget> = req
+        .sources
+        .into_iter()
+        .filter(|s| s.account_id == primary_reader)
+        .take(20)
+        .collect();
+    let targets: Vec<BroadcastTarget> = req.targets.into_iter().take(50).collect();
+
+    let mut all_acc_ids: Vec<String> = sources.iter().map(|s| s.account_id.clone()).collect();
+    all_acc_ids.extend(targets.iter().map(|t| t.account_id.clone()));
+    principal.ensure_account_ids_access(&state.storage, &all_acc_ids)?;
+
+    let poll_interval_secs = req.poll_interval_secs.clamp(5, 3600);
+    let send_interval = req.send_interval.min(3600);
+    let send_interval_max = req.send_interval_max.map(|m| m.clamp(send_interval, 3600));
+    let active_start = req.active_start.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let active_end = req.active_end.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if active_start.is_some() != active_end.is_some() {
+        return Err(AppError::bad_request("活跃时段需同时填写开始和结束时间"));
+    }
+
+    let src_cnt = sources.len();
+    let tgt_cnt = targets.len();
+    let cfg = ChannelRelayTaskConfig {
+        sources,
+        targets,
+        poll_interval_secs,
+        send_interval,
+        send_interval_max,
+        include_keywords: req
+            .include_keywords
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .take(50)
+            .collect(),
+        exclude_keywords: req
+            .exclude_keywords
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .take(50)
+            .collect(),
+        replacements: req
+            .replacements
+            .into_iter()
+            .filter(|r| !r.find.trim().is_empty())
+            .take(30)
+            .collect(),
+        strip_links: req.strip_links,
+        append_footer: req.append_footer.trim().chars().take(1000).collect(),
+        drop_author: req.drop_author,
+        ai_rewrite: req.ai_rewrite,
+        ai_prompt: req.ai_prompt.trim().chars().take(1200).collect(),
+        no_webpage: req.no_webpage,
+        silent: req.silent,
+        active_start,
+        active_end,
+    };
+    let name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| format!("频道搬运 ({src_cnt}源→{tgt_cnt}目标)"));
+    let task = state.tasks.start_task(
+        name.clone(),
+        TaskKind::ChannelRelay,
+        serde_json::to_value(cfg).unwrap_or_default(),
+        0,
+    )?;
+    state.tasks.append_audit_log(
+        "-",
+        "创建频道实时搬运",
+        "成功",
+        &format!("{name}（轮询 {poll_interval_secs}s）"),
+        &principal.username,
+    );
+    Ok(Json(task))
+}
+
+// ---------- 2. Group Member Inviter ----------
+
+#[derive(Debug, Deserialize)]
+pub struct StartInviteReq {
+    pub name: Option<String>,
+    pub account_ids: Vec<String>,
+    pub group_link: String,
+    pub targets: Vec<String>,
+    #[serde(default = "default_inv_20")]
+    pub interval: u64,
+    #[serde(default)]
+    pub interval_max: Option<u64>,
+    #[serde(default = "default_inv_limit_20")]
+    pub daily_limit_per_account: usize,
+}
+
+fn default_inv_20() -> u64 {
+    20
+}
+fn default_inv_limit_20() -> usize {
+    20
+}
+
+pub async fn start_invite_task(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<StartInviteReq>,
+) -> AppResult<Json<TaskRecord>> {
+    if req.account_ids.is_empty() {
+        return Err(AppError::bad_request("请至少选择一个用于拉人的健康操作账号"));
+    }
+    let group_link = req.group_link.trim().to_string();
+    if group_link.is_empty() {
+        return Err(AppError::bad_request("请填写目标群组的 @用户名、链接或数字群 ID"));
+    }
+    principal.ensure_account_ids_access(&state.storage, &req.account_ids)?;
+
+    let mut seen = HashSet::new();
+    let targets: Vec<String> = req
+        .targets
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen.insert(s.trim_start_matches('@').to_ascii_lowercase()))
+        .take(5000)
+        .collect();
+    if targets.is_empty() {
+        return Err(AppError::bad_request("请至少填写一个待拉入的 @用户名"));
+    }
+
+    let interval = req.interval.clamp(2, 3600);
+    let interval_max = req.interval_max.map(|m| m.clamp(interval, 3600));
+    let total = targets.len();
+    let acc_cnt = req.account_ids.len();
+    let cfg = InviteGroupTaskConfig {
+        account_ids: req.account_ids,
+        group_link: group_link.clone(),
+        targets,
+        interval,
+        interval_max,
+        daily_limit_per_account: req.daily_limit_per_account.min(1000),
+    };
+    let name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| format!("批量拉人进群 ({total}人)"));
+    let task = state.tasks.start_task(
+        name.clone(),
+        TaskKind::InviteGroup,
+        serde_json::to_value(cfg).unwrap_or_default(),
+        total,
+    )?;
+    state.tasks.append_audit_log(
+        "-",
+        "创建批量拉人进群",
+        "成功",
+        &format!("{name} · 目标群 {group_link} · {acc_cnt} 号轮询"),
+        &principal.username,
+    );
+    Ok(Json(task))
+}
+
+// ---------- 3. Post Engage / Reactions / Vote / Comments ----------
+
+#[derive(Debug, Deserialize)]
+pub struct StartEngageReq {
+    pub name: Option<String>,
+    pub account_ids: Vec<String>,
+    pub post_link: String,
+    #[serde(default = "default_true_req")]
+    pub increment_view: bool,
+    #[serde(default = "default_true_req")]
+    pub send_reaction: bool,
+    #[serde(default)]
+    pub reaction_emojis: Vec<String>,
+    #[serde(default = "default_prob_90")]
+    pub reaction_probability: u8,
+    #[serde(default)]
+    pub vote_option_index: Option<usize>,
+    #[serde(default)]
+    pub enable_comment: bool,
+    #[serde(default)]
+    pub comment_texts: Vec<String>,
+    #[serde(default = "default_engage_iv_5")]
+    pub interval: u64,
+    #[serde(default)]
+    pub interval_max: Option<u64>,
+}
+
+fn default_prob_90() -> u8 {
+    90
+}
+fn default_engage_iv_5() -> u64 {
+    5
+}
+
+pub async fn start_engage_task(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<StartEngageReq>,
+) -> AppResult<Json<TaskRecord>> {
+    if req.account_ids.is_empty() {
+        return Err(AppError::bad_request("请至少选择一个参与互动的账号"));
+    }
+    let post_link = req.post_link.trim().to_string();
+    parse_message_link(&post_link)?;
+    principal.ensure_account_ids_access(&state.storage, &req.account_ids)?;
+
+    if !req.increment_view
+        && !req.send_reaction
+        && req.vote_option_index.is_none()
+        && !req.enable_comment
+    {
+        return Err(AppError::bad_request("请至少启用一项互动动作（浏览 / 表情 / 投票 / 评论）"));
+    }
+
+    let emojis: Vec<String> = if req.reaction_emojis.is_empty() {
+        vec!["👍".into(), "❤️".into(), "🔥".into(), "👏".into()]
+    } else {
+        req.reaction_emojis
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .take(20)
+            .collect()
+    };
+    let comments: Vec<String> = req
+        .comment_texts
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(100)
+        .collect();
+    if req.enable_comment && comments.is_empty() {
+        return Err(AppError::bad_request("启用讨论区评论时请至少填写一条评论话术"));
+    }
+
+    let interval = req.interval.min(3600);
+    let interval_max = req.interval_max.map(|m| m.clamp(interval, 3600));
+    let total = req.account_ids.len();
+    let cfg = PostEngageTaskConfig {
+        account_ids: req.account_ids,
+        post_link: post_link.clone(),
+        increment_view: req.increment_view,
+        send_reaction: req.send_reaction,
+        reaction_emojis: emojis,
+        reaction_probability: req.reaction_probability.min(100),
+        vote_option_index: req.vote_option_index,
+        enable_comment: req.enable_comment,
+        comment_texts: comments,
+        interval,
+        interval_max,
+    };
+    let name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| format!("帖子氛围互动 ({total}号)"));
+    let task = state.tasks.start_task(
+        name.clone(),
+        TaskKind::PostEngage,
+        serde_json::to_value(cfg).unwrap_or_default(),
+        total,
+    )?;
+    state.tasks.append_audit_log(
+        "-",
+        "创建定向帖子互动",
+        "成功",
+        &format!("{name} · {post_link}"),
+        &principal.username,
+    );
+    Ok(Json(task))
+}
+
+// ---------- 4. SpamBot Auto-Appeal ----------
+
+#[derive(Debug, Deserialize)]
+pub struct StartSpamAppealReq {
+    pub account_ids: Vec<String>,
+    #[serde(default)]
+    pub appeal_text: String,
+    #[serde(default = "default_engage_iv_5")]
+    pub interval: u64,
+}
+
+pub async fn start_spam_appeal_task(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<StartSpamAppealReq>,
+) -> AppResult<Json<TaskRecord>> {
+    if req.account_ids.is_empty() {
+        return Err(AppError::bad_request("请至少选择一个受限账号执行 @SpamBot 自动申诉"));
+    }
+    principal.ensure_account_ids_access(&state.storage, &req.account_ids)?;
+    let total = req.account_ids.len();
+    let cfg = SpamAppealTaskConfig {
+        account_ids: req.account_ids,
+        appeal_text: req.appeal_text.trim().chars().take(600).collect(),
+        interval: req.interval.min(300),
+    };
+    let name = format!("SpamBot 一键申诉 ({total}号)");
+    let task = state.tasks.start_task(
+        name.clone(),
+        TaskKind::SpamAppeal,
+        serde_json::to_value(cfg).unwrap_or_default(),
+        total,
+    )?;
+    state.tasks.append_audit_log(
+        "-",
+        "启动 SpamBot 自动申诉",
+        "成功",
+        &name,
+        &principal.username,
+    );
+    Ok(Json(task))
+}
+
+// ---------- 5. Clean Dialogs (Account Recycling) ----------
+
+#[derive(Debug, Deserialize)]
+pub struct StartCleanDialogsReq {
+    pub account_ids: Vec<String>,
+    #[serde(default = "default_clean_scope_req")]
+    pub scope: String,
+    #[serde(default)]
+    pub revoke: bool,
+    #[serde(default = "default_clean_max_req")]
+    pub max_per_account: usize,
+}
+
+fn default_clean_scope_req() -> String {
+    "deleted_users".to_string()
+}
+fn default_clean_max_req() -> usize {
+    200
+}
+
+pub async fn start_clean_dialogs_task(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<StartCleanDialogsReq>,
+) -> AppResult<Json<TaskRecord>> {
+    if req.account_ids.is_empty() {
+        return Err(AppError::bad_request("请至少选择一个要清理历史会话的账号"));
+    }
+    principal.ensure_account_ids_access(&state.storage, &req.account_ids)?;
+    let scope = match req.scope.trim() {
+        "bots_only" => "bots_only",
+        "private_all" => "private_all",
+        _ => "deleted_users",
+    };
+    let total = req.account_ids.len();
+    let cfg = CleanDialogsTaskConfig {
+        account_ids: req.account_ids,
+        scope: scope.to_string(),
+        revoke: req.revoke,
+        max_per_account: req.max_per_account.clamp(1, 1000),
+    };
+    let name = format!("批量清理会话 ({total}号 · {scope})");
+    let task = state.tasks.start_task(
+        name.clone(),
+        TaskKind::CleanDialogs,
+        serde_json::to_value(cfg).unwrap_or_default(),
+        total,
+    )?;
+    state.tasks.append_audit_log(
+        "-",
+        "启动批量清理会话",
+        "成功",
+        &name,
+        &principal.username,
+    );
+    Ok(Json(task))
+}

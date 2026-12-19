@@ -20,11 +20,16 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{WaitKind, extract_wait_error, safe_invocation_error};
 use crate::models::{AutoReplyRule, LeadPoolEntry, TaskRecord};
-use crate::notify::{emit_alert_async, generate_ai_auto_reply};
+use crate::notify::{
+    emit_alert_async, emit_business_event_async, format_kb_context, generate_ai_auto_reply,
+    select_relevant_kb_entries,
+};
 use crate::scheduler::is_within_active_window;
 use crate::storage::now_str;
 use crate::tasks::TaskManager;
-use crate::telegram::broadcast_ops::{build_formatted_message, send_photo_with_cache};
+use crate::telegram::broadcast_ops::{
+    apply_message_options, build_formatted_message, send_document_with_cache, send_photo_with_cache,
+};
 use crate::telegram::direct_ops::match_auto_reply_rule_with_keyword;
 use crate::telegram::history_ops::{AccountSessionLease, mark_dialog_read};
 use crate::telegram::limiter::{WaitOutcome, pick_interval, request_with_wait, sleep_with_countdown};
@@ -443,6 +448,19 @@ pub(super) async fn run_auto_reply(
                     }]);
                 }
                 let _ = mgr.storage.advance_lead_status_if_present(uid, "replied");
+                emit_business_event_async(
+                    mgr.storage.clone(),
+                    "inbound_dm",
+                    serde_json::json!({
+                        "account_id": sess.account_id,
+                        "account_phone": sess.phone,
+                        "sender_id": uid,
+                        "sender_name": sender_name,
+                        "sender_username": sender_uname,
+                        "message_id": msg_id,
+                        "text": incoming_text,
+                    }),
+                );
                 if !in_duty_window || rules.is_empty() {
                     continue;
                 }
@@ -526,9 +544,13 @@ pub(super) async fn run_auto_reply(
                     }
                     ctx_turns.reverse();
                     let cur_settings = mgr.storage.get_settings().unwrap_or_default();
+                    let kb_all = mgr.storage.list_kb_entries().unwrap_or_default();
+                    let kb_matched = select_relevant_kb_entries(&kb_all, &incoming_text, 5);
+                    let kb_ctx = format_kb_context(&kb_matched);
                     match generate_ai_auto_reply(
                         &cur_settings,
                         &rule.ai_prompt,
+                        &kb_ctx,
                         &ctx_turns,
                         &sender_name,
                         &incoming_text,
@@ -542,6 +564,7 @@ pub(super) async fn run_auto_reply(
                         Err(e) => {
                             if !static_fallback.trim().is_empty()
                                 || rule.image_path.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+                                || rule.file_path.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
                             {
                                 ai_reply_tag = format!("[AI降级静态·{e}] ");
                                 static_fallback
@@ -651,6 +674,82 @@ pub(super) async fn run_auto_reply(
                         },
                         Err(e) => Err(e.to_string()),
                     }
+                } else if let Some(ref doc_raw) = rule
+                    .file_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match crate::config::resolve_safe_upload_path(&mgr.uploads_dir, doc_raw) {
+                        Ok(safe_p) => match tokio::fs::read(&safe_p).await {
+                            Ok(bytes) => {
+                                let fname = safe_p
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("attachment.bin")
+                                    .to_string();
+                                let cached_media = sess.photo_cache.get(*doc_raw).cloned();
+                                let wres = request_with_wait(
+                                    &mgr.limiter,
+                                    &sess.account_id,
+                                    &target_key,
+                                    cancel,
+                                    |label, rem| {
+                                        if rem > 0 {
+                                            task.countdown = format!("{label} {rem}s");
+                                            mgr.emit_task_countdown(task);
+                                        }
+                                    },
+                                    || {
+                                        let client = sess_client.clone();
+                                        let rendered_c = rendered.clone();
+                                        let fname_c = fname.clone();
+                                        let bytes_ref = &bytes;
+                                        let cached_ref = cached_media.as_ref();
+                                        let no_wp = rule.no_webpage;
+                                        async move {
+                                            send_document_with_cache(
+                                                &client,
+                                                peer_ref,
+                                                &rendered_c,
+                                                parse_mode,
+                                                &fname_c,
+                                                bytes_ref,
+                                                cached_ref,
+                                                Some(msg_id),
+                                                no_wp,
+                                                false,
+                                            )
+                                            .await
+                                            .map(|(_, m)| m)
+                                        }
+                                    },
+                                )
+                                .await;
+                                task.countdown.clear();
+                                match wres {
+                                    Ok(new_media) => {
+                                        if let Some(m) = new_media {
+                                            sess.photo_cache.insert(doc_raw.to_string(), m);
+                                        }
+                                        Ok(())
+                                    }
+                                    Err(WaitOutcome::Stopped) => break,
+                                    Err(WaitOutcome::Error(e)) => {
+                                        let msg = safe_invocation_error(&e);
+                                        if is_fatal_auto_reply_error(&e) {
+                                            hit_fatal_reason = Some(msg.clone());
+                                        } else if let Some(wk) = extract_wait_error(&e) {
+                                            mgr.limiter.defer(&sess.account_id, &target_key, wk);
+                                        }
+                                        Err(msg)
+                                    }
+                                }
+                            }
+                            Err(e) => Err(format!("读取规则附件失败: {e}")),
+                        },
+                        Err(e) => Err(e.to_string()),
+                    }
                 } else {
                     let wres = request_with_wait(
                         &mgr.limiter,
@@ -665,8 +764,12 @@ pub(super) async fn run_auto_reply(
                         },
                         || {
                             let client = sess_client.clone();
-                            let input = build_formatted_message(&rendered, parse_mode)
-                                .reply_to(Some(msg_id));
+                            let input = apply_message_options(
+                                build_formatted_message(&rendered, parse_mode),
+                                rule.no_webpage,
+                                false,
+                            )
+                            .reply_to(Some(msg_id));
                             async move { client.send_message(peer_ref, input).await }
                         },
                     )

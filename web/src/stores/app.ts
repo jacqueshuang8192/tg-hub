@@ -101,6 +101,8 @@ export const store = reactive({
   directListDraftTargets: '' as string,
   /** 若由「线索 CRM → 沉默待追单」一键带入，则自动在名单私发页开启受控二次追单模式 */
   directListDraftFollowup: false as boolean,
+  /** 由「线索 CRM」一键带入「批量拉人进群」的 @用户名草稿列表 */
+  inviteGroupDraftTargets: '' as string,
   confirmDialog: null as ConfirmOptions | null,
 })
 
@@ -133,6 +135,7 @@ export function clearSessionState() {
   store.historyOpenInbox = false
   store.directListDraftTargets = ''
   store.directListDraftFollowup = false
+  store.inviteGroupDraftTargets = ''
   if (confirmResolver) {
     confirmResolver(false)
     confirmResolver = null

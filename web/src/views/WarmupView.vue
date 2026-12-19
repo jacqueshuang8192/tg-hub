@@ -9,6 +9,7 @@ import { computed, ref } from 'vue'
 import {
   CalendarClock,
   Flame,
+  Megaphone,
   Play,
   Power,
   RotateCcw,
@@ -19,6 +20,91 @@ import { accountLabel, api, statusBadgeClass, type ScheduledJob } from '../api/c
 import AppSelect from '../components/AppSelect.vue'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
 import { askConfirm, refreshSchedules, store, toast } from '../stores/app'
+
+const activeTab = ref<'warmup' | 'engage'>('warmup')
+
+// 定向帖子氛围组状态 (PostEngage)
+const engageTaskName = ref('')
+const engageSelectedIds = ref<Set<string>>(new Set())
+const engagePostLink = ref('')
+const engageIncrementView = ref(true)
+const engageSendReaction = ref(true)
+const engageEmojisText = ref('👍 ❤️ 🔥 👏 🎉')
+const engageReactionProb = ref(80)
+const engageVoteOption = ref<string>('')
+const engageEnableComment = ref(false)
+const engageCommentsText = ref(
+  '{太赞了|很有帮助|干货满满}！\n{支持一下|前排围观|收藏了} 👍\n{说得很透彻|值得学习|期待后续更新}',
+)
+const engageInterval = ref(6)
+const engageIntervalMax = ref<number | string>(15)
+const startingEngage = ref(false)
+
+const engageTasks = computed(() => store.tasks.filter((t) => t.kind === 'post_engage'))
+
+function toggleEngageAccount(id: string) {
+  const next = new Set(engageSelectedIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  engageSelectedIds.value = next
+}
+
+async function startEngageNow() {
+  const ids = Array.from(engageSelectedIds.value)
+  if (ids.length === 0) return toast('请至少勾选一个参与互动的账号', 'error')
+  if (!engagePostLink.value.trim()) return toast('请输入目标频道帖子链接（如 https://t.me/channel/123）', 'error')
+  const voteIdx =
+    engageVoteOption.value !== '' && engageVoteOption.value !== null
+      ? Number(engageVoteOption.value)
+      : null
+  if (
+    !engageIncrementView.value &&
+    !engageSendReaction.value &&
+    voteIdx === null &&
+    !engageEnableComment.value
+  ) {
+    return toast('请至少勾选一项互动动作（浏览量 / 表情点赞 / 投票 / 讨论区评论）', 'error')
+  }
+  const comment_texts = engageCommentsText.value
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (engageEnableComment.value && comment_texts.length === 0) {
+    return toast('开启讨论区评论时请至少填写一条评论话术', 'error')
+  }
+  const reaction_emojis = engageEmojisText.value
+    .split(/[\s,，]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const maxVal =
+    engageIntervalMax.value === '' || engageIntervalMax.value === null
+      ? null
+      : Number(engageIntervalMax.value)
+  startingEngage.value = true
+  try {
+    const task = await api.startEngageTask({
+      name: engageTaskName.value.trim() || undefined,
+      account_ids: ids,
+      post_link: engagePostLink.value.trim(),
+      increment_view: engageIncrementView.value,
+      send_reaction: engageSendReaction.value,
+      reaction_emojis: reaction_emojis.length > 0 ? reaction_emojis : ['👍', '❤️', '🔥'],
+      reaction_probability: Math.max(0, Math.min(100, Number(engageReactionProb.value) || 0)),
+      vote_option_index: voteIdx !== null && Number.isFinite(voteIdx) && voteIdx >= 0 ? voteIdx : null,
+      enable_comment: engageEnableComment.value,
+      comment_texts,
+      interval: Math.max(1, Number(engageInterval.value) || 6),
+      interval_max: maxVal && maxVal > 0 ? maxVal : null,
+    })
+    engageTaskName.value = ''
+    toast(`已启动定向帖子氛围组互动（${ids.length} 个账号）`, 'success')
+    store.detailTaskId = task.id
+  } catch (e: any) {
+    toast(e.message || '启动帖子互动失败', 'error')
+  } finally {
+    startingEngage.value = false
+  }
+}
 
 const selectedIds = ref<Set<string>>(new Set())
 const channelsText = ref('@telegram\n@durov\n@tginfoen')
@@ -246,6 +332,38 @@ async function deleteWarmupTask(id: string) {
 
 <template>
   <div class="space-y-3.5">
+    <!-- 顶部分段切换：常规养号与互聊 vs 定向帖子氛围组 -->
+    <div class="card flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
+      <div>
+        <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">自动养号保活与定向帖子氛围组</h3>
+        <p class="mt-0.5 text-xs text-[var(--muted)]">
+          日常养号支持浏览已读、P2P 互聊与每日定时计划；切换至「定向帖子氛围组」可针对指定频道帖协同增浏览量、表情点赞、投票与讨论区热评。
+        </p>
+      </div>
+      <div class="segmented">
+        <button
+          type="button"
+          class="segmented-btn"
+          :class="{ 'segmented-btn-active': activeTab === 'warmup' }"
+          @click="activeTab = 'warmup'"
+        >
+          <Flame class="mr-1 inline h-3.5 w-3.5" />
+          常规养号与互聊
+        </button>
+        <button
+          type="button"
+          class="segmented-btn"
+          :class="{ 'segmented-btn-active': activeTab === 'engage' }"
+          @click="activeTab = 'engage'"
+        >
+          <Megaphone class="mr-1 inline h-3.5 w-3.5" />
+          定向帖子氛围组
+          <span v-if="engageTasks.length > 0" class="badge badge-blue ml-1.5 tabular-nums">{{ engageTasks.length }}</span>
+        </button>
+      </div>
+    </div>
+
+    <template v-if="activeTab === 'warmup'">
     <div class="grid grid-cols-1 gap-3.5 xl:grid-cols-12">
       <!-- 左 7 列：养号动作与账号选择 -->
       <div class="card space-y-4 p-5 xl:col-span-7">
@@ -628,5 +746,201 @@ async function deleteWarmupTask(id: string) {
         </table>
       </div>
     </div>
+    </template>
+
+    <!-- Tab 2: 定向频道帖子氛围组 (PostEngage) -->
+    <template v-else>
+      <div class="grid grid-cols-1 gap-3.5 xl:grid-cols-12">
+        <!-- 左 5 列：互动号池 -->
+        <div class="card space-y-3 p-5 xl:col-span-5">
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">
+              氛围组互动号池 <span class="tabular-nums text-xs font-normal text-[var(--muted)]">（已选 {{ engageSelectedIds.size }} / {{ store.accounts.length }}）</span>
+            </h3>
+            <div class="flex gap-2 text-xs">
+              <button
+                type="button"
+                class="text-[var(--accent)] hover:underline"
+                @click="engageSelectedIds = new Set(store.accounts.filter((a) => a.status !== '登录失效').map((a) => a.id))"
+              >
+                全选健康号
+              </button>
+              <button
+                v-if="engageSelectedIds.size > 0"
+                type="button"
+                class="text-[var(--muted)] hover:underline"
+                @click="engageSelectedIds = new Set()"
+              >
+                清空
+              </button>
+            </div>
+          </div>
+          <AccountTagQuickSelect @select-ids="(ids) => (engageSelectedIds = new Set(ids))" />
+          <div class="flex max-h-72 flex-wrap gap-1.5 overflow-y-auto rounded-[6px] bg-[var(--surface-alt)] p-2.5">
+            <button
+              v-for="a in store.accounts"
+              :key="a.id"
+              type="button"
+              class="btn btn-xs"
+              :class="
+                engageSelectedIds.has(a.id)
+                  ? '!bg-[var(--ink-field)] !text-[var(--ink-field-text)]'
+                  : '!bg-[var(--surface)]'
+              "
+              @click="toggleEngageAccount(a.id)"
+            >
+              {{ accountLabel(a) }}
+            </button>
+          </div>
+        </div>
+
+        <!-- 右 7 列：帖子链接与互动策略 -->
+        <div class="card space-y-3.5 p-5 xl:col-span-7">
+          <div class="flex items-start gap-2.5">
+            <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
+              <Megaphone class="h-4 w-4" />
+            </div>
+            <div>
+              <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">定向频道帖子互动与热评配置</h3>
+              <p class="mt-0.5 text-xs text-[var(--muted)]">
+                粘贴单条频道消息链接，多号按随机时间间隔自然执行浏览量计数、随机 Emoji 表态、投票支持及讨论区 Spintax 热评。
+              </p>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-12">
+            <div class="sm:col-span-8">
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">目标频道帖子链接（必填）</label>
+              <input v-model="engagePostLink" class="input mono text-xs" placeholder="https://t.me/channel_name/123 或 https://t.me/c/123456789/12" />
+            </div>
+            <div class="sm:col-span-4">
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">任务名称（选填）</label>
+              <input v-model="engageTaskName" class="input text-xs" placeholder="留空自动生成" />
+            </div>
+          </div>
+
+          <div class="surface-muted space-y-3 p-4 text-xs">
+            <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-[var(--ink)]">
+              <label class="flex cursor-pointer items-center gap-1.5 font-medium">
+                <input v-model="engageIncrementView" type="checkbox" />
+                <span>上报帖子浏览量 (+Views)</span>
+              </label>
+              <label class="flex cursor-pointer items-center gap-1.5 font-medium">
+                <input v-model="engageSendReaction" type="checkbox" />
+                <span>表情点赞表态</span>
+              </label>
+              <label class="flex cursor-pointer items-center gap-1.5 font-medium text-[var(--accent)]">
+                <input v-model="engageEnableComment" type="checkbox" />
+                <span>关联讨论区发评论</span>
+              </label>
+            </div>
+
+            <div v-if="engageSendReaction" class="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
+              <div class="sm:col-span-8">
+                <label class="mb-1 block text-[11px] text-[var(--muted)]">候选正向 Emoji（空格分隔，随机抽取）</label>
+                <input v-model="engageEmojisText" class="input !bg-[var(--surface)] text-xs" placeholder="👍 ❤️ 🔥 👏 🎉" />
+              </div>
+              <div class="sm:col-span-4">
+                <label class="mb-1 block text-[11px] text-[var(--muted)]">点赞触发概率（%）</label>
+                <input v-model.number="engageReactionProb" type="number" min="0" max="100" class="input !bg-[var(--surface)] tabular-nums text-xs" />
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <div>
+                <label class="mb-1 block text-[11px] text-[var(--muted)]">投票选项序号（留空不投）</label>
+                <AppSelect
+                  v-model="engageVoteOption"
+                  :options="[
+                    { value: '', label: '不参与投票' },
+                    { value: '0', label: '选项 1（索引 0）' },
+                    { value: '1', label: '选项 2（索引 1）' },
+                    { value: '2', label: '选项 3（索引 2）' },
+                    { value: '3', label: '选项 4（索引 3）' },
+                    { value: '4', label: '选项 5（索引 4）' },
+                  ]"
+                  surface="card"
+                />
+              </div>
+              <div>
+                <label class="mb-1 block text-[11px] text-[var(--muted)]">账号间隔下限（秒）</label>
+                <input v-model.number="engageInterval" type="number" min="1" max="3600" class="input !bg-[var(--surface)] tabular-nums text-xs" />
+              </div>
+              <div>
+                <label class="mb-1 block text-[11px] text-[var(--muted)]">随机间隔上限（秒）</label>
+                <input v-model="engageIntervalMax" type="number" min="1" max="3600" class="input !bg-[var(--surface)] tabular-nums text-xs" placeholder="15" />
+              </div>
+            </div>
+
+            <div v-if="engageEnableComment">
+              <label class="mb-1 block text-[11px] text-[var(--muted)]">
+                讨论区评论话术池（每行一条，支持 Spintax；各账号轮换/随机发送，仅对开启评论区的频道有效）
+              </label>
+              <textarea v-model="engageCommentsText" rows="3" class="textarea !bg-[var(--surface)] text-xs"></textarea>
+            </div>
+          </div>
+
+          <div class="flex justify-end border-t border-[var(--line-subtle)] pt-3">
+            <button
+              type="button"
+              class="btn btn-primary"
+              :disabled="startingEngage || engageSelectedIds.size === 0 || !engagePostLink.trim()"
+              @click="startEngageNow"
+            >
+              <Play class="h-3.5 w-3.5" />
+              {{ startingEngage ? '启动中…' : `启动氛围组互动 (${engageSelectedIds.size} 号)` }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 帖子互动任务表 -->
+      <div class="card overflow-hidden">
+        <div class="border-b border-[var(--line-subtle)] px-5 py-3.5">
+          <h3 class="text-[14px] font-semibold text-[var(--ink)]">
+            帖子氛围组任务记录 <span class="tabular-nums text-xs font-normal text-[var(--muted)]">({{ engageTasks.length }})</span>
+          </h3>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>任务名称</th>
+                <th>状态</th>
+                <th>进度（成功 / 失败）</th>
+                <th>摘要</th>
+                <th class="w-48 text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="engageTasks.length === 0">
+                <td colspan="5" class="py-8 text-center text-xs text-[var(--muted)]">暂无定向帖子互动任务</td>
+              </tr>
+              <tr v-for="t in engageTasks" :key="t.id">
+                <td class="font-medium text-[var(--ink)]">{{ t.name }}</td>
+                <td><span class="badge" :class="statusBadgeClass(t.status)">{{ t.status }}</span></td>
+                <td class="tabular-nums text-xs">
+                  <span class="font-semibold text-emerald-700">{{ t.succeeded }}</span> /
+                  <span class="font-semibold text-rose-600">{{ t.failed }}</span>
+                  <span class="text-[var(--muted)]"> / 共 {{ t.total }}</span>
+                </td>
+                <td class="text-xs text-[var(--muted)]">
+                  {{ t.summary }}
+                  <span v-if="t.countdown" class="ml-1 font-medium text-[var(--accent)]">· {{ t.countdown }}</span>
+                </td>
+                <td class="text-right">
+                  <div class="inline-flex items-center gap-1.5">
+                    <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
+                    <button v-if="['执行中', '正在停止'].includes(t.status)" class="btn btn-danger btn-xs" @click="stopWarmupTask(t.id)">停止</button>
+                    <button v-else class="btn btn-primary btn-xs" @click="resumeWarmupTask(t.id)">恢复</button>
+                    <button v-if="!['执行中', '正在停止'].includes(t.status)" class="btn btn-ghost btn-xs" @click="deleteWarmupTask(t.id)">删除</button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </template>
   </div>
 </template>

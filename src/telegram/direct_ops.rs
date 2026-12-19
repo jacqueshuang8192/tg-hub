@@ -26,7 +26,8 @@ use crate::models::{
 };
 use crate::storage::Storage;
 use crate::telegram::broadcast_ops::{
-    ResolvedForward, build_formatted_message, forward_message_with_options, send_photo_with_cache,
+    ResolvedForward, apply_message_options, build_formatted_message, forward_message_with_options,
+    send_document_with_cache, send_photo_with_cache,
 };
 use crate::telegram::group_ops::load_dialog_map;
 use crate::telegram::limiter::{BroadcastLimiter, PolicyWaitOutcome, request_with_wait_policy};
@@ -721,11 +722,12 @@ where
         keyword: &recipient.matched_keyword,
     };
     let raw_text = text_override.unwrap_or(&content.text);
-    let rendered_text = if content.kind == "text" || content.kind == "photo" {
-        render_message_template(raw_text, &tpl_ctx)
-    } else {
-        String::new()
-    };
+    let rendered_text =
+        if content.kind == "text" || content.kind == "photo" || content.kind == "document" {
+            render_message_template(raw_text, &tpl_ctx)
+        } else {
+            String::new()
+        };
 
     if simulate_typing && !cancel.is_cancelled() {
         let _ = tokio::time::timeout(
@@ -755,7 +757,14 @@ where
         || async {
             match content.kind.as_str() {
                 "text" => sender_client
-                    .send_message(recipient_peer, build_formatted_message(&rendered_text, parse_mode))
+                    .send_message(
+                        recipient_peer,
+                        apply_message_options(
+                            build_formatted_message(&rendered_text, parse_mode),
+                            content.no_webpage,
+                            content.silent,
+                        ),
+                    )
                     .await
                     .map(|_| None),
                 "photo" => {
@@ -772,6 +781,26 @@ where
                         bytes,
                         cached_media.as_ref(),
                         None,
+                    )
+                    .await
+                    .map(|(_, med)| med)
+                }
+                "document" => {
+                    let Some(idx) = photo_idx else {
+                        return Err(grammers_mtsender::InvocationError::Dropped("未找到待发送附件"));
+                    };
+                    let (fname, bytes) = &preloaded_images[idx];
+                    send_document_with_cache(
+                        sender_client,
+                        recipient_peer,
+                        &rendered_text,
+                        parse_mode,
+                        fname,
+                        bytes,
+                        cached_media.as_ref(),
+                        None,
+                        content.no_webpage,
+                        content.silent,
                     )
                     .await
                     .map(|(_, med)| med)

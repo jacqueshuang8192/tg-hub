@@ -9,6 +9,7 @@ import type {
   AccountConnection,
   AccountRecord,
   ActiveDeviceInfo,
+  ApiKeyRecord,
   AppSettings,
   AutoReplyRule,
   BackupRestoreReport,
@@ -22,6 +23,7 @@ import type {
   DialogSummary,
   InboxAgentInfo,
   JoinedGroupInfo,
+  KnowledgeBaseEntry,
   LeadCrmStatus,
   LeadFunnelStats,
   LeadPoolEntry,
@@ -44,6 +46,7 @@ import type {
   TaskItemRecord,
   TaskKind,
   TaskRecord,
+  TextReplacementRule,
   TwoFaStatus,
   UnifiedInboxItem,
   UserRole,
@@ -191,6 +194,50 @@ export const api = {
         body: JSON.stringify(payload),
       },
     ),
+  testEventWebhook: (payload: { event_webhook_url?: string; event_webhook_secret?: string }) =>
+    request<{ ok: boolean; message: string }>('/api/notifications/event-webhook-test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  // AI Knowledge Base (FAQ)
+  listKb: () => request<KnowledgeBaseEntry[]>('/api/kb'),
+  saveKb: (payload: {
+    id?: string
+    title: string
+    category?: string
+    keywords: string[]
+    content: string
+    always_include?: boolean
+    enabled?: boolean
+    priority?: number
+  }) =>
+    request<KnowledgeBaseEntry>('/api/kb', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteKb: (id: string) => request<{ ok: boolean }>(`/api/kb/${id}`, { method: 'DELETE' }),
+  testKb: (payload: { query: string; with_ai?: boolean; rule_prompt?: string }) =>
+    request<{ matched: KnowledgeBaseEntry[]; context: string; ai_reply: string | null }>(
+      '/api/kb/test',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  // Open API Keys
+  listApiKeys: () => request<ApiKeyRecord[]>('/api/api-keys'),
+  createApiKey: (payload: { name: string; role: UserRole; allowed_tags?: string[] }) =>
+    request<{ record: ApiKeyRecord; plaintext_key: string }>('/api/api-keys', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  toggleApiKey: (id: string, enabled: boolean) =>
+    request<ApiKeyRecord>(`/api/api-keys/${id}/toggle`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    }),
+  deleteApiKey: (id: string) =>
+    request<{ ok: boolean }>(`/api/api-keys/${id}`, { method: 'DELETE' }),
   testTranslate: (payload: {
     translate_provider?: string
     translate_api_url?: string
@@ -217,7 +264,7 @@ export const api = {
     custom_prompt?: string
     recent_messages?: { outgoing: boolean; text: string }[]
   }) =>
-    request<{ draft: string; model: string }>('/api/inbox/ai-draft', {
+    request<{ draft: string; model: string; matched_kb_titles?: string[] }>('/api/inbox/ai-draft', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -297,6 +344,7 @@ export const api = {
       | 'warmup'
       | 'join_groups'
       | 'proxy_check'
+      | 'lead_followup'
     schedule_kind: 'once' | 'daily'
     run_at?: string
     daily_time?: string
@@ -870,6 +918,16 @@ export const api = {
     auto_mute_archive?: boolean
   }) =>
     request<TaskRecord>('/api/groups/join', { method: 'POST', body: JSON.stringify(payload) }),
+  startInviteTask: (payload: {
+    name?: string
+    account_ids: string[]
+    group_link: string
+    targets: string[]
+    interval?: number
+    interval_max?: number | null
+    daily_limit_per_account?: number
+  }) =>
+    request<TaskRecord>('/api/groups/invite', { method: 'POST', body: JSON.stringify(payload) }),
   startLeaveTask: (payload: {
     name?: string
     targets: BroadcastTarget[]
@@ -877,13 +935,76 @@ export const api = {
     interval_max?: number | null
   }) =>
     request<TaskRecord>('/api/groups/leave', { method: 'POST', body: JSON.stringify(payload) }),
+  startEngageTask: (payload: {
+    name?: string
+    account_ids: string[]
+    post_link: string
+    increment_view?: boolean
+    send_reaction?: boolean
+    reaction_emojis?: string[]
+    reaction_probability?: number
+    vote_option_index?: number | null
+    enable_comment?: boolean
+    comment_texts?: string[]
+    interval?: number
+    interval_max?: number | null
+  }) =>
+    request<TaskRecord>('/api/accounts/engage', { method: 'POST', body: JSON.stringify(payload) }),
+  startSpamAppealTask: (payload: {
+    account_ids: string[]
+    appeal_text?: string
+    interval?: number
+  }) =>
+    request<TaskRecord>('/api/accounts/appeal-restriction', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  startCleanDialogsTask: (payload: {
+    account_ids: string[]
+    scope: 'deleted_users' | 'bots_only' | 'private_all'
+    revoke?: boolean
+    max_per_account?: number
+  }) =>
+    request<TaskRecord>('/api/accounts/clean-dialogs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
-  // Broadcast
+  // Broadcast & Channel Relay
   uploadBroadcastImage: (form: FormData) =>
     request<{ path: string; preview_data_url: string; size: number }>('/api/broadcast/image', {
       method: 'POST',
       body: form,
     }),
+  uploadBroadcastMedia: (form: FormData) =>
+    request<{ path: string; filename: string; size: number; is_video: boolean }>(
+      '/api/broadcast/media',
+      {
+        method: 'POST',
+        body: form,
+      },
+    ),
+  createRelayTask: (payload: {
+    name?: string
+    sources: BroadcastTarget[]
+    targets: BroadcastTarget[]
+    poll_interval_secs?: number
+    send_interval?: number
+    send_interval_max?: number | null
+    include_keywords?: string[]
+    exclude_keywords?: string[]
+    replacements?: TextReplacementRule[]
+    strip_links?: boolean
+    append_footer?: string
+    drop_author?: boolean
+    ai_rewrite?: boolean
+    ai_prompt?: string
+    no_webpage?: boolean
+    silent?: boolean
+    active_start?: string | null
+    active_end?: string | null
+  }) =>
+    request<TaskRecord>('/api/relay/tasks', { method: 'POST', body: JSON.stringify(payload) }),
   createBroadcastTask: (payload: {
     name?: string
     targets: BroadcastTarget[]
@@ -1051,6 +1172,8 @@ export const api = {
     reply_text: string
     parse_mode?: 'plain' | 'markdown' | 'html'
     image_path?: string | null
+    file_path?: string | null
+    no_webpage?: boolean
     notify_on_hit: boolean
     cooldown_minutes: number
     ai_enabled?: boolean

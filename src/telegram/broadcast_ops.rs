@@ -44,6 +44,17 @@ pub fn build_formatted_message(text: &str, parse_mode: &str) -> InputMessage {
     }
 }
 
+/// Apply optional `no_webpage` (disable link preview) and `silent` (no notification sound) flags.
+pub fn apply_message_options(mut msg: InputMessage, no_webpage: bool, silent: bool) -> InputMessage {
+    if no_webpage {
+        msg = msg.link_preview(false);
+    }
+    if silent {
+        msg = msg.silent(true);
+    }
+    msg
+}
+
 /// 从 Telegram `Updates` 响应中提取新发出消息的 `msg_id`（用于发新删旧覆盖模式）。
 fn extract_sent_msg_id_from_updates(updates: &tl::enums::Updates) -> Option<i32> {
     let inspect_update = |u: &tl::enums::Update| -> Option<i32> {
@@ -113,12 +124,33 @@ pub async fn forward_message_with_options(
     Ok(extract_sent_msg_id_from_updates(&updates))
 }
 
-/// Pre-load all configured photo files (supports single `image_path` or multi-image `image_paths` pool),
-/// enforcing strict sandbox containment under `uploads_dir`.
+/// Pre-load configured photo pool OR single document/video file, enforcing strict sandbox containment under `uploads_dir`.
 pub async fn preload_content_images(
     uploads_dir: &Path,
     content: &BroadcastContent,
 ) -> AppResult<Vec<(String, Vec<u8>)>> {
+    if content.kind == "document" {
+        let raw_path = content
+            .file_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::bad_request("未配置待发送视频或文档附件"))?;
+        let safe_path = crate::config::resolve_safe_upload_path(uploads_dir, raw_path)?;
+        let bytes = tokio::fs::read(&safe_path)
+            .await
+            .map_err(|e| AppError::bad_request(format!("无法读取待发送附件: {e}")))?;
+        let fname = if !content.file_name.trim().is_empty() {
+            content.file_name.trim().to_string()
+        } else {
+            safe_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(String::from)
+                .unwrap_or_else(|| "attachment.bin".to_string())
+        };
+        return Ok(vec![(fname, bytes)]);
+    }
     if content.kind != "photo" {
         return Ok(Vec::new());
     }
@@ -287,8 +319,61 @@ pub async fn send_photo_with_cache(
     Ok((sent.id(), sent.media()))
 }
 
+/// Send a video / PDF / document message, reusing an account-scoped cached `Media` via `copy_media`
+/// to avoid re-uploading large files across targets (falls back to fresh upload if `FILE_REFERENCE` expired).
+#[allow(clippy::too_many_arguments)]
+pub async fn send_document_with_cache(
+    client: &Client,
+    target_peer: PeerRef,
+    rendered_text: &str,
+    parse_mode: &str,
+    fname: &str,
+    bytes: &[u8],
+    cached: Option<&Media>,
+    reply_to_id: Option<i32>,
+    no_webpage: bool,
+    silent: bool,
+) -> Result<(i32, Option<Media>), InvocationError> {
+    if let Some(media) = cached {
+        let mut msg_req = apply_message_options(
+            build_formatted_message(rendered_text, parse_mode).copy_media(media),
+            no_webpage,
+            silent,
+        );
+        if reply_to_id.is_some() {
+            msg_req = msg_req.reply_to(reply_to_id);
+        }
+        match client.send_message(target_peer, msg_req).await {
+            Ok(sent) => return Ok((sent.id(), sent.media().or_else(|| Some(media.clone())))),
+            Err(InvocationError::Rpc(ref rpc))
+                if rpc.name.contains("FILE_REFERENCE")
+                    || rpc.name == "MEDIA_EMPTY"
+                    || rpc.name == "DOCUMENT_INVALID" =>
+            {
+                // Reference expired; re-upload below
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let mut cursor = Cursor::new(bytes);
+    let uploaded = client
+        .upload_stream(&mut cursor, bytes.len(), fname.to_string())
+        .await
+        .map_err(InvocationError::Io)?;
+    let mut msg_req = apply_message_options(
+        build_formatted_message(rendered_text, parse_mode).document(uploaded),
+        no_webpage,
+        silent,
+    );
+    if reply_to_id.is_some() {
+        msg_req = msg_req.reply_to(reply_to_id);
+    }
+    let sent = client.send_message(target_peer, msg_req).await?;
+    Ok((sent.id(), sent.media()))
+}
+
 /// Send one broadcast message to `target_peer`, honoring server waits, rich text formatting,
-/// multi-text & multi-image pool rotation with `copy_media` reuse, forum topics (`topic_id`),
+/// multi-text & multi-image/document pool rotation with `copy_media` reuse, forum topics (`topic_id`),
 /// drop-author forwarding, and optional auto-leaving.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_broadcast_item<R>(
@@ -324,16 +409,17 @@ where
         None => info.id.to_string(),
     };
 
-    let chosen_photo: Option<(usize, &str, &[u8])> = if content.kind == "photo" {
-        if preloaded_images.is_empty() {
-            return SendOutcome::FatalStop("待发送图片列表为空".into());
-        }
-        let idx = image_seq % preloaded_images.len();
-        let (ref name, ref bytes) = preloaded_images[idx];
-        Some((idx, name.as_str(), bytes.as_slice()))
-    } else {
-        None
-    };
+    let chosen_photo: Option<(usize, &str, &[u8])> =
+        if content.kind == "photo" || content.kind == "document" {
+            if preloaded_images.is_empty() {
+                return SendOutcome::FatalStop("待发送图片或附件列表为空".into());
+            }
+            let idx = image_seq % preloaded_images.len();
+            let (ref name, ref bytes) = preloaded_images[idx];
+            Some((idx, name.as_str(), bytes.as_slice()))
+        } else {
+            None
+        };
 
     let cached_media: Option<Media> = chosen_photo
         .as_ref()
@@ -344,13 +430,16 @@ where
         group_title: &info.title,
         ..Default::default()
     };
-    let rendered_text = if content.kind == "text" || content.kind == "photo" {
-        render_message_template(raw_text, &tpl_ctx)
-    } else {
-        String::new()
-    };
+    let rendered_text =
+        if content.kind == "text" || content.kind == "photo" || content.kind == "document" {
+            render_message_template(raw_text, &tpl_ctx)
+        } else {
+            String::new()
+        };
     let parse_mode = content.parse_mode.as_str();
     let drop_author = content.drop_author;
+    let no_webpage = content.no_webpage;
+    let silent = content.silent;
 
     let send_res = request_with_wait_policy(
         limiter,
@@ -363,7 +452,11 @@ where
         || async {
             match content.kind.as_str() {
                 "text" => {
-                    let mut msg_req = build_formatted_message(&rendered_text, parse_mode);
+                    let mut msg_req = apply_message_options(
+                        build_formatted_message(&rendered_text, parse_mode),
+                        no_webpage,
+                        silent,
+                    );
                     if topic_id.is_some() {
                         msg_req = msg_req.reply_to(topic_id);
                     }
@@ -383,6 +476,23 @@ where
                         bytes,
                         cached_media.as_ref(),
                         topic_id,
+                    )
+                    .await
+                    .map(|(mid, med)| (Some(mid), med))
+                }
+                "document" => {
+                    let (_, fname, bytes) = chosen_photo.unwrap_or((0, "attachment.bin", &[]));
+                    send_document_with_cache(
+                        client,
+                        target_peer,
+                        &rendered_text,
+                        parse_mode,
+                        fname,
+                        bytes,
+                        cached_media.as_ref(),
+                        topic_id,
+                        no_webpage,
+                        silent,
                     )
                     .await
                     .map(|(mid, med)| (Some(mid), med))

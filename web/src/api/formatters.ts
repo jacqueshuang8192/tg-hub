@@ -36,6 +36,11 @@ export function taskKindName(k: TaskKind): string {
     warmup: '自动养号',
     proxy_check: '代理池巡检',
     security_harden: '批量安全加固',
+    channel_relay: '频道实时搬运',
+    invite_group: '批量拉人进群',
+    post_engage: '定向帖子互动',
+    spam_appeal: 'SpamBot申诉',
+    clean_dialogs: '清理历史会话',
   }
   return m[k] || k
 }

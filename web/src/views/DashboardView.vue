@@ -56,26 +56,31 @@ const todayQuotaTotals = computed(() => {
   let direct = 0
   let broadcast = 0
   let joins = 0
+  let invites = 0
   for (const q of todayQuotas.value) {
     direct += q.direct_sent
     broadcast += q.broadcast_sent
     joins += q.group_joins
+    invites += q.group_invites || 0
   }
-  return { direct, broadcast, joins, total: direct + broadcast + joins }
+  return { direct, broadcast, joins, invites, total: direct + broadcast + joins + invites }
 })
 
 function quotaMaxRatio(q: {
   direct_sent: number
   broadcast_sent: number
   group_joins: number
+  group_invites?: number
   direct_limit?: number
   broadcast_limit?: number
   join_limit?: number
+  invite_limit?: number
 }): number {
   const ratios: number[] = []
   if (q.direct_limit && q.direct_limit > 0) ratios.push(q.direct_sent / q.direct_limit)
   if (q.broadcast_limit && q.broadcast_limit > 0) ratios.push(q.broadcast_sent / q.broadcast_limit)
   if (q.join_limit && q.join_limit > 0) ratios.push(q.group_joins / q.join_limit)
+  if (q.invite_limit && q.invite_limit > 0) ratios.push((q.group_invites || 0) / q.invite_limit)
   if (ratios.length === 0) return 0
   return Math.min(100, Math.round(Math.max(...ratios) * 100))
 }
@@ -837,6 +842,9 @@ const isSupportRole = computed(() => store.role === 'support')
                 私信 <strong>{{ todayQuotaTotals.direct }}</strong> · 群发
                 <strong>{{ todayQuotaTotals.broadcast }}</strong> · 加群
                 <strong>{{ todayQuotaTotals.joins }}</strong>
+                <template v-if="todayQuotaTotals.invites > 0">
+                  · 拉人 <strong>{{ todayQuotaTotals.invites }}</strong>
+                </template>
               </span>
               <button
                 v-if="store.role === 'admin'"
@@ -863,10 +871,13 @@ const isSupportRole = computed(() => store.role === 'support')
                   私 <strong>{{ q.direct_sent }}</strong><template v-if="q.direct_limit">/{{ q.direct_limit }}</template>
                   · 群 <strong>{{ q.broadcast_sent }}</strong><template v-if="q.broadcast_limit">/{{ q.broadcast_limit }}</template>
                   · 加 <strong>{{ q.group_joins }}</strong><template v-if="q.join_limit">/{{ q.join_limit }}</template>
+                  <template v-if="(q.group_invites || 0) > 0 || (q.invite_limit || 0) > 0">
+                    · 拉 <strong>{{ q.group_invites || 0 }}</strong><template v-if="q.invite_limit">/{{ q.invite_limit }}</template>
+                  </template>
                 </span>
               </div>
               <div
-                v-if="(q.direct_limit || 0) > 0 || (q.broadcast_limit || 0) > 0 || (q.join_limit || 0) > 0"
+                v-if="(q.direct_limit || 0) > 0 || (q.broadcast_limit || 0) > 0 || (q.join_limit || 0) > 0 || (q.invite_limit || 0) > 0"
                 class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface)]"
               >
                 <div

@@ -2,8 +2,8 @@
 /**
  * 批量加群视图：支持公开链接、私有邀请码、共享文件夹与主号群组同步，自动暂存草稿至 sessionStorage。
  */
-import { computed, ref, watch } from 'vue'
-import { CalendarClock, FolderSync, SearchCheck, Sparkles, Trash2 } from 'lucide-vue-next'
+import { computed, onMounted, ref, watch } from 'vue'
+import { CalendarClock, FolderSync, SearchCheck, Sparkles, Trash2, UserPlus, Users } from 'lucide-vue-next'
 import { accountLabel, api, statusBadgeClass, type LinkPrecheckResponse } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
@@ -18,6 +18,105 @@ import { askConfirm, refreshSchedules, store, toast } from '../stores/app'
 const DRAFT_KEY = 'tg_panel_draft_join'
 const draftCtrl = createDraftController()
 const initDraft = readSessionDraft(DRAFT_KEY)
+
+// 顶部分段切换：批量加群 vs 批量拉人进群
+const activeTab = ref<'join' | 'invite'>(store.inviteGroupDraftTargets ? 'invite' : 'join')
+
+// 批量拉人进群表单状态
+const inviteTaskName = ref('')
+const inviteSelectedIds = ref<Set<string>>(new Set())
+const inviteGroupLink = ref('')
+const inviteTargetsText = ref(store.inviteGroupDraftTargets || '')
+const inviteInterval = ref(20)
+const inviteIntervalMax = ref<number | string>(40)
+const inviteDailyLimit = ref(15)
+const creatingInvite = ref(false)
+
+if (store.inviteGroupDraftTargets) {
+  store.inviteGroupDraftTargets = ''
+}
+
+onMounted(() => {
+  if (store.inviteGroupDraftTargets) {
+    inviteTargetsText.value = store.inviteGroupDraftTargets
+    store.inviteGroupDraftTargets = ''
+    activeTab.value = 'invite'
+  }
+})
+
+watch(
+  () => store.inviteGroupDraftTargets,
+  (val) => {
+    if (val) {
+      inviteTargetsText.value = val
+      store.inviteGroupDraftTargets = ''
+      activeTab.value = 'invite'
+    }
+  },
+)
+
+const parsedInviteTargets = computed(() => {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of inviteTargetsText.value.split(/[\n,，;；\s]+/)) {
+    const cleaned = raw.trim()
+    if (!cleaned) continue
+    const k = cleaned.toLowerCase()
+    if (!seen.has(k)) {
+      seen.add(k)
+      out.push(cleaned)
+    }
+  }
+  return out
+})
+
+const inviteTasks = computed(() => store.tasks.filter((t) => t.kind === 'invite_group'))
+
+function toggleInviteAccount(id: string) {
+  const next = new Set(inviteSelectedIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  inviteSelectedIds.value = next
+}
+
+async function createInviteTask() {
+  if (creatingInvite.value) return
+  const ids = Array.from(inviteSelectedIds.value)
+  if (ids.length === 0) return toast('请先选择至少一个执行拉人的账号（需已在目标群内）', 'error')
+  if (!inviteGroupLink.value.trim()) return toast('请填写目标群组链接或 @群用户名', 'error')
+  if (parsedInviteTargets.value.length === 0) {
+    return toast('请粘贴至少一个被邀请用户的 @username 或数字 ID', 'error')
+  }
+  const maxVal =
+    inviteIntervalMax.value === '' || inviteIntervalMax.value === null
+      ? null
+      : Number(inviteIntervalMax.value)
+  const ok = await askConfirm({
+    title: '确认启动批量拉人进群任务',
+    message: `拉人号池：${ids.length} 个账号（遇 PEER_FLOOD 自动轮转下一健康号）\n目标群组：${inviteGroupLink.value.trim()}\n待邀请名单：${parsedInviteTargets.value.length} 人（用户隐私限制或已在群自动跳过）\n单号日拉人上限：${inviteDailyLimit.value > 0 ? `${inviteDailyLimit.value} 人` : '沿用全局护栏'}`,
+    confirmText: '开始拉人进群',
+  })
+  if (!ok) return
+  creatingInvite.value = true
+  try {
+    const task = await api.startInviteTask({
+      name: inviteTaskName.value.trim() || undefined,
+      account_ids: ids,
+      group_link: inviteGroupLink.value.trim(),
+      targets: parsedInviteTargets.value,
+      interval: Math.max(1, Number(inviteInterval.value) || 20),
+      interval_max: maxVal && maxVal > 0 ? maxVal : null,
+      daily_limit_per_account: Math.max(0, Number(inviteDailyLimit.value) || 0),
+    })
+    inviteTaskName.value = ''
+    toast('批量拉人进群任务已启动', 'success')
+    store.detailTaskId = task.id
+  } catch (e: any) {
+    toast(e.message || '创建拉人任务失败', 'error')
+  } finally {
+    creatingInvite.value = false
+  }
+}
 
 const selectedIds = ref<Set<string>>(
   new Set(Array.isArray(initDraft.selectedIds) ? initDraft.selectedIds : []),
@@ -417,6 +516,38 @@ async function del(id: string) {
 
 <template>
   <div class="space-y-3.5">
+    <!-- 顶部分段切换：批量加群 vs 批量拉人进群 -->
+    <div class="card flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
+      <div>
+        <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">群组拓客中心 · 批量加群与精准拉人</h3>
+        <p class="mt-0.5 text-xs text-[var(--muted)]">
+          支持多号渐进式加群、链接验活与主号同步；或切换至「批量拉人进群」将采集线索分批拉入自有营销大群。
+        </p>
+      </div>
+      <div class="segmented">
+        <button
+          type="button"
+          class="segmented-btn"
+          :class="{ 'segmented-btn-active': activeTab === 'join' }"
+          @click="activeTab = 'join'"
+        >
+          <Users class="mr-1 inline h-3.5 w-3.5" />
+          批量加群
+        </button>
+        <button
+          type="button"
+          class="segmented-btn"
+          :class="{ 'segmented-btn-active': activeTab === 'invite' }"
+          @click="activeTab = 'invite'"
+        >
+          <UserPlus class="mr-1 inline h-3.5 w-3.5" />
+          批量拉人进群
+          <span v-if="inviteTasks.length > 0" class="badge badge-blue ml-1.5 tabular-nums">{{ inviteTasks.length }}</span>
+        </button>
+      </div>
+    </div>
+
+    <template v-if="activeTab === 'join'">
     <div class="grid grid-cols-1 gap-3.5 xl:grid-cols-12">
       <!-- Account Selection -->
       <div class="card flex flex-col p-5 xl:col-span-5">
@@ -733,6 +864,162 @@ async function del(id: string) {
         </table>
       </div>
     </div>
+    </template>
+
+    <!-- Tab 2: 批量拉人进群 (InviteGroup) -->
+    <template v-else>
+      <div class="grid grid-cols-1 gap-3.5 xl:grid-cols-12">
+        <!-- 左 5 列：拉人号池 -->
+        <div class="card flex flex-col p-5 xl:col-span-5">
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">
+              拉人账号轮询池 <span class="tabular-nums text-xs font-normal text-[var(--muted)]">（已选 {{ inviteSelectedIds.size }}）</span>
+            </h3>
+            <div class="flex gap-1.5">
+              <button class="btn btn-xs" @click="inviteSelectedIds = new Set(healthyAccounts.map((a) => a.id))">全选健康号</button>
+              <button class="btn btn-ghost btn-xs" @click="inviteSelectedIds = new Set()">清空</button>
+            </div>
+          </div>
+          <p class="mt-1 text-[11.5px] text-[var(--muted)]">
+            勾选的账号需已加入目标群组且群开启「允许成员拉人」或具备管理员权限；单号触发限流/日上限自动切换下一号。
+          </p>
+          <div class="mt-2">
+            <AccountTagQuickSelect @select-ids="(ids) => (inviteSelectedIds = new Set(ids))" />
+          </div>
+          <div class="mt-3 max-h-80 space-y-1.5 overflow-y-auto pr-1">
+            <div v-if="store.accounts.length === 0" class="py-10 text-center text-xs text-[var(--muted)]">
+              请先在「账号管理」导入账号
+            </div>
+            <label
+              v-for="a in store.accounts"
+              :key="a.id"
+              class="flex cursor-pointer items-center justify-between rounded-[6px] px-3 py-2 text-xs transition-colors"
+              :class="
+                inviteSelectedIds.has(a.id)
+                  ? 'bg-[var(--accent-soft)]'
+                  : 'bg-[var(--surface-alt)] hover:bg-[var(--surface-hover)]'
+              "
+            >
+              <div class="flex items-center gap-2">
+                <input type="checkbox" :checked="inviteSelectedIds.has(a.id)" @change="toggleInviteAccount(a.id)" />
+                <span class="font-medium text-[var(--ink)]">{{ accountLabel(a) }}</span>
+              </div>
+              <span class="badge" :class="statusBadgeClass(a.status)">{{ a.status }}</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- 右 7 列：目标群与待拉名单 -->
+        <div class="card space-y-3.5 p-5 xl:col-span-7">
+          <div>
+            <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">目标群组与待邀请名单</h3>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
+              支持从「线索采集 / CRM 线索池」一键带入 @用户名名单；隐私受限或已在群用户自动记录跳过，受全局每日拉人配额护栏保护。
+            </p>
+          </div>
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">目标群组（@群用户名 / t.me 链接 / 群 ID）</label>
+              <input v-model="inviteGroupLink" class="input mono text-xs" placeholder="例如：@my_vip_group 或 https://t.me/my_vip_group" />
+            </div>
+            <div>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">任务名称（选填）</label>
+              <input v-model="inviteTaskName" class="input text-xs" placeholder="留空自动生成" />
+            </div>
+          </div>
+          <div>
+            <div class="mb-1 flex items-center justify-between">
+              <label class="text-xs font-medium text-[var(--ink-secondary)]">
+                待拉人名单（每行一个 @username 或 t.me/username）
+              </label>
+              <span class="badge badge-blue tabular-nums">已识别 {{ parsedInviteTargets.length }} 人</span>
+            </div>
+            <textarea
+              v-model="inviteTargetsText"
+              rows="6"
+              class="textarea mono text-xs"
+              placeholder="@alice_crypto&#10;@bob_trader&#10;https://t.me/charlie_dev"
+            ></textarea>
+          </div>
+          <div class="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line-subtle)] pt-3 text-xs">
+            <div class="flex flex-wrap items-center gap-3 text-[var(--ink-secondary)]">
+              <label class="flex items-center gap-1.5">
+                单人间隔
+                <input v-model.number="inviteInterval" type="number" min="1" max="3600" class="input tabular-nums !w-16" />
+                <span>~</span>
+                <input v-model="inviteIntervalMax" type="number" min="1" max="3600" class="input tabular-nums !w-16" placeholder="上限" />
+                秒
+              </label>
+              <label class="flex items-center gap-1.5" title="与系统设置中的「全局单号日拉人上限」取较严值；0=仅遵循全局护栏">
+                单号日上限
+                <input v-model.number="inviteDailyLimit" type="number" min="0" max="500" class="input tabular-nums !w-16" />
+                人
+              </label>
+            </div>
+            <button
+              type="button"
+              class="btn btn-primary"
+              :disabled="creatingInvite || inviteSelectedIds.size === 0 || parsedInviteTargets.length === 0"
+              @click="createInviteTask"
+            >
+              <UserPlus class="h-3.5 w-3.5" />
+              {{ creatingInvite ? '创建中…' : `启动批量拉人 (${parsedInviteTargets.length} 人)` }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 拉人任务队列 -->
+      <div class="card overflow-hidden">
+        <div class="border-b border-[var(--line-subtle)] px-5 py-3.5">
+          <h3 class="text-[14px] font-semibold text-[var(--ink)]">
+            拉人进群任务列表 <span class="tabular-nums text-xs font-normal text-[var(--muted)]">({{ inviteTasks.length }})</span>
+          </h3>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>任务名称</th>
+                <th>状态</th>
+                <th>进度（成功 / 跳过 / 失败）</th>
+                <th>倒计时 / 摘要</th>
+                <th>创建时间</th>
+                <th class="w-48 text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-if="inviteTasks.length === 0">
+                <td colspan="6" class="py-8 text-center text-xs text-[var(--muted)]">暂无批量拉人任务</td>
+              </tr>
+              <tr v-for="t in inviteTasks" :key="t.id">
+                <td class="font-medium text-[var(--ink)]">{{ t.name }}</td>
+                <td><span class="badge" :class="statusBadgeClass(t.status)">{{ t.status }}</span></td>
+                <td class="tabular-nums text-xs">
+                  <span class="font-semibold text-emerald-700">{{ t.succeeded }}</span> /
+                  <span class="text-amber-700">{{ t.skipped }}</span> /
+                  <span class="font-semibold text-rose-600">{{ t.failed }}</span>
+                  <span class="text-[var(--muted)]">（共 {{ t.total }}）</span>
+                </td>
+                <td class="text-xs text-[var(--muted)]">
+                  {{ t.summary }}
+                  <span v-if="t.countdown" class="ml-1 font-medium text-[var(--accent)]">· {{ t.countdown }}</span>
+                </td>
+                <td class="tabular-nums text-xs text-[var(--muted)]">{{ t.created_at }}</td>
+                <td class="text-right">
+                  <div class="inline-flex gap-1.5">
+                    <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
+                    <button v-if="['执行中', '正在停止'].includes(t.status)" class="btn btn-danger btn-xs" @click="stop(t.id)">停止</button>
+                    <button v-else class="btn btn-primary btn-xs" @click="resume(t.id)">恢复</button>
+                    <button v-if="!['执行中', '正在停止'].includes(t.status)" class="btn btn-ghost btn-xs" @click="del(t.id)">删除</button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </template>
 
     <!-- Schedule Join Groups Modal -->
     <div v-if="showSchedModal" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="showSchedModal = false">

@@ -491,10 +491,106 @@ pub async fn translate_text_with_settings(
     Ok(translated.to_string())
 }
 
-/// 借助系统设置中配置的 OpenAI 兼容大模型生成拟人私聊自动回复（结合最近对话上下文与业务知识库 Prompt）。
+/// 按客户提问检索最相关的企业 AI 知识库 / FAQ 条目：
+/// - 所有启用的 `always_include` 条目优先入选；
+/// - 其余启用条目按关键词精确命中数、标题/正文词汇重叠度与优先级综合排序，返回前 `max_items` 条。
+pub fn select_relevant_kb_entries(
+    entries: &[crate::models::KnowledgeBaseEntry],
+    query: &str,
+    max_items: usize,
+) -> Vec<crate::models::KnowledgeBaseEntry> {
+    let cap = max_items.clamp(1, 12);
+    let q_low = query.trim().to_ascii_lowercase();
+    let q_tokens: Vec<&str> = q_low
+        .split(|c: char| !c.is_alphanumeric() && !('\u{4e00}'..='\u{9fff}').contains(&c))
+        .map(str::trim)
+        .filter(|t| t.chars().count() >= 2)
+        .collect();
+
+    let mut always: Vec<crate::models::KnowledgeBaseEntry> = Vec::new();
+    let mut scored: Vec<(i32, i32, crate::models::KnowledgeBaseEntry)> = Vec::new();
+
+    for e in entries {
+        if !e.enabled || e.content.trim().is_empty() {
+            continue;
+        }
+        if e.always_include {
+            always.push(e.clone());
+            continue;
+        }
+        if q_low.is_empty() {
+            continue;
+        }
+        let mut score = 0i32;
+        for kw in &e.keywords {
+            let k = kw.trim().to_ascii_lowercase();
+            if !k.is_empty() && q_low.contains(&k) {
+                score += 20;
+            }
+        }
+        let title_low = e.title.to_ascii_lowercase();
+        let body_low = e.content.to_ascii_lowercase();
+        if !title_low.is_empty() && q_low.contains(&title_low) {
+            score += 15;
+        }
+        for tok in &q_tokens {
+            if title_low.contains(tok) {
+                score += 8;
+            }
+            if body_low.contains(tok) {
+                score += 3;
+            }
+        }
+        if score > 0 {
+            scored.push((score, -e.priority, e.clone()));
+        }
+    }
+
+    always.sort_by_key(|e| e.priority);
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut out = Vec::new();
+    for e in always {
+        if out.len() >= cap {
+            break;
+        }
+        out.push(e);
+    }
+    for (_, _, e) in scored {
+        if out.len() >= cap {
+            break;
+        }
+        out.push(e);
+    }
+    out
+}
+
+/// 将命中的知识库条目格式化为结构化 Prompt 片段（总长度限制 2600 字符，防止撑爆模型上下文）。
+pub fn format_kb_context(entries: &[crate::models::KnowledgeBaseEntry]) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut buf = String::new();
+    for (idx, e) in entries.iter().enumerate() {
+        let cat = if e.category.trim().is_empty() {
+            String::new()
+        } else {
+            format!("[{}] ", e.category.trim())
+        };
+        let snippet = format!("{}. {}{}：{}\n", idx + 1, cat, e.title.trim(), e.content.trim());
+        if buf.chars().count() + snippet.chars().count() > 2600 {
+            break;
+        }
+        buf.push_str(&snippet);
+    }
+    buf.trim().to_string()
+}
+
+/// 借助系统设置中配置的 OpenAI 兼容大模型生成拟人私聊自动回复（结合最近对话上下文、单规则指令与企业共享知识库 FAQ）。
 pub async fn generate_ai_auto_reply(
     settings: &AppSettings,
     rule_prompt: &str,
+    kb_context: &str,
     history: &[(bool, String)],
     sender_name: &str,
     latest_message: &str,
@@ -520,15 +616,17 @@ pub async fn generate_ai_auto_reply(
         settings.translate_model.trim()
     };
     let custom_prompt: String = rule_prompt.trim().chars().take(3000).collect();
-    let sys_content = if custom_prompt.is_empty() {
-        format!(
-            "你是一名专业友好的 Telegram 人工客服。当前客户称呼：{sender_name}。请使用与客户相同的语言进行简洁、自然的纯文本回复（不超过 3 句话），不要编造未知的价格或链接。"
-        )
-    } else {
-        format!(
-            "你是一名专业友好的 Telegram 人工客服。当前客户称呼：{sender_name}。请严格依据下方业务知识与要求，使用与客户相同的语言自然简洁地回复（纯文本，不要暴露你是 AI 模型）：\n{custom_prompt}"
-        )
-    };
+    let kb_trimmed: String = kb_context.trim().chars().take(2600).collect();
+    let mut sys_parts = vec![format!(
+        "你是一名专业友好的 Telegram 人工客服。当前客户称呼：{sender_name}。请使用与客户相同的语言进行简洁、自然的纯文本回复（不要暴露你是 AI 模型，不要编造未在知识库中出现的价格、优惠或链接）。"
+    )];
+    if !kb_trimmed.is_empty() {
+        sys_parts.push(format!("【企业权威产品知识库 / FAQ（请优先严格遵循）】\n{kb_trimmed}"));
+    }
+    if !custom_prompt.is_empty() {
+        sys_parts.push(format!("【当前场景回复要求】\n{custom_prompt}"));
+    }
+    let sys_content = sys_parts.join("\n\n");
 
     let mut messages = vec![json!({ "role": "system", "content": sys_content })];
     for (outgoing, body) in history.iter().take(6) {
@@ -790,13 +888,14 @@ pub fn build_daily_digest_report(storage: &Storage) -> AppResult<(String, String
     let today_direct_sum: usize = analytics.today_quotas.iter().map(|q| q.direct_sent).sum();
     let today_bc_sum: usize = analytics.today_quotas.iter().map(|q| q.broadcast_sent).sum();
     let today_join_sum: usize = analytics.today_quotas.iter().map(|q| q.group_joins).sum();
+    let today_invite_sum: usize = analytics.today_quotas.iter().map(|q| q.group_invites).sum();
 
     let mut lines: Vec<String> = Vec::new();
     lines.push(format!(
         "1. 今日执行概览：共 {day_total} 次（成功 {day_ok} / 失败 {day_fail}，成功率 {ok_rate:.1}%）"
     ));
     lines.push(format!(
-        "   - 群发 {today_bc_sum} 条 · 私信 {today_direct_sum} 条 · 加群 {today_join_sum} 次"
+        "   - 群发 {today_bc_sum} 条 · 私信 {today_direct_sum} 条 · 加群 {today_join_sum} 次 · 拉人 {today_invite_sum} 人"
     ));
     if !analytics.op_breakdown.is_empty() {
         let parts: Vec<String> = analytics
@@ -871,4 +970,166 @@ pub fn build_daily_digest_report(storage: &Storage) -> AppResult<(String, String
 
     let title = format!("每日运营战报 ({today_str})");
     Ok((title, lines.join("\n")))
+}
+
+/// 借助系统设置的 OpenAI 兼容模型对频道搬运原文做 AI 洗稿或跨语种改写。
+pub async fn rewrite_relay_text_with_ai(
+    settings: &AppSettings,
+    raw_text: &str,
+    instruction: &str,
+) -> AppResult<String> {
+    if !settings.translate_enabled {
+        return Err(AppError::bad_request("未开启 AI 大模型引擎"));
+    }
+    if settings.translate_provider.trim().eq_ignore_ascii_case("deepl") {
+        return Err(AppError::bad_request("频道 AI 洗稿需使用 OpenAI 兼容协议"));
+    }
+    let api_url = settings.translate_api_url.trim();
+    if api_url.is_empty() {
+        return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
+    }
+    validate_webhook_url(api_url)?;
+    validate_webhook_resolved_ips(api_url).await?;
+
+    let src: String = raw_text.trim().chars().take(3200).collect();
+    if src.is_empty() {
+        return Ok(String::new());
+    }
+    let model = if settings.translate_model.trim().is_empty() {
+        "gpt-4o-mini"
+    } else {
+        settings.translate_model.trim()
+    };
+    let custom: String = instruction.trim().chars().take(1200).collect();
+    let sys_prompt = if custom.is_empty() {
+        "你是专业的 Telegram 频道内容编辑。请将原文自然洗稿改写为更清晰、紧凑、原创度更高的风格，保留核心事实与关键数据，去除冗余水印词，仅输出改写后的正文。".to_string()
+    } else {
+        format!(
+            "你是专业的 Telegram 频道内容编辑。请严格按以下要求改写或翻译原文，仅输出最终可直接发布的正文，不要添加多余解释：\n{custom}"
+        )
+    };
+    let payload = json!({
+        "model": model,
+        "temperature": 0.55,
+        "max_tokens": 1200,
+        "messages": [
+            { "role": "system", "content": sys_prompt },
+            { "role": "user", "content": src }
+        ]
+    });
+    let client = build_telegram_bot_client(settings)?;
+    let mut req = client.post(api_url).json(&payload);
+    let api_key = settings.translate_api_key.trim();
+    if !api_key.is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+    let resp = tokio::time::timeout(Duration::from_secs(24), req.send())
+        .await
+        .map_err(|_| AppError::bad_request("频道 AI 洗稿超时 (24s)"))?
+        .map_err(|e| AppError::bad_request(format!("AI 洗稿请求失败: {}", e.without_url())))?;
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(120).collect();
+        return Err(AppError::bad_request(format!("AI 洗稿 HTTP {code}: {snippet}")));
+    }
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::bad_request(format!("解析 AI 洗稿响应失败: {e}")))?;
+    let out = val
+        .get("choices")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::bad_request("AI 洗稿未返回正文"))?;
+    Ok(out.chars().take(3800).collect())
+}
+
+/// 使用 HMAC-SHA256 对出站业务事件 JSON 请求体签名，返回 `sha256=<hex>`（供 n8n / 自建 ERP / CRM 验签）。
+pub fn sign_webhook_payload(secret: &str, body: &[u8]) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key size");
+    mac.update(body);
+    let result = mac.finalize().into_bytes();
+    format!("sha256={}", hex::encode(result))
+}
+
+/// 同步投递一条结构化 JSON 业务事件至 `settings.event_webhook_url`（内置 SSRF 校验与 HMAC-SHA256 签名头）。
+pub async fn send_business_event_webhook(
+    settings: &AppSettings,
+    event: &str,
+    data: serde_json::Value,
+) -> AppResult<String> {
+    let url = settings.event_webhook_url.trim();
+    if url.is_empty() {
+        return Err(AppError::bad_request("请先填写外部业务事件 Webhook URL"));
+    }
+    validate_webhook_url(url)?;
+    validate_webhook_resolved_ips(url).await?;
+
+    let envelope = json!({
+        "event": event,
+        "source": "tg-hub",
+        "version": env!("CARGO_PKG_VERSION"),
+        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "data": data,
+    });
+    let body_bytes = serde_json::to_vec(&envelope)
+        .map_err(|e| AppError::internal(format!("序列化业务事件失败: {e}")))?;
+
+    let client = build_telegram_bot_client(settings)?;
+    let mut req = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("X-TGHub-Event", event);
+    let secret = settings.event_webhook_secret.trim();
+    if !secret.is_empty() {
+        let sig = sign_webhook_payload(secret, &body_bytes);
+        req = req.header("X-TGHub-Signature-256", sig);
+    }
+    let resp = tokio::time::timeout(Duration::from_secs(12), req.body(body_bytes).send())
+        .await
+        .map_err(|_| AppError::bad_request("业务事件 Webhook 投递超时 (12s)"))?
+        .map_err(|e| AppError::bad_request(format!("业务事件 Webhook 投递失败: {}", e.without_url())))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let snippet: String = resp.text().await.unwrap_or_default().chars().take(120).collect();
+        return Err(AppError::bad_request(format!(
+            "业务事件 Webhook 返回 HTTP {}: {snippet}",
+            status.as_u16()
+        )));
+    }
+    Ok(format!("业务事件 [{event}] 已投递成功 (HTTP {})", status.as_u16()))
+}
+
+/// 非阻塞异步投递结构化 JSON 业务事件（若未配置 URL 或未订阅该事件则静默忽略）。
+pub fn emit_business_event_async(
+    storage: std::sync::Arc<Storage>,
+    event: impl Into<String>,
+    data: serde_json::Value,
+) {
+    let event = event.into();
+    tokio::spawn(async move {
+        let Ok(settings) = storage.get_settings() else {
+            return;
+        };
+        if settings.event_webhook_url.trim().is_empty() {
+            return;
+        }
+        if !settings.event_webhook_events.is_empty()
+            && !settings.event_webhook_events.iter().any(|e| e == &event)
+        {
+            return;
+        }
+        if let Err(e) = send_business_event_webhook(&settings, &event, data).await {
+            tracing::warn!("business event webhook [{event}] failed: {e}");
+        }
+    });
 }

@@ -8,6 +8,7 @@ import {
   Copy,
   Database,
   Download,
+  FileUp,
   FolderOpen,
   ImagePlus,
   RotateCcw,
@@ -62,8 +63,10 @@ const dailyLimitPerAccount = ref<number>(
   typeof initDraft.dailyLimitPerAccount === 'number' ? initDraft.dailyLimitPerAccount : 0,
 )
 const taskName = ref<string>(typeof initDraft.taskName === 'string' ? initDraft.taskName : '')
-const contentMode = ref<'text' | 'photo' | 'forward'>(
-  initDraft.contentMode === 'photo' || initDraft.contentMode === 'forward'
+const contentMode = ref<'text' | 'photo' | 'document' | 'forward'>(
+  initDraft.contentMode === 'photo' ||
+    initDraft.contentMode === 'document' ||
+    initDraft.contentMode === 'forward'
     ? initDraft.contentMode
     : 'text',
 )
@@ -73,10 +76,16 @@ const parseMode = ref<'plain' | 'markdown' | 'html'>(
     : 'plain',
 )
 const dropAuthor = ref<boolean>(Boolean(initDraft.dropAuthor))
+const noWebpage = ref<boolean>(Boolean(initDraft.noWebpage))
+const silent = ref<boolean>(Boolean(initDraft.silent))
 const text = ref<string>(typeof initDraft.text === 'string' ? initDraft.text : '')
 const link = ref<string>(typeof initDraft.link === 'string' ? initDraft.link : '')
 const uploadedImages = ref<{ path: string; preview: string }[]>([])
 const uploadingImg = ref(false)
+const uploadedMedia = ref<{ path: string; filename: string; size: number; is_video: boolean } | null>(
+  null,
+)
+const uploadingMedia = ref(false)
 const interval = ref<number>(typeof initDraft.interval === 'number' ? initDraft.interval : 15)
 const intervalMax = ref<number | string>(
   initDraft.intervalMax !== undefined ? initDraft.intervalMax : '',
@@ -186,9 +195,13 @@ function hydrateDraftForMode(m: DirectMode) {
     dailyLimitPerAccount.value = typeof d.dailyLimitPerAccount === 'number' ? d.dailyLimitPerAccount : 0
     taskName.value = typeof d.taskName === 'string' ? d.taskName : ''
     contentMode.value =
-      d.contentMode === 'photo' || d.contentMode === 'forward' ? d.contentMode : 'text'
+      d.contentMode === 'photo' || d.contentMode === 'document' || d.contentMode === 'forward'
+        ? d.contentMode
+        : 'text'
     parseMode.value = d.parseMode === 'markdown' || d.parseMode === 'html' ? d.parseMode : 'plain'
     dropAuthor.value = Boolean(d.dropAuthor)
+    noWebpage.value = Boolean(d.noWebpage)
+    silent.value = Boolean(d.silent)
     text.value = typeof d.text === 'string' ? d.text : ''
     link.value = typeof d.link === 'string' ? d.link : ''
     interval.value = typeof d.interval === 'number' ? d.interval : 15
@@ -221,8 +234,9 @@ function hydrateDraftForMode(m: DirectMode) {
     } else {
       followupMode.value = false
     }
-    // 切换不同私信模式时同步重置已上传配图与同意勾选，防止跨模式串图
+    // 切换不同私信模式时同步重置已上传配图/附件与同意勾选，防止跨模式串图
     uploadedImages.value = []
+    uploadedMedia.value = null
     consent.value = false
     useDedupLedger.value = typeof d.useDedupLedger === 'boolean' ? d.useDedupLedger : true
     altTextsRaw.value = typeof d.altTextsRaw === 'string' ? d.altTextsRaw : ''
@@ -243,6 +257,8 @@ watch(
     contentMode,
     parseMode,
     dropAuthor,
+    noWebpage,
+    silent,
     text,
     link,
     interval,
@@ -273,6 +289,8 @@ watch(
       contentMode: contentMode.value,
       parseMode: parseMode.value,
       dropAuthor: dropAuthor.value,
+      noWebpage: noWebpage.value,
+      silent: silent.value,
       text: text.value,
       link: link.value,
       interval: interval.value,
@@ -386,6 +404,24 @@ async function onUploadPhotos(e: Event) {
   }
 }
 
+async function onUploadMedia(e: Event) {
+  const f = (e.target as HTMLInputElement).files?.[0]
+  if (!f) return
+  uploadingMedia.value = true
+  try {
+    const fd = new FormData()
+    fd.append('file', f, f.name)
+    const res = await api.uploadBroadcastMedia(fd)
+    uploadedMedia.value = res
+    toast(`已上传私信${res.is_video ? '视频' : '文档'}「${res.filename}」`, 'success')
+  } catch (err: any) {
+    toast(err.message || '附件上传失败', 'error')
+  } finally {
+    uploadingMedia.value = false
+    ;(e.target as HTMLInputElement).value = ''
+  }
+}
+
 async function submit() {
   if (submitting.value) return
   if (!taskName.value.trim()) return toast('请填写任务名称', 'error')
@@ -456,9 +492,13 @@ async function submit() {
         text: text.value,
         image_path: contentMode.value === 'photo' ? uploadedImages.value[0]?.path || null : null,
         image_paths: contentMode.value === 'photo' ? uploadedImages.value.map((x) => x.path) : [],
+        file_path: contentMode.value === 'document' ? uploadedMedia.value?.path || null : null,
+        file_name: contentMode.value === 'document' ? uploadedMedia.value?.filename || '' : '',
         link: link.value.trim(),
         parse_mode: parseMode.value,
         drop_author: dropAuthor.value,
+        no_webpage: noWebpage.value,
+        silent: silent.value,
       },
       interval: Number(interval.value),
       interval_max:
@@ -897,6 +937,14 @@ async function del(id: string) {
             <button
               type="button"
               class="segmented-btn"
+              :class="{ 'segmented-btn-active': contentMode === 'document' }"
+              @click="contentMode = 'document'"
+            >
+              视频 / 文件
+            </button>
+            <button
+              type="button"
+              class="segmented-btn"
               :class="{ 'segmented-btn-active': contentMode === 'forward' }"
               @click="contentMode = 'forward'"
             >
@@ -1019,6 +1067,57 @@ async function del(id: string) {
         </div>
         <textarea v-model="text" rows="2" class="textarea" placeholder="图片配文（选填，最多 1024 字符单位）"></textarea>
       </div>
+      <div v-else-if="contentMode === 'document'" class="space-y-2.5">
+        <div class="flex flex-wrap items-center gap-3">
+          <div
+            v-if="uploadedMedia"
+            class="flex items-center gap-2 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2 text-xs"
+          >
+            <FileUp class="h-4 w-4 text-[var(--accent)]" />
+            <div>
+              <div class="font-medium text-[var(--ink)]">{{ uploadedMedia.filename }}</div>
+              <div class="tabular-nums text-[11px] text-[var(--muted)]">
+                {{ (uploadedMedia.size / 1024 / 1024).toFixed(2) }} MB ·
+                {{ uploadedMedia.is_video ? '视频内联播放' : 'PDF/文档附件' }}
+              </div>
+            </div>
+            <button
+              type="button"
+              class="ml-1 inline-flex h-5 w-5 items-center justify-center rounded bg-black/10 text-[var(--ink)]"
+              @click="uploadedMedia = null"
+            >
+              <X class="h-3 w-3" />
+            </button>
+          </div>
+          <label class="dropzone flex min-w-[220px] flex-1 cursor-pointer flex-col justify-center px-4 py-3.5">
+            <span class="flex items-center gap-1.5 text-xs font-medium text-slate-700">
+              <FileUp class="h-4 w-4 text-slate-400" />
+              {{ uploadingMedia ? '附件上传中…' : '选择私信视频 / PDF 资料 / 文档（最大 25MB，多目标秒复用）' }}
+            </span>
+            <input
+              type="file"
+              accept="video/*,audio/*,.pdf,.zip,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt"
+              class="hidden"
+              @change="onUploadMedia"
+            />
+          </label>
+        </div>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <MessageTemplateBar v-model="text" category="direct" />
+          <AppSelect
+            v-model="parseMode"
+            :options="[
+              { value: 'plain', label: '纯文本配文' },
+              { value: 'markdown', label: 'Markdown 配文' },
+              { value: 'html', label: 'HTML 配文' },
+            ]"
+            size="xs"
+            fit
+            align="right"
+          />
+        </div>
+        <textarea v-model="text" rows="2" class="textarea" placeholder="视频/文档附带文字（选填，最多 1024 字符单位）"></textarea>
+      </div>
       <div v-else class="space-y-2">
         <div>
           <label class="mb-1.5 block text-xs font-medium text-slate-600">单条频道消息链接</label>
@@ -1027,6 +1126,16 @@ async function del(id: string) {
         <label class="flex cursor-pointer items-center gap-2 text-xs text-slate-700">
           <input type="checkbox" v-model="dropAuthor" />
           <span>无来源复制转发（隐藏原频道转发标识）</span>
+        </label>
+      </div>
+      <div class="flex flex-wrap items-center gap-4 text-xs text-slate-600">
+        <label class="flex cursor-pointer items-center gap-1.5">
+          <input type="checkbox" v-model="noWebpage" />
+          <span>关闭链接大卡片预览</span>
+        </label>
+        <label class="flex cursor-pointer items-center gap-1.5">
+          <input type="checkbox" v-model="silent" />
+          <span>静默无声推送（Silent）</span>
         </label>
       </div>
       </template>

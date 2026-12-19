@@ -76,7 +76,11 @@ async function generateAiDraft() {
       recent_messages: recent,
     })
     replyText.value = res.draft
-    toast('AI 已根据最近对话起草回复，请审阅微调后按 Enter 发送', 'success')
+    const kbNote =
+      res.matched_kb_titles && res.matched_kb_titles.length > 0
+        ? `（已结合知识库：${res.matched_kb_titles.slice(0, 3).join(' / ')}）`
+        : ''
+    toast(`AI 已根据最近对话起草回复${kbNote}，请审阅微调后按 Enter 发送`, 'success')
   } catch (e: any) {
     toast(e.message || 'AI 拟稿失败', 'error')
   } finally {
@@ -240,7 +244,60 @@ async function sendReply() {
   }
 }
 
+// `/` 斜杠快捷话术命令面板（输入 `/` 即刻筛选常用模板并支持方向键/回车插入）
+const slashActiveIdx = ref(0)
+const slashQuery = computed<string | null>(() => {
+  if (!replyText.value.startsWith('/')) return null
+  if (replyText.value.includes('\n')) return null
+  return replyText.value.slice(1).trim().toLowerCase()
+})
+const slashMatches = computed(() => {
+  if (slashQuery.value === null) return []
+  const q = slashQuery.value
+  const list = store.templates.filter(
+    (t) =>
+      !q ||
+      t.name.toLowerCase().includes(q) ||
+      t.content.toLowerCase().includes(q),
+  )
+  return list.slice(0, 8)
+})
+const showSlashMenu = computed(() => slashQuery.value !== null && slashMatches.value.length > 0)
+
+watch(slashMatches, () => {
+  slashActiveIdx.value = 0
+})
+
+function pickSlashTemplate(content: string) {
+  replyText.value = content
+  slashActiveIdx.value = 0
+}
+
 function onComposerKeydown(e: KeyboardEvent) {
+  if (showSlashMenu.value) {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      slashActiveIdx.value = (slashActiveIdx.value + 1) % slashMatches.value.length
+      return
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      slashActiveIdx.value =
+        (slashActiveIdx.value - 1 + slashMatches.value.length) % slashMatches.value.length
+      return
+    }
+    if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey && !e.isComposing) {
+      e.preventDefault()
+      const picked = slashMatches.value[slashActiveIdx.value]
+      if (picked) pickSlashTemplate(picked.content)
+      return
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      replyText.value = ''
+      return
+    }
+  }
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault()
     sendReply()
@@ -307,6 +364,32 @@ onBeforeUnmount(() => {
         @click="clearPendingAttachment"
       >
         <X class="h-3.5 w-3.5" />
+      </button>
+    </div>
+
+    <!-- `/` 斜杠快捷话术浮动面板 -->
+    <div
+      v-if="showSlashMenu"
+      class="mb-2 max-h-48 overflow-y-auto rounded-[8px] border border-[var(--accent-ring)] bg-[var(--surface)] p-1.5 shadow-lg"
+    >
+      <div class="mb-1 flex items-center justify-between px-2 text-[10.5px] font-medium text-[var(--muted)]">
+        <span>快捷话术命令（↑↓ 选择 · Enter / Tab 填入 · Esc 取消）</span>
+        <span class="tabular-nums">{{ slashMatches.length }} 条</span>
+      </div>
+      <button
+        v-for="(tpl, idx) in slashMatches"
+        :key="tpl.id"
+        type="button"
+        class="flex w-full cursor-pointer items-baseline justify-between gap-3 rounded-[6px] px-2.5 py-1.5 text-left text-xs transition"
+        :class="
+          idx === slashActiveIdx
+            ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+            : 'text-[var(--ink)] hover:bg-[var(--surface-alt)]'
+        "
+        @mousedown.prevent="pickSlashTemplate(tpl.content)"
+      >
+        <span class="shrink-0 font-semibold">/{{ tpl.name }}</span>
+        <span class="truncate text-[11px] text-[var(--muted)]">{{ tpl.content }}</span>
       </button>
     </div>
 
@@ -453,7 +536,7 @@ onBeforeUnmount(() => {
         :placeholder="
           pendingImage
             ? '输入附件配文（可选，Enter 发送）…'
-            : '输入回复内容，支持 Ctrl+V 粘贴截图或拖拽图片/文件…（Enter 发送，Shift+Enter 换行）'
+            : '输入回复内容，输入 / 唤出快捷话术，支持 Ctrl+V 粘贴截图…（Enter 发送，Shift+Enter 换行）'
         "
         @keydown="onComposerKeydown"
         @paste="onComposerPaste"

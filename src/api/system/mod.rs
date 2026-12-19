@@ -5,11 +5,17 @@
 //! - [`templates_schedules`]：话术模板 CRUD + Spintax 预览、目标群组预设方案、定时任务管理与立即试跑
 //! - [`logs_backup`]：操作日志多维查询/导出、磁盘缓存统计与清理、ZIP 备份导出与跨库恢复
 
+pub mod kb_apikeys;
 pub mod logs_backup;
 pub mod proxies;
 pub mod settings_db;
 pub mod templates_schedules;
 pub mod users;
+
+pub use kb_apikeys::{
+    create_api_key, delete_api_key, delete_kb, list_api_keys, list_kb, save_kb, test_kb,
+    toggle_api_key,
+};
 
 pub use logs_backup::{
     clean_storage, clear_logs, delete_local_backup, download_backup_zip, download_local_backup,
@@ -22,7 +28,8 @@ pub use proxies::{
 };
 pub use settings_db::{
     get_settings, migrate_from_sqlite_handler, save_settings, send_daily_digest_handler,
-    test_mysql_handler, test_notification, test_proxy_handler, test_translate_handler,
+    test_event_webhook_handler, test_mysql_handler, test_notification, test_proxy_handler,
+    test_translate_handler,
 };
 pub use templates_schedules::{
     clean_dead_groups_from_presets, delete_preset, delete_schedule, delete_template,

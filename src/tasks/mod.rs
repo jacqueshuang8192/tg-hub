@@ -73,7 +73,10 @@ pub fn classify_runtime_issue_from_note(note: &str) -> Option<AccountRuntimeIssu
 /// 判断一条任务是否属于 7×24 常驻监听或无限循环任务（适合容器重启后自动续跑）。
 pub fn is_resident_task(task: &TaskRecord) -> bool {
     match task.kind {
-        TaskKind::AutoReply | TaskKind::DirectWatch | TaskKind::DirectKeyword => true,
+        TaskKind::AutoReply
+        | TaskKind::DirectWatch
+        | TaskKind::DirectKeyword
+        | TaskKind::ChannelRelay => true,
         TaskKind::Broadcast => task
             .config
             .get("rounds")
@@ -812,6 +815,25 @@ impl TaskManager {
             );
             self.notify_alert(ev, title, body);
         }
+        // 同步向外部 JSON 业务事件 Webhook 推送结构化任务终态（供 n8n / ERP / CRM 联动）
+        crate::notify::emit_business_event_async(
+            self.storage.clone(),
+            if status.contains("账号异常") || status.contains("连接异常") {
+                "account_error"
+            } else {
+                "task_finished"
+            },
+            serde_json::json!({
+                "task_id": task.id,
+                "name": task.name,
+                "kind": task.kind.as_str(),
+                "status": status,
+                "summary": summary,
+                "succeeded": task.succeeded,
+                "failed": task.failed,
+                "skipped": task.skipped,
+            }),
+        );
     }
 
     /// Delete all terminal finished tasks (`已完成` / `已停止`), preserving running and recoverable tasks.

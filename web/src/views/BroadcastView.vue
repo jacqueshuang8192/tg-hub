@@ -3,7 +3,7 @@
  * 批量群发视图：支持纯文本/富文本、多图轮询（copy_media 复用）、隐藏来源转发、多号并发、静默窗口、定时计划与草稿暂存。
  */
 import { computed, ref, watch } from 'vue'
-import { CalendarClock, Copy, FolderOpen, ImagePlus, RotateCcw, Send, Sparkles, X } from 'lucide-vue-next'
+import { CalendarClock, Copy, FileUp, FolderOpen, ImagePlus, RotateCcw, Send, Sparkles, X } from 'lucide-vue-next'
 import { api, statusBadgeClass, type BroadcastTarget } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import MessageTemplateBar from '../components/MessageTemplateBar.vue'
@@ -23,8 +23,12 @@ const initialDraft = readSessionDraft(DRAFT_KEY)
 const pickerOpen = ref(false)
 const targets = ref<BroadcastTarget[]>(Array.isArray(initialDraft.targets) ? initialDraft.targets : [])
 const taskName = ref<string>(typeof initialDraft.taskName === 'string' ? initialDraft.taskName : '')
-const mode = ref<'text' | 'photo' | 'forward'>(
-  initialDraft.mode === 'photo' || initialDraft.mode === 'forward' ? initialDraft.mode : 'text',
+const mode = ref<'text' | 'photo' | 'document' | 'forward'>(
+  initialDraft.mode === 'photo' ||
+    initialDraft.mode === 'document' ||
+    initialDraft.mode === 'forward'
+    ? initialDraft.mode
+    : 'text',
 )
 const parseMode = ref<'plain' | 'markdown' | 'html'>(
   initialDraft.parseMode === 'markdown' || initialDraft.parseMode === 'html'
@@ -32,10 +36,16 @@ const parseMode = ref<'plain' | 'markdown' | 'html'>(
     : 'plain',
 )
 const dropAuthor = ref<boolean>(Boolean(initialDraft.dropAuthor))
+const noWebpage = ref<boolean>(Boolean(initialDraft.noWebpage))
+const silent = ref<boolean>(Boolean(initialDraft.silent))
 const text = ref<string>(typeof initialDraft.text === 'string' ? initialDraft.text : '')
 const link = ref<string>(typeof initialDraft.link === 'string' ? initialDraft.link : '')
 const uploadedImages = ref<{ path: string; preview: string }[]>([])
 const uploadingImg = ref(false)
+const uploadedMedia = ref<{ path: string; filename: string; size: number; is_video: boolean } | null>(
+  null,
+)
+const uploadingMedia = ref(false)
 
 const rounds = ref<number>(
   typeof initialDraft.rounds === 'number' ? initialDraft.rounds : (store.settings?.send_rounds ?? 1),
@@ -114,6 +124,9 @@ function clearBroadcastDraft() {
     link.value = ''
     targets.value = []
     uploadedImages.value = []
+    uploadedMedia.value = null
+    noWebpage.value = false
+    silent.value = false
     shuffleTargets.value = false
     deletePrevious.value = false
     dailyLimitPerAccount.value = 0
@@ -127,6 +140,8 @@ watch(
     mode,
     parseMode,
     dropAuthor,
+    noWebpage,
+    silent,
     text,
     altTextsRaw,
     link,
@@ -151,6 +166,8 @@ watch(
       mode: mode.value,
       parseMode: parseMode.value,
       dropAuthor: dropAuthor.value,
+      noWebpage: noWebpage.value,
+      silent: silent.value,
       text: text.value,
       altTextsRaw: altTextsRaw.value,
       link: link.value,
@@ -224,6 +241,24 @@ function removeImage(idx: number) {
   uploadedImages.value.splice(idx, 1)
 }
 
+async function onUploadMedia(e: Event) {
+  const f = (e.target as HTMLInputElement).files?.[0]
+  if (!f) return
+  uploadingMedia.value = true
+  try {
+    const fd = new FormData()
+    fd.append('file', f, f.name)
+    const res = await api.uploadBroadcastMedia(fd)
+    uploadedMedia.value = res
+    toast(`已上传${res.is_video ? '视频' : '文档'}「${res.filename}」`, 'success')
+  } catch (err: any) {
+    toast(err.message || '附件上传失败', 'error')
+  } finally {
+    uploadingMedia.value = false
+    ;(e.target as HTMLInputElement).value = ''
+  }
+}
+
 function buildBroadcastPayload() {
   const maxVal =
     sendIntervalMax.value === '' || sendIntervalMax.value === null
@@ -241,9 +276,13 @@ function buildBroadcastPayload() {
       text: text.value,
       image_path: mode.value === 'photo' ? uploadedImages.value[0]?.path || null : null,
       image_paths: mode.value === 'photo' ? uploadedImages.value.map((x) => x.path) : [],
+      file_path: mode.value === 'document' ? uploadedMedia.value?.path || null : null,
+      file_name: mode.value === 'document' ? uploadedMedia.value?.filename || '' : '',
       link: link.value.trim(),
       parse_mode: parseMode.value,
       drop_author: dropAuthor.value,
+      no_webpage: noWebpage.value,
+      silent: silent.value,
     },
     interval: Number(sendInterval.value),
     interval_max: maxVal && maxVal > 0 ? maxVal : null,
@@ -470,6 +509,7 @@ async function del(id: string) {
                 { k: 'text', l: '文字 / 富文本' },
                 { k: 'forward', l: '转发频道消息' },
                 { k: 'photo', l: '图片 + 配文' },
+                { k: 'document', l: '视频 / 文件' },
               ]"
               :key="m.k"
               type="button"
@@ -601,6 +641,93 @@ async function del(id: string) {
           <span>无来源复制转发（隐藏「转发自 xxx 频道」头部，呈现为原生消息）</span>
         </label>
       </div>
+      <div v-else-if="mode === 'document'" class="space-y-3">
+        <div class="flex flex-wrap items-center gap-3">
+          <div
+            v-if="uploadedMedia"
+            class="flex items-center gap-2.5 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3.5 py-2.5 text-xs"
+          >
+            <FileUp class="h-4 w-4 text-[var(--accent)]" />
+            <div>
+              <div class="font-medium text-[var(--ink)]">{{ uploadedMedia.filename }}</div>
+              <div class="tabular-nums text-[11px] text-[var(--muted)]">
+                {{ (uploadedMedia.size / 1024 / 1024).toFixed(2) }} MB ·
+                {{ uploadedMedia.is_video ? '视频内联播放 + copy_media 极速复用' : '文档附件 + copy_media 复用' }}
+              </div>
+            </div>
+            <button
+              type="button"
+              class="ml-1 inline-flex h-5 w-5 items-center justify-center rounded bg-black/10 text-[var(--ink)] hover:bg-black/20"
+              title="移除附件"
+              @click="uploadedMedia = null"
+            >
+              <X class="h-3 w-3" />
+            </button>
+          </div>
+          <label class="dropzone flex min-w-[240px] flex-1 cursor-pointer flex-col justify-center px-4 py-4">
+            <span class="flex items-center gap-1.5 text-xs font-medium text-slate-700">
+              <FileUp class="h-4 w-4 text-slate-400" />
+              {{
+                uploadingMedia
+                  ? '附件上传中…'
+                  : uploadedMedia
+                    ? '点击更换视频 / PDF / 文档附件（最大 25MB）'
+                    : '点击上传 MP4 视频、PDF 报价单或压缩包（最大 25MB，多群自动秒复用）'
+              }}
+            </span>
+            <input
+              type="file"
+              accept="video/*,audio/*,.pdf,.zip,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt"
+              class="hidden"
+              @change="onUploadMedia"
+            />
+          </label>
+        </div>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <MessageTemplateBar v-model="text" category="broadcast" />
+          <div class="flex items-center gap-2">
+            <button
+              type="button"
+              class="btn btn-xs text-[var(--accent)]"
+              :disabled="aiGeneratingVariants || !text.trim()"
+              @click="generateAiAltVariants"
+            >
+              <Sparkles class="h-3 w-3" :class="aiGeneratingVariants ? 'animate-spin' : ''" />
+              {{ aiGeneratingVariants ? 'AI 扩写中…' : 'AI 扩写配文' }}
+            </button>
+            <button
+              type="button"
+              class="text-xs text-[#1e56d9] hover:underline"
+              @click="showAltTexts = !showAltTexts"
+            >
+              {{ showAltTexts ? '隐藏多配文轮播' : `多配文轮播${parsedAltTexts.length ? ` (+${parsedAltTexts.length})` : ''}` }}
+            </button>
+            <AppSelect
+              v-model="parseMode"
+              :options="[
+                { value: 'plain', label: '纯文本配文' },
+                { value: 'markdown', label: 'Markdown 配文' },
+                { value: 'html', label: 'HTML 配文' },
+              ]"
+              size="xs"
+              fit
+              align="right"
+            />
+          </div>
+        </div>
+        <textarea v-model="text" rows="3" class="textarea" placeholder="视频/文档附带说明文字（选填，最多 1024 字符单位，支持 Spintax 与 {{group_title}}）"></textarea>
+        <div v-if="showAltTexts" class="space-y-1">
+          <label class="block text-xs text-slate-500">
+            备用配文轮播池（用单独一行 <code>---</code> 分隔多套配文）
+          </label>
+          <textarea
+            v-model="altTextsRaw"
+            rows="3"
+            class="textarea text-xs"
+            placeholder="备用配文 A…&#10;---&#10;备用配文 B…"
+          ></textarea>
+        </div>
+      </div>
       <div v-else class="space-y-3">
         <div class="flex flex-wrap items-center gap-3">
           <div
@@ -689,6 +816,14 @@ async function del(id: string) {
           <label class="flex cursor-pointer items-center gap-1.5">
             <input type="checkbox" v-model="autoLeave" />
             <span>失败/禁言自动退群</span>
+          </label>
+          <label class="flex cursor-pointer items-center gap-1.5" title="发送包含 URL 的消息时不展开大卡片预览">
+            <input type="checkbox" v-model="noWebpage" />
+            <span>关闭链接预览</span>
+          </label>
+          <label class="flex cursor-pointer items-center gap-1.5" title="以无声通知发送（夜间或敏感群组防打扰）">
+            <input type="checkbox" v-model="silent" />
+            <span>静默推送</span>
           </label>
           <label
             class="flex items-center gap-1.5"

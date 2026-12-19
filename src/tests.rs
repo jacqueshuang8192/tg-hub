@@ -659,6 +659,8 @@ fn test_mysql_storage_full_roundtrip() {
         reply_text: "{您好|你好}，报价如下".into(),
         parse_mode: "plain".into(),
         image_path: None,
+        file_path: None,
+        no_webpage: false,
         notify_on_hit: true,
         cooldown_minutes: 30,
         ai_enabled: false,
@@ -1194,9 +1196,13 @@ fn test_upload_path_sandbox_and_validation() {
         text: "hi".into(),
         image_path: Some(inside.to_string_lossy().to_string()),
         image_paths: vec![],
+        file_path: None,
+        file_name: String::new(),
         link: String::new(),
         parse_mode: "plain".into(),
         drop_author: false,
+        no_webpage: false,
+        silent: false,
     };
     assert!(validate_content_upload_paths(&uploads, &content).is_ok());
 
@@ -1341,6 +1347,8 @@ fn test_new_features_tags_rbac_autoreply_and_analytics() {
         reply_text: "您好".into(),
         parse_mode: "plain".into(),
         image_path: None,
+        file_path: None,
+        no_webpage: false,
         notify_on_hit: true,
         cooldown_minutes: 60,
         ai_enabled: false,
@@ -1362,6 +1370,8 @@ fn test_new_features_tags_rbac_autoreply_and_analytics() {
         reply_text: "欢迎咨询".into(),
         parse_mode: "plain".into(),
         image_path: None,
+        file_path: None,
+        no_webpage: false,
         notify_on_hit: false,
         cooldown_minutes: 120,
         ai_enabled: false,
@@ -1653,6 +1663,8 @@ fn test_csrf_guard_otp_cache_audit_csv_and_vacuum_backup() {
         reply_text: "欢迎合作".into(),
         parse_mode: "plain".into(),
         image_path: None,
+        file_path: None,
+        no_webpage: false,
         notify_on_hit: false,
         cooldown_minutes: 30,
         ai_enabled: false,
@@ -1793,6 +1805,8 @@ fn test_upload_protection_webhook_ssrf_proxy_status_and_scheduler_guard() {
         reply_text: "看图".into(),
         parse_mode: "plain".into(),
         image_path: Some(ar_img.to_string_lossy().to_string()),
+        file_path: None,
+        no_webpage: false,
         notify_on_hit: false,
         cooldown_minutes: 60,
         ai_enabled: false,
@@ -2696,6 +2710,8 @@ fn test_round9_csp_preservation_sse_rbac_and_ring_logs() {
         reply_text: "hello".into(),
         parse_mode: "plain".into(),
         image_path: None,
+        file_path: None,
+        no_webpage: false,
         notify_on_hit: false,
         cooldown_minutes: 5,
         ai_enabled: false,
@@ -2775,6 +2791,8 @@ fn test_round10_backup_restore_sanitization() {
         reply_text: "ok".into(),
         parse_mode: "plain".into(),
         image_path: Some(escape_img.to_string_lossy().to_string()),
+        file_path: None,
+        no_webpage: false,
         notify_on_hit: false,
         cooldown_minutes: 5,
         ai_enabled: false,
@@ -3503,6 +3521,8 @@ fn test_round14_plan_b_protocol_and_business_upgrades() {
         reply_text: "<b>您好 {{name}}</b>，关于 {{keyword}} 的方案如下".into(),
         parse_mode: "html".into(),
         image_path: None,
+        file_path: None,
+        no_webpage: false,
         notify_on_hit: true,
         cooldown_minutes: 30,
         ai_enabled: false,
@@ -3594,6 +3614,7 @@ fn test_round14_plan_b_protocol_and_business_upgrades() {
                 direct_sent: 7,
                 broadcast_sent: 25,
                 group_joins: 4,
+                group_invites: 3,
                 updated_at: now.clone(),
             }])
             .unwrap(),
@@ -4384,6 +4405,8 @@ fn test_round17_resume_ai_precheck_qr_suite() {
         reply_text: "您好，人工客服稍后为您解答。".into(),
         parse_mode: "plain".into(),
         image_path: None,
+        file_path: None,
+        no_webpage: false,
         notify_on_hit: true,
         cooldown_minutes: 15,
         ai_enabled: true,
@@ -4790,4 +4813,295 @@ fn test_round19_enterprise_ops_suite() {
     assert!(dig_body.contains("同 IP 超载预警 1 个"));
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round20_abc_full_suite() {
+    use crate::api::system::templates_schedules::validate_schedule_payload;
+    use crate::auth::{generate_api_key, hash_api_key, role_allows_route};
+    use crate::config::validate_content_upload_paths;
+    use crate::models::{
+        ApiKeyRecord, BroadcastContent, DailyQuotaKind, KnowledgeBaseEntry, LeadPoolEntry, TaskKind,
+    };
+    use crate::notify::{format_kb_context, select_relevant_kb_entries, sign_webhook_payload};
+    use crate::scheduler::select_due_silent_lead_targets;
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::workers::{TextReplacementRule, apply_relay_text_pipeline};
+    use crate::telegram::parser::validate_broadcast_content;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r20_{}", uuid::Uuid::new_v4()));
+    let uploads = tmp.join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let st = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+    let now = now_str();
+
+    // 1. AI Knowledge Base CRUD & relevance ranking (always_include + keyword score)
+    let kb1 = KnowledgeBaseEntry {
+        id: "kb-brand".into(),
+        title: "品牌红线".into(),
+        category: "总则".into(),
+        keywords: vec![],
+        content: "绝不承诺保本收益，所有付款仅走官网收银台。".into(),
+        always_include: true,
+        enabled: true,
+        priority: 1,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let kb2 = KnowledgeBaseEntry {
+        id: "kb-price".into(),
+        title: "套餐报价表".into(),
+        category: "售前".into(),
+        keywords: vec!["报价".into(), "价格".into(), "套餐".into()],
+        content: "基础版 $99/月，企业版 $299/月，年付 8 折。".into(),
+        always_include: false,
+        enabled: true,
+        priority: 10,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let kb3 = KnowledgeBaseEntry {
+        id: "kb-disabled".into(),
+        title: "停用旧价".into(),
+        category: "归档".into(),
+        keywords: vec!["价格".into()],
+        content: "旧价 $10".into(),
+        always_include: false,
+        enabled: false,
+        priority: 1,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_kb_entry(&kb1).unwrap();
+    st.upsert_kb_entry(&kb2).unwrap();
+    st.upsert_kb_entry(&kb3).unwrap();
+    let all_kb = st.list_kb_entries().unwrap();
+    assert_eq!(all_kb.len(), 3);
+    let matched = select_relevant_kb_entries(&all_kb, "请问企业套餐价格是多少？", 5);
+    assert_eq!(matched.len(), 2);
+    assert_eq!(matched[0].id, "kb-brand");
+    assert_eq!(matched[1].id, "kb-price");
+    let ctx_str = format_kb_context(&matched);
+    assert!(ctx_str.contains("品牌红线") && ctx_str.contains("$299/月"));
+
+    // 2. Open API Key generation, SHA-256 hash lookup, toggle & RBAC matrix
+    let (raw_key, prefix, key_hash) = generate_api_key();
+    assert!(raw_key.starts_with("tghub_"));
+    assert!(prefix.starts_with("tghub_"));
+    assert_eq!(hash_api_key(&raw_key), key_hash);
+    let ak = ApiKeyRecord {
+        id: "ak-1".into(),
+        name: "n8n 线索接入".into(),
+        key_prefix: prefix,
+        key_hash: key_hash.clone(),
+        role: "operator".into(),
+        allowed_tags: vec!["欧美线".into()],
+        enabled: true,
+        last_used_at: String::new(),
+        created_at: now.clone(),
+    };
+    st.upsert_api_key(&ak).unwrap();
+    let found = st.get_api_key_by_hash(&key_hash).unwrap().unwrap();
+    assert_eq!(found.name, "n8n 线索接入");
+    assert_eq!(found.allowed_tags, vec!["欧美线"]);
+    st.touch_api_key_last_used("ak-1").unwrap();
+    let toggled = st.toggle_api_key("ak-1", false).unwrap().unwrap();
+    assert!(!toggled.enabled);
+    assert!(!toggled.last_used_at.is_empty());
+    assert!(!role_allows_route("operator", "GET", "/api/api-keys"));
+    assert!(!role_allows_route("operator", "POST", "/api/notifications/event-webhook-test"));
+    assert!(role_allows_route("support", "GET", "/api/kb"));
+    assert!(role_allows_route("support", "POST", "/api/kb/test"));
+    assert!(role_allows_route("admin", "POST", "/api/api-keys"));
+
+    // 3. HMAC-SHA256 Business Webhook signature determinism
+    let sig1 = sign_webhook_payload("my-secret", br#"{"event":"lead_created"}"#);
+    let sig2 = sign_webhook_payload("my-secret", br#"{"event":"lead_created"}"#);
+    let sig3 = sign_webhook_payload("other-secret", br#"{"event":"lead_created"}"#);
+    assert!(sig1.starts_with("sha256="));
+    assert_eq!(sig1, sig2);
+    assert_ne!(sig1, sig3);
+
+    // 4. BroadcastContent "document" validation & upload sandbox
+    let pdf_file = uploads.join("brochure.pdf");
+    std::fs::write(&pdf_file, b"%PDF-1.4 demo").unwrap();
+    let doc_content = BroadcastContent {
+        kind: "document".into(),
+        text: "请查收最新产品手册".into(),
+        image_path: None,
+        image_paths: vec![],
+        file_path: Some(pdf_file.to_string_lossy().to_string()),
+        file_name: "brochure.pdf".into(),
+        link: String::new(),
+        parse_mode: "plain".into(),
+        drop_author: false,
+        no_webpage: true,
+        silent: true,
+    };
+    assert!(validate_broadcast_content(&doc_content, true).is_ok());
+    assert!(validate_content_upload_paths(&uploads, &doc_content).is_ok());
+    let mut bad_doc = doc_content.clone();
+    bad_doc.file_path = Some(tmp.join("escape.pdf").to_string_lossy().to_string());
+    assert!(validate_content_upload_paths(&uploads, &bad_doc).is_err());
+
+    // 5. ChannelRelay text filter, replacement, link strip & footer pipeline
+    let res = apply_relay_text_pipeline(
+        "BTC 突破新高！欢迎关注 @old_source 与 https://t.me/spam_ad",
+        &["btc".into()],
+        &["博彩".into()],
+        &[TextReplacementRule {
+            find: "BTC".into(),
+            replace: "比特币(BTC)".into(),
+        }],
+        true,
+        "— 独家行情来自 {{group_title}}",
+        "VIP 快讯频道",
+    );
+    let (out_txt, modified) = res.expect("should pass relay filter");
+    assert!(modified);
+    assert!(out_txt.contains("比特币(BTC)"));
+    assert!(!out_txt.contains("@old_source"));
+    assert!(!out_txt.contains("https://t.me/spam_ad"));
+    assert!(out_txt.contains("VIP 快讯频道"));
+    // Excluded keyword blocks relay
+    assert!(apply_relay_text_pipeline(
+        "今日博彩推荐 BTC",
+        &["btc".into()],
+        &["博彩".into()],
+        &[],
+        false,
+        "",
+        "src",
+    )
+    .is_none());
+
+    // 6. CRM Scheduled Follow-up selector & schedule payload validation
+    let old_ts = (chrono::Local::now().naive_local() - chrono::Duration::hours(60))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let fresh_ts = chrono::Local::now()
+        .naive_local()
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    st.upsert_leads(&[
+        LeadPoolEntry {
+            user_id: 9001,
+            username: "silent_alice".into(),
+            name: "Alice".into(),
+            phone: String::new(),
+            source_group: "G1".into(),
+            source: "member".into(),
+            last_seen_label: "在线".into(),
+            is_premium: false,
+            tag: "高意向".into(),
+            status: "contacted".into(),
+            note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: old_ts.clone(),
+            created_at: old_ts.clone(),
+            updated_at: old_ts.clone(),
+        },
+        LeadPoolEntry {
+            user_id: 9002,
+            username: "fresh_bob".into(),
+            name: "Bob".into(),
+            phone: String::new(),
+            source_group: "G1".into(),
+            source: "member".into(),
+            last_seen_label: "在线".into(),
+            is_premium: false,
+            tag: "高意向".into(),
+            status: "contacted".into(),
+            note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: fresh_ts.clone(),
+            created_at: fresh_ts.clone(),
+            updated_at: fresh_ts.clone(),
+        },
+        LeadPoolEntry {
+            user_id: 9003,
+            username: "blacklisted_carol".into(),
+            name: "Carol".into(),
+            phone: String::new(),
+            source_group: "G1".into(),
+            source: "member".into(),
+            last_seen_label: "在线".into(),
+            is_premium: false,
+            tag: "高意向".into(),
+            status: "contacted".into(),
+            note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: old_ts.clone(),
+            created_at: old_ts.clone(),
+            updated_at: old_ts,
+        },
+    ])
+    .unwrap();
+    st.dedup_add_blacklist(&[9003]).unwrap();
+    let due = select_due_silent_lead_targets(
+        &st,
+        48,
+        1,
+        "高意向",
+        50,
+        chrono::Local::now().naive_local(),
+    );
+    assert_eq!(due, vec!["@silent_alice"]);
+    let fu_payload = serde_json::json!({
+        "silent_hours": 48,
+        "max_followups": 1,
+        "tag_filter": "高意向",
+        "interval": 15,
+        "content": { "kind": "text", "text": "您好 {{name}}，上次沟通的方案有需要补充吗？" }
+    });
+    assert!(validate_schedule_payload(&uploads, "lead_followup", &fu_payload).is_ok());
+
+    // 7. DailyQuotaKind::GroupInvite & new TaskKind round-trip
+    let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+    assert_eq!(
+        st.increment_daily_quota("acc-inv", &day, DailyQuotaKind::GroupInvite, 3)
+            .unwrap(),
+        3
+    );
+    let qmap = st.get_daily_quotas_for_day(&day).unwrap();
+    assert_eq!(qmap["acc-inv"].group_invites, 3);
+    for k in [
+        TaskKind::ChannelRelay,
+        TaskKind::InviteGroup,
+        TaskKind::PostEngage,
+        TaskKind::SpamAppeal,
+        TaskKind::CleanDialogs,
+    ] {
+        assert_eq!(TaskKind::from_str(k.as_str()), Some(k));
+    }
+
+    // 8. Backup & restore preserves KB entries & API keys
+    st.checkpoint_wal();
+    let bak = crate::storage::build_backup_zip(
+        &tmp.join("panel.sqlite3"),
+        &tmp.join("dedup.sqlite3"),
+        &tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+    let tmp2 = std::env::temp_dir().join(format!("tg_panel_r20_dst_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp2).unwrap();
+    let st2 = Storage::open(
+        tmp2.join("panel.sqlite3"),
+        tmp2.join("dedup.sqlite3"),
+        tmp2.join("logs.jsonl"),
+    )
+    .unwrap();
+    let rep = st2.restore_from_backup_zip_safe(&bak, Some(&uploads), "admin").unwrap();
+    assert_eq!(rep.knowledge_base, 3);
+    assert_eq!(rep.api_keys, 1);
+    assert_eq!(st2.list_kb_entries().unwrap().len(), 3);
+    assert!(st2.get_api_key_by_hash(&key_hash).unwrap().is_some());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&tmp2);
 }

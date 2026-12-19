@@ -15,6 +15,9 @@ import {
   Globe,
   HardDrive,
   KeyRound,
+  Link2,
+  Plus,
+  Power,
   Save,
   Send,
   Server,
@@ -29,6 +32,7 @@ import {
 import {
   api,
   roleLabel,
+  type ApiKeyRecord,
   type AppSettings,
   type LocalBackupInfo,
   type MysqlTestResult,
@@ -80,14 +84,19 @@ const draft = ref<AppSettings>({
   global_daily_direct_limit: 0,
   global_daily_broadcast_limit: 0,
   global_daily_join_limit: 0,
+  global_daily_invite_limit: 0,
   new_account_protect_days: 0,
   new_account_quota_percent: 40,
   daily_digest_enabled: false,
   daily_digest_time: '21:30',
+  event_webhook_url: '',
+  event_webhook_secret: '',
+  event_webhook_events: ['inbound_dm', 'lead_created', 'lead_status_changed', 'task_finished', 'account_error'],
 })
 const exclText = ref('')
 const saving = ref(false)
 const testingNotify = ref(false)
+const testingEventWebhook = ref(false)
 const sendingDigest = ref(false)
 const digestPreview = ref('')
 const testingTranslate = ref(false)
@@ -106,6 +115,113 @@ const NOTIFY_EVENT_OPTIONS = [
   { key: 'task_done', label: '任务执行完成' },
   { key: 'keyword_hit', label: '关键词命中目标客户' },
 ]
+
+const EVENT_WEBHOOK_OPTIONS = [
+  { key: 'inbound_dm', label: '客户私信入站 (inbound_dm)' },
+  { key: 'lead_created', label: '新线索入池 (lead_created)' },
+  { key: 'lead_status_changed', label: 'CRM 状态变更 (lead_status_changed)' },
+  { key: 'task_finished', label: '任务执行完结 (task_finished)' },
+  { key: 'account_error', label: '账号异常熔断 (account_error)' },
+]
+
+function toggleEventWebhookType(key: string) {
+  const cur = new Set(draft.value.event_webhook_events || [])
+  if (cur.has(key)) cur.delete(key)
+  else cur.add(key)
+  draft.value.event_webhook_events = Array.from(cur)
+}
+
+async function sendTestEventWebhook() {
+  testingEventWebhook.value = true
+  try {
+    const res = await api.testEventWebhook({
+      event_webhook_url: draft.value.event_webhook_url,
+      event_webhook_secret: draft.value.event_webhook_secret,
+    })
+    toast(res.message || '出站 JSON 事件 Webhook 测试成功', 'success')
+  } catch (e: any) {
+    toast(e.message || '事件 Webhook 测试失败', 'error')
+  } finally {
+    testingEventWebhook.value = false
+  }
+}
+
+// 开放 API Key（Personal Access Token）管理状态
+const apiKeys = ref<ApiKeyRecord[]>([])
+const newKeyName = ref('')
+const newKeyRole = ref<UserRole>('operator')
+const newKeyTagsText = ref('')
+const creatingApiKey = ref(false)
+const revealedPlaintextKey = ref('')
+const revealedKeyName = ref('')
+
+async function loadApiKeys() {
+  try {
+    apiKeys.value = await api.listApiKeys()
+  } catch {
+    // ignore
+  }
+}
+
+async function submitCreateApiKey() {
+  if (!newKeyName.value.trim()) return toast('请填写 API Key 备注名称', 'error')
+  creatingApiKey.value = true
+  try {
+    const allowed_tags = newKeyRole.value === 'admin' ? [] : parseTagsCsv(newKeyTagsText.value)
+    const res = await api.createApiKey({
+      name: newKeyName.value.trim(),
+      role: newKeyRole.value,
+      allowed_tags,
+    })
+    revealedPlaintextKey.value = res.plaintext_key
+    revealedKeyName.value = res.record.name
+    newKeyName.value = ''
+    newKeyTagsText.value = ''
+    await loadApiKeys()
+    toast(`API Key「${res.record.name}」已生成，请立即复制妥善保存（明文仅展示一次）`, 'success')
+  } catch (e: any) {
+    toast(e.message || '创建 API Key 失败', 'error')
+  } finally {
+    creatingApiKey.value = false
+  }
+}
+
+async function copyRevealedApiKey() {
+  if (!revealedPlaintextKey.value) return
+  try {
+    await navigator.clipboard.writeText(revealedPlaintextKey.value)
+    toast('已复制 API Key 明文到剪贴板', 'success')
+  } catch {
+    toast('复制失败，请手动全选复制', 'error')
+  }
+}
+
+async function toggleApiKeyStatus(k: ApiKeyRecord) {
+  try {
+    await api.toggleApiKey(k.id, !k.enabled)
+    await loadApiKeys()
+    toast(`API Key「${k.name}」已${!k.enabled ? '启用' : '停用'}`, 'info')
+  } catch (e: any) {
+    toast(e.message || '操作失败', 'error')
+  }
+}
+
+async function removeApiKey(k: ApiKeyRecord) {
+  const ok = await askConfirm({
+    title: `撤销并删除 API Key「${k.name}」`,
+    message: '删除后使用该 Key 调用 API 的外部脚本或系统（如 n8n / Zapier / CRM）将立即鉴权失败。确认删除？',
+    confirmText: '确认撤销',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    await api.deleteApiKey(k.id)
+    await loadApiKeys()
+    toast('API Key 已撤销删除', 'success')
+  } catch (e: any) {
+    toast(e.message || '删除失败', 'error')
+  }
+}
 
 function toggleNotifyEvent(key: string) {
   const cur = new Set(draft.value.notify_events || [])
@@ -309,6 +425,7 @@ onMounted(() => {
     loadStorageStats()
     loadLocalBackups()
     refreshPanelUsers()
+    loadApiKeys()
   }
 })
 
@@ -919,6 +1036,17 @@ async function submitPasswordChange() {
             />
           </div>
           <div>
+            <label class="mb-1 block text-xs font-medium text-slate-600">全局单号日拉人上限</label>
+            <input
+              v-model.number="draft.global_daily_invite_limit"
+              type="number"
+              min="0"
+              max="10000"
+              class="input tabular-nums !bg-[var(--surface)]"
+              placeholder="0=不限，建议 15"
+            />
+          </div>
+          <div>
             <label class="mb-1 block text-xs font-medium text-slate-600">新号孵化保护期（天）</label>
             <input
               v-model.number="draft.new_account_protect_days"
@@ -929,10 +1057,10 @@ async function submitPasswordChange() {
               placeholder="0=关闭，建议 7"
             />
           </div>
-          <div class="col-span-2 md:col-span-2">
+          <div>
             <label class="mb-1 block text-xs font-medium text-slate-600">
-              新号配额折算比例（%）
-              <span class="font-normal text-slate-400">· 导入未满保护期或带 `#新号` 标签的账号自动按此比例限额</span>
+              新号配额折算（%）
+              <span class="font-normal text-slate-400">· 新号自动打折</span>
             </label>
             <input
               v-model.number="draft.new_account_quota_percent"
@@ -1035,6 +1163,66 @@ async function submitPasswordChange() {
             v-if="digestPreview"
             class="mt-2 max-h-48 overflow-auto whitespace-pre-wrap rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface)] p-3 text-[11px] leading-relaxed text-[var(--ink-secondary)] mono"
           >{{ digestPreview }}</pre>
+        </div>
+      </div>
+
+      <!-- 出站结构化 JSON 业务事件 Webhook（HMAC-SHA256 签名，对接 n8n / Zapier / 自建 CRM） -->
+      <div class="border-t border-[var(--line-subtle)] pt-5">
+        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <Link2 class="h-4 w-4 text-[var(--accent)]" />
+            <div>
+              <h4 class="text-[13.5px] font-semibold text-slate-800">出站 JSON 业务事件 Webhook（HMAC-SHA256）</h4>
+              <p class="text-[11px] text-slate-500">
+                实时推送标准 JSON 事件流至 n8n / Zapier / 自建 CRM，携带 <code>X-TGHub-Event</code> 与 <code>X-TGHub-Signature-256</code> 验签头。
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            class="btn btn-xs"
+            :disabled="testingEventWebhook || !draft.event_webhook_url?.trim()"
+            @click="sendTestEventWebhook"
+          >
+            <Send class="h-3 w-3" />
+            {{ testingEventWebhook ? '推送中…' : '发送测试 JSON' }}
+          </button>
+        </div>
+        <div class="surface-muted space-y-3 p-4 text-xs">
+          <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <div>
+              <label class="mb-1 block font-medium text-slate-600">事件接收 URL（留空关闭）</label>
+              <input
+                v-model="draft.event_webhook_url"
+                class="input mono !bg-[var(--surface)]"
+                placeholder="https://crm.example.com/webhooks/tg-hub"
+              />
+            </div>
+            <div>
+              <label class="mb-1 block font-medium text-slate-600">HMAC-SHA256 签名密钥（可选）</label>
+              <input
+                v-model="draft.event_webhook_secret"
+                type="password"
+                autocomplete="off"
+                class="input mono !bg-[var(--surface)]"
+                placeholder="填写后请求头附带 X-TGHub-Signature-256: sha256=..."
+              />
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center gap-3 text-slate-600">
+            <label
+              v-for="ev in EVENT_WEBHOOK_OPTIONS"
+              :key="ev.key"
+              class="flex cursor-pointer items-center gap-1.5"
+            >
+              <input
+                type="checkbox"
+                :checked="(draft.event_webhook_events || []).includes(ev.key)"
+                @change="toggleEventWebhookType(ev.key)"
+              />
+              <span>{{ ev.label }}</span>
+            </label>
+          </div>
         </div>
       </div>
 
@@ -1421,6 +1609,118 @@ async function submitPasswordChange() {
               >
                 保存
               </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 开放 API Key（Personal Access Token）管理 -->
+      <div class="card space-y-3.5 p-5">
+        <div class="flex items-start justify-between gap-2">
+          <div class="flex items-start gap-2.5">
+            <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
+              <KeyRound class="h-4 w-4" />
+            </div>
+            <div>
+              <h3 class="text-[14.5px] font-semibold text-slate-900">开放 API Key（自动化集成令牌）</h3>
+              <p class="mt-0.5 text-xs text-slate-500">
+                支持外部脚本 / n8n / ERP 通过 <code>X-API-Key</code> 或 <code>Authorization: Bearer tghub_...</code> 直接调用本系统全部 REST API，受角色与标签隔离约束。
+              </p>
+            </div>
+          </div>
+          <span class="badge badge-blue shrink-0 tabular-nums">{{ apiKeys.length }} 个密钥</span>
+        </div>
+
+        <div
+          v-if="revealedPlaintextKey"
+          class="space-y-2 rounded-[8px] border border-emerald-400/60 bg-emerald-50/80 p-3 text-xs text-emerald-900 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-100"
+        >
+          <div class="flex items-center justify-between gap-2 font-semibold">
+            <span>新生成的 API Key「{{ revealedKeyName }}」（明文仅展示此一次，请立即保存）：</span>
+            <button type="button" class="text-[11px] underline" @click="revealedPlaintextKey = ''">关闭提示</button>
+          </div>
+          <div class="flex items-center gap-2">
+            <code class="mono flex-1 break-all rounded bg-white/80 px-2 py-1 text-[11.5px] text-slate-900 dark:bg-black/30 dark:text-emerald-100">
+              {{ revealedPlaintextKey }}
+            </code>
+            <button type="button" class="btn btn-primary btn-xs shrink-0" @click="copyRevealedApiKey">
+              <Copy class="h-3 w-3" />
+              复制
+            </button>
+          </div>
+        </div>
+
+        <form class="surface-muted grid grid-cols-1 gap-2.5 p-3 sm:grid-cols-2" @submit.prevent="submitCreateApiKey">
+          <input
+            v-model="newKeyName"
+            class="input !bg-[var(--surface)] text-xs"
+            placeholder="密钥名称（如：n8n 线索同步）"
+          />
+          <AppSelect
+            v-model="newKeyRole"
+            :options="[
+              { value: 'operator', label: '运营员权限' },
+              { value: 'support', label: '仅客服权限' },
+              { value: 'admin', label: '超级管理员' },
+            ]"
+            surface="card"
+          />
+          <input
+            v-if="newKeyRole !== 'admin'"
+            v-model="newKeyTagsText"
+            class="input !bg-[var(--surface)] text-xs sm:col-span-2"
+            placeholder="限定可访问账号标签（逗号分隔，留空=全部账号）"
+          />
+          <div class="flex justify-end sm:col-span-2">
+            <button type="submit" class="btn btn-primary btn-xs" :disabled="creatingApiKey">
+              <Plus class="h-3.5 w-3.5" />
+              {{ creatingApiKey ? '生成中…' : '签发新 API Key' }}
+            </button>
+          </div>
+        </form>
+
+        <div
+          v-if="apiKeys.length === 0"
+          class="rounded-[6px] bg-[var(--surface-alt)] px-3.5 py-4 text-center text-xs text-[var(--muted)]"
+        >
+          暂无已签发的开放 API Key。服务端仅保存 SHA-256 哈希，安全防泄露。
+        </div>
+        <div v-else class="space-y-2">
+          <div
+            v-for="k in apiKeys"
+            :key="k.id"
+            class="rounded-[6px] bg-[var(--surface-alt)] px-3 py-2.5 text-xs"
+            :class="!k.enabled ? 'opacity-60' : ''"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="font-semibold text-[var(--ink)]">{{ k.name }}</span>
+                  <code class="mono rounded bg-[var(--surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--muted)]">
+                    {{ k.key_prefix }}…
+                  </code>
+                  <span class="badge badge-blue">{{ roleLabel(k.role) }}</span>
+                  <span class="badge" :class="k.enabled ? 'badge-green' : 'badge-red'">
+                    {{ k.enabled ? '启用' : '停用' }}
+                  </span>
+                </div>
+                <div class="mt-1 flex flex-wrap items-center gap-2 text-[10.5px] text-[var(--muted)]">
+                  <span>创建：{{ k.created_at }}</span>
+                  <span>最近调用：{{ k.last_used_at || '尚未使用' }}</span>
+                  <span v-if="k.allowed_tags && k.allowed_tags.length > 0" class="text-[var(--accent)]">
+                    限 {{ k.allowed_tags.map((t) => `#${t}`).join(' ') }}
+                  </span>
+                </div>
+              </div>
+              <div class="flex shrink-0 items-center gap-1">
+                <button type="button" class="btn btn-xs" @click="toggleApiKeyStatus(k)">
+                  <Power class="h-3 w-3" />
+                  {{ k.enabled ? '停用' : '启用' }}
+                </button>
+                <button type="button" class="btn btn-danger btn-xs" @click="removeApiKey(k)">
+                  <Trash2 class="h-3 w-3" />
+                </button>
+              </div>
             </div>
           </div>
         </div>
