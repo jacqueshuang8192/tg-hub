@@ -205,10 +205,10 @@ const isSupportRole = computed(() => store.role === 'support')
 
 <template>
   <div class="space-y-3.5">
-    <!-- Band 1: Double-Bezel 非对称驾驶舱 Hero（7 / 3 / 2） -->
+    <!-- Band 1: Double-Bezel 非对称驾驶舱 Hero（6 / 3 / 3，避免窄屏卡片文字折行） -->
     <section class="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
-      <!-- 7 列：主控简报与核心入口 -->
-      <div class="bezel-outer tile-reveal lg:col-span-7">
+      <!-- 6 列：主控简报与核心入口 -->
+      <div class="bezel-outer lg:col-span-6">
         <div
           class="bezel-inner relative flex min-h-[214px] flex-col justify-between overflow-hidden p-6 sm:p-7"
         >
@@ -277,23 +277,23 @@ const isSupportRole = computed(() => store.role === 'support')
       </div>
 
       <!-- 3 列：碳黑高对比账号总量卡 -->
-      <div class="bezel-outer tile-reveal lg:col-span-3" style="animation-delay: 45ms">
+      <div class="bezel-outer lg:col-span-3">
         <button
           type="button"
-          class="group flex h-full min-h-[190px] w-full cursor-pointer flex-col justify-between rounded-[13px] bg-[#161715] p-6 text-left text-[#f5f4ef] transition-all duration-200 hover:bg-[#1e201d] dark:bg-[#191d23] dark:hover:bg-[#20252d] lg:min-h-[214px]"
+          class="group flex h-full min-h-[190px] w-full cursor-pointer flex-col justify-between rounded-[13px] bg-[#161715] p-5 text-left text-[#f5f4ef] transition-all duration-200 hover:bg-[#1e201d] dark:bg-[#191d23] dark:hover:bg-[#20252d] sm:p-6 lg:min-h-[214px]"
           @click="emit('navigate', isSupportRole ? 'history' : 'accounts')"
         >
-          <div class="flex w-full items-center justify-between">
-            <span class="text-[12.5px] font-medium text-white/65">已接入账号矩阵</span>
-            <span class="inline-flex h-7 w-7 items-center justify-center rounded-full bg-white/10 transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5">
+          <div class="flex w-full items-center justify-between gap-2">
+            <span class="whitespace-nowrap text-[12.5px] font-medium text-white/65">已接入账号矩阵</span>
+            <span class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white/10 transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5">
               <ArrowUpRight class="h-3.5 w-3.5" />
             </span>
           </div>
           <div>
-            <div class="tabular-nums text-[54px] font-bold leading-none tracking-[-0.04em]">
+            <div class="tabular-nums text-[52px] font-bold leading-none tracking-[-0.04em]">
               {{ store.dashboard?.accounts_total ?? 0 }}
             </div>
-            <div class="mt-3 flex items-center gap-2.5 text-[12px] text-white/75 tabular-nums">
+            <div class="mt-3 flex items-center gap-2.5 whitespace-nowrap text-[12px] text-white/75 tabular-nums">
               <span class="inline-flex items-center gap-1">
                 <span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
                 可用 {{ store.dashboard?.accounts_valid ?? 0 }}
@@ -305,25 +305,25 @@ const isSupportRole = computed(() => store.role === 'support')
         </button>
       </div>
 
-      <!-- 2 列：翡翠主色快捷调度卡 -->
-      <div class="bezel-outer tile-reveal lg:col-span-2" style="animation-delay: 85ms">
+      <!-- 3 列：翡翠主色快捷调度卡 -->
+      <div class="bezel-outer lg:col-span-3">
         <button
           type="button"
-          class="group flex h-full min-h-[190px] w-full cursor-pointer flex-col justify-between rounded-[13px] p-6 text-left text-white transition-all duration-200 hover:brightness-105 lg:min-h-[214px]"
+          class="group flex h-full min-h-[190px] w-full cursor-pointer flex-col justify-between rounded-[13px] p-5 text-left text-white transition-all duration-200 hover:brightness-105 sm:p-6 lg:min-h-[214px]"
           style="background: linear-gradient(150deg, #0f947a 0%, #096553 100%)"
           @click="emit('navigate', isSupportRole ? 'auto_reply' : 'broadcast')"
         >
-          <div class="flex w-full items-center justify-between">
-            <span class="text-[12.5px] font-medium text-white/80">{{ isSupportRole ? 'AI 客服' : '快速调度' }}</span>
-            <span class="inline-flex h-7 w-7 items-center justify-center rounded-full bg-white/15 transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5">
+          <div class="flex w-full items-center justify-between gap-2">
+            <span class="whitespace-nowrap text-[12.5px] font-medium text-white/80">{{ isSupportRole ? 'AI 客服' : '快速调度' }}</span>
+            <span class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white/15 transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5">
               <ArrowUpRight class="h-3.5 w-3.5" />
             </span>
           </div>
           <div>
-            <div class="text-[21px] font-bold leading-tight tracking-[-0.025em]">
+            <div class="whitespace-nowrap text-[22px] font-bold leading-tight tracking-[-0.025em]">
               {{ isSupportRole ? '自动回复' : '新建群发' }}
             </div>
-            <div class="mt-2 tabular-nums text-[12px] text-white/85">
+            <div class="mt-2 whitespace-nowrap tabular-nums text-[12px] text-white/85">
               当前运行 {{ runningTasks.length }} 项
             </div>
           </div>
@@ -335,8 +335,7 @@ const isSupportRole = computed(() => store.role === 'support')
     <section class="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-12">
       <button
         type="button"
-        class="card-interactive tile-reveal flex flex-col justify-between p-5 text-left lg:col-span-3"
-        style="animation-delay: 110ms"
+        class="card-interactive flex flex-col justify-between p-5 text-left lg:col-span-3"
         @click="emit('navigate', isSupportRole ? 'auto_reply' : 'tasks')"
       >
         <div class="flex items-center justify-between">
@@ -358,8 +357,7 @@ const isSupportRole = computed(() => store.role === 'support')
 
       <button
         type="button"
-        class="card-interactive tile-reveal flex flex-col justify-between p-5 text-left lg:col-span-3"
-        style="animation-delay: 140ms"
+        class="card-interactive flex flex-col justify-between p-5 text-left lg:col-span-3"
         @click="emit('navigate', isSupportRole ? 'auto_reply' : 'tasks')"
       >
         <span class="text-[12px] font-medium text-[var(--muted)]">待恢复断点</span>
@@ -375,8 +373,7 @@ const isSupportRole = computed(() => store.role === 'support')
 
       <button
         type="button"
-        class="card-interactive tile-reveal flex flex-col justify-between p-5 text-left lg:col-span-3"
-        style="animation-delay: 170ms"
+        class="card-interactive flex flex-col justify-between p-5 text-left lg:col-span-3"
         @click="emit('navigate', isSupportRole ? 'history' : 'direct_watch')"
       >
         <span class="text-[12px] font-medium text-[var(--muted)]">私信去重账本</span>
@@ -391,8 +388,7 @@ const isSupportRole = computed(() => store.role === 'support')
       </button>
 
       <div
-        class="card tile-reveal flex flex-col justify-between p-5 lg:col-span-3"
-        style="animation-delay: 200ms"
+        class="card flex flex-col justify-between p-5 lg:col-span-3"
       >
         <div class="flex items-center justify-between">
           <span class="text-[12px] font-semibold text-[var(--ink)]">服务端运行环境</span>
@@ -503,7 +499,7 @@ const isSupportRole = computed(() => store.role === 'support')
 
     <!-- Band 3: 12-Col 工作流直达栈 + 实时任务动态 -->
     <section class="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
-      <div class="card tile-reveal p-5 lg:col-span-7" style="animation-delay: 220ms">
+      <div class="card p-5 lg:col-span-7">
         <div class="mb-4 flex items-baseline justify-between">
           <h3 class="text-[15px] font-bold tracking-[-0.02em] text-[var(--ink)]">高频工作流直达</h3>
           <span class="text-[11.5px] text-[var(--muted)]">按业务阶段一键进入</span>
@@ -538,7 +534,7 @@ const isSupportRole = computed(() => store.role === 'support')
         </div>
       </div>
 
-      <div class="card tile-reveal flex flex-col p-5 lg:col-span-5" style="animation-delay: 250ms">
+      <div class="card flex flex-col p-5 lg:col-span-5">
         <div class="mb-4 flex items-center justify-between">
           <h3 class="text-[15px] font-bold tracking-[-0.02em] text-[var(--ink)]">最近任务动态</h3>
           <button type="button" class="btn btn-xs" @click="emit('navigate', 'tasks')">全部任务</button>

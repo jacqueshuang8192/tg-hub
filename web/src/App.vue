@@ -393,8 +393,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <!-- 悬浮通知堆栈 -->
-  <div class="pointer-events-none fixed right-4 top-4 z-[80] flex max-w-sm flex-col gap-2">
+  <!-- 悬浮通知堆栈（置于顶栏下方，避免短暂遮挡主题切换与同步按钮） -->
+  <div class="pointer-events-none fixed right-4 top-[78px] z-[80] flex max-w-sm flex-col gap-2">
     <div
       v-for="t in store.toasts"
       :key="t.id"
