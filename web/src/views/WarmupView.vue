@@ -244,8 +244,8 @@ async function deleteWarmupTask(id: string) {
 </script>
 
 <template>
-  <div class="space-y-2">
-    <div class="grid grid-cols-1 gap-2 xl:grid-cols-12">
+  <div class="space-y-3.5">
+    <div class="grid grid-cols-1 gap-3.5 xl:grid-cols-12">
       <!-- 左 7 列：养号动作与账号选择 -->
       <div class="card space-y-4 p-5 xl:col-span-7">
         <div class="flex items-start justify-between gap-2">

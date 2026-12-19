@@ -589,3 +589,171 @@ pub async fn generate_ai_auto_reply(
         .ok_or_else(|| AppError::bad_request("AI 接口未返回有效回复正文"))?;
     Ok(reply.chars().take(2000).collect())
 }
+
+/// 解析大模型返回的营销多变体文案（兼容标准 JSON 数组、Markdown 代码块包裹 JSON 或 `---` / 编号分隔文本）。
+pub fn parse_ai_variants_response(raw: &str, max_count: usize) -> Vec<String> {
+    let cap = max_count.clamp(1, 6);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    // 1. 尝试直接或剥离 ```json ... ``` 后按 JSON 数组解析
+    let stripped = trimmed
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    let json_candidate = if let (Some(l), Some(r)) = (stripped.find('['), stripped.rfind(']')) {
+        if r > l {
+            &stripped[l..=r]
+        } else {
+            stripped
+        }
+    } else {
+        stripped
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Ok(arr) = serde_json::from_str::<Vec<String>>(json_candidate) {
+        for item in arr {
+            let clean: String = item.trim().chars().take(2000).collect();
+            if !clean.is_empty() && seen.insert(clean.clone()) {
+                out.push(clean);
+                if out.len() >= cap {
+                    return out;
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    // 2. 回退：按 `---` 分隔符拆分
+    let parts: Vec<&str> = if stripped.contains("\n---") {
+        stripped.split("\n---").collect()
+    } else {
+        stripped.split("\n\n").collect()
+    };
+    for p in parts {
+        let mut s = p.trim();
+        // 剥离常见 "1. " / "1) " / "- " 前缀
+        if let Some(rest) = s
+            .strip_prefix("- ")
+            .or_else(|| s.strip_prefix("* "))
+            .or_else(|| {
+                let bytes = s.as_bytes();
+                if bytes.len() >= 3
+                    && bytes[0].is_ascii_digit()
+                    && (bytes[1] == b'.' || bytes[1] == b')' || bytes[1] == b':')
+                    && bytes[2] == b' '
+                {
+                    Some(&s[3..])
+                } else {
+                    None
+                }
+            })
+        {
+            s = rest.trim();
+        }
+        let clean: String = s.trim_matches('"').trim().chars().take(2000).collect();
+        if !clean.is_empty() && seen.insert(clean.clone()) {
+            out.push(clean);
+            if out.len() >= cap {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 借助 OpenAI 兼容大模型将单条营销/私信原始文案一键改写为多套防重复风控的自然表达变体。
+pub async fn generate_copy_variants(
+    settings: &AppSettings,
+    source_text: &str,
+    count: usize,
+    scene: &str,
+) -> AppResult<Vec<String>> {
+    if !settings.translate_enabled {
+        return Err(AppError::bad_request(
+            "请先在「系统设置 → AI 大模型与多语翻译引擎」中开启并配置 OpenAI 兼容接口",
+        ));
+    }
+    if settings.translate_provider.trim().eq_ignore_ascii_case("deepl") {
+        return Err(AppError::bad_request(
+            "AI 文案改写需在系统设置中选择 OpenAI 兼容协议（DeepL 仅支持翻译）",
+        ));
+    }
+    let src: String = source_text.trim().chars().take(2000).collect();
+    if src.is_empty() {
+        return Err(AppError::bad_request("请先填写原始主文案后再使用 AI 扩写变体"));
+    }
+    let api_url = settings.translate_api_url.trim();
+    if api_url.is_empty() {
+        return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
+    }
+    validate_webhook_url(api_url)?;
+    validate_webhook_resolved_ips(api_url).await?;
+
+    let n = count.clamp(2, 5);
+    let model = if settings.translate_model.trim().is_empty() {
+        "gpt-4o-mini"
+    } else {
+        settings.translate_model.trim()
+    };
+    let scene_label = if scene == "direct" {
+        "一对一私信沟通"
+    } else {
+        "Telegram 群组广播推广"
+    };
+    let sys_prompt = format!(
+        "你是资深 Telegram 运营文案专家，擅长将一条{scene_label}文案改写为 {n} 套高度自然、措辞和句式明显不同、但核心卖点与原语种完全一致的备选文案，以规避平台重复文本风控。\n\
+        硬性要求：\n\
+        1. 保留原文中的链接、@用户名、价格数字以及 {{{{name}}}} / {{{{group_title}}}} / {{{{keyword}}}} / {{{{date}}}} / {{{{time}}}} 等占位变量不变；\n\
+        2. 每条变体均用不同开场白和句式表达，不要机械替换同义词；\n\
+        3. 仅输出标准 JSON 字符串数组（例如 [\"变体1\", \"变体2\", ...]），不要包含解释或 Markdown 标题。"
+    );
+
+    let payload = json!({
+        "model": model,
+        "temperature": 0.75,
+        "max_tokens": 1200,
+        "messages": [
+            { "role": "system", "content": sys_prompt },
+            { "role": "user", "content": src }
+        ]
+    });
+
+    let client = build_telegram_bot_client(settings)?;
+    let mut req = client.post(api_url).json(&payload);
+    let api_key = settings.translate_api_key.trim();
+    if !api_key.is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+    let resp = tokio::time::timeout(Duration::from_secs(24), req.send())
+        .await
+        .map_err(|_| AppError::bad_request("AI 文案扩写超时 (24s)"))?
+        .map_err(|e| AppError::bad_request(format!("AI 接口请求失败: {}", e.without_url())))?;
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(160).collect();
+        return Err(AppError::bad_request(format!("AI 接口返回 HTTP {code}: {snippet}")));
+    }
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::bad_request(format!("解析 AI 响应失败: {e}")))?;
+    let content = val
+        .get("choices")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|s| s.as_str())
+        .ok_or_else(|| AppError::bad_request("AI 接口未返回有效变体内容"))?;
+    let variants = parse_ai_variants_response(content, n);
+    if variants.is_empty() {
+        return Err(AppError::bad_request("未能从 AI 响应中解析出有效文案变体，请重试"));
+    }
+    Ok(variants)
+}

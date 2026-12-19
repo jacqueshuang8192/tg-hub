@@ -151,6 +151,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ text, count }),
     }),
+  generateAiVariants: (text: string, count = 3, scene: 'broadcast' | 'direct' = 'broadcast') =>
+    request<{ variants: string[]; count: number; model: string }>('/api/templates/ai-variants', {
+      method: 'POST',
+      body: JSON.stringify({ text, count, scene }),
+    }),
   testNotification: (payload: {
     notify_webhook_url?: string
     notify_tg_bot_token?: string
@@ -176,6 +181,19 @@ export const api = {
     request<{ translated: string; target_lang: string; provider: string }>('/api/inbox/translate', {
       method: 'POST',
       body: JSON.stringify({ text, target_lang: target_lang || '' }),
+    }),
+  aiDraftInboxReply: (payload: {
+    account_id: string
+    dialog_id: number
+    access_hash?: string | null
+    sender_name?: string
+    rule_id?: string | null
+    custom_prompt?: string
+    recent_messages?: { outgoing: boolean; text: string }[]
+  }) =>
+    request<{ draft: string; model: string }>('/api/inbox/ai-draft', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   getStorageStats: () => request<StorageUsageStats>('/api/system/storage'),
   cleanStorage: (clear_all_media: boolean, clear_uploads = false) =>
@@ -925,6 +943,24 @@ export const api = {
     request<{ saved: number; total: number; funnel?: LeadFunnelStats }>('/api/direct/leads', {
       method: 'POST',
       body: JSON.stringify({ leads, tag }),
+    }),
+  importLeadPool: (payload: {
+    text: string
+    account_id?: string
+    tag?: string
+    note?: string
+    status?: LeadCrmStatus
+  }) =>
+    request<{
+      imported: number
+      direct_ids: number
+      resolved_usernames: number
+      failed_usernames: string[]
+      total: number
+      funnel?: LeadFunnelStats
+    }>('/api/direct/leads/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   updateLeadPoolItem: (
     user_id: number,

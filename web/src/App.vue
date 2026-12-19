@@ -1,9 +1,9 @@
 <script setup lang="ts">
 /**
- * 电报多账号运营控制台根组件。
+ * TG-Hub 电报多账号运营控制台根组件。
  *
- * 负责全局登录态引导、侧边导航栏与 Hash 路由切换、全局键盘快捷键（⌘K / Esc）、
- * 悬浮 Toast 提示，以及挂载主工作区各业务视图与全局弹窗。
+ * 负责全局登录态引导、5 大语义分组可折叠侧栏、磨砂悬浮顶栏、Hash 路由切换、
+ * 全局快捷键（⌘K / Esc）、悬浮 Toast 通知及各业务视图按需懒加载。
  */
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
@@ -56,7 +56,7 @@ import {
 } from './stores/app'
 import DashboardView from './views/DashboardView.vue'
 
-// 除首页外的所有业务视图采用异步按需懒加载，显著减小首屏 JS 体积并加快初次打开速度
+// 除首页外的所有业务视图按需懒加载，缩短首屏解析与渲染耗时
 const AccountsView = defineAsyncComponent(() => import('./views/AccountsView.vue'))
 const AutoReplyView = defineAsyncComponent(() => import('./views/AutoReplyView.vue'))
 const BroadcastView = defineAsyncComponent(() => import('./views/BroadcastView.vue'))
@@ -98,141 +98,147 @@ const mobileDrawerOpen = ref(false)
 const refreshing = ref(false)
 const paletteOpen = ref(false)
 
+/** 重组为 5 个清晰业务域，避免长列表视觉拥挤。 */
 const allNavGroups: NavGroup[] = [
   {
-    title: '工作台',
+    title: '总览',
     items: [
       {
         key: 'dashboard',
-        label: '首页概览',
-        subtitle: '全局运行态、7/14/30 天深度运营报表与智能死群诊断',
+        label: '运营驾驶舱',
+        subtitle: '全局运行态、转化漏斗、代理池健康度与 7/14/30 日深度报表',
         icon: Home,
         roles: ['admin', 'operator', 'support'],
       },
     ],
   },
   {
-    title: '账号与养号',
+    title: '账号资产',
     items: [
       {
         key: 'accounts',
         label: '账号管理',
-        subtitle: '协议号 / ZIP 导入、多标签分组、主号登录、双向检测、批量代理与归档',
+        subtitle: '协议号 / tdata / 扫码登录、标签分组、代理池与批量安全加固',
         icon: Users,
         roles: ['admin', 'operator'],
       },
       {
         key: 'profile',
-        label: '批量修改',
-        subtitle: '统一更新姓名、简介、头像与随机用户名查重',
+        label: '批量改资料',
+        subtitle: '统一或轮询素材池更新姓名、简介、头像与随机用户名查重',
         icon: UserCog,
         roles: ['admin', 'operator'],
       },
       {
         key: 'warmup',
         label: '自动养号',
-        subtitle: '模拟人类浏览公开频道、标记已读、随机 Emoji 互动与每日定时保活',
+        subtitle: '浏览频道、概率点赞、池内账号互聊（P2P）与每日定时保活',
         icon: Flame,
         roles: ['admin', 'operator'],
       },
     ],
   },
   {
-    title: '客服与消息',
+    title: '私域客服',
     items: [
       {
         key: 'history',
-        label: '收件箱 / 消息',
-        subtitle: '单号完整对话与全号聚合收件箱，自动提取 777000 验证码并支持在线回复',
+        label: '聚合收件箱',
+        subtitle: '跨账号实时聚合未读、777000 验证码提取、多语翻译与 AI 拟稿回复',
         icon: Inbox,
         roles: ['admin', 'operator', 'support'],
       },
       {
         key: 'auto_reply',
-        label: '自动回复',
-        subtitle: '多账号私聊关键词/正则/兜底自动回复、单用户冷却与高意向告警',
+        label: 'AI 自动回复',
+        subtitle: '大模型上下文拟人回复、静态兜底话术、值守时段与高意向告警',
         icon: Bot,
         roles: ['admin', 'operator', 'support'],
       },
+    ],
+  },
+  {
+    title: '增长触达',
+    items: [
       {
         key: 'join',
         label: '批量加群',
-        subtitle: '公开链接、私有邀请、共享文件夹与主号群组同步',
+        subtitle: '链接批量预检验活、公开/私有/文件夹加群、定时渐进加群与自动静音归档',
         icon: UserPlus,
         roles: ['admin', 'operator'],
       },
       {
         key: 'broadcast',
         label: '批量群发',
-        subtitle: '多轮群发、模板随机化、限流协同与失败自动退群',
+        subtitle: '多轮群发、AI 多变体改写、覆盖式发新删旧与失败自动退群',
         icon: Send,
         roles: ['admin', 'operator'],
       },
       {
         key: 'leave',
         label: '批量退群',
-        subtitle: '按间隔批量退出已加入群组或频道，自动保护群主',
+        subtitle: '按随机间隔批量退出无用群组或频道，内置群主保护防误删',
         icon: UserMinus,
         roles: ['admin', 'operator'],
       },
       {
         key: 'leads',
-        label: '线索采集',
-        subtitle: '采集可见群成员或近期活跃发言者，过滤导出并一键带入指定名单私发',
+        label: '线索 CRM',
+        subtitle: '多群活跃成员采集、外部名单导入建档、转化漏斗与一键带入私发',
         icon: Crosshair,
         roles: ['admin', 'operator'],
       },
       {
         key: 'direct_list',
         label: '名单私发',
-        subtitle: '粘贴 @用户名或用户 ID 名单批量私发，支持多发送号轮询与永久防重',
+        subtitle: '指定 @用户名或 ID 名单批量私发，支持多号轮询与永久防重',
         icon: ListChecks,
         roles: ['admin', 'operator'],
       },
       {
         key: 'direct_batch',
         label: '批量单发',
-        subtitle: '流式读取可见成员并逐条私发，支持读写分离',
+        subtitle: '流式读取群可见成员并逐条私发，支持读写账号分离',
         icon: MessageSquare,
         roles: ['admin', 'operator'],
       },
       {
         key: 'direct_watch',
         label: '检测私发',
-        subtitle: '采集发言者并持续监控新消息，跨任务永久防重',
+        subtitle: '持续监听群聊活跃发言者并自动入池或私信触达，跨任务去重',
         icon: Radio,
         roles: ['admin', 'operator'],
       },
       {
         key: 'direct_keyword',
-        label: '关键词检测',
-        subtitle: '实时监听新消息关键词并入队触发私信',
+        label: '关键词监听',
+        subtitle: '按关键词/正则捕获高意向群发言者，支持纯入池不骚扰模式',
         icon: Activity,
         roles: ['admin', 'operator'],
       },
     ],
   },
   {
-    title: '运维与系统',
+    title: '系统运维',
     items: [
       {
         key: 'tasks',
-        label: '任务恢复',
-        subtitle: '持久化进度管理、断点续跑与结果未知项保护',
+        label: '定时与恢复',
+        subtitle: '定时计划管理、在线编辑与试跑、任务断点续跑与仅重跑失败项',
         icon: History,
         roles: ['admin', 'operator'],
       },
       {
         key: 'logs',
-        label: '任务记录',
-        subtitle: '操作流水查询、审计操作人追踪、多维筛选与 CSV / JSON 导出',
+        label: '审计日志',
+        subtitle: '全操作审计流水、操作人追踪、多维筛选与 CSV / JSON 导出',
         icon: FileText,
         roles: ['admin', 'operator'],
       },
       {
         key: 'settings',
-        label: '软件设置',
-        subtitle: '全局代理测速、MySQL 数据库、RBAC 子账号权限与备份恢复',
+        label: '系统设置',
+        subtitle: 'AI 大模型与翻译引擎、全局代理、MySQL 迁移、定时备份与 RBAC 团队',
         icon: Settings,
         roles: ['admin', 'operator', 'support'],
       },
@@ -251,7 +257,7 @@ const navGroups = computed<NavGroup[]>(() =>
 
 const flatNav = computed(() => navGroups.value.flatMap((g) => g.items))
 const validTabs = computed(() => new Set(flatNav.value.map((i) => i.key)))
-// 切换低权限子账号登录后，若 URL Hash 残留原高权限页面，立即矫正回首页防止越权视图停留
+
 watch(validTabs, (tabs) => {
   if (!tabs.has(activeTab.value)) {
     activeTab.value = 'dashboard'
@@ -260,7 +266,11 @@ watch(validTabs, (tabs) => {
     }
   }
 })
+
 const currentNav = computed(() => flatNav.value.find((i) => i.key === activeTab.value) || flatNav.value[0])
+const currentGroupTitle = computed(
+  () => navGroups.value.find((g) => g.items.some((i) => i.key === activeTab.value))?.title || '工作台',
+)
 const runningCount = computed(
   () => store.tasks.filter((t) => ['执行中', '正在停止'].includes(t.status)).length,
 )
@@ -321,7 +331,7 @@ async function handleRefresh() {
   refreshing.value = true
   try {
     await refreshAll()
-    toast('已同步最新状态', 'info')
+    toast('已同步最新运行态', 'info')
   } catch (e: any) {
     toast(e.message || '刷新失败', 'error')
   } finally {
@@ -332,7 +342,7 @@ async function handleRefresh() {
 async function stopAll() {
   const ok = await askConfirm({
     title: '停止全部运行中任务',
-    message: `确定向当前 ${runningCount.value} 个运行中的任务发送停止信号？系统将等待当前进行中的请求结束并保存断点。`,
+    message: `确定向当前 ${runningCount.value} 个运行中的任务发送停止信号？系统将等待当前请求结束并安全保存断点。`,
     confirmText: '确认全部停止',
     danger: true,
   })
@@ -345,7 +355,6 @@ async function stopAll() {
   }
 }
 
-/** 全局键盘监听：支持 ⌘K / Ctrl+K 打开命令面板，Esc 逐层关闭悬浮弹窗。 */
 function onGlobalKeydown(e: KeyboardEvent) {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
     if (!store.authenticated) return
@@ -384,16 +393,16 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <!-- Global Floating Toasts -->
+  <!-- 悬浮通知堆栈 -->
   <div class="pointer-events-none fixed right-4 top-4 z-[80] flex max-w-sm flex-col gap-2">
     <div
       v-for="t in store.toasts"
       :key="t.id"
-      class="pointer-events-auto flex items-center gap-2 rounded-[6px] px-3.5 py-2.5 text-[12.5px] font-medium shadow-[var(--shadow-float)]"
+      class="pointer-events-auto flex items-center gap-2.5 rounded-[12px] border px-4 py-2.5 text-[12.5px] font-medium shadow-[var(--shadow-float)] backdrop-blur-md"
       :class="{
-        'bg-[#0a6b48] text-white': t.type === 'success',
-        'bg-[#cf2a37] text-white': t.type === 'error',
-        'bg-[var(--ink-field)] text-[var(--ink-field-text)]': t.type === 'info',
+        'border-emerald-400/30 bg-[#0c6b58]/95 text-white': t.type === 'success',
+        'border-rose-400/30 bg-[#b82331]/95 text-white': t.type === 'error',
+        'border-white/10 bg-[var(--ink-field)]/95 text-[var(--ink-field-text)]': t.type === 'info',
       }"
     >
       <CheckCircle2 v-if="t.type === 'success'" class="h-4 w-4 shrink-0" />
@@ -402,49 +411,73 @@ onBeforeUnmount(() => {
     </div>
   </div>
 
-  <!-- Loading State -->
-  <div v-if="!store.authChecked" class="flex min-h-dvh items-center justify-center bg-[var(--bg)] p-2">
-    <div class="card flex items-center gap-3 px-6 py-4 text-sm font-medium text-[var(--ink)]">
-      <span class="h-2 w-2 rounded-[2px] bg-[var(--accent)]"></span>
-      正在连接服务端…
+  <!-- 启动鉴权探测态 -->
+  <div v-if="!store.authChecked" class="flex min-h-dvh items-center justify-center p-4">
+    <div class="bezel-outer">
+      <div class="bezel-inner flex items-center gap-3 px-6 py-4 text-sm font-medium text-[var(--ink)]">
+        <span class="h-2.5 w-2.5 animate-pulse rounded-full bg-[var(--accent)]"></span>
+        正在连接 TG-Hub 服务端…
+      </div>
     </div>
   </div>
 
-  <!-- 管理员双栏看板登录屏 -->
+  <!-- 管理员与团队登录屏 -->
   <LoginBoard v-else-if="!store.authenticated" />
 
-  <!-- Main Packed Board Workspace (8px gutters, flat filled tiles, zero hairlines/shadows) -->
-  <div v-else class="flex min-h-dvh gap-2 bg-[var(--bg)] p-2">
-    <!-- Mobile Drawer Backdrop -->
+  <!-- 主工作台壳体 -->
+  <div v-else class="flex min-h-dvh gap-3 p-2.5 sm:p-3">
+    <!-- 移动端抽屉遮罩 -->
     <div
       v-if="mobileDrawerOpen"
-      class="fixed inset-0 z-40 bg-black/50 lg:hidden"
+      class="fixed inset-0 z-40 bg-black/50 backdrop-blur-xs lg:hidden"
       @click="mobileDrawerOpen = false"
     ></div>
 
-    <!-- Flat Board Navigation Rail -->
+    <!-- 精工可折叠侧边导航轨 -->
     <aside
-      class="fixed inset-y-2 left-2 z-40 flex h-[calc(100dvh-16px)] shrink-0 flex-col overflow-hidden rounded-[6px] bg-[var(--surface)] transition-[width,transform] duration-200 ease-out lg:sticky lg:top-2 lg:translate-x-0"
+      class="fixed inset-y-2.5 left-2.5 z-40 flex h-[calc(100dvh-20px)] shrink-0 flex-col overflow-hidden rounded-[16px] border border-[var(--line-subtle)] bg-[var(--surface)] shadow-[var(--shadow-card)] transition-[width,transform] duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] lg:sticky lg:top-3 lg:h-[calc(100dvh-24px)] lg:translate-x-0"
       :class="[
-        railCollapsed ? 'lg:w-[64px]' : 'lg:w-[228px]',
-        mobileDrawerOpen ? 'w-[244px] translate-x-0 shadow-[var(--shadow-float)] lg:shadow-none' : '-translate-x-[calc(100%+16px)] lg:translate-x-0',
+        railCollapsed ? 'lg:w-[70px]' : 'lg:w-[238px]',
+        mobileDrawerOpen
+          ? 'w-[252px] translate-x-0 shadow-[var(--shadow-float)] lg:shadow-[var(--shadow-card)]'
+          : '-translate-x-[calc(100%+20px)] lg:translate-x-0',
       ]"
     >
-      <!-- Brand Header inside Rail -->
+      <!-- 品牌标识区 -->
       <div
-        class="flex h-14 shrink-0 items-center px-3"
+        class="flex h-15 shrink-0 items-center border-b border-[var(--line-subtle)] px-3.5"
         :class="railCollapsed ? 'lg:justify-center' : 'justify-between'"
       >
-        <div v-if="!railCollapsed" class="flex min-w-0 items-center gap-2.5">
-          <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
-            <Send class="h-3.5 w-3.5" />
-          </div>
-          <span class="truncate text-[14.5px] font-bold tracking-[-0.02em] text-[var(--ink)]">
-            电报控制台
-          </span>
-        </div>
         <button
-          class="hidden h-8 w-8 items-center justify-center rounded-[6px] text-[var(--muted)] transition hover:bg-[var(--surface-alt)] hover:text-[var(--ink)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] lg:inline-flex"
+          v-if="!railCollapsed"
+          type="button"
+          class="flex min-w-0 cursor-pointer items-center gap-2.5 text-left"
+          @click="selectTab('dashboard')"
+        >
+          <div
+            class="flex h-8.5 w-8.5 shrink-0 items-center justify-center rounded-[10px] bg-[var(--ink-field)] text-[var(--ink-field-text)] ring-1 ring-black/10 dark:ring-white/15"
+          >
+            <svg viewBox="0 0 24 24" class="h-4.5 w-4.5" fill="none">
+              <path
+                d="M4.5 12.1L19.4 6.2c.65-.26 1.3.36 1.04 1.02l-4.35 12.6c-.2.64-1.02.83-1.5.36l-3.8-3.15-2.35 2.25c-.36.35-.98.1-.98-.42v-3.5l8.7-6.5-9.75 5.2-1.91-.95c-.55-.28-.45-1.1.1-.01z"
+                fill="currentColor"
+              />
+              <circle cx="19.5" cy="5.5" r="2.2" fill="var(--accent)" />
+            </svg>
+          </div>
+          <div class="min-w-0">
+            <div class="truncate text-[14.5px] font-bold leading-tight tracking-[-0.025em] text-[var(--ink)]">
+              TG-Hub
+            </div>
+            <div class="truncate text-[10.5px] text-[var(--muted)]">
+              v{{ store.dashboard?.version || '0.5.0' }} · 运营控制台
+            </div>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          class="hidden h-9 w-9 items-center justify-center rounded-[9px] text-[var(--muted)] transition hover:bg-[var(--surface-alt)] hover:text-[var(--ink)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] lg:inline-flex"
           :aria-expanded="!railCollapsed"
           :aria-label="railCollapsed ? '展开侧边栏' : '收起侧边栏'"
           :title="railCollapsed ? '展开侧边栏' : '收起侧边栏'"
@@ -454,7 +487,8 @@ onBeforeUnmount(() => {
           <PanelLeftClose v-else class="h-4 w-4" />
         </button>
         <button
-          class="inline-flex h-8 w-8 items-center justify-center rounded-[6px] text-[var(--muted)] hover:bg-[var(--surface-alt)] lg:hidden"
+          type="button"
+          class="inline-flex h-9 w-9 items-center justify-center rounded-[9px] text-[var(--muted)] hover:bg-[var(--surface-alt)] lg:hidden"
           aria-label="关闭导航"
           @click="mobileDrawerOpen = false"
         >
@@ -462,83 +496,96 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <!-- Grouped Navigation -->
-      <nav class="flex-1 overflow-y-auto px-2 pb-2 pt-1" aria-label="主导航">
-        <div v-for="(group, gi) in navGroups" :key="group.title" :class="gi > 0 ? 'mt-2.5' : ''">
+      <!-- 5 大语义分组导航 -->
+      <nav class="flex-1 overflow-y-auto px-2.5 py-2.5" aria-label="主导航">
+        <div v-for="(group, gi) in navGroups" :key="group.title" :class="gi > 0 ? 'mt-3.5' : ''">
           <div
             v-if="!railCollapsed"
-            class="mb-1 px-2.5 text-[11px] font-medium text-[var(--muted)]"
+            class="mb-1.5 px-2.5 text-[10.5px] font-semibold tracking-[0.06em] text-[var(--muted)]/85"
           >
             {{ group.title }}
           </div>
-          <div v-else-if="gi > 0" class="mx-2 my-1.5 h-[2px] rounded-full bg-[var(--surface-alt)]"></div>
+          <div v-else-if="gi > 0" class="mx-2 my-2 h-px bg-[var(--line-subtle)]"></div>
 
           <div class="space-y-0.5">
             <button
               v-for="item in group.items"
               :key="item.key"
-              class="group relative flex w-full items-center rounded-[6px] text-[12.5px] transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+              type="button"
+              class="group relative flex w-full items-center rounded-[9px] text-[12.5px] transition-all duration-150 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
               :class="[
-                railCollapsed ? 'px-2.5 py-1.5 lg:h-9 lg:justify-center lg:px-0' : 'gap-2.5 px-2.5 py-1.5',
+                railCollapsed ? 'px-2.5 py-2 lg:h-11 lg:justify-center lg:px-0' : 'gap-2.5 px-2.5 py-1.5',
                 activeTab === item.key
-                  ? 'bg-[var(--ink-field)] font-semibold text-[var(--ink-field-text)]'
+                  ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
                   : 'font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-alt)] hover:text-[var(--ink)]',
               ]"
               :title="railCollapsed ? item.label : undefined"
               :aria-current="activeTab === item.key ? 'page' : undefined"
               @click="selectTab(item.key)"
             >
+              <!-- 左侧高亮指示条 -->
+              <span
+                v-if="activeTab === item.key && !railCollapsed"
+                class="absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-full bg-[var(--accent)]"
+              ></span>
               <component
                 :is="item.icon"
-                class="h-[16px] w-[16px] shrink-0"
-                :class="activeTab === item.key ? 'opacity-100' : 'opacity-65 group-hover:opacity-100'"
+                class="h-[16px] w-[16px] shrink-0 transition-transform duration-150 group-hover:scale-105"
+                :class="activeTab === item.key ? 'text-[var(--accent)]' : 'opacity-65 group-hover:opacity-100'"
               />
               <span :class="railCollapsed ? 'lg:sr-only' : 'flex-1 truncate text-left'">
                 {{ item.label }}
               </span>
               <span
                 v-if="item.key === 'tasks' && runningCount > 0 && !railCollapsed"
-                class="tabular-nums rounded-[4px] bg-[var(--accent)] px-1.5 py-0.5 text-[10.5px] font-semibold text-white"
+                class="tabular-nums rounded-full bg-[var(--accent)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--accent-ink)]"
               >
                 {{ runningCount }}
               </span>
               <span
                 v-if="item.key === 'tasks' && runningCount > 0 && railCollapsed"
-                class="hidden h-2 w-2 rounded-[2px] bg-[var(--accent)] lg:absolute lg:right-2 lg:top-2 lg:block"
+                class="hidden h-2 w-2 rounded-full bg-[var(--accent)] lg:absolute lg:right-2.5 lg:top-2.5 lg:block"
               ></span>
             </button>
           </div>
         </div>
       </nav>
 
-      <!-- Always-Visible Flat Status Footer Tile -->
-      <div class="shrink-0 p-2">
+      <!-- 底部在线状态与账户面板 -->
+      <div class="shrink-0 border-t border-[var(--line-subtle)] p-2.5">
         <div
-          class="flex items-center rounded-[6px] bg-[var(--surface-alt)] p-2.5"
+          class="flex items-center rounded-[11px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-2.5"
           :class="railCollapsed ? 'justify-between lg:flex-col lg:gap-2' : 'justify-between gap-2'"
         >
           <div
-            class="flex min-w-0 items-center gap-2"
+            class="flex min-w-0 items-center gap-2.5"
             :title="store.sseConnected ? 'SSE 实时通道已连接' : 'SSE 重连中'"
           >
-            <span
-              class="h-2 w-2 shrink-0 rounded-[2px]"
-              :class="store.sseConnected ? 'bg-[#0e9f6e]' : 'bg-amber-500'"
-            ></span>
+            <span class="relative flex h-2.5 w-2.5 shrink-0">
+              <span
+                v-if="store.sseConnected"
+                class="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-50"
+              ></span>
+              <span
+                class="relative inline-flex h-2.5 w-2.5 rounded-full"
+                :class="store.sseConnected ? 'bg-emerald-500' : 'bg-amber-500'"
+              ></span>
+            </span>
             <div v-if="!railCollapsed" class="min-w-0">
               <div class="flex items-center gap-1.5">
                 <span class="truncate text-xs font-semibold text-[var(--ink)]">{{ store.username }}</span>
-                <span class="rounded-[3px] bg-[var(--surface)] px-1 py-0.5 text-[9.5px] font-medium text-[var(--muted)]">
+                <span class="rounded-full border border-[var(--line-subtle)] bg-[var(--surface)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--muted)]">
                   {{ roleLabel(store.role) }}
                 </span>
               </div>
-              <div class="text-[11px] text-[var(--muted)]">
-                {{ store.sseConnected ? '实时同步中' : '重连中…' }}
+              <div class="text-[10.5px] text-[var(--muted)]">
+                {{ store.sseConnected ? '实时同步在线' : '正在重连…' }}
               </div>
             </div>
           </div>
           <button
-            class="inline-flex h-7 items-center justify-center gap-1 rounded-[4px] px-2 text-xs font-medium text-[var(--muted)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+            type="button"
+            class="inline-flex h-7 items-center justify-center gap-1 rounded-[7px] px-2 text-xs font-medium text-[var(--muted)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
             title="退出登录"
             @click="doLogout"
           >
@@ -549,90 +596,102 @@ onBeforeUnmount(() => {
       </div>
     </aside>
 
-    <!-- Main Right Column (8px vertical board gutter) -->
-    <div class="flex min-w-0 flex-1 flex-col gap-2">
-      <!-- 吸顶顶栏外层叠加实色背景遮罩（覆盖顶部 8px 缝隙，彻底消除滚动时下方卡片从顶栏上方透出） -->
-      <div class="sticky top-0 z-20 -mt-2 bg-[var(--bg)] pt-2">
+    <!-- 右侧主工作列 -->
+    <div class="flex min-w-0 flex-1 flex-col gap-3">
+      <!-- 磨砂悬浮顶栏（sticky + backdrop-blur-xl） -->
+      <div class="sticky top-0 z-20 -mt-2.5 pt-2.5 sm:-mt-3 sm:pt-3">
         <header
-          class="flex h-14 shrink-0 items-center justify-between gap-4 rounded-[6px] bg-[var(--surface)] px-5"
+          class="flex h-15 shrink-0 items-center justify-between gap-4 rounded-[14px] border border-[var(--line-subtle)] bg-[var(--surface-glass)] px-4 shadow-[var(--shadow-card)] backdrop-blur-xl sm:px-5"
         >
-        <div class="flex min-w-0 items-center gap-3">
-          <button
-            class="inline-flex h-8 w-8 items-center justify-center rounded-[6px] bg-[var(--surface-alt)] text-[var(--ink)] transition hover:bg-[var(--surface-hover)] lg:hidden"
-            aria-label="打开导航"
-            @click="mobileDrawerOpen = true"
-          >
-            <Menu class="h-4 w-4" />
-          </button>
-          <div class="flex min-w-0 items-baseline gap-3">
-            <h1 class="truncate text-[16px] font-bold tracking-[-0.02em] text-[var(--ink)]">
-              {{ currentNav.label }}
-            </h1>
-            <p class="hidden truncate text-[12.5px] text-[var(--muted)] md:block">
-              {{ currentNav.subtitle }}
-            </p>
-            <span v-if="runningCount > 0" class="badge badge-blue tabular-nums shrink-0">
-              运行中 {{ runningCount }}
-            </span>
+          <div class="flex min-w-0 items-center gap-3">
+            <button
+              type="button"
+              class="inline-flex h-9 w-9 items-center justify-center rounded-[9px] bg-[var(--surface-alt)] text-[var(--ink)] transition hover:bg-[var(--surface-hover)] lg:hidden"
+              aria-label="打开导航"
+              @click="mobileDrawerOpen = true"
+            >
+              <Menu class="h-4 w-4" />
+            </button>
+            <div class="min-w-0">
+              <div class="flex items-center gap-2">
+                <span class="hidden text-[11px] font-medium text-[var(--muted)] sm:inline">
+                  {{ currentGroupTitle }}
+                </span>
+                <span class="hidden text-[11px] text-[var(--muted)]/50 sm:inline">/</span>
+                <h1 class="truncate text-[15.5px] font-bold tracking-[-0.025em] text-[var(--ink)]">
+                  {{ currentNav.label }}
+                </h1>
+                <span v-if="runningCount > 0" class="badge badge-blue tabular-nums shrink-0">
+                  <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent)]"></span>
+                  运行中 {{ runningCount }}
+                </span>
+              </div>
+              <p class="hidden truncate text-[11.5px] text-[var(--muted)] md:block">
+                {{ currentNav.subtitle }}
+              </p>
+            </div>
           </div>
-        </div>
 
-        <div class="flex shrink-0 items-center gap-1.5">
-          <button
-            class="btn btn-sm hidden items-center gap-2 text-[var(--muted)] sm:inline-flex"
-            title="快速跳转页面或账号（⌘K / Ctrl+K）"
-            @click="paletteOpen = true"
-          >
-            <Search class="h-3.5 w-3.5" />
-            <span class="text-xs">快捷跳转</span>
-            <kbd class="mono rounded bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--muted)]">
-              ⌘K
-            </kbd>
-          </button>
-          <button
-            v-if="runningCount > 0 && store.role !== 'support'"
-            class="btn btn-danger btn-sm"
-            @click="stopAll"
-          >
-            <Square class="h-3 w-3 fill-current" />
-            停止全部
-          </button>
-          <button
-            class="btn btn-sm !px-2.5"
-            :title="store.theme === 'dark' ? '切换到浅色模式' : '切换到暗色模式'"
-            :aria-label="store.theme === 'dark' ? '切换到浅色模式' : '切换到暗色模式'"
-            @click="toggleTheme"
-          >
-            <Sun v-if="store.theme === 'dark'" class="h-3.5 w-3.5 text-amber-400" />
-            <Moon v-else class="h-3.5 w-3.5" />
-          </button>
-          <button class="btn btn-sm" :disabled="refreshing" @click="handleRefresh">
-            <RefreshCw class="h-3.5 w-3.5" :class="refreshing ? 'animate-spin' : ''" />
-            <span class="hidden sm:inline">刷新</span>
-          </button>
-        </div>
+          <div class="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              class="btn btn-sm hidden items-center gap-2.5 !rounded-full !bg-[var(--surface-alt)] text-[var(--muted)] sm:inline-flex"
+              title="快速跳转页面或账号（⌘K / Ctrl+K）"
+              @click="paletteOpen = true"
+            >
+              <Search class="h-3.5 w-3.5" />
+              <span class="text-xs">快速搜索或跳转…</span>
+              <kbd class="mono rounded-full border border-[var(--line-subtle)] bg-[var(--surface)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--muted)]">
+                ⌘K
+              </kbd>
+            </button>
+            <button
+              v-if="runningCount > 0 && store.role !== 'support'"
+              type="button"
+              class="btn btn-danger btn-sm"
+              @click="stopAll"
+            >
+              <Square class="h-3 w-3 fill-current" />
+              停止全部
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm !px-2.5"
+              :title="store.theme === 'dark' ? '切换到浅色工作室' : '切换到碳黑模式'"
+              :aria-label="store.theme === 'dark' ? '切换到浅色模式' : '切换到暗色模式'"
+              @click="toggleTheme"
+            >
+              <Sun v-if="store.theme === 'dark'" class="h-3.5 w-3.5 text-amber-400" />
+              <Moon v-else class="h-3.5 w-3.5" />
+            </button>
+            <button type="button" class="btn btn-sm" :disabled="refreshing" @click="handleRefresh">
+              <RefreshCw class="h-3.5 w-3.5" :class="refreshing ? 'animate-spin' : ''" />
+              <span class="hidden sm:inline">同步</span>
+            </button>
+          </div>
         </header>
       </div>
 
-      <!-- Default Password Security Warning Tile (flat board tile, adaptive dark mode) -->
+      <!-- 默认弱密码安全警示条 -->
       <div
         v-if="store.isDefaultPassword && !store.defaultPasswordBannerDismissed"
-        class="flex flex-wrap items-center justify-between gap-3 rounded-[6px] bg-[#f8eccf] px-4 py-2.5 text-xs text-[#693f04] dark:bg-amber-500/15 dark:text-amber-200"
+        class="flex flex-wrap items-center justify-between gap-3 rounded-[12px] border border-amber-500/25 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-900 dark:text-amber-200"
       >
         <div class="flex items-center gap-2">
-          <AlertTriangle class="h-4 w-4 shrink-0 text-[#a56306] dark:text-amber-400" />
+          <AlertTriangle class="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
           <span>
             当前管理后台仍在使用默认弱密码（如
-            <code class="mono rounded-[4px] bg-black/8 px-1.5 py-0.5 font-semibold dark:bg-amber-400/20">admin123</code>
-            或模板占位密码），公网部署建议立即在线修改。
+            <code class="mono rounded bg-black/8 px-1.5 py-0.5 font-semibold dark:bg-amber-400/20">admin123</code>
+            或模板占位密码），公网部署请立即在线修改。
           </span>
         </div>
         <div class="flex items-center gap-1.5">
-          <button class="btn btn-primary btn-xs" @click="selectTab('settings')">
+          <button type="button" class="btn btn-primary btn-xs" @click="selectTab('settings')">
             立即修改密码
           </button>
           <button
-            class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] transition hover:bg-black/10 dark:hover:bg-white/10"
+            type="button"
+            class="inline-flex h-6 w-6 items-center justify-center rounded-md transition hover:bg-black/10 dark:hover:bg-white/10"
             title="暂时关闭提示"
             @click="store.defaultPasswordBannerDismissed = true"
           >
@@ -641,33 +700,36 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- Main Board Canvas -->
+      <!-- 主内容区（平滑视图切换过渡） -->
       <main class="min-w-0 flex-1">
-        <DashboardView v-if="activeTab === 'dashboard'" @navigate="selectTab" />
-        <AccountsView
-          v-else-if="activeTab === 'accounts'"
-          @open-history="
-            (aid: string) => {
-              store.historyAccountId = aid
-              selectTab('history')
-            }
-          "
-        />
-        <ProfileView v-else-if="activeTab === 'profile'" />
-        <WarmupView v-else-if="activeTab === 'warmup'" />
-        <HistoryView v-else-if="activeTab === 'history'" />
-        <AutoReplyView v-else-if="activeTab === 'auto_reply'" />
-        <JoinGroupsView v-else-if="activeTab === 'join'" />
-        <BroadcastView v-else-if="activeTab === 'broadcast'" />
-        <LeaveGroupsView v-else-if="activeTab === 'leave'" />
-        <LeadScrapeView v-else-if="activeTab === 'leads'" @navigate="selectTab" />
-        <DirectView v-else-if="activeTab === 'direct_list'" mode="list" />
-        <DirectView v-else-if="activeTab === 'direct_batch'" mode="batch" />
-        <DirectView v-else-if="activeTab === 'direct_watch'" mode="watch" />
-        <DirectView v-else-if="activeTab === 'direct_keyword'" mode="keyword" />
-        <TasksRecoveryView v-else-if="activeTab === 'tasks'" />
-        <LogsView v-else-if="activeTab === 'logs'" />
-        <SettingsView v-else-if="activeTab === 'settings'" />
+        <Transition name="view-fade" mode="out-in">
+          <DashboardView v-if="activeTab === 'dashboard'" key="dashboard" @navigate="selectTab" />
+          <AccountsView
+            v-else-if="activeTab === 'accounts'"
+            key="accounts"
+            @open-history="
+              (aid: string) => {
+                store.historyAccountId = aid
+                selectTab('history')
+              }
+            "
+          />
+          <ProfileView v-else-if="activeTab === 'profile'" key="profile" />
+          <WarmupView v-else-if="activeTab === 'warmup'" key="warmup" />
+          <HistoryView v-else-if="activeTab === 'history'" key="history" />
+          <AutoReplyView v-else-if="activeTab === 'auto_reply'" key="auto_reply" />
+          <JoinGroupsView v-else-if="activeTab === 'join'" key="join" />
+          <BroadcastView v-else-if="activeTab === 'broadcast'" key="broadcast" />
+          <LeaveGroupsView v-else-if="activeTab === 'leave'" key="leave" />
+          <LeadScrapeView v-else-if="activeTab === 'leads'" key="leads" @navigate="selectTab" />
+          <DirectView v-else-if="activeTab === 'direct_list'" key="direct_list" mode="list" />
+          <DirectView v-else-if="activeTab === 'direct_batch'" key="direct_batch" mode="batch" />
+          <DirectView v-else-if="activeTab === 'direct_watch'" key="direct_watch" mode="watch" />
+          <DirectView v-else-if="activeTab === 'direct_keyword'" key="direct_keyword" mode="keyword" />
+          <TasksRecoveryView v-else-if="activeTab === 'tasks'" key="tasks" />
+          <LogsView v-else-if="activeTab === 'logs'" key="logs" />
+          <SettingsView v-else-if="activeTab === 'settings'" key="settings" />
+        </Transition>
       </main>
     </div>
 

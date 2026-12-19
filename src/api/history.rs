@@ -1251,3 +1251,127 @@ pub async fn translate_inbox_text(
         "provider": settings.translate_provider,
     })))
 }
+
+#[derive(Debug, Deserialize)]
+pub struct AiDraftHistoryTurn {
+    pub outgoing: bool,
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AiDraftInboxReq {
+    pub account_id: String,
+    pub dialog_id: i64,
+    pub access_hash: Option<String>,
+    #[serde(default)]
+    pub sender_name: String,
+    #[serde(default)]
+    pub rule_id: Option<String>,
+    #[serde(default)]
+    pub custom_prompt: Option<String>,
+    /// 前端已加载的最近若干条对话记录（提供时直接复用，避免重复请求 Telegram MTProto）
+    #[serde(default)]
+    pub recent_messages: Vec<AiDraftHistoryTurn>,
+}
+
+/// 客服收件箱 AI 辅写拟稿接口（开放给 admin / operator / support）：
+/// 读取当前对话最近上下文与可选自动回复知识库 Prompt，生成一条拟人回复草稿供人工审阅后发送。
+pub async fn ai_draft_inbox_reply(
+    State(state): State<AppState>,
+    Json(req): Json<AiDraftInboxReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let settings = state.storage.get_settings()?;
+    if !settings.translate_enabled {
+        return Err(AppError::bad_request(
+            "尚未开启 AI / 翻译引擎，请管理员前往「系统设置」配置 OpenAI 兼容模型接口",
+        ));
+    }
+
+    // 解析业务知识库 Prompt：优先自定义提示词，其次指定自动回复规则的 ai_prompt
+    let mut prompt = req
+        .custom_prompt
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if prompt.is_empty() {
+        if let Some(rid) = req.rule_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(rules) = state.storage.list_auto_reply_rules() {
+                if let Some(r) = rules.into_iter().find(|x| x.id == rid) {
+                    if !r.ai_prompt.trim().is_empty() {
+                        prompt = r.ai_prompt;
+                    } else if !r.reply_text.trim().is_empty() {
+                        prompt = format!("参考标准回复口径：{}", r.reply_text);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut history: Vec<(bool, String)> = req
+        .recent_messages
+        .into_iter()
+        .filter(|m| !m.text.trim().is_empty())
+        .map(|m| (m.outgoing, m.text))
+        .collect();
+    if history.len() > 8 {
+        history = history.split_off(history.len() - 8);
+    }
+
+    // 若前端未传入上下文且指定了有效账号与对话，回退直连 Telegram 拉取最近 8 条消息
+    if history.is_empty() && !req.account_id.trim().is_empty() && req.dialog_id != 0 {
+        if let Ok(Some(acc)) = state.storage.get_account(req.account_id.trim()) {
+            if let Ok(managed) = state.history_pool.get_or_connect(&acc, &settings).await {
+                let ah = parse_access_hash_str(&req.access_hash);
+                if let Ok(pref) = state
+                    .history_pool
+                    .resolve_peer_ref(&acc.id, req.dialog_id, ah)
+                    .await
+                {
+                    let hq = HistoryQuery {
+                        limit: 8,
+                        offset_id: 0,
+                        min_id: 0,
+                        query: None,
+                        date_from: None,
+                        date_to: None,
+                    };
+                    if let Ok(page) = fetch_dialog_messages(&managed.client, pref, &hq).await {
+                        for m in page.messages {
+                            if !m.text.trim().is_empty() {
+                                history.push((m.outgoing, m.text));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let latest_incoming = history
+        .iter()
+        .rev()
+        .find(|(out, _)| !*out)
+        .map(|(_, t)| t.clone())
+        .or_else(|| history.last().map(|(_, t)| t.clone()))
+        .unwrap_or_else(|| "你好，请问有什么可以帮您？".to_string());
+    let sender_name = if req.sender_name.trim().is_empty() {
+        "客户"
+    } else {
+        req.sender_name.trim()
+    };
+
+    let draft = crate::notify::generate_ai_auto_reply(
+        &settings,
+        &prompt,
+        &history,
+        sender_name,
+        &latest_incoming,
+    )
+    .await?;
+
+    Ok(Json(json!({
+        "draft": draft,
+        "model": settings.translate_model,
+    })))
+}

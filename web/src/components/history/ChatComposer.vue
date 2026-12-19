@@ -6,7 +6,7 @@
  * 快捷话术模板插入以及只读对话（如 777000 官方通知或无权限频道）提示。
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { BookText, FileText, ImagePlus, Languages, Paperclip, Send, X } from 'lucide-vue-next'
+import { BookText, FileText, ImagePlus, Languages, Paperclip, Send, Sparkles, X } from 'lucide-vue-next'
 import { api, type ChatMessageItem, type DialogSummary } from '../../api/client'
 import { store, toast } from '../../stores/app'
 
@@ -14,6 +14,7 @@ const props = defineProps<{
   accountId: string
   dialog: DialogSummary
   replyTarget: ChatMessageItem | null
+  recentMessages?: ChatMessageItem[]
 }>()
 
 const emit = defineEmits<{
@@ -33,6 +34,41 @@ const dragOver = ref(false)
 const translateTargetLang = ref('en')
 const translatingDraft = ref(false)
 const translateEnabled = computed(() => Boolean(store.settings?.translate_enabled))
+const aiDraftEnabled = computed(
+  () =>
+    Boolean(store.settings?.translate_enabled) &&
+    store.settings?.translate_provider !== 'deepl',
+)
+const aiDrafting = ref(false)
+const selectedAiRuleId = ref('')
+const aiPromptRules = computed(() =>
+  store.autoReplyRules.filter((r) => Boolean(r.ai_prompt?.trim() || r.reply_text?.trim())),
+)
+
+async function generateAiDraft() {
+  if (aiDrafting.value || !props.accountId) return
+  aiDrafting.value = true
+  try {
+    const recent = (props.recentMessages || [])
+      .filter((m) => Boolean(m.text?.trim()))
+      .slice(-8)
+      .map((m) => ({ outgoing: m.outgoing, text: m.text }))
+    const res = await api.aiDraftInboxReply({
+      account_id: props.accountId,
+      dialog_id: props.dialog.dialog_id,
+      access_hash: props.dialog.access_hash,
+      sender_name: props.dialog.title,
+      rule_id: selectedAiRuleId.value || null,
+      recent_messages: recent,
+    })
+    replyText.value = res.draft
+    toast('AI 已根据最近对话起草回复，请审阅微调后按 Enter 发送', 'success')
+  } catch (e: any) {
+    toast(e.message || 'AI 拟稿失败', 'error')
+  } finally {
+    aiDrafting.value = false
+  }
+}
 
 async function translateDraftText() {
   const raw = replyText.value.trim()
@@ -326,8 +362,35 @@ onBeforeUnmount(() => {
         <BookText class="h-4 w-4" />
       </button>
       <div
+        v-if="aiDraftEnabled"
+        class="flex h-10 shrink-0 items-center overflow-hidden rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]"
+        title="根据当前聊天上下文与知识库规则，让 AI 起草一条人工审阅回复"
+      >
+        <select
+          v-if="aiPromptRules.length > 0"
+          v-model="selectedAiRuleId"
+          class="h-full max-w-[96px] bg-transparent px-1.5 text-[11px] font-medium text-[var(--ink)] outline-none"
+          title="选择套用的自动回复知识库人设"
+        >
+          <option value="">默认人设</option>
+          <option v-for="r in aiPromptRules" :key="r.id" :value="r.id">
+            {{ r.name }}
+          </option>
+        </select>
+        <button
+          type="button"
+          class="inline-flex h-full items-center gap-1 px-2.5 text-[11.5px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)] disabled:opacity-40"
+          :class="aiPromptRules.length > 0 ? 'border-l border-[var(--line-subtle)]' : ''"
+          :disabled="aiDrafting"
+          @click="generateAiDraft"
+        >
+          <Sparkles class="h-3.5 w-3.5" :class="aiDrafting ? 'animate-spin' : ''" />
+          <span class="hidden sm:inline">{{ aiDrafting ? '拟稿中…' : 'AI 拟稿' }}</span>
+        </button>
+      </div>
+      <div
         v-if="translateEnabled"
-        class="flex h-10 shrink-0 items-center overflow-hidden rounded-[6px] border border-[var(--line)] bg-[var(--surface-alt)]"
+        class="flex h-10 shrink-0 items-center overflow-hidden rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]"
         title="将输入框文案一键翻译成目标语言"
       >
         <select

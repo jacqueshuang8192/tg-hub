@@ -3,7 +3,7 @@
  * 任务恢复与定时计划视图：管理断点续跑、克隆、仅重跑失败项、一键清理已结束任务以及定时调度（含立即试跑）。
  */
 import { computed, ref } from 'vue'
-import { CalendarClock, Copy, Play, Plus, RotateCcw, Search, Square, Trash2 } from 'lucide-vue-next'
+import { CalendarClock, Copy, Pencil, Play, Plus, RotateCcw, Search, Square, Trash2 } from 'lucide-vue-next'
 import { api, statusBadgeClass, taskKindName, type ScheduledJob, type TaskKind } from '../api/client'
 import { askConfirm, refreshSchedules, store, toast } from '../stores/app'
 
@@ -26,6 +26,88 @@ const newSchedConcurrency = ref(3)
 const newSchedTags = ref<Set<string>>(new Set())
 const newSchedProxyAutoReplace = ref(true)
 const savingSched = ref(false)
+
+// 在线编辑既有定时计划弹窗状态（保留原 payload 业务参数，支持调整名称、周期、时间、抖动、星期与动态标签）
+const editingSched = ref<ScheduledJob | null>(null)
+const editSchedName = ref('')
+const editSchedKind = ref<'daily' | 'once'>('daily')
+const editSchedDailyTime = ref('08:30')
+const editSchedRunAt = ref('')
+const editSchedJitter = ref(0)
+const editSchedWeekdays = ref<number[]>([])
+const editSchedTags = ref<Set<string>>(new Set())
+const savingEditSched = ref(false)
+
+function openEditSchedule(job: ScheduledJob) {
+  editingSched.value = job
+  editSchedName.value = job.name
+  editSchedKind.value = job.schedule_kind === 'once' ? 'once' : 'daily'
+  editSchedDailyTime.value = job.daily_time || '08:30'
+  editSchedRunAt.value = job.run_at ? job.run_at.replace(' ', 'T').slice(0, 16) : ''
+  editSchedJitter.value = Number(job.payload?.jitter_minutes || 0)
+  editSchedWeekdays.value = Array.isArray(job.payload?.weekdays)
+    ? [...job.payload.weekdays].map(Number).filter((d) => d >= 1 && d <= 7)
+    : []
+  editSchedTags.value = new Set(
+    Array.isArray(job.payload?.account_tags) ? job.payload.account_tags.map(String) : [],
+  )
+}
+
+function toggleEditSchedWeekday(d: number) {
+  const idx = editSchedWeekdays.value.indexOf(d)
+  if (idx >= 0) editSchedWeekdays.value.splice(idx, 1)
+  else editSchedWeekdays.value.push(d)
+  editSchedWeekdays.value.sort((a, b) => a - b)
+}
+
+function toggleEditSchedTag(t: string) {
+  const next = new Set(editSchedTags.value)
+  if (next.has(t)) next.delete(t)
+  else next.add(t)
+  editSchedTags.value = next
+}
+
+function supportsDynamicTags(jobType: ScheduledJob['job_type']) {
+  return ['login_check', 'restriction_check', 'warmup', 'join_groups'].includes(jobType)
+}
+
+async function saveEditedSchedule() {
+  const job = editingSched.value
+  if (!job || savingEditSched.value) return
+  if (!editSchedName.value.trim()) return toast('请填写计划名称', 'error')
+  savingEditSched.value = true
+  try {
+    const jitter =
+      editSchedKind.value === 'daily'
+        ? Math.max(0, Math.min(180, Number(editSchedJitter.value) || 0))
+        : 0
+    const nextPayload: Record<string, any> = {
+      ...(job.payload || {}),
+      jitter_minutes: jitter,
+      weekdays: editSchedKind.value === 'daily' ? [...editSchedWeekdays.value] : [],
+    }
+    if (supportsDynamicTags(job.job_type)) {
+      nextPayload.account_tags = Array.from(editSchedTags.value)
+    }
+    await api.saveSchedule({
+      id: job.id,
+      name: editSchedName.value.trim(),
+      job_type: job.job_type,
+      schedule_kind: editSchedKind.value,
+      daily_time: editSchedKind.value === 'daily' ? editSchedDailyTime.value : '',
+      run_at: editSchedKind.value === 'once' ? editSchedRunAt.value.replace('T', ' ') : '',
+      enabled: job.enabled,
+      payload: nextPayload,
+    })
+    await refreshSchedules()
+    editingSched.value = null
+    toast('定时计划已更新（原执行记录已保留）', 'success')
+  } catch (e: any) {
+    toast(e.message || '保存定时计划失败', 'error')
+  } finally {
+    savingEditSched.value = false
+  }
+}
 
 const WEEKDAY_LABELS: Record<number, string> = { 1: '一', 2: '二', 3: '三', 4: '四', 5: '五', 6: '六', 7: '日' }
 const availableSchedTags = computed(() => {
@@ -263,7 +345,7 @@ async function stopAll() {
 </script>
 
 <template>
-  <div class="space-y-2">
+  <div class="space-y-3.5">
     <!-- Scheduled Jobs Panel (Unattended Automation) -->
     <div class="card overflow-hidden">
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-5 py-3.5">
@@ -333,6 +415,9 @@ async function stopAll() {
                   >
                     <Play class="h-3 w-3" />
                     {{ runningSchedId === j.id ? '触发中…' : '立即执行' }}
+                  </button>
+                  <button class="btn btn-xs" title="在线编辑计划时间、抖动与动态标签" @click="openEditSchedule(j)">
+                    <Pencil class="h-3 w-3" />
                   </button>
                   <button class="btn btn-xs" @click="toggleSchedule(j)">
                     {{ j.enabled ? '暂停' : '启用' }}
@@ -613,6 +698,93 @@ async function stopAll() {
           <button class="btn" @click="showNewSched = false">取消</button>
           <button class="btn btn-primary" :disabled="savingSched" @click="createHealthSchedule">
             {{ savingSched ? '保存中…' : '保存计划' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 在线编辑既有定时计划弹窗 -->
+    <div
+      v-if="editingSched"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="editingSched = null"
+    >
+      <div class="modal-panel w-full max-w-md space-y-3.5 p-6">
+        <div class="flex items-center justify-between gap-2">
+          <h3 class="text-[15.5px] font-semibold text-slate-900">编辑定时计划</h3>
+          <span class="badge badge-blue">{{ jobTypeLabel(editingSched.job_type) }}</span>
+        </div>
+        <p class="text-xs text-slate-500">
+          保留原业务参数（如目标群组、话术文案与链接）及今日已执行记录，可随时微调名称、触发时间、抖动与动态标签。
+        </p>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-slate-600">计划名称</label>
+          <input v-model="editSchedName" class="input" />
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-slate-600">调度方式</label>
+          <select v-model="editSchedKind" class="select">
+            <option value="daily">每日定时循环</option>
+            <option value="once">单次定时执行</option>
+          </select>
+        </div>
+        <div v-if="editSchedKind === 'daily'" class="space-y-2.5">
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-600">每日触发时间</label>
+              <input v-model="editSchedDailyTime" type="time" class="input tabular-nums" />
+            </div>
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-600">随机抖动（±分）</label>
+              <input v-model.number="editSchedJitter" type="number" min="0" max="180" class="input tabular-nums" />
+            </div>
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-600">执行星期（不选=每天）</label>
+            <div class="flex flex-wrap gap-1.5">
+              <button
+                v-for="d in [1, 2, 3, 4, 5, 6, 7]"
+                :key="d"
+                type="button"
+                class="btn btn-xs"
+                :class="editSchedWeekdays.includes(d) ? '!bg-[var(--accent)] !text-white' : ''"
+                @click="toggleEditSchedWeekday(d)"
+              >
+                周{{ WEEKDAY_LABELS[d] }}
+              </button>
+            </div>
+          </div>
+        </div>
+        <div v-else>
+          <label class="mb-1 block text-xs font-medium text-slate-600">单次执行时间</label>
+          <input v-model="editSchedRunAt" type="datetime-local" class="input tabular-nums" />
+        </div>
+        <div
+          v-if="supportsDynamicTags(editingSched.job_type) && availableSchedTags.length > 0"
+          class="space-y-1"
+        >
+          <label class="block text-xs font-medium text-slate-600">
+            动态分组标签（不选=保留原账号范围）
+          </label>
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              v-for="tg in availableSchedTags"
+              :key="tg"
+              type="button"
+              class="btn btn-xs"
+              :class="editSchedTags.has(tg) ? '!bg-[var(--accent)] !text-white' : ''"
+              @click="toggleEditSchedTag(tg)"
+            >
+              #{{ tg }}
+            </button>
+          </div>
+        </div>
+        <div class="flex justify-end gap-2 pt-2">
+          <button class="btn" @click="editingSched = null">取消</button>
+          <button class="btn btn-primary" :disabled="savingEditSched" @click="saveEditedSchedule">
+            {{ savingEditSched ? '保存中…' : '保存修改' }}
           </button>
         </div>
       </div>

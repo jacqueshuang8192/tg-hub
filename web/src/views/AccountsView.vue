@@ -722,7 +722,7 @@ async function runMuteArchive(saveExcl: boolean) {
 </script>
 
 <template>
-  <div class="space-y-2">
+  <div class="space-y-3.5">
     <!-- Action Toolbar -->
     <div class="card space-y-3 p-4">
       <div class="flex flex-wrap items-center justify-between gap-2.5">

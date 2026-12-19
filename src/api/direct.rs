@@ -610,6 +610,313 @@ pub async fn save_lead_pool(
     Ok(Json(json!({ "saved": saved, "total": funnel.total, "funnel": funnel })))
 }
 
+/// 从外部粘贴或 CSV 文本中提取去重后的纯数字 `user_id` 与合法 Telegram 用户名。
+///
+/// 若首行包含标准 CSV 表头（如 `user_id` / `username`），则按对应列精准提取避免把状态/备注列误判为用户名；
+/// 否则按行/空白/逗号智能解析 `@username`、`t.me/xxx`、合法裸用户名及正整数 `user_id`。
+pub(crate) fn parse_external_lead_tokens(raw: &str) -> (Vec<i64>, Vec<String>) {
+    const STOPWORDS: &[&str] = &[
+        "username", "user_id", "userid", "id", "name", "phone", "status", "tag", "note",
+        "source", "source_group", "activity", "premium", "updated_at", "created_at",
+        "new", "contacted", "replied", "converted", "ignored", "member", "active_sender",
+        "inbound_dm", "manual", "import", "inbox", "true", "false", "yes", "no", "online",
+        "offline", "unknown",
+    ];
+    let mut seen_ids = HashSet::new();
+    let mut ids = Vec::new();
+    let mut seen_unames = HashSet::new();
+    let mut usernames = Vec::new();
+
+    let push_token = |raw_tok: &str,
+                      allow_bare_word: bool,
+                      seen_ids: &mut HashSet<i64>,
+                      ids: &mut Vec<i64>,
+                      seen_unames: &mut HashSet<String>,
+                      usernames: &mut Vec<String>| {
+        let mut s = raw_tok
+            .trim()
+            .trim_start_matches('\u{feff}')
+            .trim_matches('"')
+            .trim_matches('\'');
+        if s.is_empty() {
+            return;
+        }
+        if s.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(uid) = s.parse::<i64>() {
+                if uid >= 10_000 && seen_ids.insert(uid) {
+                    ids.push(uid);
+                }
+            }
+            return;
+        }
+        let mut had_explicit_prefix = false;
+        for prefix in ["https://t.me/", "http://t.me/", "t.me/", "@"] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest;
+                had_explicit_prefix = true;
+            }
+        }
+        if !had_explicit_prefix && !allow_bare_word {
+            return;
+        }
+        let clean = s.split(['/', '?', '#']).next().unwrap_or("").trim();
+        let lower = clean.to_ascii_lowercase();
+        if !had_explicit_prefix && STOPWORDS.contains(&lower.as_str()) {
+            return;
+        }
+        if clean.len() >= 4
+            && clean.len() <= 32
+            && clean.as_bytes()[0].is_ascii_alphabetic()
+            && clean.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && seen_unames.insert(lower)
+        {
+            usernames.push(clean.to_string());
+        }
+    };
+
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    if let Some(first) = lines.first() {
+        let delim = if first.contains('\t') { '\t' } else { ',' };
+        if first.contains(delim) {
+            let cols: Vec<String> = first
+                .split(delim)
+                .map(|c| {
+                    c.trim()
+                        .trim_start_matches('\u{feff}')
+                        .trim_matches('"')
+                        .to_ascii_lowercase()
+                })
+                .collect();
+            let id_col = cols.iter().position(|c| c == "user_id" || c == "userid" || c == "id");
+            let uname_col = cols.iter().position(|c| c == "username" || c == "handle" || c == "link");
+            if id_col.is_some() || uname_col.is_some() {
+                for line in lines.iter().skip(1) {
+                    let cells: Vec<&str> = line.split(delim).collect();
+                    if let Some(ci) = id_col {
+                        if let Some(val) = cells.get(ci) {
+                            push_token(val, false, &mut seen_ids, &mut ids, &mut seen_unames, &mut usernames);
+                        }
+                    }
+                    if let Some(cu) = uname_col {
+                        if let Some(val) = cells.get(cu) {
+                            push_token(val, true, &mut seen_ids, &mut ids, &mut seen_unames, &mut usernames);
+                        }
+                    }
+                }
+                return (ids, usernames);
+            }
+        }
+    }
+
+    for token in raw.split(|c: char| matches!(c, '\n' | '\r' | ',' | '，' | ';' | '；' | '\t' | ' ')) {
+        push_token(token, true, &mut seen_ids, &mut ids, &mut seen_unames, &mut usernames);
+    }
+    (ids, usernames)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ImportLeadPoolReq {
+    pub text: String,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+/// 批量导入外部客户名单（支持 `@username`、`t.me/xxx`、纯数字 `user_id` 及 CSV 文本）至 CRM 线索池。
+pub async fn import_lead_pool(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<ImportLeadPoolReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let (direct_ids, usernames) = parse_external_lead_tokens(&req.text);
+    if direct_ids.is_empty() && usernames.is_empty() {
+        return Err(AppError::bad_request(
+            "未识别到有效的 @用户名、t.me 链接或用户 ID，请检查名单格式。",
+        ));
+    }
+    if usernames.len() > 50 {
+        return Err(AppError::bad_request(
+            "单次在线解析 @用户名上限为 50 个（纯数字 ID 不限），请分批导入以免触发限频。",
+        ));
+    }
+    if direct_ids.len() > 5000 {
+        return Err(AppError::bad_request("单次最多导入 5000 条数字 ID 线索。"));
+    }
+
+    let status = match req.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => normalize_lead_status(s)?,
+        None => "new",
+    };
+    let tag_clean: String = req.tag.trim().chars().take(40).collect();
+    let note_clean: String = req.note.trim().chars().take(400).collect();
+    let now = now_str();
+
+    let mut entries: Vec<LeadPoolEntry> = Vec::new();
+    let mut seen_uid: HashSet<i64> = HashSet::new();
+
+    for uid in &direct_ids {
+        if seen_uid.insert(*uid) {
+            entries.push(LeadPoolEntry {
+                user_id: *uid,
+                username: String::new(),
+                name: format!("用户 {uid}"),
+                phone: String::new(),
+                source_group: "外部名单导入".into(),
+                source: "import".into(),
+                last_seen_label: "未知".into(),
+                is_premium: false,
+                tag: tag_clean.clone(),
+                status: status.to_string(),
+                note: note_clean.clone(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            });
+        }
+    }
+
+    let mut resolved_usernames = 0usize;
+    let mut failed_usernames: Vec<String> = Vec::new();
+
+    if !usernames.is_empty() {
+        let probe_acc = if let Some(aid) = req.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            state
+                .storage
+                .get_account(aid)?
+                .ok_or_else(|| AppError::not_found("指定的解析账号不存在"))?
+        } else {
+            state
+                .storage
+                .list_accounts()?
+                .into_iter()
+                .find(|a| a.status != "登录失效")
+                .ok_or_else(|| {
+                    AppError::bad_request("解析 @用户名需要至少一个健康账号，请先导入可用账号。")
+                })?
+        };
+        if probe_acc.status == "登录失效" {
+            return Err(AppError::bad_request("所选解析账号已登录失效，请换一个健康账号。"));
+        }
+        let settings = state.storage.get_settings()?;
+        let lease = state
+            .history_pool
+            .acquire_task_session(&probe_acc, &settings)
+            .await?;
+        let client = lease.client();
+
+        for (idx, uname) in usernames.iter().enumerate() {
+            if idx > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            }
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(12),
+                client.resolve_username(uname),
+            )
+            .await
+            {
+                Ok(Ok(Some(grammers_client::peer::Peer::User(u)))) => {
+                    if let Some(uid) = u.id().bare_id() {
+                        if seen_uid.insert(uid) {
+                            let full_name = u.full_name();
+                            let display = if full_name.trim().is_empty() {
+                                format!("@{uname}")
+                            } else {
+                                full_name
+                            };
+                            let actual_uname = u
+                                .username()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| uname.clone());
+                            let phone = u.phone().unwrap_or_default().to_string();
+                            let (is_premium, last_seen_label) = match &u.raw {
+                                grammers_tl_types::enums::User::User(raw_u) => {
+                                    let lbl = match &raw_u.status {
+                                        Some(grammers_tl_types::enums::UserStatus::Online(_)) => "在线",
+                                        Some(grammers_tl_types::enums::UserStatus::Recently(_)) => "近期活跃",
+                                        Some(grammers_tl_types::enums::UserStatus::LastWeek(_)) => "一周内",
+                                        Some(grammers_tl_types::enums::UserStatus::LastMonth(_)) => "一月内",
+                                        Some(grammers_tl_types::enums::UserStatus::Offline(_)) => "离线",
+                                        _ => "未知",
+                                    };
+                                    (raw_u.premium, lbl.to_string())
+                                }
+                                _ => (false, "未知".to_string()),
+                            };
+                            entries.push(LeadPoolEntry {
+                                user_id: uid,
+                                username: actual_uname,
+                                name: display,
+                                phone,
+                                source_group: "外部名单导入".into(),
+                                source: "import".into(),
+                                last_seen_label,
+                                is_premium,
+                                tag: tag_clean.clone(),
+                                status: status.to_string(),
+                                note: note_clean.clone(),
+                                created_at: now.clone(),
+                                updated_at: now.clone(),
+                            });
+                            resolved_usernames += 1;
+                        }
+                    } else {
+                        failed_usernames.push(format!("@{uname}（无效用户 ID）"));
+                    }
+                }
+                Ok(Ok(Some(_))) => {
+                    failed_usernames.push(format!("@{uname}（目标为群组/频道而非个人用户）"));
+                }
+                Ok(Ok(None)) => {
+                    failed_usernames.push(format!("@{uname}（用户不存在）"));
+                }
+                Ok(Err(e)) => {
+                    failed_usernames.push(format!(
+                        "@{uname}（{}）",
+                        crate::error::safe_invocation_error(&e)
+                    ));
+                }
+                Err(_) => {
+                    failed_usernames.push(format!("@{uname}（解析超时）"));
+                }
+            }
+        }
+    }
+
+    let imported = if entries.is_empty() {
+        0
+    } else {
+        let storage = state.storage.clone();
+        tokio::task::spawn_blocking(move || storage.upsert_leads(&entries))
+            .await
+            .map_err(|e| AppError::internal(format!("导入外部线索线程异常: {e}")))??
+    };
+    let funnel = state.storage.lead_funnel_stats()?;
+    state.tasks.append_audit_log(
+        "-",
+        "导入外部线索名单",
+        "成功",
+        &format!(
+            "入池 {imported} 条（直接 ID {}，解析 @用户名 {}，失败 {}）",
+            direct_ids.len(),
+            resolved_usernames,
+            failed_usernames.len()
+        ),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "imported": imported,
+        "direct_ids": direct_ids.len(),
+        "resolved_usernames": resolved_usernames,
+        "failed_usernames": failed_usernames,
+        "total": funnel.total,
+        "funnel": funnel,
+    })))
+}
+
 pub(crate) fn normalize_lead_status(raw: &str) -> AppResult<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "new" => Ok("new"),

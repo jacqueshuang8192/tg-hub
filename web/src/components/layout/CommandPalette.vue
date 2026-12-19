@@ -141,61 +141,71 @@ function onKeydown(e: KeyboardEvent) {
 <template>
   <div
     v-if="open"
-    class="fixed inset-0 z-[75] flex items-start justify-center bg-black/45 p-4 pt-[12vh]"
+    class="modal-backdrop !items-start !pt-[11vh]"
+    role="dialog"
+    aria-modal="true"
     @click.self="emit('close')"
   >
-    <div class="card w-full max-w-lg overflow-hidden shadow-[var(--shadow-float)]">
-      <div class="flex items-center gap-2.5 border-b border-[var(--line-subtle)] px-4 py-3">
-        <Search class="h-4 w-4 shrink-0 text-[var(--muted)]" />
-        <input
-          ref="inputRef"
-          v-model="query"
-          class="w-full bg-transparent text-sm text-[var(--ink)] outline-none placeholder:text-[var(--muted)]"
-          placeholder="搜索页面名称、手机号、#分组标签或快捷操作…"
-          @input="activeIdx = 0"
-          @keydown="onKeydown"
-        />
-        <kbd class="mono shrink-0 rounded bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
-          ESC
-        </kbd>
-      </div>
-      <div class="max-h-80 overflow-y-auto p-1.5">
-        <div v-if="items.length === 0" class="py-8 text-center text-xs text-[var(--muted)]">
-          没有匹配的页面或账号
+    <div class="bezel-outer w-full max-w-xl shadow-[var(--shadow-float)]">
+      <div class="bezel-inner overflow-hidden">
+        <div class="flex items-center gap-3 border-b border-[var(--line-subtle)] px-4 py-3.5">
+          <Search class="h-4.5 w-4.5 shrink-0 text-[var(--accent)]" />
+          <input
+            ref="inputRef"
+            v-model="query"
+            class="w-full bg-transparent text-[14px] text-[var(--ink)] outline-none placeholder:text-[var(--muted)]"
+            placeholder="搜索功能页面、账号手机号、#分组标签或快捷指令…"
+            @input="activeIdx = 0"
+            @keydown="onKeydown"
+          />
+          <kbd class="mono shrink-0 rounded-full border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-2 py-0.5 text-[10px] font-semibold text-[var(--muted)]">
+            ESC
+          </kbd>
         </div>
-        <button
-          v-for="(item, idx) in items"
-          :key="item.id"
-          type="button"
-          class="flex w-full items-center justify-between gap-3 rounded-[6px] px-3 py-2 text-left transition-colors"
-          :class="
-            idx === activeIdx
-              ? 'bg-[var(--ink-field)] text-[var(--ink-field-text)]'
-              : 'text-[var(--ink)] hover:bg-[var(--surface-alt)]'
-          "
-          @mouseenter="activeIdx = idx"
-          @click="runEntry(item)"
-        >
-          <div class="min-w-0 flex-1">
-            <div class="truncate text-[13px] font-medium">{{ item.title }}</div>
-            <div
-              class="truncate text-[11px]"
-              :class="idx === activeIdx ? 'opacity-75' : 'text-[var(--muted)]'"
-            >
-              {{ item.desc }}
-            </div>
+        <div class="max-h-88 overflow-y-auto p-2">
+          <div v-if="items.length === 0" class="py-10 text-center text-xs text-[var(--muted)]">
+            没有匹配的页面、账号或操作
           </div>
-          <span
-            class="shrink-0 rounded px-1.5 py-0.5 text-[10.5px]"
+          <button
+            v-for="(item, idx) in items"
+            :key="item.id"
+            type="button"
+            class="flex w-full items-center justify-between gap-3 rounded-[10px] px-3.5 py-2.5 text-left transition-all duration-150"
             :class="
               idx === activeIdx
-                ? 'bg-white/15 text-current'
-                : 'bg-[var(--surface-alt)] text-[var(--muted)]'
+                ? 'bg-[var(--accent-soft)] text-[var(--ink)] ring-1 ring-[var(--accent-ring)]'
+                : 'text-[var(--ink)] hover:bg-[var(--surface-alt)]'
             "
+            @mouseenter="activeIdx = idx"
+            @click="runEntry(item)"
           >
-            {{ item.group }}
-          </span>
-        </button>
+            <div class="min-w-0 flex-1">
+              <div
+                class="truncate text-[13px] font-semibold"
+                :class="idx === activeIdx ? 'text-[var(--accent)]' : 'text-[var(--ink)]'"
+              >
+                {{ item.title }}
+              </div>
+              <div class="truncate text-[11.5px] text-[var(--muted)]">
+                {{ item.desc }}
+              </div>
+            </div>
+            <span
+              class="shrink-0 rounded-full border px-2 py-0.5 text-[10.5px] font-medium"
+              :class="
+                idx === activeIdx
+                  ? 'border-[var(--accent-ring)] bg-[var(--surface)] text-[var(--accent)]'
+                  : 'border-[var(--line-subtle)] bg-[var(--surface-alt)] text-[var(--muted)]'
+              "
+            >
+              {{ item.group }}
+            </span>
+          </button>
+        </div>
+        <div class="flex items-center justify-between border-t border-[var(--line-subtle)] bg-[var(--surface-alt)] px-4 py-2 text-[11px] text-[var(--muted)]">
+          <span>↑ ↓ 切换条目 · Enter 确认执行</span>
+          <span class="mono">TG-Hub Command</span>
+        </div>
       </div>
     </div>
   </div>

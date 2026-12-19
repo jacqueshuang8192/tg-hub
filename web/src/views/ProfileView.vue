@@ -218,7 +218,7 @@ const profileTasks = computed(() =>
 </script>
 
 <template>
-  <div class="grid grid-cols-1 gap-2 xl:grid-cols-12">
+  <div class="grid grid-cols-1 gap-3.5 xl:grid-cols-12">
     <!-- Left: Account Selector -->
     <div class="card flex flex-col p-5 xl:col-span-5">
       <div class="flex items-center justify-between gap-2">

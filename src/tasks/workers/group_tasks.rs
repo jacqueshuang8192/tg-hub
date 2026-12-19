@@ -46,7 +46,13 @@ pub(super) async fn run_join_groups(
         .clamp(1, 5)
         .min(cfg.account_ids.len().max(1));
     let task_lock = Arc::new(StdMutex::new(task.clone()));
-    let seq_counter = Arc::new(AtomicI64::new(0));
+    let initial_seq = mgr
+        .storage
+        .list_task_items(&task.id)
+        .ok()
+        .and_then(|v| v.iter().map(|i| i.seq).max())
+        .unwrap_or(skip_keys.len() as i64);
+    let seq_counter = Arc::new(AtomicI64::new(initial_seq));
     let cfg_arc = Arc::new(cfg.clone());
     let skip_arc = Arc::new(skip_keys.clone());
     let sem = Arc::new(Semaphore::new(concurrency));
@@ -655,7 +661,12 @@ pub(super) async fn run_mute_archive(mgr: &TaskManager, task: &mut TaskRecord, c
         return;
     };
     let label = acc.display_label();
-    let mut seq = 0i64;
+    let mut seq = mgr
+        .storage
+        .list_task_items(&task.id)
+        .ok()
+        .and_then(|v| v.iter().map(|i| i.seq).max())
+        .unwrap_or(0);
 
     let res = mute_and_archive_account(
         &acc,

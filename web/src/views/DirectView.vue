@@ -14,6 +14,7 @@ import {
   Search,
   Send,
   ShieldCheck,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-vue-next'
@@ -133,6 +134,24 @@ const simulateTyping = ref<boolean>(
 )
 // 防连点提交锁，避免连续点击创建重复私信/监听任务
 const submitting = ref(false)
+const aiGeneratingVariants = ref(false)
+
+async function generateAiAltVariants() {
+  if (aiGeneratingVariants.value) return
+  if (!text.value.trim()) return toast('请先填写私信主文案，再点击 AI 扩写变体', 'error')
+  aiGeneratingVariants.value = true
+  try {
+    const res = await api.generateAiVariants(text.value, 3, 'direct')
+    const existing = altTextsRaw.value.trim()
+    const appended = res.variants.join('\n---\n')
+    altTextsRaw.value = existing ? `${existing}\n---\n${appended}` : appended
+    toast(`AI 已生成 ${res.count} 套私信防重变体并填入轮播池`, 'success')
+  } catch (e: any) {
+    toast(e.message || 'AI 扩写失败', 'error')
+  } finally {
+    aiGeneratingVariants.value = false
+  }
+}
 
 const parsedCustomTargets = computed(() => {
   const seen = new Set<string>()
@@ -566,7 +585,7 @@ async function del(id: string) {
 </script>
 
 <template>
-  <div class="space-y-2">
+  <div class="space-y-3.5">
     <!-- Composer -->
     <div class="card space-y-4 p-5">
       <div class="flex flex-wrap items-start justify-between gap-3">
@@ -878,9 +897,21 @@ async function del(id: string) {
         <MessageTemplateBar v-model="text" category="direct" />
         <textarea v-model="text" rows="3" class="textarea" placeholder="请输入要发送的私信内容，支持 {词A|词B} 随机化与 {{name}} 变量…"></textarea>
         <div>
-          <label class="mb-1 block text-[11.5px] font-medium text-slate-500">
-            多文案轮播候选池（选填，用单独一行 <code class="mono">---</code> 分隔多套话术，按序号轮换防同质化）
-          </label>
+          <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+            <label class="block text-[11.5px] font-medium text-slate-500">
+              多文案轮播候选池（选填，用单独一行 <code class="mono">---</code> 分隔多套话术，按序号轮换防同质化）
+            </label>
+            <button
+              type="button"
+              class="btn btn-xs text-[var(--accent)]"
+              :disabled="aiGeneratingVariants || !text.trim()"
+              title="根据主私信文案一键生成 3 套防重变体填入下方候选池"
+              @click="generateAiAltVariants"
+            >
+              <Sparkles class="h-3 w-3" :class="aiGeneratingVariants ? 'animate-spin' : ''" />
+              {{ aiGeneratingVariants ? 'AI 扩写中…' : 'AI 生成防重变体' }}
+            </button>
+          </div>
           <textarea
             v-model="altTextsRaw"
             rows="2"

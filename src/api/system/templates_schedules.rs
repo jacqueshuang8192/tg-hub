@@ -107,6 +107,39 @@ pub async fn preview_spintax(
     Ok(Json(json!({ "samples": samples })))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct AiVariantsReq {
+    pub text: String,
+    #[serde(default = "default_ai_variants_count")]
+    pub count: usize,
+    #[serde(default)]
+    pub scene: String,
+}
+
+fn default_ai_variants_count() -> usize {
+    3
+}
+
+/// 借助系统配置的大模型将单条群发/私发原始文案一键扩写为多套自然防重变体。
+pub async fn generate_ai_variants(
+    State(state): State<AppState>,
+    Json(req): Json<AiVariantsReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let settings = state.storage.get_settings()?;
+    let variants = crate::notify::generate_copy_variants(
+        &settings,
+        &req.text,
+        req.count,
+        req.scene.trim(),
+    )
+    .await?;
+    Ok(Json(json!({
+        "variants": variants,
+        "count": variants.len(),
+        "model": settings.translate_model,
+    })))
+}
+
 // ---------- Target Presets (Reusable Broadcast Target Groups) ----------
 
 pub async fn list_presets(State(state): State<AppState>) -> AppResult<Json<Vec<TargetPreset>>> {

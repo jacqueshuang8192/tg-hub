@@ -3,7 +3,7 @@
  * 批量群发视图：支持纯文本/富文本、多图轮询（copy_media 复用）、隐藏来源转发、多号并发、静默窗口、定时计划与草稿暂存。
  */
 import { computed, ref, watch } from 'vue'
-import { CalendarClock, Copy, FolderOpen, ImagePlus, RotateCcw, Send, X } from 'lucide-vue-next'
+import { CalendarClock, Copy, FolderOpen, ImagePlus, RotateCcw, Send, Sparkles, X } from 'lucide-vue-next'
 import { api, statusBadgeClass, type BroadcastTarget } from '../api/client'
 import MessageTemplateBar from '../components/MessageTemplateBar.vue'
 import TargetPickerModal from '../components/TargetPickerModal.vue'
@@ -76,7 +76,26 @@ const altTextsRaw = ref<string>(
   typeof initialDraft.altTextsRaw === 'string' ? initialDraft.altTextsRaw : '',
 )
 const showAltTexts = ref<boolean>(Boolean(altTextsRaw.value.trim()))
+const aiGeneratingVariants = ref(false)
 const showTopicEditor = ref<boolean>(false)
+
+async function generateAiAltVariants() {
+  if (aiGeneratingVariants.value) return
+  if (!text.value.trim()) return toast('请先在主文案框输入原始文案，再点击 AI 扩写变体', 'error')
+  aiGeneratingVariants.value = true
+  try {
+    const res = await api.generateAiVariants(text.value, 3, 'broadcast')
+    showAltTexts.value = true
+    const existing = altTextsRaw.value.trim()
+    const appended = res.variants.join('\n---\n')
+    altTextsRaw.value = existing ? `${existing}\n---\n${appended}` : appended
+    toast(`AI 已生成 ${res.count} 套防重群发变体并填入轮播池`, 'success')
+  } catch (e: any) {
+    toast(e.message || 'AI 扩写失败', 'error')
+  } finally {
+    aiGeneratingVariants.value = false
+  }
+}
 
 const parsedAltTexts = computed(() =>
   altTextsRaw.value
@@ -377,7 +396,7 @@ async function del(id: string) {
 </script>
 
 <template>
-  <div class="space-y-2">
+  <div class="space-y-3.5">
     <!-- Composer Card -->
     <div class="card space-y-4 p-5">
       <div class="flex flex-wrap items-center justify-between gap-3">
@@ -521,6 +540,16 @@ async function del(id: string) {
           <div class="flex items-center gap-2 text-xs">
             <button
               type="button"
+              class="btn btn-xs text-[var(--accent)]"
+              :disabled="aiGeneratingVariants || !text.trim()"
+              title="借助大模型将主文案一键扩写为 3 套不同表达的防重变体，自动填入下方轮播池"
+              @click="generateAiAltVariants"
+            >
+              <Sparkles class="h-3 w-3" :class="aiGeneratingVariants ? 'animate-spin' : ''" />
+              {{ aiGeneratingVariants ? 'AI 扩写中…' : 'AI 生成防重变体' }}
+            </button>
+            <button
+              type="button"
               class="text-xs text-[#1e56d9] hover:underline"
               @click="showAltTexts = !showAltTexts"
             >
@@ -587,6 +616,16 @@ async function del(id: string) {
         <div class="flex flex-wrap items-center justify-between gap-2">
           <MessageTemplateBar v-model="text" category="broadcast" />
           <div class="flex items-center gap-2">
+            <button
+              type="button"
+              class="btn btn-xs text-[var(--accent)]"
+              :disabled="aiGeneratingVariants || !text.trim()"
+              title="借助大模型将配文一键扩写为 3 套不同表达的防重变体"
+              @click="generateAiAltVariants"
+            >
+              <Sparkles class="h-3 w-3" :class="aiGeneratingVariants ? 'animate-spin' : ''" />
+              {{ aiGeneratingVariants ? 'AI 扩写中…' : 'AI 扩写配文' }}
+            </button>
             <button
               type="button"
               class="text-xs text-[#1e56d9] hover:underline"

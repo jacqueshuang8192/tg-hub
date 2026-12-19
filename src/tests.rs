@@ -4512,3 +4512,41 @@ fn test_round17_resume_ai_precheck_qr_suite() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round18_ai_copilot_lead_import_suite() {
+    use crate::api::direct::parse_external_lead_tokens;
+    use crate::auth::role_allows_route;
+    use crate::notify::parse_ai_variants_response;
+
+    // 1. AI 多变体解析：JSON 数组、Markdown 代码块包裹、--- 分隔及去重上限
+    let v_json = parse_ai_variants_response(
+        r#"["变体A {{group_title}}", "变体B {{group_title}}", "变体A {{group_title}}", "变体C"]"#,
+        3,
+    );
+    assert_eq!(v_json, vec!["变体A {{group_title}}", "变体B {{group_title}}", "变体C"]);
+
+    let v_fenced = parse_ai_variants_response(
+        "```json\n[\"第一版\", \"第二版\"]\n```",
+        3,
+    );
+    assert_eq!(v_fenced, vec!["第一版", "第二版"]);
+
+    let v_sep = parse_ai_variants_response("1. 方案一\n\n2. 方案二\n\n3. 方案三", 2);
+    assert_eq!(v_sep, vec!["方案一", "方案二"]);
+
+    // 2. 外部 CRM 线索名单解析：兼容 CSV 表头过滤、@username、t.me 链接与数字 user_id 去重
+    let raw_csv = "user_id,username,status\n123456789,@Alice_Vip,new\n123456789,https://t.me/alice_vip,new\n987654321,t.me/Bob_Trade?start=1,contacted\n42,bad,ignored\n";
+    let (ids, unames) = parse_external_lead_tokens(raw_csv);
+    assert_eq!(ids, vec![123456789, 987654321]);
+    assert_eq!(unames, vec!["Alice_Vip".to_string(), "Bob_Trade".to_string()]);
+
+    // 3. RBAC 权限隔离：客服允许 AI 收件箱拟稿，禁止 AI 营销扩写与外部批量导入线索
+    assert!(role_allows_route("support", "POST", "/api/inbox/ai-draft"));
+    assert!(!role_allows_route("support", "POST", "/api/templates/ai-variants"));
+    assert!(!role_allows_route("support", "POST", "/api/direct/leads/import"));
+    assert!(role_allows_route("operator", "POST", "/api/inbox/ai-draft"));
+    assert!(role_allows_route("operator", "POST", "/api/templates/ai-variants"));
+    assert!(role_allows_route("operator", "POST", "/api/direct/leads/import"));
+    assert!(role_allows_route("admin", "POST", "/api/direct/leads/import"));
+}

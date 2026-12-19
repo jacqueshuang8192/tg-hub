@@ -797,7 +797,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div
-    class="grid min-h-[580px] grid-cols-1 gap-2 lg:grid-cols-12"
+    class="grid min-h-[580px] grid-cols-1 gap-3.5 lg:grid-cols-12"
     :class="
       store.isDefaultPassword && !store.defaultPasswordBannerDismissed
         ? 'lg:h-[calc(100dvh-132px)]'
@@ -1439,6 +1439,7 @@ onBeforeUnmount(() => {
           :account-id="selectedAccountId"
           :dialog="activeDialog"
           :reply-target="replyTarget"
+          :recent-messages="messages.slice(-8)"
           @clear-reply="replyTarget = null"
           @sent="onComposerSent"
         />

@@ -415,8 +415,8 @@ async function del(id: string) {
 </script>
 
 <template>
-  <div class="space-y-2">
-    <div class="grid grid-cols-1 gap-2 xl:grid-cols-12">
+  <div class="space-y-3.5">
+    <div class="grid grid-cols-1 gap-3.5 xl:grid-cols-12">
       <!-- Account Selection -->
       <div class="card flex flex-col p-5 xl:col-span-5">
         <div class="flex items-center justify-between gap-2">

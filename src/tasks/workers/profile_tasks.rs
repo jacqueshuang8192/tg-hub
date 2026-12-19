@@ -111,7 +111,12 @@ pub(super) async fn run_profile_edit(
         .collect();
 
     task.total = cfg.account_ids.len();
-    let mut seq_counter = 0i64;
+    let mut seq_counter = mgr
+        .storage
+        .list_task_items(&task.id)
+        .ok()
+        .and_then(|v| v.iter().map(|i| i.seq).max())
+        .unwrap_or(skip_keys.len() as i64);
 
     for (idx, aid) in cfg.account_ids.iter().enumerate() {
         if cancel.is_cancelled() {

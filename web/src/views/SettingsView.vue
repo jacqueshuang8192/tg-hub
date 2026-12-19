@@ -618,7 +618,7 @@ async function submitPasswordChange() {
     </div>
   </div>
 
-  <div v-else class="grid grid-cols-1 items-start gap-2 xl:grid-cols-12">
+  <div v-else class="grid grid-cols-1 items-start gap-3.5 xl:grid-cols-12">
     <div class="card space-y-5 p-5 xl:col-span-7">
       <div class="flex flex-wrap items-start justify-between gap-3">
         <div class="flex items-start gap-3">
@@ -848,21 +848,21 @@ async function submitPasswordChange() {
         </div>
       </div>
 
-      <!-- 出海客服多语实时翻译引擎（OpenAI 兼容 / DeepL） -->
+      <!-- AI 大模型与多语翻译引擎（OpenAI 兼容 / DeepL） -->
       <div class="border-t border-[var(--line-subtle)] pt-5">
         <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2">
             <Globe class="h-4 w-4 text-[var(--accent)]" />
             <div>
-              <h4 class="text-[13.5px] font-semibold text-slate-800">出海客服多语实时翻译引擎</h4>
+              <h4 class="text-[13.5px] font-semibold text-slate-800">AI 大模型与多语翻译引擎</h4>
               <p class="text-[11px] text-slate-500">
-                开启后，全部角色（含客服子账号）可在收件箱一键翻译客户外语来信，并在输入栏将中文一键译成目标语种发出；API Key 仅由服务端保管不暴露前端。
+                开启后统一驱动：收件箱多语翻译、AI 客服拟稿建议、AI 拟人自动回复以及群发/私发多变体防重改写；API Key 仅由服务端保管不暴露前端。
               </p>
             </div>
           </div>
           <label class="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700">
             <input v-model="draft.translate_enabled" type="checkbox" class="rounded" />
-            <span>启用翻译</span>
+            <span>启用 AI / 翻译引擎</span>
           </label>
         </div>
 

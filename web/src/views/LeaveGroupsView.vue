@@ -79,7 +79,7 @@ async function del(id: string) {
 </script>
 
 <template>
-  <div class="space-y-2">
+  <div class="space-y-3.5">
     <div class="card space-y-4 p-5">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>

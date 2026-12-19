@@ -295,10 +295,10 @@ function matchModeLabel(m: string): string {
 </script>
 
 <template>
-  <div class="space-y-2">
-    <div class="grid grid-cols-1 gap-2 xl:grid-cols-12">
+  <div class="space-y-3.5">
+    <div class="grid grid-cols-1 gap-3.5 xl:grid-cols-12">
       <!-- 左 7 列：自动回复规则编辑与列表 -->
-      <div class="space-y-2 xl:col-span-7">
+      <div class="space-y-3.5 xl:col-span-7">
         <!-- 规则编辑表单 -->
         <div class="card space-y-3.5 p-5">
           <div class="flex items-center justify-between gap-2">

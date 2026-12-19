@@ -74,8 +74,9 @@ const inboxUnreadOnly = ref(false)
 const inboxPrivateOnly = ref(true)
 const inboxTagFilter = ref('')
 const inboxClaimFilter = ref<'all' | 'unread' | 'unclaimed' | 'mine'>('all')
-const inboxAutoPoll = ref(true)
-const inboxSoundEnabled = ref(false)
+const inboxPollSecs = ref<number>(readStoredPollSecs())
+const inboxAutoPoll = computed(() => inboxPollSecs.value > 0)
+const inboxSoundEnabled = ref<boolean>(readStoredBool('tg_inbox_sound', false))
 const inboxSearch = ref('')
 const inboxScanned = ref(0)
 const inboxEligibleTotal = ref(0)
@@ -84,6 +85,33 @@ const inboxTotalUnread = ref(0)
 const inboxLoadedOnce = ref(false)
 let inboxPollTimer: ReturnType<typeof setInterval> | null = null
 let lastInboxSnapshotKeys = new Set<string>()
+let sharedAudioCtx: AudioContext | null = null
+const BASE_DOC_TITLE = 'TG-Hub · 电报运营控制台'
+
+function readStoredBool(key: string, fallback: boolean): boolean {
+  try {
+    const v = localStorage.getItem(key)
+    if (v === '1') return true
+    if (v === '0') return false
+    return fallback
+  } catch {
+    return fallback
+  }
+}
+
+function readStoredPollSecs(): number {
+  try {
+    const raw = Number(localStorage.getItem('tg_inbox_poll_secs'))
+    if ([0, 20, 30, 60].includes(raw)) return raw
+    return 30
+  } catch {
+    return 30
+  }
+}
+
+function syncDocumentTitleUnread(unread: number) {
+  document.title = unread > 0 ? `(${unread > 99 ? '99+' : unread}) ${BASE_DOC_TITLE}` : BASE_DOC_TITLE
+}
 
 const availableAccountTags = computed(() => {
   const counts = new Map<string, number>()
@@ -96,23 +124,39 @@ const availableAccountTags = computed(() => {
   return Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
 })
 
+/** 复用单一 AudioContext 播放清脆双音节提示音，防止反复创建上下文触发浏览器 6 实例上限。 */
 function playSubtleChime() {
   try {
     const AudioCtx = window.AudioContext || (window as any).webkitAudioContext
     if (!AudioCtx) return
-    const ctx = new AudioCtx()
-    const osc = ctx.createOscillator()
-    const gain = ctx.createGain()
-    osc.type = 'sine'
-    osc.frequency.setValueAtTime(880, ctx.currentTime)
-    gain.gain.setValueAtTime(0.06, ctx.currentTime)
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.18)
-    osc.connect(gain)
-    gain.connect(ctx.destination)
-    osc.start()
-    osc.stop(ctx.currentTime + 0.19)
+    if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+      sharedAudioCtx = new AudioCtx()
+    }
+    if (sharedAudioCtx.state === 'suspended') {
+      void sharedAudioCtx.resume().catch(() => {})
+    }
+    const ctx = sharedAudioCtx
+    const now = ctx.currentTime
+    // C6 (1046.5Hz) -> E6 (1318.5Hz) 轻柔双音叮咚
+    const notes: [number, number, number][] = [
+      [1046.5, now, 0.11],
+      [1318.5, now + 0.095, 0.16],
+    ]
+    for (const [freq, start, dur] of notes) {
+      const osc = ctx.createOscillator()
+      const gain = ctx.createGain()
+      osc.type = 'sine'
+      osc.frequency.setValueAtTime(freq, start)
+      gain.gain.setValueAtTime(0.001, start)
+      gain.gain.linearRampToValueAtTime(0.055, start + 0.015)
+      gain.gain.exponentialRampToValueAtTime(0.001, start + dur)
+      osc.connect(gain)
+      gain.connect(ctx.destination)
+      osc.start(start)
+      osc.stop(start + dur + 0.01)
+    }
   } catch {
-    // ignore audio policy failures
+    // 忽略浏览器自动播放策略限制
   }
 }
 
@@ -200,13 +244,13 @@ async function loadUnifiedInbox(silent = false) {
     })
     const prevLoaded = inboxLoadedOnce.value
     const nextKeys = new Set<string>()
-    let hasFreshSignal = false
+    const freshItems: UnifiedInboxItem[] = []
     for (const item of res.items) {
       if (item.unread_count > 0 || item.otp_code) {
         const sig = `${item.account_id}:${item.dialog_id}:${item.last_message_id}`
         nextKeys.add(sig)
         if (prevLoaded && !lastInboxSnapshotKeys.has(sig)) {
-          hasFreshSignal = true
+          freshItems.push(item)
         }
       }
     }
@@ -218,13 +262,29 @@ async function loadUnifiedInbox(silent = false) {
     inboxFailed.value = res.failed_accounts
     inboxTotalUnread.value = res.total_unread
     inboxLoadedOnce.value = true
+    syncDocumentTitleUnread(res.total_unread)
 
-    if (silent && hasFreshSignal && inboxSoundEnabled.value) {
+    if (silent && freshItems.length > 0 && inboxSoundEnabled.value) {
       playSubtleChime()
       if ('Notification' in window && Notification.permission === 'granted') {
-        new Notification('TG 聚合收件箱收到新私聊/验证码', {
-          body: `当前共有 ${res.total_unread} 条未读消息`,
-        })
+        const first = freshItems[0]
+        const title = first.otp_code
+          ? `收到验证码 ${first.otp_code} · ${first.account_label}`
+          : `新消息 · ${first.title}`
+        const body = first.otp_code
+          ? `来自 777000 官方通知（共 ${res.total_unread} 条未读）`
+          : `${first.account_label}：${(first.last_message_text || '新媒体消息').slice(0, 72)}${
+              freshItems.length > 1 ? `（另有 ${freshItems.length - 1} 条新会话）` : ''
+            }`
+        try {
+          const notif = new Notification(title, { body, tag: 'tg-hub-inbox-alert' })
+          notif.onclick = () => {
+            window.focus()
+            notif.close()
+          }
+        } catch {
+          // ignore notification error
+        }
       }
     }
   } catch (e: any) {
@@ -243,27 +303,51 @@ async function loadUnifiedInbox(silent = false) {
 
 function toggleSoundAlert() {
   inboxSoundEnabled.value = !inboxSoundEnabled.value
+  try {
+    localStorage.setItem('tg_inbox_sound', inboxSoundEnabled.value ? '1' : '0')
+  } catch {
+    // ignore
+  }
   if (inboxSoundEnabled.value && 'Notification' in window && Notification.permission === 'default') {
     Notification.requestPermission().catch(() => {})
   }
-  if (inboxSoundEnabled.value) playSubtleChime()
+  if (inboxSoundEnabled.value) {
+    playSubtleChime()
+    toast('已开启新消息提示音与后台桌面弹窗提醒', 'info')
+  } else {
+    toast('已静音新消息提醒', 'info')
+  }
 }
 
-// 初始挂载若直接进入聚合模式则仅拉取一次，并挂载 30 秒静默自动轮询定时器
+function restartInboxPollTimer() {
+  if (inboxPollTimer) {
+    clearInterval(inboxPollTimer)
+    inboxPollTimer = null
+  }
+  if (inboxPollSecs.value <= 0) return
+  inboxPollTimer = setInterval(() => {
+    // 允许切到后台标签页时持续巡检，这样桌面弹窗通知才能真正及时弹出
+    if (props.sidebarMode === 'inbox' && inboxAutoPoll.value && !inboxLoading.value) {
+      void loadUnifiedInbox(true)
+    }
+  }, inboxPollSecs.value * 1000)
+}
+
+watch(inboxPollSecs, (secs) => {
+  try {
+    localStorage.setItem('tg_inbox_poll_secs', String(secs))
+  } catch {
+    // ignore
+  }
+  restartInboxPollTimer()
+})
+
+// 初始挂载若直接进入聚合模式则仅拉取一次，并启动可配置周期的静默自动巡检定时器
 onMounted(() => {
   if (props.sidebarMode === 'inbox' && !inboxLoadedOnce.value) {
     loadUnifiedInbox(false)
   }
-  inboxPollTimer = setInterval(() => {
-    if (
-      props.sidebarMode === 'inbox' &&
-      inboxAutoPoll.value &&
-      !document.hidden &&
-      !inboxLoading.value
-    ) {
-      void loadUnifiedInbox(true)
-    }
-  }, 30000)
+  restartInboxPollTimer()
 })
 
 onBeforeUnmount(() => {
@@ -271,6 +355,7 @@ onBeforeUnmount(() => {
     clearInterval(inboxPollTimer)
     inboxPollTimer = null
   }
+  syncDocumentTitleUnread(0)
 })
 
 watch(
@@ -468,11 +553,21 @@ async function startNewChatByUsername() {
             </label>
           </div>
           <div class="flex items-center gap-1">
+            <select
+              v-model.number="inboxPollSecs"
+              class="select !h-7 !w-auto !py-0 !pl-2 !pr-5 !text-[11px]"
+              title="聚合收件箱后台自动巡检频率（切后台标签页同样生效，配合提醒音实时弹窗）"
+            >
+              <option :value="20">20s 巡检</option>
+              <option :value="30">30s 巡检</option>
+              <option :value="60">60s 巡检</option>
+              <option :value="0">手动刷新</option>
+            </select>
             <button
               type="button"
               class="btn btn-xs"
               :class="inboxSoundEnabled ? '!bg-amber-100 !text-amber-800 dark:!bg-amber-500/20 dark:!text-amber-200' : ''"
-              title="开启/关闭新未读消息提示音与桌面通知"
+              :title="inboxSoundEnabled ? '已开启新消息提示音与桌面通知（点击静音）' : '点击开启新消息提示音与桌面通知'"
               @click="toggleSoundAlert"
             >
               <Bell class="h-3 w-3" />

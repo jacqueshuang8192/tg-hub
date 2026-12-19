@@ -116,6 +116,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/templates", get(system::list_templates).post(system::save_template))
         .route("/templates/preview", post(system::preview_spintax))
+        .route("/templates/ai-variants", post(system::generate_ai_variants))
         .route("/templates/{id}", delete(system::delete_template))
         .route("/presets", get(system::list_presets).post(system::save_preset))
         .route("/presets/clean-dead-groups", post(system::clean_dead_groups_from_presets))
@@ -184,6 +185,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/inbox/quick-lead", post(history::quick_save_inbox_lead))
         .route("/inbox/quick-blacklist", post(history::quick_blacklist_inbox_user))
         .route("/inbox/translate", post(history::translate_inbox_text))
+        .route("/inbox/ai-draft", post(history::ai_draft_inbox_reply))
         .route("/accounts/{id}/dialogs", get(history::list_dialogs))
         .route("/accounts/{id}/dialogs/read", post(history::mark_read))
         .route("/accounts/{id}/dialogs/resolve", post(history::resolve_dialog))
@@ -220,6 +222,7 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(direct::clear_lead_pool),
         )
         .route("/direct/leads/batch", post(direct::batch_update_lead_pool))
+        .route("/direct/leads/import", post(direct::import_lead_pool))
         .route("/direct/leads/delete", post(direct::delete_lead_pool))
         .route("/direct/leads/export", get(direct::export_lead_pool_csv))
         .route("/direct/leads/{user_id}", patch(direct::update_lead_pool_item))
