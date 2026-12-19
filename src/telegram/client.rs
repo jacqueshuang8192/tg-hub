@@ -16,8 +16,8 @@ use crate::error::{AppError, AppResult, safe_invocation_error};
 use crate::models::{AccountRecord, AppSettings, ProxyConfig};
 use crate::telegram::proxy::{ProxyGuard, prepare_proxy_url, resolve_account_proxy};
 use crate::telegram::session::{
-    AccountMetadata, build_grammers_session, read_account_metadata, read_telethon_session,
-    session_fingerprint,
+    AccountMetadata, DeviceProfile, build_grammers_session, pick_random_device_profile,
+    read_account_metadata, read_telethon_session, session_fingerprint,
 };
 
 #[allow(dead_code)]
@@ -60,23 +60,26 @@ impl ManagedClient {
         Self::connect_with_session(mem_session, &meta, proxy).await
     }
 
-    /// Connect with a fresh empty MemorySession (for manual phone + code + 2FA login).
+    /// Connect with a fresh empty MemorySession (for manual phone + code + 2FA login),
+    /// using an explicit or randomly chosen realistic Telegram Desktop device profile.
     pub async fn connect_fresh(
         api_id: i32,
         api_hash: &str,
         proxy: Option<ProxyConfig>,
+        profile: Option<&DeviceProfile>,
     ) -> AppResult<Self> {
+        let chosen = profile.copied().unwrap_or_else(pick_random_device_profile);
         let meta = AccountMetadata {
             api_id,
             api_hash: api_hash.to_string(),
             phone: String::new(),
             name: String::new(),
             username: String::new(),
-            device_model: "Desktop".to_string(),
-            system_version: "Windows 11".to_string(),
-            app_version: "5.8.3".to_string(),
-            lang_code: "en".to_string(),
-            system_lang_code: "en".to_string(),
+            device_model: chosen.device_model.to_string(),
+            system_version: chosen.system_version.to_string(),
+            app_version: chosen.app_version.to_string(),
+            lang_code: chosen.lang_code.to_string(),
+            system_lang_code: chosen.system_lang_code.to_string(),
         };
         let session = Arc::new(MemorySession::default());
         Self::connect_with_session(session, &meta, proxy).await

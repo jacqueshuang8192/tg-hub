@@ -14,9 +14,9 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::error::AppResult;
 use crate::models::{
-    AccountConnection, AccountRecord, AppSettings, AutoReplyRule, BroadcastTarget, DedupEntry,
-    JoinedGroupInfo, LogEntry, MessageTemplate, PanelUser, ScheduledJob, TargetPreset,
-    TaskItemRecord, TaskKind, TaskRecord,
+    AccountConnection, AccountRecord, AppSettings, AutoReplyRule, BroadcastTarget, DailyQuotaKind,
+    DailyQuotaRow, DedupEntry, JoinedGroupInfo, LeadPoolEntry, LogEntry, MessageTemplate,
+    PanelUser, ScheduledJob, TargetPreset, TaskItemRecord, TaskKind, TaskRecord,
 };
 
 use super::now_str;
@@ -43,6 +43,8 @@ pub struct SqliteSnapshot {
     pub task_items: Vec<TaskItemRecord>,
     pub dedup_entries: Vec<DedupEntry>,
     pub logs: Vec<LogEntry>,
+    pub daily_quotas: Vec<DailyQuotaRow>,
+    pub lead_pool: Vec<LeadPoolEntry>,
 }
 
 impl SqliteStore {
@@ -70,6 +72,7 @@ impl SqliteStore {
                  restriction_checked_at TEXT NOT NULL DEFAULT '',
                  restriction_note TEXT NOT NULL DEFAULT '',
                  restriction_raw TEXT NOT NULL DEFAULT '',
+                 restriction_until TEXT NOT NULL DEFAULT '',
                  connection_json TEXT NOT NULL,
                  remark TEXT NOT NULL DEFAULT '',
                  is_master INTEGER NOT NULL DEFAULT 0,
@@ -177,12 +180,49 @@ impl SqliteStore {
                  keywords_json TEXT NOT NULL DEFAULT '[]',
                  exclude_keywords_json TEXT NOT NULL DEFAULT '[]',
                  reply_text TEXT NOT NULL DEFAULT '',
+                 parse_mode TEXT NOT NULL DEFAULT 'plain',
                  image_path TEXT,
                  notify_on_hit INTEGER NOT NULL DEFAULT 0,
                  cooldown_minutes INTEGER NOT NULL DEFAULT 60,
                  created_at TEXT NOT NULL,
                  updated_at TEXT NOT NULL
              );
+
+             CREATE TABLE IF NOT EXISTS auto_reply_cooldowns (
+                 account_id TEXT NOT NULL,
+                 user_id INTEGER NOT NULL,
+                 rule_id TEXT NOT NULL,
+                 last_replied_at_ts INTEGER NOT NULL,
+                 PRIMARY KEY (account_id, user_id, rule_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_ar_cooldowns_ts ON auto_reply_cooldowns(last_replied_at_ts);
+
+             CREATE TABLE IF NOT EXISTS lead_pool (
+                 user_id INTEGER PRIMARY KEY,
+                 username TEXT NOT NULL DEFAULT '',
+                 name TEXT NOT NULL DEFAULT '',
+                 phone TEXT NOT NULL DEFAULT '',
+                 source_group TEXT NOT NULL DEFAULT '',
+                 source TEXT NOT NULL DEFAULT '',
+                 last_seen_label TEXT NOT NULL DEFAULT '',
+                 is_premium INTEGER NOT NULL DEFAULT 0,
+                 tag TEXT NOT NULL DEFAULT '',
+                 created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_lead_pool_tag ON lead_pool(tag);
+             CREATE INDEX IF NOT EXISTS idx_lead_pool_updated ON lead_pool(updated_at);
+
+             CREATE TABLE IF NOT EXISTS account_daily_quotas (
+                 account_id TEXT NOT NULL,
+                 day TEXT NOT NULL,
+                 direct_sent INTEGER NOT NULL DEFAULT 0,
+                 broadcast_sent INTEGER NOT NULL DEFAULT 0,
+                 group_joins INTEGER NOT NULL DEFAULT 0,
+                 updated_at TEXT NOT NULL,
+                 PRIMARY KEY (account_id, day)
+             );
+             CREATE INDEX IF NOT EXISTS idx_daily_quotas_day ON account_daily_quotas(day);
              ",
         )?;
 
@@ -195,13 +235,21 @@ impl SqliteStore {
              CREATE INDEX IF NOT EXISTS idx_auto_reply_priority ON auto_reply_rules(priority);",
         );
 
-        // 幂等列迁移：为已有 accounts / panel_users 表补齐新增字段（旧库平滑升级）
+        // 幂等列迁移：为已有 accounts / panel_users / auto_reply_rules 表补齐新增字段（旧库平滑升级）
         let _ = conn.execute(
             "ALTER TABLE accounts ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'",
             [],
         );
         let _ = conn.execute(
+            "ALTER TABLE accounts ADD COLUMN restriction_until TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
             "ALTER TABLE panel_users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE auto_reply_rules ADD COLUMN parse_mode TEXT NOT NULL DEFAULT 'plain'",
             [],
         );
 
@@ -270,6 +318,8 @@ impl SqliteStore {
             task_items: Vec::new(),
             dedup_entries: Vec::new(),
             logs: Vec::new(),
+            daily_quotas: Vec::new(),
+            lead_pool: Vec::new(),
         };
 
         if db_path.is_file() {
@@ -315,38 +365,58 @@ impl SqliteStore {
             }
 
             if table_exists("accounts") {
-                let has_tags_col = conn
+                let cols: std::collections::HashSet<String> = conn
                     .prepare("PRAGMA table_info(accounts)")
                     .ok()
                     .and_then(|mut s| {
                         s.query_map([], |r| r.get::<_, String>(1))
                             .ok()
-                            .map(|it| it.flatten().any(|c| c == "tags_json"))
+                            .map(|it| it.flatten().collect())
                     })
-                    .unwrap_or(false);
-                let sql = if has_tags_col {
-                    "SELECT id, session_path, json_path, phone, fingerprint, name, username, status, about,
-                            restriction_status, restriction_checked_at, restriction_note, restriction_raw,
-                            connection_json, remark, is_master, created_at, updated_at, COALESCE(tags_json, '[]')
-                     FROM accounts ORDER BY created_at ASC"
+                    .unwrap_or_default();
+                let tags_expr = if cols.contains("tags_json") {
+                    "COALESCE(tags_json, '[]')"
                 } else {
+                    "'[]'"
+                };
+                let until_expr = if cols.contains("restriction_until") {
+                    "COALESCE(restriction_until, '')"
+                } else {
+                    "''"
+                };
+                let sql = format!(
                     "SELECT id, session_path, json_path, phone, fingerprint, name, username, status, about,
                             restriction_status, restriction_checked_at, restriction_note, restriction_raw,
-                            connection_json, remark, is_master, created_at, updated_at
+                            connection_json, remark, is_master, created_at, updated_at, {tags_expr}, {until_expr}
                      FROM accounts ORDER BY created_at ASC"
-                };
-                let mut stmt = conn.prepare(sql)?;
+                );
+                let mut stmt = conn.prepare(&sql)?;
                 for row in stmt.query_map([], map_account_row)? {
                     snap.accounts.push(row?);
                 }
             }
 
             if table_exists("auto_reply_rules") {
-                let mut stmt = conn.prepare(
+                let has_parse_mode = conn
+                    .prepare("PRAGMA table_info(auto_reply_rules)")
+                    .ok()
+                    .and_then(|mut s| {
+                        s.query_map([], |r| r.get::<_, String>(1))
+                            .ok()
+                            .map(|it| it.flatten().any(|c| c == "parse_mode"))
+                    })
+                    .unwrap_or(false);
+                let pm_expr = if has_parse_mode {
+                    "COALESCE(parse_mode, 'plain')"
+                } else {
+                    "'plain'"
+                };
+                let sql = format!(
                     "SELECT id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
-                            reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at
-                     FROM auto_reply_rules ORDER BY priority ASC, updated_at DESC",
-                )?;
+                            reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at, {pm_expr}
+                     FROM auto_reply_rules ORDER BY priority ASC, updated_at DESC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
                 for row in stmt.query_map([], map_auto_reply_rule_row)? {
                     snap.auto_reply_rules.push(row?);
                 }
@@ -475,6 +545,37 @@ impl SqliteStore {
                 })?;
                 for row in rows {
                     snap.task_items.push(row?);
+                }
+            }
+
+            if table_exists("account_daily_quotas") {
+                let mut stmt = conn.prepare(
+                    "SELECT account_id, day, direct_sent, broadcast_sent, group_joins, updated_at
+                     FROM account_daily_quotas ORDER BY day DESC",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok(DailyQuotaRow {
+                        account_id: r.get(0)?,
+                        day: r.get(1)?,
+                        direct_sent: r.get::<_, i64>(2)?.max(0) as usize,
+                        broadcast_sent: r.get::<_, i64>(3)?.max(0) as usize,
+                        group_joins: r.get::<_, i64>(4)?.max(0) as usize,
+                        updated_at: r.get(5)?,
+                    })
+                })?;
+                for row in rows {
+                    snap.daily_quotas.push(row?);
+                }
+            }
+
+            if table_exists("lead_pool") {
+                let mut stmt = conn.prepare(
+                    "SELECT user_id, username, name, phone, source_group, source, last_seen_label,
+                            is_premium, tag, created_at, updated_at
+                     FROM lead_pool ORDER BY updated_at DESC",
+                )?;
+                for row in stmt.query_map([], map_lead_pool_row)? {
+                    snap.lead_pool.push(row?);
                 }
             }
         }
@@ -783,7 +884,8 @@ impl SqliteStore {
         let mut stmt = conn.prepare(
             "SELECT id, session_path, json_path, phone, fingerprint, name, username, status, about,
                     restriction_status, restriction_checked_at, restriction_note, restriction_raw,
-                    connection_json, remark, is_master, created_at, updated_at, COALESCE(tags_json, '[]')
+                    connection_json, remark, is_master, created_at, updated_at, COALESCE(tags_json, '[]'),
+                    COALESCE(restriction_until, '')
              FROM accounts
              ORDER BY created_at DESC",
         )?;
@@ -801,7 +903,8 @@ impl SqliteStore {
             .query_row(
                 "SELECT id, session_path, json_path, phone, fingerprint, name, username, status, about,
                         restriction_status, restriction_checked_at, restriction_note, restriction_raw,
-                        connection_json, remark, is_master, created_at, updated_at, COALESCE(tags_json, '[]')
+                        connection_json, remark, is_master, created_at, updated_at, COALESCE(tags_json, '[]'),
+                        COALESCE(restriction_until, '')
                  FROM accounts WHERE id = ?1",
                 params![id],
                 map_account_row,
@@ -820,7 +923,8 @@ impl SqliteStore {
             .query_row(
                 "SELECT id, session_path, json_path, phone, fingerprint, name, username, status, about,
                         restriction_status, restriction_checked_at, restriction_note, restriction_raw,
-                        connection_json, remark, is_master, created_at, updated_at, COALESCE(tags_json, '[]')
+                        connection_json, remark, is_master, created_at, updated_at, COALESCE(tags_json, '[]'),
+                        COALESCE(restriction_until, '')
                  FROM accounts WHERE session_path = ?1 OR (phone != '' AND phone = ?2) LIMIT 1",
                 params![session_path, phone],
                 map_account_row,
@@ -838,8 +942,8 @@ impl SqliteStore {
             "INSERT INTO accounts (
                 id, session_path, json_path, phone, fingerprint, name, username, status, about,
                 restriction_status, restriction_checked_at, restriction_note, restriction_raw,
-                connection_json, remark, is_master, created_at, updated_at, tags_json
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
+                restriction_until, connection_json, remark, is_master, created_at, updated_at, tags_json
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
              ON CONFLICT(id) DO UPDATE SET
                 session_path=excluded.session_path,
                 json_path=excluded.json_path,
@@ -853,6 +957,7 @@ impl SqliteStore {
                 restriction_checked_at=excluded.restriction_checked_at,
                 restriction_note=excluded.restriction_note,
                 restriction_raw=excluded.restriction_raw,
+                restriction_until=excluded.restriction_until,
                 connection_json=excluded.connection_json,
                 remark=excluded.remark,
                 is_master=excluded.is_master,
@@ -872,6 +977,7 @@ impl SqliteStore {
                 acc.restriction_checked_at,
                 acc.restriction_note,
                 acc.restriction_raw,
+                acc.restriction_until,
                 conn_json,
                 acc.remark,
                 if acc.is_master { 1 } else { 0 },
@@ -887,7 +993,7 @@ impl SqliteStore {
         if ids.is_empty() {
             return Ok(0);
         }
-        // 单事务原子批量删除账号与已加群缓存，避免多账号删除时逐条 fsync 与半删残留
+        // 单事务原子批量删除账号、已加群缓存与每日配额记录，避免多账号删除时逐条 fsync 与半删残留
         let conn = self.db.lock().unwrap();
         let tx = conn.unchecked_transaction()?;
         let mut count = 0usize;
@@ -895,13 +1001,142 @@ impl SqliteStore {
             let mut del_acc = tx.prepare_cached("DELETE FROM accounts WHERE id = ?1")?;
             let mut del_grp =
                 tx.prepare_cached("DELETE FROM joined_groups_cache WHERE account_id = ?1")?;
+            let mut del_quota =
+                tx.prepare_cached("DELETE FROM account_daily_quotas WHERE account_id = ?1")?;
             for id in ids {
                 count += del_acc.execute(params![id])?;
                 let _ = del_grp.execute(params![id]);
+                let _ = del_quota.execute(params![id]);
             }
         }
         tx.commit()?;
         Ok(count)
+    }
+
+    // ---------- Account Daily Quotas ----------
+
+    pub fn increment_daily_quota(
+        &self,
+        account_id: &str,
+        day: &str,
+        kind: DailyQuotaKind,
+        delta: usize,
+    ) -> AppResult<usize> {
+        if delta == 0 || account_id.trim().is_empty() || day.trim().is_empty() {
+            return Ok(0);
+        }
+        let d_direct = if kind == DailyQuotaKind::Direct { delta as i64 } else { 0 };
+        let d_broadcast = if kind == DailyQuotaKind::Broadcast { delta as i64 } else { 0 };
+        let d_join = if kind == DailyQuotaKind::GroupJoin { delta as i64 } else { 0 };
+        let now = now_str();
+        let conn = self.db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO account_daily_quotas(account_id, day, direct_sent, broadcast_sent, group_joins, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(account_id, day) DO UPDATE SET
+                direct_sent = direct_sent + excluded.direct_sent,
+                broadcast_sent = broadcast_sent + excluded.broadcast_sent,
+                group_joins = group_joins + excluded.group_joins,
+                updated_at = excluded.updated_at",
+            params![account_id, day, d_direct, d_broadcast, d_join, now],
+        )?;
+        let col = match kind {
+            DailyQuotaKind::Direct => "direct_sent",
+            DailyQuotaKind::Broadcast => "broadcast_sent",
+            DailyQuotaKind::GroupJoin => "group_joins",
+        };
+        let val: i64 = conn
+            .query_row(
+                &format!("SELECT {col} FROM account_daily_quotas WHERE account_id = ?1 AND day = ?2"),
+                params![account_id, day],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        Ok(val.max(0) as usize)
+    }
+
+    pub fn get_daily_quotas_for_day(
+        &self,
+        day: &str,
+    ) -> AppResult<std::collections::HashMap<String, DailyQuotaRow>> {
+        let conn = self.db.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT account_id, day, direct_sent, broadcast_sent, group_joins, updated_at
+             FROM account_daily_quotas WHERE day = ?1",
+        )?;
+        let rows = stmt.query_map(params![day], |r| {
+            Ok(DailyQuotaRow {
+                account_id: r.get(0)?,
+                day: r.get(1)?,
+                direct_sent: r.get::<_, i64>(2)?.max(0) as usize,
+                broadcast_sent: r.get::<_, i64>(3)?.max(0) as usize,
+                group_joins: r.get::<_, i64>(4)?.max(0) as usize,
+                updated_at: r.get(5)?,
+            })
+        })?;
+        let mut map = std::collections::HashMap::new();
+        for row in rows {
+            let q = row?;
+            map.insert(q.account_id.clone(), q);
+        }
+        Ok(map)
+    }
+
+    pub fn prune_old_daily_quotas(&self, cutoff_day: &str) -> AppResult<usize> {
+        let conn = self.db.lock().unwrap();
+        let n = conn.execute(
+            "DELETE FROM account_daily_quotas WHERE day < ?1",
+            params![cutoff_day],
+        )?;
+        Ok(n)
+    }
+
+    pub fn list_all_daily_quotas(&self) -> AppResult<Vec<DailyQuotaRow>> {
+        let conn = self.db.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT account_id, day, direct_sent, broadcast_sent, group_joins, updated_at
+             FROM account_daily_quotas ORDER BY day DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(DailyQuotaRow {
+                account_id: r.get(0)?,
+                day: r.get(1)?,
+                direct_sent: r.get::<_, i64>(2)?.max(0) as usize,
+                broadcast_sent: r.get::<_, i64>(3)?.max(0) as usize,
+                group_joins: r.get::<_, i64>(4)?.max(0) as usize,
+                updated_at: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_daily_quota_row(&self, row: &DailyQuotaRow) -> AppResult<()> {
+        if row.account_id.trim().is_empty() || row.day.trim().is_empty() {
+            return Ok(());
+        }
+        let conn = self.db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO account_daily_quotas(account_id, day, direct_sent, broadcast_sent, group_joins, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(account_id, day) DO UPDATE SET
+                direct_sent = MAX(direct_sent, excluded.direct_sent),
+                broadcast_sent = MAX(broadcast_sent, excluded.broadcast_sent),
+                group_joins = MAX(group_joins, excluded.group_joins),
+                updated_at = excluded.updated_at",
+            params![
+                row.account_id,
+                row.day,
+                row.direct_sent as i64,
+                row.broadcast_sent as i64,
+                row.group_joins as i64,
+                row.updated_at
+            ],
+        )?;
+        Ok(())
     }
 
     // ---------- Joined Groups Cache ----------
@@ -1400,7 +1635,8 @@ impl SqliteStore {
         let conn = self.db.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
-                    reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at
+                    reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at,
+                    COALESCE(parse_mode, 'plain')
              FROM auto_reply_rules ORDER BY priority ASC, updated_at DESC",
         )?;
         let rows = stmt.query_map([], map_auto_reply_rule_row)?;
@@ -1414,12 +1650,17 @@ impl SqliteStore {
     pub fn upsert_auto_reply_rule(&self, rule: &AutoReplyRule) -> AppResult<()> {
         let kw_json = serde_json::to_string(&rule.keywords).unwrap_or_else(|_| "[]".into());
         let ex_json = serde_json::to_string(&rule.exclude_keywords).unwrap_or_else(|_| "[]".into());
+        let pm = if matches!(rule.parse_mode.as_str(), "markdown" | "html") {
+            rule.parse_mode.as_str()
+        } else {
+            "plain"
+        };
         let conn = self.db.lock().unwrap();
         conn.execute(
             "INSERT INTO auto_reply_rules(
                 id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
-                reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+                reply_text, parse_mode, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
              ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name,
                 enabled=excluded.enabled,
@@ -1428,6 +1669,7 @@ impl SqliteStore {
                 keywords_json=excluded.keywords_json,
                 exclude_keywords_json=excluded.exclude_keywords_json,
                 reply_text=excluded.reply_text,
+                parse_mode=excluded.parse_mode,
                 image_path=excluded.image_path,
                 notify_on_hit=excluded.notify_on_hit,
                 cooldown_minutes=excluded.cooldown_minutes,
@@ -1441,6 +1683,7 @@ impl SqliteStore {
                 kw_json,
                 ex_json,
                 rule.reply_text,
+                pm,
                 rule.image_path,
                 if rule.notify_on_hit { 1 } else { 0 },
                 rule.cooldown_minutes as i64,
@@ -1464,7 +1707,8 @@ impl SqliteStore {
         let row = conn
             .query_row(
                 "SELECT id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
-                        reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at
+                        reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at,
+                        COALESCE(parse_mode, 'plain')
                  FROM auto_reply_rules WHERE id = ?1",
                 params![id],
                 map_auto_reply_rule_row,
@@ -1475,8 +1719,175 @@ impl SqliteStore {
 
     pub fn delete_auto_reply_rule(&self, id: &str) -> AppResult<bool> {
         let conn = self.db.lock().unwrap();
+        let _ = conn.execute("DELETE FROM auto_reply_cooldowns WHERE rule_id = ?1", params![id]);
         let n = conn.execute("DELETE FROM auto_reply_rules WHERE id = ?1", params![id])?;
         Ok(n > 0)
+    }
+
+    // ---------- Persistent Auto-Reply Cooldowns ----------
+
+    pub fn get_auto_reply_cooldown(
+        &self,
+        account_id: &str,
+        user_id: i64,
+        rule_id: &str,
+    ) -> AppResult<Option<i64>> {
+        let conn = self.db.lock().unwrap();
+        let res = conn
+            .query_row(
+                "SELECT last_replied_at_ts FROM auto_reply_cooldowns
+                 WHERE account_id = ?1 AND user_id = ?2 AND rule_id = ?3",
+                params![account_id, user_id, rule_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        Ok(res)
+    }
+
+    pub fn set_auto_reply_cooldown(
+        &self,
+        account_id: &str,
+        user_id: i64,
+        rule_id: &str,
+        ts: i64,
+    ) -> AppResult<()> {
+        let conn = self.db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO auto_reply_cooldowns(account_id, user_id, rule_id, last_replied_at_ts)
+             VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(account_id, user_id, rule_id) DO UPDATE SET last_replied_at_ts = excluded.last_replied_at_ts",
+            params![account_id, user_id, rule_id, ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn prune_old_auto_reply_cooldowns(&self, cutoff_ts: i64) -> AppResult<usize> {
+        let conn = self.db.lock().unwrap();
+        let n = conn.execute(
+            "DELETE FROM auto_reply_cooldowns WHERE last_replied_at_ts < ?1",
+            params![cutoff_ts],
+        )?;
+        Ok(n)
+    }
+
+    // ---------- Persistent Lead Pool ----------
+
+    pub fn upsert_leads(&self, entries: &[LeadPoolEntry]) -> AppResult<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.db.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO lead_pool(
+                    user_id, username, name, phone, source_group, source, last_seen_label,
+                    is_premium, tag, created_at, updated_at
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+                 ON CONFLICT(user_id) DO UPDATE SET
+                    username = CASE WHEN excluded.username != '' THEN excluded.username ELSE lead_pool.username END,
+                    name = CASE WHEN excluded.name != '' THEN excluded.name ELSE lead_pool.name END,
+                    phone = CASE WHEN excluded.phone != '' THEN excluded.phone ELSE lead_pool.phone END,
+                    source_group = CASE WHEN excluded.source_group != '' THEN excluded.source_group ELSE lead_pool.source_group END,
+                    source = CASE WHEN excluded.source != '' THEN excluded.source ELSE lead_pool.source END,
+                    last_seen_label = CASE WHEN excluded.last_seen_label != '' THEN excluded.last_seen_label ELSE lead_pool.last_seen_label END,
+                    is_premium = MAX(lead_pool.is_premium, excluded.is_premium),
+                    tag = CASE WHEN excluded.tag != '' THEN excluded.tag ELSE lead_pool.tag END,
+                    updated_at = excluded.updated_at",
+            )?;
+            for e in entries {
+                if e.user_id <= 0 {
+                    continue;
+                }
+                stmt.execute(params![
+                    e.user_id,
+                    e.username,
+                    e.name,
+                    e.phone,
+                    e.source_group,
+                    e.source,
+                    e.last_seen_label,
+                    if e.is_premium { 1 } else { 0 },
+                    e.tag,
+                    e.created_at,
+                    e.updated_at,
+                ])?;
+                count += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    pub fn list_leads(
+        &self,
+        tag: Option<&str>,
+        q: Option<&str>,
+        limit: usize,
+    ) -> AppResult<Vec<LeadPoolEntry>> {
+        let conn = self.db.lock().unwrap();
+        let cap = limit.clamp(1, 50_000) as i64;
+        let tag_f = tag.map(str::trim).filter(|s| !s.is_empty());
+        let q_f = q.map(str::trim).filter(|s| !s.is_empty());
+        let mut sql = String::from(
+            "SELECT user_id, username, name, phone, source_group, source, last_seen_label,
+                    is_premium, tag, created_at, updated_at
+             FROM lead_pool WHERE 1=1",
+        );
+        let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(t) = tag_f {
+            sql.push_str(" AND tag = ?");
+            dyn_params.push(rusqlite::types::Value::Text(t.to_string()));
+        }
+        if let Some(kw) = q_f {
+            let pat = format!("%{kw}%");
+            sql.push_str(
+                " AND (CAST(user_id AS TEXT) LIKE ? OR username LIKE ? OR name LIKE ? OR source_group LIKE ? OR tag LIKE ?)",
+            );
+            for _ in 0..5 {
+                dyn_params.push(rusqlite::types::Value::Text(pat.clone()));
+            }
+        }
+        sql.push_str(" ORDER BY updated_at DESC LIMIT ?");
+        dyn_params.push(rusqlite::types::Value::Integer(cap));
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(dyn_params), map_lead_pool_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn count_leads(&self) -> AppResult<usize> {
+        let conn = self.db.lock().unwrap();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM lead_pool", [], |r| r.get(0))?;
+        Ok(n.max(0) as usize)
+    }
+
+    pub fn delete_leads(&self, user_ids: &[i64]) -> AppResult<usize> {
+        if user_ids.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.db.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let mut removed = 0usize;
+        {
+            let mut stmt = tx.prepare_cached("DELETE FROM lead_pool WHERE user_id = ?1")?;
+            for &uid in user_ids {
+                removed += stmt.execute(params![uid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    pub fn clear_leads(&self) -> AppResult<usize> {
+        let conn = self.db.lock().unwrap();
+        let n = conn.execute("DELETE FROM lead_pool", [])?;
+        Ok(n)
     }
 
     // ---------- Task Logs (tasks.jsonl) ----------
@@ -1721,6 +2132,7 @@ fn map_account_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AccountRecord> {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
+    let restriction_until: String = r.get::<_, String>(19).unwrap_or_default();
     Ok(AccountRecord {
         id: r.get(0)?,
         session_path: r.get(1)?,
@@ -1735,6 +2147,7 @@ fn map_account_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AccountRecord> {
         restriction_checked_at: r.get(10)?,
         restriction_note: r.get(11)?,
         restriction_raw: r.get(12)?,
+        restriction_until,
         connection,
         remark: r.get(14)?,
         tags,
@@ -1766,6 +2179,7 @@ fn map_auto_reply_rule_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AutoReplyR
     let ex_json: String = r.get(6)?;
     let notify: i32 = r.get(9)?;
     let cd: i64 = r.get(10)?;
+    let parse_mode: String = r.get(13).unwrap_or_else(|_| "plain".to_string());
     Ok(AutoReplyRule {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -1775,11 +2189,33 @@ fn map_auto_reply_rule_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AutoReplyR
         keywords: serde_json::from_str(&kw_json).unwrap_or_default(),
         exclude_keywords: serde_json::from_str(&ex_json).unwrap_or_default(),
         reply_text: r.get(7)?,
+        parse_mode: if parse_mode.trim().is_empty() {
+            "plain".to_string()
+        } else {
+            parse_mode
+        },
         image_path: r.get(8)?,
         notify_on_hit: notify != 0,
         cooldown_minutes: cd.max(0) as u64,
         created_at: r.get(11)?,
         updated_at: r.get(12)?,
+    })
+}
+
+fn map_lead_pool_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LeadPoolEntry> {
+    let prem: i32 = r.get(7)?;
+    Ok(LeadPoolEntry {
+        user_id: r.get(0)?,
+        username: r.get(1)?,
+        name: r.get(2)?,
+        phone: r.get(3)?,
+        source_group: r.get(4)?,
+        source: r.get(5)?,
+        last_seen_label: r.get(6)?,
+        is_premium: prem != 0,
+        tag: r.get(8)?,
+        created_at: r.get(9)?,
+        updated_at: r.get(10)?,
     })
 }
 

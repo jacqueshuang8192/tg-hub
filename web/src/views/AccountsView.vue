@@ -860,15 +860,23 @@ async function runMuteArchive(saveExcl: boolean) {
                   <span class="badge" :class="statusBadgeClass(a.status)">{{ a.status }}</span>
                 </td>
                 <td>
-                  <button
-                    v-if="a.restriction_status"
-                    class="badge cursor-pointer transition hover:opacity-80"
-                    :class="statusBadgeClass(a.restriction_status)"
-                    title="点击查看 @SpamBot 回复原文"
-                    @click="restrictionAccount = a"
-                  >
-                    {{ a.restriction_status }}
-                  </button>
+                  <template v-if="a.restriction_status">
+                    <button
+                      class="badge cursor-pointer transition hover:opacity-80"
+                      :class="statusBadgeClass(a.restriction_status)"
+                      title="点击查看 @SpamBot 回复原文"
+                      @click="restrictionAccount = a"
+                    >
+                      {{ a.restriction_status }}
+                    </button>
+                    <div
+                      v-if="a.restriction_status === '双向受限' && a.restriction_until"
+                      class="mt-1 tabular-nums text-[11px] text-amber-700 dark:text-amber-300"
+                      title="预计自动解除时间（到期后后台将自动复检）"
+                    >
+                      解限 {{ a.restriction_until }}
+                    </div>
+                  </template>
                   <span v-else class="text-xs text-slate-400">尚未检测</span>
                 </td>
                 <td class="whitespace-nowrap">
@@ -1167,6 +1175,12 @@ async function runMuteArchive(saveExcl: boolean) {
         <p class="mt-1 text-xs text-slate-500">
           检测时间：{{ restrictionAccount.restriction_checked_at || '—' }} · {{ restrictionAccount.restriction_note }}
         </p>
+        <div
+          v-if="restrictionAccount.restriction_until"
+          class="mt-2.5 rounded-[6px] bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:bg-amber-500/15 dark:text-amber-200"
+        >
+          预计自动解限时间：<span class="mono font-semibold">{{ restrictionAccount.restriction_until }}</span>（到期后系统将自动发起 @SpamBot 复检）
+        </div>
         <div class="surface-muted mt-3.5 max-h-72 overflow-y-auto whitespace-pre-wrap p-3.5 text-xs leading-relaxed text-slate-700">
           {{ restrictionAccount.restriction_raw || '（无回复原文）' }}
         </div>

@@ -36,6 +36,7 @@ export interface AccountRecord {
   restriction_checked_at: string
   restriction_note: string
   restriction_raw: string
+  restriction_until?: string
   connection: AccountConnection
   remark: string
   tags: string[]
@@ -68,6 +69,7 @@ export interface BroadcastTarget {
   group_type: string
   access_hash: number | null
   peer_kind: string
+  topic_id?: number | null
 }
 
 export interface BroadcastContent {
@@ -299,6 +301,8 @@ export interface BackupRestoreReport {
   auto_reply_rules?: number
   panel_users?: number
   dedup_entries: number
+  daily_quotas?: number
+  lead_pool?: number
 }
 
 export interface DialogSummary {
@@ -372,6 +376,7 @@ export interface AutoReplyRule {
   keywords: string[]
   exclude_keywords: string[]
   reply_text: string
+  parse_mode?: 'plain' | 'markdown' | 'html'
   image_path?: string | null
   notify_on_hit: boolean
   cooldown_minutes: number
@@ -387,6 +392,9 @@ export interface ScrapedLead {
   phone: string
   is_admin: boolean
   source: 'member' | 'active_sender'
+  last_seen_label?: string
+  is_premium?: boolean
+  source_group?: string
 }
 
 export interface ScrapeStats {
@@ -396,6 +404,22 @@ export interface ScrapeStats {
   filtered_admin: number
   filtered_no_username: number
   filtered_dedup: number
+  filtered_inactive?: number
+  filtered_non_premium?: number
+}
+
+export interface LeadPoolEntry {
+  user_id: number
+  username: string
+  name: string
+  phone: string
+  source_group: string
+  source: string
+  last_seen_label: string
+  is_premium: boolean
+  tag: string
+  created_at: string
+  updated_at: string
 }
 
 export interface UnifiedInboxItem {

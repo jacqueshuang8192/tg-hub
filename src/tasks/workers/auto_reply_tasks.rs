@@ -8,8 +8,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use chrono::Utc;
 use grammers_client::media::Media;
 use grammers_client::peer::Peer;
 use grammers_session::types::PeerRef;
@@ -22,11 +23,10 @@ use crate::notify::emit_alert_async;
 use crate::storage::now_str;
 use crate::tasks::TaskManager;
 use crate::telegram::broadcast_ops::{build_formatted_message, send_photo_with_cache};
-use crate::telegram::client::ManagedClient;
-use crate::telegram::direct_ops::match_auto_reply_rule;
-use crate::telegram::history_ops::mark_dialog_read;
+use crate::telegram::direct_ops::match_auto_reply_rule_with_keyword;
+use crate::telegram::history_ops::{AccountSessionLease, mark_dialog_read};
 use crate::telegram::limiter::{WaitOutcome, pick_interval, request_with_wait, sleep_with_countdown};
-use crate::telegram::parser::render_spintax;
+use crate::telegram::parser::{TemplateContext, render_message_template};
 
 /// 单账号 `last_seen` 缓存上限，避免 7×24 长期挂机导致内存缓增。
 const MAX_LAST_SEEN_USERS: usize = 20_000;
@@ -97,8 +97,8 @@ struct AutoReplySession {
     account_id: String,
     phone: String,
     label: String,
-    /// 采用 `Option` 托管连接，在账号因连续异常或 PEER_FLOOD 被隔离时立刻置 `None` 释放套接字与代理桥接
-    managed: Option<ManagedClient>,
+    /// 采用 `Option<AccountSessionLease>` 共享全局单号连接，在账号因连续异常或 PEER_FLOOD 被隔离时立刻置 `None` 释放租约
+    lease: Option<AccountSessionLease>,
     last_seen: HashMap<i64, i32>,
     photo_cache: HashMap<String, Media>,
     consecutive_errors: u32,
@@ -135,16 +135,11 @@ pub(super) async fn run_auto_reply(
         let Some(acc) = mgr.storage.get_account(aid).ok().flatten() else {
             continue;
         };
-        mgr.evict_history_account(&acc.id).await;
-        match ManagedClient::connect_account(&acc, &settings).await {
-            Ok(managed) => {
-                if let Err(e) = managed.ensure_authorized().await {
-                    connect_errors.push(format!("{}: 登录失效 ({e})", acc.phone));
-                    continue;
-                }
+        match mgr.acquire_account_session(&acc, &settings).await {
+            Ok(lease) => {
                 // 初始化各私聊高水位消息 ID，确保不会误回复启动前的旧私信
                 let mut last_seen = HashMap::new();
-                let mut iter = managed.client.iter_dialogs();
+                let mut iter = lease.client().iter_dialogs();
                 let mut scanned = 0usize;
                 while scanned < 120 {
                     match tokio::time::timeout(Duration::from_secs(15), iter.next()).await {
@@ -165,7 +160,7 @@ pub(super) async fn run_auto_reply(
                     account_id: acc.id.clone(),
                     phone: acc.phone.clone(),
                     label: acc.display_label(),
-                    managed: Some(managed),
+                    lease: Some(lease),
                     last_seen,
                     photo_cache: HashMap::new(),
                     consecutive_errors: 0,
@@ -173,7 +168,9 @@ pub(super) async fn run_auto_reply(
                 });
             }
             Err(e) => {
-                connect_errors.push(format!("{}: 连接失败 ({e})", acc.phone));
+                let err_str = e.to_string();
+                mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
+                connect_errors.push(format!("{}: 连接/鉴权失败 ({err_str})", acc.phone));
             }
         }
     }
@@ -190,7 +187,8 @@ pub(super) async fn run_auto_reply(
 
     let poll_secs = cfg.poll_interval_secs.clamp(5, 300);
     let rule_filter: HashSet<String> = cfg.rule_ids.iter().cloned().collect();
-    let mut cooldowns: HashMap<(String, i64, String), Instant> = HashMap::new();
+    // 冷却缓存使用 UTC Unix 秒时间戳，与持久化表 auto_reply_cooldowns 对齐，重启不丢失
+    let mut cooldowns: HashMap<(String, i64, String), i64> = HashMap::new();
     let mut item_seq: i64 = 0;
 
     task.summary = format!(
@@ -213,7 +211,8 @@ pub(super) async fn run_auto_reply(
             .collect();
 
         if cooldowns.len() > 20_000 {
-            cooldowns.retain(|_, ts| ts.elapsed() < Duration::from_secs(24 * 3600));
+            let cutoff = Utc::now().timestamp() - 24 * 3600;
+            cooldowns.retain(|_, ts| *ts >= cutoff);
         }
 
         let mut active_sessions = 0usize;
@@ -221,11 +220,11 @@ pub(super) async fn run_auto_reply(
             if cancel.is_cancelled()
                 || sess.consecutive_errors >= 8
                 || sess.retired_reason.is_some()
-                || sess.managed.is_none()
+                || sess.lease.is_none()
             {
                 continue;
             }
-            let sess_client = sess.managed.as_ref().unwrap().client.clone();
+            let sess_client = sess.lease.as_ref().unwrap().client().clone();
             active_sessions += 1;
             prune_last_seen_if_needed(&mut sess.last_seen);
 
@@ -233,6 +232,7 @@ pub(super) async fn run_auto_reply(
             let mut iter = sess_client.iter_dialogs();
             let mut checked = 0usize;
             let mut poll_ok = true;
+            let mut poll_fatal_err: Option<String> = None;
 
             while checked < 50 {
                 if cancel.is_cancelled() {
@@ -265,13 +265,6 @@ pub(super) async fn run_auto_reply(
                             continue;
                         }
                         sess.last_seen.insert(uid, msg_id);
-                        if msg.outgoing() {
-                            continue;
-                        }
-                        let text = msg.text().trim().to_string();
-                        if text.is_empty() {
-                            continue;
-                        }
                         let Ok(Some(pref)) = u.to_ref().await else {
                             continue;
                         };
@@ -284,14 +277,84 @@ pub(super) async fn run_auto_reply(
                                 f
                             }
                         };
-                        incoming.push((uid, display, uname, pref, msg_id, text));
+
+                        // 修复「客户先发文字紧接着补发图片/表情导致漏回」：
+                        // 若最新消息是空文本媒体，或较上次高水位跨越了多条消息，则补拉最近 6 条来信并拼接未处理文本
+                        let direct_text = if !msg.outgoing() {
+                            msg.text().trim().to_string()
+                        } else {
+                            String::new()
+                        };
+                        let need_backfill = prev > 0
+                            && (msg_id > prev + 1 || (!msg.outgoing() && direct_text.is_empty()));
+                        let (eff_msg_id, eff_text) = if need_backfill {
+                            let mut parts: Vec<(i32, String)> = Vec::new();
+                            let mut miter = sess_client.iter_messages(pref).limit(6);
+                            while let Ok(Ok(Some(m))) =
+                                tokio::time::timeout(Duration::from_secs(10), miter.next()).await
+                            {
+                                if m.id() <= prev {
+                                    break;
+                                }
+                                if !m.outgoing() {
+                                    let t = m.text().trim().to_string();
+                                    if !t.is_empty() {
+                                        parts.push((m.id(), t));
+                                    }
+                                }
+                            }
+                            if parts.is_empty() {
+                                (msg_id, direct_text)
+                            } else {
+                                parts.sort_by_key(|(id, _)| *id);
+                                let reply_mid = parts.last().map(|(id, _)| *id).unwrap_or(msg_id);
+                                let combined = parts
+                                    .into_iter()
+                                    .map(|(_, t)| t)
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                (reply_mid, combined)
+                            }
+                        } else {
+                            (msg_id, direct_text)
+                        };
+
+                        if eff_text.is_empty() {
+                            continue;
+                        }
+                        incoming.push((uid, display, uname, pref, eff_msg_id, eff_text));
                     }
                     Ok(Ok(None)) => break,
-                    Ok(Err(_)) | Err(_) => {
+                    Ok(Err(e)) => {
+                        let msg = safe_invocation_error(&e);
+                        if is_fatal_auto_reply_error(&e) {
+                            poll_fatal_err = Some(msg);
+                        }
+                        poll_ok = false;
+                        break;
+                    }
+                    Err(_) => {
                         poll_ok = false;
                         break;
                     }
                 }
+            }
+
+            if let Some(fatal) = poll_fatal_err {
+                if let Some(l) = sess.lease.take() {
+                    l.invalidate().await;
+                }
+                mgr.record_account_runtime_issue_from_note(&sess.account_id, &fatal);
+                sess.retired_reason = Some(fatal.clone());
+                active_sessions = active_sessions.saturating_sub(1);
+                mgr.append_log(&sess.phone, "私聊自动回复", "失败", &fatal);
+                emit_alert_async(
+                    Arc::clone(&mgr.storage),
+                    "account_error",
+                    format!("自动回复账号异常隔离 ({})", sess.label),
+                    format!("轮询私聊时检测到账号受限或掉线：{fatal}\n已自动隔离该号，其余账号继续工作。"),
+                );
+                continue;
             }
 
             if poll_ok {
@@ -299,8 +362,10 @@ pub(super) async fn run_auto_reply(
             } else {
                 sess.consecutive_errors += 1;
                 if sess.consecutive_errors >= 8 {
-                    // 立即释放异常账号的长连接与代理桥接，并扣减活跃监听计数
-                    sess.managed = None;
+                    // 立即释放异常账号的长连接租约并驱逐陈旧连接，扣减活跃监听计数
+                    if let Some(l) = sess.lease.take() {
+                        l.invalidate().await;
+                    }
                     sess.retired_reason = Some("连续 8 次拉取私聊失败".into());
                     active_sessions = active_sessions.saturating_sub(1);
                     mgr.append_log(
@@ -321,19 +386,32 @@ pub(super) async fn run_auto_reply(
                 if cancel.is_cancelled() {
                     break;
                 }
-                let matched_rule = rules
-                    .iter()
-                    .find(|rule| match_auto_reply_rule(rule, &incoming_text));
-                let Some(rule) = matched_rule else {
+                let matched_pair = rules.iter().find_map(|rule| {
+                    match_auto_reply_rule_with_keyword(rule, &incoming_text)
+                        .map(|kw| (rule, kw))
+                });
+                let Some((rule, matched_kw)) = matched_pair else {
                     continue;
                 };
 
-                // 冷却期去重：避免同一用户反复触发或与机器人死循环互发
+                // 持久化冷却期去重：优先查内存缓存，缺失时回查数据库表，容器重启后也不重复骚扰同一客户
                 let cd_key = (sess.account_id.clone(), uid, rule.id.clone());
-                let cd_dur = Duration::from_secs(rule.cooldown_minutes.saturating_mul(60));
-                if cd_dur > Duration::ZERO {
-                    if let Some(prev_ts) = cooldowns.get(&cd_key) {
-                        if prev_ts.elapsed() < cd_dur {
+                let cd_secs = rule.cooldown_minutes.saturating_mul(60) as i64;
+                if cd_secs > 0 {
+                    let now_ts = Utc::now().timestamp();
+                    let last_ts = match cooldowns.get(&cd_key).copied() {
+                        Some(ts) => Some(ts),
+                        None => mgr
+                            .storage
+                            .get_auto_reply_cooldown(&sess.account_id, uid, &rule.id)
+                            .ok()
+                            .flatten()
+                            .inspect(|&ts| {
+                                cooldowns.insert(cd_key.clone(), ts);
+                            }),
+                    };
+                    if let Some(prev_ts) = last_ts {
+                        if now_ts.saturating_sub(prev_ts) < cd_secs {
                             task.skipped += 1;
                             mgr.save_task_snapshot(task);
                             continue;
@@ -355,11 +433,18 @@ pub(super) async fn run_auto_reply(
                     }
                 }
 
-                let rendered = render_spintax(&rule.reply_text);
+                let tpl_ctx = TemplateContext {
+                    name: &sender_name,
+                    username: &sender_uname,
+                    group_title: "",
+                    keyword: &matched_kw,
+                };
+                let rendered = render_message_template(&rule.reply_text, &tpl_ctx);
+                let parse_mode = rule.parse_mode.as_str();
                 let target_key = format!("dm:{uid}");
                 let mut hit_fatal_reason: Option<String> = None;
 
-                // 统一通过跨任务共享限流器发送（自动处理 FloodWait / SlowModeWait 退避，防止与群发/单发撞限流）
+                // 统一通过跨任务共享限流器发送（自动处理 FloodWait / SlowModeWait 退避，支持富文本与图文引用回复）
                 let send_res: Result<(), String> = if let Some(ref img_raw) = rule
                     .image_path
                     .as_deref()
@@ -397,12 +482,14 @@ pub(super) async fn run_auto_reply(
                                                 &client,
                                                 peer_ref,
                                                 &rendered_c,
-                                                "plain",
+                                                parse_mode,
                                                 &fname_c,
                                                 bytes_ref,
                                                 cached_ref,
+                                                Some(msg_id),
                                             )
                                             .await
+                                            .map(|(_, m)| m)
                                         }
                                     },
                                 )
@@ -445,8 +532,8 @@ pub(super) async fn run_auto_reply(
                         },
                         || {
                             let client = sess_client.clone();
-                            let input =
-                                build_formatted_message(&rendered, "plain").reply_to(Some(msg_id));
+                            let input = build_formatted_message(&rendered, parse_mode)
+                                .reply_to(Some(msg_id));
                             async move { client.send_message(peer_ref, input).await }
                         },
                     )
@@ -482,7 +569,14 @@ pub(super) async fn run_auto_reply(
 
                 match send_res {
                     Ok(()) => {
-                        cooldowns.insert(cd_key, Instant::now());
+                        let now_ts = Utc::now().timestamp();
+                        cooldowns.insert(cd_key, now_ts);
+                        let _ = mgr.storage.set_auto_reply_cooldown(
+                            &sess.account_id,
+                            uid,
+                            &rule.id,
+                            now_ts,
+                        );
                         let _ = mark_dialog_read(&sess_client, peer_ref).await;
                         task.succeeded += 1;
                         let preview_in: String = incoming_text.chars().take(40).collect();
@@ -522,8 +616,11 @@ pub(super) async fn run_auto_reply(
                         );
                         mgr.append_log(&sess.phone, "私聊自动回复", "失败", &err_msg);
                         if let Some(fatal) = hit_fatal_reason {
-                            // 立即断开被隔离账号的长连接并扣减活跃监听数，避免死号占用套接字或空等一轮轮询
-                            sess.managed = None;
+                            // 立即断开被隔离账号的长连接租约、回写账号健康台账并扣减活跃监听数
+                            mgr.record_account_runtime_issue_from_note(&sess.account_id, &fatal);
+                            if let Some(l) = sess.lease.take() {
+                                l.invalidate().await;
+                            }
                             sess.retired_reason = Some(fatal.clone());
                             active_sessions = active_sessions.saturating_sub(1);
                             emit_alert_async(

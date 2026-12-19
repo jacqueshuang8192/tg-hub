@@ -79,6 +79,10 @@ const interval = ref<number>(typeof initDraft.interval === 'number' ? initDraft.
 const intervalMax = ref<number | string>(
   initDraft.intervalMax !== undefined ? initDraft.intervalMax : '',
 )
+const activeStart = ref<string>(
+  typeof initDraft.activeStart === 'string' ? initDraft.activeStart : '',
+)
+const activeEnd = ref<string>(typeof initDraft.activeEnd === 'string' ? initDraft.activeEnd : '')
 const historyScope = ref<'recent1000' | 'new_only' | 'all'>(
   initDraft.historyScope === 'new_only' || initDraft.historyScope === 'all'
     ? initDraft.historyScope
@@ -109,6 +113,9 @@ if (props.mode === 'list' && store.directListDraftTargets) {
   store.directListDraftTargets = ''
 }
 const consent = ref(false)
+const useDedupLedger = ref<boolean>(
+  typeof initDraft.useDedupLedger === 'boolean' ? initDraft.useDedupLedger : true,
+)
 // 防连点提交锁，避免连续点击创建重复私信/监听任务
 const submitting = ref(false)
 
@@ -143,6 +150,8 @@ function hydrateDraftForMode(m: DirectMode) {
     link.value = typeof d.link === 'string' ? d.link : ''
     interval.value = typeof d.interval === 'number' ? d.interval : 15
     intervalMax.value = d.intervalMax !== undefined ? d.intervalMax : ''
+    activeStart.value = typeof d.activeStart === 'string' ? d.activeStart : ''
+    activeEnd.value = typeof d.activeEnd === 'string' ? d.activeEnd : ''
     historyScope.value =
       d.historyScope === 'new_only' || d.historyScope === 'all' ? d.historyScope : 'recent1000'
     keywordsText.value = typeof d.keywordsText === 'string' ? d.keywordsText : ''
@@ -162,6 +171,7 @@ function hydrateDraftForMode(m: DirectMode) {
     // 切换不同私信模式时同步重置已上传配图与同意勾选，防止跨模式串图
     uploadedImages.value = []
     consent.value = false
+    useDedupLedger.value = typeof d.useDedupLedger === 'boolean' ? d.useDedupLedger : true
   })
 }
 
@@ -178,12 +188,15 @@ watch(
     link,
     interval,
     intervalMax,
+    activeStart,
+    activeEnd,
     historyScope,
     keywordsText,
     excludeKeywordsText,
     matchMode,
     listReaderAccountId,
     customTargetsText,
+    useDedupLedger,
   ],
   () => {
     if (draftCtrl.isSuppressed()) return
@@ -199,12 +212,15 @@ watch(
       link: link.value,
       interval: interval.value,
       intervalMax: intervalMax.value,
+      activeStart: activeStart.value,
+      activeEnd: activeEnd.value,
       historyScope: historyScope.value,
       keywordsText: keywordsText.value,
       excludeKeywordsText: excludeKeywordsText.value,
       matchMode: matchMode.value,
       listReaderAccountId: listReaderAccountId.value,
       customTargetsText: customTargetsText.value,
+      useDedupLedger: useDedupLedger.value,
     })
   },
   { deep: true },
@@ -229,7 +245,7 @@ const modeMeta = computed(() => {
   if (props.mode === 'batch') {
     return {
       title: '批量单发（读取可见群成员）',
-      desc: '按批次读取群内当前账号可见的成员（不绕过隐藏设置），支持图片+配文、多发送账号轮询池与每日发送上限。',
+      desc: '按批次读取群内当前账号可见的成员（不绕过隐藏设置），默认接入全局防重账本与黑名单，支持图片+配文、多发送号轮询池、限流切号接力与持久化每日发送上限。',
       kind: 'direct_batch' as TaskKind,
       button: '创建批量单发任务',
     }
@@ -374,6 +390,9 @@ async function submit() {
       exclude_keywords: excludeKeywords,
       match_mode: matchMode.value,
       consent_confirmed: consent.value,
+      use_dedup_ledger: useDedupLedger.value,
+      active_start: activeStart.value.trim() || null,
+      active_end: activeEnd.value.trim() || null,
     })
     draftCtrl.runSilently(() => {
       taskName.value = ''
@@ -407,13 +426,24 @@ async function loadDedupList() {
 }
 
 async function addBlacklist() {
-  if (!blacklistInput.value.trim()) return toast('请输入要拉黑屏蔽的用户数字 ID', 'error')
+  if (!blacklistInput.value.trim()) return toast('请输入要拉黑屏蔽的用户数字 ID 或 @用户名', 'error')
   blacklistBusy.value = true
   try {
     const res = await api.dedupAddBlacklist(blacklistInput.value)
     blacklistInput.value = ''
     await Promise.all([loadDedupList(), refreshDashboard()])
-    toast(`已加入 ${res.added} 条黑名单用户 ID（监控私发将永久跳过）`, 'success')
+    const resolvedNote =
+      res.resolved_usernames && res.resolved_usernames > 0
+        ? `（含自动解析 @用户名 ${res.resolved_usernames} 个）`
+        : ''
+    const failedNote =
+      res.failed_usernames && res.failed_usernames.length > 0
+        ? `；未能解析：${res.failed_usernames.slice(0, 5).join(', ')}`
+        : ''
+    toast(
+      `已加入 ${res.added} 条黑名单用户${resolvedNote}${failedNote}`,
+      res.failed_usernames && res.failed_usernames.length > 0 ? 'info' : 'success',
+    )
   } catch (e: any) {
     toast(e.message, 'error')
   } finally {
@@ -499,7 +529,7 @@ async function del(id: string) {
           <h3 class="text-[14.5px] font-semibold text-slate-900">{{ modeMeta.title }}</h3>
           <p class="mt-0.5 text-xs text-slate-500">{{ modeMeta.desc }}</p>
         </div>
-        <div v-if="mode !== 'batch'" class="flex flex-wrap items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
           <span class="badge badge-green tabular-nums">
             <ShieldCheck class="h-3.5 w-3.5" />
             去重库 {{ store.dedup.total }} 条（已发 {{ store.dedup.sent }}）
@@ -561,7 +591,8 @@ async function del(id: string) {
             min="0"
             max="10000"
             class="input tabular-nums"
-            placeholder="例如 20（防封阈值）"
+            placeholder="例如 20（监控达上限自动跨日恢复）"
+            title="独立持久化计数不受日志清空影响；7×24 监控/关键词模式达今日上限后自动休眠至次日 00:00 重置恢复"
           />
         </div>
       </div>
@@ -720,7 +751,7 @@ async function del(id: string) {
           <label class="mb-1.5 block text-xs font-medium text-slate-600">单条间隔（秒）</label>
           <input v-model.number="interval" type="number" min="1" max="86400" class="input tabular-nums" />
         </div>
-        <div class="w-48">
+        <div class="w-40">
           <label class="mb-1.5 block text-xs font-medium text-slate-600">随机上限（留空固定）</label>
           <input
             v-model="intervalMax"
@@ -731,11 +762,28 @@ async function del(id: string) {
             placeholder="例如 30"
           />
         </div>
+        <div>
+          <label
+            class="mb-1.5 block text-xs font-medium text-slate-600"
+            title="留空表示 24 小时发送；设置后处于非活跃静默时段将自动休眠等待至窗口开启再发送"
+          >
+            活跃时段（留空全天）
+          </label>
+          <div class="flex items-center gap-1">
+            <input v-model="activeStart" type="time" class="input !w-28 !px-1.5 !text-xs" title="开始发送时间" />
+            <span class="text-xs text-slate-400">~</span>
+            <input v-model="activeEnd" type="time" class="input !w-28 !px-1.5 !text-xs" title="停止休眠时间" />
+          </div>
+        </div>
       </div>
 
       <div v-if="contentMode === 'text'" class="space-y-2">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <label class="text-xs font-medium text-slate-600">私信文字（每人最多发送一次，支持 Spintax）</label>
+          <label class="text-xs font-medium text-slate-600">
+            私信文字（支持 Spintax 与
+            <code v-pre>{{name}}</code> / <code v-pre>{{first_name}}</code> / <code v-pre>{{username}}</code> /
+            <code v-pre>{{group_title}}</code> / <code v-pre>{{keyword}}</code>）
+          </label>
           <select v-model="parseMode" class="select !w-auto !py-1 !text-xs">
             <option value="plain">纯文本</option>
             <option value="markdown">Markdown</option>
@@ -743,7 +791,7 @@ async function del(id: string) {
           </select>
         </div>
         <MessageTemplateBar v-model="text" category="direct" />
-        <textarea v-model="text" rows="3" class="textarea" placeholder="请输入要发送的私信内容，支持 {词A|词B} 随机化…"></textarea>
+        <textarea v-model="text" rows="3" class="textarea" placeholder="请输入要发送的私信内容，支持 {词A|词B} 随机化与 {{name}} 变量…"></textarea>
       </div>
       <div v-else-if="contentMode === 'photo'" class="space-y-2.5">
         <div class="flex flex-wrap items-center gap-3">
@@ -791,10 +839,16 @@ async function del(id: string) {
       </div>
 
       <div class="surface-muted flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-        <label class="flex cursor-pointer items-center gap-2.5 text-xs text-slate-700">
-          <input type="checkbox" v-model="consent" />
-          <span>我确认本次将接收消息的人员已同意接收此次私信（单号遇限流自动切换号池或停止，绝不重复重发）</span>
-        </label>
+        <div class="space-y-1.5">
+          <label class="flex cursor-pointer items-center gap-2.5 text-xs text-slate-700">
+            <input type="checkbox" v-model="useDedupLedger" />
+            <span>接入全局防重账本与黑名单（跳过已触达及拉黑用户，支持全模式防重复骚扰）</span>
+          </label>
+          <label class="flex cursor-pointer items-center gap-2.5 text-xs text-slate-700">
+            <input type="checkbox" v-model="consent" />
+            <span>我确认本次将接收消息的人员已同意接收此次私信（单号遇限流自动切换号池或冷却，绝不重复重发）</span>
+          </label>
+        </div>
         <button class="btn btn-primary shrink-0" :disabled="submitting" @click="submit">
           <Send class="h-3.5 w-3.5" />
           {{ submitting ? '创建中…' : modeMeta.button }}
@@ -914,7 +968,7 @@ async function del(id: string) {
             <input
               v-model="blacklistInput"
               class="input flex-1 !bg-[var(--surface)] !text-xs mono"
-              placeholder="批量导入屏蔽黑名单 User ID（空格或逗号分隔，例如 123456, 789012）"
+              placeholder="批量导入黑名单：支持数字 User ID 或 @用户名 / t.me/username（空格或逗号分隔）"
             />
             <button class="btn btn-xs" :disabled="blacklistBusy" @click="addBlacklist">
               <Ban class="h-3 w-3" />

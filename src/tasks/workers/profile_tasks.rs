@@ -163,17 +163,21 @@ pub(super) async fn run_profile_edit(
             Some(avatar_jpegs[pos].as_slice())
         };
 
-        mgr.evict_history_account(&acc.id).await;
         let (updated, any_failed) = apply_profile_plan(
             &acc,
             &per_plan,
             avatar_slice,
             &settings,
+            &mgr.history_pool,
+            &mgr.limiter,
             cancel,
             |field, state, note| {
                 seq_counter += 1;
                 let fkey = format!("field:{aid}:{field}");
                 mgr.record_item(&task.id, &fkey, seq_counter, &label, field, state, note);
+                if state == "失败" {
+                    mgr.record_account_runtime_issue_from_note(&acc.id, note);
+                }
                 if state != "执行中" {
                     mgr.append_log(&phone, &format!("修改{field}"), state, note);
                     field_notes.push(format!("{field}:{state}"));

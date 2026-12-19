@@ -385,3 +385,60 @@ pub fn render_spintax(input: &str) -> String {
 
     current
 }
+
+/// 话术上下文动态变量集合（用于私信、自动回复与群发的个性化渲染）。
+#[derive(Debug, Clone, Default)]
+pub struct TemplateContext<'a> {
+    pub name: &'a str,
+    pub username: &'a str,
+    pub group_title: &'a str,
+    pub keyword: &'a str,
+}
+
+/// 渲染 Spintax 随机话术并替换上下文动态变量：
+/// `{{name}}` / `{{first_name}}` / `{{username}}` / `{{group_title}}` / `{{group}}` / `{{keyword}}` / `{{date}}` / `{{time}}`。
+pub fn render_message_template(input: &str, ctx: &TemplateContext<'_>) -> String {
+    let mut rendered = render_spintax(input);
+    if !rendered.contains("{{") {
+        return rendered;
+    }
+
+    let trimmed_name = ctx.name.trim();
+    let display_name = if trimmed_name.is_empty() || trimmed_name == "未设置姓名" {
+        "朋友"
+    } else {
+        trimmed_name
+    };
+    let first_name = display_name
+        .split_whitespace()
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(display_name);
+
+    let uname_clean = ctx.username.trim().trim_start_matches('@');
+    let uname_display = if uname_clean.is_empty() {
+        String::new()
+    } else {
+        format!("@{uname_clean}")
+    };
+
+    let now = chrono::Local::now();
+    let date_str = now.format("%Y-%m-%d").to_string();
+    let time_str = now.format("%H:%M").to_string();
+
+    for (needle, val) in [
+        ("{{name}}", display_name),
+        ("{{first_name}}", first_name),
+        ("{{username}}", uname_display.as_str()),
+        ("{{group_title}}", ctx.group_title.trim()),
+        ("{{group}}", ctx.group_title.trim()),
+        ("{{keyword}}", ctx.keyword.trim()),
+        ("{{date}}", date_str.as_str()),
+        ("{{time}}", time_str.as_str()),
+    ] {
+        if rendered.contains(needle) {
+            rendered = rendered.replace(needle, val);
+        }
+    }
+    rendered
+}

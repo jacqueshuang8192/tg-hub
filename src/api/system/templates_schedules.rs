@@ -257,6 +257,17 @@ pub(crate) fn validate_schedule_payload(
     job_type: &str,
     payload: &serde_json::Value,
 ) -> AppResult<()> {
+    let parse_hhmm = |raw: &str| -> bool {
+        let mut parts = raw.trim().split(':');
+        let Some(h) = parts.next().and_then(|v| v.parse::<u32>().ok()) else {
+            return false;
+        };
+        let Some(m) = parts.next().and_then(|v| v.parse::<u32>().ok()) else {
+            return false;
+        };
+        parts.next().is_none() && h <= 23 && m <= 59
+    };
+
     match job_type {
         "broadcast" => {
             let cfg: BroadcastTaskConfig = serde_json::from_value(payload.clone())
@@ -264,7 +275,32 @@ pub(crate) fn validate_schedule_payload(
             if cfg.targets.is_empty() {
                 return Err(AppError::bad_request("定时群发计划至少需要选择一个目标群组/频道"));
             }
+            crate::telegram::parser::validate_broadcast_content(&cfg.content, true)?;
             crate::config::validate_content_upload_paths(uploads_dir, &cfg.content)?;
+            if !(1..=86_400).contains(&cfg.interval) {
+                return Err(AppError::bad_request("定时群发间隔必须为 1–86400 秒"));
+            }
+            if let Some(mx) = cfg.interval_max {
+                if mx < cfg.interval || mx > 86_400 {
+                    return Err(AppError::bad_request("定时群发随机间隔上限必须不小于下限且不超过 86400 秒"));
+                }
+            }
+            if cfg.rounds > 10_000 {
+                return Err(AppError::bad_request("定时群发轮数上限为 10000 轮"));
+            }
+            if cfg.round_interval > 86_400 {
+                return Err(AppError::bad_request("定时群发轮次等待间隔不能超过 86400 秒"));
+            }
+            let st = cfg.active_start.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let ed = cfg.active_end.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if st.is_some() != ed.is_some() {
+                return Err(AppError::bad_request("定时群发活跃时段需同时填写开始和结束时间"));
+            }
+            if let (Some(a), Some(b)) = (st, ed) {
+                if !parse_hhmm(a) || !parse_hhmm(b) {
+                    return Err(AppError::bad_request("定时群发活跃时段格式无效，需为 HH:MM"));
+                }
+            }
         }
         "warmup" => {
             let cfg: WarmupTaskConfig = serde_json::from_value(payload.clone())
@@ -275,8 +311,23 @@ pub(crate) fn validate_schedule_payload(
                     "定时养号计划请至少填写一个公开频道，或启用收藏夹保活",
                 ));
             }
+            if cfg.action_interval_min > 3600
+                || cfg.action_interval_max > 3600
+                || cfg.action_interval_max < cfg.action_interval_min
+            {
+                return Err(AppError::bad_request("定时养号动作间隔范围无效（需 0–3600 秒且上限不小于下限）"));
+            }
+            if cfg.account_interval > 86_400 {
+                return Err(AppError::bad_request("定时养号账号间隔不能超过 86400 秒"));
+            }
         }
-        "login_check" | "restriction_check" => {}
+        "login_check" | "restriction_check" => {
+            if let Some(iv) = payload.get("interval").and_then(|v| v.as_u64()) {
+                if iv > 86_400 {
+                    return Err(AppError::bad_request("定时体检间隔不能超过 86400 秒"));
+                }
+            }
+        }
         _ => return Err(AppError::bad_request("不支持的定时任务类型")),
     }
     Ok(())

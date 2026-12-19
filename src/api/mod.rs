@@ -175,9 +175,17 @@ pub fn build_router(state: AppState) -> Router {
         // Broadcast
         .route("/broadcast/image", post(broadcast::upload_image))
         .route("/broadcast/tasks", post(broadcast::create_task))
-        // Direct messages, lead scraping, auto-reply & dedup ledger
+        // Direct messages, lead scraping, persistent lead pool, auto-reply & dedup ledger
         .route("/direct/tasks", post(direct::create_task))
         .route("/direct/scrape", post(direct::scrape_leads))
+        .route(
+            "/direct/leads",
+            get(direct::list_lead_pool)
+                .post(direct::save_lead_pool)
+                .delete(direct::clear_lead_pool),
+        )
+        .route("/direct/leads/delete", post(direct::delete_lead_pool))
+        .route("/direct/leads/export", get(direct::export_lead_pool_csv))
         .route("/direct/dedup", get(direct::dedup_stats).delete(direct::dedup_clear))
         .route("/direct/dedup/list", get(direct::dedup_list))
         .route("/direct/dedup/export", get(direct::dedup_export_csv))

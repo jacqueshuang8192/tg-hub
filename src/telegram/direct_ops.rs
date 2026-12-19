@@ -18,8 +18,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{
-    AppError, AppResult, extract_wait_error, is_auth_invalid_error, is_uncertain_network_error,
-    safe_invocation_error,
+    AppError, AppResult, extract_wait_error, is_account_frozen_error, is_auth_invalid_error,
+    is_peer_flood_error, is_uncertain_network_error, safe_invocation_error,
 };
 use crate::models::{
     AutoReplyRule, BroadcastContent, DirectRecipient, JoinedGroupInfo, ScrapedLead, WatchOptions,
@@ -29,7 +29,8 @@ use crate::telegram::broadcast_ops::{
     ResolvedForward, build_formatted_message, forward_message_with_options, send_photo_with_cache,
 };
 use crate::telegram::group_ops::load_dialog_map;
-use crate::telegram::parser::render_spintax;
+use crate::telegram::limiter::{BroadcastLimiter, PolicyWaitOutcome, request_with_wait_policy};
+use crate::telegram::parser::{TemplateContext, render_message_template};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReadProgress {
@@ -88,7 +89,11 @@ pub async fn find_group_for_direct(
     Ok((info, peer_ref))
 }
 
-fn user_to_recipient(user: &User, own_id: i64) -> Result<DirectRecipient, &'static str> {
+fn user_to_recipient(
+    user: &User,
+    own_id: i64,
+    source_group_title: &str,
+) -> Result<DirectRecipient, &'static str> {
     if user.is_bot() {
         return Err("bot");
     }
@@ -118,6 +123,8 @@ fn user_to_recipient(user: &User, own_id: i64) -> Result<DirectRecipient, &'stat
         name,
         username,
         min,
+        source_group_title: source_group_title.to_string(),
+        matched_keyword: String::new(),
     })
 }
 
@@ -125,6 +132,7 @@ fn user_to_recipient(user: &User, own_id: i64) -> Result<DirectRecipient, &'stat
 pub async fn stream_group_members<F>(
     client: Client,
     peer_ref: PeerRef,
+    source_group_title: String,
     own_id: i64,
     tx: mpsc::Sender<DirectRecipient>,
     cancel: CancellationToken,
@@ -149,7 +157,7 @@ where
         match tokio::time::timeout(Duration::from_secs(25), iter.next()).await {
             Ok(Ok(Some(part))) => {
                 prog.scanned += 1;
-                match user_to_recipient(&part.user, own_id) {
+                match user_to_recipient(&part.user, own_id, &source_group_title) {
                     Ok(rec) => {
                         if !seen.insert(rec.user_id) {
                             prog.duplicate += 1;
@@ -242,38 +250,53 @@ impl KeywordMatcher {
         })
     }
 
-    /// 评估消息文本是否命中规则：
-    /// - 若存在排除词且文本非空并包含排除词，直接拒绝；
-    /// - 若未开启关键词触发（仅配置排除词），纯媒体/无文本消息不含排除词，默认放行；
-    /// - 若开启关键词触发，则空文本无法命中，返回 `false`。
-    pub fn is_match(&self, text: &str) -> bool {
+    /// 返回命中的具体关键词片段（若未开启关键词规则则返回 `Some("")` 表示无词放行，未命中返回 `None`）。
+    pub fn find_matched_keyword(&self, text: &str) -> Option<String> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
-            return !self.active;
+            return if self.active { None } else { Some(String::new()) };
         }
         let lower = trimmed.to_lowercase();
         if !self.exclude_plain.is_empty()
             && self.exclude_plain.iter().any(|ex| lower.contains(ex))
         {
-            return false;
+            return None;
         }
         if !self.active {
-            return true;
+            return Some(String::new());
         }
         if self.is_regex {
-            self.include_regex.iter().any(|re| re.is_match(trimmed))
+            for re in &self.include_regex {
+                if let Some(m) = re.find(trimmed) {
+                    return Some(m.as_str().to_string());
+                }
+            }
+            None
         } else {
-            self.include_plain.iter().any(|kw| lower.contains(kw))
+            self.include_plain
+                .iter()
+                .find(|kw| lower.contains(kw.as_str()))
+                .cloned()
         }
+    }
+
+    /// 评估消息文本是否命中规则：
+    /// - 若存在排除词且文本非空并包含排除词，直接拒绝；
+    /// - 若未开启关键词触发（仅配置排除词），纯媒体/无文本消息不含排除词，默认放行；
+    /// - 若开启关键词触发，则空文本无法命中，返回 `false`。
+    pub fn is_match(&self, text: &str) -> bool {
+        self.find_matched_keyword(text).is_some()
     }
 }
 
 /// Scan group message history (per `watch.history_limit`) then poll forward continuously for new messages.
 /// Extracts human message authors, optionally filters by include/exclude keywords (substring or regex),
 /// deduplicates via `Storage` (`detection_sent.sqlite3`), and pushes eligible recipients to `tx`.
+#[allow(clippy::too_many_arguments)]
 pub async fn watch_chat_authors<F>(
     client: Client,
     peer_ref: PeerRef,
+    source_group_title: String,
     own_ids: HashSet<i64>,
     watch: WatchOptions,
     storage: Arc<Storage>,
@@ -334,6 +357,7 @@ where
                     prog.scanned += 1;
                     process_message_author(
                         &msg,
+                        &source_group_title,
                         &own_ids,
                         &matcher,
                         false,
@@ -457,6 +481,7 @@ where
                 prog.scanned += 1;
                 process_message_author(
                     msg,
+                    &source_group_title,
                     &own_ids,
                     &matcher,
                     keyword_mode,
@@ -477,6 +502,7 @@ where
 #[allow(clippy::too_many_arguments)]
 async fn process_message_author(
     msg: &grammers_client::message::Message,
+    source_group_title: &str,
     own_ids: &HashSet<i64>,
     matcher: &KeywordMatcher,
     keyword_mode: bool,
@@ -492,16 +518,23 @@ async fn process_message_author(
     }
 
     // Keyword & exclude-keyword filter
-    if keyword_mode {
-        if !matcher.is_match(msg.text()) {
-            prog.unmatched += 1;
-            return;
+    let matched_kw = if keyword_mode {
+        match matcher.find_matched_keyword(msg.text()) {
+            Some(kw) => {
+                prog.matched += 1;
+                kw
+            }
+            None => {
+                prog.unmatched += 1;
+                return;
+            }
         }
-        prog.matched += 1;
     } else if !matcher.exclude_plain.is_empty() && !matcher.is_match(msg.text()) {
         prog.filtered += 1;
         return;
-    }
+    } else {
+        String::new()
+    };
 
     let sender = match msg.sender() {
         Some(Peer::User(u)) => u,
@@ -568,6 +601,8 @@ async fn process_message_author(
             name,
             username,
             min,
+            source_group_title: source_group_title.to_string(),
+            matched_keyword: matched_kw,
         })
         .await;
 }
@@ -634,23 +669,42 @@ pub async fn resolve_recipient_peer(
 
 pub enum DirectSendOutcome {
     Sent(String),
+    Stopped,
     #[allow(dead_code)]
     Skipped(String),
     FailedContinue(String),
+    /// 遇到较长 FloodWait（超过单条内联等待阈值）：记录冷却并返回等待秒数，由号池自动切号接力
+    FloodCooldown {
+        wait_secs: u64,
+        note: String,
+    },
     StopWithReason(String, String), // (item_state, note)
 }
 
-/// Send one direct message (text, photo+caption with `copy_media` reuse, or forward with optional drop_author).
+/// 单条私信最大内联等待 `FloodWait` 秒数；超过此值立即交由多发送号池切号接力，避免单个限流号卡住全队列。
+const DIRECT_MAX_INLINE_FLOOD_SECS: u64 = 120;
+
+/// Send one direct message (text, photo+caption with `copy_media` reuse, or forward with optional drop_author),
+/// coordinated through the shared cross-task [`BroadcastLimiter`] to prevent same-account rate-limit collisions.
 #[allow(clippy::too_many_arguments)]
-pub async fn send_one_direct(
+pub async fn send_one_direct<R>(
     sender_client: &Client,
+    account_id: &str,
+    target_key: &str,
+    recipient: &DirectRecipient,
     recipient_peer: PeerRef,
     content: &BroadcastContent,
     preloaded_images: &[(String, Vec<u8>)],
     image_seq: usize,
     photo_cache: &mut HashMap<usize, Media>,
     forward_src: Option<&ResolvedForward>,
-) -> DirectSendOutcome {
+    limiter: &BroadcastLimiter,
+    cancel: &CancellationToken,
+    mut report_wait: R,
+) -> DirectSendOutcome
+where
+    R: FnMut(&str, u64),
+{
     let parse_mode = content.parse_mode.as_str();
     let photo_idx = if !preloaded_images.is_empty() {
         Some(image_seq % preloaded_images.len())
@@ -658,72 +712,91 @@ pub async fn send_one_direct(
         None
     };
     let cached_media = photo_idx.and_then(|idx| photo_cache.get(&idx).cloned());
+    let tpl_ctx = TemplateContext {
+        name: &recipient.name,
+        username: &recipient.username,
+        group_title: &recipient.source_group_title,
+        keyword: &recipient.matched_keyword,
+    };
+    let rendered_text = if content.kind == "text" || content.kind == "photo" {
+        render_message_template(&content.text, &tpl_ctx)
+    } else {
+        String::new()
+    };
 
-    let res = tokio::time::timeout(Duration::from_secs(30), async {
-        match content.kind.as_str() {
-            "text" => {
-                let rendered = render_spintax(&content.text);
-                sender_client
-                    .send_message(recipient_peer, build_formatted_message(&rendered, parse_mode))
+    let res = request_with_wait_policy(
+        limiter,
+        account_id,
+        target_key,
+        Some(DIRECT_MAX_INLINE_FLOOD_SECS),
+        Some(60),
+        cancel,
+        &mut report_wait,
+        || async {
+            match content.kind.as_str() {
+                "text" => sender_client
+                    .send_message(recipient_peer, build_formatted_message(&rendered_text, parse_mode))
+                    .await
+                    .map(|_| None),
+                "photo" => {
+                    let Some(idx) = photo_idx else {
+                        return Err(grammers_mtsender::InvocationError::Dropped("未找到待发送图片"));
+                    };
+                    let (fname, bytes) = &preloaded_images[idx];
+                    send_photo_with_cache(
+                        sender_client,
+                        recipient_peer,
+                        &rendered_text,
+                        parse_mode,
+                        fname,
+                        bytes,
+                        cached_media.as_ref(),
+                        None,
+                    )
+                    .await
+                    .map(|(_, med)| med)
+                }
+                "forward" => {
+                    // 安全判空，避免异常状态触发工作线程 panic
+                    let Some(src) = forward_src else {
+                        return Err(grammers_mtsender::InvocationError::Dropped(
+                            "转发源消息尚未解析",
+                        ));
+                    };
+                    forward_message_with_options(
+                        sender_client,
+                        recipient_peer,
+                        src,
+                        content.drop_author,
+                        None,
+                    )
                     .await
                     .map(|_| None)
+                }
+                _ => Err(grammers_mtsender::InvocationError::Dropped(
+                    "仅支持文字、图片+配文或转发频道消息",
+                )),
             }
-            "photo" => {
-                let Some(idx) = photo_idx else {
-                    return Err(grammers_mtsender::InvocationError::Dropped("未找到待发送图片"));
-                };
-                let (fname, bytes) = &preloaded_images[idx];
-                let rendered = render_spintax(&content.text);
-                send_photo_with_cache(
-                    sender_client,
-                    recipient_peer,
-                    &rendered,
-                    parse_mode,
-                    fname,
-                    bytes,
-                    cached_media.as_ref(),
-                )
-                .await
-            }
-            "forward" => {
-                // 安全判空，避免异常状态触发工作线程 panic
-                let Some(src) = forward_src else {
-                    return Err(grammers_mtsender::InvocationError::Dropped(
-                        "转发源消息尚未解析",
-                    ));
-                };
-                forward_message_with_options(sender_client, recipient_peer, src, content.drop_author)
-                    .await
-                    .map(|_| None)
-            }
-            _ => Err(grammers_mtsender::InvocationError::Dropped(
-                "仅支持文字、图片+配文或转发频道消息",
-            )),
-        }
-    })
+        },
+    )
     .await;
 
     match res {
-        Ok(Ok(maybe_media)) => {
+        Ok(maybe_media) => {
             if let (Some(idx), Some(m)) = (photo_idx, maybe_media) {
                 photo_cache.insert(idx, m);
             }
             DirectSendOutcome::Sent("Telegram 已确认发送".into())
         }
-        Err(_) => DirectSendOutcome::StopWithReason(
-            "结果未知".into(),
-            "发送超时或连接中断，可能已送达；已停止，未自动重发".into(),
-        ),
-        Ok(Err(e)) => {
+        Err(PolicyWaitOutcome::Stopped) => DirectSendOutcome::Stopped,
+        Err(PolicyWaitOutcome::FloodDeferred(secs))
+        | Err(PolicyWaitOutcome::SlowModeDeferred(secs)) => DirectSendOutcome::FloodCooldown {
+            wait_secs: secs,
+            note: format!("平台限流需等待 {secs} 秒，该号已进入定时冷却并自动切换其他健康号"),
+        },
+        Err(PolicyWaitOutcome::Error(e)) => {
             let msg = safe_invocation_error(&e);
-            if extract_wait_error(&e).is_some() {
-                return DirectSendOutcome::StopWithReason("失败".into(), format!("{msg}；遇到限流已停止"));
-            }
-            if is_auth_invalid_error(&e) {
-                return DirectSendOutcome::StopWithReason("失败".into(), msg);
-            }
-            if matches!(&e, grammers_mtsender::InvocationError::Rpc(rpc) if rpc.name == "PEER_FLOOD")
-            {
+            if is_auth_invalid_error(&e) || is_peer_flood_error(&e) || is_account_frozen_error(&e) {
                 return DirectSendOutcome::StopWithReason("失败".into(), msg);
             }
             if is_uncertain_network_error(&e) {
@@ -747,14 +820,14 @@ pub async fn send_one_direct(
     }
 }
 
-/// 评估单条私聊自动回复规则是否命中来信正文（支持 `any` 兜底欢迎语、`contains` 与 `regex` 及排除词）。
-pub fn match_auto_reply_rule(rule: &AutoReplyRule, text: &str) -> bool {
+/// 评估单条私聊自动回复规则并返回命中的关键词（`any` 模式返回 `Some("")`，未命中返回 `None`）。
+pub fn match_auto_reply_rule_with_keyword(rule: &AutoReplyRule, text: &str) -> Option<String> {
     if !rule.enabled {
-        return false;
+        return None;
     }
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
     let lower = trimmed.to_lowercase();
     if rule
@@ -764,10 +837,10 @@ pub fn match_auto_reply_rule(rule: &AutoReplyRule, text: &str) -> bool {
         .filter(|s| !s.is_empty())
         .any(|ex| lower.contains(&ex))
     {
-        return false;
+        return None;
     }
     if rule.match_mode.eq_ignore_ascii_case("any") {
-        return true;
+        return Some(String::new());
     }
     let wo = WatchOptions {
         history_limit: None,
@@ -776,8 +849,53 @@ pub fn match_auto_reply_rule(rule: &AutoReplyRule, text: &str) -> bool {
         match_mode: rule.match_mode.clone(),
     };
     KeywordMatcher::build(&wo)
-        .map(|m| m.active && m.is_match(trimmed))
-        .unwrap_or(false)
+        .ok()
+        .filter(|m| m.active)
+        .and_then(|m| m.find_matched_keyword(trimmed))
+}
+
+/// 评估单条私聊自动回复规则是否命中来信正文（支持 `any` 兜底欢迎语、`contains` 与 `regex` 及排除词）。
+#[allow(dead_code)]
+pub fn match_auto_reply_rule(rule: &AutoReplyRule, text: &str) -> bool {
+    match_auto_reply_rule_with_keyword(rule, text).is_some()
+}
+
+/// 解析用户的活跃度等级与可读标签（用于线索采集按活跃度过滤）。
+/// 返回 `(tier, label)`：1=在线/近期活跃（3天内），2=一周内，3=一月内，4=更早，5=未知。
+pub fn classify_user_activity(user: &User, now_ts: i64) -> (u8, &'static str) {
+    let tl::enums::User::User(raw) = &user.raw else {
+        return (5, "未知");
+    };
+    match raw.status.as_ref() {
+        Some(tl::enums::UserStatus::Online(_)) => (1, "在线"),
+        Some(tl::enums::UserStatus::Recently(_)) => (1, "近期活跃"),
+        Some(tl::enums::UserStatus::Offline(off)) => {
+            let age = now_ts.saturating_sub(off.was_online as i64);
+            if age <= 3 * 86_400 {
+                (1, "近期活跃")
+            } else if age <= 7 * 86_400 {
+                (2, "一周内")
+            } else if age <= 30 * 86_400 {
+                (3, "一月内")
+            } else {
+                (4, "更早")
+            }
+        }
+        Some(tl::enums::UserStatus::LastWeek(_)) => (2, "一周内"),
+        Some(tl::enums::UserStatus::LastMonth(_)) => (3, "一月内"),
+        _ => (5, "未知"),
+    }
+}
+
+/// 判断用户活跃等级是否满足筛选条件（`"all"` / `"online_or_recently"` / `"within_week"` / `"within_month"`）。
+pub fn activity_tier_matches_filter(tier: u8, filter: &str) -> bool {
+    match filter.trim().to_ascii_lowercase().as_str() {
+        "" | "all" => true,
+        "online_or_recently" | "recent" => tier <= 1,
+        "within_week" | "week" => tier <= 2,
+        "within_month" | "month" => tier <= 3,
+        _ => true,
+    }
 }
 
 /// 群成员 / 活跃发言者线索采集参数。
@@ -790,6 +908,10 @@ pub struct ScrapeOptions {
     pub exclude_bots: bool,
     pub exclude_admins: bool,
     pub exclude_dedup: bool,
+    /// 活跃度过滤：`"all"` | `"online_or_recently"` | `"within_week"` | `"within_month"`
+    pub activity_filter: String,
+    /// 仅保留 Telegram Premium 会员
+    pub premium_only: bool,
 }
 
 /// 线索采集汇总统计。
@@ -801,20 +923,36 @@ pub struct ScrapeStats {
     pub filtered_admin: usize,
     pub filtered_no_username: usize,
     pub filtered_dedup: usize,
+    #[serde(default)]
+    pub filtered_inactive: usize,
+    #[serde(default)]
+    pub filtered_non_premium: usize,
 }
 
-/// 从指定群组采集高质量用户线索（不绕过群成员隐藏设置），支持过滤机器人、管理员、无用户名与防重库老用户。
+/// 从指定群组采集高质量用户线索（支持跨多群共享去重集合 `seen`、活跃度过滤与 Premium 筛选，不绕过群成员隐藏设置）。
+#[allow(clippy::too_many_arguments)]
 pub async fn scrape_group_leads(
     client: &Client,
     group_peer: PeerRef,
+    source_group_title: &str,
     own_id: i64,
     opts: &ScrapeOptions,
     storage: &Storage,
+    seen: &mut HashSet<i64>,
 ) -> AppResult<(Vec<ScrapedLead>, ScrapeStats)> {
     let limit = opts.limit.clamp(10, 1000);
     let mut leads = Vec::new();
     let mut stats = ScrapeStats::default();
-    let mut seen: HashSet<i64> = HashSet::new();
+    let now_ts = chrono::Utc::now().timestamp();
+
+    let extract_user_meta = |u: &User| -> (Option<i64>, bool, u8, &'static str) {
+        let (ah, prem) = match &u.raw {
+            tl::enums::User::User(raw) => (raw.access_hash, raw.premium),
+            tl::enums::User::Empty(_) => (None, false),
+        };
+        let (tier, label) = classify_user_activity(u, now_ts);
+        (ah, prem, tier, label)
+    };
 
     if opts.source.eq_ignore_ascii_case("active_senders") {
         let mut iter = client.iter_messages(group_peer).limit(limit.saturating_mul(3).min(2000));
@@ -838,6 +976,15 @@ pub async fn scrape_group_leads(
                         stats.filtered_bot += 1;
                         continue;
                     }
+                    let (access_hash, is_premium, tier, last_seen_label) = extract_user_meta(&u);
+                    if opts.premium_only && !is_premium {
+                        stats.filtered_non_premium += 1;
+                        continue;
+                    }
+                    if !activity_tier_matches_filter(tier, &opts.activity_filter) {
+                        stats.filtered_inactive += 1;
+                        continue;
+                    }
                     let username = u.username().unwrap_or_default().to_string();
                     if opts.require_username && username.is_empty() {
                         stats.filtered_no_username += 1;
@@ -847,10 +994,6 @@ pub async fn scrape_group_leads(
                         stats.filtered_dedup += 1;
                         continue;
                     }
-                    let access_hash = match &u.raw {
-                        tl::enums::User::User(raw) => raw.access_hash,
-                        tl::enums::User::Empty(_) => None,
-                    };
                     leads.push(ScrapedLead {
                         user_id: uid,
                         access_hash,
@@ -859,6 +1002,9 @@ pub async fn scrape_group_leads(
                         phone: u.phone().unwrap_or_default().to_string(),
                         is_admin: false,
                         source: "active_sender".to_string(),
+                        last_seen_label: last_seen_label.to_string(),
+                        is_premium,
+                        source_group: source_group_title.to_string(),
                     });
                     stats.kept += 1;
                 }
@@ -895,6 +1041,15 @@ pub async fn scrape_group_leads(
                         stats.filtered_admin += 1;
                         continue;
                     }
+                    let (access_hash, is_premium, tier, last_seen_label) = extract_user_meta(u);
+                    if opts.premium_only && !is_premium {
+                        stats.filtered_non_premium += 1;
+                        continue;
+                    }
+                    if !activity_tier_matches_filter(tier, &opts.activity_filter) {
+                        stats.filtered_inactive += 1;
+                        continue;
+                    }
                     let username = u.username().unwrap_or_default().to_string();
                     if opts.require_username && username.is_empty() {
                         stats.filtered_no_username += 1;
@@ -904,10 +1059,6 @@ pub async fn scrape_group_leads(
                         stats.filtered_dedup += 1;
                         continue;
                     }
-                    let access_hash = match &u.raw {
-                        tl::enums::User::User(raw) => raw.access_hash,
-                        tl::enums::User::Empty(_) => None,
-                    };
                     leads.push(ScrapedLead {
                         user_id: uid,
                         access_hash,
@@ -916,6 +1067,9 @@ pub async fn scrape_group_leads(
                         phone: u.phone().unwrap_or_default().to_string(),
                         is_admin,
                         source: "member".to_string(),
+                        last_seen_label: last_seen_label.to_string(),
+                        is_premium,
+                        source_group: source_group_title.to_string(),
                     });
                     stats.kept += 1;
                 }

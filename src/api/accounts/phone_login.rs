@@ -87,6 +87,12 @@ pub async fn phone_login_submit(
             existing.name = new_acc.name;
             existing.username = new_acc.username;
             existing.status = "可用".into();
+            // 重登成功后清空历史受限缓存，避免残留过期受限标签或误触发到期自动复检
+            existing.restriction_status.clear();
+            existing.restriction_checked_at.clear();
+            existing.restriction_note.clear();
+            existing.restriction_raw.clear();
+            existing.restriction_until.clear();
             if !req.remark.trim().is_empty() {
                 existing.remark = req.remark.trim().to_string();
             }
@@ -95,7 +101,7 @@ pub async fn phone_login_submit(
             }
             existing.updated_at = now_str();
             state.storage.upsert_account(&existing)?;
-            state.history_pool.evict(&existing.id).await;
+            state.history_pool.force_evict(&existing.id).await;
             if old_sess != existing.session_path {
                 let _ = std::fs::remove_file(PathBuf::from(old_sess));
             }

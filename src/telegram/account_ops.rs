@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, NaiveTime};
 use grammers_client::SignInError;
 use grammers_client::client::{LoginToken, PasswordToken};
 use grammers_client::message::InputMessage;
@@ -24,14 +24,18 @@ use sha2::{Digest, Sha256, Sha512};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{AppError, AppResult, safe_invocation_error};
+use crate::error::{AppError, AppResult, is_auth_invalid_error, safe_invocation_error};
 use crate::models::{
     AccountConnection, AccountRecord, ActiveDeviceInfo, AppSettings, ProfilePlan, ProxyConfig,
     TwoFaStatus, UsernameRule,
 };
 use crate::storage::now_str;
 use crate::telegram::client::ManagedClient;
-use crate::telegram::session::save_as_telethon_files;
+use crate::telegram::history_ops::HistoryClientPool;
+use crate::telegram::limiter::{BroadcastLimiter, WaitOutcome, request_with_wait};
+use crate::telegram::session::{
+    DeviceProfile, pick_random_device_profile, save_as_telethon_files_with_profile,
+};
 
 #[derive(Debug, Clone)]
 pub struct AccountCheckResult {
@@ -67,46 +71,46 @@ pub fn classify_auth_check_error(err_msg: &str) -> &'static str {
 pub async fn check_account_login(
     account: &AccountRecord,
     settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
 ) -> AccountCheckResult {
-    let managed = match ManagedClient::connect_account(account, settings).await {
-        Ok(c) => c,
+    let lease = match history_pool.acquire_task_session(account, settings).await {
+        Ok(l) => l,
         Err(e) => {
+            let msg = e.to_string();
+            let st = classify_auth_check_error(&msg);
+            if st == "登录失效" {
+                history_pool.force_evict(&account.id).await;
+            }
             return AccountCheckResult {
                 valid: false,
-                status: "连接失败".into(),
+                status: st.into(),
                 name: account.name.clone(),
                 username: account.username.clone(),
                 phone: account.phone.clone(),
                 about: account.about.clone(),
-                note: e.to_string(),
+                note: msg,
             };
         }
     };
 
-    if let Err(e) = managed.ensure_authorized().await {
-        let msg = e.to_string();
-        return AccountCheckResult {
-            valid: false,
-            status: classify_auth_check_error(&msg).into(),
-            name: account.name.clone(),
-            username: account.username.clone(),
-            phone: account.phone.clone(),
-            about: account.about.clone(),
-            note: msg,
-        };
-    }
-
-    let me = match tokio::time::timeout(Duration::from_secs(20), managed.client.get_me()).await {
+    let me = match tokio::time::timeout(Duration::from_secs(20), lease.client().get_me()).await {
         Ok(Ok(u)) => u,
         Ok(Err(e)) => {
+            let msg = safe_invocation_error(&e);
+            let st = if is_auth_invalid_error(&e) {
+                lease.invalidate().await;
+                "登录失效"
+            } else {
+                "检测失败"
+            };
             return AccountCheckResult {
                 valid: false,
-                status: "检测失败".into(),
+                status: st.into(),
                 name: account.name.clone(),
                 username: account.username.clone(),
                 phone: account.phone.clone(),
                 about: account.about.clone(),
-                note: safe_invocation_error(&e),
+                note: msg,
             };
         }
         Err(_) => {
@@ -124,7 +128,7 @@ pub async fn check_account_login(
 
     let full_about = match tokio::time::timeout(
         Duration::from_secs(15),
-        managed.client.invoke(&tl::functions::users::GetFullUser {
+        lease.client().invoke(&tl::functions::users::GetFullUser {
             id: tl::enums::InputUser::UserSelf,
         }),
     )
@@ -166,6 +170,7 @@ pub struct RestrictionCheckResult {
     pub status: String,
     pub note: String,
     pub raw: String,
+    pub until: String,
     pub checked_at: String,
 }
 
@@ -173,6 +178,7 @@ pub struct RestrictionCheckResult {
 pub async fn check_account_restriction(
     account: &AccountRecord,
     settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
     cancel: &CancellationToken,
 ) -> RestrictionCheckResult {
     let checked_at = now_str();
@@ -181,39 +187,36 @@ pub async fn check_account_restriction(
             status: "已停止".into(),
             note: "未执行检测。".into(),
             raw: String::new(),
+            until: String::new(),
             checked_at,
         };
     }
 
-    let managed = match ManagedClient::connect_account(account, settings).await {
-        Ok(c) => c,
+    let lease = match history_pool.acquire_task_session(account, settings).await {
+        Ok(l) => l,
         Err(e) => {
+            let msg = e.to_string();
+            let st = match classify_auth_check_error(&msg) {
+                "登录失效" => {
+                    history_pool.force_evict(&account.id).await;
+                    "登录失效"
+                }
+                _ => "检测失败",
+            };
             return RestrictionCheckResult {
-                status: "检测失败".into(),
-                note: e.to_string(),
+                status: st.into(),
+                note: msg,
                 raw: String::new(),
+                until: String::new(),
                 checked_at,
             };
         }
     };
-
-    if let Err(e) = managed.ensure_authorized().await {
-        let msg = e.to_string();
-        let st = match classify_auth_check_error(&msg) {
-            "登录失效" => "登录失效",
-            _ => "检测失败",
-        };
-        return RestrictionCheckResult {
-            status: st.into(),
-            note: msg,
-            raw: String::new(),
-            checked_at,
-        };
-    }
+    let client = lease.client().clone();
 
     let bot_peer = match tokio::time::timeout(
         Duration::from_secs(20),
-        managed.client.resolve_username("SpamBot"),
+        client.resolve_username("SpamBot"),
     )
     .await
     {
@@ -230,6 +233,7 @@ pub async fn check_account_restriction(
                         status: "检测失败".into(),
                         note: "无法确认 @SpamBot 身份，未发送查询。".into(),
                         raw: String::new(),
+                        until: String::new(),
                         checked_at,
                     };
                 }
@@ -240,6 +244,7 @@ pub async fn check_account_restriction(
                 status: "检测失败".into(),
                 note: "无法确认 @SpamBot 身份，未发送查询。".into(),
                 raw: String::new(),
+                until: String::new(),
                 checked_at,
             };
         }
@@ -248,6 +253,7 @@ pub async fn check_account_restriction(
                 status: "检测失败".into(),
                 note: safe_invocation_error(&e),
                 raw: String::new(),
+                until: String::new(),
                 checked_at,
             };
         }
@@ -256,6 +262,7 @@ pub async fn check_account_restriction(
                 status: "检测失败".into(),
                 note: "解析 @SpamBot 超时，未发送查询。".into(),
                 raw: String::new(),
+                until: String::new(),
                 checked_at,
             };
         }
@@ -266,15 +273,14 @@ pub async fn check_account_restriction(
             status: "已停止".into(),
             note: "未发送查询。".into(),
             raw: String::new(),
+            until: String::new(),
             checked_at,
         };
     }
 
     let sent = match tokio::time::timeout(
         Duration::from_secs(20),
-        managed
-            .client
-            .send_message(bot_peer, InputMessage::new().text("/start")),
+        client.send_message(bot_peer, InputMessage::new().text("/start")),
     )
     .await
     {
@@ -292,6 +298,7 @@ pub async fn check_account_restriction(
                 status: "检测失败".into(),
                 note,
                 raw: String::new(),
+                until: String::new(),
                 checked_at,
             };
         }
@@ -300,6 +307,7 @@ pub async fn check_account_restriction(
                 status: "检测失败".into(),
                 note: "发送查询超时，可能已发出，未完成读取回复。".into(),
                 raw: String::new(),
+                until: String::new(),
                 checked_at,
             };
         }
@@ -317,6 +325,7 @@ pub async fn check_account_restriction(
                 status: "已停止".into(),
                 note: "查询可能已发出，未完成读取回复。".into(),
                 raw: String::new(),
+                until: String::new(),
                 checked_at,
             };
         }
@@ -326,13 +335,14 @@ pub async fn check_account_restriction(
                     status: "已停止".into(),
                     note: "查询可能已发出，未完成读取回复。".into(),
                     raw: String::new(),
+                    until: String::new(),
                     checked_at,
                 };
             }
             _ = tokio::time::sleep(Duration::from_millis(900)) => {}
         }
 
-        let mut iter = managed.client.iter_messages(bot_peer).limit(8);
+        let mut iter = client.iter_messages(bot_peer).limit(8);
         let mut found_new = false;
         while let Ok(Some(msg)) = iter.next().await {
             if msg.id() <= sent_id {
@@ -360,6 +370,7 @@ pub async fn check_account_restriction(
             status: "检测失败".into(),
             note: "@SpamBot 未在等待时间内回复，请稍后重试。".into(),
             raw: String::new(),
+            until: String::new(),
             checked_at,
         };
     }
@@ -370,17 +381,159 @@ pub async fn check_account_restriction(
         .map(|(_, t)| t)
         .collect::<Vec<_>>()
         .join("\n\n");
-    let (status, note) = classify_spambot_reply(&raw);
+    let (status, note, until) = classify_spambot_reply_detailed(&raw);
 
     RestrictionCheckResult {
         status,
         note,
         raw,
+        until,
         checked_at,
     }
 }
 
-pub fn classify_spambot_reply(raw: &str) -> (String, String) {
+fn parse_month_name(token: &str) -> Option<u32> {
+    match token.trim().trim_end_matches('.').to_lowercase().as_str() {
+        "jan" | "january" | "янв" | "января" => Some(1),
+        "feb" | "february" | "фев" | "февраля" => Some(2),
+        "mar" | "march" | "мар" | "марта" => Some(3),
+        "apr" | "april" | "апр" | "апреля" => Some(4),
+        "may" | "май" | "мая" => Some(5),
+        "jun" | "june" | "июн" | "июня" => Some(6),
+        "jul" | "july" | "июл" | "июля" => Some(7),
+        "aug" | "august" | "авг" | "августа" => Some(8),
+        "sep" | "sept" | "september" | "сен" | "сент" | "сентября" => Some(9),
+        "oct" | "october" | "окт" | "октября" => Some(10),
+        "nov" | "november" | "ноя" | "ноября" => Some(11),
+        "dec" | "decimal" | "december" | "дек" | "декабря" => Some(12),
+        _ => None,
+    }
+}
+
+/// 从 `@SpamBot` 回复原文中提取临时解限时间（支持英文/中文/俄文常见格式），
+/// 若原文标注 `UTC`/`GMT` 则按给定 `tz_offset_secs` 转换为本地时间并格式化为 `YYYY-MM-DD HH:MM`。
+pub fn parse_spambot_release_until_with_offset(raw: &str, tz_offset_secs: i32) -> Option<String> {
+    use std::sync::OnceLock;
+
+    static RE_DMY_WORD: OnceLock<Regex> = OnceLock::new();
+    static RE_MDY_WORD: OnceLock<Regex> = OnceLock::new();
+    static RE_YMD_NUM: OnceLock<Regex> = OnceLock::new();
+    static RE_DMY_DOT: OnceLock<Regex> = OnceLock::new();
+
+    let format_dt = |year: i32,
+                     month: u32,
+                     day: u32,
+                     hour: u32,
+                     min: u32,
+                     is_utc: bool|
+     -> Option<String> {
+        let d = NaiveDate::from_ymd_opt(year, month, day)?;
+        let t = NaiveTime::from_hms_opt(hour, min, 0)?;
+        let mut dt = NaiveDateTime::new(d, t);
+        if is_utc {
+            dt += ChronoDuration::seconds(tz_offset_secs as i64);
+        }
+        Some(dt.format("%Y-%m-%d %H:%M").to_string())
+    };
+
+    // 1. "15 Apr 2026, 14:30 UTC" / "15 April 2026 14:30" / "15 апр 2026, 14:30 UTC"
+    let re_dmy = RE_DMY_WORD.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b([0-3]?\d)\s+([A-Za-z\u{0400}-\u{04FF}]{3,12})\.?\s+(20\d{2})(?:[\s,]+([0-2]?\d):([0-5]\d))?(?:\s*(UTC|GMT))?",
+        )
+        .expect("valid dmy regex")
+    });
+    if let Some(c) = re_dmy.captures(raw) {
+        if let (Ok(day), Some(mon), Ok(year)) = (
+            c[1].parse::<u32>(),
+            parse_month_name(&c[2]),
+            c[3].parse::<i32>(),
+        ) {
+            let hour = c.get(4).and_then(|m| m.as_str().parse::<u32>().ok()).unwrap_or(0);
+            let min = c.get(5).and_then(|m| m.as_str().parse::<u32>().ok()).unwrap_or(0);
+            let is_utc = c.get(6).is_some();
+            if let Some(out) = format_dt(year, mon, day, hour, min, is_utc) {
+                return Some(out);
+            }
+        }
+    }
+
+    // 2. "April 15, 2026, 14:30 UTC" / "Apr 15 2026"
+    let re_mdy = RE_MDY_WORD.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b([A-Za-z]{3,12})\.?\s+([0-3]?\d),?\s+(20\d{2})(?:[\s,]+([0-2]?\d):([0-5]\d))?(?:\s*(UTC|GMT))?",
+        )
+        .expect("valid mdy regex")
+    });
+    if let Some(c) = re_mdy.captures(raw) {
+        if let (Some(mon), Ok(day), Ok(year)) = (
+            parse_month_name(&c[1]),
+            c[2].parse::<u32>(),
+            c[3].parse::<i32>(),
+        ) {
+            let hour = c.get(4).and_then(|m| m.as_str().parse::<u32>().ok()).unwrap_or(0);
+            let min = c.get(5).and_then(|m| m.as_str().parse::<u32>().ok()).unwrap_or(0);
+            let is_utc = c.get(6).is_some();
+            if let Some(out) = format_dt(year, mon, day, hour, min, is_utc) {
+                return Some(out);
+            }
+        }
+    }
+
+    // 3. "2026-04-15 14:30" / "2026/04/15 14:30 UTC" / "2026年4月15日 14:30"
+    let re_ymd = RE_YMD_NUM.get_or_init(|| {
+        Regex::new(
+            r"(?i)(20\d{2})[-/年]([01]?\d)[-/月]([0-3]?\d)日?(?:[\s,]+([0-2]?\d):([0-5]\d))?(?:\s*(UTC|GMT))?",
+        )
+        .expect("valid ymd regex")
+    });
+    if let Some(c) = re_ymd.captures(raw) {
+        if let (Ok(year), Ok(mon), Ok(day)) = (
+            c[1].parse::<i32>(),
+            c[2].parse::<u32>(),
+            c[3].parse::<u32>(),
+        ) {
+            let hour = c.get(4).and_then(|m| m.as_str().parse::<u32>().ok()).unwrap_or(0);
+            let min = c.get(5).and_then(|m| m.as_str().parse::<u32>().ok()).unwrap_or(0);
+            let is_utc = c.get(6).is_some();
+            if let Some(out) = format_dt(year, mon, day, hour, min, is_utc) {
+                return Some(out);
+            }
+        }
+    }
+
+    // 4. "15.04.2026, 14:30 UTC"
+    let re_dot = RE_DMY_DOT.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b([0-3]?\d)\.([01]?\d)\.(20\d{2})(?:[\s,]+([0-2]?\d):([0-5]\d))?(?:\s*(UTC|GMT))?",
+        )
+        .expect("valid dmy dot regex")
+    });
+    if let Some(c) = re_dot.captures(raw) {
+        if let (Ok(day), Ok(mon), Ok(year)) = (
+            c[1].parse::<u32>(),
+            c[2].parse::<u32>(),
+            c[3].parse::<i32>(),
+        ) {
+            let hour = c.get(4).and_then(|m| m.as_str().parse::<u32>().ok()).unwrap_or(0);
+            let min = c.get(5).and_then(|m| m.as_str().parse::<u32>().ok()).unwrap_or(0);
+            let is_utc = c.get(6).is_some();
+            if let Some(out) = format_dt(year, mon, day, hour, min, is_utc) {
+                return Some(out);
+            }
+        }
+    }
+
+    None
+}
+
+/// 从 `@SpamBot` 回复原文解析临时解限本地时间（使用本机时区偏移）。
+pub fn parse_spambot_release_until(raw: &str) -> Option<String> {
+    let offset_secs = Local::now().offset().local_minus_utc();
+    parse_spambot_release_until_with_offset(raw, offset_secs)
+}
+
+pub fn classify_spambot_reply_detailed(raw: &str) -> (String, String, String) {
     let norm = raw.replace('’', "'").to_lowercase();
     let free_markers = [
         "good news, no limits are currently applied",
@@ -394,6 +547,7 @@ pub fn classify_spambot_reply(raw: &str) -> (String, String) {
         return (
             "正常".into(),
             "@SpamBot 反馈当前无账号限制（不保证所有私聊均可送达）".into(),
+            String::new(),
         );
     }
 
@@ -404,7 +558,11 @@ pub fn classify_spambot_reply(raw: &str) -> (String, String) {
         "无限期限制",
     ];
     if perm_markers.iter().any(|m| norm.contains(m)) {
-        return ("永久受限".into(), "账号被 @SpamBot 标记为永久/无限期限制".into());
+        return (
+            "永久受限".into(),
+            "账号被 @SpamBot 标记为永久/无限期限制".into(),
+            String::new(),
+        );
     }
 
     let limited_markers = [
@@ -422,16 +580,25 @@ pub fn classify_spambot_reply(raw: &str) -> (String, String) {
         "限制将于",
     ];
     if limited_markers.iter().any(|m| norm.contains(m)) {
-        return (
-            "双向受限".into(),
-            "账号存在双向/陌生人私聊限制，请双击查看 @SpamBot 原文".into(),
-        );
+        let until = parse_spambot_release_until(raw).unwrap_or_default();
+        let note = if until.is_empty() {
+            "账号存在双向/陌生人私聊限制，请双击查看 @SpamBot 原文".into()
+        } else {
+            format!("临时双向受限，预计于 {until} 自动解除（到期后系统将自动复检）")
+        };
+        return ("双向受限".into(), note, until);
     }
 
     (
         "待核实".into(),
         "已收到 @SpamBot 回复，但未匹配已知模板，请查看回复原文".into(),
+        String::new(),
     )
+}
+
+pub fn classify_spambot_reply(raw: &str) -> (String, String) {
+    let (status, note, _until) = classify_spambot_reply_detailed(raw);
+    (status, note)
 }
 
 // ---------- Avatar Square JPEG Processing ----------
@@ -576,22 +743,30 @@ pub fn generate_unique_username(
     ))
 }
 
-/// Check username availability (retrying up to `attempts` newly generated candidates if occupied).
+/// Check username availability (retrying up to `attempts` newly generated candidates if occupied),
+/// sharing the process-wide account session pool and honoring `FLOOD_WAIT` via [`BroadcastLimiter`].
+#[allow(clippy::too_many_arguments)]
 pub async fn check_username_for_account(
     account: &AccountRecord,
     initial_candidate: &str,
     rule: Option<&UsernameRule>,
     reserved: &mut HashSet<String>,
     settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
+    limiter: &BroadcastLimiter,
     cancel: &CancellationToken,
 ) -> (bool, String, String) {
-    let managed = match ManagedClient::connect_account(account, settings).await {
-        Ok(c) => c,
-        Err(e) => return (false, initial_candidate.to_string(), e.to_string()),
+    let lease = match history_pool.acquire_task_session(account, settings).await {
+        Ok(l) => l,
+        Err(e) => {
+            let msg = e.to_string();
+            if classify_auth_check_error(&msg) == "登录失效" {
+                history_pool.force_evict(&account.id).await;
+            }
+            return (false, initial_candidate.to_string(), msg);
+        }
     };
-    if let Err(e) = managed.ensure_authorized().await {
-        return (false, initial_candidate.to_string(), e.to_string());
-    }
+    let client = lease.client().clone();
 
     let mut candidate = initial_candidate.trim().trim_start_matches('@').to_string();
     let max_attempts = if rule.is_some() { 5 } else { 1 };
@@ -608,16 +783,25 @@ pub async fn check_username_for_account(
                 }
             }
         }
-        match tokio::time::timeout(
-            Duration::from_secs(20),
-            managed.client.invoke(&tl::functions::account::CheckUsername {
-                username: candidate.clone(),
-            }),
+        let wres = request_with_wait(
+            limiter,
+            &account.id,
+            &format!("check_uname:{candidate}"),
+            cancel,
+            |_, _| {},
+            || {
+                let c = client.clone();
+                let u = candidate.clone();
+                async move {
+                    c.invoke(&tl::functions::account::CheckUsername { username: u })
+                        .await
+                }
+            },
         )
-        .await
-        {
-            Ok(Ok(true)) => return (true, candidate, "可用（检测时）".into()),
-            Ok(Ok(false)) => {
+        .await;
+        match wres {
+            Ok(true) => return (true, candidate, "可用（检测时）".into()),
+            Ok(false) => {
                 if attempt + 1 >= max_attempts {
                     return (
                         false,
@@ -626,8 +810,13 @@ pub async fn check_username_for_account(
                     );
                 }
             }
-            Ok(Err(e)) => {
+            Err(WaitOutcome::Stopped) => return (false, candidate, "已停止".into()),
+            Err(WaitOutcome::Error(e)) => {
                 let msg = safe_invocation_error(&e);
+                if is_auth_invalid_error(&e) {
+                    lease.invalidate().await;
+                    return (false, candidate, msg);
+                }
                 if matches!(&e, grammers_mtsender::InvocationError::Rpc(rpc) if rpc.name == "USERNAME_OCCUPIED" || rpc.name == "USERNAME_PURCHASE_AVAILABLE")
                     && attempt + 1 < max_attempts
                 {
@@ -638,7 +827,6 @@ pub async fn check_username_for_account(
                 }
                 return (false, candidate, msg);
             }
-            Err(_) => return (false, candidate, "检测用户名超时".into()),
         }
         tokio::select! {
             _ = cancel.cancelled() => return (false, candidate, "已停止".into()),
@@ -653,29 +841,38 @@ pub async fn check_username_for_account(
     )
 }
 
-/// Apply profile updates per-field with explicit per-field reporting.
+/// Apply profile updates per-field with explicit per-field reporting, shared session pooling,
+/// and `FLOOD_WAIT` backoff via [`BroadcastLimiter`].
+#[allow(clippy::too_many_arguments)]
 pub async fn apply_profile_plan<F>(
     account: &AccountRecord,
     plan: &ProfilePlan,
     avatar_jpeg: Option<&[u8]>,
     settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
+    limiter: &BroadcastLimiter,
     cancel: &CancellationToken,
     mut emit: F,
 ) -> (Option<AccountCheckResult>, bool)
 where
     F: FnMut(&str, &str, &str),
 {
-    let managed = match ManagedClient::connect_account(account, settings).await {
-        Ok(c) => c,
+    let lease = match history_pool.acquire_task_session(account, settings).await {
+        Ok(l) => l,
         Err(e) => {
-            emit("连接", "失败", &e.to_string());
-            return (None, false);
+            let msg = e.to_string();
+            let field = if classify_auth_check_error(&msg) == "登录失效" {
+                history_pool.force_evict(&account.id).await;
+                "登录"
+            } else {
+                "连接"
+            };
+            emit(field, "失败", &msg);
+            // 连接或登录失效必须返回 any_failed = true，禁止汇总误判为成功
+            return (None, true);
         }
     };
-    if let Err(e) = managed.ensure_authorized().await {
-        emit("登录", "失败", &e.to_string());
-        return (None, false);
-    }
+    let client = lease.client().clone();
 
     let mut any_failed = false;
 
@@ -691,16 +888,25 @@ where
             emit("用户名检测", "已停止", "已停止");
             return (None, false);
         }
-        match tokio::time::timeout(
-            Duration::from_secs(20),
-            managed.client.invoke(&tl::functions::account::CheckUsername {
-                username: uname.clone(),
-            }),
+        let wres = request_with_wait(
+            limiter,
+            &account.id,
+            &format!("profile_chk_uname:{uname}"),
+            cancel,
+            |_, _| {},
+            || {
+                let c = client.clone();
+                let u = uname.clone();
+                async move {
+                    c.invoke(&tl::functions::account::CheckUsername { username: u })
+                        .await
+                }
+            },
         )
-        .await
-        {
-            Ok(Ok(true)) => {}
-            Ok(Ok(false)) => {
+        .await;
+        match wres {
+            Ok(true) => {}
+            Ok(false) => {
                 emit(
                     "用户名检测",
                     "失败",
@@ -708,16 +914,19 @@ where
                 );
                 return (None, true);
             }
-            Ok(Err(e)) => {
+            Err(WaitOutcome::Stopped) => {
+                emit("用户名检测", "已停止", "已停止");
+                return (None, false);
+            }
+            Err(WaitOutcome::Error(e)) => {
+                if is_auth_invalid_error(&e) {
+                    lease.invalidate().await;
+                }
                 emit(
                     "用户名检测",
                     "失败",
                     &format!("{}；本账号未修改", safe_invocation_error(&e)),
                 );
-                return (None, true);
-            }
-            Err(_) => {
-                emit("用户名检测", "失败", "用户名检测超时；本账号未修改");
                 return (None, true);
             }
         }
@@ -730,24 +939,39 @@ where
             return (None, any_failed);
         }
         emit("姓名", "执行中", "正在修改；如意外中断请先核实结果");
-        match tokio::time::timeout(
-            Duration::from_secs(20),
-            managed.client.invoke(&tl::functions::account::UpdateProfile {
-                first_name: Some(first_name.clone()),
-                last_name: Some(plan.last_name.clone()),
-                about: None,
-            }),
+        let wres = request_with_wait(
+            limiter,
+            &account.id,
+            "profile_name",
+            cancel,
+            |_, _| {},
+            || {
+                let c = client.clone();
+                let fn_c = first_name.clone();
+                let ln_c = plan.last_name.clone();
+                async move {
+                    c.invoke(&tl::functions::account::UpdateProfile {
+                        first_name: Some(fn_c),
+                        last_name: Some(ln_c),
+                        about: None,
+                    })
+                    .await
+                }
+            },
         )
-        .await
-        {
-            Ok(Ok(_)) => emit("姓名", "成功", "已修改"),
-            Ok(Err(e)) => {
-                any_failed = true;
-                emit("姓名", "失败", &safe_invocation_error(&e));
+        .await;
+        match wres {
+            Ok(_) => emit("姓名", "成功", "已修改"),
+            Err(WaitOutcome::Stopped) => {
+                emit("姓名", "已停止", "已停止；已完成的修改仍然生效");
+                return (None, any_failed);
             }
-            Err(_) => {
+            Err(WaitOutcome::Error(e)) => {
                 any_failed = true;
-                emit("姓名", "结果未知", "请求超时；结果待核实，请检测后再重试");
+                if is_auth_invalid_error(&e) {
+                    lease.invalidate().await;
+                }
+                emit("姓名", "失败", &safe_invocation_error(&e));
             }
         }
     }
@@ -759,24 +983,38 @@ where
             return (None, any_failed);
         }
         emit("简介", "执行中", "正在修改；如意外中断请先核实结果");
-        match tokio::time::timeout(
-            Duration::from_secs(20),
-            managed.client.invoke(&tl::functions::account::UpdateProfile {
-                first_name: None,
-                last_name: None,
-                about: Some(about.clone()),
-            }),
+        let wres = request_with_wait(
+            limiter,
+            &account.id,
+            "profile_about",
+            cancel,
+            |_, _| {},
+            || {
+                let c = client.clone();
+                let ab_c = about.clone();
+                async move {
+                    c.invoke(&tl::functions::account::UpdateProfile {
+                        first_name: None,
+                        last_name: None,
+                        about: Some(ab_c),
+                    })
+                    .await
+                }
+            },
         )
-        .await
-        {
-            Ok(Ok(_)) => emit("简介", "成功", "已修改"),
-            Ok(Err(e)) => {
-                any_failed = true;
-                emit("简介", "失败", &safe_invocation_error(&e));
+        .await;
+        match wres {
+            Ok(_) => emit("简介", "成功", "已修改"),
+            Err(WaitOutcome::Stopped) => {
+                emit("简介", "已停止", "已停止；已完成的修改仍然生效");
+                return (None, any_failed);
             }
-            Err(_) => {
+            Err(WaitOutcome::Error(e)) => {
                 any_failed = true;
-                emit("简介", "结果未知", "请求超时；结果待核实，请检测后再重试");
+                if is_auth_invalid_error(&e) {
+                    lease.invalidate().await;
+                }
+                emit("简介", "失败", &safe_invocation_error(&e));
             }
         }
     }
@@ -791,34 +1029,47 @@ where
         let mut cursor = Cursor::new(jpeg);
         match tokio::time::timeout(
             Duration::from_secs(30),
-            managed
-                .client
-                .upload_stream(&mut cursor, jpeg.len(), "avatar.jpg".to_string()),
+            client.upload_stream(&mut cursor, jpeg.len(), "avatar.jpg".to_string()),
         )
         .await
         {
             Ok(Ok(uploaded)) => {
-                match tokio::time::timeout(
-                    Duration::from_secs(25),
-                    managed.client.invoke(&tl::functions::photos::UploadProfilePhoto {
-                        fallback: false,
-                        bot: None,
-                        file: Some(uploaded.raw),
-                        video: None,
-                        video_start_ts: None,
-                        video_emoji_markup: None,
-                    }),
+                let raw_file = uploaded.raw;
+                let wres = request_with_wait(
+                    limiter,
+                    &account.id,
+                    "profile_avatar",
+                    cancel,
+                    |_, _| {},
+                    || {
+                        let c = client.clone();
+                        let rf = raw_file.clone();
+                        async move {
+                            c.invoke(&tl::functions::photos::UploadProfilePhoto {
+                                fallback: false,
+                                bot: None,
+                                file: Some(rf),
+                                video: None,
+                                video_start_ts: None,
+                                video_emoji_markup: None,
+                            })
+                            .await
+                        }
+                    },
                 )
-                .await
-                {
-                    Ok(Ok(_)) => emit("头像", "成功", "已修改"),
-                    Ok(Err(e)) => {
-                        any_failed = true;
-                        emit("头像", "失败", &safe_invocation_error(&e));
+                .await;
+                match wres {
+                    Ok(_) => emit("头像", "成功", "已修改"),
+                    Err(WaitOutcome::Stopped) => {
+                        emit("头像", "已停止", "已停止；已完成的修改仍然生效");
+                        return (None, any_failed);
                     }
-                    Err(_) => {
+                    Err(WaitOutcome::Error(e)) => {
                         any_failed = true;
-                        emit("头像", "结果未知", "头像提交超时；结果待核实");
+                        if is_auth_invalid_error(&e) {
+                            lease.invalidate().await;
+                        }
+                        emit("头像", "失败", &safe_invocation_error(&e));
                     }
                 }
             }
@@ -840,33 +1091,45 @@ where
             return (None, any_failed);
         }
         emit("用户名", "执行中", "正在修改用户名");
-        match tokio::time::timeout(
-            Duration::from_secs(20),
-            managed.client.invoke(&tl::functions::account::UpdateUsername {
-                username: uname.clone(),
-            }),
+        let wres = request_with_wait(
+            limiter,
+            &account.id,
+            &format!("profile_uname:{uname}"),
+            cancel,
+            |_, _| {},
+            || {
+                let c = client.clone();
+                let u = uname.clone();
+                async move {
+                    c.invoke(&tl::functions::account::UpdateUsername { username: u })
+                        .await
+                }
+            },
         )
-        .await
-        {
-            Ok(Ok(_)) => emit("用户名", "成功", &format!("已修改为 @{uname}")),
-            Ok(Err(e)) => {
-                any_failed = true;
-                emit("用户名", "失败", &safe_invocation_error(&e));
+        .await;
+        match wres {
+            Ok(_) => emit("用户名", "成功", &format!("已修改为 @{uname}")),
+            Err(WaitOutcome::Stopped) => {
+                emit("用户名", "已停止", "已停止；已完成的修改仍然生效");
+                return (None, any_failed);
             }
-            Err(_) => {
+            Err(WaitOutcome::Error(e)) => {
                 any_failed = true;
-                emit("用户名", "结果未知", "用户名修改超时；结果待核实");
+                if is_auth_invalid_error(&e) {
+                    lease.invalidate().await;
+                }
+                emit("用户名", "失败", &safe_invocation_error(&e));
             }
         }
     }
 
     // Read updated profile back
     let updated = if let Ok(Ok(me)) =
-        tokio::time::timeout(Duration::from_secs(15), managed.client.get_me()).await
+        tokio::time::timeout(Duration::from_secs(15), client.get_me()).await
     {
         let about = match tokio::time::timeout(
             Duration::from_secs(10),
-            managed.client.invoke(&tl::functions::users::GetFullUser {
+            client.invoke(&tl::functions::users::GetFullUser {
                 id: tl::enums::InputUser::UserSelf,
             }),
         )
@@ -901,6 +1164,7 @@ pub struct PendingLogin {
     pub phone: String,
     pub api_id: i32,
     pub api_hash: String,
+    pub device_profile: DeviceProfile,
     pub login_token: Option<LoginToken>,
     pub password_token: Option<PasswordToken>,
     pub connection: AccountConnection,
@@ -952,7 +1216,10 @@ impl PhoneLoginManager {
             ));
         }
 
-        let managed = ManagedClient::connect_fresh(api_id, trimmed_hash, proxy).await?;
+        let device_profile = pick_random_device_profile();
+        let managed =
+            ManagedClient::connect_fresh(api_id, trimmed_hash, proxy, Some(&device_profile))
+                .await?;
         let token = tokio::time::timeout(
             Duration::from_secs(30),
             managed.client.request_login_code(&phone, trimmed_hash),
@@ -967,6 +1234,7 @@ impl PhoneLoginManager {
             phone,
             api_id,
             api_hash: trimmed_hash.to_string(),
+            device_profile,
             login_token: Some(token),
             password_token: None,
             connection,
@@ -1089,8 +1357,9 @@ impl PhoneLoginManager {
         let first_owned = first.clone();
         let last_owned = last.clone();
         let uname_owned = uname.clone();
+        let device_profile_val = guard.device_profile;
         let (session_path, json_path, fp) = tokio::task::spawn_blocking(move || {
-            save_as_telethon_files(
+            save_as_telethon_files_with_profile(
                 &dir_owned,
                 &stem_owned,
                 &session_arc,
@@ -1100,6 +1369,7 @@ impl PhoneLoginManager {
                 &first_owned,
                 &last_owned,
                 &uname_owned,
+                Some(&device_profile_val),
             )
         })
         .await
@@ -1120,6 +1390,7 @@ impl PhoneLoginManager {
             restriction_checked_at: String::new(),
             restriction_note: String::new(),
             restriction_raw: String::new(),
+            restriction_until: String::new(),
             connection: guard.connection.clone(),
             remark: if remark.trim().is_empty() {
                 "手动登录主号".into()
@@ -1196,12 +1467,12 @@ fn format_ts_local(ts: i32) -> String {
 pub async fn list_active_devices(
     account: &AccountRecord,
     settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
 ) -> AppResult<Vec<ActiveDeviceInfo>> {
-    let managed = ManagedClient::connect_account(account, settings).await?;
-    managed.ensure_authorized().await?;
+    let lease = history_pool.acquire_task_session(account, settings).await?;
     let res = tokio::time::timeout(
         Duration::from_secs(20),
-        managed.client.invoke(&tl::functions::account::GetAuthorizations {}),
+        lease.client().invoke(&tl::functions::account::GetAuthorizations {}),
     )
     .await
     .map_err(|_| AppError::bad_request("读取登录设备超时"))?
@@ -1237,10 +1508,10 @@ pub async fn list_active_devices(
 pub async fn kick_account_devices(
     account: &AccountRecord,
     settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
     hash_str: Option<&str>,
 ) -> AppResult<()> {
-    let managed = ManagedClient::connect_account(account, settings).await?;
-    managed.ensure_authorized().await?;
+    let lease = history_pool.acquire_task_session(account, settings).await?;
 
     if let Some(raw) = hash_str.map(str::trim).filter(|s| !s.is_empty()) {
         let hash: i64 = raw
@@ -1248,8 +1519,8 @@ pub async fn kick_account_devices(
             .map_err(|_| AppError::bad_request("无效的设备 Hash"))?;
         tokio::time::timeout(
             Duration::from_secs(20),
-            managed
-                .client
+            lease
+                .client()
                 .invoke(&tl::functions::account::ResetAuthorization { hash }),
         )
         .await
@@ -1258,8 +1529,8 @@ pub async fn kick_account_devices(
     } else {
         tokio::time::timeout(
             Duration::from_secs(20),
-            managed
-                .client
+            lease
+                .client()
                 .invoke(&tl::functions::auth::ResetAuthorizations {}),
         )
         .await
@@ -1272,12 +1543,12 @@ pub async fn kick_account_devices(
 pub async fn get_twofa_status(
     account: &AccountRecord,
     settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
 ) -> AppResult<TwoFaStatus> {
-    let managed = ManagedClient::connect_account(account, settings).await?;
-    managed.ensure_authorized().await?;
+    let lease = history_pool.acquire_task_session(account, settings).await?;
     let res = tokio::time::timeout(
         Duration::from_secs(20),
-        managed.client.invoke(&tl::functions::account::GetPassword {}),
+        lease.client().invoke(&tl::functions::account::GetPassword {}),
     )
     .await
     .map_err(|_| AppError::bad_request("读取两步验证状态超时"))?
@@ -1320,15 +1591,15 @@ fn pad_be_256(bytes: &[u8]) -> Vec<u8> {
 pub async fn update_twofa_password(
     account: &AccountRecord,
     settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
     current_password: &str,
     new_password: &str,
     hint: &str,
 ) -> AppResult<()> {
-    let managed = ManagedClient::connect_account(account, settings).await?;
-    managed.ensure_authorized().await?;
+    let lease = history_pool.acquire_task_session(account, settings).await?;
     let res = tokio::time::timeout(
         Duration::from_secs(20),
-        managed.client.invoke(&tl::functions::account::GetPassword {}),
+        lease.client().invoke(&tl::functions::account::GetPassword {}),
     )
     .await
     .map_err(|_| AppError::bad_request("读取两步验证参数超时"))?
@@ -1430,8 +1701,8 @@ pub async fn update_twofa_password(
 
     tokio::time::timeout(
         Duration::from_secs(20),
-        managed
-            .client
+        lease
+            .client()
             .invoke(&tl::functions::account::UpdatePasswordSettings {
                 password: check_pw,
                 new_settings,

@@ -118,6 +118,9 @@ pub struct AccountRecord {
     pub restriction_checked_at: String,
     pub restriction_note: String,
     pub restriction_raw: String,
+    /// 从 `@SpamBot` 回复原文解析出的临时解限本地时间（`YYYY-MM-DD HH:MM`，无或永久受限时为空）
+    #[serde(default)]
+    pub restriction_until: String,
     pub connection: AccountConnection,
     pub remark: String,
     /// 账号多分组标签（用于跨模块按分组快速筛选、全选与健康度统计）
@@ -215,6 +218,9 @@ pub struct BroadcastTarget {
     pub group_type: String,
     pub access_hash: Option<i64>,
     pub peer_kind: String,
+    /// 可选论坛超级群子话题 ID（`top_msg_id` / `reply_to`）
+    #[serde(default)]
+    pub topic_id: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,6 +256,12 @@ pub struct DirectRecipient {
     pub username: String,
     #[serde(default)]
     pub min: bool,
+    /// 来源群组标题（用于 `{{group_title}}` 个性化话术变量）
+    #[serde(default)]
+    pub source_group_title: String,
+    /// 命中的触发关键词（用于 `{{keyword}}` 个性化话术变量）
+    #[serde(default)]
+    pub matched_keyword: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -571,6 +583,24 @@ pub struct ScheduledJob {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DailyQuotaKind {
+    Direct,
+    Broadcast,
+    GroupJoin,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyQuotaRow {
+    pub account_id: String,
+    pub day: String,
+    pub direct_sent: usize,
+    pub broadcast_sent: usize,
+    pub group_joins: usize,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DedupEntry {
     pub user_id: i64,
@@ -688,8 +718,11 @@ pub struct AutoReplyRule {
     pub keywords: Vec<String>,
     #[serde(default)]
     pub exclude_keywords: Vec<String>,
-    /// 回复正文（支持 `{词A|词B}` Spintax 随机化）
+    /// 回复正文（支持 `{词A|词B}` Spintax 随机化与 `{{name}}`/`{{username}}`/`{{keyword}}` 上下文变量）
     pub reply_text: String,
+    /// 回复格式：`"plain"` | `"markdown"` | `"html"`
+    #[serde(default = "default_parse_mode")]
+    pub parse_mode: String,
     /// 可选配图路径（必须位于 `DATA_DIR/uploads/` 内）
     #[serde(default)]
     pub image_path: Option<String>,
@@ -722,6 +755,39 @@ pub struct ScrapedLead {
     pub is_admin: bool,
     /// `"member"` | `"active_sender"`
     pub source: String,
+    /// 最近活跃状态标签：`"在线"` | `"近期活跃"` | `"一周内"` | `"一月内"` | `"更早"` | `"未知"`
+    #[serde(default)]
+    pub last_seen_label: String,
+    /// 是否为 Telegram Premium 付费会员
+    #[serde(default)]
+    pub is_premium: bool,
+    /// 来源群组名称
+    #[serde(default)]
+    pub source_group: String,
+}
+
+/// 本地持久化线索池条目（支持多群去重沉淀、标签分组、筛选与一键导入名单私发）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeadPoolEntry {
+    pub user_id: i64,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub phone: String,
+    #[serde(default)]
+    pub source_group: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub last_seen_label: String,
+    #[serde(default)]
+    pub is_premium: bool,
+    #[serde(default)]
+    pub tag: String,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 /// 跨账号聚合收件箱条目（用于客服工作台集中查看全号未读私聊与 777000 验证码）。

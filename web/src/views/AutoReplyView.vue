@@ -33,6 +33,7 @@ const ruleMatchMode = ref<'contains' | 'regex' | 'any'>('contains')
 const ruleKeywordsText = ref('')
 const ruleExcludeText = ref('')
 const ruleReplyText = ref('')
+const ruleParseMode = ref<'plain' | 'markdown' | 'html'>('plain')
 const ruleImagePath = ref<string | null>(null)
 const ruleImagePreview = ref<string>('')
 const ruleCooldown = ref(60)
@@ -44,6 +45,7 @@ const savingRule = ref(false)
 // 启动自动回复监听任务表单
 const taskName = ref('')
 const selectedAccountIds = ref<Set<string>>(new Set())
+const selectedRuleIds = ref<Set<string>>(new Set())
 const pollInterval = ref(10)
 const replyDelayMin = ref(2)
 const replyDelayMax = ref<number | string>(6)
@@ -65,6 +67,7 @@ function resetRuleForm() {
   ruleKeywordsText.value = ''
   ruleExcludeText.value = ''
   ruleReplyText.value = ''
+  ruleParseMode.value = 'plain'
   ruleImagePath.value = null
   ruleImagePreview.value = ''
   ruleCooldown.value = 60
@@ -80,6 +83,8 @@ function loadRuleForEdit(r: AutoReplyRule) {
   ruleKeywordsText.value = (r.keywords || []).join('\n')
   ruleExcludeText.value = (r.exclude_keywords || []).join('\n')
   ruleReplyText.value = r.reply_text
+  ruleParseMode.value =
+    r.parse_mode === 'markdown' || r.parse_mode === 'html' ? r.parse_mode : 'plain'
   ruleImagePath.value = r.image_path || null
   ruleImagePreview.value = ''
   ruleCooldown.value = r.cooldown_minutes
@@ -133,6 +138,7 @@ async function submitRule() {
       keywords,
       exclude_keywords,
       reply_text: ruleReplyText.value.trim(),
+      parse_mode: ruleParseMode.value,
       image_path: ruleImagePath.value,
       notify_on_hit: ruleNotifyOnHit.value,
       cooldown_minutes: Math.max(0, Number(ruleCooldown.value) || 0),
@@ -182,15 +188,34 @@ function toggleAccount(id: string) {
   selectedAccountIds.value = next
 }
 
+function toggleRuleScope(id: string) {
+  const next = new Set(selectedRuleIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  selectedRuleIds.value = next
+}
+
 async function startWatcherTask() {
   const ids = Array.from(selectedAccountIds.value)
   if (ids.length === 0) return toast('请至少选择一个监听账号', 'error')
   if (enabledRuleCount.value === 0) return toast('请先创建并启用至少一条自动回复规则', 'error')
+  const scopedRuleIds = Array.from(selectedRuleIds.value).filter((rid) =>
+    store.autoReplyRules.some((r) => r.id === rid),
+  )
+  if (scopedRuleIds.length > 0) {
+    const anyEnabled = store.autoReplyRules.some(
+      (r) => scopedRuleIds.includes(r.id) && r.enabled,
+    )
+    if (!anyEnabled) {
+      return toast('当前指定的规则均处于停用状态，请至少启用其中一条或清空指定范围', 'error')
+    }
+  }
   startingTask.value = true
   try {
     const task = await api.startAutoReplyTask({
       name: taskName.value.trim() || undefined,
       account_ids: ids,
+      rule_ids: scopedRuleIds,
       poll_interval_secs: Number(pollInterval.value) || 10,
       reply_delay_secs: Number(replyDelayMin.value) || 2,
       reply_delay_max:
@@ -314,15 +339,23 @@ function matchModeLabel(m: string): string {
           </div>
 
           <div class="space-y-1.5">
-            <label class="block text-xs font-medium text-[var(--ink-secondary)]">
-              自动回复内容（支持 <code>{你好|您好}</code> Spintax 随机化）
-            </label>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <label class="block text-xs font-medium text-[var(--ink-secondary)]">
+                自动回复内容（支持 <code>{你好|您好}</code> 与
+                <code v-pre>{{name}}</code> / <code v-pre>{{username}}</code> / <code v-pre>{{keyword}}</code>）
+              </label>
+              <select v-model="ruleParseMode" class="select !w-auto !py-1 !text-xs">
+                <option value="plain">纯文本</option>
+                <option value="markdown">Markdown</option>
+                <option value="html">HTML</option>
+              </select>
+            </div>
             <MessageTemplateBar v-model="ruleReplyText" category="direct" />
             <textarea
               v-model="ruleReplyText"
               rows="3"
               class="textarea"
-              placeholder="{您好|你好}，收到您的咨询！最新价格表与开通说明如下…"
+              placeholder="{您好|你好} {{name}}，收到您的咨询！最新价格表与开通说明如下…"
             ></textarea>
           </div>
 
@@ -409,6 +442,9 @@ function matchModeLabel(m: string): string {
                   <span class="badge badge-gray mono">P{{ r.priority }}</span>
                   <span class="font-semibold text-[var(--ink)]">{{ r.name }}</span>
                   <span class="badge badge-blue">{{ matchModeLabel(r.match_mode) }}</span>
+                  <span v-if="r.parse_mode && r.parse_mode !== 'plain'" class="badge badge-gray uppercase">
+                    {{ r.parse_mode }}
+                  </span>
                   <span v-if="r.notify_on_hit" class="badge badge-amber">命中告警</span>
                   <span class="text-[11px] text-[var(--muted)]">冷却 {{ r.cooldown_minutes }} 分钟</span>
                 </div>
@@ -492,6 +528,49 @@ function matchModeLabel(m: string): string {
               {{ accountLabel(a) }}
             </button>
           </div>
+        </div>
+
+        <div class="space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <label class="text-xs font-medium text-[var(--ink-secondary)]">
+              生效规则范围
+              <span class="font-normal text-[var(--muted)]">
+                （{{ selectedRuleIds.size === 0 ? '全部已启用规则' : `仅绑定 ${selectedRuleIds.size} 条` }}）
+              </span>
+            </label>
+            <button
+              v-if="selectedRuleIds.size > 0"
+              type="button"
+              class="text-xs text-[var(--accent)] hover:underline"
+              @click="selectedRuleIds = new Set()"
+            >
+              重置为全部规则
+            </button>
+          </div>
+          <div
+            v-if="store.autoReplyRules.length > 0"
+            class="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto rounded-[6px] bg-[var(--surface-alt)] p-2.5"
+          >
+            <button
+              v-for="r in store.autoReplyRules"
+              :key="r.id"
+              type="button"
+              class="btn btn-xs"
+              :class="[
+                selectedRuleIds.has(r.id)
+                  ? '!bg-[var(--ink-field)] !text-[var(--ink-field-text)]'
+                  : '!bg-[var(--surface)]',
+                !r.enabled ? 'opacity-55' : '',
+              ]"
+              :title="r.enabled ? '点击指定/取消仅对该任务生效' : '该规则当前已停用'"
+              @click="toggleRuleScope(r.id)"
+            >
+              P{{ r.priority }} · {{ r.name }}
+            </button>
+          </div>
+          <p class="text-[11px] text-[var(--muted)]">
+            不勾选时默认匹配所有已启用规则；勾选指定规则可实现不同客服号按语种或产品线隔离回复，且冷却记录持久化跨重启生效。
+          </p>
         </div>
 
         <div class="grid grid-cols-3 gap-2.5">

@@ -50,7 +50,7 @@ export function statusBadgeClass(status: string): string {
   if (['可用', '正常', '成功', '已完成', '已静音并归档'].includes(status)) return 'badge-green'
   if (['执行中', '发送中', '加入中', '准备中', '正在停止', '限流等待', '慢速等待'].includes(status))
     return 'badge-blue'
-  if (['跳过', '待审核', '已停止', '已中断，待继续', '待核实', '完成（有失败）', '未检测'].includes(status))
+  if (['跳过', '慢速延后', '待审核', '已停止', '已中断，待继续', '待核实', '完成（有失败）', '未检测'].includes(status))
     return 'badge-amber'
   if (
     [

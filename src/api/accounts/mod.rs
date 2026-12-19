@@ -107,7 +107,7 @@ pub async fn delete_accounts(
     }
     let count = state.storage.delete_accounts(&req.ids)?;
     for id in &req.ids {
-        state.history_pool.evict(id).await;
+        state.history_pool.force_evict(id).await;
         state
             .tasks
             .emit(crate::models::SseEvent::AccountDeleted { id: id.clone() });

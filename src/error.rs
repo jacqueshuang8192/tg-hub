@@ -160,6 +160,18 @@ pub fn is_auth_invalid_error(err: &InvocationError) -> bool {
     }
 }
 
+pub fn is_peer_flood_error(err: &InvocationError) -> bool {
+    matches!(err, InvocationError::Rpc(rpc) if rpc.name == "PEER_FLOOD")
+}
+
+pub fn is_account_frozen_error(err: &InvocationError) -> bool {
+    matches!(
+        err,
+        InvocationError::Rpc(rpc)
+            if matches!(rpc.name.as_str(), "FROZEN_METHOD_INVALID" | "FROZEN_PARTICIPANT_MISSING")
+    )
+}
+
 pub fn is_uncertain_network_error(err: &InvocationError) -> bool {
     matches!(
         err,

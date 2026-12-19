@@ -38,15 +38,30 @@ pub async fn list_dialogs(
     let settings = state.storage.get_settings()?;
 
     if q.reconnect {
-        state.history_pool.evict(&account_id).await;
+        state.history_pool.force_evict(&account_id).await;
     }
-    let managed = state
-        .history_pool
-        .get_or_connect(&acc, &settings)
-        .await?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            let msg = e.to_string();
+            state.tasks.record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
     // 限制单次拉取对话上限为 1000 条，防止恶意传参导致全量拉取触发 FloodWait 或 OOM
     let dialog_limit = q.limit.unwrap_or(300).clamp(1, 1000);
-    let (dialogs, peer_refs) = fetch_all_dialogs(&managed.client, dialog_limit).await?;
+    let (dialogs, peer_refs, complete) = match fetch_all_dialogs(&managed.client, dialog_limit).await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = e.to_string();
+            if crate::tasks::classify_runtime_issue_from_note(&msg).is_some() {
+                state.history_pool.force_evict(&acc.id).await;
+                state.tasks.record_account_runtime_issue_from_note(&acc.id, &msg);
+            }
+            return Err(e);
+        }
+    };
     state.history_pool.save_peer_refs(&acc.id, peer_refs).await;
 
     let mut private_cnt = 0usize;
@@ -67,6 +82,7 @@ pub async fn list_dialogs(
         "account_id": acc.id,
         "account_phone": acc.phone,
         "dialogs": dialogs,
+        "complete": complete,
         "counts": {
             "all": dialogs.len(),
             "private": private_cnt,
@@ -875,7 +891,8 @@ pub async fn unified_inbox(
             let _permit = sem_c.acquire().await.ok()?;
             let res = tokio::time::timeout(std::time::Duration::from_secs(18), async {
                 let managed = st.history_pool.get_or_connect(&acc, &sets).await?;
-                let (dialogs, peer_refs) = fetch_all_dialogs(&managed.client, per_limit).await?;
+                let (dialogs, peer_refs, _complete) =
+                    fetch_all_dialogs(&managed.client, per_limit).await?;
                 st.history_pool.save_peer_refs(&acc.id, peer_refs).await;
                 Ok::<_, AppError>(dialogs)
             })
@@ -924,7 +941,14 @@ pub async fn unified_inbox(
                     }
                     Some(Ok(items))
                 }
-                Ok(Err(e)) => Some(Err((acc.phone, e.to_string()))),
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    if crate::tasks::classify_runtime_issue_from_note(&msg).is_some() {
+                        st.history_pool.force_evict(&acc.id).await;
+                        st.tasks.record_account_runtime_issue_from_note(&acc.id, &msg);
+                    }
+                    Some(Err((acc.phone, msg)))
+                }
                 Err(_) => Some(Err((acc.phone, "拉取对话超时（18s）".to_string()))),
             }
         }));

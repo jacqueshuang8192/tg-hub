@@ -16,12 +16,59 @@ use chrono::Utc;
 use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{AppError, AppResult};
-use crate::models::{AccountRecord, LogEntry, SseEvent, TaskItemRecord, TaskKind, TaskRecord};
+use crate::error::{
+    AppError, AppResult, is_account_frozen_error, is_auth_invalid_error, is_peer_flood_error,
+};
+use crate::models::{
+    AccountRecord, AppSettings, LogEntry, SseEvent, TaskItemRecord, TaskKind, TaskRecord,
+};
 use crate::notify::emit_alert_async;
 use crate::storage::{Storage, now_str};
-use crate::telegram::history_ops::HistoryClientPool;
+use crate::telegram::account_ops::classify_auth_check_error;
+use crate::telegram::history_ops::{AccountSessionLease, HistoryClientPool};
 use crate::telegram::limiter::BroadcastLimiter;
+
+/// 任务执行期间观测到的账号级风控/失效事件，用于自动回写账号健康台账。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountRuntimeIssue {
+    AuthInvalid,
+    PeerFlood,
+    Frozen,
+}
+
+/// 从 Telegram 原始调用错误识别是否属于账号级风控/失效事件。
+#[allow(dead_code)]
+pub fn classify_runtime_issue_from_err(
+    err: &grammers_mtsender::InvocationError,
+) -> Option<AccountRuntimeIssue> {
+    if is_auth_invalid_error(err) {
+        Some(AccountRuntimeIssue::AuthInvalid)
+    } else if is_account_frozen_error(err) {
+        Some(AccountRuntimeIssue::Frozen)
+    } else if is_peer_flood_error(err) {
+        Some(AccountRuntimeIssue::PeerFlood)
+    } else {
+        None
+    }
+}
+
+/// 从已翻译的中文/英文错误摘要中识别账号级风控/失效事件（供已封装错误文本的 worker 统一回写）。
+pub fn classify_runtime_issue_from_note(note: &str) -> Option<AccountRuntimeIssue> {
+    let lower = note.to_lowercase();
+    if note.contains("冻结限制") || lower.contains("frozen_method_invalid") {
+        return Some(AccountRuntimeIssue::Frozen);
+    }
+    if note.contains("反垃圾限制") || lower.contains("peer_flood") {
+        return Some(AccountRuntimeIssue::PeerFlood);
+    }
+    if classify_auth_check_error(note) == "登录失效"
+        || note.contains("登录已被撤销")
+        || note.contains("密钥被多处同时使用")
+    {
+        return Some(AccountRuntimeIssue::AuthInvalid);
+    }
+    None
+}
 
 /// 全局任务生命周期管理器，协调后台异步任务执行、取消信号、限流与 SSE 状态广播。
 pub struct TaskManager {
@@ -66,8 +113,23 @@ impl TaskManager {
         })
     }
 
-    /// 在后台任务连接某账号前，主动逐出聊天连接池中该账号的只读会话，
-    /// 避免同一 auth_key 双连接引发 `AUTH_KEY_DUPLICATED`。
+    /// 在后台任务连接某账号前，优先复用全局统一会话池中的活跃连接（获取 RAII 租约），
+    /// 彻底消除跨任务 / 聚合收件箱并发双连导致的 `AUTH_KEY_DUPLICATED` 杀号风险。
+    pub async fn acquire_account_session(
+        &self,
+        account: &AccountRecord,
+        settings: &AppSettings,
+    ) -> AppResult<AccountSessionLease> {
+        self.history_pool.acquire_task_session(account, settings).await
+    }
+
+    /// 当后台任务检测到认证失效或底层连接损坏时，强制驱逐全局连接池中的同号僵尸连接。
+    pub async fn invalidate_account_session(&self, account_id: &str) {
+        self.history_pool.force_evict(account_id).await;
+    }
+
+    /// 兼容旧调用点：仅在无活跃租约时回收空闲历史连接。
+    #[allow(dead_code)]
     pub async fn evict_history_account(&self, account_id: &str) {
         self.history_pool.evict(account_id).await;
     }
@@ -121,6 +183,58 @@ impl TaskManager {
 
     pub fn emit_account(&self, acc: &AccountRecord) {
         self.emit(SseEvent::AccountUpdated(Box::new(acc.clone())));
+    }
+
+    /// 将后台任务运行时捕获的账号掉线/反垃圾/冻结事件持久化回写至账号库，并通过 SSE 实时同步前端。
+    pub fn record_account_runtime_issue(
+        &self,
+        account_id: &str,
+        issue: AccountRuntimeIssue,
+        detail: &str,
+    ) {
+        let Ok(Some(mut acc)) = self.storage.get_account(account_id) else {
+            return;
+        };
+        let now = now_str();
+        let brief: String = detail.trim().chars().take(180).collect();
+        let mut changed = false;
+        match issue {
+            AccountRuntimeIssue::AuthInvalid => {
+                if acc.status != "登录失效" {
+                    acc.status = "登录失效".into();
+                    changed = true;
+                }
+            }
+            AccountRuntimeIssue::PeerFlood => {
+                if acc.restriction_status != "双向受限" && acc.restriction_status != "永久受限" {
+                    acc.restriction_status = "双向受限".into();
+                }
+                acc.restriction_checked_at = now.clone();
+                acc.restriction_note = format!("运行时触发反垃圾限制：{brief}");
+                changed = true;
+            }
+            AccountRuntimeIssue::Frozen => {
+                acc.status = "登录失效".into();
+                acc.restriction_status = "永久受限".into();
+                acc.restriction_checked_at = now.clone();
+                acc.restriction_note = format!("运行时触发账号冻结限制：{brief}");
+                acc.restriction_until.clear();
+                changed = true;
+            }
+        }
+        if changed {
+            acc.updated_at = now;
+            if self.storage.upsert_account(&acc).is_ok() {
+                self.emit_account(&acc);
+            }
+        }
+    }
+
+    /// 根据错误文案自动判断并回写账号运行时健康状态（未命中认证失效/反垃圾/冻结时不做任何改动）。
+    pub fn record_account_runtime_issue_from_note(&self, account_id: &str, note: &str) {
+        if let Some(issue) = classify_runtime_issue_from_note(note) {
+            self.record_account_runtime_issue(account_id, issue, note);
+        }
     }
 
     pub fn append_log(&self, phone: &str, op: &str, state: &str, note: &str) -> Option<LogEntry> {

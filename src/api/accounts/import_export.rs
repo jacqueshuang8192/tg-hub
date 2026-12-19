@@ -17,7 +17,8 @@ use crate::models::{AccountConnection, AccountRecord, ConnectionMode};
 use crate::storage::{now_str, read_zip_entry_limited};
 use crate::telegram::proxy::validate_proxy;
 use crate::telegram::session::{
-    parse_tdata_zip, parse_telethon_string_session, read_account_metadata, read_telethon_session,
+    build_account_metadata_json, parse_tdata_zip, parse_telethon_string_session,
+    pick_deterministic_device_profile, read_account_metadata, read_telethon_session,
     save_raw_telethon_files, session_fingerprint,
 };
 
@@ -105,17 +106,20 @@ pub async fn import_accounts(
     let tasks = state.tasks.clone();
 
     let summary = tokio::task::spawn_blocking(move || -> AppResult<ImportSummary> {
-        let mut files: HashMap<String, (String, Vec<u8>)> = HashMap::new();
+        // 按 `(来源/目录前缀小写, 小写主干名)` 配对 `.session` 与 `.json`，彻底避免 ZIP 内多子目录同名文件互相覆盖
+        let mut stems: HashMap<
+            (String, String),
+            (Option<(String, Vec<u8>)>, Option<(String, Vec<u8>)>),
+        > = HashMap::new();
         let mut tdata_zips: Vec<(String, Vec<u8>)> = Vec::new();
 
-        for (base_name, data) in raw_uploads {
+        for (upload_idx, (base_name, data)) in raw_uploads.into_iter().enumerate() {
             if base_name.to_lowercase().ends_with(".zip") {
                 let mut archive = zip::ZipArchive::new(Cursor::new(data.as_slice())).map_err(|e| {
                     AppError::bad_request(format!("解析 ZIP 压缩包失败 ({base_name}): {e}"))
                 })?;
                 // 扫描目录头上限提升至 20,000 项（仅校验文件名，不解压无关缓存），确保大体积真实 tdata 包能正确识别 key_datas
                 let max_entries = archive.len().min(20_000);
-                let mut found_session_pair = false;
                 let mut looks_like_tdata = false;
                 const MAX_ENTRY_BYTES: u64 = 20 * 1024 * 1024;
                 const MAX_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024;
@@ -128,15 +132,14 @@ pub async fn import_accounts(
                     if entry.is_dir() {
                         continue;
                     }
-                    let raw_name = entry.name().to_string();
+                    let raw_name = entry.name().replace('\\', "/");
                     if raw_name.contains("__MACOSX/") {
                         continue;
                     }
-                    let entry_base = std::path::Path::new(&raw_name)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .to_string();
+                    let (dir_part, entry_base) = match raw_name.rsplit_once('/') {
+                        Some((d, f)) => (d.trim_matches('/').to_lowercase(), f.to_string()),
+                        None => (String::new(), raw_name.clone()),
+                    };
                     if entry_base.is_empty() || entry_base.starts_with("._") {
                         continue;
                     }
@@ -156,38 +159,57 @@ pub async fn import_accounts(
                     }
                     let buf = read_zip_entry_limited(entry, limit, &entry_base)?;
                     total_unpacked = total_unpacked.saturating_add(buf.len() as u64);
-                    found_session_pair = true;
-                    files.insert(lower, (entry_base, buf));
+                    let scope = format!("zip:{upload_idx}:{dir_part}");
+                    if let Some(stem) = lower.strip_suffix(".session") {
+                        stems.entry((scope, stem.to_string())).or_default().0 =
+                            Some((entry_base, buf));
+                    } else if let Some(stem) = lower.strip_suffix(".json") {
+                        stems.entry((scope, stem.to_string())).or_default().1 =
+                            Some((entry_base, buf));
+                    }
                 }
-                if !found_session_pair && looks_like_tdata {
+                // 支持混合 ZIP（同时含 .session/.json 与多个 tdata 目录）：只要检测到 key_datas 即交给多目录 tdata 解析器处理
+                if looks_like_tdata {
                     tdata_zips.push((base_name, data));
                 }
             } else {
-                files.insert(base_name.to_lowercase(), (base_name, data));
-            }
-        }
-
-        // 按小写文件名主干配对 .session 与 .json
-        let mut stems: HashMap<String, (Option<(String, Vec<u8>)>, Option<(String, Vec<u8>)>)> =
-            HashMap::new();
-        for (_, (orig_name, bytes)) in files {
-            let lower = orig_name.to_lowercase();
-            if let Some(stem) = lower.strip_suffix(".session") {
-                stems.entry(stem.to_string()).or_default().0 = Some((orig_name, bytes));
-            } else if let Some(stem) = lower.strip_suffix(".json") {
-                stems.entry(stem.to_string()).or_default().1 = Some((orig_name, bytes));
+                let lower = base_name.to_lowercase();
+                if let Some(stem) = lower.strip_suffix(".session") {
+                    stems
+                        .entry(("direct".to_string(), stem.to_string()))
+                        .or_default()
+                        .0 = Some((base_name, data));
+                } else if let Some(stem) = lower.strip_suffix(".json") {
+                    stems
+                        .entry(("direct".to_string(), stem.to_string()))
+                        .or_default()
+                        .1 = Some((base_name, data));
+                }
             }
         }
 
         if stems.is_empty() && tdata_zips.is_empty() {
             return Err(AppError::bad_request(
-                "请上传配对的 .session 与 .json 账号文件，或包含配对文件 / tdata 的 .zip 压缩包",
+                "请上传 .session（可选配对 .json）账号文件，或包含协议号 / tdata 的 .zip 压缩包",
             ));
         }
 
         std::fs::create_dir_all(&sessions_dir)?;
 
         let existing = storage.list_accounts()?;
+        // 预先查一次默认 API 凭据（供纯 `.session` 无伴生 `.json` 时回退合成，同时为每个账号分配独立桌面端指纹）
+        let (fallback_api_id, fallback_api_hash) = existing
+            .iter()
+            .find_map(|a| {
+                read_account_metadata(std::path::Path::new(&a.json_path))
+                    .ok()
+                    .map(|m| (m.api_id, m.api_hash))
+            })
+            .unwrap_or((
+                TDESKTOP_FALLBACK_API_ID,
+                TDESKTOP_FALLBACK_API_HASH.to_string(),
+            ));
+
         let mut existing_fps: HashMap<String, String> = existing
             .iter()
             .map(|a| (a.fingerprint.clone(), a.id.clone()))
@@ -198,14 +220,10 @@ pub async fn import_accounts(
         let mut errors = Vec::new();
         let mut new_accounts = Vec::new();
 
-        for (stem, (sess_opt, json_opt)) in stems {
+        for ((_scope, stem), (sess_opt, json_opt)) in stems {
             let Some((sess_name, sess_bytes)) = sess_opt else {
                 let jn = json_opt.map(|(n, _)| n).unwrap_or(stem);
                 errors.push(format!("{jn}: 缺少同名 .session 文件"));
-                continue;
-            };
-            let Some((_json_name, json_bytes)) = json_opt else {
-                errors.push(format!("{sess_name}: 缺少同名 .json 文件"));
                 continue;
             };
 
@@ -227,21 +245,50 @@ pub async fn import_accounts(
                 errors.push(format!("{sess_name}: 写入临时文件失败 ({e})"));
                 continue;
             }
-            if let Err(e) = std::fs::write(&tmp_json, &json_bytes) {
-                let _ = std::fs::remove_file(&tmp_sess);
-                errors.push(format!("{sess_name}: 写入 JSON 临时文件失败 ({e})"));
-                continue;
-            }
 
             let telethon = match read_telethon_session(&tmp_sess) {
                 Ok(t) => t,
                 Err(e) => {
                     let _ = std::fs::remove_file(&tmp_sess);
-                    let _ = std::fs::remove_file(&tmp_json);
                     errors.push(format!("{sess_name}: {e}"));
                     continue;
                 }
             };
+
+            // 若未提供同名 .json，自动按 auth_key 分配独立桌面端指纹并回退默认 API 凭据合成标准 .json
+            let json_bytes_final = match json_opt {
+                Some((_json_name, jb)) => jb,
+                None => {
+                    let profile = pick_deterministic_device_profile(&telethon.auth_key);
+                    let guessed_phone = if stem.chars().all(|c| c.is_ascii_digit() || c == '+')
+                        && stem.trim_start_matches('+').len() >= 7
+                    {
+                        if stem.starts_with('+') {
+                            stem.clone()
+                        } else {
+                            format!("+{stem}")
+                        }
+                    } else {
+                        String::new()
+                    };
+                    let val = build_account_metadata_json(
+                        fallback_api_id,
+                        &fallback_api_hash,
+                        &guessed_phone,
+                        "",
+                        "",
+                        "",
+                        &profile,
+                    );
+                    serde_json::to_vec_pretty(&val).unwrap_or_default()
+                }
+            };
+            if let Err(e) = std::fs::write(&tmp_json, &json_bytes_final) {
+                let _ = std::fs::remove_file(&tmp_sess);
+                errors.push(format!("{sess_name}: 写入 JSON 临时文件失败 ({e})"));
+                continue;
+            }
+
             let meta = match read_account_metadata(&tmp_json) {
                 Ok(m) => m,
                 Err(e) => {
@@ -307,6 +354,7 @@ pub async fn import_accounts(
                 restriction_checked_at: String::new(),
                 restriction_note: String::new(),
                 restriction_raw: String::new(),
+                restriction_until: String::new(),
                 connection: connection.clone(),
                 remark: remark.clone(),
                 tags: Vec::new(),
@@ -366,6 +414,7 @@ pub async fn import_accounts(
                                     restriction_checked_at: String::new(),
                                     restriction_note: String::new(),
                                     restriction_raw: String::new(),
+                                    restriction_until: String::new(),
                                     connection: connection.clone(),
                                     remark: if remark.is_empty() {
                                         "tdata 导入".into()
@@ -532,6 +581,7 @@ pub async fn import_string_sessions(
                                 restriction_checked_at: String::new(),
                                 restriction_note: String::new(),
                                 restriction_raw: String::new(),
+                                restriction_until: String::new(),
                                 connection: conn.clone(),
                                 remark: if remark_clean.is_empty() {
                                     "StringSession".into()

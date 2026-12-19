@@ -38,10 +38,27 @@ const accountInterval = ref<number>(
     ? initDraft.accountInterval
     : store.settings?.account_interval || 3,
 )
+const concurrency = ref<number>(
+  typeof initDraft.concurrency === 'number' ? initDraft.concurrency : 1,
+)
+const dailyLimitPerAccount = ref<number>(
+  typeof initDraft.dailyLimitPerAccount === 'number' ? initDraft.dailyLimitPerAccount : 0,
+)
+const shuffleTargets = ref<boolean>(Boolean(initDraft.shuffleTargets))
 const parseInfo = ref<{ count: number; folder_count: number } | null>(null)
 
 watch(
-  [selectedIds, taskName, linksText, groupInterval, groupIntervalMax, accountInterval],
+  [
+    selectedIds,
+    taskName,
+    linksText,
+    groupInterval,
+    groupIntervalMax,
+    accountInterval,
+    concurrency,
+    dailyLimitPerAccount,
+    shuffleTargets,
+  ],
   () => {
     if (draftCtrl.isSuppressed()) return
     writeSessionDraft(DRAFT_KEY, {
@@ -51,6 +68,9 @@ watch(
       groupInterval: groupInterval.value,
       groupIntervalMax: groupIntervalMax.value,
       accountInterval: accountInterval.value,
+      concurrency: concurrency.value,
+      dailyLimitPerAccount: dailyLimitPerAccount.value,
+      shuffleTargets: shuffleTargets.value,
     })
   },
 )
@@ -160,9 +180,12 @@ async function createJoinTask() {
       maxVal && maxVal > Number(groupInterval.value)
         ? `${groupInterval.value} ~ ${maxVal} 秒随机`
         : `${groupInterval.value} 秒`
+    const extraNotes: string[] = [`并发 ${concurrency.value} 号`]
+    if (dailyLimitPerAccount.value > 0) extraNotes.push(`单号日上限 ${dailyLimitPerAccount.value} 群`)
+    if (shuffleTargets.value) extraNotes.push('每号随机乱序加群')
     const ok = await askConfirm({
       title: '确认创建批量加群任务',
-      message: `${ids.length} 个账号 × ${parsed.count} 个链接（含 ${parsed.folder_count} 个共享文件夹）\n单群间隔 ${giText}，切换账号间隔 ${accountInterval.value} 秒。\n\n停止任务不会退群或撤回已提交的入群申请。`,
+      message: `${ids.length} 个账号 × ${parsed.count} 个链接（含 ${parsed.folder_count} 个共享文件夹）\n单群间隔 ${giText}，切换账号间隔 ${accountInterval.value} 秒（${extraNotes.join(' · ')}）。\n加群成功后将自动刷新本地已加群缓存，方便直接勾选群发。\n\n停止任务不会退群或撤回已提交的入群申请。`,
       confirmText: '确认加群',
     })
     if (!ok) return
@@ -173,6 +196,9 @@ async function createJoinTask() {
       group_interval: Number(groupInterval.value),
       group_interval_max: maxVal && maxVal > 0 ? maxVal : null,
       account_interval: Number(accountInterval.value),
+      concurrency: Number(concurrency.value) || 1,
+      daily_limit_per_account: Math.max(0, Number(dailyLimitPerAccount.value) || 0),
+      shuffle_targets: shuffleTargets.value,
     })
     draftCtrl.runSilently(() => {
       taskName.value = ''
@@ -284,7 +310,7 @@ async function del(id: string) {
           class="textarea mono text-xs leading-relaxed"
           placeholder="粘贴后可自动分行去重，支持空格、换行和逗号：&#10;@群组或频道用户名&#10;https://t.me/+邀请代码&#10;https://t.me/addlist/共享文件夹代码"
         ></textarea>
-        <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+        <div class="space-y-3 pt-1">
           <div class="flex flex-wrap items-center gap-3 text-xs text-slate-600">
             <label class="flex items-center gap-1.5">
               单群间隔
@@ -303,16 +329,49 @@ async function del(id: string) {
             </label>
             <label class="flex items-center gap-1.5">
               账号间隔
-              <input v-model.number="accountInterval" type="number" min="0" max="3600" class="input tabular-nums !w-20" />
+              <input v-model.number="accountInterval" type="number" min="0" max="3600" class="input tabular-nums !w-18" />
               秒
             </label>
-            <span v-if="parseInfo" class="badge badge-blue tabular-nums">
-              已解析 {{ parseInfo.count }} 个（文件夹 {{ parseInfo.folder_count }}）
-            </span>
+            <label class="flex items-center gap-1.5">
+              并发数
+              <select v-model.number="concurrency" class="select tabular-nums !w-auto !py-1 !text-xs">
+                <option :value="1">1（串行）</option>
+                <option :value="2">2 号并发</option>
+                <option :value="3">3 号并发</option>
+                <option :value="4">4 号并发</option>
+                <option :value="5">5 号并发</option>
+              </select>
+            </label>
+            <label
+              class="flex items-center gap-1.5"
+              title="每个账号每日最多加入群组/频道上限（跨任务持久化），填 0 表示不限制"
+            >
+              单号日上限
+              <input
+                v-model.number="dailyLimitPerAccount"
+                type="number"
+                min="0"
+                max="1000"
+                class="input tabular-nums !w-18"
+                placeholder="0"
+              />
+              群
+            </label>
           </div>
-          <button class="btn btn-primary" :disabled="creating" @click="createJoinTask">
-            {{ creating ? '创建中…' : '创建加群任务' }}
-          </button>
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+              <label class="flex cursor-pointer items-center gap-1.5">
+                <input v-model="shuffleTargets" type="checkbox" />
+                <span>每号随机打乱加群顺序（防多号同步加同群）</span>
+              </label>
+              <span v-if="parseInfo" class="badge badge-blue tabular-nums">
+                已解析 {{ parseInfo.count }} 个（文件夹 {{ parseInfo.folder_count }}）
+              </span>
+            </div>
+            <button class="btn btn-primary" :disabled="creating" @click="createJoinTask">
+              {{ creating ? '创建中…' : '创建加群任务' }}
+            </button>
+          </div>
         </div>
       </div>
     </div>

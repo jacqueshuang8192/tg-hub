@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{AppError, AppResult, safe_invocation_error};
 use crate::models::{AccountRecord, AppSettings, GroupTarget, GroupTargetKind, JoinedGroupInfo};
-use crate::telegram::client::ManagedClient;
+use crate::telegram::history_ops::HistoryClientPool;
 use crate::telegram::limiter::{BroadcastLimiter, WaitOutcome, request_with_wait};
 use crate::telegram::parser::parse_group_targets;
 
@@ -174,17 +174,14 @@ pub fn dialog_to_joined_group(dialog: &Dialog) -> Option<(JoinedGroupInfo, PeerR
     }
 }
 
-pub async fn fetch_joined_groups(
-    account: &AccountRecord,
-    settings: &AppSettings,
+/// 在已建立的共享 `Client` 上拉取账号全部已加入群组与频道。
+pub async fn fetch_joined_groups_with_client(
+    client: &Client,
     cancel: &CancellationToken,
 ) -> AppResult<(bool, String, Vec<JoinedGroupInfo>)> {
-    let managed = ManagedClient::connect_account(account, settings).await?;
-    managed.ensure_authorized().await?;
-
     let mut groups = Vec::new();
     let mut seen = HashSet::new();
-    let mut iter = managed.client.iter_dialogs();
+    let mut iter = client.iter_dialogs();
 
     loop {
         if cancel.is_cancelled() {
@@ -209,6 +206,16 @@ pub async fn fetch_joined_groups(
     }
 
     Ok((true, "读取完成".into(), groups))
+}
+
+pub async fn fetch_joined_groups(
+    account: &AccountRecord,
+    settings: &AppSettings,
+    history_pool: &std::sync::Arc<HistoryClientPool>,
+    cancel: &CancellationToken,
+) -> AppResult<(bool, String, Vec<JoinedGroupInfo>)> {
+    let lease = history_pool.acquire_task_session(account, settings).await?;
+    fetch_joined_groups_with_client(lease.client(), cancel).await
 }
 
 /// Build an in-memory map of dialog `bot_api_dialog_id -> (JoinedGroupInfo, PeerRef)` on an existing client.
@@ -241,6 +248,7 @@ pub async fn mute_and_archive_account<F>(
     account: &AccountRecord,
     exclusions: &[String],
     settings: &AppSettings,
+    history_pool: &std::sync::Arc<HistoryClientPool>,
     limiter: &BroadcastLimiter,
     cancel: &CancellationToken,
     mut on_item: F,
@@ -248,8 +256,8 @@ pub async fn mute_and_archive_account<F>(
 where
     F: FnMut(i64, &str, &str, &str),
 {
-    let managed = ManagedClient::connect_account(account, settings).await?;
-    managed.ensure_authorized().await?;
+    let lease = history_pool.acquire_task_session(account, settings).await?;
+    let client = lease.client().clone();
 
     // Resolve excluded targets first before making any changes
     let mut excluded_ids: HashSet<i64> = HashSet::new();
@@ -276,7 +284,7 @@ where
                     // 为排除链接解析增加 20 秒超时保护，防止代理卡死导致静音归档无限挂起
                     let res = tokio::time::timeout(
                         Duration::from_secs(20),
-                        managed.client.resolve_username(&target.value),
+                        client.resolve_username(&target.value),
                     )
                     .await
                     .map_err(|_| {
@@ -314,11 +322,9 @@ where
                 GroupTargetKind::Invite => {
                     let res = tokio::time::timeout(
                         Duration::from_secs(20),
-                        managed
-                            .client
-                            .invoke(&tl::functions::messages::CheckChatInvite {
-                                hash: target.value.clone(),
-                            }),
+                        client.invoke(&tl::functions::messages::CheckChatInvite {
+                            hash: target.value.clone(),
+                        }),
                     )
                     .await
                     .map_err(|_| AppError::bad_request("排除邀请链接核对超时，本次未执行"))?
@@ -330,13 +336,13 @@ where
                     })?;
                     match res {
                         tl::enums::ChatInvite::Already(a) => {
-                            let peer = Peer::from_raw(&managed.client, a.chat);
+                            let peer = Peer::from_raw(&client, a.chat);
                             if let Some(id) = peer.id().bot_api_dialog_id() {
                                 excluded_ids.insert(id);
                             }
                         }
                         tl::enums::ChatInvite::Peek(p) => {
-                            let peer = Peer::from_raw(&managed.client, p.chat);
+                            let peer = Peer::from_raw(&client, p.chat);
                             if let Some(id) = peer.id().bot_api_dialog_id() {
                                 excluded_ids.insert(id);
                             }
@@ -351,7 +357,7 @@ where
         }
     }
 
-    let dialogs = load_dialog_map(&managed.client, cancel).await?;
+    let dialogs = load_dialog_map(&client, cancel).await?;
     for (gid, (info, peer_ref)) in dialogs {
         if cancel.is_cancelled() {
             return Ok("已停止".into());
@@ -380,7 +386,7 @@ where
             &tkey,
             cancel,
             |_, _| {},
-            || managed.client.invoke(&mute_req),
+            || client.invoke(&mute_req),
         )
         .await;
 
@@ -417,7 +423,7 @@ where
             &tkey,
             cancel,
             |_, _| {},
-            || managed.client.invoke(&archive_req),
+            || client.invoke(&archive_req),
         )
         .await;
 
@@ -742,6 +748,67 @@ pub async fn leave_one_group(
             "结果未知".into(),
             "请求超时或连接中断，请核实群组状态；未自动重试".into(),
         ),
+    }
+}
+
+/// 通过跨任务共享限流器退出单个群组/频道（命中 `FLOOD_WAIT` 时自动等待并重试，而不是直接报错失败）。
+pub async fn leave_one_group_with_limiter<R>(
+    client: &Client,
+    account_id: &str,
+    info: &JoinedGroupInfo,
+    peer_ref: PeerRef,
+    limiter: &BroadcastLimiter,
+    cancel: &CancellationToken,
+    report_wait: R,
+) -> (String, String)
+where
+    R: FnMut(&str, u64),
+{
+    if info.is_creator {
+        return (
+            "跳过".into(),
+            "当前账号为群主，请先在 Telegram 中处理群主身份".into(),
+        );
+    }
+    if !matches!(peer_ref.id.kind(), PeerKind::Channel | PeerKind::Chat) {
+        return ("跳过".into(), "不是群组或频道".into());
+    }
+
+    let tkey = format!("leave:{}", info.id);
+    let res = request_with_wait(limiter, account_id, &tkey, cancel, report_wait, || async {
+        match peer_ref.id.kind() {
+            PeerKind::Channel => client
+                .invoke(&tl::functions::channels::LeaveChannel {
+                    channel: peer_ref.into(),
+                })
+                .await
+                .map(|_| ()),
+            PeerKind::Chat => client
+                .invoke(&tl::functions::messages::DeleteChatUser {
+                    revoke_history: false,
+                    chat_id: peer_ref.into(),
+                    user_id: tl::enums::InputUser::UserSelf,
+                })
+                .await
+                .map(|_| ()),
+            _ => Ok(()),
+        }
+    })
+    .await;
+
+    match res {
+        Ok(()) => ("成功".into(), "Telegram 已确认退出群组".into()),
+        Err(WaitOutcome::Stopped) => ("已停止".into(), "退群任务已停止".into()),
+        Err(WaitOutcome::Error(e)) => {
+            if crate::error::is_uncertain_network_error(&e) {
+                (
+                    "结果未知".into(),
+                    format!("{}；请核实群组状态，未自动重试", safe_invocation_error(&e)),
+                )
+            } else {
+                ("失败".into(), safe_invocation_error(&e))
+            }
+        }
     }
 }
 

@@ -5,41 +5,105 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Local;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::models::{AccountRecord, DirectRecipient, TaskKind, TaskRecord};
+use crate::models::{AccountRecord, DailyQuotaKind, DirectRecipient, TaskKind, TaskRecord};
+use crate::scheduler::{is_within_active_window, seconds_until_window_start};
 use crate::tasks::TaskManager;
 use crate::telegram::broadcast_ops::{
     ResolvedForward, preload_content_images, resolve_forward_source,
 };
-use crate::telegram::client::ManagedClient;
 use crate::telegram::direct_ops::{
     DirectSendOutcome, find_group_for_direct, resolve_recipient_peer, send_one_direct,
     stream_group_members, watch_chat_authors,
 };
 use crate::telegram::group_ops::load_dialog_map;
-use crate::telegram::limiter::{pick_interval, sleep_with_countdown};
+use crate::telegram::history_ops::AccountSessionLease;
+use crate::telegram::limiter::{pick_interval, seconds_until_next_midnight, sleep_with_countdown};
 
 use super::DirectTaskConfig;
 
 // ---------- 9. Direct Messages (Batch Members / Multi-Group Chat Watch / Keyword Watch / Sender Pool) ----------
 
-/// 发送账号轮询池中的单账号运行状态（含懒连接客户端、今日已发计数、图片复用缓存与熔断原因）。
+/// 发送号池中单个发送账号的运行健康状态。
+#[derive(Debug, Clone)]
+enum SenderRetireState {
+    Active,
+    /// 已达当日私信配额上限（7×24 监控模式次日 00:00 自动重置恢复）
+    DailyCapReached(String),
+    /// 遇到长时 `FloodWait`，到达 `until` 后自动重回发送池
+    FloodCooldown { until: Instant, note: String },
+    /// 账号掉线、封禁、触发 `PEER_FLOOD` 或冻结等不可恢复故障
+    PermanentFailure(String),
+}
+
+impl SenderRetireState {
+    fn is_active(&self) -> bool {
+        matches!(self, Self::Active)
+    }
+
+    fn is_permanent_failure(&self) -> bool {
+        matches!(self, Self::PermanentFailure(_))
+    }
+
+    fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Active => None,
+            Self::DailyCapReached(s)
+            | Self::FloodCooldown { note: s, .. }
+            | Self::PermanentFailure(s) => Some(s.as_str()),
+        }
+    }
+}
+
+/// 发送账号轮询池中的单账号运行状态（含懒连接共享租约、今日已发计数、图片复用缓存与健康状态）。
 struct SenderPoolEntry {
     account: AccountRecord,
     same_as_reader: bool,
-    managed: Option<ManagedClient>,
+    lease: Option<AccountSessionLease>,
     client: Option<grammers_client::Client>,
     uid: i64,
     forward_src: Option<ResolvedForward>,
     photo_cache: HashMap<usize, grammers_client::media::Media>,
     sent_today: usize,
     sent_day: String,
-    retired_reason: Option<String>,
+    retire_state: SenderRetireState,
+}
+
+/// 若私信任务配置了活跃发送窗口，在静默时段内自动休眠等待并实时推送倒计时。
+async fn wait_direct_active_window(
+    active_start: Option<&str>,
+    active_end: Option<&str>,
+    cancel: &CancellationToken,
+    mgr: &TaskManager,
+    task_lock: &StdMutex<TaskRecord>,
+) -> bool {
+    loop {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        let now_time = Local::now().time();
+        if is_within_active_window(active_start, active_end, now_time) {
+            return true;
+        }
+        let start_label = active_start.unwrap_or("09:00").trim();
+        let rem_secs = seconds_until_window_start(start_label, now_time);
+        let mins = (rem_secs + 59) / 60;
+        {
+            let mut t = task_lock.lock().unwrap();
+            t.countdown = format!("静默休眠 · 等待 {start_label} 恢复私信（约 {mins} 分钟）");
+            mgr.emit_task_countdown(&t);
+        }
+        let step = Duration::from_secs(rem_secs.min(15));
+        tokio::select! {
+            _ = cancel.cancelled() => return false,
+            _ = tokio::time::sleep(step) => {}
+        }
+    }
 }
 
 /// 执行批量单发 / 多群发言监控 / 关键词触发私信任务（生产者-消费者管线 + 全局防重账本）。
@@ -92,32 +156,31 @@ pub(super) async fn run_direct(
         }
     }
 
-    // Connect reader
-    mgr.evict_history_account(&reader_acc.id).await;
-    let reader_managed = match ManagedClient::connect_account(&reader_acc, &settings).await {
-        Ok(c) => c,
+    // Connect reader via unified shared session pool (prevents AUTH_KEY_DUPLICATED across tasks/inbox)
+    let reader_lease = match mgr.acquire_account_session(&reader_acc, &settings).await {
+        Ok(l) => l,
         Err(e) => {
-            mgr.finish_worker(task, "异常结束", &format!("读取账号连接失败: {e}"));
+            let err_str = e.to_string();
+            mgr.record_account_runtime_issue_from_note(&reader_acc.id, &err_str);
+            mgr.finish_worker(task, "账号异常停止", &format!("读取账号连接/鉴权失败: {err_str}"));
             return;
         }
     };
-    if let Err(e) = reader_managed.ensure_authorized().await {
-        mgr.finish_worker(task, "账号异常停止", &format!("读取账号登录失效: {e}"));
-        return;
-    }
+    let reader_client = reader_lease.client().clone();
     let reader_me = match tokio::time::timeout(
         Duration::from_secs(20),
-        reader_managed.client.get_me(),
+        reader_client.get_me(),
     )
     .await
     {
         Ok(Ok(u)) => u,
         Ok(Err(e)) => {
-            mgr.finish_worker(
-                task,
-                "异常结束",
-                &format!("读取账号信息失败: {}", crate::error::safe_invocation_error(&e)),
-            );
+            let msg = crate::error::safe_invocation_error(&e);
+            if crate::error::is_auth_invalid_error(&e) {
+                reader_lease.invalidate().await;
+                mgr.record_account_runtime_issue_from_note(&reader_acc.id, &msg);
+            }
+            mgr.finish_worker(task, "异常结束", &format!("读取账号信息失败: {msg}"));
             return;
         }
         Err(_) => {
@@ -127,23 +190,12 @@ pub(super) async fn run_direct(
     };
     let reader_uid = reader_me.id().bare_id().unwrap_or(0);
 
-    // 从当日成功操作日志预热每个发送账号的今日已发私信计数，确保容器重启或断点续跑后仍严格遵守单号日限额
+    // 从独立持久化每日配额表读取今日已发私信计数，彻底不受操作日志清空或 5 万条自动裁剪影响
     let today_ymd = Local::now().format("%Y-%m-%d").to_string();
-    let mut today_sent_by_phone: HashMap<String, usize> = HashMap::new();
-    if cfg.daily_limit_per_account > 0 {
-        let log_filter = crate::storage::LogFilter {
-            state: Some("成功".into()),
-            date_from: Some(today_ymd.clone()),
-            ..Default::default()
-        };
-        if let Ok(logs) = mgr.storage.query_logs(&log_filter, 50_000) {
-            for l in logs {
-                if l.op.contains("单发") || l.op.contains("私发") || l.op.contains("关键词") {
-                    *today_sent_by_phone.entry(l.phone).or_insert(0) += 1;
-                }
-            }
-        }
-    }
+    let today_quotas = mgr
+        .storage
+        .get_daily_quotas_for_day(&today_ymd)
+        .unwrap_or_default();
 
     // Initialize sender pool entries
     let mut sender_pool: Vec<SenderPoolEntry> = Vec::new();
@@ -156,13 +208,16 @@ pub(super) async fn run_direct(
         }) else {
             continue;
         };
-        let initial_sent = today_sent_by_phone.get(&acc.phone).copied().unwrap_or(0);
+        let initial_sent = today_quotas
+            .get(&acc.id)
+            .map(|q| q.direct_sent)
+            .unwrap_or(0);
         sender_pool.push(SenderPoolEntry {
             account: acc,
             same_as_reader: same,
-            managed: None,
+            lease: None,
             client: if same {
-                Some(reader_managed.client.clone())
+                Some(reader_client.clone())
             } else {
                 None
             },
@@ -171,7 +226,7 @@ pub(super) async fn run_direct(
             photo_cache: HashMap::new(),
             sent_today: initial_sent,
             sent_day: today_ymd.clone(),
-            retired_reason: None,
+            retire_state: SenderRetireState::Active,
         });
     }
     if sender_pool.is_empty() {
@@ -193,9 +248,16 @@ pub(super) async fn run_direct(
             }
         }
 
-        for (gid, _gtitle) in &group_specs {
-            match find_group_for_direct(&reader_managed.client, *gid, !is_watch, cancel).await {
-                Ok((_info, peer)) => resolved_groups.push((*gid, peer)),
+        for (gid, gtitle) in &group_specs {
+            match find_group_for_direct(&reader_client, *gid, !is_watch, cancel).await {
+                Ok((info, peer)) => {
+                    let eff_title = if info.title.trim().is_empty() {
+                        gtitle.clone()
+                    } else {
+                        info.title
+                    };
+                    resolved_groups.push((*gid, eff_title, peer));
+                }
                 Err(e) => {
                     if resolved_groups.is_empty() && group_specs.len() == 1 {
                         mgr.finish_worker(task, "失败停止", &e.to_string());
@@ -210,7 +272,7 @@ pub(super) async fn run_direct(
         }
     }
 
-    let (tx, mut rx) = mpsc::channel::<DirectRecipient>(256);
+    let (tx, mut rx) = mpsc::channel::<DirectRecipient>(1024);
     let prod_cancel = cancel.child_token();
 
     // Collect own UIDs (reader + already-known senders)
@@ -234,7 +296,7 @@ pub(super) async fn run_direct(
         let task_id_prod = task.id.clone();
         let reader_acc_id_prod = reader_acc.id.clone();
         let reader_label_prod = reader_acc.display_label();
-        let reader_client_clone = reader_managed.client.clone();
+        let reader_client_clone = reader_client.clone();
         let targets_list = cfg.custom_targets.clone();
         let tx_clone = tx.clone();
         let p_cancel = prod_cancel.clone();
@@ -275,6 +337,8 @@ pub(super) async fn run_direct(
                         name: format!("用户 {uid}"),
                         username: String::new(),
                         min: false,
+                        source_group_title: String::new(),
+                        matched_keyword: String::new(),
                     };
                     if tx_clone.send(rec).await.is_err() {
                         break;
@@ -359,6 +423,8 @@ pub(super) async fn run_direct(
                                 name: u.full_name(),
                                 username: u.username().unwrap_or(token).to_string(),
                                 min: false,
+                                source_group_title: String::new(),
+                                matched_keyword: String::new(),
                             };
                             if tx_clone.send(rec).await.is_err() {
                                 break;
@@ -431,11 +497,11 @@ pub(super) async fn run_direct(
             Ok::<(), crate::error::AppError>(())
         }));
     } else {
-    for (gid, group_peer) in resolved_groups {
+    for (gid, gtitle, group_peer) in resolved_groups {
         let mgr_prod = Arc::clone(mgr);
         let task_lock_prod = Arc::clone(&task_lock);
         let last_persist_prod = Arc::clone(&last_stats_persist);
-        let reader_client_clone = reader_managed.client.clone();
+        let reader_client_clone = reader_client.clone();
         let watch_opts = cfg.watch_options.clone();
         let own_ids_clone = own_ids.clone();
         let tx_clone = tx.clone();
@@ -489,6 +555,7 @@ pub(super) async fn run_direct(
                 watch_chat_authors(
                     reader_client_clone,
                     group_peer,
+                    gtitle,
                     own_ids_clone,
                     watch,
                     Arc::clone(&mgr_prod.storage),
@@ -501,6 +568,7 @@ pub(super) async fn run_direct(
                 stream_group_members(
                     reader_client_clone,
                     group_peer,
+                    gtitle,
                     reader_uid,
                     tx_clone,
                     p_cancel,
@@ -516,12 +584,13 @@ pub(super) async fn run_direct(
     let mut seq = 0i64;
     let mut sent_any = false;
     let mut seen_this_task: HashSet<i64> = HashSet::new();
-    // 发言者监控、关键词检测与「指定名单私发」均接入全局防重账本与黑名单保护
-    let use_ledger = is_watch || is_custom_list;
+    // 批量单发、发言者监控、关键词检测与指定名单私发默认统一接入全局防重账本与黑名单保护
+    let use_ledger = cfg.use_dedup_ledger;
     let mut rr_cursor: usize = 0;
+    let mut logged_daily_sleep_day = String::new();
 
-    // Consumer loop with multi-sender pool rotation, daily cap & failover
-    loop {
+    // Consumer loop with multi-sender pool rotation, daily cap cross-day resume & FloodWait failover
+    'recv_loop: loop {
         let maybe_rec = tokio::select! {
             _ = cancel.cancelled() => None,
             r = rx.recv() => r,
@@ -545,277 +614,516 @@ pub(super) async fn run_direct(
             format!("{} (@{})", rec.name, rec.username)
         };
 
-        // Pick next healthy sender from pool (rotating round-robin)
-        let cur_day = Local::now().format("%Y-%m-%d").to_string();
-        let mut chosen_idx: Option<usize> = None;
-        for attempt in 0..sender_pool.len() {
-            let idx = (rr_cursor + attempt) % sender_pool.len();
-            let entry = &mut sender_pool[idx];
-            if entry.sent_day != cur_day {
-                entry.sent_day = cur_day.clone();
-                entry.sent_today = 0;
-                if entry
-                    .retired_reason
-                    .as_deref()
-                    .map(|r| r.contains("每日上限"))
-                    .unwrap_or(false)
+        // 单条收件人的发送/切号接力循环（支持活跃窗口休眠、长时 FloodWait 切号与 7×24 跨日配额自动恢复）
+        loop {
+            if cancel.is_cancelled() {
+                break 'recv_loop;
+            }
+            if !wait_direct_active_window(
+                cfg.active_start.as_deref(),
+                cfg.active_end.as_deref(),
+                cancel,
+                mgr,
+                &task_lock,
+            )
+            .await
+            {
+                break 'recv_loop;
+            }
+
+            // Pick next healthy sender from pool (rotating round-robin)
+            let cur_day = Local::now().format("%Y-%m-%d").to_string();
+            let now_inst = Instant::now();
+            let mut chosen_idx: Option<usize> = None;
+            let mut day_quotas_cache: Option<HashMap<String, crate::models::DailyQuotaRow>> = None;
+
+            for attempt in 0..sender_pool.len() {
+                let idx = (rr_cursor + attempt) % sender_pool.len();
+                let entry = &mut sender_pool[idx];
+                if entry.sent_day != cur_day {
+                    let qmap = day_quotas_cache.get_or_insert_with(|| {
+                        mgr.storage
+                            .get_daily_quotas_for_day(&cur_day)
+                            .unwrap_or_default()
+                    });
+                    entry.sent_day = cur_day.clone();
+                    entry.sent_today = qmap
+                        .get(&entry.account.id)
+                        .map(|q| q.direct_sent)
+                        .unwrap_or(0);
+                    if matches!(entry.retire_state, SenderRetireState::DailyCapReached(_)) {
+                        entry.retire_state = SenderRetireState::Active;
+                    }
+                }
+                if let SenderRetireState::FloodCooldown { until, .. } = entry.retire_state {
+                    if now_inst >= until {
+                        entry.retire_state = SenderRetireState::Active;
+                    }
+                }
+                if !entry.retire_state.is_active() {
+                    continue;
+                }
+                if cfg.daily_limit_per_account > 0 && entry.sent_today >= cfg.daily_limit_per_account
                 {
-                    entry.retired_reason = None;
+                    entry.retire_state = SenderRetireState::DailyCapReached(format!(
+                        "已达今日私信上限 ({} 条)",
+                        cfg.daily_limit_per_account
+                    ));
+                    if !entry.same_as_reader {
+                        entry.lease = None;
+                        entry.client = None;
+                    }
+                    continue;
                 }
-            }
-            if entry.retired_reason.is_some() {
-                continue;
-            }
-            if cfg.daily_limit_per_account > 0 && entry.sent_today >= cfg.daily_limit_per_account {
-                entry.retired_reason = Some(format!("已达今日私信上限 ({} 条)", cfg.daily_limit_per_account));
-                if !entry.same_as_reader {
-                    entry.managed = None;
-                    entry.client = None;
-                }
-                continue;
-            }
-            // Lazily connect non-reader senders & resolve forward source
-            if entry.client.is_none() {
-                mgr.evict_history_account(&entry.account.id).await;
-                match ManagedClient::connect_account(&entry.account, &settings).await {
-                    Ok(sm) => {
-                        if let Err(e) = sm.ensure_authorized().await {
-                            entry.retired_reason = Some(format!("登录失效: {e}"));
+                // Lazily connect non-reader senders via shared session pool & resolve forward source
+                if entry.client.is_none() {
+                    match mgr.acquire_account_session(&entry.account, &settings).await {
+                        Ok(lease) => {
+                            let c = lease.client().clone();
+                            if let Ok(Ok(me)) =
+                                tokio::time::timeout(Duration::from_secs(20), c.get_me()).await
+                            {
+                                entry.uid = me.id().bare_id().unwrap_or(0);
+                            }
+                            entry.client = Some(c);
+                            entry.lease = Some(lease);
+                        }
+                        Err(e) => {
+                            let err_str = e.to_string();
+                            mgr.record_account_runtime_issue_from_note(&entry.account.id, &err_str);
+                            entry.retire_state =
+                                SenderRetireState::PermanentFailure(format!("连接/鉴权失败: {err_str}"));
                             mgr.notify_alert(
                                 "account_error",
-                                format!("单发账号掉线 ({})", entry.account.display_label()),
-                                e.to_string(),
+                                format!("单发账号异常 ({})", entry.account.display_label()),
+                                err_str,
                             );
                             continue;
                         }
-                        if let Ok(Ok(me)) =
-                            tokio::time::timeout(Duration::from_secs(20), sm.client.get_me()).await
-                        {
-                            entry.uid = me.id().bare_id().unwrap_or(0);
-                        }
-                        entry.client = Some(sm.client.clone());
-                        entry.managed = Some(sm);
-                    }
-                    Err(e) => {
-                        entry.retired_reason = Some(format!("连接失败: {e}"));
-                        continue;
                     }
                 }
-            }
-            if cfg.content.kind == "forward" && entry.forward_src.is_none() {
-                let c = entry.client.as_ref().unwrap();
-                match load_dialog_map(c, cancel).await {
-                    Ok(dmap) => match resolve_forward_source(c, &cfg.content.link, &dmap).await {
-                        Ok(f) => entry.forward_src = Some(f),
+                if cfg.content.kind == "forward" && entry.forward_src.is_none() {
+                    let c = entry.client.as_ref().unwrap();
+                    match load_dialog_map(c, cancel).await {
+                        Ok(dmap) => match resolve_forward_source(c, &cfg.content.link, &dmap).await
+                        {
+                            Ok(f) => entry.forward_src = Some(f),
+                            Err(e) => {
+                                entry.retire_state = SenderRetireState::PermanentFailure(format!(
+                                    "无法读取转发来源: {e}"
+                                ));
+                                if !entry.same_as_reader {
+                                    entry.lease = None;
+                                    entry.client = None;
+                                }
+                                continue;
+                            }
+                        },
                         Err(e) => {
-                            entry.retired_reason = Some(format!("无法读取转发来源: {e}"));
+                            entry.retire_state = SenderRetireState::PermanentFailure(e.to_string());
                             if !entry.same_as_reader {
-                                entry.managed = None;
+                                entry.lease = None;
                                 entry.client = None;
                             }
                             continue;
                         }
-                    },
-                    Err(e) => {
-                        entry.retired_reason = Some(e.to_string());
-                        if !entry.same_as_reader {
-                            entry.managed = None;
-                            entry.client = None;
+                    }
+                }
+                chosen_idx = Some(idx);
+                rr_cursor = (idx + 1) % sender_pool.len();
+                break;
+            }
+
+            let Some(s_idx) = chosen_idx else {
+                // 1) 若存在处于限流冷却中的发送号，等待最早解冻的号恢复后继续投递本条线索
+                let min_flood_wait = sender_pool
+                    .iter()
+                    .filter_map(|e| match e.retire_state {
+                        SenderRetireState::FloodCooldown { until, .. } => Some(
+                            until
+                                .saturating_duration_since(Instant::now())
+                                .as_secs()
+                                .max(1),
+                        ),
+                        _ => None,
+                    })
+                    .min();
+                if let Some(wait_secs) = min_flood_wait {
+                    {
+                        let mut t = task_lock.lock().unwrap();
+                        t.summary = format!(
+                            "发送池全员限流冷却中（约 {wait_secs}s 后恢复）· 已成功 {}",
+                            t.succeeded
+                        );
+                        mgr.save_task_snapshot(&mut t);
+                    }
+                    let cont = sleep_with_countdown(wait_secs, cancel, |rem| {
+                        let mut t = task_lock.lock().unwrap();
+                        t.countdown = if rem > 0 {
+                            format!("等待发送池限流冷却恢复 · {rem} 秒")
+                        } else {
+                            String::new()
+                        };
+                        mgr.emit_task_countdown(&t);
+                    })
+                    .await;
+                    if !cont {
+                        break 'recv_loop;
+                    }
+                    continue;
+                }
+
+                // 2) 若有发送号因达到今日私信上限而停发：
+                //    - 7×24 监控/关键词模式：休眠至本地次日 00:00 自动清零配额并无缝继续；
+                //    - 有限名单/批量单发模式：以「已停止」保存断点，次日点击「继续」自动跳过已发成员续跑。
+                let any_daily_capped = sender_pool
+                    .iter()
+                    .any(|e| matches!(e.retire_state, SenderRetireState::DailyCapReached(_)));
+                if any_daily_capped {
+                    if is_watch {
+                        if logged_daily_sleep_day != cur_day {
+                            logged_daily_sleep_day = cur_day.clone();
+                            mgr.append_log(
+                                &reader_acc.phone,
+                                &format!("{} · 跨日休眠", task.kind.display_name()),
+                                "跳过",
+                                &format!(
+                                    "发送池全部账号已达今日上限（{} 条/号），任务保持在线并等待次日 00:00 自动恢复",
+                                    cfg.daily_limit_per_account
+                                ),
+                            );
+                        }
+                        {
+                            let mut t = task_lock.lock().unwrap();
+                            t.summary = format!(
+                                "今日配额已满（{} 条/号）· 休眠等待次日 00:00 自动恢复 · 已成功 {}",
+                                cfg.daily_limit_per_account, t.succeeded
+                            );
+                            mgr.save_task_snapshot(&mut t);
+                        }
+                        loop {
+                            if cancel.is_cancelled() {
+                                break 'recv_loop;
+                            }
+                            let now_local = Local::now();
+                            if now_local.format("%Y-%m-%d").to_string() != cur_day {
+                                break;
+                            }
+                            let rem_secs = seconds_until_next_midnight(now_local.time()) + 2;
+                            let hrs = rem_secs / 3600;
+                            let mins = (rem_secs % 3600 + 59) / 60;
+                            {
+                                let mut t = task_lock.lock().unwrap();
+                                t.countdown = format!(
+                                    "今日配额已满 · 距次日 00:00 自动恢复约 {hrs} 小时 {mins} 分"
+                                );
+                                mgr.emit_task_countdown(&t);
+                            }
+                            let step = Duration::from_secs(rem_secs.min(15));
+                            tokio::select! {
+                                _ = cancel.cancelled() => break 'recv_loop,
+                                _ = tokio::time::sleep(step) => {}
+                            }
+                        }
+                        {
+                            let mut t = task_lock.lock().unwrap();
+                            t.countdown.clear();
+                            t.summary = "已进入新的一天，每日私信配额已自动重置，继续监控发送…".into();
+                            mgr.save_task_snapshot(&mut t);
                         }
                         continue;
                     }
+
+                    cancel.cancel();
+                    for h in producer_handles {
+                        let _ = h.await;
+                    }
+                    let mut t = task_lock.lock().unwrap().clone();
+                    mgr.finish_worker(
+                        &mut t,
+                        "已停止",
+                        &format!(
+                            "发送池已达今日私信上限（每号 {} 条），任务已暂停；次日点击「继续」将自动跳过已发成员续跑",
+                            cfg.daily_limit_per_account
+                        ),
+                    );
+                    *task = t;
+                    return;
+                }
+
+                // 3) 全部发送账号均已永久故障/受限
+                let summary_reason = sender_pool
+                    .iter()
+                    .filter_map(|e| e.retire_state.reason())
+                    .next()
+                    .unwrap_or("所有发送账号均已受限或掉线");
+                cancel.cancel();
+                for h in producer_handles {
+                    let _ = h.await;
+                }
+                let st = if summary_reason.contains("限流") || summary_reason.contains("反垃圾") {
+                    "限流停止"
+                } else {
+                    "异常结束"
+                };
+                let mut t = task_lock.lock().unwrap().clone();
+                mgr.finish_worker(&mut t, st, &format!("全部发送账号已停用：{summary_reason}"));
+                *task = t;
+                return;
+            };
+
+            let sender_account_id = sender_pool[s_idx].account.id.clone();
+            let sender_label = sender_pool[s_idx].account.display_label();
+            let sender_phone = sender_pool[s_idx].account.phone.clone();
+            let sender_uid = sender_pool[s_idx].uid;
+            let same_account = sender_pool[s_idx].same_as_reader;
+
+            if rec.user_id == sender_uid {
+                mgr.record_item(
+                    &task.id,
+                    &key,
+                    seq,
+                    &sender_label,
+                    &rec_label,
+                    "跳过",
+                    "成员是发送账号自身",
+                );
+                break;
+            }
+
+            if sent_any {
+                let wait_secs = pick_interval(cfg.interval, cfg.interval_max);
+                if wait_secs > 0 {
+                    if !sleep_with_countdown(wait_secs, cancel, |rem| {
+                        let mut t = task_lock.lock().unwrap();
+                        t.countdown = if rem > 0 {
+                            format!("{rem} 秒")
+                        } else {
+                            String::new()
+                        };
+                        mgr.emit_task_countdown(&t);
+                    })
+                    .await
+                    {
+                        break 'recv_loop;
+                    }
                 }
             }
-            chosen_idx = Some(idx);
-            rr_cursor = (idx + 1) % sender_pool.len();
-            break;
-        }
 
-        let Some(s_idx) = chosen_idx else {
-            let summary_reason = sender_pool
-                .iter()
-                .filter_map(|e| e.retired_reason.as_deref())
-                .next()
-                .unwrap_or("所有发送账号均已受限或达到今日上限");
-            cancel.cancel();
-            for h in producer_handles {
-                let _ = h.await;
-            }
-            let st = if summary_reason.contains("限流") || summary_reason.contains("反垃圾") {
-                "限流停止"
-            } else if summary_reason.contains("每日上限") {
-                "已完成"
-            } else {
-                "异常结束"
+            let recipient_peer = {
+                let sc = sender_pool[s_idx].client.as_ref().unwrap();
+                match resolve_recipient_peer(sc, &rec, same_account).await {
+                    Ok(p) => p,
+                    Err(reason) => {
+                        mgr.record_item(
+                            &task.id,
+                            &key,
+                            seq,
+                            &sender_label,
+                            &rec_label,
+                            "跳过",
+                            &reason,
+                        );
+                        let mut t = task_lock.lock().unwrap();
+                        mgr.recount_task_from_items(&mut t);
+                        mgr.save_task_snapshot(&mut t);
+                        break;
+                    }
+                }
             };
-            let mut t = task_lock.lock().unwrap().clone();
-            mgr.finish_worker(&mut t, st, &format!("全部发送账号已停用：{summary_reason}"));
-            *task = t;
-            return;
-        };
 
-        let sender_label = sender_pool[s_idx].account.display_label();
-        let sender_phone = sender_pool[s_idx].account.phone.clone();
-        let sender_uid = sender_pool[s_idx].uid;
-        let same_account = sender_pool[s_idx].same_as_reader;
+            if use_ledger {
+                match mgr.storage.dedup_reserve(rec.user_id, sender_uid) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        mgr.record_item(
+                            &task.id,
+                            &key,
+                            seq,
+                            &sender_label,
+                            &rec_label,
+                            "跳过",
+                            "全局防重账本或黑名单显示已触达/已屏蔽",
+                        );
+                        break;
+                    }
+                    Err(e) => {
+                        let mut t = task_lock.lock().unwrap().clone();
+                        mgr.finish_worker(&mut t, "异常结束", &format!("去重库写入失败: {e}"));
+                        *task = t;
+                        cancel.cancel();
+                        for h in producer_handles {
+                            let _ = h.await;
+                        }
+                        return;
+                    }
+                }
+            }
 
-        if rec.user_id == sender_uid {
-            mgr.record_item(&task.id, &key, seq, &sender_label, &rec_label, "跳过", "成员是发送账号自身");
-            continue;
-        }
+            mgr.record_item(
+                &task.id,
+                &key,
+                seq,
+                &sender_label,
+                &rec_label,
+                "发送中",
+                "等待 Telegram 返回结果",
+            );
 
-        if sent_any {
-            let wait_secs = pick_interval(cfg.interval, cfg.interval_max);
-            if wait_secs > 0 {
-                if !sleep_with_countdown(wait_secs, cancel, |rem| {
-                    let mut t = task_lock.lock().unwrap();
-                    t.countdown = if rem > 0 { format!("{rem} 秒") } else { String::new() };
-                    mgr.emit_task_countdown(&t);
-                })
+            let target_key = format!("dm:{}", rec.user_id);
+            let outcome = {
+                let entry = &mut sender_pool[s_idx];
+                let sc = entry.client.as_ref().unwrap().clone();
+                let fwd = entry.forward_src.clone();
+                send_one_direct(
+                    &sc,
+                    &sender_account_id,
+                    &target_key,
+                    &rec,
+                    recipient_peer,
+                    &cfg.content,
+                    &preloaded_images,
+                    seq as usize,
+                    &mut entry.photo_cache,
+                    fwd.as_ref(),
+                    &mgr.limiter,
+                    cancel,
+                    |wstate, rem| {
+                        let mut t = task_lock.lock().unwrap();
+                        t.countdown = if rem > 0 {
+                            format!("{sender_label} · {wstate} {rem} 秒")
+                        } else {
+                            String::new()
+                        };
+                        mgr.emit_task_countdown(&t);
+                    },
+                )
                 .await
-                {
+            };
+
+            match outcome {
+                DirectSendOutcome::Sent(note) => {
+                    sent_any = true;
+                    sender_pool[s_idx].sent_today += 1;
+                    let _ = mgr.storage.increment_daily_quota(
+                        &sender_account_id,
+                        &cur_day,
+                        DailyQuotaKind::Direct,
+                        1,
+                    );
+                    if use_ledger {
+                        let _ = mgr.storage.dedup_mark_sent(rec.user_id);
+                    }
+                    mgr.record_item(&task.id, &key, seq, &sender_label, &rec_label, "成功", &note);
+                    mgr.append_log(&sender_phone, &format!("单发 · {rec_label}"), "成功", &note);
+                    if task.kind == TaskKind::DirectKeyword {
+                        mgr.notify_alert(
+                            "keyword_hit",
+                            format!("关键词命中并已私发 ({})", task.name),
+                            format!("目标用户：{rec_label}\n发送账号：{sender_label}"),
+                        );
+                    }
                     break;
                 }
-            }
-        }
-
-        let recipient_peer = {
-            let sc = sender_pool[s_idx].client.as_ref().unwrap();
-            match resolve_recipient_peer(sc, &rec, same_account).await {
-                Ok(p) => p,
-                Err(reason) => {
-                    mgr.record_item(&task.id, &key, seq, &sender_label, &rec_label, "跳过", &reason);
-                    let mut t = task_lock.lock().unwrap();
-                    mgr.recount_task_from_items(&mut t);
-                    mgr.save_task_snapshot(&mut t);
+                DirectSendOutcome::Stopped => {
+                    if use_ledger {
+                        let _ = mgr.storage.dedup_release(rec.user_id);
+                    }
+                    break 'recv_loop;
+                }
+                DirectSendOutcome::Skipped(note) => {
+                    if use_ledger {
+                        let _ = mgr.storage.dedup_release(rec.user_id);
+                    }
+                    mgr.record_item(&task.id, &key, seq, &sender_label, &rec_label, "跳过", &note);
+                    break;
+                }
+                DirectSendOutcome::FailedContinue(note) => {
+                    sent_any = true;
+                    mgr.record_item(&task.id, &key, seq, &sender_label, &rec_label, "失败", &note);
+                    mgr.append_log(&sender_phone, &format!("单发 · {rec_label}"), "失败", &note);
+                    break;
+                }
+                DirectSendOutcome::FloodCooldown { wait_secs, note } => {
+                    // 未实际送达：释放防重占位，仅将该号置入定时冷却，立刻由号池其余健康号接力发送本条线索
+                    if use_ledger {
+                        let _ = mgr.storage.dedup_release(rec.user_id);
+                    }
+                    sender_pool[s_idx].retire_state = SenderRetireState::FloodCooldown {
+                        until: Instant::now() + Duration::from_secs(wait_secs),
+                        note: note.clone(),
+                    };
+                    mgr.append_log(&sender_phone, &format!("单发限流冷却 · {rec_label}"), "跳过", &note);
+                    let remaining_active = sender_pool
+                        .iter()
+                        .filter(|e| e.retire_state.is_active())
+                        .count();
+                    if remaining_active > 0 {
+                        mgr.notify_alert(
+                            "rate_limit",
+                            format!("单发号限流冷却并自动切号 ({sender_label})"),
+                            format!("{note}\n当前剩余活跃发送号：{remaining_active} 个，本条目标将由下一健康号继续投递。"),
+                        );
+                    }
                     continue;
                 }
-            }
-        };
-
-        if use_ledger {
-            match mgr.storage.dedup_reserve(rec.user_id, sender_uid) {
-                Ok(true) => {}
-                Ok(false) => {
-                    mgr.record_item(
-                        &task.id,
-                        &key,
-                        seq,
-                        &sender_label,
-                        &rec_label,
-                        "跳过",
-                        "本地记录显示已发送或上次结果未确认",
-                    );
-                    continue;
-                }
-                Err(e) => {
-                    let mut t = task_lock.lock().unwrap().clone();
-                    mgr.finish_worker(&mut t, "异常结束", &format!("去重库写入失败: {e}"));
-                    *task = t;
-                    cancel.cancel();
-                    for h in producer_handles {
-                        let _ = h.await;
+                DirectSendOutcome::StopWithReason(st, note) => {
+                    sent_any = true;
+                    if use_ledger && st != "结果未知" {
+                        let _ = mgr.storage.dedup_release(rec.user_id);
                     }
-                    return;
-                }
-            }
-        }
-
-        mgr.record_item(
-            &task.id,
-            &key,
-            seq,
-            &sender_label,
-            &rec_label,
-            "发送中",
-            "等待 Telegram 返回结果",
-        );
-
-        let outcome = {
-            let entry = &mut sender_pool[s_idx];
-            let sc = entry.client.as_ref().unwrap().clone();
-            let fwd = entry.forward_src.clone();
-            send_one_direct(
-                &sc,
-                recipient_peer,
-                &cfg.content,
-                &preloaded_images,
-                seq as usize,
-                &mut entry.photo_cache,
-                fwd.as_ref(),
-            )
-            .await
-        };
-        sent_any = true;
-
-        match outcome {
-            DirectSendOutcome::Sent(note) => {
-                sender_pool[s_idx].sent_today += 1;
-                if use_ledger {
-                    let _ = mgr.storage.dedup_mark_sent(rec.user_id);
-                }
-                mgr.record_item(&task.id, &key, seq, &sender_label, &rec_label, "成功", &note);
-                mgr.append_log(&sender_phone, &format!("单发 · {rec_label}"), "成功", &note);
-                if task.kind == TaskKind::DirectKeyword {
-                    mgr.notify_alert(
-                        "keyword_hit",
-                        format!("关键词命中并已私发 ({})", task.name),
-                        format!("目标用户：{rec_label}\n发送账号：{sender_label}"),
-                    );
-                }
-            }
-            DirectSendOutcome::Skipped(note) => {
-                if use_ledger {
-                    let _ = mgr.storage.dedup_release(rec.user_id);
-                }
-                mgr.record_item(&task.id, &key, seq, &sender_label, &rec_label, "跳过", &note);
-            }
-            DirectSendOutcome::FailedContinue(note) => {
-                mgr.record_item(&task.id, &key, seq, &sender_label, &rec_label, "失败", &note);
-                mgr.append_log(&sender_phone, &format!("单发 · {rec_label}"), "失败", &note);
-            }
-            DirectSendOutcome::StopWithReason(st, note) => {
-                if use_ledger && st != "结果未知" {
-                    let _ = mgr.storage.dedup_release(rec.user_id);
-                }
-                mgr.record_item(&task.id, &key, seq, &sender_label, &rec_label, &st, &note);
-                mgr.append_log(&sender_phone, &format!("单发 · {rec_label}"), &st, &note);
-
-                // 仅隔离当前异常发送号并立即释放其长连接与代理桥；若号池中仍有健康号则自动无缝接力
-                sender_pool[s_idx].retired_reason = Some(note.clone());
-                if !sender_pool[s_idx].same_as_reader {
-                    sender_pool[s_idx].managed = None;
-                    sender_pool[s_idx].client = None;
-                }
-                let remaining_healthy = sender_pool
-                    .iter()
-                    .filter(|e| e.retired_reason.is_none())
-                    .count();
-                if remaining_healthy == 0 {
-                    cancel.cancel();
-                    for h in producer_handles {
-                        let _ = h.await;
+                    if st != "结果未知" {
+                        mgr.record_account_runtime_issue_from_note(&sender_account_id, &note);
                     }
-                    let final_st = if note.contains("限流") || note.contains("反垃圾") {
-                        "限流停止"
+                    mgr.record_item(&task.id, &key, seq, &sender_label, &rec_label, &st, &note);
+                    mgr.append_log(&sender_phone, &format!("单发 · {rec_label}"), &st, &note);
+
+                    // 仅隔离当前异常发送号并立即释放其长连接租约；若认证失效同步驱逐全局连接池；有可恢复健康号则无缝接力
+                    sender_pool[s_idx].retire_state =
+                        SenderRetireState::PermanentFailure(note.clone());
+                    if st != "结果未知"
+                        && crate::tasks::classify_runtime_issue_from_note(&note)
+                            == Some(crate::tasks::AccountRuntimeIssue::AuthInvalid)
+                    {
+                        mgr.invalidate_account_session(&sender_account_id).await;
+                    }
+                    if !sender_pool[s_idx].same_as_reader {
+                        sender_pool[s_idx].lease = None;
+                        sender_pool[s_idx].client = None;
+                    }
+                    let remaining_recoverable = sender_pool
+                        .iter()
+                        .filter(|e| !e.retire_state.is_permanent_failure())
+                        .count();
+                    if remaining_recoverable == 0 {
+                        cancel.cancel();
+                        for h in producer_handles {
+                            let _ = h.await;
+                        }
+                        let final_st = if note.contains("限流") || note.contains("反垃圾") {
+                            "限流停止"
+                        } else {
+                            "异常结束"
+                        };
+                        let mut t = task_lock.lock().unwrap().clone();
+                        mgr.finish_worker(&mut t, final_st, &note);
+                        *task = t;
+                        return;
                     } else {
-                        "异常结束"
-                    };
-                    let mut t = task_lock.lock().unwrap().clone();
-                    mgr.finish_worker(&mut t, final_st, &note);
-                    *task = t;
-                    return;
-                } else {
-                    let ev = if note.contains("限流") || note.contains("反垃圾") {
-                        "rate_limit"
-                    } else {
-                        "account_error"
-                    };
-                    mgr.notify_alert(
-                        ev,
-                        format!("单发号池自动切换 ({sender_label})"),
-                        format!("原因：{note}\n剩余可用发送账号：{remaining_healthy} 个，任务继续运行。"),
-                    );
+                        let ev = if note.contains("限流") || note.contains("反垃圾") {
+                            "rate_limit"
+                        } else {
+                            "account_error"
+                        };
+                        mgr.notify_alert(
+                            ev,
+                            format!("单发号池自动切换 ({sender_label})"),
+                            format!(
+                                "原因：{note}\n剩余可用/待恢复发送账号：{remaining_recoverable} 个，任务继续运行。"
+                            ),
+                        );
+                    }
+                    break;
                 }
             }
         }

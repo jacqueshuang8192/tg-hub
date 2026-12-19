@@ -50,8 +50,7 @@ pub(super) async fn run_login_check(
 
         let label = acc.display_label();
         mgr.record_item(&task.id, &key, idx as i64, &label, "登录检测", "执行中", "正在连接并验证登录");
-        mgr.evict_history_account(&acc.id).await;
-        let res = check_account_login(&acc, &settings).await;
+        let res = check_account_login(&acc, &settings, &mgr.history_pool).await;
 
         acc.status = res.status.clone();
         if res.valid {
@@ -126,13 +125,16 @@ pub(super) async fn run_restriction_check(
 
         let label = acc.display_label();
         mgr.record_item(&task.id, &key, idx as i64, &label, "@SpamBot", "执行中", "正在向 @SpamBot 查询状态");
-        mgr.evict_history_account(&acc.id).await;
-        let res = check_account_restriction(&acc, &settings, cancel).await;
+        let res = check_account_restriction(&acc, &settings, &mgr.history_pool, cancel).await;
 
         acc.restriction_status = res.status.clone();
         acc.restriction_checked_at = res.checked_at;
         acc.restriction_note = res.note.clone();
         acc.restriction_raw = res.raw;
+        acc.restriction_until = res.until;
+        if res.status == "登录失效" {
+            acc.status = "登录失效".into();
+        }
         acc.updated_at = now_str();
         let _ = mgr.storage.upsert_account(&acc);
         mgr.emit_account(&acc);
@@ -205,8 +207,6 @@ pub(super) async fn run_username_check(
         let initial = cfg.candidates.get(aid).cloned().unwrap_or_default();
         let label = acc.display_label();
         mgr.record_item(&task.id, &key, idx as i64, &label, format!("@{initial}"), "执行中", "正在检测可用性");
-        // 连接前主动逐出聊天连接池中的同号只读连接，避免 AUTH_KEY_DUPLICATED
-        mgr.evict_history_account(&acc.id).await;
 
         let (ok, final_uname, note) = check_username_for_account(
             acc,
@@ -214,9 +214,14 @@ pub(super) async fn run_username_check(
             cfg.rule.as_ref(),
             &mut reserved,
             &settings,
+            &mgr.history_pool,
+            &mgr.limiter,
             cancel,
         )
         .await;
+        if !ok {
+            mgr.record_account_runtime_issue_from_note(&acc.id, &note);
+        }
 
         let state = if ok { "可用" } else { "未通过" };
         resolved_map.insert(

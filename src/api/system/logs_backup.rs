@@ -308,7 +308,7 @@ pub async fn restore_backup_zip(
     }
 
     let msg = format!(
-        "恢复完成（{}）：全局设置 {} 项、模板 {} 条、目标组 {} 条、定时计划 {} 条、自动回复规则 {} 条、团队子账号 {} 个、防重记录 {} 条",
+        "恢复完成（{}）：全局设置 {} 项、模板 {} 条、目标组 {} 条、定时计划 {} 条、自动回复规则 {} 条、团队子账号 {} 个、防重记录 {} 条、每日配额 {} 条、线索池 {} 条",
         if report.source_format == "json_snapshot" {
             "MySQL JSON 快照"
         } else {
@@ -320,7 +320,9 @@ pub async fn restore_backup_zip(
         report.scheduled_jobs,
         report.auto_reply_rules,
         report.panel_users,
-        report.dedup_entries
+        report.dedup_entries,
+        report.daily_quotas,
+        report.lead_pool
     );
     state.tasks.append_audit_log(
         "-",

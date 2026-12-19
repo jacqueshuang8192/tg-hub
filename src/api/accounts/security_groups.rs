@@ -139,10 +139,16 @@ pub async fn refresh_joined_groups(
         .get_account(&id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     let settings = state.storage.get_settings()?;
-    // 刷新群组前先逐出聊天连接池中的同号连接，避免同一 auth_key 双连触发 AUTH_KEY_DUPLICATED
-    state.history_pool.evict(&acc.id).await;
     let cancel = CancellationToken::new();
-    let (complete, note, groups) = fetch_joined_groups(&acc, &settings, &cancel).await?;
+    let (complete, note, groups) =
+        match fetch_joined_groups(&acc, &settings, &state.history_pool, &cancel).await {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = e.to_string();
+                state.tasks.record_account_runtime_issue_from_note(&acc.id, &msg);
+                return Err(e);
+            }
+        };
     state
         .storage
         .save_joined_groups(&acc.id, complete, &note, &groups)?;
@@ -297,11 +303,11 @@ pub async fn batch_refresh_groups(
         let settings_clone = settings.clone();
         let storage = Arc::clone(&state.storage);
         let history_pool = Arc::clone(&state.history_pool);
+        let tasks = Arc::clone(&state.tasks);
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await;
-            history_pool.evict(&acc.id).await;
             let cancel = CancellationToken::new();
-            match fetch_joined_groups(&acc, &settings_clone, &cancel).await {
+            match fetch_joined_groups(&acc, &settings_clone, &history_pool, &cancel).await {
                 Ok((complete, note, groups)) => {
                     let count = groups.len();
                     let _ = storage.save_joined_groups(&acc.id, complete, &note, &groups);
@@ -315,13 +321,17 @@ pub async fn batch_refresh_groups(
                         "groups": groups,
                     })
                 }
-                Err(e) => json!({
-                    "account_id": acc.id,
-                    "ok": false,
-                    "count": 0,
-                    "note": e.to_string(),
-                    "groups": [],
-                }),
+                Err(e) => {
+                    let msg = e.to_string();
+                    tasks.record_account_runtime_issue_from_note(&acc.id, &msg);
+                    json!({
+                        "account_id": acc.id,
+                        "ok": false,
+                        "count": 0,
+                        "note": msg,
+                        "groups": [],
+                    })
+                }
             }
         }));
     }
@@ -344,8 +354,7 @@ pub async fn list_devices(
         .get_account(&id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     let settings = state.storage.get_settings()?;
-    state.history_pool.evict(&acc.id).await;
-    let devices = list_active_devices(&acc, &settings).await?;
+    let devices = list_active_devices(&acc, &settings, &state.history_pool).await?;
     Ok(Json(json!({ "devices": devices })))
 }
 
@@ -366,8 +375,7 @@ pub async fn kick_devices(
         .get_account(&id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     let settings = state.storage.get_settings()?;
-    state.history_pool.evict(&acc.id).await;
-    kick_account_devices(&acc, &settings, req.hash.as_deref()).await?;
+    kick_account_devices(&acc, &settings, &state.history_pool, req.hash.as_deref()).await?;
     let note = if req.hash.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() {
         "已踢出指定登录设备"
     } else {
@@ -388,8 +396,7 @@ pub async fn get_twofa(
         .get_account(&id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     let settings = state.storage.get_settings()?;
-    state.history_pool.evict(&acc.id).await;
-    Ok(Json(get_twofa_status(&acc, &settings).await?))
+    Ok(Json(get_twofa_status(&acc, &settings, &state.history_pool).await?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -414,10 +421,10 @@ pub async fn update_twofa(
         .get_account(&id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     let settings = state.storage.get_settings()?;
-    state.history_pool.evict(&acc.id).await;
     update_twofa_password(
         &acc,
         &settings,
+        &state.history_pool,
         &req.current_password,
         &req.new_password,
         &req.hint,

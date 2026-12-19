@@ -1,15 +1,19 @@
 //! 群组运营类后台任务执行器（批量加群、批量退群、一键静音归档）。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
-use chrono::Utc;
+use chrono::{Local, Utc};
+use rand::seq::SliceRandom;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-use crate::models::{BroadcastTarget, GroupTarget, TaskRecord};
-use crate::tasks::TaskManager;
-use crate::telegram::client::ManagedClient;
+use crate::models::{BroadcastTarget, DailyQuotaKind, GroupTarget, TaskRecord};
+use crate::tasks::{AccountRuntimeIssue, TaskManager, classify_runtime_issue_from_note};
 use crate::telegram::group_ops::{
-    join_one_target, leave_one_group, load_dialog_map, mute_and_archive_account,
+    fetch_joined_groups_with_client, join_one_target, leave_one_group_with_limiter,
+    load_dialog_map, mute_and_archive_account,
 };
 use crate::telegram::limiter::{pick_interval, sleep_with_countdown};
 
@@ -17,9 +21,10 @@ use super::{JoinGroupsTaskConfig, LeaveGroupsTaskConfig, MuteArchiveTaskConfig, 
 
 // ---------- 5. Bulk Join Groups ----------
 
-/// 执行批量加群任务：支持公开用户名、私有邀请链接与共享文件夹，内置随机间隔与 FloodWait 退避。
+/// 执行批量加群任务：支持公开用户名、私有邀请链接与共享文件夹，支持可控多号并发（1..=5）、
+/// 单号每日加群上限、每号目标随机打乱、FloodWait 退避以及入群成功后自动刷新本地已加群缓存。
 pub(super) async fn run_join_groups(
-    mgr: &TaskManager,
+    mgr: &Arc<TaskManager>,
     task: &mut TaskRecord,
     skip_keys: &HashSet<String>,
     cancel: &CancellationToken,
@@ -31,161 +36,321 @@ pub(super) async fn run_join_groups(
             return;
         }
     };
-    let settings = mgr.storage.get_settings().unwrap_or_default();
-    let acc_map = load_account_map(mgr);
+    let settings = Arc::new(mgr.storage.get_settings().unwrap_or_default());
+    let acc_map = Arc::new(load_account_map(mgr));
     task.total = cfg.account_ids.len() * cfg.targets.len();
+    mgr.save_task_snapshot(task);
 
-    let mut seq = 0i64;
+    let concurrency = cfg
+        .concurrency
+        .clamp(1, 5)
+        .min(cfg.account_ids.len().max(1));
+    let task_lock = Arc::new(StdMutex::new(task.clone()));
+    let seq_counter = Arc::new(AtomicI64::new(0));
+    let cfg_arc = Arc::new(cfg.clone());
+    let skip_arc = Arc::new(skip_keys.clone());
+    let sem = Arc::new(Semaphore::new(concurrency));
+    let mut handles = Vec::with_capacity(cfg.account_ids.len());
+
     for (a_idx, aid) in cfg.account_ids.iter().enumerate() {
-        if cancel.is_cancelled() {
-            mgr.finish_worker(task, "已停止", "加群已停止，已加入的群和已提交的申请保留");
-            return;
-        }
-        let Some(acc) = acc_map.get(aid) else {
-            for target in &cfg.targets {
-                let key = format!("join:{aid}:{}", target.link);
-                seq += 1;
-                if !skip_keys.contains(&key) {
-                    mgr.record_item(&task.id, &key, seq, aid, &target.label, "失败", "账号已移除");
-                }
-            }
-            continue;
-        };
+        let aid = aid.clone();
+        let mgr = Arc::clone(mgr);
+        let task_lock = Arc::clone(&task_lock);
+        let seq_counter = Arc::clone(&seq_counter);
+        let cfg_arc = Arc::clone(&cfg_arc);
+        let skip_arc = Arc::clone(&skip_arc);
+        let settings = Arc::clone(&settings);
+        let acc_map = Arc::clone(&acc_map);
+        let sem = Arc::clone(&sem);
+        let cancel = cancel.clone();
 
-        let label = acc.display_label();
-        // Check if this account has any remaining targets
-        let pending_targets: Vec<&GroupTarget> = cfg
-            .targets
-            .iter()
-            .filter(|t| !skip_keys.contains(&format!("join:{aid}:{}", t.link)))
-            .collect();
-        if pending_targets.is_empty() {
-            continue;
-        }
-
-        mgr.evict_history_account(&acc.id).await;
-        let managed = match ManagedClient::connect_account(acc, &settings).await {
-            Ok(c) => c,
-            Err(e) => {
-                let msg = e.to_string();
-                for t in &pending_targets {
-                    seq += 1;
-                    let key = format!("join:{aid}:{}", t.link);
-                    mgr.record_item(&task.id, &key, seq, &label, &t.label, "失败", &msg);
-                    mgr.append_log(&acc.phone, &format!("加群 · {}", t.label), "失败", &msg);
-                }
-                mgr.recount_task_from_items(task);
-                mgr.save_task_snapshot(task);
-                continue;
-            }
-        };
-
-        if let Err(e) = managed.ensure_authorized().await {
-            let msg = e.to_string();
-            for t in &pending_targets {
-                seq += 1;
-                let key = format!("join:{aid}:{}", t.link);
-                mgr.record_item(&task.id, &key, seq, &label, &t.label, "失败", &msg);
-                mgr.append_log(&acc.phone, &format!("加群 · {}", t.label), "失败", &msg);
-            }
-            mgr.recount_task_from_items(task);
-            mgr.save_task_snapshot(task);
-            continue;
-        }
-
-        for (t_idx, target) in pending_targets.iter().enumerate() {
+        handles.push(tokio::spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
+            };
             if cancel.is_cancelled() {
-                mgr.finish_worker(task, "已停止", "加群已停止，已加入的群和已提交的申请保留");
                 return;
             }
-            seq += 1;
-            let key = format!("join:{aid}:{}", target.link);
-            mgr.record_item(&task.id, &key, seq, &label, &target.label, "加入中", "正在核对并加入目标");
-
-            let mut persisted_wait = false;
-            let (state, note) = join_one_target(
-                &managed.client,
-                &acc.id,
-                target,
-                &mgr.limiter,
-                cancel,
-                |wait_state, rem| {
-                    if rem > 0 {
-                        task.countdown = format!("{wait_state} {rem} 秒");
-                        task.hold_until = Utc::now().timestamp() as f64 + rem as f64;
-                        let msg = format!("{wait_state}，剩余 {rem} 秒，到时自动继续");
-                        if !persisted_wait {
-                            persisted_wait = true;
-                            mgr.record_item(&task.id, &key, seq, &label, &target.label, wait_state, msg);
-                            mgr.save_task_snapshot(task);
-                        } else {
-                            mgr.emit_item_countdown(&task.id, &key, seq, &label, &target.label, wait_state, msg);
-                            mgr.emit_task_countdown(task);
-                        }
-                    }
-                },
-            )
-            .await;
-
-            if state == "已停止" {
-                mgr.finish_worker(task, "已停止", "加群已停止，已加入的群和已提交的申请保留");
-                return;
-            }
-
-            task.hold_until = 0.0;
-            mgr.record_item(&task.id, &key, seq, &label, &target.label, &state, &note);
-            mgr.append_log(&acc.phone, &format!("加群 · {}", target.label), &state, &note);
-            mgr.recount_task_from_items(task);
-            task.summary = format!("已处理 {} / {}", task.processed, task.total);
-            mgr.save_task_snapshot(task);
-
-            if t_idx + 1 < pending_targets.len() {
-                let wait_secs = pick_interval(cfg.group_interval, cfg.group_interval_max);
-                if wait_secs > 0 {
-                    if !sleep_with_countdown(wait_secs, cancel, |rem| {
-                        task.countdown = if rem > 0 {
-                            format!("下次加群 {rem} 秒")
+            // 串行或首批之后的并发账号按配置错峰启动，降低同秒集中握手
+            if a_idx > 0 && cfg_arc.account_interval > 0 {
+                let stagger = if concurrency == 1 {
+                    cfg_arc.account_interval
+                } else {
+                    cfg_arc.account_interval.min(5)
+                };
+                if stagger > 0
+                    && !sleep_with_countdown(stagger, &cancel, |rem| {
+                        let mut t = task_lock.lock().unwrap();
+                        t.countdown = if rem > 0 {
+                            format!("切换账号 {rem} 秒")
                         } else {
                             String::new()
                         };
-                        mgr.emit_task_countdown(task);
+                        mgr.emit_task_countdown(&t);
                     })
                     .await
+                {
+                    return;
+                }
+            }
+
+            let task_id = task_lock.lock().unwrap().id.clone();
+            let Some(acc) = acc_map.get(&aid) else {
+                for target in &cfg_arc.targets {
+                    let key = format!("join:{aid}:{}", target.link);
+                    let seq = seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    if !skip_arc.contains(&key) {
+                        mgr.record_item(&task_id, &key, seq, &aid, &target.label, "失败", "账号已移除");
+                    }
+                }
+                let mut t = task_lock.lock().unwrap();
+                mgr.recount_task_from_items(&mut t);
+                t.summary = format!("已处理 {} / {}", t.processed, t.total);
+                mgr.save_task_snapshot(&mut t);
+                return;
+            };
+
+            let label = acc.display_label();
+            let mut pending_targets: Vec<GroupTarget> = cfg_arc
+                .targets
+                .iter()
+                .filter(|t| !skip_arc.contains(&format!("join:{aid}:{}", t.link)))
+                .cloned()
+                .collect();
+            if pending_targets.is_empty() {
+                return;
+            }
+            if cfg_arc.shuffle_targets && pending_targets.len() > 1 {
+                pending_targets.shuffle(&mut rand::rng());
+            }
+
+            // 单号每日加群上限预检（避免已达上限的号无谓建连）
+            let mut quota_day = Local::now().format("%Y-%m-%d").to_string();
+            let mut joins_today = if cfg_arc.daily_limit_per_account > 0 {
+                mgr.storage
+                    .get_daily_quotas_for_day(&quota_day)
+                    .ok()
+                    .and_then(|m| m.get(&aid).map(|q| q.group_joins))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            if cfg_arc.daily_limit_per_account > 0
+                && joins_today >= cfg_arc.daily_limit_per_account
+            {
+                let cap_note = format!(
+                    "已达单号今日加群上限（{} 个），本次跳过",
+                    cfg_arc.daily_limit_per_account
+                );
+                for tgt in &pending_targets {
+                    let seq = seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    let key = format!("join:{aid}:{}", tgt.link);
+                    mgr.record_item(&task_id, &key, seq, &label, &tgt.label, "跳过", &cap_note);
+                }
+                let mut t = task_lock.lock().unwrap();
+                mgr.recount_task_from_items(&mut t);
+                t.summary = format!("已处理 {} / {}", t.processed, t.total);
+                mgr.save_task_snapshot(&mut t);
+                return;
+            }
+
+            let lease = match mgr.acquire_account_session(acc, &settings).await {
+                Ok(l) => l,
+                Err(e) => {
+                    let msg = e.to_string();
+                    mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
+                    for tgt in &pending_targets {
+                        let seq = seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                        let key = format!("join:{aid}:{}", tgt.link);
+                        mgr.record_item(&task_id, &key, seq, &label, &tgt.label, "失败", &msg);
+                        mgr.append_log(&acc.phone, &format!("加群 · {}", tgt.label), "失败", &msg);
+                    }
+                    let mut t = task_lock.lock().unwrap();
+                    mgr.recount_task_from_items(&mut t);
+                    t.summary = format!("已处理 {} / {}", t.processed, t.total);
+                    mgr.save_task_snapshot(&mut t);
+                    return;
+                }
+            };
+            let client = lease.client().clone();
+            let mut joined_any_count = 0usize;
+
+            for (t_idx, target) in pending_targets.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                // 实时检查单号每日加群上限（跨午夜自动重新核对）
+                if cfg_arc.daily_limit_per_account > 0 {
+                    let cur_day = Local::now().format("%Y-%m-%d").to_string();
+                    if cur_day != quota_day {
+                        quota_day = cur_day;
+                        joins_today = mgr
+                            .storage
+                            .get_daily_quotas_for_day(&quota_day)
+                            .ok()
+                            .and_then(|m| m.get(&aid).map(|q| q.group_joins))
+                            .unwrap_or(0);
+                    }
+                    if joins_today >= cfg_arc.daily_limit_per_account {
+                        let cap_note = format!(
+                            "已达单号今日加群上限（{} 个），剩余目标已跳过",
+                            cfg_arc.daily_limit_per_account
+                        );
+                        for rem_t in pending_targets.iter().skip(t_idx) {
+                            let rseq = seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                            let rkey = format!("join:{aid}:{}", rem_t.link);
+                            mgr.record_item(&task_id, &rkey, rseq, &label, &rem_t.label, "跳过", &cap_note);
+                        }
+                        let mut t = task_lock.lock().unwrap();
+                        mgr.recount_task_from_items(&mut t);
+                        t.summary = format!("已处理 {} / {}", t.processed, t.total);
+                        mgr.save_task_snapshot(&mut t);
+                        break;
+                    }
+                }
+
+                let seq = seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                let key = format!("join:{aid}:{}", target.link);
+                mgr.record_item(&task_id, &key, seq, &label, &target.label, "加入中", "正在核对并加入目标");
+
+                let mut persisted_wait = false;
+                let (state, note) = join_one_target(
+                    &client,
+                    &acc.id,
+                    target,
+                    &mgr.limiter,
+                    &cancel,
+                    |wait_state, rem| {
+                        if rem > 0 {
+                            let mut t = task_lock.lock().unwrap();
+                            t.countdown = format!("{wait_state} {rem} 秒");
+                            t.hold_until = Utc::now().timestamp() as f64 + rem as f64;
+                            let msg = format!("{wait_state}，剩余 {rem} 秒，到时自动继续");
+                            if !persisted_wait {
+                                persisted_wait = true;
+                                mgr.record_item(&task_id, &key, seq, &label, &target.label, wait_state, msg);
+                                mgr.save_task_snapshot(&mut t);
+                            } else {
+                                mgr.emit_item_countdown(&task_id, &key, seq, &label, &target.label, wait_state, msg);
+                                mgr.emit_task_countdown(&t);
+                            }
+                        }
+                    },
+                )
+                .await;
+
+                if state == "已停止" {
+                    break;
+                }
+
+                {
+                    let mut t = task_lock.lock().unwrap();
+                    t.hold_until = 0.0;
+                }
+                if state == "成功" {
+                    joined_any_count += 1;
+                    joins_today += 1;
+                    let today_ymd = Local::now().format("%Y-%m-%d").to_string();
+                    let _ = mgr
+                        .storage
+                        .increment_daily_quota(&acc.id, &today_ymd, DailyQuotaKind::GroupJoin, 1);
+                } else if state == "失败" {
+                    mgr.record_account_runtime_issue_from_note(&acc.id, &note);
+                    if classify_runtime_issue_from_note(&note) == Some(AccountRuntimeIssue::AuthInvalid) {
+                        lease.invalidate().await;
+                    }
+                }
+                mgr.record_item(&task_id, &key, seq, &label, &target.label, &state, &note);
+                mgr.append_log(&acc.phone, &format!("加群 · {}", target.label), &state, &note);
+                {
+                    let mut t = task_lock.lock().unwrap();
+                    mgr.recount_task_from_items(&mut t);
+                    t.summary = format!("已处理 {} / {}", t.processed, t.total);
+                    mgr.save_task_snapshot(&mut t);
+                }
+
+                // 若遇到账号掉线/冻结或达到 500 群上限，则早停该号剩余目标，避免继续无谓失败
+                let account_fatal_join = state == "失败"
+                    && (classify_runtime_issue_from_note(&note).is_some()
+                        || note.contains("数量已达上限"));
+                if account_fatal_join {
+                    for rem_t in pending_targets.iter().skip(t_idx + 1) {
+                        let rseq = seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                        let rkey = format!("join:{aid}:{}", rem_t.link);
+                        mgr.record_item(
+                            &task_id,
+                            &rkey,
+                            rseq,
+                            &label,
+                            &rem_t.label,
+                            "跳过",
+                            &format!("该账号已提前停止后续加群：{note}"),
+                        );
+                    }
+                    let mut t = task_lock.lock().unwrap();
+                    mgr.recount_task_from_items(&mut t);
+                    t.summary = format!("已处理 {} / {}", t.processed, t.total);
+                    mgr.save_task_snapshot(&mut t);
+                    break;
+                }
+
+                if t_idx + 1 < pending_targets.len() {
+                    let wait_secs = pick_interval(cfg_arc.group_interval, cfg_arc.group_interval_max);
+                    if wait_secs > 0
+                        && !sleep_with_countdown(wait_secs, &cancel, |rem| {
+                            let mut t = task_lock.lock().unwrap();
+                            t.countdown = if rem > 0 {
+                                format!("下次加群 {rem} 秒")
+                            } else {
+                                String::new()
+                            };
+                            mgr.emit_task_countdown(&t);
+                        })
+                        .await
                     {
-                        mgr.finish_worker(task, "已停止", "加群已停止，已加入的群和已提交的申请保留");
-                        return;
+                        break;
                     }
                 }
             }
-        }
 
-        if a_idx + 1 < cfg.account_ids.len() && cfg.account_interval > 0 {
-            if !sleep_with_countdown(cfg.account_interval, cancel, |rem| {
-                task.countdown = if rem > 0 {
-                    format!("切换账号 {rem} 秒")
-                } else {
-                    String::new()
-                };
-                mgr.emit_task_countdown(task);
-            })
-            .await
-            {
-                mgr.finish_worker(task, "已停止", "加群已停止，已加入的群和已提交的申请保留");
-                return;
+            // 入群成功后自动复用当前连接同步本地已加群缓存，群发/退群选择器即刻可见新群
+            if joined_any_count > 0 && !cancel.is_cancelled() {
+                if let Ok((complete, note, groups)) =
+                    fetch_joined_groups_with_client(&client, &cancel).await
+                {
+                    let _ = mgr
+                        .storage
+                        .save_joined_groups(&acc.id, complete, &note, &groups);
+                }
             }
-        }
+        }));
     }
 
-    mgr.recount_task_from_items(task);
-    let status = if task.failed > 0 { "完成（有失败）" } else { "已完成" };
-    mgr.finish_worker(
-        task,
-        status,
-        &format!(
-            "加群完成：成功 {}，跳过/待审核 {}，失败 {}",
-            task.succeeded, task.skipped, task.failed
-        ),
-    );
+    for h in handles {
+        let _ = h.await;
+    }
+
+    let mut final_t = task_lock.lock().unwrap().clone();
+    mgr.recount_task_from_items(&mut final_t);
+    if cancel.is_cancelled() {
+        mgr.finish_worker(
+            &mut final_t,
+            "已停止",
+            "加群已停止，已加入的群和已提交的申请保留",
+        );
+    } else {
+        let status = if final_t.failed > 0 {
+            "完成（有失败）"
+        } else {
+            "已完成"
+        };
+        let summary = format!(
+            "加群完成：成功 {}，跳过/待审核 {}，失败 {}（已自动刷新新入群缓存）",
+            final_t.succeeded, final_t.skipped, final_t.failed
+        );
+        mgr.finish_worker(&mut final_t, status, &summary);
+    }
+    *task = final_t;
 }
 
 // ---------- 6. Bulk Leave Groups ----------
@@ -250,11 +415,11 @@ pub(super) async fn run_leave_groups(
             continue;
         };
 
-        mgr.evict_history_account(&acc.id).await;
-        let managed = match ManagedClient::connect_account(acc, &settings).await {
-            Ok(c) => c,
+        let lease = match mgr.acquire_account_session(acc, &settings).await {
+            Ok(l) => l,
             Err(e) => {
                 let msg = e.to_string();
+                mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
                 for (idx, t) in items {
                     mgr.record_item(
                         &task.id,
@@ -272,29 +437,16 @@ pub(super) async fn run_leave_groups(
                 continue;
             }
         };
-        if let Err(e) = managed.ensure_authorized().await {
-            let msg = e.to_string();
-            for (idx, t) in items {
-                mgr.record_item(
-                    &task.id,
-                    format!("leave:{idx}"),
-                    idx as i64,
-                    &t.account_label,
-                    &t.group_title,
-                    "失败",
-                    &msg,
-                );
-            }
-            mgr.recount_task_from_items(task);
-            task.summary = format!("已处理 {} / {}", task.processed, task.total);
-            mgr.save_task_snapshot(task);
-            continue;
-        }
+        let client = lease.client().clone();
 
-        let dialogs = match load_dialog_map(&managed.client, cancel).await {
+        let dialogs = match load_dialog_map(&client, cancel).await {
             Ok(d) => d,
             Err(e) => {
                 let msg = e.to_string();
+                mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
+                if classify_runtime_issue_from_note(&msg) == Some(AccountRuntimeIssue::AuthInvalid) {
+                    lease.invalidate().await;
+                }
                 for (idx, t) in items {
                     mgr.record_item(
                         &task.id,
@@ -388,10 +540,37 @@ pub(super) async fn run_leave_groups(
                 "执行中",
                 "正在退出",
             );
-            let (state, note) = leave_one_group(&managed.client, info, *pref).await;
+            let (state, note) = leave_one_group_with_limiter(
+                &client,
+                &acc.id,
+                info,
+                *pref,
+                &mgr.limiter,
+                cancel,
+                |wstate, rem| {
+                    if rem > 0 {
+                        task.countdown = format!("{wstate} {rem} 秒");
+                        mgr.emit_task_countdown(task);
+                    }
+                },
+            )
+            .await;
+            task.countdown.clear();
+            if state == "已停止" {
+                if !left_group_ids.is_empty() {
+                    prune_left_groups_cache(mgr, &aid, &left_group_ids);
+                }
+                mgr.finish_worker(task, "已停止", "退群任务已停止");
+                return;
+            }
             done_any = true;
             if state == "成功" {
                 left_group_ids.insert(t.group_id);
+            } else if state == "失败" {
+                mgr.record_account_runtime_issue_from_note(&acc.id, &note);
+                if classify_runtime_issue_from_note(&note) == Some(AccountRuntimeIssue::AuthInvalid) {
+                    lease.invalidate().await;
+                }
             }
 
             mgr.record_item(
@@ -465,15 +644,18 @@ pub(super) async fn run_mute_archive(mgr: &TaskManager, task: &mut TaskRecord, c
     let label = acc.display_label();
     let mut seq = 0i64;
 
-    mgr.evict_history_account(&acc.id).await;
     let res = mute_and_archive_account(
         &acc,
         &cfg.exclusions,
         &settings,
+        &mgr.history_pool,
         &mgr.limiter,
         cancel,
         |gid, title, state, note| {
             seq += 1;
+            if state == "失败" {
+                mgr.record_account_runtime_issue_from_note(&acc.id, note);
+            }
             mgr.record_item(&task.id, format!("ma:{gid}"), seq, &label, title, state, note);
             mgr.append_log(&acc.phone, "静音归档", state, &format!("{title}：{note}"));
             task.total = seq as usize;
@@ -496,7 +678,9 @@ pub(super) async fn run_mute_archive(mgr: &TaskManager, task: &mut TaskRecord, c
             mgr.finish_worker(task, st, &note);
         }
         Err(e) => {
-            mgr.finish_worker(task, "异常结束", &e.to_string());
+            let msg = e.to_string();
+            mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
+            mgr.finish_worker(task, "异常结束", &msg);
         }
     }
 }

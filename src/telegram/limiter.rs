@@ -98,6 +98,27 @@ impl BroadcastLimiter {
         let mut st = self.inner.lock().unwrap();
         st.busy_accounts.remove(account_id);
     }
+
+    /// 查询指定 `(account_id, target_key)` 剩余慢速模式冷却秒数（`0` 表示冷却已结束）。
+    pub fn slowmode_remaining_secs(&self, account_id: &str, target_key: &str) -> u64 {
+        let mut st = self.inner.lock().unwrap();
+        let now = Instant::now();
+        let key = (account_id.to_string(), target_key.to_string());
+        if let Some(&until) = st.target_until.get(&key) {
+            if until > now {
+                return (until - now).as_secs_f64().ceil() as u64;
+            }
+            st.target_until.remove(&key);
+        }
+        0
+    }
+}
+
+/// 计算距离本地次日 `00:00:00` 剩余的秒数（至少 1 秒），用于 7×24 监控任务日配额满后自动跨日休眠恢复。
+pub fn seconds_until_next_midnight(now_time: chrono::NaiveTime) -> u64 {
+    use chrono::Timelike;
+    let passed = now_time.num_seconds_from_midnight() as u64;
+    86_400u64.saturating_sub(passed).max(1)
 }
 
 pub struct AccountSlotGuard<'a> {
@@ -152,16 +173,22 @@ where
     }
 }
 
-/// Execute a Telegram API call honoring FloodWait / SlowModeWait across tasks,
-/// retrying ONLY explicit server-rejected waits (never retrying uncertain network errors).
-pub async fn request_with_wait<T, F, Fut, R>(
+/// 带长等待自动延后策略的 Telegram RPC 执行器：
+/// - 跨任务共享单账号槽位与 `FloodWait` / `SlowModeWait` 冷却记录；
+/// - 若遇到超过 `max_inline_flood_secs` 的 `FloodWait`，记录冷却并立即返回 [`PolicyWaitOutcome::FloodDeferred`] 供上层切号接力；
+/// - 若遇到超过 `max_inline_slowmode_secs` 的 `SlowModeWait`，记录冷却并立即返回 [`PolicyWaitOutcome::SlowModeDeferred`]，避免单个慢速群阻塞整号队列；
+/// - 对未超阈值的短暂等待自动原地倒计时并重试，绝不盲目重试结果未知的网络异常。
+#[allow(clippy::too_many_arguments)]
+pub async fn request_with_wait_policy<T, F, Fut, R>(
     limiter: &BroadcastLimiter,
     account_id: &str,
     target_key: &str,
+    max_inline_flood_secs: Option<u64>,
+    max_inline_slowmode_secs: Option<u64>,
     cancel: &CancellationToken,
     mut report_wait: R,
     mut op: F,
-) -> Result<T, WaitOutcome>
+) -> Result<T, PolicyWaitOutcome>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, InvocationError>>,
@@ -169,7 +196,7 @@ where
 {
     loop {
         if cancel.is_cancelled() {
-            return Err(WaitOutcome::Stopped);
+            return Err(PolicyWaitOutcome::Stopped);
         }
         match limiter.try_acquire(account_id, target_key) {
             Ok(()) => {
@@ -193,27 +220,49 @@ where
                         if let Some(wait_kind) = extract_wait_error(&e) {
                             limiter.defer(account_id, target_key, wait_kind);
                             drop(_guard);
-                            let (label, secs) = match wait_kind {
-                                WaitKind::FloodWait(s) => ("限流等待", s),
-                                WaitKind::SlowModeWait(s) => ("慢速等待", s),
-                            };
-                            if !sleep_with_countdown(secs, cancel, |rem| {
-                                report_wait(label, rem);
-                            })
-                            .await
-                            {
-                                return Err(WaitOutcome::Stopped);
+                            match wait_kind {
+                                WaitKind::FloodWait(s) => {
+                                    if max_inline_flood_secs.is_some_and(|cap| s > cap) {
+                                        return Err(PolicyWaitOutcome::FloodDeferred(s));
+                                    }
+                                    if !sleep_with_countdown(s, cancel, |rem| {
+                                        report_wait("限流等待", rem);
+                                    })
+                                    .await
+                                    {
+                                        return Err(PolicyWaitOutcome::Stopped);
+                                    }
+                                    continue;
+                                }
+                                WaitKind::SlowModeWait(s) => {
+                                    if max_inline_slowmode_secs.is_some_and(|cap| s > cap) {
+                                        return Err(PolicyWaitOutcome::SlowModeDeferred(s));
+                                    }
+                                    if !sleep_with_countdown(s, cancel, |rem| {
+                                        report_wait("慢速等待", rem);
+                                    })
+                                    .await
+                                    {
+                                        return Err(PolicyWaitOutcome::Stopped);
+                                    }
+                                    continue;
+                                }
                             }
-                            continue;
                         }
-                        return Err(WaitOutcome::Error(e));
+                        return Err(PolicyWaitOutcome::Error(e));
                     }
                 }
             }
             Err((reason, secs)) => {
+                if reason == "限流等待" && max_inline_flood_secs.is_some_and(|cap| secs > cap) {
+                    return Err(PolicyWaitOutcome::FloodDeferred(secs));
+                }
+                if reason == "慢速等待" && max_inline_slowmode_secs.is_some_and(|cap| secs > cap) {
+                    return Err(PolicyWaitOutcome::SlowModeDeferred(secs));
+                }
                 report_wait(reason, secs);
                 tokio::select! {
-                    _ = cancel.cancelled() => return Err(WaitOutcome::Stopped),
+                    _ = cancel.cancelled() => return Err(PolicyWaitOutcome::Stopped),
                     _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                 }
             }
@@ -221,7 +270,47 @@ where
     }
 }
 
+/// Execute a Telegram API call honoring FloodWait / SlowModeWait across tasks,
+/// retrying ONLY explicit server-rejected waits (never retrying uncertain network errors).
+pub async fn request_with_wait<T, F, Fut, R>(
+    limiter: &BroadcastLimiter,
+    account_id: &str,
+    target_key: &str,
+    cancel: &CancellationToken,
+    report_wait: R,
+    op: F,
+) -> Result<T, WaitOutcome>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, InvocationError>>,
+    R: FnMut(&str, u64),
+{
+    match request_with_wait_policy(
+        limiter,
+        account_id,
+        target_key,
+        None,
+        None,
+        cancel,
+        report_wait,
+        op,
+    )
+    .await
+    {
+        Ok(v) => Ok(v),
+        Err(PolicyWaitOutcome::Error(e)) => Err(WaitOutcome::Error(e)),
+        Err(_) => Err(WaitOutcome::Stopped),
+    }
+}
+
 pub enum WaitOutcome {
     Stopped,
+    Error(InvocationError),
+}
+
+pub enum PolicyWaitOutcome {
+    Stopped,
+    FloodDeferred(u64),
+    SlowModeDeferred(u64),
     Error(InvocationError),
 }

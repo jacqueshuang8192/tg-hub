@@ -464,6 +464,7 @@ fn test_presets_schedules_dedup_csv_and_cache() {
                 group_type: "群组（超级群）".into(),
                 access_hash: None,
                 peer_kind: "channel".into(),
+                topic_id: None,
             }],
             created_at: now.clone(),
             updated_at: now.clone(),
@@ -603,6 +604,7 @@ fn test_mysql_storage_full_roundtrip() {
         restriction_checked_at: now.clone(),
         restriction_note: "无限制".into(),
         restriction_raw: "Good news".into(),
+        restriction_until: String::new(),
         connection: AccountConnection::default(),
         remark: "主号".into(),
         tags: vec!["核心".into()],
@@ -654,6 +656,7 @@ fn test_mysql_storage_full_roundtrip() {
         keywords: vec!["报价".into(), "价格".into()],
         exclude_keywords: vec!["广告".into()],
         reply_text: "{您好|你好}，报价如下".into(),
+        parse_mode: "plain".into(),
         image_path: None,
         notify_on_hit: true,
         cooldown_minutes: 30,
@@ -720,6 +723,7 @@ fn test_mysql_storage_full_roundtrip() {
             group_type: "群组（超级群）".into(),
             access_hash: Some(9876543210123456),
             peer_kind: "channel".into(),
+            topic_id: None,
         }],
         created_at: now.clone(),
         updated_at: now.clone(),
@@ -1331,6 +1335,7 @@ fn test_new_features_tags_rbac_autoreply_and_analytics() {
         keywords: vec!["报价".into(), "price".into()],
         exclude_keywords: vec!["招聘".into()],
         reply_text: "您好".into(),
+        parse_mode: "plain".into(),
         image_path: None,
         notify_on_hit: true,
         cooldown_minutes: 60,
@@ -1349,6 +1354,7 @@ fn test_new_features_tags_rbac_autoreply_and_analytics() {
         keywords: vec![],
         exclude_keywords: vec!["退订".into()],
         reply_text: "欢迎咨询".into(),
+        parse_mode: "plain".into(),
         image_path: None,
         notify_on_hit: false,
         cooldown_minutes: 120,
@@ -1382,6 +1388,7 @@ fn test_new_features_tags_rbac_autoreply_and_analytics() {
         restriction_checked_at: now.clone(),
         restriction_note: String::new(),
         restriction_raw: String::new(),
+        restriction_until: String::new(),
         connection: AccountConnection::default(),
         remark: String::new(),
         tags: vec!["北美号".into(), "老号".into()],
@@ -1403,6 +1410,7 @@ fn test_new_features_tags_rbac_autoreply_and_analytics() {
         restriction_checked_at: now.clone(),
         restriction_note: String::new(),
         restriction_raw: String::new(),
+        restriction_until: String::new(),
         connection: AccountConnection::default(),
         remark: String::new(),
         tags: vec!["北美号".into()],
@@ -1485,6 +1493,7 @@ fn test_new_features_tags_rbac_autoreply_and_analytics() {
             group_type: "群组（超级群）".into(),
             access_hash: None,
             peer_kind: "channel".into(),
+            topic_id: None,
         }],
         created_at: now.clone(),
         updated_at: now.clone(),
@@ -1633,6 +1642,7 @@ fn test_csrf_guard_otp_cache_audit_csv_and_vacuum_backup() {
         keywords: vec!["合作".into()],
         exclude_keywords: vec![],
         reply_text: "欢迎合作".into(),
+        parse_mode: "plain".into(),
         image_path: None,
         notify_on_hit: false,
         cooldown_minutes: 30,
@@ -1769,6 +1779,7 @@ fn test_upload_protection_webhook_ssrf_proxy_status_and_scheduler_guard() {
         keywords: vec!["图".into()],
         exclude_keywords: vec![],
         reply_text: "看图".into(),
+        parse_mode: "plain".into(),
         image_path: Some(ar_img.to_string_lossy().to_string()),
         notify_on_hit: false,
         cooldown_minutes: 60,
@@ -1956,6 +1967,7 @@ fn test_rbac_hardening_secret_masking_token_isolation_and_pool_sig() {
         restriction_checked_at: now.clone(),
         restriction_note: String::new(),
         restriction_raw: String::new(),
+        restriction_until: String::new(),
         connection: AccountConnection {
             mode: ConnectionMode::Proxy,
             proxy_type: ProxyType::Socks5,
@@ -2521,6 +2533,7 @@ fn test_round9_csp_preservation_sse_rbac_and_ring_logs() {
         restriction_checked_at: String::new(),
         restriction_note: String::new(),
         restriction_raw: String::new(),
+        restriction_until: String::new(),
         connection: AccountConnection {
             mode: ConnectionMode::Proxy,
             proxy_type: ProxyType::Socks5,
@@ -2665,6 +2678,7 @@ fn test_round9_csp_preservation_sse_rbac_and_ring_logs() {
         keywords: vec!["hi".into()],
         exclude_keywords: vec![],
         reply_text: "hello".into(),
+        parse_mode: "plain".into(),
         image_path: None,
         notify_on_hit: false,
         cooldown_minutes: 5,
@@ -2741,6 +2755,7 @@ fn test_round10_backup_restore_sanitization() {
         keywords: vec!["hi".into()],
         exclude_keywords: vec![],
         reply_text: "ok".into(),
+        parse_mode: "plain".into(),
         image_path: Some(escape_img.to_string_lossy().to_string()),
         notify_on_hit: false,
         cooldown_minutes: 5,
@@ -3039,6 +3054,7 @@ fn test_round12_p0_p1_hardening_and_1panel_readiness() {
             group_type: "群组（超级群）".into(),
             access_hash: None,
             peer_kind: "channel".into(),
+            topic_id: None,
         }],
         created_at: now.clone(),
         updated_at: now.clone(),
@@ -3094,4 +3110,558 @@ fn test_round12_p0_p1_hardening_and_1panel_readiness() {
     assert!(f_outside.exists());
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round13_business_phase1_risk_and_delivery_hardening() {
+    use crate::models::{AccountConnection, AccountRecord, DailyQuotaKind, SseEvent};
+    use crate::scheduler::find_expired_restricted_accounts;
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::{BroadcastTaskConfig, DirectTaskConfig};
+    use crate::telegram::account_ops::{
+        classify_spambot_reply_detailed, parse_spambot_release_until_with_offset,
+    };
+    use crate::telegram::history_ops::HistoryClientPool;
+    use crate::telegram::limiter::{
+        BroadcastLimiter, PolicyWaitOutcome, request_with_wait_policy, seconds_until_next_midnight,
+    };
+    use chrono::{Local, NaiveDateTime, NaiveTime};
+    use grammers_mtsender::{InvocationError, RpcError};
+    use std::sync::Arc;
+    use std::time::Instant;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r13_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+
+    // 1. @SpamBot 多语言解限时间解析与分类（含 UTC+8 时区换算）
+    let utc8 = 8 * 3600;
+    assert_eq!(
+        parse_spambot_release_until_with_offset(
+            "Your account will be automatically released on 15 Apr 2026, 14:30 UTC.",
+            utc8
+        )
+        .as_deref(),
+        Some("2026-04-15 22:30")
+    );
+    assert_eq!(
+        parse_spambot_release_until_with_offset(
+            "Your account is limited until April 15, 2026, 09:00 UTC.",
+            utc8
+        )
+        .as_deref(),
+        Some("2026-04-15 17:00")
+    );
+    assert_eq!(
+        parse_spambot_release_until_with_offset("您的账号限制将于 2026年4月15日 14:30 自动解除。", utc8)
+            .as_deref(),
+        Some("2026-04-15 14:30")
+    );
+    assert_eq!(
+        parse_spambot_release_until_with_offset("Ограничения будут сняты 15 апр 2026, 08:00 UTC.", utc8)
+            .as_deref(),
+        Some("2026-04-15 16:00")
+    );
+    assert_eq!(
+        parse_spambot_release_until_with_offset("Limited until 15.04.2026, 10:00 UTC", utc8)
+            .as_deref(),
+        Some("2026-04-15 18:00")
+    );
+
+    let (st_lim, note_lim, until_lim) = classify_spambot_reply_detailed(
+        "While the account is limited, you can only send messages to mutual contacts. Released on 2026-04-20 12:00.",
+    );
+    assert_eq!(st_lim, "双向受限");
+    assert_eq!(until_lim, "2026-04-20 12:00");
+    assert!(note_lim.contains("2026-04-20 12:00"));
+
+    let (st_ok, _, until_ok) =
+        classify_spambot_reply_detailed("Good news, no limits are currently applied to your account.");
+    assert_eq!(st_ok, "正常");
+    assert!(until_ok.is_empty());
+
+    // 2. 到期临时受限账号筛选（跳过登录失效、永久受限与尚未到期的账号）
+    let now = now_str();
+    let mk_acc = |id: &str, phone: &str, status: &str, rstatus: &str, runtil: &str| AccountRecord {
+        id: id.into(),
+        session_path: format!("/tmp/{id}.session"),
+        json_path: format!("/tmp/{id}.json"),
+        phone: phone.into(),
+        fingerprint: format!("fp_{id}"),
+        name: id.into(),
+        username: String::new(),
+        status: status.into(),
+        about: None,
+        restriction_status: rstatus.into(),
+        restriction_checked_at: now.clone(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: runtil.into(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec![],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+
+    let acc_due = mk_acc("a_due", "+10001", "可用", "双向受限", "2026-04-15 10:00");
+    let acc_future = mk_acc("a_future", "+10002", "可用", "双向受限", "2026-04-16 10:00");
+    let acc_dead = mk_acc("a_dead", "+10003", "登录失效", "双向受限", "2026-04-15 09:00");
+    let acc_perm = mk_acc("a_perm", "+10004", "可用", "永久受限", "2026-04-15 09:00");
+    for a in [&acc_due, &acc_future, &acc_dead, &acc_perm] {
+        st.upsert_account(a).unwrap();
+    }
+    let stored_due = st.get_account("a_due").unwrap().unwrap();
+    assert_eq!(stored_due.restriction_until, "2026-04-15 10:00");
+
+    let check_now = NaiveDateTime::parse_from_str("2026-04-15 12:00", "%Y-%m-%d %H:%M").unwrap();
+    let due_ids = find_expired_restricted_accounts(&st.list_accounts().unwrap(), check_now);
+    assert_eq!(due_ids, vec!["a_due".to_string()]);
+
+    // 3. 运行时风控状态自动回写账号库并推送 SSE
+    let (sse_tx, mut sse_rx) = broadcast::channel::<SseEvent>(32);
+    let mgr = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::new(HistoryClientPool::new()),
+        sse_tx,
+    );
+    let acc_live = mk_acc("a_live", "+10005", "可用", "正常", "");
+    st.upsert_account(&acc_live).unwrap();
+
+    mgr.record_account_runtime_issue_from_note(
+        "a_live",
+        "账号触发平台反垃圾限制，请停止发送并检查账号状态",
+    );
+    let after_pf = st.get_account("a_live").unwrap().unwrap();
+    assert_eq!(after_pf.restriction_status, "双向受限");
+    assert!(after_pf.restriction_note.contains("反垃圾限制"));
+    assert!(matches!(sse_rx.try_recv(), Ok(SseEvent::AccountUpdated(_))));
+
+    mgr.record_account_runtime_issue_from_note("a_live", "登录已失效，请重新导入有效协议号");
+    let after_auth = st.get_account("a_live").unwrap().unwrap();
+    assert_eq!(after_auth.status, "登录失效");
+
+    let acc_frz = mk_acc("a_frz", "+10006", "可用", "正常", "");
+    st.upsert_account(&acc_frz).unwrap();
+    mgr.record_account_runtime_issue_from_note("a_frz", "账号处于冻结限制状态，无法执行此操作");
+    let after_frz = st.get_account("a_frz").unwrap().unwrap();
+    assert_eq!(after_frz.status, "登录失效");
+    assert_eq!(after_frz.restriction_status, "永久受限");
+
+    // 4. 独立持久化每日配额表：不受日志清空影响，并正确叠加进首页统计 & 随账号删除级联清理
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    assert_eq!(
+        st.increment_daily_quota("a_due", &today, DailyQuotaKind::Direct, 1)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        st.increment_daily_quota("a_due", &today, DailyQuotaKind::Direct, 4)
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        st.increment_daily_quota("a_due", &today, DailyQuotaKind::Broadcast, 7)
+            .unwrap(),
+        7
+    );
+    assert_eq!(
+        st.increment_daily_quota("a_due", &today, DailyQuotaKind::GroupJoin, 2)
+            .unwrap(),
+        2
+    );
+    st.increment_daily_quota("a_due", "2025-01-01", DailyQuotaKind::Direct, 9)
+        .unwrap();
+    // 清空操作日志后，配额表计数与首页今日私信统计依然完整保留
+    st.clear_logs().unwrap();
+    let q_today = st.get_daily_quotas_for_day(&today).unwrap();
+    let row = q_today.get("a_due").unwrap();
+    assert_eq!(row.direct_sent, 5);
+    assert_eq!(row.broadcast_sent, 7);
+    assert_eq!(row.group_joins, 2);
+
+    let analytics = st
+        .compute_dashboard_analytics(7, &st.list_accounts().unwrap(), &[])
+        .unwrap();
+    assert_eq!(analytics.today_direct_by_account.get("+10001"), Some(&5));
+
+    assert_eq!(st.prune_old_daily_quotas("2026-01-01").unwrap(), 1);
+    st.delete_accounts(&["a_due".to_string()]).unwrap();
+    assert!(!st.get_daily_quotas_for_day(&today).unwrap().contains_key("a_due"));
+
+    // 5. 长 SLOWMODE_WAIT 与长 FLOOD_WAIT 非阻塞延后策略验证
+    let limiter = BroadcastLimiter::new();
+    let cancel = CancellationToken::new();
+    let t0 = Instant::now();
+    let slow_res: Result<(), PolicyWaitOutcome> = request_with_wait_policy(
+        &limiter,
+        "acc_slow",
+        "-100111",
+        None,
+        Some(60),
+        &cancel,
+        |_, _| {},
+        || async {
+            Err(InvocationError::Rpc(RpcError {
+                code: 420,
+                name: "SLOWMODE_WAIT".into(),
+                value: Some(1800),
+                caused_by: None,
+            }))
+        },
+    )
+    .await;
+    assert!(matches!(slow_res, Err(PolicyWaitOutcome::SlowModeDeferred(1800))));
+    // 非阻塞立即返回（远小于 1800 秒）
+    assert!(t0.elapsed().as_secs() < 2);
+    assert!(limiter.slowmode_remaining_secs("acc_slow", "-100111") > 1700);
+    // 同一账号发送给另一个正常群完全不被阻塞
+    let other_ok: Result<i32, PolicyWaitOutcome> = request_with_wait_policy(
+        &limiter,
+        "acc_slow",
+        "-100222",
+        None,
+        Some(60),
+        &cancel,
+        |_, _| {},
+        || async { Ok(42) },
+    )
+    .await;
+    assert_eq!(other_ok.ok(), Some(42));
+
+    let flood_res: Result<(), PolicyWaitOutcome> = request_with_wait_policy(
+        &limiter,
+        "acc_flood",
+        "dm:999",
+        Some(120),
+        Some(60),
+        &cancel,
+        |_, _| {},
+        || async {
+            Err(InvocationError::Rpc(RpcError {
+                code: 420,
+                name: "FLOOD_WAIT".into(),
+                value: Some(600),
+                caused_by: None,
+            }))
+        },
+    )
+    .await;
+    assert!(matches!(flood_res, Err(PolicyWaitOutcome::FloodDeferred(600))));
+
+    // 6. 跨日休眠倒计时计算 & 旧任务 JSON 向后兼容默认值
+    assert_eq!(
+        seconds_until_next_midnight(NaiveTime::from_hms_opt(23, 59, 50).unwrap()),
+        10
+    );
+    assert_eq!(
+        seconds_until_next_midnight(NaiveTime::from_hms_opt(0, 0, 0).unwrap()),
+        86_400
+    );
+
+    let legacy_bc: BroadcastTaskConfig = serde_json::from_value(serde_json::json!({
+        "targets": [],
+        "content": { "kind": "text", "text": "hi" }
+    }))
+    .unwrap();
+    assert_eq!(legacy_bc.slowmode_skip_secs, 60);
+
+    let legacy_dm: DirectTaskConfig = serde_json::from_value(serde_json::json!({
+        "reader_account_id": "r1",
+        "sender_account_id": "s1",
+        "group_id": -1001,
+        "group_title": "g",
+        "content": { "kind": "text", "text": "hello" }
+    }))
+    .unwrap();
+    assert!(legacy_dm.use_dedup_ledger);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round14_plan_b_protocol_and_business_upgrades() {
+    use std::collections::HashSet;
+    use std::io::Write;
+
+    use crate::api::system::templates_schedules::validate_schedule_payload;
+    use crate::models::{AutoReplyRule, DailyQuotaKind, DailyQuotaRow, LeadPoolEntry};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::workers::{BroadcastTaskConfig, DirectTaskConfig, JoinGroupsTaskConfig};
+    use crate::telegram::direct_ops::{
+        activity_tier_matches_filter, match_auto_reply_rule_with_keyword,
+    };
+    use crate::telegram::parser::{TemplateContext, render_message_template};
+    use crate::telegram::session::{
+        pick_deterministic_device_profile, pick_random_device_profile,
+    };
+
+    // 1. 随机/确定性真实桌面端设备指纹池：同种密钥稳定一致，多号自然分散不雷同
+    let p_a1 = pick_deterministic_device_profile(b"auth_key_account_0001");
+    let p_a2 = pick_deterministic_device_profile(b"auth_key_account_0001");
+    assert_eq!(p_a1, p_a2);
+    let mut distinct_models = HashSet::new();
+    for i in 0..32u32 {
+        let prof = pick_deterministic_device_profile(&i.to_be_bytes());
+        assert!(!prof.device_model.is_empty());
+        assert!(!prof.system_version.is_empty());
+        assert!(!prof.app_version.is_empty());
+        distinct_models.insert((prof.device_model, prof.system_version));
+    }
+    assert!(distinct_models.len() >= 8, "指纹池应当将多账号分散到多种设备配置");
+    let rand_prof = pick_random_device_profile();
+    assert!(!rand_prof.device_model.is_empty());
+
+    // 2. 上下文动态变量模板渲染（Spintax + 客户姓名/用户名/群名/关键词/日期时间 + 空名兜底）
+    let ctx = TemplateContext {
+        name: "Alice Chen",
+        username: "alice_vip",
+        group_title: "跨境运营交流群",
+        keyword: "报价",
+    };
+    let rendered = render_message_template(
+        "{你好|您好} {{first_name}} ({{username}})！看到你在「{{group_title}}」问了 {{keyword}} [{{date}} {{time}}]",
+        &ctx,
+    );
+    assert!(rendered.contains("Alice (@alice_vip)"));
+    assert!(rendered.contains("「跨境运营交流群」"));
+    assert!(rendered.contains("问了 报价"));
+    assert!(!rendered.contains("{{"));
+
+    let fallback_ctx = TemplateContext {
+        name: "未设置姓名",
+        username: "",
+        group_title: "",
+        keyword: "",
+    };
+    assert_eq!(
+        render_message_template("嗨 {{name}}！", &fallback_ctx),
+        "嗨 朋友！"
+    );
+
+    // 3. 线索采集活跃度分级匹配
+    assert!(activity_tier_matches_filter(1, "online_or_recently"));
+    assert!(!activity_tier_matches_filter(2, "online_or_recently"));
+    assert!(activity_tier_matches_filter(2, "within_week"));
+    assert!(!activity_tier_matches_filter(3, "within_week"));
+    assert!(activity_tier_matches_filter(3, "within_month"));
+    assert!(!activity_tier_matches_filter(4, "within_month"));
+    assert!(activity_tier_matches_filter(5, "all"));
+
+    // 4. 自动回复规则富文本 parse_mode 持久化 + 精确命中词提取 + 持久化冷却表 + 线索池 + 备份恢复含每日配额与线索池
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r14_{}", uuid::Uuid::new_v4()));
+    let uploads = tmp.join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let st = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+    let now = now_str();
+
+    let ar = AutoReplyRule {
+        id: "ar_r14".into(),
+        name: "HTML 报价回复".into(),
+        enabled: true,
+        priority: 1,
+        match_mode: "contains".into(),
+        keywords: vec!["价格".into(), "套餐".into()],
+        exclude_keywords: vec!["代理商".into()],
+        reply_text: "<b>您好 {{name}}</b>，关于 {{keyword}} 的方案如下".into(),
+        parse_mode: "html".into(),
+        image_path: None,
+        notify_on_hit: true,
+        cooldown_minutes: 30,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    assert_eq!(
+        match_auto_reply_rule_with_keyword(&ar, "请问企业套餐怎么收费？").as_deref(),
+        Some("套餐")
+    );
+    assert_eq!(
+        match_auto_reply_rule_with_keyword(&ar, "代理商套餐合作"),
+        None
+    );
+    st.upsert_auto_reply_rule(&ar).unwrap();
+    let loaded_ar = st.list_auto_reply_rules().unwrap();
+    assert_eq!(loaded_ar[0].parse_mode, "html");
+
+    // 持久化冷却窗口读写与过期裁剪
+    assert_eq!(st.get_auto_reply_cooldown("acc1", 9001, "ar_r14").unwrap(), None);
+    st.set_auto_reply_cooldown("acc1", 9001, "ar_r14", 1_700_000_000)
+        .unwrap();
+    assert_eq!(
+        st.get_auto_reply_cooldown("acc1", 9001, "ar_r14").unwrap(),
+        Some(1_700_000_000)
+    );
+    assert_eq!(st.prune_old_auto_reply_cooldowns(1_700_000_100).unwrap(), 1);
+    assert_eq!(st.get_auto_reply_cooldown("acc1", 9001, "ar_r14").unwrap(), None);
+
+    // 本地持久化线索池增删改查与标签/关键字过滤
+    let leads = vec![
+        LeadPoolEntry {
+            user_id: 10001,
+            username: "vip_alice".into(),
+            name: "Alice".into(),
+            phone: String::new(),
+            source_group: "跨境交流群".into(),
+            source: "member".into(),
+            last_seen_label: "在线".into(),
+            is_premium: true,
+            tag: "高意向".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        LeadPoolEntry {
+            user_id: 10002,
+            username: "bob_dev".into(),
+            name: "Bob".into(),
+            phone: String::new(),
+            source_group: "出海技术群".into(),
+            source: "active_sender".into(),
+            last_seen_label: "一周内".into(),
+            is_premium: false,
+            tag: "普通".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+    ];
+    assert_eq!(st.upsert_leads(&leads).unwrap(), 2);
+    assert_eq!(st.count_leads().unwrap(), 2);
+    assert_eq!(st.list_leads(Some("高意向"), None, 50).unwrap().len(), 1);
+    assert_eq!(st.list_leads(None, Some("bob"), 50).unwrap().len(), 1);
+    assert_eq!(st.delete_leads(&[10002]).unwrap(), 1);
+    assert_eq!(st.count_leads().unwrap(), 1);
+
+    // 每日配额与线索池写入 JSON 快照备份并安全恢复
+    st.increment_daily_quota("acc1", "2026-12-19", DailyQuotaKind::Broadcast, 12)
+        .unwrap();
+    let mut json_zip = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut json_zip));
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("backup_meta.json", opts).unwrap();
+        zw.write_all(br#"{"engine":"mysql"}"#).unwrap();
+        zw.start_file("daily_quotas.json", opts).unwrap();
+        zw.write_all(
+            &serde_json::to_vec(&vec![DailyQuotaRow {
+                account_id: "acc1".into(),
+                day: "2026-12-19".into(),
+                direct_sent: 7,
+                broadcast_sent: 25,
+                group_joins: 4,
+                updated_at: now.clone(),
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+        zw.start_file("lead_pool.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&leads).unwrap()).unwrap();
+        zw.finish().unwrap();
+    }
+    let tmp2 = std::env::temp_dir().join(format!("tg_panel_r14_dst_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp2).unwrap();
+    let st2 = Storage::open(
+        tmp2.join("panel.sqlite3"),
+        tmp2.join("dedup.sqlite3"),
+        tmp2.join("logs.jsonl"),
+    )
+    .unwrap();
+    let rep = st2
+        .restore_from_backup_zip_safe(&json_zip, Some(&uploads), "admin")
+        .unwrap();
+    assert_eq!(rep.daily_quotas, 1);
+    assert_eq!(rep.lead_pool, 2);
+    let q_restored = st2.get_daily_quotas_for_day("2026-12-19").unwrap();
+    assert_eq!(q_restored.get("acc1").unwrap().broadcast_sent, 25);
+    assert_eq!(st2.count_leads().unwrap(), 2);
+
+    // 5. 定时计划强校验（拦截空正文群发、单边活跃时段、非法间隔）
+    assert!(
+        validate_schedule_payload(
+            &uploads,
+            "broadcast",
+            &serde_json::json!({
+                "targets": [{
+                    "account_id": "a1", "account_label": "a1",
+                    "group_id": -1001, "group_title": "g", "group_type": "群组",
+                    "access_hash": null, "peer_kind": "channel"
+                }],
+                "content": { "kind": "text", "text": "   " }
+            })
+        )
+        .is_err()
+    );
+    assert!(
+        validate_schedule_payload(
+            &uploads,
+            "broadcast",
+            &serde_json::json!({
+                "targets": [{
+                    "account_id": "a1", "account_label": "a1",
+                    "group_id": -1001, "group_title": "g", "group_type": "群组",
+                    "access_hash": null, "peer_kind": "channel"
+                }],
+                "content": { "kind": "text", "text": "ok" },
+                "active_start": "09:00"
+            })
+        )
+        .is_err()
+    );
+    assert!(
+        validate_schedule_payload(
+            &uploads,
+            "login_check",
+            &serde_json::json!({ "interval": 999_999 })
+        )
+        .is_err()
+    );
+
+    // 6. 新版任务配置对旧版 JSON 100% 向后兼容
+    let legacy_join: JoinGroupsTaskConfig = serde_json::from_value(serde_json::json!({
+        "account_ids": ["a1"],
+        "targets": []
+    }))
+    .unwrap();
+    assert_eq!(legacy_join.concurrency, 1);
+    assert_eq!(legacy_join.daily_limit_per_account, 0);
+    assert!(!legacy_join.shuffle_targets);
+
+    let legacy_bc: BroadcastTaskConfig = serde_json::from_value(serde_json::json!({
+        "targets": [],
+        "content": { "kind": "text", "text": "hi" }
+    }))
+    .unwrap();
+    assert!(!legacy_bc.shuffle_targets);
+    assert!(!legacy_bc.delete_previous);
+    assert_eq!(legacy_bc.daily_limit_per_account, 0);
+    assert!(legacy_bc.alt_texts.is_empty());
+
+    let legacy_dm: DirectTaskConfig = serde_json::from_value(serde_json::json!({
+        "reader_account_id": "r1",
+        "sender_account_id": "s1",
+        "group_id": -1001,
+        "group_title": "g",
+        "content": { "kind": "text", "text": "hi" }
+    }))
+    .unwrap();
+    assert!(legacy_dm.active_start.is_none());
+    assert!(legacy_dm.active_end.is_none());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&tmp2);
 }

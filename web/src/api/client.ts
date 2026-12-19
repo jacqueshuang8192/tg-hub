@@ -20,6 +20,7 @@ import type {
   DedupEntry,
   DialogSummary,
   JoinedGroupInfo,
+  LeadPoolEntry,
   LogEntry,
   MessageTemplate,
   MessagesPage,
@@ -581,6 +582,9 @@ export const api = {
     group_interval?: number
     group_interval_max?: number | null
     account_interval?: number
+    concurrency?: number
+    daily_limit_per_account?: number
+    shuffle_targets?: boolean
   }) =>
     request<TaskRecord>('/api/groups/join', { method: 'POST', body: JSON.stringify(payload) }),
   startLeaveTask: (payload: {
@@ -609,6 +613,11 @@ export const api = {
     concurrency?: number
     active_start?: string | null
     active_end?: string | null
+    slowmode_skip_secs?: number
+    shuffle_targets?: boolean
+    alt_texts?: string[]
+    delete_previous?: boolean
+    daily_limit_per_account?: number
   }) =>
     request<TaskRecord>('/api/broadcast/tasks', { method: 'POST', body: JSON.stringify(payload) }),
 
@@ -632,24 +641,61 @@ export const api = {
     exclude_keywords?: string[]
     match_mode?: 'contains' | 'regex'
     consent_confirmed: boolean
+    use_dedup_ledger?: boolean
+    active_start?: string | null
+    active_end?: string | null
   }) =>
     request<TaskRecord>('/api/direct/tasks', { method: 'POST', body: JSON.stringify(payload) }),
   scrapeLeads: (payload: {
     account_id: string
-    group_id: number
+    group_id?: number
+    group_ids?: number[]
     source: 'members' | 'active_senders'
     limit: number
     require_username: boolean
     exclude_bots: boolean
     exclude_admins: boolean
     exclude_dedup: boolean
+    activity_filter?: 'all' | 'online_or_recently' | 'within_week' | 'within_month'
+    premium_only?: boolean
+    save_to_pool?: boolean
+    pool_tag?: string
   }) =>
     request<{
       group_id: number
       group_title: string
+      groups_scraped?: number
+      group_errors?: string[]
+      saved_to_pool?: number
       leads: ScrapedLead[]
       stats: ScrapeStats
     }>('/api/direct/scrape', { method: 'POST', body: JSON.stringify(payload) }),
+  listLeadPool: (params?: { tag?: string; q?: string; limit?: number }) => {
+    const qs = new URLSearchParams()
+    if (params?.tag?.trim()) qs.set('tag', params.tag.trim())
+    if (params?.q?.trim()) qs.set('q', params.q.trim())
+    if (params?.limit) qs.set('limit', String(params.limit))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<{ entries: LeadPoolEntry[]; total: number }>(`/api/direct/leads${suffix}`)
+  },
+  saveLeadPool: (leads: ScrapedLead[], tag = '') =>
+    request<{ saved: number; total: number }>('/api/direct/leads', {
+      method: 'POST',
+      body: JSON.stringify({ leads, tag }),
+    }),
+  deleteLeadPool: (user_ids: number[]) =>
+    request<{ removed: number; total: number }>('/api/direct/leads/delete', {
+      method: 'POST',
+      body: JSON.stringify({ user_ids }),
+    }),
+  clearLeadPool: () => request<{ cleared: number }>('/api/direct/leads', { method: 'DELETE' }),
+  buildLeadPoolExportUrl: (params?: { tag?: string; q?: string }) => {
+    const qs = new URLSearchParams()
+    if (params?.tag?.trim()) qs.set('tag', params.tag.trim())
+    if (params?.q?.trim()) qs.set('q', params.q.trim())
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return `/api/direct/leads/export${suffix}`
+  },
   listAutoReplyRules: () => request<AutoReplyRule[]>('/api/auto-reply/rules'),
   saveAutoReplyRule: (payload: {
     id?: string
@@ -660,6 +706,7 @@ export const api = {
     keywords: string[]
     exclude_keywords: string[]
     reply_text: string
+    parse_mode?: 'plain' | 'markdown' | 'html'
     image_path?: string | null
     notify_on_hit: boolean
     cooldown_minutes: number
@@ -698,11 +745,14 @@ export const api = {
       `/api/direct/dedup/list?${qs.toString()}`,
     )
   },
-  dedupAddBlacklist: (user_ids_text: string) =>
-    request<{ added: number }>('/api/direct/dedup/blacklist', {
-      method: 'POST',
-      body: JSON.stringify({ user_ids_text }),
-    }),
+  dedupAddBlacklist: (user_ids_text: string, account_id?: string) =>
+    request<{ added: number; resolved_usernames?: number; failed_usernames?: string[] }>(
+      '/api/direct/dedup/blacklist',
+      {
+        method: 'POST',
+        body: JSON.stringify({ user_ids_text, account_id }),
+      },
+    ),
   dedupRemove: (user_id: number) =>
     request<{ removed: boolean }>(`/api/direct/dedup/${user_id}`, { method: 'DELETE' }),
 }

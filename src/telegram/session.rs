@@ -356,54 +356,58 @@ fn is_tdata_account_key_file(fname: &str) -> bool {
             && fname[..16].chars().all(|c| c.is_ascii_hexdigit()))
 }
 
-/// Extract Telegram Desktop `tdata` accounts from a ZIP archive (supports empty passcode by default).
-/// 仅解压关键密钥文件（`key_datas` / 账号授权文件），自动跳过 `user_data/cache`、`emoji` 等大体积缓存，避免真实 tdata 包触发解压上限。
-pub fn parse_tdata_zip(zip_bytes: &[u8], passcode: &str) -> AppResult<Vec<TelethonSessionData>> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
-        .map_err(|e| AppError::bad_request(format!("无法打开 tdata ZIP: {e}")))?;
+/// 真实 Telegram Desktop 设备指纹模板（分散导入/登录指纹，降低批量风控关联特征）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceProfile {
+    pub device_model: &'static str,
+    pub system_version: &'static str,
+    pub app_version: &'static str,
+    pub lang_code: &'static str,
+    pub system_lang_code: &'static str,
+}
 
-    const MAX_TDATA_SCAN_ENTRIES: usize = 20_000;
-    const MAX_TDATA_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
-    const MAX_TDATA_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
-    let mut total_unpacked: u64 = 0;
-    let mut files: HashMap<String, Vec<u8>> = HashMap::new();
-    for i in 0..archive.len().min(MAX_TDATA_SCAN_ENTRIES) {
-        let Ok(entry) = archive.by_index(i) else {
-            continue;
-        };
-        if entry.is_dir() {
-            continue;
-        }
-        let norm = entry.name().replace('\\', "/");
-        if norm.contains("__MACOSX/") {
-            continue;
-        }
-        let base = norm.rsplit('/').next().unwrap_or("").to_string();
-        if base.is_empty() || base.starts_with("._") {
-            continue;
-        }
-        // 前置文件名过滤：仅对密钥与账号授权文件执行解压，跳过庞大的表情/媒体缓存
-        let is_needed = base == "key_datas" || base == "key_data" || is_tdata_account_key_file(&base);
-        if !is_needed {
-            continue;
-        }
-        let remaining = MAX_TDATA_TOTAL_BYTES.saturating_sub(total_unpacked);
-        let limit = MAX_TDATA_ENTRY_BYTES.min(remaining);
-        if limit == 0 {
-            return Err(AppError::bad_request(
-                "tdata 压缩包中关键密钥文件累计体积超过 32 MB 安全上限，已拒绝解析",
-            ));
-        }
-        let buf = crate::storage::read_zip_entry_limited(entry, limit, &base)?;
-        total_unpacked = total_unpacked.saturating_add(buf.len() as u64);
-        files.insert(base, buf);
-    }
+const DEVICE_PROFILES: &[DeviceProfile] = &[
+    DeviceProfile { device_model: "Desktop", system_version: "Windows 11", app_version: "5.11.1 x64", lang_code: "en", system_lang_code: "en-US" },
+    DeviceProfile { device_model: "PC 64bit", system_version: "Windows 10", app_version: "5.10.3 x64", lang_code: "en", system_lang_code: "en-US" },
+    DeviceProfile { device_model: "ThinkPad X1 Carbon", system_version: "Windows 11", app_version: "5.12.3 x64", lang_code: "en", system_lang_code: "en-GB" },
+    DeviceProfile { device_model: "Dell XPS 15", system_version: "Windows 11", app_version: "5.10.7 x64", lang_code: "en", system_lang_code: "en-US" },
+    DeviceProfile { device_model: "Surface Laptop 5", system_version: "Windows 11", app_version: "5.9.0 x64", lang_code: "en", system_lang_code: "en-US" },
+    DeviceProfile { device_model: "ASUS ZenBook 14", system_version: "Windows 10", app_version: "5.11.1 x64", lang_code: "en", system_lang_code: "en-CA" },
+    DeviceProfile { device_model: "HP EliteBook 840", system_version: "Windows 11", app_version: "5.12.0 x64", lang_code: "en", system_lang_code: "en-AU" },
+    DeviceProfile { device_model: "Lenovo Legion 5", system_version: "Windows 11", app_version: "5.10.3 x64", lang_code: "en", system_lang_code: "en-US" },
+    DeviceProfile { device_model: "MacBook Pro", system_version: "macOS 15.1", app_version: "5.12.3", lang_code: "en", system_lang_code: "en-US" },
+    DeviceProfile { device_model: "MacBook Air", system_version: "macOS 14.7", app_version: "5.11.1", lang_code: "en", system_lang_code: "en-GB" },
+    DeviceProfile { device_model: "Mac mini", system_version: "macOS 14.5", app_version: "5.10.7", lang_code: "en", system_lang_code: "en-US" },
+    DeviceProfile { device_model: "iMac", system_version: "macOS 13.6", app_version: "5.9.0", lang_code: "en", system_lang_code: "en-AU" },
+    DeviceProfile { device_model: "MacBook Pro 14", system_version: "macOS 15.2", app_version: "5.12.3", lang_code: "en", system_lang_code: "en-CA" },
+    DeviceProfile { device_model: "MS-7D25", system_version: "Windows 10", app_version: "5.8.3 x64", lang_code: "en", system_lang_code: "en-US" },
+    DeviceProfile { device_model: "ROG Strix G16", system_version: "Windows 11", app_version: "5.11.1 x64", lang_code: "en", system_lang_code: "en-US" },
+    DeviceProfile { device_model: "Desktop", system_version: "Ubuntu 24.04", app_version: "5.10.3 x64", lang_code: "en", system_lang_code: "en-US" },
+];
 
-    // Find `key_datas` (or `key_data`)
+/// 随机抽取一套真实桌面端设备指纹（用于新手机号交互式登录）。
+pub fn pick_random_device_profile() -> DeviceProfile {
+    use rand::Rng;
+    let idx = rand::rng().random_range(0..DEVICE_PROFILES.len());
+    DEVICE_PROFILES[idx]
+}
+
+/// 按密钥种子确定性分配一套桌面端设备指纹（确保同号反复导入指纹保持稳定，同时多号自然分散）。
+pub fn pick_deterministic_device_profile(seed: &[u8]) -> DeviceProfile {
+    let digest = Sha256::digest(seed);
+    let n = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) as usize;
+    DEVICE_PROFILES[n % DEVICE_PROFILES.len()]
+}
+
+/// 解析单个 `tdata` 目录中的 `key_datas` 与账号授权文件。
+fn parse_single_tdata_dir(
+    files: &HashMap<String, Vec<u8>>,
+    passcode: &str,
+) -> AppResult<Vec<TelethonSessionData>> {
     let key_file = files
         .get("key_datas")
         .or_else(|| files.get("key_data"))
-        .ok_or_else(|| AppError::bad_request("tdata 压缩包中未找到 key_datas 文件"))?;
+        .ok_or_else(|| AppError::bad_request("tdata 目录中未找到 key_datas 文件"))?;
     let payload = read_tdf_payload(key_file)
         .ok_or_else(|| AppError::bad_request("tdata key_datas 文件头无效"))?;
 
@@ -422,10 +426,9 @@ pub fn parse_tdata_zip(zip_bytes: &[u8], passcode: &str) -> AppResult<Vec<Teleth
     let mut local_key = [0u8; 256];
     local_key.copy_from_slice(&local_key_vec[0..256]);
 
-    // Locate account key files (e.g. `D877F783D5D3EF8Cs`, `D877F783D5D3EF8C0`, or any 17-char hex+s file)
     let mut found = Vec::new();
     let mut seen_fps = std::collections::HashSet::new();
-    for (fname, raw) in &files {
+    for (fname, raw) in files {
         if !is_tdata_account_key_file(fname) {
             continue;
         }
@@ -433,7 +436,6 @@ pub fn parse_tdata_zip(zip_bytes: &[u8], passcode: &str) -> AppResult<Vec<Teleth
             continue;
         };
         let mut p = 0usize;
-        // Account file stores one or more QByteArrays; usually first is encrypted MTP block
         while p < tdf.len() {
             let Some(enc_block) = read_qbytearray(tdf, &mut p) else {
                 break;
@@ -449,8 +451,89 @@ pub fn parse_tdata_zip(zip_bytes: &[u8], passcode: &str) -> AppResult<Vec<Teleth
             }
         }
     }
+    Ok(found)
+}
+
+/// Extract Telegram Desktop `tdata` accounts from a ZIP archive (supports empty passcode by default).
+/// 支持单包内包含多个独立子目录的 `tdata`（按父目录路径分组隔离，杜绝同名 `key_datas` 互相覆盖），
+/// 同时仅解压关键密钥文件，自动跳过 `user_data/cache`、`emoji` 等大体积缓存。
+pub fn parse_tdata_zip(zip_bytes: &[u8], passcode: &str) -> AppResult<Vec<TelethonSessionData>> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| AppError::bad_request(format!("无法打开 tdata ZIP: {e}")))?;
+
+    const MAX_TDATA_SCAN_ENTRIES: usize = 20_000;
+    const MAX_TDATA_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
+    const MAX_TDATA_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+    let mut total_unpacked: u64 = 0;
+    // 按父目录分组存放关键文件，确保 `acc1/tdata/key_datas` 与 `acc2/tdata/key_datas` 互不覆盖
+    let mut dir_groups: HashMap<String, HashMap<String, Vec<u8>>> = HashMap::new();
+    for i in 0..archive.len().min(MAX_TDATA_SCAN_ENTRIES) {
+        let Ok(entry) = archive.by_index(i) else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let norm = entry.name().replace('\\', "/");
+        if norm.contains("__MACOSX/") {
+            continue;
+        }
+        let (dir_prefix, base) = match norm.rsplit_once('/') {
+            Some((dir, fname)) => (dir.trim_matches('/').to_string(), fname.to_string()),
+            None => (String::new(), norm.clone()),
+        };
+        if base.is_empty() || base.starts_with("._") {
+            continue;
+        }
+        let is_needed = base == "key_datas" || base == "key_data" || is_tdata_account_key_file(&base);
+        if !is_needed {
+            continue;
+        }
+        let remaining = MAX_TDATA_TOTAL_BYTES.saturating_sub(total_unpacked);
+        let limit = MAX_TDATA_ENTRY_BYTES.min(remaining);
+        if limit == 0 {
+            return Err(AppError::bad_request(
+                "tdata 压缩包中关键密钥文件累计体积超过 64 MB 安全上限，已拒绝解析",
+            ));
+        }
+        let buf = crate::storage::read_zip_entry_limited(entry, limit, &base)?;
+        total_unpacked = total_unpacked.saturating_add(buf.len() as u64);
+        dir_groups.entry(dir_prefix).or_default().insert(base, buf);
+    }
+
+    let mut tdata_dirs: Vec<(String, HashMap<String, Vec<u8>>)> = dir_groups
+        .into_iter()
+        .filter(|(_, m)| m.contains_key("key_datas") || m.contains_key("key_data"))
+        .collect();
+    if tdata_dirs.is_empty() {
+        return Err(AppError::bad_request("tdata 压缩包中未找到 key_datas 文件"));
+    }
+    tdata_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut found = Vec::new();
+    let mut seen_fps = std::collections::HashSet::new();
+    let mut last_err: Option<AppError> = None;
+
+    for (_dir, files) in &tdata_dirs {
+        match parse_single_tdata_dir(files, passcode) {
+            Ok(sessions) => {
+                for sess in sessions {
+                    let fp = session_fingerprint(&sess.auth_key);
+                    if seen_fps.insert(fp) {
+                        found.push(sess);
+                    }
+                }
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
 
     if found.is_empty() {
+        if let Some(e) = last_err {
+            return Err(e);
+        }
         return Err(AppError::bad_request(
             "未在 tdata 压缩包中解析到有效账号授权文件（请确认包含 key_datas 与 D877F783D5D3EF8Cs）",
         ));
@@ -593,7 +676,33 @@ pub fn build_grammers_session(telethon: &TelethonSessionData) -> Arc<MemorySessi
     Arc::new(MemorySession::from(data))
 }
 
+/// 构造带真实桌面端设备指纹的伴生 `.json` 元数据内容（供导入/手机号登录/单独 `.session` 合成统一调用）。
+pub fn build_account_metadata_json(
+    api_id: i32,
+    api_hash: &str,
+    phone: &str,
+    first_name: &str,
+    last_name: &str,
+    username: &str,
+    profile: &DeviceProfile,
+) -> Value {
+    json!({
+        "app_id": api_id,
+        "app_hash": api_hash,
+        "phone": phone,
+        "first_name": first_name,
+        "last_name": last_name,
+        "username": username,
+        "device": profile.device_model,
+        "sdk": profile.system_version,
+        "app_version": profile.app_version,
+        "lang_pack": profile.lang_code,
+        "system_lang_pack": profile.system_lang_code
+    })
+}
+
 /// Export an authorized grammers `MemorySession` into a standard Telethon-compatible SQLite `.session` + `.json`.
+#[allow(clippy::too_many_arguments)]
 pub fn save_as_telethon_files(
     dir: &Path,
     stem: &str,
@@ -604,6 +713,25 @@ pub fn save_as_telethon_files(
     first_name: &str,
     last_name: &str,
     username: &str,
+) -> AppResult<(std::path::PathBuf, std::path::PathBuf, String)> {
+    save_as_telethon_files_with_profile(
+        dir, stem, session, api_id, api_hash, phone, first_name, last_name, username, None,
+    )
+}
+
+/// 导出授权会话为标准 Telethon `.session` + `.json`，支持显式传入设备指纹或按 `auth_key` 确定性分配真实指纹。
+#[allow(clippy::too_many_arguments)]
+pub fn save_as_telethon_files_with_profile(
+    dir: &Path,
+    stem: &str,
+    session: &MemorySession,
+    api_id: i32,
+    api_hash: &str,
+    phone: &str,
+    first_name: &str,
+    last_name: &str,
+    username: &str,
+    profile: Option<&DeviceProfile>,
 ) -> AppResult<(std::path::PathBuf, std::path::PathBuf, String)> {
     std::fs::create_dir_all(dir)?;
     let dc_id = session
@@ -681,19 +809,18 @@ pub fn save_as_telethon_files(
     }
     std::fs::rename(&tmp_session, &session_path)?;
 
-    let meta = json!({
-        "app_id": api_id,
-        "app_hash": api_hash,
-        "phone": phone,
-        "first_name": first_name,
-        "last_name": last_name,
-        "username": username,
-        "device": "Desktop",
-        "sdk": "Windows 11",
-        "app_version": "5.8.3",
-        "lang_pack": "en",
-        "system_lang_pack": "en"
-    });
+    let chosen_profile = profile
+        .copied()
+        .unwrap_or_else(|| pick_deterministic_device_profile(&auth_key));
+    let meta = build_account_metadata_json(
+        api_id,
+        api_hash,
+        phone,
+        first_name,
+        last_name,
+        username,
+        &chosen_profile,
+    );
     let tmp_json = dir.join(format!("{stem}.json.tmp"));
     if let Err(e) = std::fs::write(&tmp_json, serde_json::to_string_pretty(&meta).unwrap()) {
         let _ = std::fs::remove_file(&tmp_json);

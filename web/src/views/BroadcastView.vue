@@ -64,15 +64,39 @@ const autoLeave = ref<boolean>(
     ? initialDraft.autoLeave
     : (store.settings?.broadcast_auto_leave ?? false),
 )
+const slowmodeSkipSecs = ref<number>(
+  typeof initialDraft.slowmodeSkipSecs === 'number' ? initialDraft.slowmodeSkipSecs : 60,
+)
+const shuffleTargets = ref<boolean>(Boolean(initialDraft.shuffleTargets))
+const deletePrevious = ref<boolean>(Boolean(initialDraft.deletePrevious))
+const dailyLimitPerAccount = ref<number>(
+  typeof initialDraft.dailyLimitPerAccount === 'number' ? initialDraft.dailyLimitPerAccount : 0,
+)
+const altTextsRaw = ref<string>(
+  typeof initialDraft.altTextsRaw === 'string' ? initialDraft.altTextsRaw : '',
+)
+const showAltTexts = ref<boolean>(Boolean(altTextsRaw.value.trim()))
+const showTopicEditor = ref<boolean>(false)
+
+const parsedAltTexts = computed(() =>
+  altTextsRaw.value
+    .split(/^\s*---\s*$/m)
+    .map((s) => s.trim())
+    .filter(Boolean),
+)
 
 function clearBroadcastDraft() {
   draftCtrl.runSilently(() => {
     removeSessionDraft(DRAFT_KEY)
     taskName.value = ''
     text.value = ''
+    altTextsRaw.value = ''
     link.value = ''
     targets.value = []
     uploadedImages.value = []
+    shuffleTargets.value = false
+    deletePrevious.value = false
+    dailyLimitPerAccount.value = 0
   })
 }
 
@@ -84,6 +108,7 @@ watch(
     parseMode,
     dropAuthor,
     text,
+    altTextsRaw,
     link,
     rounds,
     roundInterval,
@@ -93,6 +118,10 @@ watch(
     activeStart,
     activeEnd,
     autoLeave,
+    slowmodeSkipSecs,
+    shuffleTargets,
+    deletePrevious,
+    dailyLimitPerAccount,
   ],
   () => {
     if (draftCtrl.isSuppressed()) return
@@ -103,6 +132,7 @@ watch(
       parseMode: parseMode.value,
       dropAuthor: dropAuthor.value,
       text: text.value,
+      altTextsRaw: altTextsRaw.value,
       link: link.value,
       rounds: rounds.value,
       roundInterval: roundInterval.value,
@@ -112,6 +142,10 @@ watch(
       activeStart: activeStart.value,
       activeEnd: activeEnd.value,
       autoLeave: autoLeave.value,
+      slowmodeSkipSecs: slowmodeSkipSecs.value,
+      shuffleTargets: shuffleTargets.value,
+      deletePrevious: deletePrevious.value,
+      dailyLimitPerAccount: dailyLimitPerAccount.value,
     })
   },
   { deep: true },
@@ -166,9 +200,13 @@ function buildBroadcastPayload() {
     sendIntervalMax.value === '' || sendIntervalMax.value === null
       ? null
       : Number(sendIntervalMax.value)
+  const cleanTargets = targets.value.map((t) => ({
+    ...t,
+    topic_id: t.topic_id && Number(t.topic_id) > 0 ? Math.floor(Number(t.topic_id)) : null,
+  }))
   return {
     name: taskName.value.trim() || undefined,
-    targets: targets.value,
+    targets: cleanTargets,
     content: {
       kind: mode.value,
       text: text.value,
@@ -186,6 +224,11 @@ function buildBroadcastPayload() {
     concurrency: Number(concurrency.value) || 1,
     active_start: activeStart.value.trim() || null,
     active_end: activeEnd.value.trim() || null,
+    slowmode_skip_secs: Math.max(0, Number(slowmodeSkipSecs.value) || 0),
+    shuffle_targets: shuffleTargets.value,
+    alt_texts: mode.value === 'forward' ? [] : parsedAltTexts.value,
+    delete_previous: deletePrevious.value,
+    daily_limit_per_account: Math.max(0, Number(dailyLimitPerAccount.value) || 0),
   }
 }
 
@@ -205,9 +248,18 @@ async function createTask() {
     payload.active_start && payload.active_end
       ? `${payload.active_start} ~ ${payload.active_end}`
       : '全天运行'
+  const slowText =
+    payload.slowmode_skip_secs > 0
+      ? `超过 ${payload.slowmode_skip_secs} 秒自动延后/跳过，本轮末尾复查`
+      : '原地等待慢速结束'
+  const extraFlags: string[] = []
+  if (payload.shuffle_targets) extraFlags.push('每轮随机乱序')
+  if (payload.delete_previous) extraFlags.push('覆盖发新删旧')
+  if (payload.daily_limit_per_account > 0) extraFlags.push(`单号日上限 ${payload.daily_limit_per_account} 条`)
+  if (payload.alt_texts.length > 0) extraFlags.push(`多文案轮播 ${payload.alt_texts.length + 1} 套`)
   const ok = await askConfirm({
     title: '确认创建并启动批量群发',
-    message: `目标：${targetAccountsCount.value} 个账号、${targets.value.length} 个群组/频道（并发 ${payload.concurrency} 号，单号故障自动隔离）\n轮数：${roundText}\n间隔：单条 ${intervalText} / 轮次 ${roundInterval.value} 秒\n活跃时段：${windowText}\n失败自动退群：${autoLeave.value ? '开启' : '关闭'}`,
+    message: `目标：${targetAccountsCount.value} 个账号、${targets.value.length} 个群组/频道（并发 ${payload.concurrency} 号，单号故障自动隔离）\n轮数：${roundText}\n间隔：单条 ${intervalText} / 轮次 ${roundInterval.value} 秒\n活跃时段：${windowText}\n长慢速群处理：${slowText}\n失败自动退群：${autoLeave.value ? '开启' : '关闭'}${extraFlags.length ? `\n增强策略：${extraFlags.join(' · ')}` : ''}`,
     confirmText: '立即启动群发',
   })
   if (!ok) return
@@ -335,14 +387,41 @@ async function del(id: string) {
         </div>
       </div>
 
-      <div v-if="targets.length > 0" class="surface-muted flex flex-wrap items-center gap-1.5 p-3 text-xs">
-        <span class="tabular-nums font-semibold text-slate-700">
-          已选 {{ targetAccountsCount }} 个账号、{{ targets.length }} 个目标：
-        </span>
-        <span v-for="(t, i) in targets.slice(0, 10)" :key="i" class="badge badge-blue">
-          {{ t.account_label }} → {{ t.group_title }}
-        </span>
-        <span v-if="targets.length > 10" class="text-slate-400">…等共 {{ targets.length }} 个</span>
+      <div v-if="targets.length > 0" class="surface-muted space-y-2 p-3 text-xs">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="tabular-nums font-semibold text-slate-700">
+            已选 {{ targetAccountsCount }} 个账号、{{ targets.length }} 个目标：
+          </span>
+          <span v-for="(t, i) in targets.slice(0, 10)" :key="i" class="badge badge-blue">
+            {{ t.account_label }} → {{ t.group_title }}
+            <template v-if="t.topic_id"> #{{ t.topic_id }}</template>
+          </span>
+          <span v-if="targets.length > 10" class="text-slate-400">…等共 {{ targets.length }} 个</span>
+          <button
+            type="button"
+            class="ml-auto text-xs font-medium text-[#1e56d9] hover:underline"
+            @click="showTopicEditor = !showTopicEditor"
+          >
+            {{ showTopicEditor ? '收起话题 ID 配置' : 'Forum 子话题 ID 配置' }}
+          </button>
+        </div>
+        <div v-if="showTopicEditor" class="grid max-h-44 grid-cols-1 gap-1.5 overflow-y-auto border-t border-[var(--line-subtle)] pt-2 sm:grid-cols-2">
+          <div
+            v-for="(t, idx) in targets"
+            :key="`${t.account_id}_${t.group_id}_${idx}`"
+            class="flex items-center justify-between gap-2 rounded bg-[var(--surface)] px-2.5 py-1.5"
+          >
+            <span class="truncate text-slate-700">{{ t.account_label }} → {{ t.group_title }}</span>
+            <input
+              v-model.number="t.topic_id"
+              type="number"
+              min="1"
+              class="input tabular-nums !w-24 !py-0.5 !text-xs"
+              placeholder="话题ID"
+              title="Telegram 话题群（Forum）的子话题 ID，留空发往默认通用区"
+            />
+          </div>
+        </div>
       </div>
 
       <!-- Segmented Send Mode + Name -->
@@ -420,9 +499,18 @@ async function del(id: string) {
       <!-- Content area -->
       <div v-if="mode === 'text'" class="space-y-2">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <label class="text-xs font-medium text-slate-600">发送文字（最多 4096 字符单位，支持 Spintax）</label>
-          <div class="flex items-center gap-1.5 text-xs">
-            <span class="text-slate-400">文本格式：</span>
+          <label class="text-xs font-medium text-slate-600">
+            发送文字（支持 Spintax 与 <code v-pre>{{group_title}}</code> / <code v-pre>{{date}}</code> / <code v-pre>{{time}}</code>）
+          </label>
+          <div class="flex items-center gap-2 text-xs">
+            <button
+              type="button"
+              class="text-xs text-[#1e56d9] hover:underline"
+              @click="showAltTexts = !showAltTexts"
+            >
+              {{ showAltTexts ? '隐藏多文案轮播池' : `多文案轮播池${parsedAltTexts.length ? ` (+${parsedAltTexts.length})` : ''}` }}
+            </button>
+            <span class="text-slate-400">格式：</span>
             <select v-model="parseMode" class="select !w-auto !py-1 !text-xs">
               <option value="plain">纯文本</option>
               <option value="markdown">Markdown（**加粗** / [链接](url)）</option>
@@ -431,7 +519,18 @@ async function del(id: string) {
           </div>
         </div>
         <MessageTemplateBar v-model="text" category="broadcast" />
-        <textarea v-model="text" rows="4" class="textarea" placeholder="请输入要群发的公告或消息内容，支持 {词A|词B} 随机化…"></textarea>
+        <textarea v-model="text" rows="4" class="textarea" placeholder="请输入要群发的公告或消息内容，支持 {词A|词B} 随机化与 {{group_title}} 变量…"></textarea>
+        <div v-if="showAltTexts" class="space-y-1">
+          <label class="block text-xs text-slate-500">
+            备用轮播文案池（选填，用单独一行 <code>---</code> 分隔多套文案；发往不同群组/轮次自动轮换防同质化风控）
+          </label>
+          <textarea
+            v-model="altTextsRaw"
+            rows="3"
+            class="textarea text-xs"
+            placeholder="第二套群发文案内容…&#10;---&#10;第三套群发文案内容…"
+          ></textarea>
+        </div>
       </div>
       <div v-else-if="mode === 'forward'" class="space-y-2.5">
         <div>
@@ -471,20 +570,81 @@ async function del(id: string) {
         </div>
         <div class="flex flex-wrap items-center justify-between gap-2">
           <MessageTemplateBar v-model="text" category="broadcast" />
-          <select v-model="parseMode" class="select !w-auto !py-1 !text-xs">
-            <option value="plain">纯文本配文</option>
-            <option value="markdown">Markdown 配文</option>
-            <option value="html">HTML 配文</option>
-          </select>
+          <div class="flex items-center gap-2">
+            <button
+              type="button"
+              class="text-xs text-[#1e56d9] hover:underline"
+              @click="showAltTexts = !showAltTexts"
+            >
+              {{ showAltTexts ? '隐藏多配文轮播' : `多配文轮播${parsedAltTexts.length ? ` (+${parsedAltTexts.length})` : ''}` }}
+            </button>
+            <select v-model="parseMode" class="select !w-auto !py-1 !text-xs">
+              <option value="plain">纯文本配文</option>
+              <option value="markdown">Markdown 配文</option>
+              <option value="html">HTML 配文</option>
+            </select>
+          </div>
         </div>
-        <textarea v-model="text" rows="3" class="textarea" placeholder="图片配文（选填，最多 1024 字符单位，支持 {词A|词B} 随机化）"></textarea>
+        <textarea v-model="text" rows="3" class="textarea" placeholder="图片配文（选填，最多 1024 字符单位，支持 {词A|词B} 与 {{group_title}} 变量）"></textarea>
+        <div v-if="showAltTexts" class="space-y-1">
+          <label class="block text-xs text-slate-500">
+            备用配文轮播池（用单独一行 <code>---</code> 分隔多套配文）
+          </label>
+          <textarea
+            v-model="altTextsRaw"
+            rows="3"
+            class="textarea text-xs"
+            placeholder="备用配文 A…&#10;---&#10;备用配文 B…"
+          ></textarea>
+        </div>
       </div>
 
       <div class="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line-subtle)] pt-3.5">
-        <label class="flex cursor-pointer items-center gap-2 text-xs text-slate-600">
-          <input type="checkbox" v-model="autoLeave" />
-          <span>发送明确失败 / 被禁言时自动退出群聊（跳过群主与频道，不因超时误退）</span>
-        </label>
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-slate-600">
+          <label class="flex cursor-pointer items-center gap-1.5">
+            <input type="checkbox" v-model="shuffleTargets" />
+            <span>每轮随机打乱发群顺序</span>
+          </label>
+          <label
+            class="flex cursor-pointer items-center gap-1.5"
+            title="开启后新一轮发送前自动删除本账号上一轮发在该群的旧消息，防止刷屏被踢"
+          >
+            <input type="checkbox" v-model="deletePrevious" />
+            <span>覆盖式群发（发新删旧）</span>
+          </label>
+          <label class="flex cursor-pointer items-center gap-1.5">
+            <input type="checkbox" v-model="autoLeave" />
+            <span>失败/禁言自动退群</span>
+          </label>
+          <label
+            class="flex items-center gap-1.5"
+            title="单账号每日群发总条数上限（跨任务持久化计数）；填 0 表示不限制"
+          >
+            <span>单号日上限</span>
+            <input
+              v-model.number="dailyLimitPerAccount"
+              type="number"
+              min="0"
+              max="10000"
+              class="input tabular-nums !w-20 !py-1 !text-xs"
+            />
+            <span class="text-slate-400">条（0=不限）</span>
+          </label>
+          <label
+            class="flex items-center gap-1.5"
+            title="单个群组慢速模式等待超过该秒数时先发其余群，本轮末尾自动复查补发；填 0 表示始终原地等待"
+          >
+            <span>慢速跳过</span>
+            <input
+              v-model.number="slowmodeSkipSecs"
+              type="number"
+              min="0"
+              max="86400"
+              class="input tabular-nums !w-20 !py-1 !text-xs"
+            />
+            <span class="text-slate-400">秒</span>
+          </label>
+        </div>
         <div class="flex flex-wrap items-center gap-2">
           <button class="btn" :disabled="targets.length === 0" @click="openScheduleModal">
             <CalendarClock class="h-3.5 w-3.5" />

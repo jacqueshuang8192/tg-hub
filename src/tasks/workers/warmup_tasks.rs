@@ -15,10 +15,9 @@ use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{extract_wait_error, safe_invocation_error};
+use crate::error::{extract_wait_error, is_auth_invalid_error, safe_invocation_error};
 use crate::models::TaskRecord;
 use crate::tasks::TaskManager;
-use crate::telegram::client::ManagedClient;
 use crate::telegram::history_ops::mark_dialog_read;
 use crate::telegram::limiter::{pick_interval, sleep_with_countdown};
 use crate::telegram::parser::render_spintax;
@@ -154,11 +153,12 @@ pub(super) async fn run_warmup(
         let label = acc.display_label();
         mgr.record_item(&task.id, &key, idx as i64, &label, "养号保活", "执行中", "正在连接账号");
 
-        mgr.evict_history_account(&acc.id).await;
-        let managed = match ManagedClient::connect_account(acc, &settings).await {
-            Ok(c) => c,
+        let lease = match mgr.acquire_account_session(acc, &settings).await {
+            Ok(l) => l,
             Err(e) => {
-                let msg = format!("连接失败: {e}");
+                let err_str = e.to_string();
+                mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
+                let msg = format!("连接/鉴权失败: {err_str}");
                 mgr.record_item(&task.id, &key, idx as i64, &label, "养号保活", "失败", &msg);
                 mgr.append_log(&acc.phone, "自动养号", "失败", &msg);
                 mgr.recount_task_from_items(task);
@@ -166,14 +166,7 @@ pub(super) async fn run_warmup(
                 continue;
             }
         };
-        if let Err(e) = managed.ensure_authorized().await {
-            let msg = format!("登录校验失败: {e}");
-            mgr.record_item(&task.id, &key, idx as i64, &label, "养号保活", "失败", &msg);
-            mgr.append_log(&acc.phone, "自动养号", "失败", &msg);
-            mgr.recount_task_from_items(task);
-            mgr.save_task_snapshot(task);
-            continue;
-        }
+        let client = lease.client().clone();
 
         let mut read_ok = 0usize;
         let mut react_ok = 0usize;
@@ -191,18 +184,23 @@ pub(super) async fn run_warmup(
             }
             let peer_opt = match tokio::time::timeout(
                 Duration::from_secs(15),
-                managed.client.resolve_username(uname),
+                client.resolve_username(uname),
             )
             .await
             {
                 Ok(Ok(Some(p))) => p.to_ref().await.ok().flatten(),
                 Ok(Err(e)) => {
-                    if let Some(wk) = extract_wait_error(&e) {
+                    let msg = safe_invocation_error(&e);
+                    if is_auth_invalid_error(&e) {
+                        lease.invalidate().await;
+                        mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
+                        hit_flood_wait = true;
+                    } else if let Some(wk) = extract_wait_error(&e) {
                         // 触发限流时同步写入跨任务限流器，避免同号并发任务继续撞限流
                         mgr.limiter.defer(&acc.id, uname, wk);
                         hit_flood_wait = true;
                     }
-                    notes.push(format!("@{uname}: {}", safe_invocation_error(&e)));
+                    notes.push(format!("@{uname}: {msg}"));
                     None
                 }
                 _ => None,
@@ -214,7 +212,7 @@ pub(super) async fn run_warmup(
 
             // 读取最新 5 条消息模拟浏览
             let mut recent_ids: Vec<i32> = Vec::new();
-            let mut iter = managed.client.iter_messages(peer_ref).limit(5);
+            let mut iter = client.iter_messages(peer_ref).limit(5);
             while let Ok(Ok(Some(m))) =
                 tokio::time::timeout(Duration::from_secs(12), iter.next()).await
             {
@@ -222,7 +220,7 @@ pub(super) async fn run_warmup(
             }
 
             if cfg.read_messages && !recent_ids.is_empty() {
-                if mark_dialog_read(&managed.client, peer_ref).await.is_ok() {
+                if mark_dialog_read(&client, peer_ref).await.is_ok() {
                     read_ok += 1;
                 }
             }
@@ -239,7 +237,7 @@ pub(super) async fn run_warmup(
                         tl::types::ReactionEmoji { emoticon: emoji },
                     )]),
                 };
-                match tokio::time::timeout(Duration::from_secs(12), managed.client.invoke(&req)).await {
+                match tokio::time::timeout(Duration::from_secs(12), client.invoke(&req)).await {
                     Ok(Ok(_)) => {
                         react_ok += 1;
                     }
@@ -280,7 +278,7 @@ pub(super) async fn run_warmup(
         // 可选向自身收藏夹发送一条 Spintax 日常备忘
         if cfg.save_note_to_self && !cancel.is_cancelled() && !hit_flood_wait {
             if let Ok(Ok(me)) =
-                tokio::time::timeout(Duration::from_secs(12), managed.client.get_me()).await
+                tokio::time::timeout(Duration::from_secs(12), client.get_me()).await
             {
                 if let Ok(Some(self_ref)) = me.to_ref().await {
                     let pool = if cfg.self_messages.is_empty() {
@@ -292,7 +290,7 @@ pub(super) async fn run_warmup(
                     let text = render_spintax(raw_text);
                     match tokio::time::timeout(
                         Duration::from_secs(15),
-                        managed.client.send_message(self_ref, InputMessage::new().text(text)),
+                        client.send_message(self_ref, InputMessage::new().text(text)),
                     )
                     .await
                     {

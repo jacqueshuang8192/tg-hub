@@ -19,10 +19,10 @@ use zip::write::SimpleFileOptions;
 use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AccountRecord, AccountStatRow, AppSettings, AutoReplyRule, DailyStatPoint, DeadGroupDiagnostic,
-    DedupEntry, JoinedGroupInfo, LogEntry, MessageTemplate, OpBreakdownRow, PanelUser,
-    ScheduledJob, StorageUsageStats, TagHealthRow, TargetPreset, TaskItemRecord, TaskKind,
-    TaskRecord,
+    AccountRecord, AccountStatRow, AppSettings, AutoReplyRule, DailyQuotaKind, DailyQuotaRow,
+    DailyStatPoint, DeadGroupDiagnostic, DedupEntry, JoinedGroupInfo, LeadPoolEntry, LogEntry,
+    MessageTemplate, OpBreakdownRow, PanelUser, ScheduledJob, StorageUsageStats, TagHealthRow,
+    TargetPreset, TaskItemRecord, TaskKind, TaskRecord,
 };
 
 pub use mysql_store::{normalize_mysql_dsn, test_mysql_dsn};
@@ -68,6 +68,10 @@ pub struct BackupRestoreReport {
     #[serde(default)]
     pub panel_users: usize,
     pub dedup_entries: usize,
+    #[serde(default)]
+    pub daily_quotas: usize,
+    #[serde(default)]
+    pub lead_pool: usize,
 }
 
 /// 仅供整库备份 ZIP 序列化使用的团队子账号快照结构（包含密码哈希与令牌版本，区别于对外 HTTP API 的脱敏 [`PanelUser`]）。
@@ -269,6 +273,38 @@ impl Storage {
         }
     }
 
+    // ---------- Account Daily Quotas ----------
+
+    /// 原子累加指定账号当日的持久化配额计数（私信 / 群发 / 加群），不受日志清空或裁剪影响。
+    pub fn increment_daily_quota(
+        &self,
+        account_id: &str,
+        day: &str,
+        kind: DailyQuotaKind,
+        delta: usize,
+    ) -> AppResult<usize> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.increment_daily_quota(account_id, day, kind, delta),
+            DbBackend::Mysql(m) => m.increment_daily_quota(account_id, day, kind, delta),
+        }
+    }
+
+    /// 读取指定日期（`YYYY-MM-DD`）全部账号的持久化配额计数映射（`account_id -> DailyQuotaRow`）。
+    pub fn get_daily_quotas_for_day(&self, day: &str) -> AppResult<HashMap<String, DailyQuotaRow>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.get_daily_quotas_for_day(day),
+            DbBackend::Mysql(m) => m.get_daily_quotas_for_day(day),
+        }
+    }
+
+    /// 清理早于 `cutoff_day`（`YYYY-MM-DD`）的历史配额行，保持配额表轻量。
+    pub fn prune_old_daily_quotas(&self, cutoff_day: &str) -> AppResult<usize> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.prune_old_daily_quotas(cutoff_day),
+            DbBackend::Mysql(m) => m.prune_old_daily_quotas(cutoff_day),
+        }
+    }
+
     pub fn mysql_db_bytes(&self) -> u64 {
         match &self.backend {
             DbBackend::Mysql(m) => m.db_size_bytes(),
@@ -335,6 +371,8 @@ impl Storage {
                 let task_items = mysql.list_all_task_items()?;
                 let dedup = mysql.dedup_list(None, 50_000)?;
                 let logs = mysql.read_logs(50_000)?;
+                let daily_quotas = mysql.list_all_daily_quotas().unwrap_or_default();
+                let lead_pool = mysql.list_leads(None, None, 50_000).unwrap_or_default();
 
                 let meta = serde_json::json!({
                     "engine": "mysql",
@@ -350,6 +388,8 @@ impl Storage {
                         "tasks": tasks.len(),
                         "task_items": task_items.len(),
                         "dedup_entries": dedup.len(),
+                        "daily_quotas": daily_quotas.len(),
+                        "lead_pool": lead_pool.len(),
                         "logs": logs.len(),
                     }
                 });
@@ -388,6 +428,8 @@ impl Storage {
                     write_json(&mut zw, opts, "tasks.json", &tasks)?;
                     write_json(&mut zw, opts, "task_items.json", &task_items)?;
                     write_json(&mut zw, opts, "dedup.json", &dedup)?;
+                    write_json(&mut zw, opts, "daily_quotas.json", &daily_quotas)?;
+                    write_json(&mut zw, opts, "lead_pool.json", &lead_pool)?;
 
                     let mut logs_jsonl = String::new();
                     for l in logs.iter().rev() {
@@ -955,6 +997,20 @@ impl Storage {
                     }
                 }
             }
+            if let Some(bytes) = read_entry(&mut archive, "daily_quotas.json")? {
+                if let Ok(list) = serde_json::from_slice::<Vec<DailyQuotaRow>>(&bytes) {
+                    for q in &list {
+                        if self.upsert_daily_quota_row(q).is_ok() {
+                            report.daily_quotas += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "lead_pool.json")? {
+                if let Ok(list) = serde_json::from_slice::<Vec<LeadPoolEntry>>(&bytes) {
+                    report.lead_pool += self.upsert_leads(&list).unwrap_or(0);
+                }
+            }
             return Ok(report);
         }
 
@@ -1026,6 +1082,14 @@ impl Storage {
                 report.panel_users += 1;
             }
         }
+        for q in &snap.daily_quotas {
+            if self.upsert_daily_quota_row(q).is_ok() {
+                report.daily_quotas += 1;
+            }
+        }
+        if !snap.lead_pool.is_empty() {
+            report.lead_pool += self.upsert_leads(&snap.lead_pool).unwrap_or(0);
+        }
         Ok(report)
     }
 
@@ -1093,6 +1157,99 @@ impl Storage {
         match &self.backend {
             DbBackend::Sqlite(s) => s.delete_auto_reply_rule(id),
             DbBackend::Mysql(m) => m.delete_auto_reply_rule(id),
+        }
+    }
+
+    // ---------- Persistent Auto-Reply Cooldowns ----------
+
+    pub fn get_auto_reply_cooldown(
+        &self,
+        account_id: &str,
+        user_id: i64,
+        rule_id: &str,
+    ) -> AppResult<Option<i64>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.get_auto_reply_cooldown(account_id, user_id, rule_id),
+            DbBackend::Mysql(m) => m.get_auto_reply_cooldown(account_id, user_id, rule_id),
+        }
+    }
+
+    pub fn set_auto_reply_cooldown(
+        &self,
+        account_id: &str,
+        user_id: i64,
+        rule_id: &str,
+        ts: i64,
+    ) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.set_auto_reply_cooldown(account_id, user_id, rule_id, ts),
+            DbBackend::Mysql(m) => m.set_auto_reply_cooldown(account_id, user_id, rule_id, ts),
+        }
+    }
+
+    pub fn prune_old_auto_reply_cooldowns(&self, cutoff_ts: i64) -> AppResult<usize> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.prune_old_auto_reply_cooldowns(cutoff_ts),
+            DbBackend::Mysql(m) => m.prune_old_auto_reply_cooldowns(cutoff_ts),
+        }
+    }
+
+    // ---------- Daily Quota Backup Helpers ----------
+
+    #[allow(dead_code)]
+    pub fn list_all_daily_quotas(&self) -> AppResult<Vec<DailyQuotaRow>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.list_all_daily_quotas(),
+            DbBackend::Mysql(m) => m.list_all_daily_quotas(),
+        }
+    }
+
+    pub fn upsert_daily_quota_row(&self, row: &DailyQuotaRow) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.upsert_daily_quota_row(row),
+            DbBackend::Mysql(m) => m.upsert_daily_quota_row(row),
+        }
+    }
+
+    // ---------- Persistent Lead Pool ----------
+
+    pub fn upsert_leads(&self, entries: &[LeadPoolEntry]) -> AppResult<usize> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.upsert_leads(entries),
+            DbBackend::Mysql(m) => m.upsert_leads(entries),
+        }
+    }
+
+    pub fn list_leads(
+        &self,
+        tag: Option<&str>,
+        q: Option<&str>,
+        limit: usize,
+    ) -> AppResult<Vec<LeadPoolEntry>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.list_leads(tag, q, limit),
+            DbBackend::Mysql(m) => m.list_leads(tag, q, limit),
+        }
+    }
+
+    pub fn count_leads(&self) -> AppResult<usize> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.count_leads(),
+            DbBackend::Mysql(m) => m.count_leads(),
+        }
+    }
+
+    pub fn delete_leads(&self, user_ids: &[i64]) -> AppResult<usize> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.delete_leads(user_ids),
+            DbBackend::Mysql(m) => m.delete_leads(user_ids),
+        }
+    }
+
+    pub fn clear_leads(&self) -> AppResult<usize> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.clear_leads(),
+            DbBackend::Mysql(m) => m.clear_leads(),
         }
     }
 
@@ -1354,6 +1511,26 @@ impl Storage {
 
             if day == today_str && is_ok && cat == "私信触达" && !entry.phone.trim().is_empty() {
                 *today_direct.entry(entry.phone.clone()).or_insert(0) += 1;
+            }
+        }
+
+        // 叠加独立持久化配额表计数（取较大值），确保清空或裁剪操作日志后首页今日私信配额依然准确
+        if let Ok(quotas) = self.get_daily_quotas_for_day(&today_str) {
+            let id_to_phone: HashMap<&str, &str> = accounts
+                .iter()
+                .map(|a| (a.id.as_str(), a.phone.as_str()))
+                .collect();
+            for (aid, row) in quotas {
+                if row.direct_sent > 0 {
+                    if let Some(&phone) = id_to_phone.get(aid.as_str()) {
+                        if !phone.trim().is_empty() {
+                            let entry = today_direct.entry(phone.to_string()).or_insert(0);
+                            if row.direct_sent > *entry {
+                                *entry = row.direct_sent;
+                            }
+                        }
+                    }
+                }
             }
         }
 

@@ -70,6 +70,15 @@ pub struct JoinGroupsTaskConfig {
     pub group_interval_max: Option<u64>,
     #[serde(default = "default_interval_3")]
     pub account_interval: u64,
+    /// 多账号加群并发数（1..=5，默认 1 串行执行）
+    #[serde(default = "default_concurrency_1")]
+    pub concurrency: usize,
+    /// 单号每日加群上限（0 表示不限制，写入持久化 `account_daily_quotas`）
+    #[serde(default)]
+    pub daily_limit_per_account: usize,
+    /// 每号独立随机打乱加群目标顺序，降低多号排队同序入群的风控特征
+    #[serde(default)]
+    pub shuffle_targets: bool,
 }
 
 /// 批量退群任务配置。
@@ -115,6 +124,21 @@ pub struct BroadcastTaskConfig {
     /// 可选活跃发送窗口结束时间（本地 `HH:MM`，例如 `"22:30"`）
     #[serde(default)]
     pub active_end: Option<String>,
+    /// 单群 `SLOWMODE_WAIT` 超过该秒数时自动延后/跳过，避免单个慢速群阻塞该账号其余目标（默认 60 秒；`0` 表示始终原地等待）
+    #[serde(default = "default_slowmode_skip_secs")]
+    pub slowmode_skip_secs: u64,
+    /// 每轮随机打乱目标群顺序，降低机械固定轨迹风控
+    #[serde(default)]
+    pub shuffle_targets: bool,
+    /// 多文案轮播候选池（与 `content.text` 合并轮询/随机发送，均支持 Spintax 与 `{{group_title}}`）
+    #[serde(default)]
+    pub alt_texts: Vec<String>,
+    /// 覆盖式群发（发新删旧）：多轮发送成功后自动撤回本任务上一轮发出的消息，保持群内清爽减少举报
+    #[serde(default)]
+    pub delete_previous: bool,
+    /// 单号每日群发上限（0 表示不限制，依托持久化 `account_daily_quotas` 跨任务统计）
+    #[serde(default)]
+    pub daily_limit_per_account: usize,
 }
 
 /// 批量单发 / 发言者监控私发 / 关键词触发私发任务配置。
@@ -142,6 +166,22 @@ pub struct DirectTaskConfig {
     #[serde(default)]
     pub interval_max: Option<u64>,
     pub watch_options: Option<WatchOptions>,
+    /// 是否接入全局防重账本与黑名单（默认 `true`，覆盖批量单发/监控/关键词/名单全模式）
+    #[serde(default = "default_true_worker_cfg")]
+    pub use_dedup_ledger: bool,
+    /// 可选私信活跃发送时段开始时间（本地 `HH:MM`，例如 `"09:00"`）
+    #[serde(default)]
+    pub active_start: Option<String>,
+    /// 可选私信活跃发送时段结束时间（本地 `HH:MM`，例如 `"22:30"`）
+    #[serde(default)]
+    pub active_end: Option<String>,
+}
+
+fn default_slowmode_skip_secs() -> u64 {
+    60
+}
+fn default_true_worker_cfg() -> bool {
+    true
 }
 
 fn default_concurrency_1() -> usize {

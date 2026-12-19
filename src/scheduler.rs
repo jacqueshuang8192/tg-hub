@@ -6,15 +6,16 @@
 //! 3. 主动回收闲置超过 180 秒的聊天连接池会话，降低 `AUTH_KEY_DUPLICATED` 风险；
 //! 4. 清理过期的交互式手机号登录临时会话，防止内存与连接泄漏。
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use chrono::{Local, NaiveDateTime, NaiveTime, Timelike};
+use chrono::{Duration as ChronoDuration, Local, NaiveDateTime, NaiveTime, Timelike};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::config::AppConfig;
-use crate::models::{ScheduledJob, TaskKind};
+use crate::models::{AccountRecord, ScheduledJob, TaskKind};
 use crate::storage::{Storage, clean_cache_dirs_with_protected, now_str};
 use crate::tasks::TaskManager;
 use crate::tasks::workers::{AccountIdsTaskConfig, BroadcastTaskConfig, WarmupTaskConfig};
@@ -67,6 +68,39 @@ pub fn seconds_until_window_start(active_start: &str, now_time: NaiveTime) -> u6
     (diff as u64).max(5)
 }
 
+/// 解析账号记录中的解限时间字符串（`YYYY-MM-DD HH:MM` 或 `YYYY-MM-DD`）。
+pub fn parse_restriction_until(raw: &str) -> Option<NaiveDateTime> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M")
+        .or_else(|_| NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S"))
+        .or_else(|_| {
+            chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+                .map(|d| d.and_hms_opt(0, 0, 0).unwrap())
+        })
+        .ok()
+}
+
+/// 筛选临时双向受限已到达或超过预计解限时间的账号 ID（排除已登录失效或永久受限账号）。
+pub fn find_expired_restricted_accounts(
+    accounts: &[AccountRecord],
+    now_dt: NaiveDateTime,
+) -> Vec<String> {
+    accounts
+        .iter()
+        .filter(|a| {
+            a.status != "登录失效"
+                && a.restriction_status == "双向受限"
+                && parse_restriction_until(&a.restriction_until)
+                    .map(|until| now_dt >= until)
+                    .unwrap_or(false)
+        })
+        .map(|a| a.id.clone())
+        .collect()
+}
+
 /// 启动后台常驻调度器协程，每 20 秒巡检一次：
 /// 1. 触发到期的一次性或每日循环计划任务（群发 / 登录检测 / 双向检测）；
 /// 2. 主动回收闲置超过 180 秒的聊天连接池会话与过期手机号登录态；
@@ -82,6 +116,9 @@ pub fn spawn_scheduler(
     tokio::spawn(async move {
         // 用 Option<Instant> 替代 `Instant::now() - 3600s`，防止刚开机不满 1 小时的主机/容器发生单调时钟下溢 Panic
         let mut last_cache_clean: Option<Instant> = None;
+        let mut last_expiry_check: Option<Instant> = None;
+        // 避免到期复检若因网络抖动或 @SpamBot 延迟释放而反复刷屏：每个账号 2 小时内仅自动复检一次
+        let mut expiry_recheck_cooldown: HashMap<String, Instant> = HashMap::new();
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => {
@@ -112,6 +149,53 @@ pub fn spawn_scheduler(
                     }
                     if is_job_due(&job, now_dt, &today_str, &now_hm) {
                         let _ = execute_scheduled_job(&job, &storage, &tasks, false);
+                    }
+                }
+            }
+
+            // 2.5 每 5 分钟巡检临时双向受限已到期的账号，自动拉起 @SpamBot 复检恢复健康态
+            if last_expiry_check
+                .map(|t| t.elapsed() >= Duration::from_secs(300))
+                .unwrap_or(true)
+            {
+                last_expiry_check = Some(Instant::now());
+                let now_inst = Instant::now();
+                expiry_recheck_cooldown
+                    .retain(|_, ts| now_inst.duration_since(*ts) < Duration::from_secs(7200));
+                if let Ok(accounts) = storage.list_accounts() {
+                    let now_dt = Local::now().naive_local();
+                    let due_ids: Vec<String> = find_expired_restricted_accounts(&accounts, now_dt)
+                        .into_iter()
+                        .filter(|id| !expiry_recheck_cooldown.contains_key(id))
+                        .collect();
+                    if !due_ids.is_empty() {
+                        // 若当前已有双向体检任务在运行则等下一周期，避免重入撞号
+                        let has_running_check = tasks.running_ids().into_iter().any(|rid| {
+                            storage
+                                .get_task(&rid)
+                                .ok()
+                                .flatten()
+                                .map(|t| t.kind == TaskKind::RestrictionCheck)
+                                .unwrap_or(false)
+                        });
+                        if !has_running_check {
+                            for id in &due_ids {
+                                expiry_recheck_cooldown.insert(id.clone(), now_inst);
+                            }
+                            let total = due_ids.len();
+                            let cfg = AccountIdsTaskConfig {
+                                account_ids: due_ids,
+                                interval: 5,
+                            };
+                            if let Ok(t) = tasks.start_task(
+                                format!("[自动复检] 临时限制到期核验 ({total} 号)"),
+                                TaskKind::RestrictionCheck,
+                                serde_json::to_value(cfg).unwrap_or_default(),
+                                total,
+                            ) {
+                                info!("auto-triggered restriction expiry recheck task {} for {} account(s)", t.id, total);
+                            }
+                        }
                     }
                 }
             }
@@ -149,6 +233,20 @@ pub fn spawn_scheduler(
                     if let Ok(pruned) = st_bg.prune_old_logs(50_000) {
                         if pruned > 0 {
                             info!("定时日志保留策略裁剪了 {} 条最早的历史日志", pruned);
+                        }
+                    }
+                    let quota_cutoff = (Local::now().date_naive() - ChronoDuration::days(90))
+                        .format("%Y-%m-%d")
+                        .to_string();
+                    if let Ok(q_pruned) = st_bg.prune_old_daily_quotas(&quota_cutoff) {
+                        if q_pruned > 0 {
+                            info!("定时配额表清理了 {} 条超过 90 天的历史配额记录", q_pruned);
+                        }
+                    }
+                    let cd_cutoff = chrono::Utc::now().timestamp() - 30 * 86_400;
+                    if let Ok(cd_pruned) = st_bg.prune_old_auto_reply_cooldowns(cd_cutoff) {
+                        if cd_pruned > 0 {
+                            info!("定时清理了 {} 条超过 30 天的自动回复冷却记录", cd_pruned);
                         }
                     }
                 })
@@ -307,16 +405,23 @@ pub(crate) fn execute_scheduled_job(
         }
         "warmup" => match serde_json::from_value::<WarmupTaskConfig>(job.payload.clone()) {
             Ok(mut cfg) => {
+                let all_accounts = storage.list_accounts().unwrap_or_default();
+                let invalid_ids: std::collections::HashSet<String> = all_accounts
+                    .iter()
+                    .filter(|a| a.status == "登录失效")
+                    .map(|a| a.id.clone())
+                    .collect();
                 if cfg.account_ids.is_empty() {
-                    cfg.account_ids = storage
-                        .list_accounts()
-                        .unwrap_or_default()
+                    cfg.account_ids = all_accounts
                         .into_iter()
+                        .filter(|a| a.status != "登录失效")
                         .map(|a| a.id)
                         .collect();
+                } else {
+                    cfg.account_ids.retain(|id| !invalid_ids.contains(id));
                 }
                 if cfg.account_ids.is_empty() {
-                    Err(crate::error::AppError::bad_request("当前无可养号账号"))
+                    Err(crate::error::AppError::bad_request("当前无可养号的健康账号（已自动跳过登录失效账号）"))
                 } else {
                     let total = cfg.account_ids.len();
                     let name = format!("[定时] {}", job.name);

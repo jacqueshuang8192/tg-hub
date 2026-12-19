@@ -19,13 +19,15 @@ use rand::Rng;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{
-    AppError, AppResult, is_definitive_send_error, is_uncertain_network_error,
-    safe_invocation_error,
+    AppError, AppResult, is_account_frozen_error, is_auth_invalid_error, is_definitive_send_error,
+    is_peer_flood_error, is_uncertain_network_error, safe_invocation_error,
 };
 use crate::models::{BroadcastContent, JoinedGroupInfo};
 use crate::telegram::group_ops::leave_one_group;
-use crate::telegram::limiter::{BroadcastLimiter, WaitOutcome, request_with_wait};
-use crate::telegram::parser::{MessageSource, parse_message_link, render_spintax};
+use crate::telegram::limiter::{BroadcastLimiter, PolicyWaitOutcome, request_with_wait_policy};
+use crate::telegram::parser::{
+    MessageSource, TemplateContext, parse_message_link, render_message_template,
+};
 
 #[derive(Debug, Clone)]
 pub struct ResolvedForward {
@@ -42,25 +44,52 @@ pub fn build_formatted_message(text: &str, parse_mode: &str) -> InputMessage {
     }
 }
 
-/// Forward a single message, optionally dropping the original channel/sender attribution (`drop_author`).
+/// 从 Telegram `Updates` 响应中提取新发出消息的 `msg_id`（用于发新删旧覆盖模式）。
+fn extract_sent_msg_id_from_updates(updates: &tl::enums::Updates) -> Option<i32> {
+    let inspect_update = |u: &tl::enums::Update| -> Option<i32> {
+        match u {
+            tl::enums::Update::MessageId(m) => Some(m.id),
+            tl::enums::Update::NewMessage(m) => match &m.message {
+                tl::enums::Message::Message(msg) => Some(msg.id),
+                _ => None,
+            },
+            tl::enums::Update::NewChannelMessage(m) => match &m.message {
+                tl::enums::Message::Message(msg) => Some(msg.id),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    match updates {
+        tl::enums::Updates::UpdateShortSentMessage(s) => Some(s.id),
+        tl::enums::Updates::Updates(u) => u.updates.iter().find_map(inspect_update),
+        tl::enums::Updates::Combined(u) => u.updates.iter().find_map(inspect_update),
+        _ => None,
+    }
+}
+
+/// Forward a single message, optionally dropping original attribution (`drop_author`)
+/// and/or posting into a specific forum topic (`top_msg_id`), returning the newly sent `msg_id` if known.
 pub async fn forward_message_with_options(
     client: &Client,
     target_peer: PeerRef,
     src: &ResolvedForward,
     drop_author: bool,
-) -> Result<(), InvocationError> {
-    if !drop_author {
-        return client
+    top_msg_id: Option<i32>,
+) -> Result<Option<i32>, InvocationError> {
+    if !drop_author && top_msg_id.is_none() {
+        let msgs = client
             .forward_messages(target_peer, &[src.msg_id], src.source_peer)
-            .await
-            .map(|_| ());
+            .await?;
+        let sent_id = msgs.into_iter().flatten().next().map(|m| m.id());
+        return Ok(sent_id);
     }
     let rand_id: i64 = rand::rng().random();
     let req = tl::functions::messages::ForwardMessages {
         silent: false,
         background: false,
         with_my_score: false,
-        drop_author: true,
+        drop_author,
         drop_media_captions: false,
         noforwards: false,
         allow_paid_floodskip: false,
@@ -69,7 +98,7 @@ pub async fn forward_message_with_options(
         id: vec![src.msg_id],
         random_id: vec![rand_id],
         to_peer: target_peer.into(),
-        top_msg_id: None,
+        top_msg_id,
         reply_to: None,
         schedule_date: None,
         schedule_repeat_period: None,
@@ -80,7 +109,8 @@ pub async fn forward_message_with_options(
         allow_paid_stars: None,
         suggested_post: None,
     };
-    client.invoke(&req).await.map(|_| ())
+    let updates = client.invoke(&req).await?;
+    Ok(extract_sent_msg_id_from_updates(&updates))
 }
 
 /// Pre-load all configured photo files (supports single `image_path` or multi-image `image_paths` pool),
@@ -196,8 +226,15 @@ pub async fn resolve_forward_source(
 }
 
 pub enum SendOutcome {
-    Sent(String),
+    Sent {
+        note: String,
+        msg_id: Option<i32>,
+    },
     Stopped,
+    /// 该群触发长时慢速模式（超过内联等待阈值），本条延后/跳过以防阻塞该账号其余目标群
+    SlowModeDeferred {
+        wait_secs: u64,
+    },
     DefinitiveFailure {
         note: String,
         auto_left: bool,
@@ -208,6 +245,8 @@ pub enum SendOutcome {
 
 /// Send a photo message, reusing an account-scoped cached `Media` via `copy_media` when available
 /// to avoid re-uploading identical bytes on every target (falls back to fresh upload if file_reference expired).
+/// Supports optional `reply_to_id` (message quote or forum topic `top_msg_id`) and returns `(sent_msg_id, media)`.
+#[allow(clippy::too_many_arguments)]
 pub async fn send_photo_with_cache(
     client: &Client,
     target_peer: PeerRef,
@@ -216,11 +255,15 @@ pub async fn send_photo_with_cache(
     fname: &str,
     bytes: &[u8],
     cached: Option<&Media>,
-) -> Result<Option<Media>, InvocationError> {
+    reply_to_id: Option<i32>,
+) -> Result<(i32, Option<Media>), InvocationError> {
     if let Some(media) = cached {
-        let msg_req = build_formatted_message(rendered_text, parse_mode).copy_media(media);
+        let mut msg_req = build_formatted_message(rendered_text, parse_mode).copy_media(media);
+        if reply_to_id.is_some() {
+            msg_req = msg_req.reply_to(reply_to_id);
+        }
         match client.send_message(target_peer, msg_req).await {
-            Ok(sent) => return Ok(sent.media().or_else(|| Some(media.clone()))),
+            Ok(sent) => return Ok((sent.id(), sent.media().or_else(|| Some(media.clone())))),
             Err(InvocationError::Rpc(ref rpc))
                 if rpc.name.contains("FILE_REFERENCE")
                     || rpc.name == "MEDIA_EMPTY"
@@ -236,29 +279,32 @@ pub async fn send_photo_with_cache(
         .upload_stream(&mut cursor, bytes.len(), fname.to_string())
         .await
         .map_err(InvocationError::Io)?;
-    let sent = client
-        .send_message(
-            target_peer,
-            build_formatted_message(rendered_text, parse_mode).photo(uploaded),
-        )
-        .await?;
-    Ok(sent.media())
+    let mut msg_req = build_formatted_message(rendered_text, parse_mode).photo(uploaded);
+    if reply_to_id.is_some() {
+        msg_req = msg_req.reply_to(reply_to_id);
+    }
+    let sent = client.send_message(target_peer, msg_req).await?;
+    Ok((sent.id(), sent.media()))
 }
 
 /// Send one broadcast message to `target_peer`, honoring server waits, rich text formatting,
-/// multi-image pool rotation with `copy_media` reuse, drop-author forwarding, and optional auto-leaving.
+/// multi-text & multi-image pool rotation with `copy_media` reuse, forum topics (`topic_id`),
+/// drop-author forwarding, and optional auto-leaving.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_broadcast_item<R>(
     client: &Client,
     account_id: &str,
     info: &JoinedGroupInfo,
     target_peer: PeerRef,
+    topic_id: Option<i32>,
     content: &BroadcastContent,
+    text_override: Option<&str>,
     preloaded_images: &[(String, Vec<u8>)],
     image_seq: usize,
     photo_cache: &mut HashMap<usize, Media>,
     forward_src: Option<&ResolvedForward>,
     auto_leave: bool,
+    max_inline_slowmode_secs: Option<u64>,
     limiter: &BroadcastLimiter,
     cancel: &CancellationToken,
     mut report_wait: R,
@@ -273,7 +319,10 @@ where
         };
     }
 
-    let tkey = info.id.to_string();
+    let tkey = match topic_id {
+        Some(tid) => format!("{}:{tid}", info.id),
+        None => info.id.to_string(),
+    };
 
     let chosen_photo: Option<(usize, &str, &[u8])> = if content.kind == "photo" {
         if preloaded_images.is_empty() {
@@ -290,26 +339,39 @@ where
         .as_ref()
         .and_then(|(idx, _, _)| photo_cache.get(idx).cloned());
 
+    let raw_text = text_override.unwrap_or(&content.text);
+    let tpl_ctx = TemplateContext {
+        group_title: &info.title,
+        ..Default::default()
+    };
     let rendered_text = if content.kind == "text" || content.kind == "photo" {
-        render_spintax(&content.text)
+        render_message_template(raw_text, &tpl_ctx)
     } else {
         String::new()
     };
     let parse_mode = content.parse_mode.as_str();
     let drop_author = content.drop_author;
 
-    let send_res = request_with_wait(
+    let send_res = request_with_wait_policy(
         limiter,
         account_id,
         &tkey,
+        None,
+        max_inline_slowmode_secs,
         cancel,
         &mut report_wait,
         || async {
             match content.kind.as_str() {
-                "text" => client
-                    .send_message(target_peer, build_formatted_message(&rendered_text, parse_mode))
-                    .await
-                    .map(|_| None),
+                "text" => {
+                    let mut msg_req = build_formatted_message(&rendered_text, parse_mode);
+                    if topic_id.is_some() {
+                        msg_req = msg_req.reply_to(topic_id);
+                    }
+                    client
+                        .send_message(target_peer, msg_req)
+                        .await
+                        .map(|m| (Some(m.id()), None))
+                }
                 "photo" => {
                     let (_, fname, bytes) = chosen_photo.unwrap_or((0, "announcement.jpg", &[]));
                     send_photo_with_cache(
@@ -320,17 +382,19 @@ where
                         fname,
                         bytes,
                         cached_media.as_ref(),
+                        topic_id,
                     )
                     .await
+                    .map(|(mid, med)| (Some(mid), med))
                 }
                 "forward" => {
                     // 安全判空，避免异常配置下 unwrap/expect 引发工作线程 panic
                     let Some(src) = forward_src else {
                         return Err(InvocationError::Dropped("转发源消息尚未解析"));
                     };
-                    forward_message_with_options(client, target_peer, src, drop_author)
+                    forward_message_with_options(client, target_peer, src, drop_author, topic_id)
                         .await
-                        .map(|_| None)
+                        .map(|mid| (mid, None))
                 }
                 _ => Err(InvocationError::Dropped("unsupported content mode")),
             }
@@ -339,24 +403,29 @@ where
     .await;
 
     match send_res {
-        Ok(maybe_media) => {
+        Ok((sent_msg_id, maybe_media)) => {
             if let (Some((idx, _, _)), Some(m)) = (chosen_photo, maybe_media) {
                 photo_cache.insert(idx, m);
             }
-            SendOutcome::Sent("Telegram 已确认发送".into())
+            SendOutcome::Sent {
+                note: "Telegram 已确认发送".into(),
+                msg_id: sent_msg_id,
+            }
         }
-        Err(WaitOutcome::Stopped) => SendOutcome::Stopped,
-        Err(WaitOutcome::Error(e)) => {
+        Err(PolicyWaitOutcome::Stopped) | Err(PolicyWaitOutcome::FloodDeferred(_)) => {
+            SendOutcome::Stopped
+        }
+        Err(PolicyWaitOutcome::SlowModeDeferred(secs)) => {
+            SendOutcome::SlowModeDeferred { wait_secs: secs }
+        }
+        Err(PolicyWaitOutcome::Error(e)) => {
             let base = safe_invocation_error(&e);
             if is_uncertain_network_error(&e) {
                 return SendOutcome::UncertainStop(format!(
                     "{base}；结果未知，可能已发送。为避免重复发送，该账号本任务已停止；请在 Telegram 核实后再操作。"
                 ));
             }
-            if crate::error::is_auth_invalid_error(&e) {
-                return SendOutcome::FatalStop(base);
-            }
-            if matches!(&e, InvocationError::Rpc(rpc) if rpc.name == "PEER_FLOOD") {
+            if is_auth_invalid_error(&e) || is_peer_flood_error(&e) || is_account_frozen_error(&e) {
                 return SendOutcome::FatalStop(base);
             }
             if is_definitive_send_error(&e) {

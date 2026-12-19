@@ -82,6 +82,20 @@ pub struct CreateBroadcastReq {
     pub concurrency: Option<usize>,
     pub active_start: Option<String>,
     pub active_end: Option<String>,
+    /// 单群慢速模式超过该秒数时先跳过/延后不阻塞整号（默认 60 秒；0 表示原地死等）
+    pub slowmode_skip_secs: Option<u64>,
+    /// 每轮随机打乱目标顺序
+    #[serde(default)]
+    pub shuffle_targets: bool,
+    /// 可选多文案轮播候选池
+    #[serde(default)]
+    pub alt_texts: Vec<String>,
+    /// 覆盖式群发（发新删旧）
+    #[serde(default)]
+    pub delete_previous: bool,
+    /// 单号每日群发上限（0 表示不限制）
+    #[serde(default)]
+    pub daily_limit_per_account: usize,
 }
 
 pub async fn create_task(
@@ -136,13 +150,40 @@ pub async fn create_task(
         }
     }
 
+    let slowmode_skip_secs = req.slowmode_skip_secs.unwrap_or(60).min(86_400);
+    let max_units = if req.content.kind == "photo" { 1024 } else { 4096 };
+    let alt_texts: Vec<String> = req
+        .alt_texts
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(20)
+        .collect();
+    for (idx, txt) in alt_texts.iter().enumerate() {
+        if txt.encode_utf16().count() > max_units {
+            return Err(AppError::bad_request(format!(
+                "第 {} 条轮播候选文案超过 {max_units} 字符单位上限。",
+                idx + 1
+            )));
+        }
+    }
+    let targets: Vec<BroadcastTarget> = req
+        .targets
+        .into_iter()
+        .map(|mut t| {
+            if t.topic_id.is_some_and(|v| v <= 0) {
+                t.topic_id = None;
+            }
+            t
+        })
+        .collect();
     let total = if rounds == 0 {
-        req.targets.len()
+        targets.len()
     } else {
-        req.targets.len().saturating_mul(rounds as usize)
+        targets.len().saturating_mul(rounds as usize)
     };
     let cfg = BroadcastTaskConfig {
-        targets: req.targets,
+        targets,
         content: req.content,
         interval,
         interval_max,
@@ -152,6 +193,11 @@ pub async fn create_task(
         concurrency,
         active_start,
         active_end,
+        slowmode_skip_secs,
+        shuffle_targets: req.shuffle_targets,
+        alt_texts,
+        delete_previous: req.delete_previous,
+        daily_limit_per_account: req.daily_limit_per_account.min(100_000),
     };
     let name = req
         .name

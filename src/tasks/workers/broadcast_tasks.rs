@@ -5,30 +5,72 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use chrono::{Local, Utc};
+use rand::Rng;
+use rand::seq::SliceRandom;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-use crate::models::{BroadcastTarget, TaskRecord};
+use crate::models::{BroadcastTarget, DailyQuotaKind, TaskRecord};
 use crate::scheduler::{is_within_active_window, seconds_until_window_start};
 use crate::tasks::TaskManager;
 use crate::telegram::broadcast_ops::{
     ResolvedForward, SendOutcome, preload_content_images, resolve_forward_source,
     send_broadcast_item,
 };
-use crate::telegram::client::ManagedClient;
 use crate::telegram::group_ops::load_dialog_map;
-use crate::telegram::limiter::{pick_interval, sleep_with_countdown};
+use crate::telegram::history_ops::AccountSessionLease;
+use crate::telegram::limiter::{pick_interval, seconds_until_next_midnight, sleep_with_countdown};
 
 use super::{BroadcastTaskConfig, load_account_map};
 
 // ---------- 8. Bulk Broadcast (Multi-round / Quiet Hours / Per-Account Isolation & Concurrency) ----------
 
-/// 单个账号在群发任务期间持有的长连接、对话缓存、转发源及图片媒体复用缓存。
+/// 单个账号在群发任务期间持有的共享长连接租约、对话缓存、转发源及图片媒体复用缓存。
 struct AccountBroadcastSession {
-    managed: ManagedClient,
+    lease: AccountSessionLease,
     dialogs: HashMap<i64, (crate::models::JoinedGroupInfo, grammers_session::types::PeerRef)>,
     forward: Option<ResolvedForward>,
     photo_cache: HashMap<usize, grammers_client::media::Media>,
+}
+
+/// 生成群发目标的展示标题（包含轮次与可选论坛子话题编号）。
+fn format_broadcast_target_display(round: u32, target: &BroadcastTarget) -> String {
+    match target.topic_id {
+        Some(tid) if tid > 0 => format!("第{round}轮 · {} [话题 #{tid}]", target.group_title),
+        _ => format!("第{round}轮 · {}", target.group_title),
+    }
+}
+
+/// 组装多文案轮播候选池（合并主正文与附加文案，去空保序）。
+fn build_broadcast_text_pool(cfg: &BroadcastTaskConfig) -> Vec<String> {
+    let mut pool = Vec::new();
+    if !cfg.content.text.trim().is_empty() {
+        pool.push(cfg.content.text.clone());
+    }
+    for alt in &cfg.alt_texts {
+        if !alt.trim().is_empty() {
+            pool.push(alt.clone());
+        }
+    }
+    pool
+}
+
+/// 根据当前轮次与序号选择发送文案（单文案直接返回 `None` 沿用主正文）。
+fn pick_broadcast_text_override<'a>(
+    pool: &'a [String],
+    round: u32,
+    pos: usize,
+    shuffle: bool,
+) -> Option<&'a str> {
+    if pool.len() <= 1 {
+        return None;
+    }
+    let idx = if shuffle {
+        rand::rng().random_range(0..pool.len())
+    } else {
+        (round.saturating_sub(1) as usize + pos) % pool.len()
+    };
+    pool.get(idx).map(String::as_str)
 }
 
 /// 若配置了活跃发送时段，则在静默时段内挂起等待，并每秒推送剩余休眠提示。
@@ -110,12 +152,16 @@ pub(super) async fn run_broadcast(
     let concurrency = cfg.concurrency.clamp(1, 5).min(total_accounts.max(1));
 
     let task_lock = Arc::new(StdMutex::new(task.clone()));
-    let excluded_targets: Arc<StdMutex<HashSet<(String, i64)>>> =
+    let excluded_targets: Arc<StdMutex<HashSet<(String, i64, Option<i32>)>>> =
         Arc::new(StdMutex::new(HashSet::new()));
     let dead_accounts: Arc<StdMutex<HashMap<String, String>>> =
         Arc::new(StdMutex::new(HashMap::new()));
+    // 覆盖式群发（发新删旧）：记录 `(account_id, group_id, topic_id) -> 上一轮已发消息 ID`
+    let last_sent_msg_ids: Arc<StdMutex<HashMap<(String, i64, Option<i32>), i32>>> =
+        Arc::new(StdMutex::new(HashMap::new()));
     let sessions: Arc<AsyncMutex<HashMap<String, Arc<AsyncMutex<AccountBroadcastSession>>>>> =
         Arc::new(AsyncMutex::new(HashMap::new()));
+    let text_pool = Arc::new(build_broadcast_text_pool(&cfg));
     let cfg_arc = Arc::new(cfg.clone());
     let skip_arc = Arc::new(skip_keys.clone());
 
@@ -154,6 +200,8 @@ pub(super) async fn run_broadcast(
 
         let sem = Arc::new(Semaphore::new(concurrency));
         let mut handles = Vec::with_capacity(account_groups.len());
+        let round_capped_accounts: Arc<StdMutex<HashSet<String>>> =
+            Arc::new(StdMutex::new(HashSet::new()));
 
         for (aid, acc_targets) in &account_groups {
             let aid = aid.clone();
@@ -163,7 +211,10 @@ pub(super) async fn run_broadcast(
             let task_lock = Arc::clone(&task_lock);
             let excluded_targets = Arc::clone(&excluded_targets);
             let dead_accounts = Arc::clone(&dead_accounts);
+            let last_sent_msg_ids = Arc::clone(&last_sent_msg_ids);
+            let round_capped_accounts = Arc::clone(&round_capped_accounts);
             let sessions = Arc::clone(&sessions);
+            let text_pool = Arc::clone(&text_pool);
             let cfg_arc = Arc::clone(&cfg_arc);
             let skip_arc = Arc::clone(&skip_arc);
             let settings = Arc::clone(&settings);
@@ -188,7 +239,7 @@ pub(super) async fn run_broadcast(
                         if skip_arc.contains(&key) {
                             continue;
                         }
-                        let target_display = format!("第{round}轮 · {}", target.group_title);
+                        let target_display = format_broadcast_target_display(round, target);
                         mgr.record_item(
                             &task_id,
                             &key,
@@ -205,14 +256,17 @@ pub(super) async fn run_broadcast(
                     return;
                 }
 
-                // Filter actionable items for this account in this round
-                let pending_items: Vec<(usize, BroadcastTarget)> = acc_targets
+                // Filter actionable items for this account in this round (optionally shuffled per round)
+                let mut pending_items: Vec<(usize, BroadcastTarget)> = acc_targets
                     .iter()
                     .filter(|(t_idx, _)| !skip_arc.contains(&format!("r{round}:t{t_idx}")))
                     .cloned()
                     .collect();
                 if pending_items.is_empty() {
                     return;
+                }
+                if cfg_arc.shuffle_targets && pending_items.len() > 1 {
+                    pending_items.shuffle(&mut rand::rng());
                 }
 
                 let fail_account = |reason: &str, alert_event: &'static str, from_pos: usize| {
@@ -227,7 +281,7 @@ pub(super) async fn run_broadcast(
                     for (t_idx, target) in pending_items.iter().skip(from_pos) {
                         let seq = ((round - 1) as usize * per_round + *t_idx) as i64;
                         let key = format!("r{round}:t{t_idx}");
-                        let target_display = format!("第{round}轮 · {}", target.group_title);
+                        let target_display = format_broadcast_target_display(round, target);
                         mgr.record_item(
                             &task_id,
                             &key,
@@ -256,7 +310,46 @@ pub(super) async fn run_broadcast(
                     mgr.save_task_snapshot(&mut t);
                 };
 
-                // Ensure connected session for this account (cached across rounds)
+                // 若配置了单号每日群发上限，先核验今日是否已达上限（避免无谓建连）
+                let mut quota_day = Local::now().format("%Y-%m-%d").to_string();
+                let mut sent_today_for_acc = if cfg_arc.daily_limit_per_account > 0 {
+                    mgr.storage
+                        .get_daily_quotas_for_day(&quota_day)
+                        .ok()
+                        .and_then(|m| m.get(&aid).map(|q| q.broadcast_sent))
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                if cfg_arc.daily_limit_per_account > 0
+                    && sent_today_for_acc >= cfg_arc.daily_limit_per_account
+                {
+                    round_capped_accounts.lock().unwrap().insert(aid.clone());
+                    let cap_note = format!(
+                        "已达单号今日群发上限（{} 条），本轮自动跳过",
+                        cfg_arc.daily_limit_per_account
+                    );
+                    for (t_idx, target) in &pending_items {
+                        let seq = ((round - 1) as usize * per_round + *t_idx) as i64;
+                        let key = format!("r{round}:t{t_idx}");
+                        let target_display = format_broadcast_target_display(round, target);
+                        mgr.record_item(
+                            &task_id,
+                            &key,
+                            seq,
+                            &target.account_label,
+                            &target_display,
+                            "跳过",
+                            &cap_note,
+                        );
+                    }
+                    let mut t = task_lock.lock().unwrap();
+                    mgr.recount_task_from_items(&mut t);
+                    mgr.save_task_snapshot(&mut t);
+                    return;
+                }
+
+                // Ensure connected session for this account via shared pool (prevents AUTH_KEY_DUPLICATED)
                 let session_arc = {
                     let guard = sessions.lock().await;
                     guard.get(&aid).cloned()
@@ -276,32 +369,36 @@ pub(super) async fn run_broadcast(
                             format!("r{round}:t{first_idx}"),
                             first_seq,
                             &first_target.account_label,
-                            format!("第{round}轮 · {}", first_target.group_title),
+                            format_broadcast_target_display(round, first_target),
                             "准备中",
                             "连接 Telegram 并核对已加入群组",
                         );
-                        mgr.evict_history_account(&acc.id).await;
-        let managed = match ManagedClient::connect_account(acc, &settings).await {
-                            Ok(c) => c,
+                        let lease = match mgr.acquire_account_session(acc, &settings).await {
+                            Ok(l) => l,
                             Err(e) => {
-                                fail_account(&e.to_string(), "account_error", 0);
+                                let err_str = e.to_string();
+                                mgr.record_account_runtime_issue_from_note(&aid, &err_str);
+                                fail_account(&err_str, "account_error", 0);
                                 return;
                             }
                         };
-                        if let Err(e) = managed.ensure_authorized().await {
-                            fail_account(&e.to_string(), "account_error", 0);
-                            return;
-                        }
-                        let dmap = match load_dialog_map(&managed.client, &cancel).await {
+                        let dmap = match load_dialog_map(lease.client(), &cancel).await {
                             Ok(d) => d,
                             Err(e) => {
-                                fail_account(&e.to_string(), "account_error", 0);
+                                let err_str = e.to_string();
+                                if crate::tasks::classify_runtime_issue_from_note(&err_str)
+                                    == Some(crate::tasks::AccountRuntimeIssue::AuthInvalid)
+                                {
+                                    lease.invalidate().await;
+                                    mgr.record_account_runtime_issue_from_note(&aid, &err_str);
+                                }
+                                fail_account(&err_str, "account_error", 0);
                                 return;
                             }
                         };
                         let fwd = if cfg_arc.content.kind == "forward" {
                             match resolve_forward_source(
-                                &managed.client,
+                                lease.client(),
                                 &cfg_arc.content.link,
                                 &dmap,
                             )
@@ -317,7 +414,7 @@ pub(super) async fn run_broadcast(
                             None
                         };
                         let new_sess = Arc::new(AsyncMutex::new(AccountBroadcastSession {
-                            managed,
+                            lease,
                             dialogs: dmap,
                             forward: fwd,
                             photo_cache: HashMap::new(),
@@ -331,7 +428,14 @@ pub(super) async fn run_broadcast(
                 };
 
                 let mut sent_in_round = false;
-                let mut seen_this_round: HashSet<i64> = HashSet::new();
+                let mut seen_this_round: HashSet<(i64, Option<i32>)> = HashSet::new();
+                let mut deferred_slowmode: Vec<(usize, usize, BroadcastTarget, i64, String, String)> =
+                    Vec::new();
+                let max_inline_slowmode = if cfg_arc.slowmode_skip_secs > 0 {
+                    Some(cfg_arc.slowmode_skip_secs)
+                } else {
+                    None
+                };
                 let phone_str = acc_map
                     .get(&aid)
                     .map(|a| a.phone.clone())
@@ -343,12 +447,51 @@ pub(super) async fn run_broadcast(
                     }
                     let seq = ((round - 1) as usize * per_round + *t_idx) as i64;
                     let key = format!("r{round}:t{t_idx}");
-                    let target_display = format!("第{round}轮 · {}", target.group_title);
+                    let target_display = format_broadcast_target_display(round, target);
+
+                    // 单号每日群发上限实时检查（跨午夜自动清零重新读取）
+                    if cfg_arc.daily_limit_per_account > 0 {
+                        let cur_day = Local::now().format("%Y-%m-%d").to_string();
+                        if cur_day != quota_day {
+                            quota_day = cur_day;
+                            sent_today_for_acc = mgr
+                                .storage
+                                .get_daily_quotas_for_day(&quota_day)
+                                .ok()
+                                .and_then(|m| m.get(&aid).map(|q| q.broadcast_sent))
+                                .unwrap_or(0);
+                        }
+                        if sent_today_for_acc >= cfg_arc.daily_limit_per_account {
+                            round_capped_accounts.lock().unwrap().insert(aid.clone());
+                            let cap_note = format!(
+                                "已达单号今日群发上限（{} 条），本轮剩余目标跳过",
+                                cfg_arc.daily_limit_per_account
+                            );
+                            for (rt_idx, rtarget) in pending_items.iter().skip(pos) {
+                                let rseq = ((round - 1) as usize * per_round + *rt_idx) as i64;
+                                let rkey = format!("r{round}:t{rt_idx}");
+                                let rdisp = format_broadcast_target_display(round, rtarget);
+                                mgr.record_item(
+                                    &task_id,
+                                    &rkey,
+                                    rseq,
+                                    &rtarget.account_label,
+                                    &rdisp,
+                                    "跳过",
+                                    &cap_note,
+                                );
+                            }
+                            let mut t = task_lock.lock().unwrap();
+                            mgr.recount_task_from_items(&mut t);
+                            mgr.save_task_snapshot(&mut t);
+                            break;
+                        }
+                    }
 
                     if excluded_targets
                         .lock()
                         .unwrap()
-                        .contains(&(aid.clone(), target.group_id))
+                        .contains(&(aid.clone(), target.group_id, target.topic_id))
                     {
                         mgr.record_item(
                             &task_id,
@@ -361,7 +504,7 @@ pub(super) async fn run_broadcast(
                         );
                         continue;
                     }
-                    if !seen_this_round.insert(target.group_id) {
+                    if !seen_this_round.insert((target.group_id, target.topic_id)) {
                         mgr.record_item(
                             &task_id,
                             &key,
@@ -369,7 +512,7 @@ pub(super) async fn run_broadcast(
                             &target.account_label,
                             &target_display,
                             "跳过",
-                            "重复的账号与群组",
+                            "重复的账号与群组/话题",
                         );
                         continue;
                     }
@@ -395,7 +538,7 @@ pub(super) async fn run_broadcast(
                         excluded_targets
                             .lock()
                             .unwrap()
-                            .insert((aid.clone(), target.group_id));
+                            .insert((aid.clone(), target.group_id, target.topic_id));
                         mgr.record_item(
                             &task_id,
                             &key,
@@ -437,22 +580,31 @@ pub(super) async fn run_broadcast(
                         "等待 Telegram 返回结果",
                     );
 
+                    let text_override = pick_broadcast_text_override(
+                        &text_pool,
+                        round,
+                        pos,
+                        cfg_arc.shuffle_targets,
+                    );
                     let mut persisted_wait = false;
-                    let outcome = {
+                    let (outcome, client_for_delete) = {
                         let mut sess = session_arc.lock().await;
-                        let client_clone = sess.managed.client.clone();
+                        let client_clone = sess.lease.client().clone();
                         let fwd_clone = sess.forward.clone();
-                        send_broadcast_item(
+                        let res = send_broadcast_item(
                             &client_clone,
                             &aid,
                             &info,
                             peer_ref,
+                            target.topic_id,
                             &cfg_arc.content,
+                            text_override,
                             &preloaded_images,
                             seq as usize,
                             &mut sess.photo_cache,
                             fwd_clone.as_ref(),
                             cfg_arc.auto_leave,
+                            max_inline_slowmode,
                             &mgr.limiter,
                             &cancel,
                             |wstate, rem| {
@@ -488,17 +640,45 @@ pub(super) async fn run_broadcast(
                                 }
                             },
                         )
-                        .await
+                        .await;
+                        (res, client_clone)
                     };
 
                     {
                         let mut t = task_lock.lock().unwrap();
                         t.hold_until = 0.0;
                     }
-                    sent_in_round = true;
 
                     match outcome {
-                        SendOutcome::Sent(note) => {
+                        SendOutcome::Sent { mut note, msg_id } => {
+                            sent_in_round = true;
+                            sent_today_for_acc += 1;
+                            let today_ymd = Local::now().format("%Y-%m-%d").to_string();
+                            let _ = mgr.storage.increment_daily_quota(
+                                &aid,
+                                &today_ymd,
+                                DailyQuotaKind::Broadcast,
+                                1,
+                            );
+                            // 覆盖式群发（发新删旧）：新消息发出成功后自动撤回本任务上一轮在该群/话题的旧消息
+                            if cfg_arc.delete_previous {
+                                if let Some(new_mid) = msg_id {
+                                    let prev_mid = last_sent_msg_ids
+                                        .lock()
+                                        .unwrap()
+                                        .insert((aid.clone(), target.group_id, target.topic_id), new_mid);
+                                    if let Some(old_mid) = prev_mid.filter(|&old| old != new_mid) {
+                                        if let Ok(Ok(_)) = tokio::time::timeout(
+                                            Duration::from_secs(10),
+                                            client_for_delete.delete_messages(peer_ref, &[old_mid]),
+                                        )
+                                        .await
+                                        {
+                                            note.push_str(&format!("（已覆盖撤回旧消息 #{old_mid}）"));
+                                        }
+                                    }
+                                }
+                            }
                             mgr.record_item(
                                 &task_id,
                                 &key,
@@ -516,11 +696,34 @@ pub(super) async fn run_broadcast(
                             );
                         }
                         SendOutcome::Stopped => return,
+                        SendOutcome::SlowModeDeferred { wait_secs } => {
+                            // 单群长慢速模式不阻塞整号：记入本轮末尾复查队列，立刻继续发送其余群组
+                            mgr.record_item(
+                                &task_id,
+                                &key,
+                                seq,
+                                &target.account_label,
+                                &target_display,
+                                "慢速延后",
+                                &format!(
+                                    "群组慢速冷却中（需等 {wait_secs}s），已先发其余群组，本轮末尾自动复查"
+                                ),
+                            );
+                            deferred_slowmode.push((
+                                pos,
+                                *t_idx,
+                                target.clone(),
+                                seq,
+                                key.clone(),
+                                target_display.clone(),
+                            ));
+                        }
                         SendOutcome::DefinitiveFailure { note, auto_left } => {
+                            sent_in_round = true;
                             excluded_targets
                                 .lock()
                                 .unwrap()
-                                .insert((aid.clone(), target.group_id));
+                                .insert((aid.clone(), target.group_id, target.topic_id));
                             if auto_left {
                                 let mut sess = session_arc.lock().await;
                                 sess.dialogs.remove(&target.group_id);
@@ -573,12 +776,18 @@ pub(super) async fn run_broadcast(
                                 "结果未知",
                                 &note,
                             );
-                            // 隔离异常账号时立即释放其长连接与代理桥接，避免多轮/无限群发泄漏套接字
+                            // 隔离异常账号时立即释放其长连接租约，避免多轮/无限群发占用连接
                             sessions.lock().await.remove(&aid);
                             fail_account(&note, "account_error", pos + 1);
                             return;
                         }
                         SendOutcome::FatalStop(note) => {
+                            mgr.record_account_runtime_issue_from_note(&aid, &note);
+                            if crate::tasks::classify_runtime_issue_from_note(&note)
+                                == Some(crate::tasks::AccountRuntimeIssue::AuthInvalid)
+                            {
+                                mgr.invalidate_account_session(&aid).await;
+                            }
                             mgr.record_item(
                                 &task_id,
                                 &key,
@@ -599,7 +808,7 @@ pub(super) async fn run_broadcast(
                             } else {
                                 "account_error"
                             };
-                            // 隔离限流/掉线账号时立即断开并回收连接资源
+                            // 隔离限流/掉线账号时立即断开并回收连接租约
                             sessions.lock().await.remove(&aid);
                             fail_account(&note, ev, pos + 1);
                             return;
@@ -623,6 +832,286 @@ pub(super) async fn run_broadcast(
                         "{round_label} · 已处理 {} / {}{iso_part}",
                         t.processed, t.total
                     );
+                    mgr.save_task_snapshot(&mut t);
+                }
+
+                // 本轮末尾复查因慢速模式延后的群：若冷却已结束则补发，仍处于长冷却则标记跳过不阻塞下轮
+                for (pos, _t_idx, target, seq, key, target_display) in deferred_slowmode {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    if cfg_arc.daily_limit_per_account > 0
+                        && sent_today_for_acc >= cfg_arc.daily_limit_per_account
+                    {
+                        round_capped_accounts.lock().unwrap().insert(aid.clone());
+                        mgr.record_item(
+                            &task_id,
+                            &key,
+                            seq,
+                            &target.account_label,
+                            &target_display,
+                            "跳过",
+                            &format!(
+                                "已达单号今日群发上限（{} 条），慢速延后目标跳过",
+                                cfg_arc.daily_limit_per_account
+                            ),
+                        );
+                        continue;
+                    }
+                    let slow_tkey = match target.topic_id {
+                        Some(tid) => format!("{}:{tid}", target.group_id),
+                        None => target.group_id.to_string(),
+                    };
+                    let rem = mgr.limiter.slowmode_remaining_secs(&aid, &slow_tkey);
+                    let still_too_long = max_inline_slowmode.is_some_and(|cap| rem > cap);
+                    if still_too_long {
+                        let skip_note = format!(
+                            "群组慢速冷却中（仍需等待 {rem} 秒），本轮已跳过不阻塞其他群，冷却结束后下轮自动发送"
+                        );
+                        mgr.record_item(
+                            &task_id,
+                            &key,
+                            seq,
+                            &target.account_label,
+                            &target_display,
+                            "跳过",
+                            &skip_note,
+                        );
+                        mgr.append_log(
+                            &phone_str,
+                            &format!("群发 · {}", target.group_title),
+                            "跳过",
+                            &skip_note,
+                        );
+                        let mut t = task_lock.lock().unwrap();
+                        mgr.recount_task_from_items(&mut t);
+                        mgr.save_task_snapshot(&mut t);
+                        continue;
+                    }
+
+                    if !wait_for_active_window(
+                        cfg_arc.active_start.as_deref(),
+                        cfg_arc.active_end.as_deref(),
+                        &cancel,
+                        &mgr,
+                        &task_lock,
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                    let target_info = {
+                        let sess = session_arc.lock().await;
+                        sess.dialogs.get(&target.group_id).cloned()
+                    };
+                    let Some((info, peer_ref)) = target_info else {
+                        continue;
+                    };
+                    if sent_in_round {
+                        let wait_secs = pick_interval(cfg_arc.interval, cfg_arc.interval_max);
+                        if wait_secs > 0
+                            && !sleep_with_countdown(wait_secs, &cancel, |rem_s| {
+                                let mut t = task_lock.lock().unwrap();
+                                t.countdown = if rem_s > 0 {
+                                    format!("{rem_s} 秒")
+                                } else {
+                                    String::new()
+                                };
+                                mgr.emit_task_countdown(&t);
+                            })
+                            .await
+                        {
+                            return;
+                        }
+                    }
+
+                    let text_override = pick_broadcast_text_override(
+                        &text_pool,
+                        round,
+                        pos,
+                        cfg_arc.shuffle_targets,
+                    );
+                    let (retry_outcome, client_for_delete) = {
+                        let mut sess = session_arc.lock().await;
+                        let client_clone = sess.lease.client().clone();
+                        let fwd_clone = sess.forward.clone();
+                        let res = send_broadcast_item(
+                            &client_clone,
+                            &aid,
+                            &info,
+                            peer_ref,
+                            target.topic_id,
+                            &cfg_arc.content,
+                            text_override,
+                            &preloaded_images,
+                            seq as usize,
+                            &mut sess.photo_cache,
+                            fwd_clone.as_ref(),
+                            cfg_arc.auto_leave,
+                            max_inline_slowmode,
+                            &mgr.limiter,
+                            &cancel,
+                            |wstate, rem_s| {
+                                if rem_s > 0 {
+                                    let mut t = task_lock.lock().unwrap();
+                                    t.countdown = format!("{wstate} {rem_s} 秒");
+                                    mgr.emit_task_countdown(&t);
+                                }
+                            },
+                        )
+                        .await;
+                        (res, client_clone)
+                    };
+
+                    match retry_outcome {
+                        SendOutcome::Sent { mut note, msg_id } => {
+                            sent_in_round = true;
+                            sent_today_for_acc += 1;
+                            let today_ymd = Local::now().format("%Y-%m-%d").to_string();
+                            let _ = mgr.storage.increment_daily_quota(
+                                &aid,
+                                &today_ymd,
+                                DailyQuotaKind::Broadcast,
+                                1,
+                            );
+                            if cfg_arc.delete_previous {
+                                if let Some(new_mid) = msg_id {
+                                    let prev_mid = last_sent_msg_ids
+                                        .lock()
+                                        .unwrap()
+                                        .insert((aid.clone(), target.group_id, target.topic_id), new_mid);
+                                    if let Some(old_mid) = prev_mid.filter(|&old| old != new_mid) {
+                                        if let Ok(Ok(_)) = tokio::time::timeout(
+                                            Duration::from_secs(10),
+                                            client_for_delete.delete_messages(peer_ref, &[old_mid]),
+                                        )
+                                        .await
+                                        {
+                                            note.push_str(&format!("（已覆盖撤回旧消息 #{old_mid}）"));
+                                        }
+                                    }
+                                }
+                            }
+                            mgr.record_item(
+                                &task_id,
+                                &key,
+                                seq,
+                                &target.account_label,
+                                &target_display,
+                                "成功",
+                                &format!("慢速冷却后补发成功 · {note}"),
+                            );
+                            mgr.append_log(
+                                &phone_str,
+                                &format!("群发 · {}", target.group_title),
+                                "成功",
+                                &note,
+                            );
+                        }
+                        SendOutcome::SlowModeDeferred { wait_secs } => {
+                            let skip_note = format!(
+                                "群组慢速冷却中（仍需等待 {wait_secs} 秒），本轮已跳过不阻塞其他群"
+                            );
+                            mgr.record_item(
+                                &task_id,
+                                &key,
+                                seq,
+                                &target.account_label,
+                                &target_display,
+                                "跳过",
+                                &skip_note,
+                            );
+                            mgr.append_log(
+                                &phone_str,
+                                &format!("群发 · {}", target.group_title),
+                                "跳过",
+                                &skip_note,
+                            );
+                        }
+                        SendOutcome::Stopped => return,
+                        SendOutcome::DefinitiveFailure { note, auto_left } => {
+                            excluded_targets
+                                .lock()
+                                .unwrap()
+                                .insert((aid.clone(), target.group_id, target.topic_id));
+                            if auto_left {
+                                let mut sess = session_arc.lock().await;
+                                sess.dialogs.remove(&target.group_id);
+                                drop(sess);
+                                if let Ok(Some((_fetched_at, complete, cache_note, mut groups))) =
+                                    mgr.storage.get_joined_groups_cache(&aid)
+                                {
+                                    let before = groups.len();
+                                    groups.retain(|g| g.id != target.group_id);
+                                    if groups.len() != before {
+                                        let _ = mgr.storage.save_joined_groups(
+                                            &aid,
+                                            complete,
+                                            &cache_note,
+                                            &groups,
+                                        );
+                                    }
+                                }
+                            }
+                            mgr.record_item(
+                                &task_id,
+                                &key,
+                                seq,
+                                &target.account_label,
+                                &target_display,
+                                "失败",
+                                &note,
+                            );
+                            mgr.append_log(
+                                &phone_str,
+                                &format!("群发 · {}", target.group_title),
+                                "失败",
+                                &note,
+                            );
+                        }
+                        SendOutcome::UncertainStop(note) => {
+                            mgr.record_item(
+                                &task_id,
+                                &key,
+                                seq,
+                                &target.account_label,
+                                &target_display,
+                                "结果未知",
+                                &note,
+                            );
+                            sessions.lock().await.remove(&aid);
+                            fail_account(&note, "account_error", pending_items.len());
+                            return;
+                        }
+                        SendOutcome::FatalStop(note) => {
+                            mgr.record_account_runtime_issue_from_note(&aid, &note);
+                            if crate::tasks::classify_runtime_issue_from_note(&note)
+                                == Some(crate::tasks::AccountRuntimeIssue::AuthInvalid)
+                            {
+                                mgr.invalidate_account_session(&aid).await;
+                            }
+                            mgr.record_item(
+                                &task_id,
+                                &key,
+                                seq,
+                                &target.account_label,
+                                &target_display,
+                                "失败",
+                                &note,
+                            );
+                            let ev = if note.contains("反垃圾") || note.contains("限流") {
+                                "rate_limit"
+                            } else {
+                                "account_error"
+                            };
+                            sessions.lock().await.remove(&aid);
+                            fail_account(&note, ev, pending_items.len());
+                            return;
+                        }
+                    }
+
+                    let mut t = task_lock.lock().unwrap();
+                    mgr.recount_task_from_items(&mut t);
                     mgr.save_task_snapshot(&mut t);
                 }
             }));
@@ -666,13 +1155,79 @@ pub(super) async fn run_broadcast(
             let excluded = excluded_targets.lock().unwrap();
             cfg.targets
                 .iter()
-                .all(|t| excluded.contains(&(t.account_id.clone(), t.group_id)))
+                .all(|t| excluded.contains(&(t.account_id.clone(), t.group_id, t.topic_id)))
         };
         if all_targets_excluded {
             let mut t = task_lock.lock().unwrap().clone();
             mgr.finish_worker(&mut t, "完成（有失败）", "所有目标均已发送失败并移除，任务结束");
             *task = t;
             return;
+        }
+
+        // 若全部存活账号均已达今日群发上限：
+        // - 无限循环群发（rounds == 0）：跨日休眠至次日 00:00 自动重置配额继续；
+        // - 有限轮次群发：优雅停止并保留断点（次日可点击继续）
+        let capped_cnt = round_capped_accounts.lock().unwrap().len();
+        let live_cnt = total_accounts.saturating_sub(dead_cnt);
+        if cfg.daily_limit_per_account > 0 && capped_cnt >= live_cnt && live_cnt > 0 {
+            if cfg.rounds == 0 {
+                let cap_day = Local::now().format("%Y-%m-%d").to_string();
+                {
+                    let mut t = task_lock.lock().unwrap();
+                    t.summary = format!(
+                        "今日群发配额已满（{} 条/号）· 休眠等待次日 00:00 自动恢复 · 已成功 {}",
+                        cfg.daily_limit_per_account, t.succeeded
+                    );
+                    mgr.save_task_snapshot(&mut t);
+                }
+                loop {
+                    if cancel.is_cancelled() {
+                        let mut t = task_lock.lock().unwrap().clone();
+                        mgr.finish_worker(&mut t, "已停止", "群发任务已手动停止");
+                        *task = t;
+                        return;
+                    }
+                    let now_local = Local::now();
+                    if now_local.format("%Y-%m-%d").to_string() != cap_day {
+                        break;
+                    }
+                    let rem_secs = seconds_until_next_midnight(now_local.time()) + 2;
+                    let hrs = rem_secs / 3600;
+                    let mins = (rem_secs % 3600 + 59) / 60;
+                    {
+                        let mut t = task_lock.lock().unwrap();
+                        t.countdown = format!(
+                            "今日群发上限已满 · 距次日 00:00 恢复约 {hrs} 小时 {mins} 分"
+                        );
+                        mgr.emit_task_countdown(&t);
+                    }
+                    let step = Duration::from_secs(rem_secs.min(15));
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            let mut t = task_lock.lock().unwrap().clone();
+                            mgr.finish_worker(&mut t, "已停止", "群发任务已手动停止");
+                            *task = t;
+                            return;
+                        }
+                        _ = tokio::time::sleep(step) => {}
+                    }
+                }
+                round += 1;
+                continue;
+            } else {
+                let mut t = task_lock.lock().unwrap().clone();
+                mgr.recount_task_from_items(&mut t);
+                mgr.finish_worker(
+                    &mut t,
+                    "已停止",
+                    &format!(
+                        "所有活跃账号已达今日群发上限（每号 {} 条），任务已暂停；次日点击「继续」自动续跑",
+                        cfg.daily_limit_per_account
+                    ),
+                );
+                *task = t;
+                return;
+            }
         }
 
         let has_next_round = cfg.rounds == 0 || round < cfg.rounds;

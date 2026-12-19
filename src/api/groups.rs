@@ -95,6 +95,11 @@ pub struct StartJoinReq {
     pub group_interval: Option<u64>,
     pub group_interval_max: Option<u64>,
     pub account_interval: Option<u64>,
+    pub concurrency: Option<usize>,
+    #[serde(default)]
+    pub daily_limit_per_account: usize,
+    #[serde(default)]
+    pub shuffle_targets: bool,
 }
 
 pub async fn start_join_task(
@@ -129,6 +134,7 @@ pub async fn start_join_task(
     if account_interval > 86_400 {
         return Err(AppError::bad_request("切换账号间隔不能超过 86400 秒。"));
     }
+    let concurrency = req.concurrency.unwrap_or(1).clamp(1, 5);
     let total = account_ids.len().saturating_mul(targets.len());
     let cfg = JoinGroupsTaskConfig {
         account_ids,
@@ -136,6 +142,9 @@ pub async fn start_join_task(
         group_interval,
         group_interval_max,
         account_interval,
+        concurrency,
+        daily_limit_per_account: req.daily_limit_per_account.min(1000),
+        shuffle_targets: req.shuffle_targets,
     };
     let name = req
         .name
