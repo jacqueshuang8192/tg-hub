@@ -1700,6 +1700,7 @@ fn test_csrf_guard_otp_cache_audit_csv_and_vacuum_backup() {
     let _ = std::fs::remove_dir_all(&tmp2);
 }
 
+
 #[test]
 fn test_upload_protection_webhook_ssrf_proxy_status_and_scheduler_guard() {
     use std::sync::Arc;
@@ -2068,6 +2069,7 @@ fn test_rbac_hardening_secret_masking_token_isolation_and_pool_sig() {
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&tmp2);
 }
+
 
 #[test]
 fn test_auth_error_classification_and_profile_recount() {
@@ -3523,6 +3525,8 @@ fn test_round14_plan_b_protocol_and_business_upgrades() {
             last_seen_label: "在线".into(),
             is_premium: true,
             tag: "高意向".into(),
+            status: "new".into(),
+            note: String::new(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -3536,14 +3540,16 @@ fn test_round14_plan_b_protocol_and_business_upgrades() {
             last_seen_label: "一周内".into(),
             is_premium: false,
             tag: "普通".into(),
+            status: "new".into(),
+            note: String::new(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
     ];
     assert_eq!(st.upsert_leads(&leads).unwrap(), 2);
     assert_eq!(st.count_leads().unwrap(), 2);
-    assert_eq!(st.list_leads(Some("高意向"), None, 50).unwrap().len(), 1);
-    assert_eq!(st.list_leads(None, Some("bob"), 50).unwrap().len(), 1);
+    assert_eq!(st.list_leads(Some("高意向"), None, None, 50).unwrap().len(), 1);
+    assert_eq!(st.list_leads(None, None, Some("bob"), 50).unwrap().len(), 1);
     assert_eq!(st.delete_leads(&[10002]).unwrap(), 1);
     assert_eq!(st.count_leads().unwrap(), 1);
 
@@ -3661,6 +3667,343 @@ fn test_round14_plan_b_protocol_and_business_upgrades() {
     .unwrap();
     assert!(legacy_dm.active_start.is_none());
     assert!(legacy_dm.active_end.is_none());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&tmp2);
+}
+
+#[test]
+fn test_round15_stage_abc_business_suite() {
+    use std::collections::HashMap;
+    use std::io::Write;
+
+    use crate::api::system::proxies::pick_least_loaded_proxy;
+    use crate::api::system::templates_schedules::validate_schedule_payload;
+    use crate::auth::role_allows_route;
+    use crate::models::{
+        AccountConnection, AccountRecord, DailyQuotaKind, DialogNoteRecord, LeadPoolEntry,
+        ProxyPoolEntry, ProxyType, ScheduledJob,
+    };
+    use crate::scheduler::{effective_daily_trigger_hm, is_job_due, resolve_account_ids_by_tags};
+    use crate::tasks::workers::{AccountIdsTaskConfig, JoinGroupsTaskConfig, WarmupTaskConfig};
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r15_{}", uuid::Uuid::new_v4()));
+    let uploads = tmp.join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let st = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+    let now = crate::storage::now_str();
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+
+    // 1. 阶段 A：三维配额汇总 + 兼容旧任务 JSON 字段默认值
+    let acc1 = AccountRecord {
+        id: "acc_a".into(),
+        session_path: "/tmp/r15_acc_a.session".into(),
+        json_path: String::new(),
+        phone: "+1000001".into(),
+        fingerprint: "fp1".into(),
+        name: "Alpha".into(),
+        username: "alpha_tg".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec!["新号池".into(), "欧美".into()],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let acc2 = AccountRecord {
+        id: "acc_b".into(),
+        session_path: "/tmp/r15_acc_b.session".into(),
+        phone: "+1000002".into(),
+        fingerprint: "fp2".into(),
+        name: "Beta".into(),
+        username: "beta_tg".into(),
+        status: "登录失效".into(),
+        tags: vec!["新号池".into()],
+        ..acc1.clone()
+    };
+    st.upsert_account(&acc1).unwrap();
+    st.upsert_account(&acc2).unwrap();
+
+    st.increment_daily_quota("acc_a", &today, DailyQuotaKind::Direct, 5)
+        .unwrap();
+    st.increment_daily_quota("acc_a", &today, DailyQuotaKind::Broadcast, 18)
+        .unwrap();
+    st.increment_daily_quota("acc_a", &today, DailyQuotaKind::GroupJoin, 4)
+        .unwrap();
+    let analytics = st
+        .compute_dashboard_analytics(7, &[acc1.clone(), acc2.clone()], &[])
+        .unwrap();
+    assert_eq!(analytics.today_quotas.len(), 1);
+    assert_eq!(analytics.today_quotas[0].direct_sent, 5);
+    assert_eq!(analytics.today_quotas[0].broadcast_sent, 18);
+    assert_eq!(analytics.today_quotas[0].group_joins, 4);
+
+    let legacy_acc_check: AccountIdsTaskConfig =
+        serde_json::from_value(serde_json::json!({ "account_ids": ["acc_a"] })).unwrap();
+    assert_eq!(legacy_acc_check.concurrency, 1);
+    let legacy_join: JoinGroupsTaskConfig =
+        serde_json::from_value(serde_json::json!({ "account_ids": ["acc_a"], "targets": [] }))
+            .unwrap();
+    assert!(!legacy_join.auto_mute_archive);
+
+    // 2. 阶段 B：线索池 CRM 状态单调推进、批量更新、漏斗转化率与多客服会话认领备注
+    let leads = vec![
+        LeadPoolEntry {
+            user_id: 20001,
+            username: "lead_one".into(),
+            name: "Lead One".into(),
+            phone: String::new(),
+            source_group: "测试大群".into(),
+            source: "active_sender".into(),
+            last_seen_label: "在线".into(),
+            is_premium: true,
+            tag: "A组".into(),
+            status: "new".into(),
+            note: String::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        LeadPoolEntry {
+            user_id: 20002,
+            username: "lead_two".into(),
+            name: "Lead Two".into(),
+            phone: String::new(),
+            source_group: "测试大群".into(),
+            source: "member".into(),
+            last_seen_label: "一周内".into(),
+            is_premium: false,
+            tag: "A组".into(),
+            status: "new".into(),
+            note: String::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        LeadPoolEntry {
+            user_id: 20003,
+            username: "lead_three".into(),
+            name: "Lead Three".into(),
+            phone: String::new(),
+            source_group: "测试大群".into(),
+            source: "member".into(),
+            last_seen_label: "一月内".into(),
+            is_premium: false,
+            tag: "B组".into(),
+            status: "new".into(),
+            note: String::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+    ];
+    assert_eq!(st.upsert_leads(&leads).unwrap(), 3);
+    // 私信触达推进 new -> contacted
+    assert!(st.advance_lead_status_if_present(20001, "contacted").unwrap());
+    assert!(st.advance_lead_status_if_present(20002, "contacted").unwrap());
+    // 收到回复推进 contacted -> replied
+    assert!(st.advance_lead_status_if_present(20001, "replied").unwrap());
+    // 人工标为已转化并写入备注，随后再次触发 contacted/replied 不应降级
+    assert!(
+        st.update_lead_crm(20001, Some("converted"), Some("VIP"), Some("已付定金"))
+            .unwrap()
+    );
+    assert!(!st.advance_lead_status_if_present(20001, "contacted").unwrap());
+    assert!(!st.advance_lead_status_if_present(20001, "replied").unwrap());
+    assert_eq!(
+        st.batch_update_leads_crm(&[20002], Some("replied"), None)
+            .unwrap(),
+        1
+    );
+
+    let funnel = st.lead_funnel_stats().unwrap();
+    assert_eq!(funnel.total, 3);
+    assert_eq!(funnel.new_count, 1);
+    assert_eq!(funnel.replied, 1);
+    assert_eq!(funnel.converted, 1);
+    // 已触达 2 人（replied 1 + converted 1），回复率 100.0%，转化率 50.0%
+    assert!((funnel.reply_rate_pct - 100.0).abs() < 0.01);
+    assert!((funnel.conversion_rate_pct - 50.0).abs() < 0.01);
+    assert_eq!(
+        st.list_leads(None, Some("converted"), Some("定金"), 50)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 多客服会话认领与备注 CRUD + RBAC 边界
+    let dn = DialogNoteRecord {
+        account_id: "acc_a".into(),
+        dialog_id: 20001,
+        assignee: "support01".into(),
+        note: "需要发英文报价单".into(),
+        status: "following".into(),
+        updated_at: now.clone(),
+    };
+    st.upsert_dialog_note(&dn).unwrap();
+    let notes = st.list_dialog_notes(Some("acc_a")).unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].assignee, "support01");
+    assert!(role_allows_route("support", "PUT", "/api/inbox/notes"));
+    assert!(role_allows_route("support", "POST", "/api/inbox/quick-lead"));
+    assert!(role_allows_route("support", "PATCH", "/api/accounts/acc_a/messages/12"));
+    assert!(!role_allows_route("support", "POST", "/api/proxies/import"));
+    assert!(!role_allows_route("support", "POST", "/api/presets/leave-dead-groups"));
+
+    // 3. 阶段 C：持久化代理资产池、最轻负载选择、备份恢复、确定性定时抖动/星期筛选与动态标签解析
+    let px1 = ProxyPoolEntry {
+        id: "px_1".into(),
+        name: "hk-1".into(),
+        proxy_type: ProxyType::Socks5,
+        addr: "10.0.0.1".into(),
+        port: 1080,
+        username: "u1".into(),
+        password: "p1".into(),
+        status: "ok".into(),
+        latency_ms: 85,
+        last_checked_at: now.clone(),
+        last_error: String::new(),
+        note: "香港".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let px2 = ProxyPoolEntry {
+        id: "px_2".into(),
+        name: "sg-2".into(),
+        proxy_type: ProxyType::Socks5,
+        addr: "10.0.0.2".into(),
+        port: 1080,
+        username: "u2".into(),
+        password: "p2".into(),
+        status: "ok".into(),
+        latency_ms: 42,
+        last_checked_at: now.clone(),
+        last_error: String::new(),
+        note: "新加坡".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    assert_eq!(st.upsert_proxy_pool_entries(&[px1.clone(), px2.clone()]).unwrap(), 2);
+    st.update_proxy_pool_health("px_1", "failed", 0, "timeout")
+        .unwrap();
+    assert_eq!(
+        st.get_proxy_pool_entry("px_1").unwrap().unwrap().status,
+        "failed"
+    );
+    let mut loads = HashMap::new();
+    loads.insert(px1.endpoint_key(), 4);
+    loads.insert(px2.endpoint_key(), 1);
+    assert_eq!(
+        pick_least_loaded_proxy(&[px1.clone(), px2.clone()], &loads)
+            .unwrap()
+            .id,
+        "px_2"
+    );
+
+    // JSON 快照恢复包含 dialog_notes 与 proxy_pool
+    let mut json_zip = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut json_zip));
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("backup_meta.json", opts).unwrap();
+        zw.write_all(br#"{"engine":"mysql"}"#).unwrap();
+        zw.start_file("dialog_notes.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&vec![dn.clone()]).unwrap())
+            .unwrap();
+        zw.start_file("proxy_pool.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&vec![px2.clone()]).unwrap())
+            .unwrap();
+        zw.finish().unwrap();
+    }
+    let tmp2 = std::env::temp_dir().join(format!("tg_panel_r15_dst_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp2).unwrap();
+    let st2 = Storage::open(
+        tmp2.join("panel.sqlite3"),
+        tmp2.join("dedup.sqlite3"),
+        tmp2.join("logs.jsonl"),
+    )
+    .unwrap();
+    st2.restore_from_backup_zip_safe(&json_zip, Some(&uploads), "admin")
+        .unwrap();
+    assert_eq!(st2.list_dialog_notes(None).unwrap().len(), 1);
+    assert_eq!(st2.list_proxy_pool().unwrap().len(), 1);
+
+    // 确定性每日抖动（同一 job + 日期结果恒定）+ 星期过滤 + 动态标签解析（自动过滤登录失效账号）
+    let j1 = effective_daily_trigger_hm("job-1", "09:30", "2026-12-19", 15).unwrap();
+    let j2 = effective_daily_trigger_hm("job-1", "09:30", "2026-12-19", 15).unwrap();
+    assert_eq!(j1, j2);
+    assert!(j1.as_str() >= "09:15" && j1.as_str() <= "09:45");
+
+    // 2026-12-19 是周六（weekday = 6）
+    let sat_dt = chrono::NaiveDateTime::parse_from_str("2026-12-19 10:00:00", "%Y-%m-%d %H:%M:%S")
+        .unwrap();
+    let weekday_only_job = ScheduledJob {
+        id: "job-wd".into(),
+        name: "工作日计划".into(),
+        job_type: "login_check".into(),
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "09:00".into(),
+        enabled: true,
+        payload: serde_json::json!({ "weekdays": [1, 2, 3, 4, 5], "jitter_minutes": 0 }),
+        last_run_at: String::new(),
+        last_status: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    assert!(!is_job_due(&weekday_only_job, sat_dt, "2026-12-19", "10:00"));
+    let sat_job = ScheduledJob {
+        payload: serde_json::json!({ "weekdays": [6, 7], "jitter_minutes": 0 }),
+        ..weekday_only_job
+    };
+    assert!(is_job_due(&sat_job, sat_dt, "2026-12-19", "10:00"));
+
+    // 动态标签仅保留非登录失效账号
+    let tagged = resolve_account_ids_by_tags(&[acc1, acc2], &["新号池".into()]);
+    assert_eq!(tagged, vec!["acc_a".to_string()]);
+
+    // 定时参数校验拦截超限抖动与非法星期
+    assert!(
+        validate_schedule_payload(
+            &uploads,
+            "login_check",
+            &serde_json::json!({ "jitter_minutes": 300 })
+        )
+        .is_err()
+    );
+    assert!(
+        validate_schedule_payload(
+            &uploads,
+            "login_check",
+            &serde_json::json!({ "weekdays": [0, 8] })
+        )
+        .is_err()
+    );
+    // WarmupTaskConfig 兼容旧版配置且支持仅 P2P 互聊作为有效动作
+    let legacy_wu: WarmupTaskConfig = serde_json::from_value(serde_json::json!({
+        "account_ids": ["acc_a"],
+        "channel_links": ["@telegram"]
+    }))
+    .unwrap();
+    assert_eq!(legacy_wu.concurrency, 1);
+    assert_eq!(legacy_wu.reaction_probability, 65);
+    assert!(
+        validate_schedule_payload(
+            &uploads,
+            "warmup",
+            &serde_json::json!({ "account_ids": ["acc_a", "acc_b"], "enable_p2p_chat": true })
+        )
+        .is_ok()
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&tmp2);

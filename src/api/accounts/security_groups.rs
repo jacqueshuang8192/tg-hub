@@ -29,6 +29,7 @@ use crate::telegram::proxy::{
 pub struct AccountIdsReq {
     pub account_ids: Vec<String>,
     pub interval: Option<u64>,
+    pub concurrency: Option<usize>,
 }
 
 /// 保序去重账号 ID 列表，防止重复提交同一账号触发并发双连（`AUTH_KEY_DUPLICATED`）或重复计数。
@@ -61,6 +62,7 @@ pub async fn start_login_check(
     let cfg = AccountIdsTaskConfig {
         account_ids,
         interval,
+        concurrency: req.concurrency.unwrap_or(1).clamp(1, 5),
     };
     let name = format!(
         "登录检测 {}",
@@ -92,6 +94,7 @@ pub async fn start_restriction_check(
     let cfg = AccountIdsTaskConfig {
         account_ids,
         interval,
+        concurrency: req.concurrency.unwrap_or(1).clamp(1, 5),
     };
     let name = format!(
         "双向检测 {}",
@@ -448,8 +451,14 @@ pub async fn start_warmup_task(
     Json(mut cfg): Json<WarmupTaskConfig>,
 ) -> AppResult<Json<crate::models::TaskRecord>> {
     cfg.account_ids = dedup_account_ids(&cfg.account_ids);
+    if cfg.account_ids.is_empty() && !cfg.account_tags.is_empty() {
+        let all_accs = state.storage.list_accounts()?;
+        cfg.account_ids = crate::tasks::workers::resolve_warmup_account_ids(&cfg, &all_accs);
+    }
     if cfg.account_ids.is_empty() {
-        return Err(AppError::bad_request("请至少勾选一个需要养号的账号"));
+        return Err(AppError::bad_request(
+            "请至少勾选一个需要养号的账号，或选择包含健康账号的分组标签",
+        ));
     }
     cfg.channel_links = cfg
         .channel_links
@@ -457,9 +466,13 @@ pub async fn start_warmup_task(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    if cfg.channel_links.is_empty() && !cfg.save_note_to_self {
+    if cfg.channel_links.is_empty()
+        && !cfg.save_note_to_self
+        && !cfg.browse_joined_groups
+        && !cfg.enable_p2p_chat
+    {
         return Err(AppError::bad_request(
-            "请至少填写一个公开频道/群组，或启用「收藏夹日常备忘保活」",
+            "请至少启用一项养号动作（公开频道 / 浏览已加群 / 收藏夹备忘 / 池内互聊）",
         ));
     }
     if cfg.action_interval_min > 3600
@@ -471,6 +484,8 @@ pub async fn start_warmup_task(
     if cfg.action_interval_max < cfg.action_interval_min {
         cfg.action_interval_max = cfg.action_interval_min;
     }
+    cfg.concurrency = cfg.concurrency.clamp(1, 5);
+    cfg.reaction_probability = cfg.reaction_probability.min(100);
     let total = cfg.account_ids.len();
     let name = format!(
         "自动养号 ({}号) {}",

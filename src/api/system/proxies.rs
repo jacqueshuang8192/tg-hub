@@ -1,0 +1,458 @@
+//! 持久化代理资产池管理接口（批量导入、并发测速体检、按绑号密度均衡分配、坏代理一键替换迁移）。
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Extension, Path, State};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::sync::Semaphore;
+
+use crate::api::AppState;
+use crate::auth::AuthPrincipal;
+use crate::error::{AppError, AppResult};
+use crate::models::{AccountConnection, ConnectionMode, ProxyConfig, ProxyPoolEntry, ProxyType};
+use crate::storage::now_str;
+use crate::telegram::proxy::{parse_proxy_lines, test_proxy_connectivity};
+
+fn account_proxy_endpoint_key(conn: &AccountConnection) -> Option<String> {
+    if conn.mode == ConnectionMode::Proxy && !conn.addr.trim().is_empty() && conn.port > 0 {
+        Some(format!(
+            "{}://{}:{}",
+            conn.proxy_type.as_str(),
+            conn.addr.trim().to_ascii_lowercase(),
+            conn.port
+        ))
+    } else {
+        None
+    }
+}
+
+/// 统计每个标准化代理节点（`type://host:port`）当前绑定的账号数。
+fn compute_proxy_bound_counts(accounts: &[crate::models::AccountRecord]) -> HashMap<String, usize> {
+    let mut map = HashMap::new();
+    for a in accounts {
+        if let Some(ep) = account_proxy_endpoint_key(&a.connection) {
+            *map.entry(ep).or_insert(0) += 1;
+        }
+    }
+    map
+}
+
+/// 列出持久化代理资产库（附带每个节点当前绑定的账号数，且屏蔽明文密码防前端/日志泄露）。
+pub async fn list_proxies(State(state): State<AppState>) -> AppResult<Json<serde_json::Value>> {
+    let proxies = state.storage.list_proxy_pool()?;
+    let accounts = state.storage.list_accounts()?;
+    let bound_counts = compute_proxy_bound_counts(&accounts);
+
+    let mut ok_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut untested_count = 0usize;
+    let rows: Vec<serde_json::Value> = proxies
+        .iter()
+        .map(|p| {
+            match p.status.as_str() {
+                "ok" => ok_count += 1,
+                "failed" => failed_count += 1,
+                _ => untested_count += 1,
+            }
+            let ep = p.endpoint_key();
+            let bound = bound_counts.get(&ep).copied().unwrap_or(0);
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "proxy_type": p.proxy_type,
+                "addr": p.addr,
+                "port": p.port,
+                "username": p.username,
+                "has_auth": !p.username.is_empty() || !p.password.is_empty(),
+                "status": p.status,
+                "latency_ms": p.latency_ms,
+                "last_checked_at": p.last_checked_at,
+                "last_error": p.last_error,
+                "note": p.note,
+                "bound_accounts": bound,
+                "endpoint": ep,
+                "created_at": p.created_at,
+                "updated_at": p.updated_at,
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({
+        "proxies": rows,
+        "summary": {
+            "total": proxies.len(),
+            "ok": ok_count,
+            "failed": failed_count,
+            "untested": untested_count,
+        }
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ImportProxiesReq {
+    pub proxy_lines: String,
+    #[serde(default)]
+    pub default_proxy_type: ProxyType,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// 批量解析并入库可复用代理节点（按 `type://addr:port@user` 自动去重）。
+pub async fn import_proxies(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<ImportProxiesReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let parsed = parse_proxy_lines(&req.proxy_lines, req.default_proxy_type)?;
+    let existing = state.storage.list_proxy_pool()?;
+    let mut existing_keys: HashSet<String> = existing
+        .iter()
+        .map(|p| format!("{}|{}", p.endpoint_key(), p.username))
+        .collect();
+
+    let now = now_str();
+    let note_clean: String = req.note.trim().chars().take(120).collect();
+    let mut to_insert = Vec::new();
+    let mut skipped = 0usize;
+
+    for p in parsed {
+        let ep = format!(
+            "{}://{}:{}",
+            p.proxy_type.as_str(),
+            p.addr.trim().to_ascii_lowercase(),
+            p.port
+        );
+        let dedup_key = format!("{ep}|{}", p.username);
+        if !existing_keys.insert(dedup_key) {
+            skipped += 1;
+            continue;
+        }
+        to_insert.push(ProxyPoolEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: format!("{}:{}", p.addr, p.port),
+            proxy_type: p.proxy_type,
+            addr: p.addr,
+            port: p.port,
+            username: p.username,
+            password: p.password,
+            status: "untested".to_string(),
+            latency_ms: 0,
+            last_checked_at: String::new(),
+            last_error: String::new(),
+            note: note_clean.clone(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        });
+    }
+
+    let added = state.storage.upsert_proxy_pool_entries(&to_insert)?;
+    if added > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "导入代理资产池",
+            "成功",
+            &format!("新增 {added} 条代理节点（跳过重复 {skipped} 条）"),
+            &principal.username,
+        );
+    }
+    Ok(Json(json!({
+        "added": added,
+        "skipped": skipped,
+        "total": existing.len() + added,
+    })))
+}
+
+pub async fn delete_proxy(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let removed = state.storage.delete_proxy_pool_entry(&id)?;
+    if !removed {
+        return Err(AppError::not_found("代理节点不存在"));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TestProxiesReq {
+    #[serde(default)]
+    pub ids: Vec<String>,
+}
+
+/// 并发测试代理资产库连通性与延迟，并将结果持久化写回 `proxy_pool`。
+pub async fn test_proxies(
+    State(state): State<AppState>,
+    Json(req): Json<TestProxiesReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let all = state.storage.list_proxy_pool()?;
+    let id_filter: HashSet<String> = req.ids.into_iter().collect();
+    let targets: Vec<ProxyPoolEntry> = if id_filter.is_empty() {
+        all
+    } else {
+        all.into_iter().filter(|p| id_filter.contains(&p.id)).collect()
+    };
+    if targets.is_empty() {
+        return Err(AppError::bad_request("代理池为空，请先导入代理节点"));
+    }
+
+    let sem = Arc::new(Semaphore::new(8));
+    let mut handles = Vec::with_capacity(targets.len());
+    for p in targets {
+        let sem = Arc::clone(&sem);
+        let storage = Arc::clone(&state.storage);
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await;
+            let cfg = ProxyConfig {
+                proxy_type: p.proxy_type,
+                addr: p.addr.clone(),
+                port: p.port,
+                username: p.username.clone(),
+                password: p.password.clone(),
+            };
+            let res = test_proxy_connectivity(&cfg).await;
+            let status = if res.ok { "ok" } else { "failed" };
+            let err = if res.ok { String::new() } else { res.message.clone() };
+            let _ = storage.update_proxy_pool_health(&p.id, status, res.latency_ms, &err);
+            json!({
+                "id": p.id,
+                "endpoint": p.endpoint_key(),
+                "ok": res.ok,
+                "status": status,
+                "latency_ms": res.latency_ms,
+                "message": res.message,
+            })
+        }));
+    }
+
+    let mut results = Vec::new();
+    for h in handles {
+        if let Ok(row) = h.await {
+            results.push(row);
+        }
+    }
+    let ok_count = results
+        .iter()
+        .filter(|r| r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false))
+        .count();
+    Ok(Json(json!({
+        "total": results.len(),
+        "ok_count": ok_count,
+        "fail_count": results.len().saturating_sub(ok_count),
+        "results": results,
+    })))
+}
+
+/// 纯函数：从候选健康代理列表中选出当前绑号数最少且延迟最低的代理，实现天然负载均衡。
+pub(crate) fn pick_least_loaded_proxy<'a>(
+    candidates: &'a [ProxyPoolEntry],
+    bound_counts: &HashMap<String, usize>,
+) -> Option<&'a ProxyPoolEntry> {
+    candidates.iter().min_by_key(|p| {
+        let load = bound_counts.get(&p.endpoint_key()).copied().unwrap_or(0);
+        let lat = if p.latency_ms == 0 { u64::MAX / 2 } else { p.latency_ms };
+        (load, lat)
+    })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AssignFromPoolReq {
+    pub account_ids: Vec<String>,
+    #[serde(default = "default_true_px")]
+    pub prefer_healthy: bool,
+}
+
+fn default_true_px() -> bool {
+    true
+}
+
+/// 从持久化代理池按「最少绑号 + 最低延迟」均衡策略为所选账号批量分配代理。
+pub async fn assign_proxies_from_pool(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<AssignFromPoolReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.account_ids.is_empty() {
+        return Err(AppError::bad_request("请先勾选需要分配代理的账号"));
+    }
+    let pool = state.storage.list_proxy_pool()?;
+    let healthy: Vec<ProxyPoolEntry> = if req.prefer_healthy {
+        let ok_only: Vec<ProxyPoolEntry> = pool
+            .iter()
+            .filter(|p| p.status == "ok")
+            .cloned()
+            .collect();
+        if ok_only.is_empty() {
+            pool.iter()
+                .filter(|p| p.status != "failed")
+                .cloned()
+                .collect()
+        } else {
+            ok_only
+        }
+    } else {
+        pool.into_iter().filter(|p| p.status != "failed").collect()
+    };
+    if healthy.is_empty() {
+        return Err(AppError::bad_request(
+            "代理资产池中没有可用代理（请先导入并执行测速）",
+        ));
+    }
+
+    let all_accounts = state.storage.list_accounts()?;
+    let mut bound_counts = compute_proxy_bound_counts(&all_accounts);
+    let mut updated = 0usize;
+
+    for aid in &req.account_ids {
+        let Some(mut acc) = state.storage.get_account(aid)? else {
+            continue;
+        };
+        if let Some(old_ep) = account_proxy_endpoint_key(&acc.connection) {
+            if let Some(c) = bound_counts.get_mut(&old_ep) {
+                *c = c.saturating_sub(1);
+            }
+        }
+        let Some(chosen) = pick_least_loaded_proxy(&healthy, &bound_counts) else {
+            break;
+        };
+        acc.connection = AccountConnection {
+            mode: ConnectionMode::Proxy,
+            proxy_type: chosen.proxy_type,
+            addr: chosen.addr.clone(),
+            port: chosen.port,
+            username: chosen.username.clone(),
+            password: chosen.password.clone(),
+            password_required: false,
+        };
+        acc.updated_at = now_str();
+        state.storage.upsert_account(&acc)?;
+        state.history_pool.force_evict(&acc.id).await;
+        state.tasks.emit_account(&acc);
+        *bound_counts.entry(chosen.endpoint_key()).or_insert(0) += 1;
+        updated += 1;
+    }
+
+    state.tasks.append_audit_log(
+        "-",
+        "代理池均衡分配",
+        "成功",
+        &format!("已为 {updated} 个账号从代理池均衡分配健康节点"),
+        &principal.username,
+    );
+    Ok(Json(json!({ "updated": updated })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReplaceFailedProxiesReq {
+    /// 指定替换某条失效代理 ID；留空则自动迁移所有绑定在 `status == "failed"` 节点上的账号
+    #[serde(default)]
+    pub dead_proxy_id: Option<String>,
+}
+
+/// 坏代理一键故障迁移：将绑定在失效代理上的全部账号自动平滑切换至池中负载最轻的健康代理并断开旧连接。
+pub async fn replace_failed_proxies(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<ReplaceFailedProxiesReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let pool = state.storage.list_proxy_pool()?;
+    let dead_endpoints: HashSet<String> = if let Some(ref did) = req
+        .dead_proxy_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let dead = state
+            .storage
+            .get_proxy_pool_entry(did)?
+            .ok_or_else(|| AppError::not_found("指定的失效代理节点不存在"))?;
+        HashSet::from([dead.endpoint_key()])
+    } else {
+        pool.iter()
+            .filter(|p| p.status == "failed")
+            .map(ProxyPoolEntry::endpoint_key)
+            .collect()
+    };
+
+    if dead_endpoints.is_empty() {
+        return Err(AppError::bad_request(
+            "当前代理池中没有标记为失效（failed）的代理节点，请先点击「全池测速」",
+        ));
+    }
+
+    let mut healthy: Vec<ProxyPoolEntry> = pool
+        .iter()
+        .filter(|p| p.status == "ok" && !dead_endpoints.contains(&p.endpoint_key()))
+        .cloned()
+        .collect();
+    if healthy.is_empty() {
+        healthy = pool
+            .iter()
+            .filter(|p| p.status != "failed" && !dead_endpoints.contains(&p.endpoint_key()))
+            .cloned()
+            .collect();
+    }
+    if healthy.is_empty() {
+        return Err(AppError::bad_request(
+            "代理池中没有可接替的健康备用代理，请先导入并测速新的代理节点",
+        ));
+    }
+
+    let accounts = state.storage.list_accounts()?;
+    let mut bound_counts = compute_proxy_bound_counts(&accounts);
+    let mut replaced = 0usize;
+    let mut details: Vec<serde_json::Value> = Vec::new();
+
+    for mut acc in accounts {
+        let Some(old_ep) = account_proxy_endpoint_key(&acc.connection) else {
+            continue;
+        };
+        if !dead_endpoints.contains(&old_ep) {
+            continue;
+        }
+        if let Some(c) = bound_counts.get_mut(&old_ep) {
+            *c = c.saturating_sub(1);
+        }
+        let Some(chosen) = pick_least_loaded_proxy(&healthy, &bound_counts) else {
+            break;
+        };
+        let new_ep = chosen.endpoint_key();
+        acc.connection = AccountConnection {
+            mode: ConnectionMode::Proxy,
+            proxy_type: chosen.proxy_type,
+            addr: chosen.addr.clone(),
+            port: chosen.port,
+            username: chosen.username.clone(),
+            password: chosen.password.clone(),
+            password_required: false,
+        };
+        acc.updated_at = now_str();
+        state.storage.upsert_account(&acc)?;
+        state.history_pool.force_evict(&acc.id).await;
+        state.tasks.emit_account(&acc);
+        *bound_counts.entry(new_ep.clone()).or_insert(0) += 1;
+        replaced += 1;
+        details.push(json!({
+            "account_id": acc.id,
+            "phone": acc.phone,
+            "from": old_ep,
+            "to": new_ep,
+        }));
+    }
+
+    if replaced > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "坏代理自动切换",
+            "成功",
+            &format!("已将 {replaced} 个受影响账号平滑迁移至健康备用代理"),
+            &principal.username,
+        );
+    }
+    Ok(Json(json!({
+        "replaced": replaced,
+        "details": details,
+    })))
+}

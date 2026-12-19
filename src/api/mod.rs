@@ -89,6 +89,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/dashboard", get(system::dashboard_handler))
         .route("/settings", get(system::get_settings).put(system::save_settings))
         .route("/proxy/test", post(system::test_proxy_handler))
+        // Persistent reusable proxy asset pool & dead-proxy failover
+        .route("/proxies", get(system::list_proxies))
+        .route("/proxies/import", post(system::import_proxies))
+        .route("/proxies/test", post(system::test_proxies))
+        .route("/proxies/assign", post(system::assign_proxies_from_pool))
+        .route("/proxies/replace-failed", post(system::replace_failed_proxies))
+        .route("/proxies/{id}", delete(system::delete_proxy))
         .route("/notifications/test", post(system::test_notification))
         .route("/system/storage", get(system::get_storage_stats))
         .route("/system/storage/clean", post(system::clean_storage))
@@ -104,6 +111,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/templates/{id}", delete(system::delete_template))
         .route("/presets", get(system::list_presets).post(system::save_preset))
         .route("/presets/clean-dead-groups", post(system::clean_dead_groups_from_presets))
+        .route("/presets/leave-dead-groups", post(system::leave_dead_groups))
         .route("/presets/{id}", delete(system::delete_preset))
         // Multi-role team sub-users (RBAC, admin only)
         .route("/users", get(system::list_users).post(system::create_user))
@@ -153,6 +161,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/accounts/{id}/2fa", get(accounts::get_twofa).post(accounts::update_twofa))
         // Unified cross-account inbox + account dialog & message history
         .route("/inbox", get(history::unified_inbox))
+        .route(
+            "/inbox/notes",
+            get(history::list_inbox_notes)
+                .put(history::save_inbox_note)
+                .delete(history::delete_inbox_note),
+        )
+        .route("/inbox/quick-lead", post(history::quick_save_inbox_lead))
+        .route("/inbox/quick-blacklist", post(history::quick_blacklist_inbox_user))
         .route("/accounts/{id}/dialogs", get(history::list_dialogs))
         .route("/accounts/{id}/dialogs/read", post(history::mark_read))
         .route("/accounts/{id}/dialogs/resolve", post(history::resolve_dialog))
@@ -160,7 +176,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/accounts/{id}/messages/send", post(history::send_message))
         .route("/accounts/{id}/messages/send-media", post(history::send_media_message))
         .route("/accounts/{id}/messages/export", get(history::export_messages))
-        .route("/accounts/{id}/messages/{msg_id}", delete(history::delete_message))
+        .route(
+            "/accounts/{id}/messages/{msg_id}",
+            patch(history::edit_message).delete(history::delete_message),
+        )
         .route("/accounts/{id}/messages/{msg_id}/media", get(history::get_message_media))
         // Profile
         .route("/profile/avatar", post(profile::upload_avatar))
@@ -184,8 +203,10 @@ pub fn build_router(state: AppState) -> Router {
                 .post(direct::save_lead_pool)
                 .delete(direct::clear_lead_pool),
         )
+        .route("/direct/leads/batch", post(direct::batch_update_lead_pool))
         .route("/direct/leads/delete", post(direct::delete_lead_pool))
         .route("/direct/leads/export", get(direct::export_lead_pool_csv))
+        .route("/direct/leads/{user_id}", patch(direct::update_lead_pool_item))
         .route("/direct/dedup", get(direct::dedup_stats).delete(direct::dedup_clear))
         .route("/direct/dedup/list", get(direct::dedup_list))
         .route("/direct/dedup/export", get(direct::dedup_export_csv))

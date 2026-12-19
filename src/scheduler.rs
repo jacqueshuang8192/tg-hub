@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use chrono::{Duration as ChronoDuration, Local, NaiveDateTime, NaiveTime, Timelike};
+use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDateTime, NaiveTime, Timelike};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -186,6 +186,7 @@ pub fn spawn_scheduler(
                             let cfg = AccountIdsTaskConfig {
                                 account_ids: due_ids,
                                 interval: 5,
+                                concurrency: 2,
                             };
                             if let Ok(t) = tasks.start_task(
                                 format!("[自动复检] 临时限制到期核验 ({total} 号)"),
@@ -256,6 +257,57 @@ pub fn spawn_scheduler(
     });
 }
 
+/// 基于 `(job_id, today_str)` 计算当日确定性随机抖动后的触发时刻（`HH:MM`），
+/// 既防止每日整点机械上线特征，又保证容器重启不会在同一天改变目标时刻或重复触发。
+pub fn effective_daily_trigger_hm(
+    job_id: &str,
+    daily_time: &str,
+    today_str: &str,
+    jitter_minutes: u32,
+) -> Option<String> {
+    let base = NaiveTime::parse_from_str(daily_time.trim(), "%H:%M").ok()?;
+    let jitter = jitter_minutes.min(180) as i32;
+    if jitter == 0 {
+        return Some(base.format("%H:%M").to_string());
+    }
+    // 确定性 FNV-1a 64-bit 哈希
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in job_id.as_bytes().iter().chain(b":").chain(today_str.as_bytes()) {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let span = (jitter * 2 + 1) as u64;
+    let offset = (hash % span) as i32 - jitter;
+    let base_mins = (base.hour() * 60 + base.minute()) as i32;
+    let eff_mins = (base_mins + offset).clamp(0, 23 * 60 + 59);
+    Some(format!("{:02}:{:02}", eff_mins / 60, eff_mins % 60))
+}
+
+/// 根据 `payload.account_tags` 动态过滤出当前所有非失效且命中任一标签的账号 ID。
+pub fn resolve_account_ids_by_tags(
+    accounts: &[AccountRecord],
+    tags: &[String],
+) -> Vec<String> {
+    let wanted: std::collections::HashSet<String> = tags
+        .iter()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    accounts
+        .iter()
+        .filter(|a| {
+            a.status != "登录失效"
+                && a.tags
+                    .iter()
+                    .any(|t| wanted.contains(&t.trim().to_ascii_lowercase()))
+        })
+        .map(|a| a.id.clone())
+        .collect()
+}
+
 pub fn is_job_due(
     job: &ScheduledJob,
     now_dt: NaiveDateTime,
@@ -283,7 +335,30 @@ pub fn is_job_due(
             if job.last_run_at.starts_with(today_str) {
                 return false;
             }
-            now_hm >= target_hm
+            // 可选星期几过滤（1=周一 .. 7=周日；留空或缺失表示每天执行）
+            if let Some(arr) = job.payload.get("weekdays").and_then(|v| v.as_array()) {
+                let allowed: Vec<u32> = arr
+                    .iter()
+                    .filter_map(|v| v.as_u64())
+                    .filter(|&d| (1..=7).contains(&d))
+                    .map(|d| d as u32)
+                    .collect();
+                if !allowed.is_empty() {
+                    let cur_wd = now_dt.weekday().number_from_monday();
+                    if !allowed.contains(&cur_wd) {
+                        return false;
+                    }
+                }
+            }
+            let jitter = job
+                .payload
+                .get("jitter_minutes")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                .min(180) as u32;
+            let eff_hm = effective_daily_trigger_hm(&job.id, target_hm, today_str, jitter)
+                .unwrap_or_else(|| target_hm.to_string());
+            now_hm >= eff_hm.as_str()
         }
         _ => false,
     }
@@ -368,8 +443,16 @@ pub(crate) fn execute_scheduled_job(
                 .get("account_ids")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
-            if ids.is_empty() {
-                // Empty account_ids means "all current accounts"
+            let account_tags: Vec<String> = job
+                .payload
+                .get("account_tags")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            if !account_tags.is_empty() {
+                let all_accounts = storage.list_accounts().unwrap_or_default();
+                ids = resolve_account_ids_by_tags(&all_accounts, &account_tags);
+            } else if ids.is_empty() {
+                // Empty account_ids & account_tags means "all current accounts"
                 ids = storage
                     .list_accounts()
                     .unwrap_or_default()
@@ -385,10 +468,17 @@ pub(crate) fn execute_scheduled_job(
                     .get("interval")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(3);
+                let concurrency = job
+                    .payload
+                    .get("concurrency")
+                    .and_then(|v| v.as_u64())
+                    .map(|c| (c as usize).clamp(1, 5))
+                    .unwrap_or(1);
                 let total = ids.len();
                 let cfg = AccountIdsTaskConfig {
                     account_ids: ids,
                     interval,
+                    concurrency,
                 };
                 let kind = if job.job_type == "login_check" {
                     TaskKind::LoginCheck
@@ -406,19 +496,24 @@ pub(crate) fn execute_scheduled_job(
         "warmup" => match serde_json::from_value::<WarmupTaskConfig>(job.payload.clone()) {
             Ok(mut cfg) => {
                 let all_accounts = storage.list_accounts().unwrap_or_default();
-                let invalid_ids: std::collections::HashSet<String> = all_accounts
-                    .iter()
-                    .filter(|a| a.status == "登录失效")
-                    .map(|a| a.id.clone())
-                    .collect();
-                if cfg.account_ids.is_empty() {
-                    cfg.account_ids = all_accounts
-                        .into_iter()
-                        .filter(|a| a.status != "登录失效")
-                        .map(|a| a.id)
-                        .collect();
+                if !cfg.account_tags.is_empty() {
+                    cfg.account_ids =
+                        crate::tasks::workers::resolve_warmup_account_ids(&cfg, &all_accounts);
                 } else {
-                    cfg.account_ids.retain(|id| !invalid_ids.contains(id));
+                    let invalid_ids: std::collections::HashSet<String> = all_accounts
+                        .iter()
+                        .filter(|a| a.status == "登录失效")
+                        .map(|a| a.id.clone())
+                        .collect();
+                    if cfg.account_ids.is_empty() {
+                        cfg.account_ids = all_accounts
+                            .into_iter()
+                            .filter(|a| a.status != "登录失效")
+                            .map(|a| a.id)
+                            .collect();
+                    } else {
+                        cfg.account_ids.retain(|id| !invalid_ids.contains(id));
+                    }
                 }
                 if cfg.account_ids.is_empty() {
                     Err(crate::error::AppError::bad_request("当前无可养号的健康账号（已自动跳过登录失效账号）"))

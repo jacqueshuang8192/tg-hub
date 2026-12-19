@@ -20,7 +20,43 @@ const newSchedJobType = ref<'login_check' | 'restriction_check'>('login_check')
 const newSchedKind = ref<'daily' | 'once'>('daily')
 const newSchedDailyTime = ref('08:30')
 const newSchedRunAt = ref('')
+const newSchedJitter = ref(10)
+const newSchedWeekdays = ref<number[]>([])
+const newSchedConcurrency = ref(3)
+const newSchedTags = ref<Set<string>>(new Set())
 const savingSched = ref(false)
+
+const WEEKDAY_LABELS: Record<number, string> = { 1: '一', 2: '二', 3: '三', 4: '四', 5: '五', 6: '六', 7: '日' }
+const availableSchedTags = computed(() => {
+  const s = new Set<string>()
+  for (const a of store.accounts) {
+    for (const t of a.tags || []) s.add(t)
+  }
+  return Array.from(s).sort()
+})
+
+function toggleNewSchedWeekday(d: number) {
+  const idx = newSchedWeekdays.value.indexOf(d)
+  if (idx >= 0) newSchedWeekdays.value.splice(idx, 1)
+  else newSchedWeekdays.value.push(d)
+  newSchedWeekdays.value.sort((a, b) => a - b)
+}
+
+function toggleNewSchedTag(t: string) {
+  const next = new Set(newSchedTags.value)
+  if (next.has(t)) next.delete(t)
+  else next.add(t)
+  newSchedTags.value = next
+}
+
+function formatScheduleCycle(j: ScheduledJob): string {
+  if (j.schedule_kind !== 'daily') return `单次 ${j.run_at}`
+  const jitter = Number(j.payload?.jitter_minutes || 0)
+  const wds: number[] = Array.isArray(j.payload?.weekdays) ? j.payload.weekdays : []
+  const wdText = wds.length > 0 ? ` 周${wds.map((d) => WEEKDAY_LABELS[d] || d).join('')}` : ''
+  const jText = jitter > 0 ? ` (±${jitter}分)` : ''
+  return `每日 ${j.daily_time}${jText}${wdText}`
+}
 
 function isFinishedStatus(status: string): boolean {
   return !['执行中', '正在停止', '已中断，待继续'].includes(status)
@@ -68,7 +104,17 @@ async function createHealthSchedule() {
       daily_time: newSchedKind.value === 'daily' ? newSchedDailyTime.value : '',
       run_at: newSchedKind.value === 'once' ? newSchedRunAt.value.replace('T', ' ') : '',
       enabled: true,
-      payload: { account_ids: [], interval: 3 },
+      payload: {
+        account_ids: [],
+        account_tags: Array.from(newSchedTags.value),
+        interval: 3,
+        concurrency: newSchedConcurrency.value,
+        jitter_minutes:
+          newSchedKind.value === 'daily'
+            ? Math.max(0, Math.min(180, Number(newSchedJitter.value) || 0))
+            : 0,
+        weekdays: newSchedKind.value === 'daily' ? [...newSchedWeekdays.value] : [],
+      },
     })
     await refreshSchedules()
     showNewSched.value = false
@@ -245,7 +291,13 @@ async function stopAll() {
               <td class="font-medium text-slate-900">{{ j.name }}</td>
               <td><span class="badge badge-blue">{{ jobTypeLabel(j.job_type) }}</span></td>
               <td class="mono text-xs text-slate-600">
-                {{ j.schedule_kind === 'daily' ? `每日 ${j.daily_time}` : `单次 ${j.run_at}` }}
+                <div>{{ formatScheduleCycle(j) }}</div>
+                <div
+                  v-if="Array.isArray(j.payload?.account_tags) && j.payload.account_tags.length > 0"
+                  class="mt-0.5 font-sans text-[11px] text-[var(--accent)]"
+                >
+                  动态标签：{{ j.payload.account_tags.map((t: string) => `#${t}`).join(' ') }}
+                </div>
               </td>
               <td>
                 <span class="badge" :class="j.enabled ? 'badge-green' : 'badge-gray'">
@@ -481,13 +533,60 @@ async function stopAll() {
             </select>
           </div>
         </div>
-        <div v-if="newSchedKind === 'daily'">
-          <label class="mb-1 block text-xs font-medium text-slate-600">每日启动时刻（HH:MM）</label>
-          <input v-model="newSchedDailyTime" type="time" class="input" />
+        <div v-if="newSchedKind === 'daily'" class="space-y-2.5">
+          <div class="grid grid-cols-3 gap-2.5">
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-600">每日时刻</label>
+              <input v-model="newSchedDailyTime" type="time" class="input" />
+            </div>
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-600">抖动(±分)</label>
+              <input v-model.number="newSchedJitter" type="number" min="0" max="180" class="input tabular-nums" />
+            </div>
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-600">并发数</label>
+              <select v-model.number="newSchedConcurrency" class="select">
+                <option :value="1">1</option>
+                <option :value="2">2</option>
+                <option :value="3">3</option>
+                <option :value="5">5</option>
+              </select>
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5 text-xs">
+            <span class="text-slate-500">星期（不选=每天）：</span>
+            <button
+              v-for="d in [1, 2, 3, 4, 5, 6, 7]"
+              :key="d"
+              type="button"
+              class="btn btn-xs !px-2"
+              :class="newSchedWeekdays.includes(d) ? '!bg-[var(--ink-field)] !text-[var(--ink-field-text)]' : ''"
+              @click="toggleNewSchedWeekday(d)"
+            >
+              {{ WEEKDAY_LABELS[d] }}
+            </button>
+          </div>
         </div>
         <div v-else>
           <label class="mb-1 block text-xs font-medium text-slate-600">单次执行时间</label>
           <input v-model="newSchedRunAt" type="datetime-local" class="input" />
+        </div>
+        <div v-if="availableSchedTags.length > 0" class="space-y-1">
+          <label class="block text-xs font-medium text-slate-600">
+            按分组标签动态筛选账号（不选=全部账号）
+          </label>
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              v-for="tg in availableSchedTags"
+              :key="tg"
+              type="button"
+              class="btn btn-xs"
+              :class="newSchedTags.has(tg) ? '!bg-[var(--accent)] !text-white' : ''"
+              @click="toggleNewSchedTag(tg)"
+            >
+              #{{ tg }}
+            </button>
+          </div>
         </div>
         <div class="flex justify-end gap-2 pt-2">
           <button class="btn" @click="showNewSched = false">取消</button>

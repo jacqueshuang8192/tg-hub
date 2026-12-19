@@ -161,8 +161,17 @@ const showSchedule = ref(false)
 const schedKind = ref<'once' | 'daily'>('once')
 const schedRunAt = ref('')
 const schedDailyTime = ref('09:00')
+const schedJitter = ref(10)
+const schedWeekdays = ref<number[]>([])
 const schedName = ref('')
 const schedBusy = ref(false)
+
+function toggleSchedWeekday(d: number) {
+  const idx = schedWeekdays.value.indexOf(d)
+  if (idx >= 0) schedWeekdays.value.splice(idx, 1)
+  else schedWeekdays.value.push(d)
+  schedWeekdays.value.sort((a, b) => a - b)
+}
 // 防连点提交锁，避免连续点击触发重复群发任务
 const creatingTask = ref(false)
 
@@ -291,7 +300,14 @@ function openScheduleModal() {
 async function submitSchedule() {
   schedBusy.value = true
   try {
-    const payload = buildBroadcastPayload()
+    const payload = {
+      ...buildBroadcastPayload(),
+      jitter_minutes:
+        schedKind.value === 'daily'
+          ? Math.max(0, Math.min(180, Number(schedJitter.value) || 0))
+          : 0,
+      weekdays: schedKind.value === 'daily' ? [...schedWeekdays.value] : [],
+    }
     await api.saveSchedule({
       name: schedName.value.trim() || '定时群发计划',
       job_type: 'broadcast',
@@ -755,9 +771,38 @@ async function del(id: string) {
           <label class="mb-1 block text-xs font-medium text-slate-600">计划启动时间（服务器本地时区）</label>
           <input v-model="schedRunAt" type="datetime-local" class="input" />
         </div>
-        <div v-else>
-          <label class="mb-1 block text-xs font-medium text-slate-600">每日启动时刻（HH:MM）</label>
-          <input v-model="schedDailyTime" type="time" class="input" />
+        <div v-else class="space-y-2.5">
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-600">每日启动时刻（HH:MM）</label>
+              <input v-model="schedDailyTime" type="time" class="input" />
+            </div>
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-600">随机抖动（±分钟）</label>
+              <input v-model.number="schedJitter" type="number" min="0" max="180" class="input tabular-nums" />
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5 text-xs">
+            <span class="text-slate-500">星期（不选=每天）：</span>
+            <button
+              v-for="w in [
+                { d: 1, l: '一' },
+                { d: 2, l: '二' },
+                { d: 3, l: '三' },
+                { d: 4, l: '四' },
+                { d: 5, l: '五' },
+                { d: 6, l: '六' },
+                { d: 7, l: '日' },
+              ]"
+              :key="w.d"
+              type="button"
+              class="btn btn-xs !px-2"
+              :class="schedWeekdays.includes(w.d) ? '!bg-[var(--ink-field)] !text-[var(--ink-field-text)]' : ''"
+              @click="toggleSchedWeekday(w.d)"
+            >
+              {{ w.l }}
+            </button>
+          </div>
         </div>
         <div class="flex justify-end gap-2 pt-2">
           <button class="btn" @click="showSchedule = false">取消</button>

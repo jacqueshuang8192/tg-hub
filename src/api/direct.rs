@@ -471,6 +471,8 @@ pub async fn scrape_leads(
                 last_seen_label: l.last_seen_label.clone(),
                 is_premium: l.is_premium,
                 tag: tag_clean.clone(),
+                status: "new".to_string(),
+                note: String::new(),
                 created_at: now.clone(),
                 updated_at: now.clone(),
             })
@@ -502,21 +504,31 @@ pub async fn scrape_leads(
 #[derive(Debug, Deserialize)]
 pub struct LeadPoolQuery {
     pub tag: Option<String>,
+    pub status: Option<String>,
     pub q: Option<String>,
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub exclude_dedup: bool,
 }
 
 pub async fn list_lead_pool(
     State(state): State<AppState>,
     Query(q): Query<LeadPoolQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let entries = state
-        .storage
-        .list_leads(q.tag.as_deref(), q.q.as_deref(), q.limit.unwrap_or(500))?;
-    let total = state.storage.count_leads()?;
+    let mut entries = state.storage.list_leads(
+        q.tag.as_deref(),
+        q.status.as_deref(),
+        q.q.as_deref(),
+        q.limit.unwrap_or(500),
+    )?;
+    if q.exclude_dedup {
+        entries.retain(|e| !state.storage.dedup_contains(e.user_id).unwrap_or(false));
+    }
+    let funnel = state.storage.lead_funnel_stats()?;
     Ok(Json(json!({
         "entries": entries,
-        "total": total,
+        "total": funnel.total,
+        "funnel": funnel,
     })))
 }
 
@@ -550,6 +562,8 @@ pub async fn save_lead_pool(
             last_seen_label: l.last_seen_label,
             is_premium: l.is_premium,
             tag: tag_clean.clone(),
+            status: "new".to_string(),
+            note: String::new(),
             created_at: now.clone(),
             updated_at: now.clone(),
         })
@@ -558,8 +572,78 @@ pub async fn save_lead_pool(
     let saved = tokio::task::spawn_blocking(move || storage.upsert_leads(&entries))
         .await
         .map_err(|e| AppError::internal(format!("保存线索池线程异常: {e}")))??;
-    let total = state.storage.count_leads()?;
-    Ok(Json(json!({ "saved": saved, "total": total })))
+    let funnel = state.storage.lead_funnel_stats()?;
+    Ok(Json(json!({ "saved": saved, "total": funnel.total, "funnel": funnel })))
+}
+
+pub(crate) fn normalize_lead_status(raw: &str) -> AppResult<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "new" => Ok("new"),
+        "contacted" => Ok("contacted"),
+        "replied" => Ok("replied"),
+        "converted" => Ok("converted"),
+        "ignored" => Ok("ignored"),
+        _ => Err(AppError::bad_request(
+            "无效的线索状态，支持：new / contacted / replied / converted / ignored",
+        )),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateLeadCrmReq {
+    pub status: Option<String>,
+    pub tag: Option<String>,
+    pub note: Option<String>,
+}
+
+pub async fn update_lead_pool_item(
+    State(state): State<AppState>,
+    Path(user_id): Path<i64>,
+    Json(req): Json<UpdateLeadCrmReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let status = match req.status.as_deref() {
+        Some(s) => Some(normalize_lead_status(s)?),
+        None => None,
+    };
+    let tag: Option<String> = req.tag.map(|s| s.trim().chars().take(40).collect());
+    let note: Option<String> = req.note.map(|s| s.trim().chars().take(400).collect());
+    let ok = state
+        .storage
+        .update_lead_crm(user_id, status, tag.as_deref(), note.as_deref())?;
+    if !ok {
+        return Err(AppError::not_found("线索记录不存在"));
+    }
+    let funnel = state.storage.lead_funnel_stats()?;
+    Ok(Json(json!({ "ok": true, "funnel": funnel })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchUpdateLeadCrmReq {
+    pub user_ids: Vec<i64>,
+    pub status: Option<String>,
+    pub tag: Option<String>,
+}
+
+pub async fn batch_update_lead_pool(
+    State(state): State<AppState>,
+    Json(req): Json<BatchUpdateLeadCrmReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.user_ids.is_empty() {
+        return Err(AppError::bad_request("请先勾选要更新的线索"));
+    }
+    let status = match req.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => Some(normalize_lead_status(s)?),
+        None => None,
+    };
+    let tag: Option<String> = req.tag.map(|s| s.trim().chars().take(40).collect());
+    if status.is_none() && tag.is_none() {
+        return Err(AppError::bad_request("请至少指定新的跟进状态或分组标签"));
+    }
+    let updated = state
+        .storage
+        .batch_update_leads_crm(&req.user_ids, status, tag.as_deref())?;
+    let funnel = state.storage.lead_funnel_stats()?;
+    Ok(Json(json!({ "updated": updated, "funnel": funnel })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -609,13 +693,14 @@ pub async fn export_lead_pool_csv(
 ) -> AppResult<impl IntoResponse> {
     let storage = state.storage.clone();
     let tag = q.tag;
+    let status = q.status;
     let kw = q.q;
     let csv = tokio::task::spawn_blocking(move || -> AppResult<String> {
-        let rows = storage.list_leads(tag.as_deref(), kw.as_deref(), 50_000)?;
-        let mut out = String::from("\u{feff}user_id,username,name,phone,source_group,source,activity,premium,tag,updated_at\n");
+        let rows = storage.list_leads(tag.as_deref(), status.as_deref(), kw.as_deref(), 50_000)?;
+        let mut out = String::from("\u{feff}user_id,username,name,phone,source_group,source,activity,premium,tag,status,note,updated_at\n");
         for r in rows {
             out.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{}\n",
+                "{},{},{},{},{},{},{},{},{},{},{},{}\n",
                 r.user_id,
                 csv_escape_cell(&r.username),
                 csv_escape_cell(&r.name),
@@ -625,6 +710,8 @@ pub async fn export_lead_pool_csv(
                 csv_escape_cell(&r.last_seen_label),
                 if r.is_premium { "yes" } else { "no" },
                 csv_escape_cell(&r.tag),
+                csv_escape_cell(&r.status),
+                csv_escape_cell(&r.note),
                 csv_escape_cell(&r.updated_at),
             ));
         }

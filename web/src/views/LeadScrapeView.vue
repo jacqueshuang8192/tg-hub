@@ -1,10 +1,10 @@
 <script setup lang="ts">
 /**
- * 群成员 / 活跃发言者线索采集与本地持久化线索池视图。
+ * 群成员 / 活跃发言者多群线索采集与轻量 CRM 线索池视图。
  *
- * 支持同读取号一次勾选多个群组合并采集并跨群去重，按活跃度（在线/近期/一周内/一月内）、
- * Telegram Premium 会员、有 @用户名、排除机器人/管理员/防重库等条件精准筛选；
- * 支持一键直存本地持久化线索池（打标签沉淀、跨群检索、导出 CSV/TXT、一键带入指定名单私发）。
+ * 支持同读取号一次多群合并采集跨群去重，按活跃度、Premium 会员、@用户名与去重库过滤；
+ * 本地线索池支持完整转化漏斗（未触达 → 已触达 → 已回复 → 已转化）统计、批量打标改状态、
+ * 备注跟进，以及按需跳过防重库一键带入「指定名单私发」。
  */
 import { computed, onMounted, ref } from 'vue'
 import {
@@ -13,6 +13,7 @@ import {
   Download,
   FileSpreadsheet,
   FolderOpen,
+  Pencil,
   RefreshCw,
   Search,
   Send,
@@ -22,6 +23,8 @@ import {
 import {
   api,
   type BroadcastTarget,
+  type LeadCrmStatus,
+  type LeadFunnelStats,
   type LeadPoolEntry,
   type ScrapedLead,
   type ScrapeStats,
@@ -55,12 +58,39 @@ const leads = ref<ScrapedLead[]>([])
 const stats = ref<ScrapeStats | null>(null)
 const search = ref('')
 
-// ---- 本地持久化线索池状态 ----
+// ---- 本地持久化线索池 + CRM 漏斗状态 ----
 const poolLoading = ref(false)
 const poolEntries = ref<LeadPoolEntry[]>([])
 const poolTotal = ref(0)
+const funnel = ref<LeadFunnelStats>({
+  total: 0,
+  new_count: 0,
+  contacted: 0,
+  replied: 0,
+  converted: 0,
+  ignored: 0,
+  reply_rate_pct: 0,
+  conversion_rate_pct: 0,
+})
+const poolStatusFilter = ref<'all' | LeadCrmStatus>('all')
 const poolTagFilter = ref('')
 const poolSearch = ref('')
+const poolExcludeDedup = ref(false)
+const selectedPoolIds = ref<Set<number>>(new Set())
+const batchStatus = ref<'' | LeadCrmStatus>('')
+const batchTag = ref('')
+const batchBusy = ref(false)
+const editingNoteLead = ref<LeadPoolEntry | null>(null)
+const editingNoteDraft = ref('')
+const editingTagDraft = ref('')
+
+const CRM_STATUS_OPTIONS: { value: LeadCrmStatus; label: string; badge: string }[] = [
+  { value: 'new', label: '未触达', badge: 'badge-gray' },
+  { value: 'contacted', label: '已私信', badge: 'badge-blue' },
+  { value: 'replied', label: '已回复', badge: 'badge-amber' },
+  { value: 'converted', label: '已转化', badge: 'badge-green' },
+  { value: 'ignored', label: '无效/跳过', badge: 'badge-red' },
+]
 
 const filteredLeads = computed(() => {
   const q = search.value.trim().toLowerCase()
@@ -74,6 +104,10 @@ const filteredLeads = computed(() => {
       (l.source_group || '').toLowerCase().includes(q),
   )
 })
+
+const selectedPoolEntries = computed(() =>
+  poolEntries.value.filter((e) => selectedPoolIds.value.has(e.user_id)),
+)
 
 onMounted(() => {
   loadLeadPool(true)
@@ -134,6 +168,7 @@ async function manualSaveToPool() {
   try {
     const res = await api.saveLeadPool(filteredLeads.value, poolTag.value.trim())
     poolTotal.value = res.total
+    if (res.funnel) funnel.value = res.funnel
     toast(`已保存 ${res.saved} 条线索到本地线索池（池中总计 ${res.total} 条）`, 'success')
     if (activeTab.value === 'pool') {
       await loadLeadPool(false)
@@ -150,11 +185,18 @@ async function loadLeadPool(silent = false) {
   try {
     const res = await api.listLeadPool({
       tag: poolTagFilter.value.trim() || undefined,
+      status: poolStatusFilter.value,
       q: poolSearch.value.trim() || undefined,
+      exclude_dedup: poolExcludeDedup.value,
       limit: 500,
     })
     poolEntries.value = res.entries
     poolTotal.value = res.total
+    if (res.funnel) funnel.value = res.funnel
+    const visibleSet = new Set(res.entries.map((e) => e.user_id))
+    selectedPoolIds.value = new Set(
+      Array.from(selectedPoolIds.value).filter((id) => visibleSet.has(id)),
+    )
   } catch (e: any) {
     if (!silent) toast(e.message || '读取本地线索池失败', 'error')
   } finally {
@@ -169,11 +211,90 @@ function switchTab(tab: 'scrape' | 'pool') {
   }
 }
 
+function togglePoolRow(uid: number) {
+  const next = new Set(selectedPoolIds.value)
+  if (next.has(uid)) next.delete(uid)
+  else next.add(uid)
+  selectedPoolIds.value = next
+}
+
+function toggleAllPoolRows() {
+  if (selectedPoolIds.value.size === poolEntries.value.length && poolEntries.value.length > 0) {
+    selectedPoolIds.value = new Set()
+  } else {
+    selectedPoolIds.value = new Set(poolEntries.value.map((e) => e.user_id))
+  }
+}
+
+async function updateLeadStatus(e: LeadPoolEntry, nextStatus: LeadCrmStatus) {
+  const prev = e.status
+  e.status = nextStatus
+  try {
+    const res = await api.updateLeadPoolItem(e.user_id, { status: nextStatus })
+    if (res.funnel) funnel.value = res.funnel
+  } catch (err: any) {
+    e.status = prev
+    toast(err.message || '更新线索状态失败', 'error')
+  }
+}
+
+function openNoteEditor(e: LeadPoolEntry) {
+  editingNoteLead.value = e
+  editingNoteDraft.value = e.note || ''
+  editingTagDraft.value = e.tag || ''
+}
+
+async function saveNoteEditor() {
+  if (!editingNoteLead.value) return
+  try {
+    const res = await api.updateLeadPoolItem(editingNoteLead.value.user_id, {
+      tag: editingTagDraft.value.trim(),
+      note: editingNoteDraft.value.trim(),
+    })
+    editingNoteLead.value.tag = editingTagDraft.value.trim()
+    editingNoteLead.value.note = editingNoteDraft.value.trim()
+    if (res.funnel) funnel.value = res.funnel
+    editingNoteLead.value = null
+    toast('线索标签与跟进备注已更新', 'success')
+  } catch (err: any) {
+    toast(err.message || '保存备注失败', 'error')
+  }
+}
+
+async function applyBatchCrm() {
+  const ids = Array.from(selectedPoolIds.value)
+  if (ids.length === 0) return toast('请先勾选要批量处理的线索', 'error')
+  if (!batchStatus.value && !batchTag.value.trim()) {
+    return toast('请选择批量修改的状态或输入新的分组标签', 'error')
+  }
+  batchBusy.value = true
+  try {
+    const res = await api.batchUpdateLeadPool({
+      user_ids: ids,
+      status: batchStatus.value || undefined,
+      tag: batchTag.value.trim() ? batchTag.value.trim() : undefined,
+    })
+    if (res.funnel) funnel.value = res.funnel
+    toast(`已批量更新 ${res.updated} 条线索`, 'success')
+    batchStatus.value = ''
+    batchTag.value = ''
+    await loadLeadPool(true)
+  } catch (err: any) {
+    toast(err.message || '批量更新失败', 'error')
+  } finally {
+    batchBusy.value = false
+  }
+}
+
 async function removePoolLead(uid: number) {
   try {
     const res = await api.deleteLeadPool([uid])
     poolEntries.value = poolEntries.value.filter((x) => x.user_id !== uid)
     poolTotal.value = res.total
+    const next = new Set(selectedPoolIds.value)
+    next.delete(uid)
+    selectedPoolIds.value = next
+    await loadLeadPool(true)
     toast(`已从线索池移除 ${uid}`, 'info')
   } catch (e: any) {
     toast(e.message || '移除失败', 'error')
@@ -191,7 +312,18 @@ async function clearPool() {
   try {
     const res = await api.clearLeadPool()
     poolEntries.value = []
+    selectedPoolIds.value = new Set()
     poolTotal.value = 0
+    funnel.value = {
+      total: 0,
+      new_count: 0,
+      contacted: 0,
+      replied: 0,
+      converted: 0,
+      ignored: 0,
+      reply_rate_pct: 0,
+      conversion_rate_pct: 0,
+    }
     toast(`已清空 ${res.cleared} 条线索记录`, 'success')
   } catch (e: any) {
     toast(e.message || '清空失败', 'error')
@@ -201,16 +333,21 @@ async function clearPool() {
 function exportPoolCsv() {
   const url = api.buildLeadPoolExportUrl({
     tag: poolTagFilter.value.trim() || undefined,
+    status: poolStatusFilter.value,
     q: poolSearch.value.trim() || undefined,
   })
   window.open(url, '_blank', 'noopener,noreferrer')
 }
 
 function sendPoolToDirectList() {
-  if (poolEntries.value.length === 0) return toast('当前筛选条件下没有可带入的线索', 'info')
-  const lines = poolEntries.value.map((l) => (l.username ? `@${l.username}` : String(l.user_id)))
+  const src = selectedPoolEntries.value.length > 0 ? selectedPoolEntries.value : poolEntries.value
+  if (src.length === 0) return toast('当前没有可带入的线索', 'info')
+  const lines = src.map((l) => (l.username ? `@${l.username}` : String(l.user_id)))
   store.directListDraftTargets = lines.join('\n')
-  toast(`已从线索池带入 ${lines.length} 条目标到「指定名单私发」`, 'success')
+  toast(
+    `已带入 ${lines.length} 条${selectedPoolEntries.value.length > 0 ? '已勾选' : '当前筛选'}线索到「指定名单私发」`,
+    'success',
+  )
   emit('navigate', 'direct_list')
 }
 
@@ -228,7 +365,6 @@ function downloadBlob(content: string, filename: string, mime: string) {
 
 function exportCsv() {
   if (filteredLeads.value.length === 0) return toast('没有可导出的线索', 'info')
-  // 中和外部不可信字段开头的公式触发字符（= + - @ \t \r），防止 Excel / WPS CSV 公式注入（DDE）
   const esc = (v: string) => {
     const raw = String(v ?? '')
     const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw
@@ -277,12 +413,12 @@ function activityBadgeClass(label?: string): string {
 
 <template>
   <div class="space-y-2">
-    <!-- 顶部分段切换：实时采集 vs 本地线索池 -->
+    <!-- 顶部分段切换：实时采集 vs 本地 CRM 线索池 -->
     <div class="card flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
       <div>
-        <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">多群线索采集与本地持久化线索池</h3>
+        <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">多群线索采集与 CRM 转化线索池</h3>
         <p class="mt-0.5 text-xs text-[var(--muted)]">
-          支持一次多群合并采集跨群去重，按活跃度与 Premium 会员精准过滤，沉淀到本地线索池随时按标签检索与定向私发。
+          支持多群合并去重采集与活跃度/会员过滤；私信发出自动标「已私信」、客户回复自动标「已回复」，量化引流回复率与成单转化。
         </p>
       </div>
       <div class="segmented">
@@ -302,7 +438,7 @@ function activityBadgeClass(label?: string): string {
           @click="switchTab('pool')"
         >
           <Database class="mr-1 inline h-3.5 w-3.5" />
-          本地线索池
+          CRM 线索池
           <span class="badge badge-blue ml-1.5 tabular-nums">{{ poolTotal }}</span>
         </button>
       </div>
@@ -521,94 +657,258 @@ function activityBadgeClass(label?: string): string {
       </div>
     </template>
 
-    <!-- Tab 2: 本地持久化线索池 -->
+    <!-- Tab 2: 本地 CRM 转化线索池 -->
     <template v-else>
-      <div class="card overflow-hidden">
-        <div class="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--line-subtle)] px-5 py-3.5">
-          <div class="flex flex-wrap items-center gap-2">
-            <input
-              v-model="poolTagFilter"
-              class="input !w-36 !py-1 !text-xs"
-              placeholder="按标签精确筛选…"
-              @keyup.enter="loadLeadPool(false)"
-            />
-            <div class="relative">
-              <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
-              <input
-                v-model="poolSearch"
-                class="input !w-52 !py-1 !pl-8 !text-xs"
-                placeholder="搜 @用户名 / 昵称 / 来源群…"
-                @keyup.enter="loadLeadPool(false)"
-              />
-            </div>
-            <button class="btn btn-xs" :disabled="poolLoading" @click="loadLeadPool(false)">
-              <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': poolLoading }" />
-              查询
-            </button>
-            <span class="text-xs text-[var(--muted)] tabular-nums">
-              展示 {{ poolEntries.length }} / 总计 {{ poolTotal }} 条
+      <!-- CRM 转化漏斗 KPI 条 -->
+      <div class="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+        <button
+          type="button"
+          class="card cursor-pointer p-3.5 text-left transition hover:border-[var(--accent)]"
+          :class="poolStatusFilter === 'all' ? 'ring-1 ring-[var(--accent)]' : ''"
+          @click="
+            () => {
+              poolStatusFilter = 'all'
+              loadLeadPool(false)
+            }
+          "
+        >
+          <div class="text-[11.5px] text-[var(--muted)]">线索池总量</div>
+          <div class="mt-1 tabular-nums text-xl font-bold text-[var(--ink)]">{{ funnel.total }}</div>
+        </button>
+        <button
+          type="button"
+          class="card cursor-pointer p-3.5 text-left transition hover:border-[var(--accent)]"
+          :class="poolStatusFilter === 'new' ? 'ring-1 ring-[var(--accent)]' : ''"
+          @click="
+            () => {
+              poolStatusFilter = 'new'
+              loadLeadPool(false)
+            }
+          "
+        >
+          <div class="text-[11.5px] text-[var(--muted)]">未触达 (New)</div>
+          <div class="mt-1 tabular-nums text-xl font-bold text-slate-700 dark:text-slate-200">{{ funnel.new_count }}</div>
+        </button>
+        <button
+          type="button"
+          class="card cursor-pointer p-3.5 text-left transition hover:border-[var(--accent)]"
+          :class="poolStatusFilter === 'contacted' ? 'ring-1 ring-[var(--accent)]' : ''"
+          @click="
+            () => {
+              poolStatusFilter = 'contacted'
+              loadLeadPool(false)
+            }
+          "
+        >
+          <div class="text-[11.5px] text-[var(--muted)]">已私信 (Contacted)</div>
+          <div class="mt-1 tabular-nums text-xl font-bold text-[var(--accent)]">{{ funnel.contacted }}</div>
+        </button>
+        <button
+          type="button"
+          class="card cursor-pointer p-3.5 text-left transition hover:border-[var(--accent)]"
+          :class="poolStatusFilter === 'replied' ? 'ring-1 ring-[var(--accent)]' : ''"
+          @click="
+            () => {
+              poolStatusFilter = 'replied'
+              loadLeadPool(false)
+            }
+          "
+        >
+          <div class="flex items-center justify-between text-[11.5px] text-[var(--muted)]">
+            <span>已回复</span>
+            <span class="tabular-nums font-semibold text-amber-600 dark:text-amber-400">
+              回复率 {{ funnel.reply_rate_pct }}%
             </span>
           </div>
+          <div class="mt-1 tabular-nums text-xl font-bold text-amber-600 dark:text-amber-400">{{ funnel.replied }}</div>
+        </button>
+        <button
+          type="button"
+          class="card cursor-pointer p-3.5 text-left transition hover:border-[var(--accent)]"
+          :class="poolStatusFilter === 'converted' ? 'ring-1 ring-[var(--accent)]' : ''"
+          @click="
+            () => {
+              poolStatusFilter = 'converted'
+              loadLeadPool(false)
+            }
+          "
+        >
+          <div class="flex items-center justify-between text-[11.5px] text-[var(--muted)]">
+            <span>已转化</span>
+            <span class="tabular-nums font-semibold text-emerald-700 dark:text-emerald-400">
+              转化率 {{ funnel.conversion_rate_pct }}%
+            </span>
+          </div>
+          <div class="mt-1 tabular-nums text-xl font-bold text-emerald-700 dark:text-emerald-400">{{ funnel.converted }}</div>
+        </button>
+        <button
+          type="button"
+          class="card cursor-pointer p-3.5 text-left transition hover:border-[var(--accent)]"
+          :class="poolStatusFilter === 'ignored' ? 'ring-1 ring-[var(--accent)]' : ''"
+          @click="
+            () => {
+              poolStatusFilter = 'ignored'
+              loadLeadPool(false)
+            }
+          "
+        >
+          <div class="text-[11.5px] text-[var(--muted)]">无效 / 拉黑</div>
+          <div class="mt-1 tabular-nums text-xl font-bold text-rose-600 dark:text-rose-400">{{ funnel.ignored }}</div>
+        </button>
+      </div>
 
-          <div class="flex flex-wrap items-center gap-2">
-            <button class="btn btn-xs" :disabled="poolTotal === 0" @click="exportPoolCsv">
-              <FileSpreadsheet class="h-3 w-3" />
-              导出 CSV
+      <div class="card overflow-hidden">
+        <div class="space-y-2.5 border-b border-[var(--line-subtle)] px-5 py-3.5">
+          <div class="flex flex-wrap items-center justify-between gap-2.5">
+            <div class="flex flex-wrap items-center gap-2">
+              <input
+                v-model="poolTagFilter"
+                class="input !w-32 !py-1 !text-xs"
+                placeholder="标签筛选…"
+                @keyup.enter="loadLeadPool(false)"
+              />
+              <div class="relative">
+                <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+                <input
+                  v-model="poolSearch"
+                  class="input !w-48 !py-1 !pl-8 !text-xs"
+                  placeholder="搜 @用户名 / 昵称 / 备注…"
+                  @keyup.enter="loadLeadPool(false)"
+                />
+              </div>
+              <label class="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--ink-secondary)]">
+                <input v-model="poolExcludeDedup" type="checkbox" @change="loadLeadPool(false)" />
+                <span>跳过防重库已发</span>
+              </label>
+              <button class="btn btn-xs" :disabled="poolLoading" @click="loadLeadPool(false)">
+                <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': poolLoading }" />
+                查询
+              </button>
+              <span class="text-xs text-[var(--muted)] tabular-nums">
+                展示 {{ poolEntries.length }} / 总计 {{ poolTotal }} 条
+              </span>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2">
+              <button class="btn btn-xs" :disabled="poolTotal === 0" @click="exportPoolCsv">
+                <FileSpreadsheet class="h-3 w-3" />
+                导出 CSV
+              </button>
+              <button class="btn btn-accent btn-xs" :disabled="poolEntries.length === 0" @click="sendPoolToDirectList">
+                <Send class="h-3 w-3" />
+                {{
+                  selectedPoolIds.size > 0
+                    ? `带入已选去私发 (${selectedPoolIds.size})`
+                    : `全部带入名单私发 (${poolEntries.length})`
+                }}
+              </button>
+              <button class="btn btn-danger btn-xs" :disabled="poolTotal === 0" @click="clearPool">
+                <Trash2 class="h-3 w-3" />
+                清空
+              </button>
+            </div>
+          </div>
+
+          <!-- 勾选批量操作栏 -->
+          <div
+            v-if="selectedPoolIds.size > 0"
+            class="flex flex-wrap items-center gap-2 rounded-[6px] bg-[var(--accent-soft)] px-3 py-2 text-xs"
+          >
+            <span class="font-semibold text-[var(--accent)] tabular-nums">已选 {{ selectedPoolIds.size }} 条：</span>
+            <select v-model="batchStatus" class="select !w-auto !bg-[var(--surface)] !py-1 !text-xs">
+              <option value="">不改状态…</option>
+              <option v-for="o in CRM_STATUS_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
+            </select>
+            <input
+              v-model="batchTag"
+              class="input !w-36 !bg-[var(--surface)] !py-1 !text-xs"
+              placeholder="批量改标签（选填）"
+            />
+            <button class="btn btn-primary btn-xs" :disabled="batchBusy" @click="applyBatchCrm">
+              {{ batchBusy ? '更新中…' : '批量应用' }}
             </button>
-            <button class="btn btn-accent btn-xs" :disabled="poolEntries.length === 0" @click="sendPoolToDirectList">
-              <Send class="h-3 w-3" />
-              一键带入名单私发 ({{ poolEntries.length }})
-            </button>
-            <button class="btn btn-danger btn-xs" :disabled="poolTotal === 0" @click="clearPool">
-              <Trash2 class="h-3 w-3" />
-              清空线索池
-            </button>
+            <button class="btn btn-ghost btn-xs ml-auto" @click="selectedPoolIds = new Set()">取消勾选</button>
           </div>
         </div>
 
-        <div class="table-wrap max-h-[560px] overflow-y-auto">
+        <div class="table-wrap max-h-[540px] overflow-y-auto">
           <div v-if="poolLoading" class="py-12 text-center text-xs text-[var(--muted)]">加载本地线索池中…</div>
           <table v-else class="data-table">
             <thead>
               <tr>
-                <th>用户 ID</th>
-                <th>@用户名</th>
-                <th>昵称</th>
-                <th>来源群组</th>
-                <th>活跃度 / 会员</th>
-                <th>标签</th>
+                <th class="w-9">
+                  <input
+                    type="checkbox"
+                    :checked="poolEntries.length > 0 && selectedPoolIds.size === poolEntries.length"
+                    @change="toggleAllPoolRows"
+                  />
+                </th>
+                <th>客户（@用户名 / 昵称）</th>
+                <th>跟进状态</th>
+                <th>来源 / 活跃</th>
+                <th>标签与备注</th>
                 <th>更新时间</th>
-                <th class="w-16 text-right">操作</th>
+                <th class="w-24 text-right">操作</th>
               </tr>
             </thead>
             <tbody>
               <tr v-if="poolEntries.length === 0">
-                <td colspan="8" class="py-12 text-center text-xs text-[var(--muted)]">
-                  本地线索池暂无匹配记录，可在「实时多群采集」勾选自动入池或点击「存入线索池」。
+                <td colspan="7" class="py-12 text-center text-xs text-[var(--muted)]">
+                  当前筛选条件下暂无线索记录。
                 </td>
               </tr>
               <tr v-for="e in poolEntries" :key="e.user_id">
-                <td class="mono text-xs text-[var(--muted)]">{{ e.user_id }}</td>
-                <td class="mono text-xs font-semibold text-[var(--accent)]">
-                  {{ e.username ? `@${e.username}` : '—' }}
-                </td>
-                <td class="text-xs font-medium text-[var(--ink)]">{{ e.name || '—' }}</td>
-                <td class="max-w-[160px] truncate text-xs text-[var(--muted)]">{{ e.source_group || '—' }}</td>
                 <td>
-                  <div class="flex flex-wrap items-center gap-1">
-                    <span class="badge" :class="activityBadgeClass(e.last_seen_label)">
-                      {{ e.last_seen_label || '未知' }}
-                    </span>
+                  <input
+                    type="checkbox"
+                    :checked="selectedPoolIds.has(e.user_id)"
+                    @change="togglePoolRow(e.user_id)"
+                  />
+                </td>
+                <td>
+                  <div class="flex items-center gap-1.5">
+                    <span class="text-xs font-semibold text-[var(--ink)]">{{ e.name || '未命名' }}</span>
                     <span v-if="e.is_premium" class="badge badge-blue">Premium</span>
+                  </div>
+                  <div class="mono mt-0.5 text-[11px] text-[var(--muted)]">
+                    <span v-if="e.username" class="text-[var(--accent)]">@{{ e.username }} · </span>
+                    ID {{ e.user_id }}
                   </div>
                 </td>
                 <td>
-                  <span v-if="e.tag" class="badge badge-amber">{{ e.tag }}</span>
-                  <span v-else class="text-xs text-[var(--muted)]">—</span>
+                  <select
+                    :value="e.status"
+                    class="select !w-auto !py-1 !text-xs"
+                    @change="updateLeadStatus(e, ($event.target as HTMLSelectElement).value as LeadCrmStatus)"
+                  >
+                    <option v-for="o in CRM_STATUS_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
+                  </select>
+                </td>
+                <td>
+                  <div class="max-w-[160px] truncate text-xs text-[var(--ink-secondary)]">
+                    {{ e.source_group || '—' }}
+                  </div>
+                  <span class="badge mt-0.5" :class="activityBadgeClass(e.last_seen_label)">
+                    {{ e.last_seen_label || '未知' }}
+                  </span>
+                </td>
+                <td class="max-w-[220px]">
+                  <div class="flex flex-wrap items-center gap-1">
+                    <span v-if="e.tag" class="badge badge-amber">#{{ e.tag }}</span>
+                    <span v-if="e.note" class="truncate text-xs text-[var(--ink-secondary)]" :title="e.note">
+                      {{ e.note }}
+                    </span>
+                    <span v-if="!e.tag && !e.note" class="text-xs text-[var(--muted)]">—</span>
+                  </div>
                 </td>
                 <td class="tabular-nums text-xs text-[var(--muted)]">{{ e.updated_at }}</td>
                 <td class="text-right">
-                  <button class="btn btn-ghost btn-xs" @click="removePoolLead(e.user_id)">移除</button>
+                  <div class="inline-flex items-center gap-1">
+                    <button class="btn btn-xs" title="编辑标签与跟进备注" @click="openNoteEditor(e)">
+                      <Pencil class="h-3 w-3" />
+                    </button>
+                    <button class="btn btn-ghost btn-xs" @click="removePoolLead(e.user_id)">移除</button>
+                  </div>
                 </td>
               </tr>
             </tbody>
@@ -616,6 +916,38 @@ function activityBadgeClass(label?: string): string {
         </div>
       </div>
     </template>
+
+    <!-- 编辑单个线索标签与备注弹窗 -->
+    <div
+      v-if="editingNoteLead"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="editingNoteLead = null"
+    >
+      <div class="modal-panel w-full max-w-md space-y-3.5 p-6">
+        <h3 class="text-[15px] font-semibold text-[var(--ink)]">
+          编辑线索跟进备注 · {{ editingNoteLead.name || editingNoteLead.user_id }}
+        </h3>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">分组标签</label>
+          <input v-model="editingTagDraft" class="input" placeholder="如：高意向 / VIP / 已报价" />
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">客户跟进备注</label>
+          <textarea
+            v-model="editingNoteDraft"
+            rows="3"
+            class="textarea text-xs"
+            placeholder="记录客户需求、报价情况或下次跟进时间…"
+          ></textarea>
+        </div>
+        <div class="flex justify-end gap-2 pt-1">
+          <button class="btn" @click="editingNoteLead = null">取消</button>
+          <button class="btn btn-primary" @click="saveNoteEditor">保存</button>
+        </div>
+      </div>
+    </div>
 
     <TargetPickerModal
       :open="pickerOpen"

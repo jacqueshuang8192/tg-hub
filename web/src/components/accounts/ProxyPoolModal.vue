@@ -1,0 +1,310 @@
+<script setup lang="ts">
+/**
+ * 持久化代理资产池管理弹窗组件。
+ *
+ * 支持批量导入/去重保存代理节点、全池并发连通测速、实时展示每个代理绑定的账号密度、
+ * 按「最少绑号 + 最低延迟」均衡分配给已勾选账号，以及坏代理一键平滑故障迁移。
+ */
+import { ref, watch } from 'vue'
+import { Activity, ArrowRightLeft, Globe, Plus, RefreshCw, Trash2, X } from 'lucide-vue-next'
+import { api, type ProxyPoolItem, type ProxyType } from '../../api/client'
+import { askConfirm, toast } from '../../stores/app'
+
+const props = defineProps<{
+  open: boolean
+  selectedAccountIds: string[]
+}>()
+
+const emit = defineEmits<{ (e: 'close'): void }>()
+
+const loading = ref(false)
+const testing = ref(false)
+const importing = ref(false)
+const replacing = ref(false)
+const assigning = ref(false)
+const showImport = ref(false)
+
+const proxies = ref<ProxyPoolItem[]>([])
+const summary = ref({ total: 0, ok: 0, failed: 0, untested: 0 })
+const importLines = ref('')
+const importType = ref<ProxyType>('socks5')
+const importNote = ref('')
+
+watch(
+  () => props.open,
+  (val) => {
+    if (val) {
+      showImport.value = false
+      loadProxies()
+    }
+  },
+)
+
+async function loadProxies() {
+  loading.value = true
+  try {
+    const res = await api.listProxies()
+    proxies.value = res.proxies
+    summary.value = res.summary
+  } catch (e: any) {
+    toast(e.message || '加载代理资产池失败', 'error')
+  } finally {
+    loading.value = false
+  }
+}
+
+async function doImport() {
+  if (!importLines.value.trim()) return toast('请粘贴至少一条代理地址', 'error')
+  importing.value = true
+  try {
+    const res = await api.importProxies({
+      proxy_lines: importLines.value,
+      default_proxy_type: importType.value,
+      note: importNote.value.trim(),
+    })
+    toast(`代理池导入完成：新增 ${res.added} 条，跳过重复 ${res.skipped} 条`, 'success')
+    importLines.value = ''
+    importNote.value = ''
+    showImport.value = false
+    await loadProxies()
+  } catch (e: any) {
+    toast(e.message || '导入失败', 'error')
+  } finally {
+    importing.value = false
+  }
+}
+
+async function testAll(ids: string[] = []) {
+  testing.value = true
+  try {
+    const res = await api.testProxies(ids)
+    toast(`测速完成：可用 ${res.ok_count} 条，失效 ${res.fail_count} 条`, res.fail_count > 0 ? 'info' : 'success')
+    await loadProxies()
+  } catch (e: any) {
+    toast(e.message || '代理测速失败', 'error')
+  } finally {
+    testing.value = false
+  }
+}
+
+async function assignSelectedAccounts() {
+  if (props.selectedAccountIds.length === 0) {
+    return toast('请先在账号列表中勾选要分配代理的账号', 'error')
+  }
+  assigning.value = true
+  try {
+    const res = await api.assignProxiesFromPool(props.selectedAccountIds, true)
+    toast(`已按最少绑号 + 低延迟策略为 ${res.updated} 个账号分配健康代理`, 'success')
+    await loadProxies()
+  } catch (e: any) {
+    toast(e.message || '分配失败', 'error')
+  } finally {
+    assigning.value = false
+  }
+}
+
+async function replaceFailed(deadProxyId?: string) {
+  const ok = await askConfirm({
+    title: deadProxyId ? '替换该代理上的全部绑定账号' : '坏代理一键故障迁移',
+    message: deadProxyId
+      ? '将该代理节点绑定的所有账号自动平滑迁移至池中负载最轻的健康代理，并立即断开旧连接。确认执行？'
+      : '自动找出所有绑定在失效（failed）代理节点上的账号，并迁移至池中负载最轻的健康备用代理。确认执行？',
+    confirmText: '立即切换',
+  })
+  if (!ok) return
+  replacing.value = true
+  try {
+    const res = await api.replaceFailedProxies(deadProxyId)
+    if (res.replaced === 0) {
+      toast('没有发现绑定在失效代理上的账号需要迁移', 'info')
+    } else {
+      toast(`已平滑迁移 ${res.replaced} 个受影响账号至健康备用代理`, 'success')
+      await loadProxies()
+    }
+  } catch (e: any) {
+    toast(e.message || '切换失败', 'error')
+  } finally {
+    replacing.value = false
+  }
+}
+
+async function removeProxy(p: ProxyPoolItem) {
+  try {
+    await api.deleteProxy(p.id)
+    proxies.value = proxies.value.filter((x) => x.id !== p.id)
+    await loadProxies()
+    toast(`已移除代理 ${p.endpoint}`, 'info')
+  } catch (e: any) {
+    toast(e.message || '移除失败', 'error')
+  }
+}
+
+function proxyStatusBadge(st: ProxyPoolItem['status']): string {
+  if (st === 'ok') return 'badge-green'
+  if (st === 'failed') return 'badge-red'
+  return 'badge-gray'
+}
+
+function proxyStatusLabel(st: ProxyPoolItem['status']): string {
+  if (st === 'ok') return '健康可用'
+  if (st === 'failed') return '已失效'
+  return '未测速'
+}
+</script>
+
+<template>
+  <div v-if="open" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="emit('close')">
+    <div class="modal-panel flex max-h-[90dvh] w-full max-w-4xl flex-col overflow-hidden">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-6 py-4">
+        <div class="flex items-center gap-2.5">
+          <div class="flex h-8 w-8 items-center justify-center rounded-[6px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
+            <Globe class="h-4 w-4" />
+          </div>
+          <div>
+            <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">持久化代理资产池与故障切换</h3>
+            <p class="mt-0.5 text-xs text-[var(--muted)] tabular-nums">
+              共 {{ summary.total }} 条 · 健康 {{ summary.ok }} · 失效 {{ summary.failed }} · 未测速 {{ summary.untested }}
+            </p>
+          </div>
+        </div>
+        <button class="btn btn-ghost btn-sm" @click="emit('close')">
+          <X class="h-4 w-4" />
+        </button>
+      </div>
+
+      <!-- 工具栏 -->
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-6 py-3">
+        <div class="flex flex-wrap items-center gap-2">
+          <button class="btn btn-primary btn-xs" @click="showImport = !showImport">
+            <Plus class="h-3.5 w-3.5" />
+            {{ showImport ? '收起导入框' : '批量导入代理' }}
+          </button>
+          <button class="btn btn-xs" :disabled="testing || summary.total === 0" @click="testAll()">
+            <Activity class="h-3.5 w-3.5" :class="{ 'animate-pulse': testing }" />
+            {{ testing ? '全池测速中…' : '全池并发测速' }}
+          </button>
+          <button
+            class="btn btn-xs"
+            :disabled="assigning || selectedAccountIds.length === 0 || summary.total === 0"
+            title="按最少绑号 + 最低延迟均衡分配健康代理给当前列表已勾选的账号"
+            @click="assignSelectedAccounts"
+          >
+            {{ assigning ? '分配中…' : `均衡分配给已选账号 (${selectedAccountIds.length})` }}
+          </button>
+          <button
+            v-if="summary.failed > 0"
+            class="btn btn-danger btn-xs"
+            :disabled="replacing"
+            @click="replaceFailed()"
+          >
+            <ArrowRightLeft class="h-3.5 w-3.5" />
+            {{ replacing ? '迁移中…' : `坏代理一键故障迁移 (${summary.failed})` }}
+          </button>
+        </div>
+        <button class="btn btn-xs" :disabled="loading" @click="loadProxies">
+          <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': loading }" />
+          刷新
+        </button>
+      </div>
+
+      <!-- 折叠导入抽屉 -->
+      <div v-if="showImport" class="space-y-2.5 border-b border-[var(--line-subtle)] bg-[var(--accent-soft)]/40 px-6 py-3.5 text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="font-medium text-[var(--ink)]">每行一条代理（支持 `socks5://user:pass@ip:port` / `ip:port:user:pass` / `ip:port`）</span>
+          <div class="flex items-center gap-2">
+            <input v-model="importNote" class="input !w-36 !bg-[var(--surface)] !py-1 !text-xs" placeholder="批次备注/地区…" />
+            <select v-model="importType" class="select !w-auto !bg-[var(--surface)] !py-1 !text-xs">
+              <option value="socks5">默认 SOCKS5</option>
+              <option value="http">默认 HTTP</option>
+            </select>
+          </div>
+        </div>
+        <textarea
+          v-model="importLines"
+          rows="4"
+          class="textarea mono !bg-[var(--surface)] text-xs"
+          placeholder="socks5://user:pass@1.2.3.4:1080&#10;5.6.7.8:1080:user:pass"
+        ></textarea>
+        <div class="flex justify-end gap-2">
+          <button class="btn btn-xs" @click="showImport = false">取消</button>
+          <button class="btn btn-primary btn-xs" :disabled="importing" @click="doImport">
+            {{ importing ? '入库中…' : '解析并入库' }}
+          </button>
+        </div>
+      </div>
+
+      <!-- 代理列表表格 -->
+      <div class="table-wrap flex-1 overflow-y-auto px-2 py-2">
+        <div v-if="loading && proxies.length === 0" class="py-12 text-center text-xs text-[var(--muted)]">
+          加载代理池中…
+        </div>
+        <table v-else class="data-table">
+          <thead>
+            <tr>
+              <th>代理节点</th>
+              <th>状态 / 延迟</th>
+              <th>已绑账号数</th>
+              <th>备注 / 最近检测</th>
+              <th class="w-40 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="proxies.length === 0">
+              <td colspan="5" class="py-12 text-center text-xs text-[var(--muted)]">
+                暂无保存的代理资产，点击左上角「批量导入代理」建立可复用代理库。
+              </td>
+            </tr>
+            <tr v-for="p in proxies" :key="p.id">
+              <td>
+                <div class="mono text-xs font-semibold text-[var(--ink)]">{{ p.endpoint }}</div>
+                <div class="mt-0.5 text-[11px] text-[var(--muted)]">
+                  {{ p.has_auth ? `认证用户: ${p.username || '已设账密'}` : '无账密认证' }}
+                </div>
+              </td>
+              <td>
+                <div class="flex items-center gap-1.5">
+                  <span class="badge" :class="proxyStatusBadge(p.status)">{{ proxyStatusLabel(p.status) }}</span>
+                  <span v-if="p.status === 'ok' && p.latency_ms > 0" class="mono tabular-nums text-[11px] text-[var(--muted)]">
+                    {{ p.latency_ms }}ms
+                  </span>
+                </div>
+                <div v-if="p.last_error" class="mt-0.5 max-w-[200px] truncate text-[11px] text-rose-600" :title="p.last_error">
+                  {{ p.last_error }}
+                </div>
+              </td>
+              <td>
+                <span
+                  class="badge tabular-nums"
+                  :class="p.bound_accounts >= 5 ? 'badge-amber' : p.bound_accounts > 0 ? 'badge-blue' : 'badge-gray'"
+                >
+                  {{ p.bound_accounts }} 号
+                </span>
+              </td>
+              <td class="text-xs text-[var(--muted)]">
+                <div v-if="p.note" class="text-[var(--ink-secondary)]">{{ p.note }}</div>
+                <div class="tabular-nums text-[11px]">{{ p.last_checked_at || '尚未测速' }}</div>
+              </td>
+              <td class="text-right">
+                <div class="inline-flex items-center gap-1">
+                  <button
+                    v-if="p.bound_accounts > 0"
+                    class="btn btn-xs"
+                    title="将此节点绑定的账号全部平滑迁移至其他健康代理"
+                    :disabled="replacing"
+                    @click="replaceFailed(p.id)"
+                  >
+                    迁移
+                  </button>
+                  <button class="btn btn-xs" :disabled="testing" @click="testAll([p.id])">测速</button>
+                  <button class="btn btn-ghost btn-xs text-rose-600" @click="removeProxy(p)">
+                    <Trash2 class="h-3 w-3" />
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</template>

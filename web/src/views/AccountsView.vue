@@ -39,6 +39,7 @@ import {
 import AccountSecurityModal from '../components/accounts/AccountSecurityModal.vue'
 import BatchProxyModal from '../components/accounts/BatchProxyModal.vue'
 import PhoneLoginModal from '../components/accounts/PhoneLoginModal.vue'
+import ProxyPoolModal from '../components/accounts/ProxyPoolModal.vue'
 import { askConfirm, store, toast } from '../stores/app'
 
 const emit = defineEmits<{ (e: 'open-history', accountId: string): void }>()
@@ -46,10 +47,69 @@ const emit = defineEmits<{ (e: 'open-history', accountId: string): void }>()
 const search = ref('')
 const statusFilter = ref<'all' | 'valid' | 'restricted' | 'invalid' | 'unchecked'>('all')
 const tagFilter = ref('')
+const proxyHostFilter = ref('')
+const checkConcurrency = ref<number>(3)
 const page = ref(1)
 const pageSize = ref(10)
 const selectedIds = ref<Set<string>>(new Set())
 const exporting = ref(false)
+
+/** 统计各独立代理 IP:Port 被多少账号共享（防多号共 IP 连坐风控）。 */
+function proxyEndpointKey(a: AccountRecord): string {
+  if (a.connection.mode === 'proxy' && a.connection.addr) {
+    return `${a.connection.proxy_type}://${a.connection.addr.toLowerCase()}:${a.connection.port}`
+  }
+  return ''
+}
+
+const proxyDensityMap = computed(() => {
+  const counts = new Map<string, number>()
+  for (const a of store.accounts) {
+    const k = proxyEndpointKey(a)
+    if (k) counts.set(k, (counts.get(k) || 0) + 1)
+  }
+  return counts
+})
+
+const crowdedProxies = computed(() =>
+  Array.from(proxyDensityMap.value.entries())
+    .filter(([, count]) => count >= 5)
+    .sort((a, b) => b[1] - a[1]),
+)
+
+function exportFilteredCsv() {
+  if (filtered.value.length === 0) return toast('当前筛选结果为空', 'info')
+  const esc = (v: string) => {
+    const raw = String(v ?? '')
+    const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw
+    return `"${safe.replace(/"/g, '""')}"`
+  }
+  const rows = [
+    ['phone', 'name', 'username', 'status', 'restriction_status', 'restriction_until', 'tags', 'proxy', 'remark'].join(','),
+    ...filtered.value.map((a) =>
+      [
+        esc(a.phone),
+        esc(a.name),
+        esc(a.username ? `@${a.username}` : ''),
+        esc(a.status),
+        esc(a.restriction_status || ''),
+        esc(a.restriction_until || ''),
+        esc((a.tags || []).join(' ')),
+        esc(connectionLabel(a.connection)),
+        esc(a.remark || ''),
+      ].join(','),
+    ),
+  ]
+  const blob = new Blob(['\uFEFF' + rows.join('\n')], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `tg-accounts-${Date.now()}.csv`
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
 
 // Import modal (files/ZIP/tdata + StringSession tab)
 const showImport = ref(false)
@@ -168,8 +228,9 @@ async function submitTagsModal() {
   }
 }
 
-// 批量代理弹窗开关
+// 批量代理弹窗与持久化代理资产池开关
 const showBatchProxy = ref(false)
+const showProxyPool = ref(false)
 
 // Connection modal
 const connAccount = ref<AccountRecord | null>(null)
@@ -215,6 +276,9 @@ const filtered = computed(() => {
       if ((a.tags || []).length > 0) return false
     } else if (tagFilter.value) {
       if (!(a.tags || []).includes(tagFilter.value)) return false
+    }
+    if (proxyHostFilter.value) {
+      if (proxyEndpointKey(a) !== proxyHostFilter.value) return false
     }
     if (!q) return true
     return (
@@ -431,8 +495,8 @@ async function startLoginCheck() {
   const ids = Array.from(selectedIds.value)
   if (ids.length === 0) return toast('请先勾选账号', 'error')
   try {
-    const task = await api.checkLogin(ids)
-    toast(`已启动登录检测（${ids.length} 个账号）`, 'success')
+    const task = await api.checkLogin(ids, undefined, checkConcurrency.value)
+    toast(`已启动登录检测（${ids.length} 个账号 · 并发 ${checkConcurrency.value}）`, 'success')
     store.detailTaskId = task.id
   } catch (e: any) {
     toast(e.message, 'error')
@@ -444,13 +508,13 @@ async function startRestrictionCheck() {
   if (ids.length === 0) return toast('请先勾选账号', 'error')
   const ok = await askConfirm({
     title: '批量检测双向状态',
-    message: `将使用已选的 ${ids.length} 个账号，分别向官方 @SpamBot 发送 /start 并解析回复原文。\n\n不会联系任何陌生人，也不会自动提交申诉。`,
+    message: `将使用已选的 ${ids.length} 个账号（并发 ${checkConcurrency.value} 号），分别向官方 @SpamBot 发送 /start 并解析回复原文。\n\n不会联系任何陌生人，也不会自动提交申诉。`,
     confirmText: '开始检测',
   })
   if (!ok) return
   try {
-    const task = await api.checkRestrictions(ids)
-    toast(`已启动双向检测（${ids.length} 个账号）`, 'success')
+    const task = await api.checkRestrictions(ids, undefined, checkConcurrency.value)
+    toast(`已启动双向检测（${ids.length} 个账号 · 并发 ${checkConcurrency.value}）`, 'success')
     store.detailTaskId = task.id
   } catch (e: any) {
     toast(e.message, 'error')
@@ -625,6 +689,16 @@ async function runMuteArchive(saveExcl: boolean) {
             {{ exporting ? '打包中…' : selectedIds.size > 0 ? `导出已选 (${selectedIds.size})` : '导出全部备份' }}
           </button>
           <div class="mx-0.5 hidden h-5 w-px bg-slate-200 sm:block"></div>
+          <select
+            v-model.number="checkConcurrency"
+            class="select !w-auto !py-1.5 !text-xs"
+            title="登录检测与双向检测并发账号数（独立代理建议 3–5 并发，可提速 3–5 倍）"
+          >
+            <option :value="1">体检 1并发</option>
+            <option :value="2">体检 2并发</option>
+            <option :value="3">体检 3并发</option>
+            <option :value="5">体检 5并发</option>
+          </select>
           <button class="btn" :disabled="selectedIds.size === 0" @click="startLoginCheck">
             <RefreshCw class="h-3.5 w-3.5" />
             检测登录 <span v-if="selectedIds.size" class="tabular-nums">({{ selectedIds.size }})</span>
@@ -636,6 +710,14 @@ async function runMuteArchive(saveExcl: boolean) {
           <button class="btn" :disabled="selectedIds.size === 0" @click="openBatchProxy">
             <Globe class="h-3.5 w-3.5" />
             批量代理
+          </button>
+          <button
+            class="btn"
+            title="管理可复用代理资产池、并发测速与坏代理一键故障迁移"
+            @click="showProxyPool = true"
+          >
+            <Globe class="h-3.5 w-3.5 text-[var(--accent)]" />
+            代理资产池
           </button>
           <button
             class="btn"
@@ -686,6 +768,10 @@ async function runMuteArchive(saveExcl: boolean) {
         </div>
 
         <div class="flex flex-wrap items-center gap-1.5">
+          <button v-if="filtered.length > 0" class="btn btn-xs" @click="exportFilteredCsv">
+            <Download class="h-3 w-3" />
+            导出清单 CSV
+          </button>
           <button v-if="store.accounts.length > 0" class="btn btn-xs" @click="selectValidAccounts">
             全选可用
           </button>
@@ -696,6 +782,47 @@ async function runMuteArchive(saveExcl: boolean) {
             取消勾选 ({{ selectedIds.size }})
           </button>
         </div>
+      </div>
+
+      <!-- 同代理 IP 绑号过密风控提示条 -->
+      <div
+        v-if="crowdedProxies.length > 0 || proxyHostFilter"
+        class="flex flex-wrap items-center gap-2 rounded-[6px] border border-amber-300/70 bg-amber-50/75 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200"
+      >
+        <ShieldAlert class="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+        <span class="font-medium">同代理 IP 过密告警（≥5 号共用易连坐）：</span>
+        <button
+          v-for="[ep, cnt] in crowdedProxies.slice(0, 5)"
+          :key="ep"
+          type="button"
+          class="mono cursor-pointer rounded px-1.5 py-0.5 text-[11px] transition"
+          :class="
+            proxyHostFilter === ep
+              ? 'bg-amber-600 text-white'
+              : 'bg-amber-200/70 text-amber-900 hover:bg-amber-300/80 dark:bg-amber-500/20 dark:text-amber-200'
+          "
+          @click="
+            () => {
+              proxyHostFilter = proxyHostFilter === ep ? '' : ep
+              page = 1
+            }
+          "
+        >
+          {{ ep }} (×{{ cnt }})
+        </button>
+        <button
+          v-if="proxyHostFilter"
+          type="button"
+          class="ml-auto font-semibold underline"
+          @click="
+            () => {
+              proxyHostFilter = ''
+              page = 1
+            }
+          "
+        >
+          清除 IP 筛选
+        </button>
       </div>
 
       <!-- 账号分组标签快捷筛选栏 -->
@@ -880,13 +1007,22 @@ async function runMuteArchive(saveExcl: boolean) {
                   <span v-else class="text-xs text-slate-400">尚未检测</span>
                 </td>
                 <td class="whitespace-nowrap">
-                  <button
-                    class="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-[#1e56d9]"
-                    @click="openConnection(a)"
-                  >
-                    <Globe class="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                    {{ connectionLabel(a.connection) }}
-                  </button>
+                  <div class="inline-flex items-center gap-1">
+                    <button
+                      class="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-[#1e56d9]"
+                      @click="openConnection(a)"
+                    >
+                      <Globe class="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                      {{ connectionLabel(a.connection) }}
+                    </button>
+                    <span
+                      v-if="proxyEndpointKey(a) && (proxyDensityMap.get(proxyEndpointKey(a)) || 0) >= 4"
+                      class="badge badge-amber tabular-nums"
+                      :title="`共有 ${proxyDensityMap.get(proxyEndpointKey(a))} 个账号绑定此代理节点`"
+                    >
+                      ×{{ proxyDensityMap.get(proxyEndpointKey(a)) }}
+                    </span>
+                  </div>
                 </td>
                 <td class="whitespace-nowrap text-right">
                   <div class="inline-flex items-center gap-1">
@@ -1063,6 +1199,13 @@ async function runMuteArchive(saveExcl: boolean) {
       :open="showBatchProxy"
       :account-ids="Array.from(selectedIds)"
       @close="showBatchProxy = false"
+    />
+
+    <!-- 持久化代理资产池与坏代理故障切换弹窗 -->
+    <ProxyPoolModal
+      :open="showProxyPool"
+      :selected-account-ids="Array.from(selectedIds)"
+      @close="showProxyPool = false"
     />
 
     <!-- Batch Remark Modal -->

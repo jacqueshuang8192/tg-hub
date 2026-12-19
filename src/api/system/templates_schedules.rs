@@ -224,6 +224,133 @@ pub async fn clean_dead_groups_from_presets(
     })))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct LeaveDeadGroupsReq {
+    #[serde(default)]
+    pub group_ids: Vec<i64>,
+    #[serde(default)]
+    pub group_titles: Vec<String>,
+    pub interval: Option<u64>,
+    pub interval_max: Option<u64>,
+}
+
+/// 一键为智能死群诊断命中的群组组装批量退群任务（从各号已加群缓存与预设反查目标，自动跳过登录失效与群主身份）。
+pub async fn leave_dead_groups(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<LeaveDeadGroupsReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.group_ids.is_empty() && req.group_titles.is_empty() {
+        return Err(AppError::bad_request("请指定要退出的死群 ID 或名称"));
+    }
+    let norm_titles: std::collections::HashSet<String> = req
+        .group_titles
+        .iter()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let id_set: std::collections::HashSet<i64> = req.group_ids.iter().copied().collect();
+
+    let accounts = state.storage.list_accounts()?;
+    let mut seen_pairs: std::collections::HashSet<(String, i64)> = std::collections::HashSet::new();
+    let mut targets: Vec<BroadcastTarget> = Vec::new();
+    let mut skipped_creators = 0usize;
+
+    for acc in &accounts {
+        if acc.status == "登录失效" {
+            continue;
+        }
+        if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
+            for g in groups {
+                let matched = id_set.contains(&g.id)
+                    || (!norm_titles.is_empty()
+                        && norm_titles.contains(&g.title.trim().to_ascii_lowercase()));
+                if !matched {
+                    continue;
+                }
+                if g.is_creator {
+                    skipped_creators += 1;
+                    continue;
+                }
+                if seen_pairs.insert((acc.id.clone(), g.id)) {
+                    targets.push(BroadcastTarget {
+                        account_id: acc.id.clone(),
+                        account_label: acc.display_label(),
+                        group_id: g.id,
+                        group_title: g.title,
+                        group_type: g.group_type,
+                        access_hash: g.access_hash,
+                        peer_kind: g.peer_kind,
+                        topic_id: None,
+                    });
+                }
+            }
+        }
+    }
+
+    // 若部分账号尚未拉取已加群缓存，尝试从目标预设中补充反查
+    if let Ok(presets) = state.storage.list_target_presets() {
+        let valid_acc_ids: std::collections::HashSet<&str> = accounts
+            .iter()
+            .filter(|a| a.status != "登录失效")
+            .map(|a| a.id.as_str())
+            .collect();
+        for p in presets {
+            for t in p.targets {
+                if !valid_acc_ids.contains(t.account_id.as_str()) {
+                    continue;
+                }
+                let matched = id_set.contains(&t.group_id)
+                    || (!norm_titles.is_empty()
+                        && norm_titles.contains(&t.group_title.trim().to_ascii_lowercase()));
+                if matched && seen_pairs.insert((t.account_id.clone(), t.group_id)) {
+                    targets.push(t);
+                }
+            }
+        }
+    }
+
+    if targets.is_empty() {
+        return Err(AppError::bad_request(if skipped_creators > 0 {
+            format!("命中的 {skipped_creators} 个死群均为当前账号自建群主，已自动跳过保护")
+        } else {
+            "未在已加群缓存或目标预设中匹配到可退出的死群（请先在账号管理刷新已加群列表）".to_string()
+        }));
+    }
+
+    let interval = req.interval.unwrap_or(5).clamp(1, 3600);
+    let interval_max = req.interval_max.map(|m| m.clamp(interval, 3600));
+    let target_count = targets.len();
+    let cfg = crate::tasks::workers::LeaveGroupsTaskConfig {
+        targets,
+        interval,
+        interval_max,
+    };
+    let task_name = format!(
+        "[死群治理] 批量退群 {} 个 · {}",
+        target_count,
+        chrono::Local::now().format("%H:%M:%S")
+    );
+    let task = state.tasks.start_task(
+        task_name.clone(),
+        crate::models::TaskKind::LeaveGroups,
+        serde_json::to_value(cfg).unwrap_or_default(),
+        target_count,
+    )?;
+    state.tasks.append_audit_log(
+        "-",
+        "一键退出死群",
+        "成功",
+        &format!("已启动批量退群任务（{target_count} 个目标，跳过群主 {skipped_creators} 个）"),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "task": task,
+        "target_count": target_count,
+        "skipped_creators": skipped_creators,
+    })))
+}
+
 // ---------- Scheduled Jobs (Once / Daily Unattended Automation) ----------
 
 pub async fn list_schedules(State(state): State<AppState>) -> AppResult<Json<Vec<ScheduledJob>>> {
@@ -268,6 +395,23 @@ pub(crate) fn validate_schedule_payload(
         parts.next().is_none() && h <= 23 && m <= 59
     };
 
+    if let Some(j) = payload.get("jitter_minutes").and_then(|v| v.as_u64()) {
+        if j > 180 {
+            return Err(AppError::bad_request("定时任务随机抖动上限为 180 分钟"));
+        }
+    }
+    if let Some(arr) = payload.get("weekdays").and_then(|v| v.as_array()) {
+        for item in arr {
+            let valid = item
+                .as_u64()
+                .map(|d| (1..=7).contains(&d))
+                .unwrap_or(false);
+            if !valid {
+                return Err(AppError::bad_request("星期筛选仅支持 1（周一）至 7（周日）"));
+            }
+        }
+    }
+
     match job_type {
         "broadcast" => {
             let cfg: BroadcastTaskConfig = serde_json::from_value(payload.clone())
@@ -306,9 +450,13 @@ pub(crate) fn validate_schedule_payload(
             let cfg: WarmupTaskConfig = serde_json::from_value(payload.clone())
                 .map_err(|e| AppError::bad_request(format!("定时养号配置格式无效: {e}")))?;
             let has_channels = cfg.channel_links.iter().any(|s| !s.trim().is_empty());
-            if !has_channels && !cfg.save_note_to_self {
+            if !has_channels
+                && !cfg.save_note_to_self
+                && !cfg.browse_joined_groups
+                && !cfg.enable_p2p_chat
+            {
                 return Err(AppError::bad_request(
-                    "定时养号计划请至少填写一个公开频道，或启用收藏夹保活",
+                    "定时养号计划请至少启用一项养号动作（公开频道 / 浏览已加群 / 收藏夹备忘 / 池内互聊）",
                 ));
             }
             if cfg.action_interval_min > 3600

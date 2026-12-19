@@ -45,6 +45,7 @@ const dailyLimitPerAccount = ref<number>(
   typeof initDraft.dailyLimitPerAccount === 'number' ? initDraft.dailyLimitPerAccount : 0,
 )
 const shuffleTargets = ref<boolean>(Boolean(initDraft.shuffleTargets))
+const autoMuteArchive = ref<boolean>(Boolean(initDraft.autoMuteArchive))
 const parseInfo = ref<{ count: number; folder_count: number } | null>(null)
 
 watch(
@@ -58,6 +59,7 @@ watch(
     concurrency,
     dailyLimitPerAccount,
     shuffleTargets,
+    autoMuteArchive,
   ],
   () => {
     if (draftCtrl.isSuppressed()) return
@@ -71,6 +73,7 @@ watch(
       concurrency: concurrency.value,
       dailyLimitPerAccount: dailyLimitPerAccount.value,
       shuffleTargets: shuffleTargets.value,
+      autoMuteArchive: autoMuteArchive.value,
     })
   },
 )
@@ -183,6 +186,7 @@ async function createJoinTask() {
     const extraNotes: string[] = [`并发 ${concurrency.value} 号`]
     if (dailyLimitPerAccount.value > 0) extraNotes.push(`单号日上限 ${dailyLimitPerAccount.value} 群`)
     if (shuffleTargets.value) extraNotes.push('每号随机乱序加群')
+    if (autoMuteArchive.value) extraNotes.push('入群自动静音归档')
     const ok = await askConfirm({
       title: '确认创建批量加群任务',
       message: `${ids.length} 个账号 × ${parsed.count} 个链接（含 ${parsed.folder_count} 个共享文件夹）\n单群间隔 ${giText}，切换账号间隔 ${accountInterval.value} 秒（${extraNotes.join(' · ')}）。\n加群成功后将自动刷新本地已加群缓存，方便直接勾选群发。\n\n停止任务不会退群或撤回已提交的入群申请。`,
@@ -199,6 +203,7 @@ async function createJoinTask() {
       concurrency: Number(concurrency.value) || 1,
       daily_limit_per_account: Math.max(0, Number(dailyLimitPerAccount.value) || 0),
       shuffle_targets: shuffleTargets.value,
+      auto_mute_archive: autoMuteArchive.value,
     })
     draftCtrl.runSilently(() => {
       taskName.value = ''
@@ -362,7 +367,14 @@ async function del(id: string) {
             <div class="flex flex-wrap items-center gap-3 text-xs text-slate-600">
               <label class="flex cursor-pointer items-center gap-1.5">
                 <input v-model="shuffleTargets" type="checkbox" />
-                <span>每号随机打乱加群顺序（防多号同步加同群）</span>
+                <span>每号随机打乱加群顺序</span>
+              </label>
+              <label
+                class="flex cursor-pointer items-center gap-1.5"
+                title="加入群组/频道成功后自动执行静音通知并移入归档文件夹，避免大群刷屏污染收件箱"
+              >
+                <input v-model="autoMuteArchive" type="checkbox" />
+                <span>入群后自动静音归档</span>
               </label>
               <span v-if="parseInfo" class="badge badge-blue tabular-nums">
                 已解析 {{ parseInfo.count }} 个（文件夹 {{ parseInfo.folder_count }}）

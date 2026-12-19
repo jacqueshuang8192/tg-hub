@@ -1,11 +1,15 @@
 //! 自动化养号 / 账号保活后台任务执行器（Warmup）。
 //!
-//! 模拟真实人类日常浏览行为，逐步提升新号/协议号信任度：
-//! 1. 浏览配置的公开频道/群组最新帖子并标记已读；
-//! 2. 随机对近期帖子发送正向 Emoji 表情互动（`messages.sendReaction`）；
-//! 3. 可选向账号自身收藏夹（Saved Messages）发送简短 Spintax 日常备忘。
+//! 模拟真实人类日常活跃行为，逐步提升新号/协议号信任度：
+//! 1. 随机抽样浏览配置的公开频道/群组最新帖子并标记已读，模拟自然阅读停留；
+//! 2. 按可配置概率（默认 65%）随机对近期帖子发送正向 Emoji 表情互动（`messages.sendReaction`）；
+//! 3. 可选浏览账号自身已加入的群组并标记已读；
+//! 4. 可选向账号自身收藏夹（Saved Messages）发送简短 Spintax 日常备忘；
+//! 5. 可选开启「账号池内互聊养号（P2P Warmup）」：将同批健康账号随机两两配对，
+//!    携带 `SetTyping` 输入状态互发自然短句并互相标记已读回复。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use grammers_client::message::InputMessage;
@@ -13,39 +17,63 @@ use grammers_tl_types as tl;
 use rand::Rng;
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{extract_wait_error, is_auth_invalid_error, safe_invocation_error};
-use crate::models::TaskRecord;
+use crate::models::{AccountRecord, TaskRecord};
 use crate::tasks::TaskManager;
+use crate::telegram::group_ops::load_dialog_map;
 use crate::telegram::history_ops::mark_dialog_read;
 use crate::telegram::limiter::{pick_interval, sleep_with_countdown};
 use crate::telegram::parser::render_spintax;
 
 use super::load_account_map;
 
-/// 自动化养号任务配置。
+/// 自动化养号任务配置（全部新增字段均提供 `serde(default)` 以 100% 向后兼容已有定时任务配置）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WarmupTaskConfig {
+    #[serde(default)]
     pub account_ids: Vec<String>,
+    /// 可选按账号分组标签动态筛选健康账号（定时养号新导入打标即自动纳管）
+    #[serde(default)]
+    pub account_tags: Vec<String>,
     /// 供浏览互动的公开频道/群组列表（支持 `@username` 或 `https://t.me/username`）
     #[serde(default)]
     pub channel_links: Vec<String>,
+    /// 每次每号从频道列表中随机抽样浏览的数量（`0` 表示浏览全部）
+    #[serde(default)]
+    pub channels_per_run: usize,
     /// 是否阅读最新帖子并标记已读
     #[serde(default = "default_true_wu")]
     pub read_messages: bool,
     /// 是否对近期帖子随机发送正向 Emoji 互动
     #[serde(default = "default_true_wu")]
     pub send_reactions: bool,
+    /// 单频道点赞触发概率（0–100，默认 65%，避免 100% 机械全赞特征）
+    #[serde(default = "default_reaction_prob")]
+    pub reaction_probability: u8,
     /// 自定义 Emoji 候选池
     #[serde(default = "default_warmup_emojis")]
     pub reaction_emojis: Vec<String>,
+    /// 是否顺带浏览 1–3 个自身已加入的群组并标记已读
+    #[serde(default)]
+    pub browse_joined_groups: bool,
     /// 是否向自身收藏夹发送一条日常笔记保活
     #[serde(default)]
     pub save_note_to_self: bool,
     /// 收藏夹保活文案池（支持 Spintax）
     #[serde(default)]
     pub self_messages: Vec<String>,
+    /// 是否开启账号池内互聊养号（P2P Warmup：需要至少 2 个具备 `@username` 的健康账号）
+    #[serde(default)]
+    pub enable_p2p_chat: bool,
+    /// 互聊养号自然日常短句池（支持 Spintax）
+    #[serde(default = "default_p2p_messages")]
+    pub p2p_messages: Vec<String>,
+    /// 多账号并发养号数（1..=5，默认 1 串行）
+    #[serde(default = "default_wu_conc")]
+    pub concurrency: usize,
     /// 单频道动作随机间隔下限（秒）
     #[serde(default = "default_wu_min")]
     pub action_interval_min: u64,
@@ -69,6 +97,12 @@ fn default_wu_max() -> u64 {
 fn default_wu_acc() -> u64 {
     5
 }
+fn default_wu_conc() -> usize {
+    1
+}
+fn default_reaction_prob() -> u8 {
+    65
+}
 fn default_warmup_emojis() -> Vec<String> {
     vec![
         "👍".into(),
@@ -76,6 +110,14 @@ fn default_warmup_emojis() -> Vec<String> {
         "🔥".into(),
         "🎉".into(),
         "👏".into(),
+    ]
+}
+fn default_p2p_messages() -> Vec<String> {
+    vec![
+        "{你好呀|哈喽|嗨}，{最近怎么样|今天忙不忙}？".into(),
+        "{挺好的|还可以|刚忙完}，{你那边呢|最近还好吗}？".into(),
+        "{一切顺利|都挺稳的}，{有空常联系|回聊}！".into(),
+        "{早安|下午好|晚上好}，{今天状态不错|天气挺好}".into(),
     ]
 }
 
@@ -96,9 +138,66 @@ fn clean_channel_username(raw: &str) -> Option<String> {
     Some(uname.to_string())
 }
 
-/// 执行批量自动化养号任务（支持断点续跑与每日定时调度）。
+/// 纯函数：将具备公开 `@username` 的账号列表随机两两配对，用于 P2P 互聊养号。
+pub(crate) fn build_p2p_pairs(mut ids_with_username: Vec<(String, String)>) -> Vec<((String, String), (String, String))> {
+    if ids_with_username.len() < 2 {
+        return Vec::new();
+    }
+    ids_with_username.shuffle(&mut rand::rng());
+    let mut pairs = Vec::with_capacity(ids_with_username.len() / 2);
+    let mut iter = ids_with_username.into_iter();
+    while let (Some(a), Some(b)) = (iter.next(), iter.next()) {
+        pairs.push((a, b));
+    }
+    pairs
+}
+
+/// 根据 `account_ids` 与 `account_tags` 联合解析最终待养号的健康账号 ID 列表（保序去重）。
+pub(crate) fn resolve_warmup_account_ids(
+    cfg: &WarmupTaskConfig,
+    all_accounts: &[AccountRecord],
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let invalid: HashSet<&str> = all_accounts
+        .iter()
+        .filter(|a| a.status == "登录失效")
+        .map(|a| a.id.as_str())
+        .collect();
+
+    if !cfg.account_tags.is_empty() {
+        let wanted: HashSet<String> = cfg
+            .account_tags
+            .iter()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        for a in all_accounts {
+            if a.status == "登录失效" {
+                continue;
+            }
+            if a.tags
+                .iter()
+                .any(|t| wanted.contains(&t.trim().to_ascii_lowercase()))
+            {
+                if seen.insert(a.id.clone()) {
+                    out.push(a.id.clone());
+                }
+            }
+        }
+    }
+    for id in &cfg.account_ids {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && !invalid.contains(trimmed) && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// 执行批量自动化养号任务（支持多号并发、随机频道抽样、概率点赞、浏览已加群、P2P 互聊、断点续跑与每日定时调度）。
 pub(super) async fn run_warmup(
-    mgr: &TaskManager,
+    mgr: &Arc<TaskManager>,
     task: &mut TaskRecord,
     skip_keys: &HashSet<String>,
     cancel: &CancellationToken,
@@ -116,252 +215,596 @@ pub(super) async fn run_warmup(
         .iter()
         .filter_map(|s| clean_channel_username(s))
         .collect();
-    if channels.is_empty() && !cfg.save_note_to_self {
+    if channels.is_empty()
+        && !cfg.save_note_to_self
+        && !cfg.browse_joined_groups
+        && !cfg.enable_p2p_chat
+    {
         mgr.finish_worker(
             task,
             "异常结束",
-            "请至少填写一个公开频道用户名或开启收藏夹保活",
+            "请至少启用一项养号动作（公开频道 / 已加群浏览 / 收藏夹备忘 / 池内互聊）",
         );
         return;
     }
 
-    let emojis = if cfg.reaction_emojis.is_empty() {
+    let emojis = Arc::new(if cfg.reaction_emojis.is_empty() {
         default_warmup_emojis()
     } else {
         cfg.reaction_emojis.clone()
+    });
+    let settings = Arc::new(mgr.storage.get_settings().unwrap_or_default());
+    let all_accounts = mgr.storage.list_accounts().unwrap_or_default();
+    let acc_map = Arc::new(load_account_map(mgr));
+    let account_ids = if cfg.account_ids.is_empty() && !cfg.account_tags.is_empty() {
+        resolve_warmup_account_ids(&cfg, &all_accounts)
+    } else {
+        cfg.account_ids.clone()
     };
-    let settings = mgr.storage.get_settings().unwrap_or_default();
-    let acc_map = load_account_map(mgr);
-    task.total = cfg.account_ids.len();
+    if account_ids.is_empty() {
+        mgr.finish_worker(task, "异常结束", "当前无可养号的健康账号");
+        return;
+    }
+
+    let p2p_extra = if cfg.enable_p2p_chat && account_ids.len() >= 2 {
+        account_ids.len() / 2
+    } else {
+        0
+    };
+    task.total = account_ids.len() + p2p_extra;
     mgr.save_task_snapshot(task);
 
-    for (idx, aid) in cfg.account_ids.iter().enumerate() {
-        if cancel.is_cancelled() {
-            break;
-        }
+    let concurrency = cfg.concurrency.clamp(1, 5).min(account_ids.len().max(1));
+    let task_lock = Arc::new(StdMutex::new(task.clone()));
+    let sem = Arc::new(Semaphore::new(concurrency));
+    let channels_arc = Arc::new(channels);
+    let cfg_arc = Arc::new(cfg.clone());
+    let skip_arc = Arc::new(skip_keys.clone());
+    let discovered_usernames: Arc<StdMutex<HashMap<String, String>>> =
+        Arc::new(StdMutex::new(HashMap::new()));
+
+    let mut handles = Vec::with_capacity(account_ids.len());
+    for (idx, aid) in account_ids.iter().enumerate() {
         let key = format!("warmup:{aid}");
-        if skip_keys.contains(&key) {
+        if skip_arc.contains(&key) {
+            if let Some(a) = acc_map.get(aid) {
+                if !a.username.trim().is_empty() {
+                    discovered_usernames
+                        .lock()
+                        .unwrap()
+                        .insert(a.id.clone(), a.username.trim().trim_start_matches('@').to_string());
+                }
+            }
             continue;
         }
-        let Some(acc) = acc_map.get(aid) else {
-            mgr.record_item(&task.id, &key, idx as i64, aid, "养号保活", "失败", "账号不存在");
-            mgr.recount_task_from_items(task);
-            mgr.save_task_snapshot(task);
-            continue;
-        };
+        let aid = aid.clone();
+        let mgr = Arc::clone(mgr);
+        let settings = Arc::clone(&settings);
+        let acc_map = Arc::clone(&acc_map);
+        let task_lock = Arc::clone(&task_lock);
+        let sem = Arc::clone(&sem);
+        let channels_arc = Arc::clone(&channels_arc);
+        let emojis = Arc::clone(&emojis);
+        let cfg_arc = Arc::clone(&cfg_arc);
+        let discovered_usernames = Arc::clone(&discovered_usernames);
+        let cancel = cancel.clone();
 
-        let label = acc.display_label();
-        mgr.record_item(&task.id, &key, idx as i64, &label, "养号保活", "执行中", "正在连接账号");
-
-        let lease = match mgr.acquire_account_session(acc, &settings).await {
-            Ok(l) => l,
-            Err(e) => {
-                let err_str = e.to_string();
-                mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
-                let msg = format!("连接/鉴权失败: {err_str}");
-                mgr.record_item(&task.id, &key, idx as i64, &label, "养号保活", "失败", &msg);
-                mgr.append_log(&acc.phone, "自动养号", "失败", &msg);
-                mgr.recount_task_from_items(task);
-                mgr.save_task_snapshot(task);
-                continue;
-            }
-        };
-        let client = lease.client().clone();
-
-        let mut read_ok = 0usize;
-        let mut react_ok = 0usize;
-        let mut note_ok = false;
-        let mut notes: Vec<String> = Vec::new();
-        let mut hit_flood_wait = false;
-
-        // 每个账号独立随机打乱公开频道浏览顺序，降低多号同轨迹风控特征
-        let mut acc_channels = channels.clone();
-        acc_channels.shuffle(&mut rand::rng());
-
-        for (c_idx, uname) in acc_channels.iter().enumerate() {
-            if cancel.is_cancelled() || hit_flood_wait {
-                break;
-            }
-            let peer_opt = match tokio::time::timeout(
-                Duration::from_secs(15),
-                client.resolve_username(uname),
-            )
-            .await
-            {
-                Ok(Ok(Some(p))) => p.to_ref().await.ok().flatten(),
-                Ok(Err(e)) => {
-                    let msg = safe_invocation_error(&e);
-                    if is_auth_invalid_error(&e) {
-                        lease.invalidate().await;
-                        mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
-                        hit_flood_wait = true;
-                    } else if let Some(wk) = extract_wait_error(&e) {
-                        // 触发限流时同步写入跨任务限流器，避免同号并发任务继续撞限流
-                        mgr.limiter.defer(&acc.id, uname, wk);
-                        hit_flood_wait = true;
-                    }
-                    notes.push(format!("@{uname}: {msg}"));
-                    None
-                }
-                _ => None,
+        handles.push(tokio::spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
             };
-
-            let Some(peer_ref) = peer_opt else {
-                continue;
-            };
-
-            // 读取最新 5 条消息模拟浏览
-            let mut recent_ids: Vec<i32> = Vec::new();
-            let mut iter = client.iter_messages(peer_ref).limit(5);
-            while let Ok(Ok(Some(m))) =
-                tokio::time::timeout(Duration::from_secs(12), iter.next()).await
-            {
-                recent_ids.push(m.id());
+            if cancel.is_cancelled() {
+                return;
             }
-
-            if cfg.read_messages && !recent_ids.is_empty() {
-                if mark_dialog_read(&client, peer_ref).await.is_ok() {
-                    read_ok += 1;
-                }
-            }
-
-            if cfg.send_reactions && !recent_ids.is_empty() {
-                let target_msg_id = recent_ids[rand::rng().random_range(0..recent_ids.len())];
-                let emoji = emojis[rand::rng().random_range(0..emojis.len())].clone();
-                let req = tl::functions::messages::SendReaction {
-                    big: false,
-                    add_to_recent: true,
-                    peer: peer_ref.into(),
-                    msg_id: target_msg_id,
-                    reaction: Some(vec![tl::enums::Reaction::Emoji(
-                        tl::types::ReactionEmoji { emoticon: emoji },
-                    )]),
+            if idx > 0 && cfg_arc.account_interval > 0 {
+                let stagger = if concurrency == 1 {
+                    cfg_arc.account_interval
+                } else {
+                    cfg_arc.account_interval.min(5)
                 };
-                match tokio::time::timeout(Duration::from_secs(12), client.invoke(&req)).await {
-                    Ok(Ok(_)) => {
-                        react_ok += 1;
+                if stagger > 0
+                    && !sleep_with_countdown(stagger, &cancel, |rem| {
+                        let mut t = task_lock.lock().unwrap();
+                        t.countdown = format!("切换养号账号 · {rem}s");
+                        mgr.emit_task_countdown(&t);
+                    })
+                    .await
+                {
+                    return;
+                }
+            }
+
+            let task_id = task_lock.lock().unwrap().id.clone();
+            let Some(acc) = acc_map.get(&aid) else {
+                mgr.record_item(&task_id, &key, idx as i64, &aid, "养号保活", "失败", "账号不存在");
+                let mut t = task_lock.lock().unwrap();
+                mgr.recount_task_from_items(&mut t);
+                mgr.save_task_snapshot(&mut t);
+                return;
+            };
+
+            let label = acc.display_label();
+            mgr.record_item(&task_id, &key, idx as i64, &label, "养号保活", "执行中", "正在连接账号");
+
+            let lease = match mgr.acquire_account_session(acc, &settings).await {
+                Ok(l) => l,
+                Err(e) => {
+                    let err_str = e.to_string();
+                    mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
+                    let msg = format!("连接/鉴权失败: {err_str}");
+                    mgr.record_item(&task_id, &key, idx as i64, &label, "养号保活", "失败", &msg);
+                    mgr.append_log(&acc.phone, "自动养号", "失败", &msg);
+                    let mut t = task_lock.lock().unwrap();
+                    mgr.recount_task_from_items(&mut t);
+                    mgr.save_task_snapshot(&mut t);
+                    return;
+                }
+            };
+            let client = lease.client().clone();
+
+            if !acc.username.trim().is_empty() {
+                discovered_usernames
+                    .lock()
+                    .unwrap()
+                    .insert(acc.id.clone(), acc.username.trim().trim_start_matches('@').to_string());
+            } else if cfg_arc.enable_p2p_chat {
+                if let Ok(Ok(me)) =
+                    tokio::time::timeout(Duration::from_secs(10), client.get_me()).await
+                {
+                    if let Some(u) = me.username() {
+                        if !u.trim().is_empty() {
+                            discovered_usernames
+                                .lock()
+                                .unwrap()
+                                .insert(acc.id.clone(), u.trim().to_string());
+                        }
                     }
+                }
+            }
+
+            let mut read_ok = 0usize;
+            let mut react_ok = 0usize;
+            let mut group_read_ok = 0usize;
+            let mut note_ok = false;
+            let mut notes: Vec<String> = Vec::new();
+            let mut hit_flood_wait = false;
+
+            // 1. 公开频道随机打乱 + 可选随机抽样浏览与概率点赞
+            let mut acc_channels = (*channels_arc).clone();
+            acc_channels.shuffle(&mut rand::rng());
+            if cfg_arc.channels_per_run > 0 && acc_channels.len() > cfg_arc.channels_per_run {
+                acc_channels.truncate(cfg_arc.channels_per_run);
+            }
+            let react_prob = cfg_arc.reaction_probability.min(100);
+
+            for (c_idx, uname) in acc_channels.iter().enumerate() {
+                if cancel.is_cancelled() || hit_flood_wait {
+                    break;
+                }
+                let peer_opt = match tokio::time::timeout(
+                    Duration::from_secs(15),
+                    client.resolve_username(uname),
+                )
+                .await
+                {
+                    Ok(Ok(Some(p))) => p.to_ref().await.ok().flatten(),
                     Ok(Err(e)) => {
-                        if let Some(wk) = extract_wait_error(&e) {
+                        let msg = safe_invocation_error(&e);
+                        if is_auth_invalid_error(&e) {
+                            lease.invalidate().await;
+                            mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
+                            hit_flood_wait = true;
+                        } else if let Some(wk) = extract_wait_error(&e) {
                             mgr.limiter.defer(&acc.id, uname, wk);
                             hit_flood_wait = true;
                         }
+                        notes.push(format!("@{uname}: {msg}"));
+                        None
                     }
-                    Err(_) => {}
-                }
-            }
+                    _ => None,
+                };
 
-            if c_idx + 1 < acc_channels.len() && !cancel.is_cancelled() && !hit_flood_wait {
-                let wait = pick_interval(cfg.action_interval_min, Some(cfg.action_interval_max));
-                if wait > 0 {
-                    let cont = sleep_with_countdown(wait, cancel, |rem| {
-                        task.countdown = format!("{} · 养号浏览间隔 {rem}s", acc.phone);
-                        mgr.emit_task_countdown(task);
-                    })
-                    .await;
-                    task.countdown.clear();
-                    if !cont {
-                        break;
+                let Some(peer_ref) = peer_opt else {
+                    continue;
+                };
+
+                let mut recent_ids: Vec<i32> = Vec::new();
+                let mut iter = client.iter_messages(peer_ref).limit(5);
+                while let Ok(Ok(Some(m))) =
+                    tokio::time::timeout(Duration::from_secs(12), iter.next()).await
+                {
+                    recent_ids.push(m.id());
+                }
+
+                // 模拟真实阅读停留 1~3 秒后再标已读/互动
+                let dwell_ms = rand::rng().random_range(900..=2600);
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(dwell_ms)) => {}
+                }
+
+                if cfg_arc.read_messages && !recent_ids.is_empty() {
+                    if mark_dialog_read(&client, peer_ref).await.is_ok() {
+                        read_ok += 1;
                     }
                 }
-            }
-        }
 
-        // 若用户在单号养号中途手动停止，立即跳出且不误记为「失败」（保留断点便于续跑）
-        if cancel.is_cancelled() {
-            mgr.record_item(&task.id, &key, idx as i64, &label, "养号保活", "未完成", "养号已手动停止，可后续断点续跑");
-            mgr.recount_task_from_items(task);
-            mgr.save_task_snapshot(task);
-            break;
-        }
-
-        // 可选向自身收藏夹发送一条 Spintax 日常备忘
-        if cfg.save_note_to_self && !cancel.is_cancelled() && !hit_flood_wait {
-            if let Ok(Ok(me)) =
-                tokio::time::timeout(Duration::from_secs(12), client.get_me()).await
-            {
-                if let Ok(Some(self_ref)) = me.to_ref().await {
-                    let pool = if cfg.self_messages.is_empty() {
-                        vec!["{今日签到|每日保活|日常记录} · {OK|正常|备忘}".to_string()]
-                    } else {
-                        cfg.self_messages.clone()
+                let should_react = cfg_arc.send_reactions
+                    && !recent_ids.is_empty()
+                    && react_prob > 0
+                    && rand::rng().random_range(0..100u8) < react_prob;
+                if should_react {
+                    let target_msg_id = recent_ids[rand::rng().random_range(0..recent_ids.len())];
+                    let emoji = emojis[rand::rng().random_range(0..emojis.len())].clone();
+                    let req = tl::functions::messages::SendReaction {
+                        big: false,
+                        add_to_recent: true,
+                        peer: peer_ref.into(),
+                        msg_id: target_msg_id,
+                        reaction: Some(vec![tl::enums::Reaction::Emoji(
+                            tl::types::ReactionEmoji { emoticon: emoji },
+                        )]),
                     };
-                    let raw_text = &pool[rand::rng().random_range(0..pool.len())];
-                    let text = render_spintax(raw_text);
-                    match tokio::time::timeout(
-                        Duration::from_secs(15),
-                        client.send_message(self_ref, InputMessage::new().text(text)),
-                    )
-                    .await
-                    {
-                        Ok(Ok(_)) => note_ok = true,
+                    match tokio::time::timeout(Duration::from_secs(12), client.invoke(&req)).await {
+                        Ok(Ok(_)) => react_ok += 1,
                         Ok(Err(e)) => {
                             if let Some(wk) = extract_wait_error(&e) {
-                                mgr.limiter.defer(&acc.id, "saved_messages", wk);
+                                mgr.limiter.defer(&acc.id, uname, wk);
+                                hit_flood_wait = true;
                             }
                         }
                         Err(_) => {}
                     }
                 }
+
+                if c_idx + 1 < acc_channels.len() && !cancel.is_cancelled() && !hit_flood_wait {
+                    let wait = pick_interval(cfg_arc.action_interval_min, Some(cfg_arc.action_interval_max));
+                    if wait > 0
+                        && !sleep_with_countdown(wait, &cancel, |rem| {
+                            let mut t = task_lock.lock().unwrap();
+                            t.countdown = format!("{} · 养号浏览间隔 {rem}s", acc.phone);
+                            mgr.emit_task_countdown(&t);
+                        })
+                        .await
+                    {
+                        break;
+                    }
+                }
             }
-        }
 
-        if cancel.is_cancelled() {
-            break;
-        }
+            // 2. 可选浏览自身已加入群组（随机抽 1–3 个读消息并标记已读）
+            if cfg_arc.browse_joined_groups && !cancel.is_cancelled() && !hit_flood_wait {
+                if let Ok(dialog_map) = load_dialog_map(&client, &cancel).await {
+                    let mut group_refs: Vec<_> = dialog_map
+                        .into_values()
+                        .filter(|(info, _)| !info.is_broadcast)
+                        .map(|(_, pref)| pref)
+                        .collect();
+                    group_refs.shuffle(&mut rand::rng());
+                    let take_n = rand::rng().random_range(1..=3).min(group_refs.len());
+                    for pref in group_refs.into_iter().take(take_n) {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        let mut iter = client.iter_messages(pref).limit(3);
+                        let mut saw = false;
+                        while let Ok(Ok(Some(_))) =
+                            tokio::time::timeout(Duration::from_secs(10), iter.next()).await
+                        {
+                            saw = true;
+                        }
+                        if saw && mark_dialog_read(&client, pref).await.is_ok() {
+                            group_read_ok += 1;
+                        }
+                        let pause_ms = rand::rng().random_range(1200..=3000);
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(pause_ms)) => {}
+                        }
+                    }
+                }
+            }
 
-        let summary_item = format!(
-            "已读 {} 频道 · 点赞 {} 次{}",
-            read_ok,
-            react_ok,
-            if note_ok { " · 收藏夹已保活" } else { "" }
-        );
-        if read_ok > 0 || react_ok > 0 || note_ok {
-            mgr.record_item(&task.id, &key, idx as i64, &label, "养号保活", "成功", &summary_item);
-            mgr.append_log(&acc.phone, "自动养号", "成功", &summary_item);
-        } else {
-            let err_note = if notes.is_empty() {
-                "未能完成任何频道浏览或互动".to_string()
+            if cancel.is_cancelled() {
+                mgr.record_item(
+                    &task_id,
+                    &key,
+                    idx as i64,
+                    &label,
+                    "养号保活",
+                    "未完成",
+                    "养号已手动停止，可后续断点续跑",
+                );
+                let mut t = task_lock.lock().unwrap();
+                mgr.recount_task_from_items(&mut t);
+                mgr.save_task_snapshot(&mut t);
+                return;
+            }
+
+            // 3. 可选向自身收藏夹发送一条 Spintax 日常备忘
+            if cfg_arc.save_note_to_self && !cancel.is_cancelled() && !hit_flood_wait {
+                if let Ok(Ok(me)) =
+                    tokio::time::timeout(Duration::from_secs(12), client.get_me()).await
+                {
+                    if let Ok(Some(self_ref)) = me.to_ref().await {
+                        let pool = if cfg_arc.self_messages.is_empty() {
+                            vec!["{今日签到|每日保活|日常记录} · {OK|正常|备忘}".to_string()]
+                        } else {
+                            cfg_arc.self_messages.clone()
+                        };
+                        let raw_text = &pool[rand::rng().random_range(0..pool.len())];
+                        let text = render_spintax(raw_text);
+                        match tokio::time::timeout(
+                            Duration::from_secs(15),
+                            client.send_message(self_ref, InputMessage::new().text(text)),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => note_ok = true,
+                            Ok(Err(e)) => {
+                                if let Some(wk) = extract_wait_error(&e) {
+                                    mgr.limiter.defer(&acc.id, "saved_messages", wk);
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+            }
+
+            if cancel.is_cancelled() {
+                return;
+            }
+
+            let mut parts = Vec::new();
+            if read_ok > 0 {
+                parts.push(format!("已读 {read_ok} 频道"));
+            }
+            if react_ok > 0 {
+                parts.push(format!("点赞 {react_ok} 次"));
+            }
+            if group_read_ok > 0 {
+                parts.push(format!("浏览已加群 {group_read_ok} 个"));
+            }
+            if note_ok {
+                parts.push("收藏夹已保活".to_string());
+            }
+            if !parts.is_empty() || cfg_arc.enable_p2p_chat {
+                let summary_item = if parts.is_empty() {
+                    "基础连接就绪，等待进入池内互聊".to_string()
+                } else {
+                    parts.join(" · ")
+                };
+                mgr.record_item(&task_id, &key, idx as i64, &label, "养号保活", "成功", &summary_item);
+                mgr.append_log(&acc.phone, "自动养号", "成功", &summary_item);
             } else {
-                notes.join("；")
-            };
-            mgr.record_item(&task.id, &key, idx as i64, &label, "养号保活", "失败", &err_note);
-            mgr.append_log(&acc.phone, "自动养号", "失败", &err_note);
-        }
-        // 通过数据库真实明细重新统计计数，确保断点续跑与失败重试场景下进度精确无偏差
-        mgr.recount_task_from_items(task);
-        task.summary = format!(
-            "养号进度 {}/{} · 成功 {} · 失败 {}",
-            task.processed, task.total, task.succeeded, task.failed
-        );
-        mgr.save_task_snapshot(task);
+                let err_note = if notes.is_empty() {
+                    "未能完成任何频道浏览或互动".to_string()
+                } else {
+                    notes.join("；")
+                };
+                mgr.record_item(&task_id, &key, idx as i64, &label, "养号保活", "失败", &err_note);
+                mgr.append_log(&acc.phone, "自动养号", "失败", &err_note);
+            }
 
-        if idx + 1 < cfg.account_ids.len() && cfg.account_interval > 0 && !cancel.is_cancelled() {
-            let cont = sleep_with_countdown(cfg.account_interval, cancel, |rem| {
-                task.countdown = format!("切换下一个养号账号 · {rem}s");
-                mgr.emit_task_countdown(task);
-            })
-            .await;
-            task.countdown.clear();
-            if !cont {
+            let mut t = task_lock.lock().unwrap();
+            mgr.recount_task_from_items(&mut t);
+            t.summary = format!(
+                "养号进度 {}/{} · 成功 {} · 失败 {}",
+                t.processed, t.total, t.succeeded, t.failed
+            );
+            mgr.save_task_snapshot(&mut t);
+        }));
+    }
+
+    for h in handles {
+        let _ = h.await;
+    }
+
+    // 4. 账号池内互聊养号阶段（P2P Warmup）：随机两两配对，A 带打字态发问候 → B 读消息带打字态回复 → A 标已读
+    if cfg.enable_p2p_chat && !cancel.is_cancelled() {
+        let eligible: Vec<(String, String)> = discovered_usernames
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let pairs = build_p2p_pairs(eligible);
+        let p2p_pool = if cfg.p2p_messages.is_empty() {
+            default_p2p_messages()
+        } else {
+            cfg.p2p_messages.clone()
+        };
+        let base_seq = account_ids.len() as i64;
+        let task_id = task_lock.lock().unwrap().id.clone();
+
+        for (p_idx, ((aid_a, uname_a), (aid_b, uname_b))) in pairs.into_iter().enumerate() {
+            if cancel.is_cancelled() {
                 break;
             }
+            let pkey = format!("warmup_p2p:{aid_a}:{aid_b}");
+            if skip_keys.contains(&pkey) {
+                continue;
+            }
+            let (Some(acc_a), Some(acc_b)) = (acc_map.get(&aid_a), acc_map.get(&aid_b)) else {
+                continue;
+            };
+            let pair_label = format!("{} ↔ {}", acc_a.display_label(), acc_b.display_label());
+            mgr.record_item(
+                &task_id,
+                &pkey,
+                base_seq + p_idx as i64,
+                &pair_label,
+                "池内互聊养号",
+                "执行中",
+                "正在配对互发日常消息",
+            );
+
+            let res_a = mgr.acquire_account_session(acc_a, &settings).await;
+            let res_b = mgr.acquire_account_session(acc_b, &settings).await;
+            let (Ok(lease_a), Ok(lease_b)) = (res_a, res_b) else {
+                mgr.record_item(
+                    &task_id,
+                    &pkey,
+                    base_seq + p_idx as i64,
+                    &pair_label,
+                    "池内互聊养号",
+                    "失败",
+                    "配对账号连接失败，跳过本组互聊",
+                );
+                let mut t = task_lock.lock().unwrap();
+                mgr.recount_task_from_items(&mut t);
+                mgr.save_task_snapshot(&mut t);
+                continue;
+            };
+
+            let client_a = lease_a.client().clone();
+            let client_b = lease_b.client().clone();
+            let mut exchanged = 0usize;
+            let mut err_detail = String::new();
+
+            // A -> B（带模拟打字状态）
+            if let Ok(Ok(Some(peer_b))) = tokio::time::timeout(
+                Duration::from_secs(15),
+                client_a.resolve_username(&uname_b),
+            )
+            .await
+            {
+                if let Ok(Some(ref_b)) = peer_b.to_ref().await {
+                    let _ = client_a
+                        .invoke(&tl::functions::messages::SetTyping {
+                            peer: ref_b.into(),
+                            top_msg_id: None,
+                            action: tl::enums::SendMessageAction::SendMessageTypingAction,
+                        })
+                        .await;
+                    let typing_ms = rand::rng().random_range(1500..=3200);
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(typing_ms)) => {}
+                    }
+                    let msg_a = render_spintax(&p2p_pool[rand::rng().random_range(0..p2p_pool.len())]);
+                    match tokio::time::timeout(
+                        Duration::from_secs(15),
+                        client_a.send_message(ref_b, InputMessage::new().text(msg_a)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => exchanged += 1,
+                        Ok(Err(e)) => {
+                            if let Some(wk) = extract_wait_error(&e) {
+                                mgr.limiter.defer(&acc_a.id, &uname_b, wk);
+                            }
+                            err_detail = safe_invocation_error(&e);
+                        }
+                        Err(_) => err_detail = "发送超时".into(),
+                    }
+                }
+            }
+
+            // B 收到后停留 2–4 秒，标记已读并带打字态回复 A
+            if exchanged > 0 && !cancel.is_cancelled() {
+                let think_ms = rand::rng().random_range(2000..=4200);
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(think_ms)) => {}
+                }
+                if let Ok(Ok(Some(peer_a))) = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    client_b.resolve_username(&uname_a),
+                )
+                .await
+                {
+                    if let Ok(Some(ref_a)) = peer_a.to_ref().await {
+                        let _ = mark_dialog_read(&client_b, ref_a).await;
+                        let _ = client_b
+                            .invoke(&tl::functions::messages::SetTyping {
+                                peer: ref_a.into(),
+                                top_msg_id: None,
+                                action: tl::enums::SendMessageAction::SendMessageTypingAction,
+                            })
+                            .await;
+                        let typing_ms = rand::rng().random_range(1500..=3000);
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(typing_ms)) => {}
+                        }
+                        let msg_b = render_spintax(&p2p_pool[rand::rng().random_range(0..p2p_pool.len())]);
+                        if tokio::time::timeout(
+                            Duration::from_secs(15),
+                            client_b.send_message(ref_a, InputMessage::new().text(msg_b)),
+                        )
+                        .await
+                        .map(|r| r.is_ok())
+                        .unwrap_or(false)
+                        {
+                            exchanged += 1;
+                            if let Ok(Ok(Some(pb))) = tokio::time::timeout(
+                                Duration::from_secs(10),
+                                client_a.resolve_username(&uname_b),
+                            )
+                            .await
+                            {
+                                if let Ok(Some(rb)) = pb.to_ref().await {
+                                    let _ = mark_dialog_read(&client_a, rb).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if exchanged >= 1 {
+                let note = format!("双向自然互聊完成（往返 {exchanged} 条 · 已标已读）");
+                mgr.record_item(
+                    &task_id,
+                    &pkey,
+                    base_seq + p_idx as i64,
+                    &pair_label,
+                    "池内互聊养号",
+                    "成功",
+                    &note,
+                );
+                mgr.append_log(&acc_a.phone, "互聊养号", "成功", &format!("与 {} {note}", acc_b.phone));
+            } else {
+                let note = if err_detail.is_empty() {
+                    "未完成互聊（请确认配对账号均已设置公开 @username）".to_string()
+                } else {
+                    err_detail
+                };
+                mgr.record_item(
+                    &task_id,
+                    &pkey,
+                    base_seq + p_idx as i64,
+                    &pair_label,
+                    "池内互聊养号",
+                    "失败",
+                    &note,
+                );
+            }
+            let mut t = task_lock.lock().unwrap();
+            mgr.recount_task_from_items(&mut t);
+            t.summary = format!(
+                "养号进度 {}/{} · 成功 {} · 失败 {}",
+                t.processed, t.total, t.succeeded, t.failed
+            );
+            mgr.save_task_snapshot(&mut t);
         }
     }
 
+    let mut final_t = task_lock.lock().unwrap().clone();
+    mgr.recount_task_from_items(&mut final_t);
     let status = if cancel.is_cancelled() {
         "已停止"
-    } else if task.failed > 0 {
+    } else if final_t.failed > 0 {
         "完成（有失败）"
     } else {
         "已完成"
     };
-    mgr.finish_worker(
-        task,
-        status,
-        &format!(
-            "自动养号结束：成功 {}，失败 {}",
-            task.succeeded, task.failed
-        ),
+    let summary = format!(
+        "自动养号结束：成功 {}，失败 {}",
+        final_t.succeeded, final_t.failed
     );
+    mgr.finish_worker(&mut final_t, status, &summary);
+    *task = final_t;
 }

@@ -3,7 +3,7 @@
  * 控制台首页概览视图：汇总账号健康度、运行中/可恢复任务、7/14/30 日深度运营报表、标签健康度、操作分类统计、智能死群诊断与快捷入口。
  */
 import { computed, ref } from 'vue'
-import { ArrowUpRight, History, Settings, ShieldAlert, Trash2, UserPlus } from 'lucide-vue-next'
+import { ArrowUpRight, History, LogOut, Settings, ShieldAlert, Trash2, UserPlus } from 'lucide-vue-next'
 import { api, statusBadgeClass, taskKindName } from '../api/client'
 import { askConfirm, refreshDashboard, refreshPresets, store, toast } from '../stores/app'
 
@@ -11,6 +11,7 @@ const emit = defineEmits<{ (e: 'navigate', tab: string): void }>()
 
 const switchingDays = ref(false)
 const cleaningDeadGroups = ref(false)
+const leavingDeadGroups = ref(false)
 
 const runningTasks = computed(() =>
   store.tasks.filter((t) => ['执行中', '正在停止'].includes(t.status)),
@@ -21,9 +22,18 @@ const accountStats = computed(() => store.dashboard?.account_stats || [])
 const opBreakdown = computed(() => store.dashboard?.op_breakdown || [])
 const tagHealth = computed(() => store.dashboard?.tag_health || [])
 const deadGroups = computed(() => store.dashboard?.dead_groups || [])
-const todayDirectEntries = computed(() =>
-  Object.entries(store.dashboard?.today_direct_by_account || {}).sort((a, b) => b[1] - a[1]),
-)
+const todayQuotas = computed(() => store.dashboard?.today_quotas || [])
+const todayQuotaTotals = computed(() => {
+  let direct = 0
+  let broadcast = 0
+  let joins = 0
+  for (const q of todayQuotas.value) {
+    direct += q.direct_sent
+    broadcast += q.broadcast_sent
+    joins += q.group_joins
+  }
+  return { direct, broadcast, joins, total: direct + broadcast + joins }
+})
 const currentDays = computed(() => store.dashboard?.days || store.dashboardDays || 7)
 
 const maxDailyTotal = computed(() =>
@@ -78,6 +88,34 @@ async function cleanAllDeadGroups() {
     toast(e.message || '清理失败', 'error')
   } finally {
     cleaningDeadGroups.value = false
+  }
+}
+
+async function leaveAllDeadGroups() {
+  if (deadGroups.value.length === 0) return
+  const ok = await askConfirm({
+    title: '一键发起退出死群任务',
+    message: `将根据各账号本地已加群缓存与目标预设，自动找出持有这 ${deadGroups.value.length} 个连续失败死群的健康账号并启动批量退群任务（自动跳过群主保护）。\n\n退出后不可自动撤回，确认继续？`,
+    confirmText: '立即退死群',
+    danger: true,
+  })
+  if (!ok) return
+  leavingDeadGroups.value = true
+  try {
+    const group_ids = deadGroups.value
+      .map((g) => g.group_id)
+      .filter((id): id is number => id !== null)
+    const group_titles = deadGroups.value.map((g) => g.group_title).filter(Boolean)
+    const res = await api.leaveDeadGroups({ group_ids, group_titles, interval: 5, interval_max: 12 })
+    toast(
+      `已启动死群退群任务（共 ${res.target_count} 个目标${res.skipped_creators > 0 ? `，保护跳过群主 ${res.skipped_creators} 个` : ''}）`,
+      'success',
+    )
+    store.detailTaskId = res.task.id
+  } catch (e: any) {
+    toast(e.message || '发起退死群失败', 'error')
+  } finally {
+    leavingDeadGroups.value = false
   }
 }
 
@@ -595,15 +633,26 @@ const isSupportRole = computed(() => store.role === 'support')
           </div>
         </div>
 
-        <div v-if="todayDirectEntries.length > 0" class="mt-3.5 border-t border-[var(--line-subtle)] pt-3">
-          <div class="mb-1.5 text-[11.5px] font-medium text-[var(--muted)]">今日各账号私信计数</div>
+        <div v-if="todayQuotas.length > 0" class="mt-3.5 border-t border-[var(--line-subtle)] pt-3">
+          <div class="mb-1.5 flex flex-wrap items-center justify-between gap-1 text-[11.5px]">
+            <span class="font-medium text-[var(--muted)]">今日三维配额消耗</span>
+            <span class="tabular-nums text-[var(--ink-secondary)]">
+              私信 <strong>{{ todayQuotaTotals.direct }}</strong> · 群发
+              <strong>{{ todayQuotaTotals.broadcast }}</strong> · 加群
+              <strong>{{ todayQuotaTotals.joins }}</strong>
+            </span>
+          </div>
           <div class="flex flex-wrap gap-1.5">
             <span
-              v-for="[phone, cnt] in todayDirectEntries.slice(0, 6)"
-              :key="phone"
+              v-for="q in todayQuotas.slice(0, 6)"
+              :key="q.account_id"
               class="mono rounded-[4px] bg-[var(--surface-alt)] px-2 py-0.5 text-[11px] text-[var(--ink)]"
+              :title="`${q.label}：私信 ${q.direct_sent} / 群发 ${q.broadcast_sent} / 加群 ${q.group_joins}`"
             >
-              {{ phone }}: <strong>{{ cnt }}</strong>
+              {{ q.phone || q.label }}:
+              <template v-if="q.direct_sent"> 私<strong>{{ q.direct_sent }}</strong></template>
+              <template v-if="q.broadcast_sent"> 群<strong>{{ q.broadcast_sent }}</strong></template>
+              <template v-if="q.group_joins"> 加<strong>{{ q.group_joins }}</strong></template>
             </span>
           </div>
         </div>
@@ -611,20 +660,31 @@ const isSupportRole = computed(() => store.role === 'support')
 
       <!-- 4 Cols: Smart Dead-Group Diagnostics -->
       <div class="card flex flex-col p-5 lg:col-span-4">
-        <div class="mb-3 flex items-center justify-between gap-2">
+        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-1.5">
             <ShieldAlert class="h-4 w-4 text-amber-600 dark:text-amber-400" />
             <h3 class="text-[14.5px] font-bold tracking-[-0.015em] text-[var(--ink)]">智能死群诊断</h3>
           </div>
-          <button
-            v-if="deadGroupsInPresetsCount > 0 && store.role !== 'support'"
-            class="btn btn-danger btn-xs"
-            :disabled="cleaningDeadGroups"
-            @click="cleanAllDeadGroups"
-          >
-            <Trash2 class="h-3 w-3" />
-            {{ cleaningDeadGroups ? '清理中…' : `清理预设 (${deadGroupsInPresetsCount})` }}
-          </button>
+          <div v-if="deadGroups.length > 0 && store.role !== 'support'" class="flex items-center gap-1.5">
+            <button
+              v-if="deadGroupsInPresetsCount > 0"
+              class="btn btn-xs"
+              :disabled="cleaningDeadGroups"
+              @click="cleanAllDeadGroups"
+            >
+              <Trash2 class="h-3 w-3" />
+              {{ cleaningDeadGroups ? '清理中…' : `清预设 (${deadGroupsInPresetsCount})` }}
+            </button>
+            <button
+              class="btn btn-danger btn-xs"
+              :disabled="leavingDeadGroups"
+              title="自动查找持有这些死群的账号并启动批量退群任务（自动跳过群主）"
+              @click="leaveAllDeadGroups"
+            >
+              <LogOut class="h-3 w-3" />
+              {{ leavingDeadGroups ? '启动中…' : '一键退死群' }}
+            </button>
+          </div>
         </div>
 
         <div

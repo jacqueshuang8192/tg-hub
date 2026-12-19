@@ -6,9 +6,27 @@
  * 1. 「单号会话」：选择单个账号、按 @用户名快速发起新私聊、五分类筛选（全部/私聊/群聊/频道/官方）、归档开关；
  * 2. 「全号聚合收件箱」：并发扫描多账号未读私聊与 777000 官方验证码，按时间倒序汇总，点击卡片即刻切号并打开回复窗口。
  */
-import { computed, onMounted, ref, watch } from 'vue'
-import { Bookmark, Copy, Inbox, KeyRound, Pin, RefreshCw, Search, Shield, UserPlus } from 'lucide-vue-next'
-import { accountLabel, api, type DialogSummary, type UnifiedInboxItem } from '../../api/client'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import {
+  Bell,
+  Bookmark,
+  Copy,
+  Inbox,
+  KeyRound,
+  Pin,
+  RefreshCw,
+  Search,
+  Shield,
+  UserCheck,
+  UserPlus,
+} from 'lucide-vue-next'
+import {
+  accountLabel,
+  api,
+  type DialogNoteRecord,
+  type DialogSummary,
+  type UnifiedInboxItem,
+} from '../../api/client'
 import { store, toast } from '../../stores/app'
 import {
   dialogAvatarClass,
@@ -27,6 +45,7 @@ const props = defineProps<{
   dialogs: DialogSummary[]
   dialogCounts: { all: number; private: number; group: number; channel: number; bot: number }
   activeDialogId: number | null
+  dialogNotesMap?: Record<string, DialogNoteRecord>
   loading: boolean
   error: string
 }>()
@@ -53,11 +72,52 @@ const inboxLoading = ref(false)
 const inboxError = ref('')
 const inboxUnreadOnly = ref(false)
 const inboxPrivateOnly = ref(true)
+const inboxTagFilter = ref('')
+const inboxAutoPoll = ref(true)
+const inboxSoundEnabled = ref(false)
 const inboxSearch = ref('')
 const inboxScanned = ref(0)
+const inboxEligibleTotal = ref(0)
 const inboxFailed = ref<{ phone: string; error: string }[]>([])
 const inboxTotalUnread = ref(0)
 const inboxLoadedOnce = ref(false)
+let inboxPollTimer: ReturnType<typeof setInterval> | null = null
+let lastInboxSnapshotKeys = new Set<string>()
+
+const availableAccountTags = computed(() => {
+  const counts = new Map<string, number>()
+  for (const a of store.accounts) {
+    if (a.status === '登录失效') continue
+    for (const t of a.tags || []) {
+      counts.set(t, (counts.get(t) || 0) + 1)
+    }
+  }
+  return Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+})
+
+function playSubtleChime() {
+  try {
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext
+    if (!AudioCtx) return
+    const ctx = new AudioCtx()
+    const osc = ctx.createOscillator()
+    const gain = ctx.createGain()
+    osc.type = 'sine'
+    osc.frequency.setValueAtTime(880, ctx.currentTime)
+    gain.gain.setValueAtTime(0.06, ctx.currentTime)
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.18)
+    osc.connect(gain)
+    gain.connect(ctx.destination)
+    osc.start()
+    osc.stop(ctx.currentTime + 0.19)
+  } catch {
+    // ignore audio policy failures
+  }
+}
+
+function noteForDialog(accountId: string, dialogId: number): DialogNoteRecord | undefined {
+  return props.dialogNotesMap?.[`${accountId}:${dialogId}`]
+}
 
 const dialogFilterTabs = computed<{ key: DialogFilter; label: string; count: number }[]>(() => [
   { key: 'all', label: '全部', count: props.dialogCounts.all },
@@ -99,42 +159,93 @@ const filteredInbox = computed(() => {
 
 let inboxPendingReload = false
 
-async function loadUnifiedInbox() {
+async function loadUnifiedInbox(silent = false) {
   if (store.accounts.length === 0) return
-  // 若扫描进行中用户切换了筛选勾选框，标记待补拉并在本次结束后立即按最新筛选重拉，避免丢单
   if (inboxLoading.value) {
-    inboxPendingReload = true
+    if (!silent) inboxPendingReload = true
     return
   }
   inboxLoading.value = true
-  inboxError.value = ''
+  if (!silent) inboxError.value = ''
   try {
     const res = await api.unifiedInbox({
       unread_only: inboxUnreadOnly.value,
       private_only: inboxPrivateOnly.value,
+      tag: inboxTagFilter.value || undefined,
       limit_per_account: 40,
     })
+    const prevLoaded = inboxLoadedOnce.value
+    const nextKeys = new Set<string>()
+    let hasFreshSignal = false
+    for (const item of res.items) {
+      if (item.unread_count > 0 || item.otp_code) {
+        const sig = `${item.account_id}:${item.dialog_id}:${item.last_message_id}`
+        nextKeys.add(sig)
+        if (prevLoaded && !lastInboxSnapshotKeys.has(sig)) {
+          hasFreshSignal = true
+        }
+      }
+    }
+    lastInboxSnapshotKeys = nextKeys
+
     inboxItems.value = res.items
     inboxScanned.value = res.scanned_accounts
+    inboxEligibleTotal.value = res.total_eligible_accounts ?? res.scanned_accounts
     inboxFailed.value = res.failed_accounts
     inboxTotalUnread.value = res.total_unread
     inboxLoadedOnce.value = true
+
+    if (silent && hasFreshSignal && inboxSoundEnabled.value) {
+      playSubtleChime()
+      if ('Notification' in window && Notification.permission === 'granted') {
+        new Notification('TG 聚合收件箱收到新私聊/验证码', {
+          body: `当前共有 ${res.total_unread} 条未读消息`,
+        })
+      }
+    }
   } catch (e: any) {
-    inboxError.value = e.message || '加载全号聚合收件箱失败'
-    toast(inboxError.value, 'error')
+    if (!silent) {
+      inboxError.value = e.message || '加载全号聚合收件箱失败'
+      toast(inboxError.value, 'error')
+    }
   } finally {
     inboxLoading.value = false
     if (inboxPendingReload && props.sidebarMode === 'inbox') {
       inboxPendingReload = false
-      void loadUnifiedInbox()
+      void loadUnifiedInbox(false)
     }
   }
 }
 
-// 初始挂载若直接进入聚合模式则仅拉取一次，彻底杜绝重复并发 /api/inbox 请求
+function toggleSoundAlert() {
+  inboxSoundEnabled.value = !inboxSoundEnabled.value
+  if (inboxSoundEnabled.value && 'Notification' in window && Notification.permission === 'default') {
+    Notification.requestPermission().catch(() => {})
+  }
+  if (inboxSoundEnabled.value) playSubtleChime()
+}
+
+// 初始挂载若直接进入聚合模式则仅拉取一次，并挂载 30 秒静默自动轮询定时器
 onMounted(() => {
   if (props.sidebarMode === 'inbox' && !inboxLoadedOnce.value) {
-    loadUnifiedInbox()
+    loadUnifiedInbox(false)
+  }
+  inboxPollTimer = setInterval(() => {
+    if (
+      props.sidebarMode === 'inbox' &&
+      inboxAutoPoll.value &&
+      !document.hidden &&
+      !inboxLoading.value
+    ) {
+      void loadUnifiedInbox(true)
+    }
+  }, 30000)
+})
+
+onBeforeUnmount(() => {
+  if (inboxPollTimer) {
+    clearInterval(inboxPollTimer)
+    inboxPollTimer = null
   }
 })
 
@@ -142,7 +253,7 @@ watch(
   () => props.sidebarMode,
   (mode) => {
     if (mode === 'inbox' && !inboxLoadedOnce.value) {
-      loadUnifiedInbox()
+      loadUnifiedInbox(false)
     }
   },
 )
@@ -151,14 +262,14 @@ watch(
   () => props.inboxTriggerSeq,
   (seq) => {
     if (seq > 0 && props.sidebarMode === 'inbox') {
-      loadUnifiedInbox()
+      loadUnifiedInbox(false)
     }
   },
 )
 
-watch([inboxUnreadOnly, inboxPrivateOnly], () => {
+watch([inboxUnreadOnly, inboxPrivateOnly, inboxTagFilter], () => {
   if (props.sidebarMode === 'inbox') {
-    loadUnifiedInbox()
+    loadUnifiedInbox(false)
   }
 })
 
@@ -315,39 +426,71 @@ async function startNewChatByUsername() {
       <!-- 模式 B：全号聚合收件箱头部控件 -->
       <template v-else>
         <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div class="flex items-center gap-3">
-            <label class="flex cursor-pointer items-center gap-1.5 text-[var(--ink-secondary)]">
+          <div class="flex flex-wrap items-center gap-2.5">
+            <label class="flex cursor-pointer items-center gap-1 text-[var(--ink-secondary)]">
               <input v-model="inboxUnreadOnly" type="checkbox" />
-              <span>仅看未读/验证码</span>
+              <span>仅未读/验证码</span>
             </label>
-            <label class="flex cursor-pointer items-center gap-1.5 text-[var(--ink-secondary)]">
+            <label class="flex cursor-pointer items-center gap-1 text-[var(--ink-secondary)]">
               <input v-model="inboxPrivateOnly" type="checkbox" />
-              <span>仅私聊与 777000</span>
+              <span>仅私聊</span>
+            </label>
+            <label
+              class="flex cursor-pointer items-center gap-1 text-[var(--ink-secondary)]"
+              title="开启后每 30 秒静默刷新收件箱"
+            >
+              <input v-model="inboxAutoPoll" type="checkbox" />
+              <span>30s自动</span>
             </label>
           </div>
-          <button
-            type="button"
-            class="btn btn-xs"
-            :disabled="inboxLoading"
-            @click="loadUnifiedInbox"
-          >
-            <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': inboxLoading }" />
-            {{ inboxLoading ? '扫描中…' : '刷新全号' }}
-          </button>
+          <div class="flex items-center gap-1">
+            <button
+              type="button"
+              class="btn btn-xs"
+              :class="inboxSoundEnabled ? '!bg-amber-100 !text-amber-800 dark:!bg-amber-500/20 dark:!text-amber-200' : ''"
+              title="开启/关闭新未读消息提示音与桌面通知"
+              @click="toggleSoundAlert"
+            >
+              <Bell class="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="inboxLoading"
+              @click="loadUnifiedInbox(false)"
+            >
+              <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': inboxLoading }" />
+              {{ inboxLoading ? '扫描中…' : '刷新' }}
+            </button>
+          </div>
         </div>
 
-        <div class="relative">
-          <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
-          <input
-            v-model="inboxSearch"
-            class="input !py-1.5 !pl-8 !text-xs"
-            placeholder="搜索客户名 / 所属手机号 / 验证码 / 预览…"
-          />
+        <div class="flex items-center gap-1.5">
+          <select
+            v-if="availableAccountTags.length > 0"
+            v-model="inboxTagFilter"
+            class="select !w-32 shrink-0 !py-1.5 !text-xs"
+            title="按账号标签筛选收件箱扫描范围（号池超过 48 号时建议按标签分组值守）"
+          >
+            <option value="">全部账号组</option>
+            <option v-for="[tg, cnt] in availableAccountTags" :key="tg" :value="tg">
+              #{{ tg }} ({{ cnt }})
+            </option>
+            <option value="__untagged__">未分组账号</option>
+          </select>
+          <div class="relative flex-1">
+            <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+            <input
+              v-model="inboxSearch"
+              class="input !py-1.5 !pl-8 !text-xs"
+              placeholder="搜索客户名 / 手机号 / 验证码…"
+            />
+          </div>
         </div>
 
         <div v-if="inboxLoadedOnce" class="flex items-center justify-between text-[11px] text-[var(--muted)]">
           <span class="tabular-nums">
-            已扫描 {{ inboxScanned }} 号 · 汇总 {{ filteredInbox.length }} 条对话
+            已扫 {{ inboxScanned }}<template v-if="inboxEligibleTotal > inboxScanned">/{{ inboxEligibleTotal }}</template> 号 · 汇总 {{ filteredInbox.length }} 条
           </span>
           <span
             v-if="inboxFailed.length > 0"
@@ -501,6 +644,13 @@ async function startNewChatByUsername() {
             <div class="mt-0.5 flex items-center gap-1.5 text-[10.5px] opacity-75">
               <span class="mono truncate rounded-[3px] bg-black/8 px-1.5 py-0.5 dark:bg-white/10">
                 {{ item.account_label }}
+              </span>
+              <span
+                v-if="noteForDialog(item.account_id, item.dialog_id)?.assignee"
+                class="inline-flex shrink-0 items-center gap-0.5 rounded-[3px] bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+              >
+                <UserCheck class="h-2.5 w-2.5" />
+                {{ noteForDialog(item.account_id, item.dialog_id)?.assignee }}
               </span>
               <span
                 v-if="item.unread_count > 0"

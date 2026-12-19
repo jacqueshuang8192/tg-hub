@@ -242,8 +242,111 @@ function clearCurrentAccount() {
   }
 }
 
+/** 评估账号健康优先级（可用且未受限优先，登录失效最低），用于跨号去重分配。 */
+function accountHealthScore(aid: string): number {
+  const acc = store.accounts.find((a) => a.id === aid)
+  if (!acc) return 0
+  if (acc.status === '登录失效') return 1
+  if (acc.restriction_status === '永久受限') return 2
+  if (acc.restriction_status === '双向受限') return 3
+  if (acc.status === '可用') return 5
+  return 4
+}
+
+/**
+ * 跨账号按群去重 + 负载均衡分配：
+ * 对当前已选目标（或当已选为空时对已拉取缓存的全部健康账号符合筛选条件的群组）按 `group_id` 分组，
+ * 每个唯一群组仅分配给 1 个健康度最高且当前负载最轻的账号，避免多号同时轰炸同一群被批量踢出。
+ */
+function dedupAndBalanceTargets() {
+  let pool: BroadcastTarget[] = Object.values(selectedMap.value)
+  let fromAllLoaded = false
+  if (pool.length === 0) {
+    fromAllLoaded = true
+    const q = search.value.trim().toLowerCase()
+    const minM = Number(minMembers.value) || 0
+    for (const acc of store.accounts) {
+      if (acc.status === '登录失效') continue
+      const meta = groupsByAccount.value[acc.id]
+      if (!meta?.groups?.length) continue
+      for (const g of meta.groups) {
+        if (props.groupsOnly && g.is_broadcast) continue
+        if (onlyPostable.value && !g.can_post) continue
+        if (hideArchived.value && g.archived) continue
+        if (minM > 0 && (g.participants_count ?? 0) < minM) continue
+        if (
+          q &&
+          !g.title.toLowerCase().includes(q) &&
+          !String(g.id).includes(q) &&
+          !g.link.toLowerCase().includes(q)
+        ) {
+          continue
+        }
+        pool.push({
+          account_id: acc.id,
+          account_label: accountLabel(acc),
+          group_id: g.id,
+          group_title: g.title,
+          group_type: g.group_type,
+          access_hash: g.access_hash,
+          peer_kind: g.peer_kind,
+        })
+      }
+    }
+  }
+  if (pool.length === 0) {
+    return toast('请先勾选目标，或先点击「批量刷新全部账号」加载群组后再执行跨号去重分配', 'info')
+  }
+
+  const byGroup = new Map<number, BroadcastTarget[]>()
+  for (const t of pool) {
+    const arr = byGroup.get(t.group_id)
+    if (arr) arr.push(t)
+    else byGroup.set(t.group_id, [t])
+  }
+
+  // 先分配候选账号最少的群（唯一归属的群先占位），再将共享群均衡分配给负载最轻的健康号
+  const orderedGroups = Array.from(byGroup.entries()).sort((a, b) => a[1].length - b[1].length)
+  const loadByAccount = new Map<string, number>()
+  const nextMap: Record<string, BroadcastTarget> = {}
+  for (const [gid, candidates] of orderedGroups) {
+    candidates.sort((a, b) => {
+      const ha = accountHealthScore(a.account_id)
+      const hb = accountHealthScore(b.account_id)
+      if (hb !== ha) return hb - ha
+      const la = loadByAccount.get(a.account_id) || 0
+      const lb = loadByAccount.get(b.account_id) || 0
+      return la - lb
+    })
+    const chosen = candidates[0]
+    nextMap[keyOf(chosen.account_id, gid)] = chosen
+    loadByAccount.set(chosen.account_id, (loadByAccount.get(chosen.account_id) || 0) + 1)
+  }
+
+  const afterCount = Object.keys(nextMap).length
+  const removed = pool.length - afterCount
+  selectedMap.value = nextMap
+  if (fromAllLoaded) {
+    toast(
+      `已跨号智能去重全选：${afterCount} 个唯一群组均衡分配给 ${loadByAccount.size} 个账号（去重 ${removed} 条同群）`,
+      'success',
+    )
+  } else if (removed > 0) {
+    toast(
+      `已按群去重负载均衡：移除 ${removed} 条重复同群，保留 ${afterCount} 个唯一群组分配至 ${loadByAccount.size} 个账号`,
+      'success',
+    )
+  } else {
+    toast(`当前已选 ${afterCount} 个目标均无跨号重复群组`, 'info')
+  }
+}
+
 const selectedList = computed(() => Object.values(selectedMap.value))
 const selectedAccountsCount = computed(() => new Set(selectedList.value.map((x) => x.account_id)).size)
+const duplicateGroupCount = computed(() => {
+  const uniq = new Set(selectedList.value.map((x) => x.group_id))
+  return Math.max(0, selectedList.value.length - uniq.size)
+})
 
 function confirm() {
   emit('confirm', selectedList.value)
@@ -380,7 +483,21 @@ function confirm() {
               />
             </label>
           </div>
-          <div v-if="!single" class="flex items-center gap-1.5">
+          <div v-if="!single" class="flex flex-wrap items-center gap-1.5">
+            <button
+              class="btn btn-xs"
+              :class="duplicateGroupCount > 0 ? '!border-amber-400 !bg-amber-50 !text-amber-800 dark:!bg-amber-500/15 dark:!text-amber-200' : ''"
+              title="同一群组仅保留 1 个最健康且当前负载最轻的账号发送；未勾选时自动跨已加载账号去重全选"
+              @click="dedupAndBalanceTargets"
+            >
+              {{
+                selectedList.length === 0
+                  ? '跨号去重智能全选'
+                  : duplicateGroupCount > 0
+                    ? `按群去重均衡 (重复 ${duplicateGroupCount})`
+                    : '按群去重均衡'
+              }}
+            </button>
             <button class="btn btn-xs" @click="selectAllVisible">全选当前筛选 ({{ visibleGroups.length }})</button>
             <button class="btn btn-xs" @click="clearCurrentAccount">清空当前账号</button>
             <button class="btn btn-ghost btn-xs" @click="selectedMap = {}">全部清空</button>

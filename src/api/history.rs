@@ -13,10 +13,10 @@ use crate::api::AppState;
 use crate::auth::AuthPrincipal;
 use crate::error::{AppError, AppResult};
 use crate::telegram::history_ops::{
-    HistoryQuery, delete_dialog_message, fetch_all_dialogs, fetch_dialog_messages,
-    fetch_message_media, format_messages_as_txt, lookup_cached_media_file, mark_dialog_read,
-    parse_access_hash_str, read_file_byte_range, resolve_peer_to_dialog, send_dialog_media,
-    send_dialog_reply,
+    HistoryQuery, delete_dialog_message, edit_dialog_message, fetch_all_dialogs,
+    fetch_dialog_messages, fetch_message_media, format_messages_as_txt, lookup_cached_media_file,
+    mark_dialog_read, parse_access_hash_str, read_file_byte_range, resolve_peer_to_dialog,
+    send_dialog_media, send_dialog_reply,
 };
 
 #[derive(Debug, Deserialize)]
@@ -231,6 +231,53 @@ pub async fn delete_message(
         &principal.username,
     );
     Ok(Json(json!({ "deleted": deleted })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EditMsgReq {
+    pub dialog_id: i64,
+    pub access_hash: Option<String>,
+    pub text: String,
+    #[serde(default)]
+    pub dialog_title: String,
+}
+
+/// 编辑自己已发送的单条消息（客服发错字就地修正），并写入带 RBAC 操作人标识的审计日志。
+pub async fn edit_message(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, msg_id)): Path<(String, i32)>,
+    Json(req): Json<EditMsgReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc = state
+        .storage
+        .get_account(&account_id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    let settings = state.storage.get_settings()?;
+    let managed = state
+        .history_pool
+        .get_or_connect(&acc, &settings)
+        .await?;
+    let access_hash = parse_access_hash_str(&req.access_hash);
+    let peer_ref = state
+        .history_pool
+        .resolve_peer_ref(&acc.id, req.dialog_id, access_hash)
+        .await?;
+    edit_dialog_message(&managed.client, peer_ref, msg_id, &req.text).await?;
+    let target_desc = if req.dialog_title.trim().is_empty() {
+        format!("对话 {}", req.dialog_id)
+    } else {
+        req.dialog_title.trim().to_string()
+    };
+    let preview: String = req.text.trim().chars().take(60).collect();
+    state.tasks.append_audit_log(
+        &acc.phone,
+        &format!("编辑已发消息 · {target_desc}"),
+        "成功",
+        &format!("#{msg_id} → {preview}"),
+        &principal.username,
+    );
+    Ok(Json(json!({ "ok": true, "text": req.text.trim() })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -818,8 +865,10 @@ pub struct UnifiedInboxQuery {
     pub unread_only: bool,
     #[serde(default = "default_true_inbox")]
     pub private_only: bool,
-    /// 可选按逗号分隔的账号 ID 子集；留空默认扫描全部状态非失效的账号（最多 24 号）
+    /// 可选按逗号分隔的账号 ID 子集；留空默认扫描全部状态非失效的账号（最多 48 号）
     pub account_ids: Option<String>,
+    /// 可选按账号分组标签筛选扫描范围（突破大号池单次扫描限制）
+    pub tag: Option<String>,
     pub limit_per_account: Option<usize>,
 }
 
@@ -865,17 +914,34 @@ pub async fn unified_inbox(
         })
         .filter(|set: &std::collections::HashSet<String>| !set.is_empty());
 
-    let targets: Vec<crate::models::AccountRecord> = all_accounts
+    let tag_filter = q
+        .tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+
+    let eligible: Vec<crate::models::AccountRecord> = all_accounts
         .into_iter()
         .filter(|a| {
             if let Some(ref set) = selected_filter {
-                set.contains(&a.id)
-            } else {
-                a.status != "登录失效"
+                if !set.contains(&a.id) {
+                    return false;
+                }
+            } else if a.status == "登录失效" {
+                return false;
             }
+            if let Some(ref tg) = tag_filter {
+                if tg == "__untagged__" {
+                    return a.tags.is_empty();
+                }
+                return a.tags.iter().any(|t| t.to_ascii_lowercase() == *tg);
+            }
+            true
         })
-        .take(24)
         .collect();
+    let total_eligible_accounts = eligible.len();
+    let targets: Vec<crate::models::AccountRecord> = eligible.into_iter().take(48).collect();
 
     let per_limit = q.limit_per_account.unwrap_or(50).clamp(10, 100);
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
@@ -979,7 +1045,177 @@ pub async fn unified_inbox(
     Ok(Json(json!({
         "items": items,
         "scanned_accounts": scanned_accounts,
+        "total_eligible_accounts": total_eligible_accounts,
         "failed_accounts": failed_accounts,
         "total_unread": total_unread,
     })))
+}
+
+// ---------- 客服聚合收件箱：会话认领备注与客户快捷 CRM 操作 ----------
+
+#[derive(Debug, Deserialize)]
+pub struct InboxNotesQuery {
+    pub account_id: Option<String>,
+}
+
+pub async fn list_inbox_notes(
+    State(state): State<AppState>,
+    Query(q): Query<InboxNotesQuery>,
+) -> AppResult<Json<Vec<crate::models::DialogNoteRecord>>> {
+    let notes = state.storage.list_dialog_notes(q.account_id.as_deref())?;
+    Ok(Json(notes))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SaveInboxNoteReq {
+    pub account_id: String,
+    pub dialog_id: i64,
+    /// 认领人；传 `"__self__"` 时自动填入当前登录用户，留空表示取消认领
+    #[serde(default)]
+    pub assignee: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub status: String,
+}
+
+pub async fn save_inbox_note(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<SaveInboxNoteReq>,
+) -> AppResult<Json<crate::models::DialogNoteRecord>> {
+    if req.account_id.trim().is_empty() || req.dialog_id == 0 {
+        return Err(AppError::bad_request("缺少有效的账号 ID 或对话 ID"));
+    }
+    let assignee = if req.assignee.trim() == "__self__" {
+        principal.username.clone()
+    } else {
+        req.assignee.trim().chars().take(60).collect()
+    };
+    let status = match req.status.trim().to_ascii_lowercase().as_str() {
+        "following" => "following",
+        "resolved" => "resolved",
+        _ => "open",
+    };
+    let rec = crate::models::DialogNoteRecord {
+        account_id: req.account_id.trim().to_string(),
+        dialog_id: req.dialog_id,
+        assignee,
+        note: req.note.trim().chars().take(480).collect(),
+        status: status.to_string(),
+        updated_at: crate::storage::now_str(),
+    };
+    state.storage.upsert_dialog_note(&rec)?;
+    Ok(Json(rec))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DeleteInboxNoteQuery {
+    pub account_id: String,
+    pub dialog_id: i64,
+}
+
+pub async fn delete_inbox_note(
+    State(state): State<AppState>,
+    Query(q): Query<DeleteInboxNoteQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    let removed = state
+        .storage
+        .delete_dialog_note(q.account_id.trim(), q.dialog_id)?;
+    Ok(Json(json!({ "removed": removed })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct QuickInboxLeadReq {
+    pub user_id: i64,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub phone: String,
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default = "default_inbox_lead_status")]
+    pub status: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+fn default_inbox_lead_status() -> String {
+    "replied".to_string()
+}
+
+/// 在客服聊天窗口一键将当前客户建档/更新至本地线索池（允许 support / operator / admin 使用）。
+pub async fn quick_save_inbox_lead(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<QuickInboxLeadReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.user_id <= 0 {
+        return Err(AppError::bad_request("仅支持对有效的私聊用户（正整数用户 ID）执行入池建档"));
+    }
+    let status = crate::api::direct::normalize_lead_status(&req.status)?;
+    let now = crate::storage::now_str();
+    let entry = crate::models::LeadPoolEntry {
+        user_id: req.user_id,
+        username: req.username.trim().trim_start_matches('@').to_string(),
+        name: req.name.trim().chars().take(120).collect(),
+        phone: req.phone.trim().chars().take(40).collect(),
+        source_group: "收件箱建档".to_string(),
+        source: "inbox".to_string(),
+        last_seen_label: "在线".to_string(),
+        is_premium: false,
+        tag: req.tag.trim().chars().take(40).collect(),
+        status: status.to_string(),
+        note: req.note.trim().chars().take(400).collect(),
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    state.storage.upsert_leads(&[entry])?;
+    // 显式覆写 status 与 note（即使该用户原先已存在于线索池且原状态为 new）
+    let _ = state.storage.update_lead_crm(
+        req.user_id,
+        Some(status),
+        if req.tag.trim().is_empty() { None } else { Some(req.tag.trim()) },
+        if req.note.trim().is_empty() { None } else { Some(req.note.trim()) },
+    );
+    state.tasks.append_audit_log(
+        "-",
+        "收件箱快捷线索建档",
+        "成功",
+        &format!("用户 {} ({}) · 状态={status}", req.name.trim(), req.user_id),
+        &principal.username,
+    );
+    Ok(Json(json!({ "ok": true, "status": status })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct QuickBlacklistReq {
+    pub user_id: i64,
+    #[serde(default)]
+    pub title: String,
+}
+
+/// 在客服聊天窗口一键将对方加入私信防重黑名单（后续监控/群私发永久跳过，并在线索池同步标记为 ignored）。
+pub async fn quick_blacklist_inbox_user(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<QuickBlacklistReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.user_id <= 0 {
+        return Err(AppError::bad_request("无效的用户 ID"));
+    }
+    state.storage.dedup_add_blacklist(&[req.user_id])?;
+    let _ = state
+        .storage
+        .update_lead_crm(req.user_id, Some("ignored"), None, None);
+    state.tasks.append_audit_log(
+        "-",
+        "收件箱快捷拉黑",
+        "成功",
+        &format!("已拉黑用户 {} ({})", req.title.trim(), req.user_id),
+        &principal.username,
+    );
+    Ok(Json(json!({ "ok": true })))
 }

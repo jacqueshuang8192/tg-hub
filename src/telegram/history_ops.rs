@@ -1256,6 +1256,30 @@ pub async fn delete_dialog_message(
     Ok(n)
 }
 
+/// 编辑自己已发送的单条文本消息（在线客服发现错字或需要补充说明时就地修正）。
+pub async fn edit_dialog_message(
+    client: &Client,
+    peer_ref: PeerRef,
+    msg_id: i32,
+    new_text: &str,
+) -> AppResult<()> {
+    let trimmed = new_text.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::bad_request("修改后的消息内容不能为空"));
+    }
+    if trimmed.encode_utf16().count() > 4096 {
+        return Err(AppError::bad_request("消息内容不能超过 4096 字符单位"));
+    }
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        client.edit_message(peer_ref, msg_id, InputMessage::new().text(trimmed.to_string())),
+    )
+    .await
+    .map_err(|_| AppError::bad_request("编辑消息超时，请稍后刷新确认"))?
+    .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+    Ok(())
+}
+
 /// Resolve a `@username` or `t.me/username` to open or start a direct chat/group/channel dialog.
 pub async fn resolve_peer_to_dialog(
     client: &Client,

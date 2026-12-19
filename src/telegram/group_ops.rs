@@ -449,16 +449,106 @@ where
     Ok("处理结束".into())
 }
 
+/// 从 `Updates` 响应中提取新加入的群组/频道 `InputPeer` 列表，供加群后立即静音并归档使用。
+fn extract_input_peers_from_updates(updates: &tl::enums::Updates) -> Vec<tl::enums::InputPeer> {
+    let chats = match updates {
+        tl::enums::Updates::Updates(u) => &u.chats,
+        tl::enums::Updates::Combined(u) => &u.chats,
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for c in chats {
+        match c {
+            tl::enums::Chat::Channel(ch) => {
+                if let Some(ah) = ch.access_hash {
+                    out.push(tl::enums::InputPeer::Channel(
+                        tl::types::InputPeerChannel {
+                            channel_id: ch.id,
+                            access_hash: ah,
+                        },
+                    ));
+                }
+            }
+            tl::enums::Chat::Chat(ch) if !ch.deactivated => {
+                out.push(tl::enums::InputPeer::Chat(tl::types::InputPeerChat {
+                    chat_id: ch.id,
+                }));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 对刚加入的一组 `InputPeer` 立即执行静音并归档到归档文件夹（`folder_id = 1`），返回成功处理的群数。
+pub async fn mute_and_archive_peers(
+    client: &Client,
+    account_id: &str,
+    peers: &[tl::enums::InputPeer],
+    limiter: &BroadcastLimiter,
+    cancel: &CancellationToken,
+) -> usize {
+    if peers.is_empty() || cancel.is_cancelled() {
+        return 0;
+    }
+    let mut ok_count = 0usize;
+    let mut folder_peers = Vec::with_capacity(peers.len());
+    for (i, peer) in peers.iter().enumerate() {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let tkey = format!("auto_mute:{i}");
+        let mute_req = tl::functions::account::UpdateNotifySettings {
+            peer: tl::enums::InputNotifyPeer::Peer(tl::types::InputNotifyPeer {
+                peer: peer.clone(),
+            }),
+            settings: tl::enums::InputPeerNotifySettings::Settings(
+                tl::types::InputPeerNotifySettings {
+                    show_previews: None,
+                    silent: Some(true),
+                    mute_until: Some(i32::MAX),
+                    sound: None,
+                    stories_muted: None,
+                    stories_hide_sender: None,
+                    stories_sound: None,
+                },
+            ),
+        };
+        if request_with_wait(limiter, account_id, &tkey, cancel, |_, _| {}, || {
+            client.invoke(&mute_req)
+        })
+        .await
+        .is_ok()
+        {
+            ok_count += 1;
+        }
+        folder_peers.push(tl::enums::InputFolderPeer::Peer(
+            tl::types::InputFolderPeer {
+                peer: peer.clone(),
+                folder_id: 1,
+            },
+        ));
+    }
+    if !folder_peers.is_empty() && !cancel.is_cancelled() {
+        let archive_req = tl::functions::folders::EditPeerFolders { folder_peers };
+        let _ = request_with_wait(limiter, account_id, "auto_archive", cancel, |_, _| {}, || {
+            client.invoke(&archive_req)
+        })
+        .await;
+    }
+    ok_count
+}
+
 /// Join one group/channel/folder target using an already connected & authorized client.
-/// Returns `(state, note)` where state is one of `"成功"`, `"跳过"`, `"待审核"`, `"失败"`, `"已停止"`.
-pub async fn join_one_target<R>(
+/// Returns `(state, note, joined_peers)` where `joined_peers` are the newly joined `InputPeer`s (for optional auto mute & archive).
+pub async fn join_one_target_with_peers<R>(
     client: &Client,
     account_id: &str,
     target: &GroupTarget,
     limiter: &BroadcastLimiter,
     cancel: &CancellationToken,
     mut report_wait: R,
-) -> (String, String)
+) -> (String, String, Vec<tl::enums::InputPeer>)
 where
     R: FnMut(&str, u64),
 {
@@ -477,9 +567,11 @@ where
             .await
             {
                 Ok(Some(p)) => p,
-                Ok(None) => return ("失败".into(), "群用户名不存在".into()),
-                Err(WaitOutcome::Stopped) => return ("已停止".into(), "已停止".into()),
-                Err(WaitOutcome::Error(e)) => return ("失败".into(), safe_invocation_error(&e)),
+                Ok(None) => return ("失败".into(), "群用户名不存在".into(), Vec::new()),
+                Err(WaitOutcome::Stopped) => return ("已停止".into(), "已停止".into(), Vec::new()),
+                Err(WaitOutcome::Error(e)) => {
+                    return ("失败".into(), safe_invocation_error(&e), Vec::new());
+                }
             };
 
             let (kind_label, already_in, peer_ref) = match &resolved {
@@ -497,14 +589,18 @@ where
                     let r = g.to_ref().await.ok().flatten();
                     ("群组", !left, r)
                 }
-                _ => return ("失败".into(), "目标不是群组或频道".into()),
+                _ => return ("失败".into(), "目标不是群组或频道".into(), Vec::new()),
             };
 
             if already_in {
-                return ("跳过".into(), format!("已在{kind_label}内 · 无需重复加入"));
+                return (
+                    "跳过".into(),
+                    format!("已在{kind_label}内 · 无需重复加入"),
+                    Vec::new(),
+                );
             }
             let Some(pref) = peer_ref else {
-                return ("失败".into(), "群组不可访问或缺少访问凭据".into());
+                return ("失败".into(), "群组不可访问或缺少访问凭据".into(), Vec::new());
             };
 
             let join_req = tl::functions::channels::JoinChannel {
@@ -521,9 +617,16 @@ where
             .await;
 
             match join_res {
-                Ok(_) => ("成功".into(), format!("{kind_label} · 加入成功")),
-                Err(WaitOutcome::Stopped) => ("已停止".into(), "已停止".into()),
-                Err(WaitOutcome::Error(e)) => classify_join_error(&e),
+                Ok(_) => (
+                    "成功".into(),
+                    format!("{kind_label} · 加入成功"),
+                    vec![pref.into()],
+                ),
+                Err(WaitOutcome::Stopped) => ("已停止".into(), "已停止".into(), Vec::new()),
+                Err(WaitOutcome::Error(e)) => {
+                    let (s, n) = classify_join_error(&e);
+                    (s, n, Vec::new())
+                }
             }
         }
         GroupTargetKind::Invite => {
@@ -541,8 +644,11 @@ where
             .await
             {
                 Ok(v) => v,
-                Err(WaitOutcome::Stopped) => return ("已停止".into(), "已停止".into()),
-                Err(WaitOutcome::Error(e)) => return classify_join_error(&e),
+                Err(WaitOutcome::Stopped) => return ("已停止".into(), "已停止".into(), Vec::new()),
+                Err(WaitOutcome::Error(e)) => {
+                    let (s, n) = classify_join_error(&e);
+                    return (s, n, Vec::new());
+                }
             };
 
             match check {
@@ -559,10 +665,15 @@ where
                         } else {
                             format!("已在群内（{title}）· 无需重复加入")
                         },
+                        Vec::new(),
                     );
                 }
                 tl::enums::ChatInvite::Invite(inv) if inv.subscription_pricing.is_some() => {
-                    return ("失败".into(), "该邀请为付费订阅频道，未自动加入".into());
+                    return (
+                        "失败".into(),
+                        "该邀请为付费订阅频道，未自动加入".into(),
+                        Vec::new(),
+                    );
                 }
                 _ => {}
             }
@@ -581,9 +692,20 @@ where
             .await;
 
             match import_res {
-                Ok(_) => ("成功".into(), "私有邀请 · 加入成功".into()),
-                Err(WaitOutcome::Stopped) => ("已停止".into(), "已停止".into()),
-                Err(WaitOutcome::Error(e)) => classify_join_error(&e),
+                Ok(join_out) => {
+                    let peers = match &join_out {
+                        tl::enums::messages::ChatInviteJoinResult::Ok(ok) => {
+                            extract_input_peers_from_updates(&ok.updates)
+                        }
+                        _ => Vec::new(),
+                    };
+                    ("成功".into(), "私有邀请 · 加入成功".into(), peers)
+                }
+                Err(WaitOutcome::Stopped) => ("已停止".into(), "已停止".into(), Vec::new()),
+                Err(WaitOutcome::Error(e)) => {
+                    let (s, n) = classify_join_error(&e);
+                    (s, n, Vec::new())
+                }
             }
         }
         GroupTargetKind::Folder => {
@@ -601,8 +723,11 @@ where
             .await
             {
                 Ok(v) => v,
-                Err(WaitOutcome::Stopped) => return ("已停止".into(), "已停止".into()),
-                Err(WaitOutcome::Error(e)) => return classify_join_error(&e),
+                Err(WaitOutcome::Stopped) => return ("已停止".into(), "已停止".into(), Vec::new()),
+                Err(WaitOutcome::Error(e)) => {
+                    let (s, n) = classify_join_error(&e);
+                    return (s, n, Vec::new());
+                }
             };
 
             let (peers_to_join, chats) = match check {
@@ -611,7 +736,7 @@ where
             };
 
             if peers_to_join.is_empty() {
-                return ("跳过".into(), "共享文件夹内目标已全部加入".into());
+                return ("跳过".into(), "共享文件夹内目标已全部加入".into(), Vec::new());
             }
 
             // Build lookup from bare id -> InputPeer & title
@@ -661,10 +786,11 @@ where
             }
 
             if input_peers.is_empty() {
-                return ("跳过".into(), "共享文件夹中没有可加入的目标".into());
+                return ("跳过".into(), "共享文件夹中没有可加入的目标".into(), Vec::new());
             }
 
             let count = input_peers.len();
+            let peers_for_mute = input_peers.clone();
             let join_folder_req = tl::functions::chatlists::JoinChatlistInvite {
                 slug: target.value.clone(),
                 peers: input_peers,
@@ -683,12 +809,34 @@ where
                 Ok(_) => (
                     "成功".into(),
                     format!("共享文件夹 · 已加入 {count} 个目标；{}", titles.join("、")),
+                    peers_for_mute,
                 ),
-                Err(WaitOutcome::Stopped) => ("已停止".into(), "已停止".into()),
-                Err(WaitOutcome::Error(e)) => classify_join_error(&e),
+                Err(WaitOutcome::Stopped) => ("已停止".into(), "已停止".into(), Vec::new()),
+                Err(WaitOutcome::Error(e)) => {
+                    let (s, n) = classify_join_error(&e);
+                    (s, n, Vec::new())
+                }
             }
         }
     }
+}
+
+/// 兼容旧调用签名的单目标加群封装。
+#[allow(dead_code)]
+pub async fn join_one_target<R>(
+    client: &Client,
+    account_id: &str,
+    target: &GroupTarget,
+    limiter: &BroadcastLimiter,
+    cancel: &CancellationToken,
+    report_wait: R,
+) -> (String, String)
+where
+    R: FnMut(&str, u64),
+{
+    let (s, n, _) =
+        join_one_target_with_peers(client, account_id, target, limiter, cancel, report_wait).await;
+    (s, n)
 }
 
 fn classify_join_error(err: &grammers_mtsender::InvocationError) -> (String, String) {

@@ -19,9 +19,10 @@ use zip::write::SimpleFileOptions;
 use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AccountRecord, AccountStatRow, AppSettings, AutoReplyRule, DailyQuotaKind, DailyQuotaRow,
-    DailyStatPoint, DeadGroupDiagnostic, DedupEntry, JoinedGroupInfo, LeadPoolEntry, LogEntry,
-    MessageTemplate, OpBreakdownRow, PanelUser, ScheduledJob, StorageUsageStats, TagHealthRow,
+    AccountDailyQuotaSummary, AccountRecord, AccountStatRow, AppSettings, AutoReplyRule,
+    DailyQuotaKind, DailyQuotaRow, DailyStatPoint, DeadGroupDiagnostic, DedupEntry,
+    DialogNoteRecord, JoinedGroupInfo, LeadFunnelStats, LeadPoolEntry, LogEntry, MessageTemplate,
+    OpBreakdownRow, PanelUser, ProxyPoolEntry, ScheduledJob, StorageUsageStats, TagHealthRow,
     TargetPreset, TaskItemRecord, TaskKind, TaskRecord,
 };
 
@@ -372,7 +373,9 @@ impl Storage {
                 let dedup = mysql.dedup_list(None, 50_000)?;
                 let logs = mysql.read_logs(50_000)?;
                 let daily_quotas = mysql.list_all_daily_quotas().unwrap_or_default();
-                let lead_pool = mysql.list_leads(None, None, 50_000).unwrap_or_default();
+                let lead_pool = mysql.list_leads(None, None, None, 50_000).unwrap_or_default();
+                let dialog_notes = mysql.list_dialog_notes(None).unwrap_or_default();
+                let proxy_pool = mysql.list_proxy_pool().unwrap_or_default();
 
                 let meta = serde_json::json!({
                     "engine": "mysql",
@@ -430,6 +433,8 @@ impl Storage {
                     write_json(&mut zw, opts, "dedup.json", &dedup)?;
                     write_json(&mut zw, opts, "daily_quotas.json", &daily_quotas)?;
                     write_json(&mut zw, opts, "lead_pool.json", &lead_pool)?;
+                    write_json(&mut zw, opts, "dialog_notes.json", &dialog_notes)?;
+                    write_json(&mut zw, opts, "proxy_pool.json", &proxy_pool)?;
 
                     let mut logs_jsonl = String::new();
                     for l in logs.iter().rev() {
@@ -1011,6 +1016,18 @@ impl Storage {
                     report.lead_pool += self.upsert_leads(&list).unwrap_or(0);
                 }
             }
+            if let Some(bytes) = read_entry(&mut archive, "dialog_notes.json")? {
+                if let Ok(list) = serde_json::from_slice::<Vec<DialogNoteRecord>>(&bytes) {
+                    for dn in &list {
+                        let _ = self.upsert_dialog_note(dn);
+                    }
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "proxy_pool.json")? {
+                if let Ok(list) = serde_json::from_slice::<Vec<ProxyPoolEntry>>(&bytes) {
+                    let _ = self.upsert_proxy_pool_entries(&list);
+                }
+            }
             return Ok(report);
         }
 
@@ -1089,6 +1106,12 @@ impl Storage {
         }
         if !snap.lead_pool.is_empty() {
             report.lead_pool += self.upsert_leads(&snap.lead_pool).unwrap_or(0);
+        }
+        for dn in &snap.dialog_notes {
+            let _ = self.upsert_dialog_note(dn);
+        }
+        if !snap.proxy_pool.is_empty() {
+            let _ = self.upsert_proxy_pool_entries(&snap.proxy_pool);
         }
         Ok(report)
     }
@@ -1211,7 +1234,7 @@ impl Storage {
         }
     }
 
-    // ---------- Persistent Lead Pool ----------
+    // ---------- Persistent Lead Pool & CRM Funnel ----------
 
     pub fn upsert_leads(&self, entries: &[LeadPoolEntry]) -> AppResult<usize> {
         match &self.backend {
@@ -1223,12 +1246,52 @@ impl Storage {
     pub fn list_leads(
         &self,
         tag: Option<&str>,
+        status: Option<&str>,
         q: Option<&str>,
         limit: usize,
     ) -> AppResult<Vec<LeadPoolEntry>> {
         match &self.backend {
-            DbBackend::Sqlite(s) => s.list_leads(tag, q, limit),
-            DbBackend::Mysql(m) => m.list_leads(tag, q, limit),
+            DbBackend::Sqlite(s) => s.list_leads(tag, status, q, limit),
+            DbBackend::Mysql(m) => m.list_leads(tag, status, q, limit),
+        }
+    }
+
+    pub fn update_lead_crm(
+        &self,
+        user_id: i64,
+        status: Option<&str>,
+        tag: Option<&str>,
+        note: Option<&str>,
+    ) -> AppResult<bool> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.update_lead_crm(user_id, status, tag, note),
+            DbBackend::Mysql(m) => m.update_lead_crm(user_id, status, tag, note),
+        }
+    }
+
+    pub fn batch_update_leads_crm(
+        &self,
+        user_ids: &[i64],
+        status: Option<&str>,
+        tag: Option<&str>,
+    ) -> AppResult<usize> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.batch_update_leads_crm(user_ids, status, tag),
+            DbBackend::Mysql(m) => m.batch_update_leads_crm(user_ids, status, tag),
+        }
+    }
+
+    pub fn advance_lead_status_if_present(&self, user_id: i64, next_status: &str) -> AppResult<bool> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.advance_lead_status_if_present(user_id, next_status),
+            DbBackend::Mysql(m) => m.advance_lead_status_if_present(user_id, next_status),
+        }
+    }
+
+    pub fn lead_funnel_stats(&self) -> AppResult<LeadFunnelStats> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.lead_funnel_stats(),
+            DbBackend::Mysql(m) => m.lead_funnel_stats(),
         }
     }
 
@@ -1250,6 +1313,72 @@ impl Storage {
         match &self.backend {
             DbBackend::Sqlite(s) => s.clear_leads(),
             DbBackend::Mysql(m) => m.clear_leads(),
+        }
+    }
+
+    // ---------- Support Inbox Dialog Claims & Notes ----------
+
+    pub fn list_dialog_notes(&self, account_id: Option<&str>) -> AppResult<Vec<DialogNoteRecord>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.list_dialog_notes(account_id),
+            DbBackend::Mysql(m) => m.list_dialog_notes(account_id),
+        }
+    }
+
+    pub fn upsert_dialog_note(&self, rec: &DialogNoteRecord) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.upsert_dialog_note(rec),
+            DbBackend::Mysql(m) => m.upsert_dialog_note(rec),
+        }
+    }
+
+    pub fn delete_dialog_note(&self, account_id: &str, dialog_id: i64) -> AppResult<bool> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.delete_dialog_note(account_id, dialog_id),
+            DbBackend::Mysql(m) => m.delete_dialog_note(account_id, dialog_id),
+        }
+    }
+
+    // ---------- Persistent Proxy Asset Pool ----------
+
+    pub fn list_proxy_pool(&self) -> AppResult<Vec<ProxyPoolEntry>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.list_proxy_pool(),
+            DbBackend::Mysql(m) => m.list_proxy_pool(),
+        }
+    }
+
+    pub fn get_proxy_pool_entry(&self, id: &str) -> AppResult<Option<ProxyPoolEntry>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.get_proxy_pool_entry(id),
+            DbBackend::Mysql(m) => m.get_proxy_pool_entry(id),
+        }
+    }
+
+    pub fn upsert_proxy_pool_entries(&self, entries: &[ProxyPoolEntry]) -> AppResult<usize> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.upsert_proxy_pool_entries(entries),
+            DbBackend::Mysql(m) => m.upsert_proxy_pool_entries(entries),
+        }
+    }
+
+    pub fn update_proxy_pool_health(
+        &self,
+        id: &str,
+        status: &str,
+        latency_ms: u64,
+        last_error: &str,
+    ) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.update_proxy_pool_health(id, status, latency_ms, last_error),
+            DbBackend::Mysql(m) => m.update_proxy_pool_health(id, status, latency_ms, last_error),
+        }
+    }
+
+    pub fn delete_proxy_pool_entry(&self, id: &str) -> AppResult<bool> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.delete_proxy_pool_entry(id),
+            DbBackend::Mysql(m) => m.delete_proxy_pool_entry(id),
         }
     }
 
@@ -1514,25 +1643,69 @@ impl Storage {
             }
         }
 
-        // 叠加独立持久化配额表计数（取较大值），确保清空或裁剪操作日志后首页今日私信配额依然准确
+        // 叠加独立持久化配额表计数（取较大值），汇总今日三维配额（私信 / 群发 / 加群）
+        let mut today_quota_map: HashMap<String, AccountDailyQuotaSummary> = HashMap::new();
+        let phone_to_acc: HashMap<&str, &AccountRecord> = accounts
+            .iter()
+            .filter(|a| !a.phone.trim().is_empty())
+            .map(|a| (a.phone.as_str(), a))
+            .collect();
+        for (phone, cnt) in &today_direct {
+            if let Some(acc) = phone_to_acc.get(phone.as_str()) {
+                today_quota_map.insert(
+                    acc.id.clone(),
+                    AccountDailyQuotaSummary {
+                        account_id: acc.id.clone(),
+                        phone: acc.phone.clone(),
+                        label: acc.display_label(),
+                        direct_sent: *cnt,
+                        broadcast_sent: 0,
+                        group_joins: 0,
+                    },
+                );
+            }
+        }
         if let Ok(quotas) = self.get_daily_quotas_for_day(&today_str) {
-            let id_to_phone: HashMap<&str, &str> = accounts
+            let id_to_acc: HashMap<&str, &AccountRecord> = accounts
                 .iter()
-                .map(|a| (a.id.as_str(), a.phone.as_str()))
+                .map(|a| (a.id.as_str(), a))
                 .collect();
             for (aid, row) in quotas {
-                if row.direct_sent > 0 {
-                    if let Some(&phone) = id_to_phone.get(aid.as_str()) {
-                        if !phone.trim().is_empty() {
-                            let entry = today_direct.entry(phone.to_string()).or_insert(0);
-                            if row.direct_sent > *entry {
-                                *entry = row.direct_sent;
-                            }
+                if row.direct_sent == 0 && row.broadcast_sent == 0 && row.group_joins == 0 {
+                    continue;
+                }
+                if let Some(&acc) = id_to_acc.get(aid.as_str()) {
+                    if row.direct_sent > 0 && !acc.phone.trim().is_empty() {
+                        let entry = today_direct.entry(acc.phone.clone()).or_insert(0);
+                        if row.direct_sent > *entry {
+                            *entry = row.direct_sent;
                         }
                     }
+                    let slot = today_quota_map
+                        .entry(acc.id.clone())
+                        .or_insert_with(|| AccountDailyQuotaSummary {
+                            account_id: acc.id.clone(),
+                            phone: acc.phone.clone(),
+                            label: acc.display_label(),
+                            direct_sent: 0,
+                            broadcast_sent: 0,
+                            group_joins: 0,
+                        });
+                    slot.direct_sent = slot.direct_sent.max(row.direct_sent);
+                    slot.broadcast_sent = slot.broadcast_sent.max(row.broadcast_sent);
+                    slot.group_joins = slot.group_joins.max(row.group_joins);
                 }
             }
         }
+        let mut today_quotas: Vec<AccountDailyQuotaSummary> = today_quota_map
+            .into_values()
+            .filter(|q| q.direct_sent > 0 || q.broadcast_sent > 0 || q.group_joins > 0)
+            .collect();
+        today_quotas.sort_by(|a, b| {
+            let ta = a.direct_sent + a.broadcast_sent + a.group_joins;
+            let tb = b.direct_sent + b.broadcast_sent + b.group_joins;
+            tb.cmp(&ta).then_with(|| a.phone.cmp(&b.phone))
+        });
 
         let daily_stats = date_order
             .into_iter()
@@ -1690,6 +1863,7 @@ impl Storage {
             op_breakdown,
             tag_health,
             today_direct_by_account: today_direct,
+            today_quotas,
             dead_groups,
         })
     }
@@ -1703,6 +1877,7 @@ pub struct DashboardAnalytics {
     pub op_breakdown: Vec<OpBreakdownRow>,
     pub tag_health: Vec<TagHealthRow>,
     pub today_direct_by_account: HashMap<String, usize>,
+    pub today_quotas: Vec<AccountDailyQuotaSummary>,
     pub dead_groups: Vec<DeadGroupDiagnostic>,
 }
 

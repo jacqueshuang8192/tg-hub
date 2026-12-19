@@ -17,6 +17,7 @@ mod warmup_tasks;
 
 pub use auto_reply_tasks::AutoReplyTaskConfig;
 pub use warmup_tasks::WarmupTaskConfig;
+pub(crate) use warmup_tasks::resolve_warmup_account_ids;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -32,12 +33,15 @@ use crate::tasks::TaskManager;
 
 // ---------- 任务配置结构体（序列化保存于 TaskRecord.config） ----------
 
-/// 仅包含账号 ID 列表与单号间隔的通用任务配置（登录检测 / 双向检测）。
+/// 仅包含账号 ID 列表、单号间隔与并发数的通用任务配置（登录检测 / 双向检测）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountIdsTaskConfig {
     pub account_ids: Vec<String>,
     #[serde(default = "default_interval_3")]
     pub interval: u64,
+    /// 多账号体检并发数（1..=5，默认 1 串行；独立代理场景建议 2–3）
+    #[serde(default = "default_concurrency_1")]
+    pub concurrency: usize,
 }
 
 /// 批量用户名查重任务配置。
@@ -79,6 +83,9 @@ pub struct JoinGroupsTaskConfig {
     /// 每号独立随机打乱加群目标顺序，降低多号排队同序入群的风控特征
     #[serde(default)]
     pub shuffle_targets: bool,
+    /// 加群成功后自动对该群组/频道执行静音与归档，防止新群消息刷屏干扰收件箱
+    #[serde(default)]
+    pub auto_mute_archive: bool,
 }
 
 /// 批量退群任务配置。

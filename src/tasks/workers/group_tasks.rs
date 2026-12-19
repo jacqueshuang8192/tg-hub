@@ -12,8 +12,8 @@ use tokio_util::sync::CancellationToken;
 use crate::models::{BroadcastTarget, DailyQuotaKind, GroupTarget, TaskRecord};
 use crate::tasks::{AccountRuntimeIssue, TaskManager, classify_runtime_issue_from_note};
 use crate::telegram::group_ops::{
-    fetch_joined_groups_with_client, join_one_target, leave_one_group_with_limiter,
-    load_dialog_map, mute_and_archive_account,
+    fetch_joined_groups_with_client, join_one_target_with_peers, leave_one_group_with_limiter,
+    load_dialog_map, mute_and_archive_account, mute_and_archive_peers,
 };
 use crate::telegram::limiter::{pick_interval, sleep_with_countdown};
 
@@ -214,7 +214,7 @@ pub(super) async fn run_join_groups(
                 mgr.record_item(&task_id, &key, seq, &label, &target.label, "加入中", "正在核对并加入目标");
 
                 let mut persisted_wait = false;
-                let (state, note) = join_one_target(
+                let (state, mut note, joined_peers) = join_one_target_with_peers(
                     &client,
                     &acc.id,
                     target,
@@ -254,6 +254,19 @@ pub(super) async fn run_join_groups(
                     let _ = mgr
                         .storage
                         .increment_daily_quota(&acc.id, &today_ymd, DailyQuotaKind::GroupJoin, 1);
+                    if cfg_arc.auto_mute_archive && !joined_peers.is_empty() && !cancel.is_cancelled() {
+                        let muted = mute_and_archive_peers(
+                            &client,
+                            &acc.id,
+                            &joined_peers,
+                            &mgr.limiter,
+                            &cancel,
+                        )
+                        .await;
+                        if muted > 0 {
+                            note.push_str(" · 已自动静音归档");
+                        }
+                    }
                 } else if state == "失败" {
                     mgr.record_account_runtime_issue_from_note(&acc.id, &note);
                     if classify_runtime_issue_from_note(&note) == Some(AccountRuntimeIssue::AuthInvalid) {

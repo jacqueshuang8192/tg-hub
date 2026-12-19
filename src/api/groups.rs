@@ -100,6 +100,8 @@ pub struct StartJoinReq {
     pub daily_limit_per_account: usize,
     #[serde(default)]
     pub shuffle_targets: bool,
+    #[serde(default)]
+    pub auto_mute_archive: bool,
 }
 
 pub async fn start_join_task(
@@ -145,6 +147,7 @@ pub async fn start_join_task(
         concurrency,
         daily_limit_per_account: req.daily_limit_per_account.min(1000),
         shuffle_targets: req.shuffle_targets,
+        auto_mute_archive: req.auto_mute_archive,
     };
     let name = req
         .name

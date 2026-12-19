@@ -15,8 +15,9 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use crate::error::AppResult;
 use crate::models::{
     AccountConnection, AccountRecord, AppSettings, AutoReplyRule, BroadcastTarget, DailyQuotaKind,
-    DailyQuotaRow, DedupEntry, JoinedGroupInfo, LeadPoolEntry, LogEntry, MessageTemplate,
-    PanelUser, ScheduledJob, TargetPreset, TaskItemRecord, TaskKind, TaskRecord,
+    DailyQuotaRow, DedupEntry, DialogNoteRecord, JoinedGroupInfo, LeadFunnelStats, LeadPoolEntry,
+    LogEntry, MessageTemplate, PanelUser, ProxyPoolEntry, ProxyType, ScheduledJob, TargetPreset,
+    TaskItemRecord, TaskKind, TaskRecord,
 };
 
 use super::now_str;
@@ -45,6 +46,8 @@ pub struct SqliteSnapshot {
     pub logs: Vec<LogEntry>,
     pub daily_quotas: Vec<DailyQuotaRow>,
     pub lead_pool: Vec<LeadPoolEntry>,
+    pub dialog_notes: Vec<DialogNoteRecord>,
+    pub proxy_pool: Vec<ProxyPoolEntry>,
 }
 
 impl SqliteStore {
@@ -207,11 +210,42 @@ impl SqliteStore {
                  last_seen_label TEXT NOT NULL DEFAULT '',
                  is_premium INTEGER NOT NULL DEFAULT 0,
                  tag TEXT NOT NULL DEFAULT '',
+                 status TEXT NOT NULL DEFAULT 'new',
+                 note TEXT NOT NULL DEFAULT '',
                  created_at TEXT NOT NULL,
                  updated_at TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_lead_pool_tag ON lead_pool(tag);
              CREATE INDEX IF NOT EXISTS idx_lead_pool_updated ON lead_pool(updated_at);
+
+             CREATE TABLE IF NOT EXISTS dialog_notes (
+                 account_id TEXT NOT NULL,
+                 dialog_id INTEGER NOT NULL,
+                 assignee TEXT NOT NULL DEFAULT '',
+                 note TEXT NOT NULL DEFAULT '',
+                 status TEXT NOT NULL DEFAULT 'open',
+                 updated_at TEXT NOT NULL,
+                 PRIMARY KEY (account_id, dialog_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_dialog_notes_updated ON dialog_notes(updated_at);
+
+             CREATE TABLE IF NOT EXISTS proxy_pool (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL DEFAULT '',
+                 proxy_type TEXT NOT NULL DEFAULT 'socks5',
+                 addr TEXT NOT NULL,
+                 port INTEGER NOT NULL,
+                 username TEXT NOT NULL DEFAULT '',
+                 password TEXT NOT NULL DEFAULT '',
+                 status TEXT NOT NULL DEFAULT 'untested',
+                 latency_ms INTEGER NOT NULL DEFAULT 0,
+                 last_checked_at TEXT NOT NULL DEFAULT '',
+                 last_error TEXT NOT NULL DEFAULT '',
+                 note TEXT NOT NULL DEFAULT '',
+                 created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_proxy_pool_status ON proxy_pool(status);
 
              CREATE TABLE IF NOT EXISTS account_daily_quotas (
                  account_id TEXT NOT NULL,
@@ -250,6 +284,18 @@ impl SqliteStore {
         );
         let _ = conn.execute(
             "ALTER TABLE auto_reply_rules ADD COLUMN parse_mode TEXT NOT NULL DEFAULT 'plain'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE lead_pool ADD COLUMN status TEXT NOT NULL DEFAULT 'new'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE lead_pool ADD COLUMN note TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_lead_pool_status ON lead_pool(status)",
             [],
         );
 
@@ -320,6 +366,8 @@ impl SqliteStore {
             logs: Vec::new(),
             daily_quotas: Vec::new(),
             lead_pool: Vec::new(),
+            dialog_notes: Vec::new(),
+            proxy_pool: Vec::new(),
         };
 
         if db_path.is_file() {
@@ -569,13 +617,64 @@ impl SqliteStore {
             }
 
             if table_exists("lead_pool") {
+                let mut has_crm_cols = false;
+                if let Ok(mut p) = conn.prepare("PRAGMA table_info(lead_pool)") {
+                    if let Ok(cols) = p.query_map([], |r| r.get::<_, String>(1)) {
+                        for c in cols.flatten() {
+                            if c == "status" {
+                                has_crm_cols = true;
+                            }
+                        }
+                    }
+                }
+                if has_crm_cols {
+                    let mut stmt = conn.prepare(
+                        "SELECT user_id, username, name, phone, source_group, source, last_seen_label,
+                                is_premium, tag, status, note, created_at, updated_at
+                         FROM lead_pool ORDER BY updated_at DESC",
+                    )?;
+                    for row in stmt.query_map([], map_lead_pool_row)? {
+                        snap.lead_pool.push(row?);
+                    }
+                } else {
+                    let mut stmt = conn.prepare(
+                        "SELECT user_id, username, name, phone, source_group, source, last_seen_label,
+                                is_premium, tag, 'new', '', created_at, updated_at
+                         FROM lead_pool ORDER BY updated_at DESC",
+                    )?;
+                    for row in stmt.query_map([], map_lead_pool_row)? {
+                        snap.lead_pool.push(row?);
+                    }
+                }
+            }
+
+            if table_exists("dialog_notes") {
                 let mut stmt = conn.prepare(
-                    "SELECT user_id, username, name, phone, source_group, source, last_seen_label,
-                            is_premium, tag, created_at, updated_at
-                     FROM lead_pool ORDER BY updated_at DESC",
+                    "SELECT account_id, dialog_id, assignee, note, status, updated_at
+                     FROM dialog_notes ORDER BY updated_at DESC",
                 )?;
-                for row in stmt.query_map([], map_lead_pool_row)? {
-                    snap.lead_pool.push(row?);
+                for row in stmt.query_map([], |r| {
+                    Ok(DialogNoteRecord {
+                        account_id: r.get(0)?,
+                        dialog_id: r.get(1)?,
+                        assignee: r.get(2)?,
+                        note: r.get(3)?,
+                        status: r.get(4)?,
+                        updated_at: r.get(5)?,
+                    })
+                })? {
+                    snap.dialog_notes.push(row?);
+                }
+            }
+
+            if table_exists("proxy_pool") {
+                let mut stmt = conn.prepare(
+                    "SELECT id, name, proxy_type, addr, port, username, password,
+                            status, latency_ms, last_checked_at, last_error, note, created_at, updated_at
+                     FROM proxy_pool ORDER BY created_at DESC",
+                )?;
+                for row in stmt.query_map([], map_proxy_pool_row)? {
+                    snap.proxy_pool.push(row?);
                 }
             }
         }
@@ -1770,7 +1869,7 @@ impl SqliteStore {
         Ok(n)
     }
 
-    // ---------- Persistent Lead Pool ----------
+    // ---------- Persistent Lead Pool & CRM Funnel ----------
 
     pub fn upsert_leads(&self, entries: &[LeadPoolEntry]) -> AppResult<usize> {
         if entries.is_empty() {
@@ -1783,8 +1882,8 @@ impl SqliteStore {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO lead_pool(
                     user_id, username, name, phone, source_group, source, last_seen_label,
-                    is_premium, tag, created_at, updated_at
-                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+                    is_premium, tag, status, note, created_at, updated_at
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
                  ON CONFLICT(user_id) DO UPDATE SET
                     username = CASE WHEN excluded.username != '' THEN excluded.username ELSE lead_pool.username END,
                     name = CASE WHEN excluded.name != '' THEN excluded.name ELSE lead_pool.name END,
@@ -1794,12 +1893,19 @@ impl SqliteStore {
                     last_seen_label = CASE WHEN excluded.last_seen_label != '' THEN excluded.last_seen_label ELSE lead_pool.last_seen_label END,
                     is_premium = MAX(lead_pool.is_premium, excluded.is_premium),
                     tag = CASE WHEN excluded.tag != '' THEN excluded.tag ELSE lead_pool.tag END,
+                    status = CASE WHEN excluded.status != '' AND excluded.status != 'new' THEN excluded.status ELSE lead_pool.status END,
+                    note = CASE WHEN excluded.note != '' THEN excluded.note ELSE lead_pool.note END,
                     updated_at = excluded.updated_at",
             )?;
             for e in entries {
                 if e.user_id <= 0 {
                     continue;
                 }
+                let st = if e.status.trim().is_empty() {
+                    "new"
+                } else {
+                    e.status.trim()
+                };
                 stmt.execute(params![
                     e.user_id,
                     e.username,
@@ -1810,6 +1916,8 @@ impl SqliteStore {
                     e.last_seen_label,
                     if e.is_premium { 1 } else { 0 },
                     e.tag,
+                    st,
+                    e.note,
                     e.created_at,
                     e.updated_at,
                 ])?;
@@ -1823,16 +1931,18 @@ impl SqliteStore {
     pub fn list_leads(
         &self,
         tag: Option<&str>,
+        status: Option<&str>,
         q: Option<&str>,
         limit: usize,
     ) -> AppResult<Vec<LeadPoolEntry>> {
         let conn = self.db.lock().unwrap();
         let cap = limit.clamp(1, 50_000) as i64;
         let tag_f = tag.map(str::trim).filter(|s| !s.is_empty());
+        let status_f = status.map(str::trim).filter(|s| !s.is_empty() && *s != "all");
         let q_f = q.map(str::trim).filter(|s| !s.is_empty());
         let mut sql = String::from(
             "SELECT user_id, username, name, phone, source_group, source, last_seen_label,
-                    is_premium, tag, created_at, updated_at
+                    is_premium, tag, status, note, created_at, updated_at
              FROM lead_pool WHERE 1=1",
         );
         let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
@@ -1840,12 +1950,16 @@ impl SqliteStore {
             sql.push_str(" AND tag = ?");
             dyn_params.push(rusqlite::types::Value::Text(t.to_string()));
         }
+        if let Some(st) = status_f {
+            sql.push_str(" AND status = ?");
+            dyn_params.push(rusqlite::types::Value::Text(st.to_string()));
+        }
         if let Some(kw) = q_f {
             let pat = format!("%{kw}%");
             sql.push_str(
-                " AND (CAST(user_id AS TEXT) LIKE ? OR username LIKE ? OR name LIKE ? OR source_group LIKE ? OR tag LIKE ?)",
+                " AND (CAST(user_id AS TEXT) LIKE ? OR username LIKE ? OR name LIKE ? OR source_group LIKE ? OR tag LIKE ? OR note LIKE ?)",
             );
-            for _ in 0..5 {
+            for _ in 0..6 {
                 dyn_params.push(rusqlite::types::Value::Text(pat.clone()));
             }
         }
@@ -1859,6 +1973,110 @@ impl SqliteStore {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    pub fn update_lead_crm(
+        &self,
+        user_id: i64,
+        status: Option<&str>,
+        tag: Option<&str>,
+        note: Option<&str>,
+    ) -> AppResult<bool> {
+        let conn = self.db.lock().unwrap();
+        let now = now_str();
+        let mut sets = vec!["updated_at = ?".to_string()];
+        let mut vals: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(now)];
+        if let Some(st) = status {
+            sets.push("status = ?".to_string());
+            vals.push(rusqlite::types::Value::Text(st.to_string()));
+        }
+        if let Some(t) = tag {
+            sets.push("tag = ?".to_string());
+            vals.push(rusqlite::types::Value::Text(t.to_string()));
+        }
+        if let Some(n) = note {
+            sets.push("note = ?".to_string());
+            vals.push(rusqlite::types::Value::Text(n.to_string()));
+        }
+        vals.push(rusqlite::types::Value::Integer(user_id));
+        let sql = format!("UPDATE lead_pool SET {} WHERE user_id = ?", sets.join(", "));
+        let n = conn.execute(&sql, rusqlite::params_from_iter(vals))?;
+        Ok(n > 0)
+    }
+
+    pub fn batch_update_leads_crm(
+        &self,
+        user_ids: &[i64],
+        status: Option<&str>,
+        tag: Option<&str>,
+    ) -> AppResult<usize> {
+        if user_ids.is_empty() || (status.is_none() && tag.is_none()) {
+            return Ok(0);
+        }
+        let conn = self.db.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let now = now_str();
+        let mut updated = 0usize;
+        for &uid in user_ids {
+            let mut sets = vec!["updated_at = ?".to_string()];
+            let mut vals: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(now.clone())];
+            if let Some(st) = status {
+                sets.push("status = ?".to_string());
+                vals.push(rusqlite::types::Value::Text(st.to_string()));
+            }
+            if let Some(t) = tag {
+                sets.push("tag = ?".to_string());
+                vals.push(rusqlite::types::Value::Text(t.to_string()));
+            }
+            vals.push(rusqlite::types::Value::Integer(uid));
+            let sql = format!("UPDATE lead_pool SET {} WHERE user_id = ?", sets.join(", "));
+            updated += tx.execute(&sql, rusqlite::params_from_iter(vals))?;
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// 漏斗状态单调自动推进：私信触达将 `new -> contacted`，收到客户回复/自动回复命中将 `new|contacted -> replied`，绝不降级已转化/无效线索。
+    pub fn advance_lead_status_if_present(&self, user_id: i64, next_status: &str) -> AppResult<bool> {
+        if user_id <= 0 {
+            return Ok(false);
+        }
+        let conn = self.db.lock().unwrap();
+        let now = now_str();
+        let sql = match next_status {
+            "contacted" => "UPDATE lead_pool SET status = 'contacted', updated_at = ?1 WHERE user_id = ?2 AND status = 'new'",
+            "replied" => "UPDATE lead_pool SET status = 'replied', updated_at = ?1 WHERE user_id = ?2 AND status IN ('new', 'contacted')",
+            _ => return Ok(false),
+        };
+        let n = conn.execute(sql, params![now, user_id])?;
+        Ok(n > 0)
+    }
+
+    pub fn lead_funnel_stats(&self) -> AppResult<LeadFunnelStats> {
+        let conn = self.db.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM lead_pool GROUP BY status")?;
+        let mut stats = LeadFunnelStats::default();
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (st, cnt) = row?;
+            let c = cnt.max(0) as usize;
+            stats.total += c;
+            match st.as_str() {
+                "contacted" => stats.contacted += c,
+                "replied" => stats.replied += c,
+                "converted" => stats.converted += c,
+                "ignored" => stats.ignored += c,
+                _ => stats.new_count += c,
+            }
+        }
+        let reached = stats.contacted + stats.replied + stats.converted;
+        let responded = stats.replied + stats.converted;
+        if reached > 0 {
+            stats.reply_rate_pct = ((responded as f64 / reached as f64) * 1000.0).round() / 10.0;
+            stats.conversion_rate_pct =
+                ((stats.converted as f64 / reached as f64) * 1000.0).round() / 10.0;
+        }
+        Ok(stats)
     }
 
     pub fn count_leads(&self) -> AppResult<usize> {
@@ -1888,6 +2106,186 @@ impl SqliteStore {
         let conn = self.db.lock().unwrap();
         let n = conn.execute("DELETE FROM lead_pool", [])?;
         Ok(n)
+    }
+
+    // ---------- Support Inbox Dialog Claims & Notes ----------
+
+    pub fn list_dialog_notes(&self, account_id: Option<&str>) -> AppResult<Vec<DialogNoteRecord>> {
+        let conn = self.db.lock().unwrap();
+        let mut out = Vec::new();
+        if let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut stmt = conn.prepare(
+                "SELECT account_id, dialog_id, assignee, note, status, updated_at
+                 FROM dialog_notes WHERE account_id = ?1 ORDER BY updated_at DESC LIMIT 2000",
+            )?;
+            for row in stmt.query_map(params![aid], |r| {
+                Ok(DialogNoteRecord {
+                    account_id: r.get(0)?,
+                    dialog_id: r.get(1)?,
+                    assignee: r.get(2)?,
+                    note: r.get(3)?,
+                    status: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })? {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT account_id, dialog_id, assignee, note, status, updated_at
+                 FROM dialog_notes ORDER BY updated_at DESC LIMIT 5000",
+            )?;
+            for row in stmt.query_map([], |r| {
+                Ok(DialogNoteRecord {
+                    account_id: r.get(0)?,
+                    dialog_id: r.get(1)?,
+                    assignee: r.get(2)?,
+                    note: r.get(3)?,
+                    status: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })? {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_dialog_note(&self, rec: &DialogNoteRecord) -> AppResult<()> {
+        let conn = self.db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO dialog_notes(account_id, dialog_id, assignee, note, status, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(account_id, dialog_id) DO UPDATE SET
+                assignee = excluded.assignee,
+                note = excluded.note,
+                status = excluded.status,
+                updated_at = excluded.updated_at",
+            params![
+                rec.account_id,
+                rec.dialog_id,
+                rec.assignee,
+                rec.note,
+                rec.status,
+                rec.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_dialog_note(&self, account_id: &str, dialog_id: i64) -> AppResult<bool> {
+        let conn = self.db.lock().unwrap();
+        let n = conn.execute(
+            "DELETE FROM dialog_notes WHERE account_id = ?1 AND dialog_id = ?2",
+            params![account_id, dialog_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    // ---------- Persistent Proxy Asset Pool ----------
+
+    pub fn list_proxy_pool(&self) -> AppResult<Vec<ProxyPoolEntry>> {
+        let conn = self.db.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, proxy_type, addr, port, username, password,
+                    status, latency_ms, last_checked_at, last_error, note, created_at, updated_at
+             FROM proxy_pool ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], map_proxy_pool_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_proxy_pool_entry(&self, id: &str) -> AppResult<Option<ProxyPoolEntry>> {
+        let conn = self.db.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT id, name, proxy_type, addr, port, username, password,
+                        status, latency_ms, last_checked_at, last_error, note, created_at, updated_at
+                 FROM proxy_pool WHERE id = ?1",
+                params![id],
+                map_proxy_pool_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn upsert_proxy_pool_entries(&self, entries: &[ProxyPoolEntry]) -> AppResult<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.db.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO proxy_pool(
+                    id, name, proxy_type, addr, port, username, password,
+                    status, latency_ms, last_checked_at, last_error, note, created_at, updated_at
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    proxy_type = excluded.proxy_type,
+                    addr = excluded.addr,
+                    port = excluded.port,
+                    username = excluded.username,
+                    password = excluded.password,
+                    status = excluded.status,
+                    latency_ms = excluded.latency_ms,
+                    last_checked_at = excluded.last_checked_at,
+                    last_error = excluded.last_error,
+                    note = excluded.note,
+                    updated_at = excluded.updated_at",
+            )?;
+            for e in entries {
+                stmt.execute(params![
+                    e.id,
+                    e.name,
+                    e.proxy_type.as_str(),
+                    e.addr,
+                    e.port as i64,
+                    e.username,
+                    e.password,
+                    e.status,
+                    e.latency_ms as i64,
+                    e.last_checked_at,
+                    e.last_error,
+                    e.note,
+                    e.created_at,
+                    e.updated_at,
+                ])?;
+                count += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    pub fn update_proxy_pool_health(
+        &self,
+        id: &str,
+        status: &str,
+        latency_ms: u64,
+        last_error: &str,
+    ) -> AppResult<()> {
+        let conn = self.db.lock().unwrap();
+        let now = now_str();
+        conn.execute(
+            "UPDATE proxy_pool
+             SET status = ?1, latency_ms = ?2, last_checked_at = ?3, last_error = ?4, updated_at = ?3
+             WHERE id = ?5",
+            params![status, latency_ms as i64, now, last_error, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_proxy_pool_entry(&self, id: &str) -> AppResult<bool> {
+        let conn = self.db.lock().unwrap();
+        let n = conn.execute("DELETE FROM proxy_pool WHERE id = ?1", params![id])?;
+        Ok(n > 0)
     }
 
     // ---------- Task Logs (tasks.jsonl) ----------
@@ -2202,8 +2600,35 @@ fn map_auto_reply_rule_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AutoReplyR
     })
 }
 
+fn map_proxy_pool_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProxyPoolEntry> {
+    let pt_str: String = r.get(2)?;
+    let port: i64 = r.get(4)?;
+    let lat: i64 = r.get(8)?;
+    Ok(ProxyPoolEntry {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        proxy_type: if pt_str.eq_ignore_ascii_case("http") {
+            ProxyType::Http
+        } else {
+            ProxyType::Socks5
+        },
+        addr: r.get(3)?,
+        port: port.clamp(1, 65535) as u16,
+        username: r.get(5)?,
+        password: r.get(6)?,
+        status: r.get(7)?,
+        latency_ms: lat.max(0) as u64,
+        last_checked_at: r.get(9)?,
+        last_error: r.get(10)?,
+        note: r.get(11)?,
+        created_at: r.get(12)?,
+        updated_at: r.get(13)?,
+    })
+}
+
 fn map_lead_pool_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LeadPoolEntry> {
     let prem: i32 = r.get(7)?;
+    let status: String = r.get(9)?;
     Ok(LeadPoolEntry {
         user_id: r.get(0)?,
         username: r.get(1)?,
@@ -2214,8 +2639,14 @@ fn map_lead_pool_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LeadPoolEntry> {
         last_seen_label: r.get(6)?,
         is_premium: prem != 0,
         tag: r.get(8)?,
-        created_at: r.get(9)?,
-        updated_at: r.get(10)?,
+        status: if status.trim().is_empty() {
+            "new".to_string()
+        } else {
+            status
+        },
+        note: r.get(10)?,
+        created_at: r.get(11)?,
+        updated_at: r.get(12)?,
     })
 }
 

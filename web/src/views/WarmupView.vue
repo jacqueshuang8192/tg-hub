@@ -21,20 +21,63 @@ import { askConfirm, refreshSchedules, store, toast } from '../stores/app'
 
 const selectedIds = ref<Set<string>>(new Set())
 const channelsText = ref('@telegram\n@durov\n@tginfoen')
+const channelsPerRun = ref(0)
 const readMessages = ref(true)
 const sendReactions = ref(true)
+const reactionProbability = ref(65)
 const emojisText = ref('👍 ❤️ 🔥 👏 🎉')
+const browseJoinedGroups = ref(true)
 const saveNoteToSelf = ref(false)
 const selfNotesText = ref(
   '{早安|今日记录|打卡}：整理待办清单\n{学习笔记|备忘}：保持节奏，稳步推进\n{日常记录|状态}：一切正常',
 )
+const enableP2pChat = ref(false)
+const p2pMessagesText = ref(
+  '{你好呀|哈喽|嗨}，{最近怎么样|今天忙不忙}？\n{挺好的|还可以|刚忙完}，{你那边呢|最近还好吗}？\n{一切顺利|都挺稳的}，{有空常联系|回聊}！',
+)
+const concurrency = ref(2)
 const actionMin = ref(4)
 const actionMax = ref(12)
 const accountInterval = ref(5)
 const dailyTime = ref('09:30')
 const scheduleName = ref('')
+const scheduleJitter = ref(15)
+const scheduleWeekdays = ref<number[]>([])
+const scheduleTags = ref<Set<string>>(new Set())
 const launching = ref(false)
 const savingSchedule = ref(false)
+
+const WEEKDAY_OPTS = [
+  { d: 1, l: '一' },
+  { d: 2, l: '二' },
+  { d: 3, l: '三' },
+  { d: 4, l: '四' },
+  { d: 5, l: '五' },
+  { d: 6, l: '六' },
+  { d: 7, l: '日' },
+]
+
+const availableAccountTags = computed(() => {
+  const s = new Set<string>()
+  for (const a of store.accounts) {
+    for (const t of a.tags || []) s.add(t)
+  }
+  return Array.from(s).sort()
+})
+
+function toggleScheduleWeekday(d: number) {
+  const idx = scheduleWeekdays.value.indexOf(d)
+  if (idx >= 0) scheduleWeekdays.value.splice(idx, 1)
+  else scheduleWeekdays.value.push(d)
+  scheduleWeekdays.value.sort((a, b) => a - b)
+}
+
+function toggleScheduleTag(t: string) {
+  const next = new Set(scheduleTags.value)
+  if (next.has(t)) next.delete(t)
+  else next.add(t)
+  scheduleTags.value = next
+}
 
 const warmupTasks = computed(() => store.tasks.filter((t) => t.kind === 'warmup'))
 const warmupSchedules = computed(() => store.schedules.filter((s) => s.job_type === 'warmup'))
@@ -60,14 +103,24 @@ function buildPayload() {
     .split('\n')
     .map((s) => s.trim())
     .filter(Boolean)
+  const p2p_messages = p2pMessagesText.value
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean)
   return {
     account_ids,
     channel_links,
+    channels_per_run: Math.max(0, Number(channelsPerRun.value) || 0),
     read_messages: readMessages.value,
     send_reactions: sendReactions.value,
+    reaction_probability: Math.max(0, Math.min(100, Number(reactionProbability.value) || 0)),
     reaction_emojis: reaction_emojis.length > 0 ? reaction_emojis : ['👍', '❤️', '🔥'],
+    browse_joined_groups: browseJoinedGroups.value,
     save_note_to_self: saveNoteToSelf.value,
     self_messages,
+    enable_p2p_chat: enableP2pChat.value,
+    p2p_messages,
+    concurrency: Math.max(1, Math.min(5, Number(concurrency.value) || 1)),
     action_interval_min: Math.max(1, Number(actionMin.value) || 4),
     action_interval_max: Math.max(Number(actionMin.value) || 4, Number(actionMax.value) || 12),
     account_interval: Math.max(0, Number(accountInterval.value) || 5),
@@ -77,13 +130,18 @@ function buildPayload() {
 async function startNow() {
   const payload = buildPayload()
   if (payload.account_ids.length === 0) return toast('请至少勾选一个需要养号的账号', 'error')
-  if (payload.channel_links.length === 0 && !payload.save_note_to_self) {
-    return toast('请至少填写一个公开频道，或启用收藏夹日常备忘', 'error')
+  if (
+    payload.channel_links.length === 0 &&
+    !payload.save_note_to_self &&
+    !payload.browse_joined_groups &&
+    !payload.enable_p2p_chat
+  ) {
+    return toast('请至少启用一项养号动作（公开频道 / 浏览已加群 / 收藏夹备忘 / 池内互聊）', 'error')
   }
   launching.value = true
   try {
     const task = await api.startWarmup(payload)
-    toast(`已启动自动养号任务（${payload.account_ids.length} 个账号）`, 'success')
+    toast(`已启动自动养号任务（${payload.account_ids.length} 个账号 · 并发 ${payload.concurrency}）`, 'success')
     store.detailTaskId = task.id
   } catch (e: any) {
     toast(e.message || '启动养号失败', 'error')
@@ -93,15 +151,32 @@ async function startNow() {
 }
 
 async function saveDailySchedule() {
-  const payload = buildPayload()
-  if (payload.account_ids.length === 0) return toast('请先勾选定时养号账号', 'error')
-  if (payload.channel_links.length === 0 && !payload.save_note_to_self) {
-    return toast('请至少填写一个公开频道，或启用收藏夹日常备忘', 'error')
+  const base = buildPayload()
+  const account_tags = Array.from(scheduleTags.value)
+  if (base.account_ids.length === 0 && account_tags.length === 0) {
+    return toast('请先勾选定时养号账号，或绑定动态账号分组标签', 'error')
+  }
+  if (
+    base.channel_links.length === 0 &&
+    !base.save_note_to_self &&
+    !base.browse_joined_groups &&
+    !base.enable_p2p_chat
+  ) {
+    return toast('请至少启用一项养号动作', 'error')
+  }
+  const payload = {
+    ...base,
+    account_ids: account_tags.length > 0 ? [] : base.account_ids,
+    account_tags,
+    jitter_minutes: Math.max(0, Math.min(180, Number(scheduleJitter.value) || 0)),
+    weekdays: [...scheduleWeekdays.value],
   }
   savingSchedule.value = true
   try {
+    const scopeLabel =
+      account_tags.length > 0 ? `标签 #${account_tags.join(',')}` : `${base.account_ids.length}号`
     await api.saveSchedule({
-      name: scheduleName.value.trim() || `每日养号 ${dailyTime.value} (${payload.account_ids.length}号)`,
+      name: scheduleName.value.trim() || `每日养号 ${dailyTime.value} (${scopeLabel})`,
       job_type: 'warmup',
       schedule_kind: 'daily',
       daily_time: dailyTime.value,
@@ -242,24 +317,77 @@ async function deleteWarmupTask(id: string) {
         </div>
 
         <div class="surface-muted space-y-3 p-4 text-xs">
-          <div class="flex flex-wrap items-center gap-4 text-[var(--ink)]">
+          <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-[var(--ink)]">
             <label class="flex cursor-pointer items-center gap-1.5 font-medium">
               <input v-model="readMessages" type="checkbox" />
-              <span>浏览最新帖子并标记已读</span>
+              <span>浏览公开频道并标已读</span>
             </label>
             <label class="flex cursor-pointer items-center gap-1.5 font-medium">
               <input v-model="sendReactions" type="checkbox" />
-              <span>随机发送正向 Emoji 表情互动</span>
+              <span>概率发送正向 Emoji 点赞</span>
+            </label>
+            <label class="flex cursor-pointer items-center gap-1.5 font-medium">
+              <input v-model="browseJoinedGroups" type="checkbox" />
+              <span>浏览自身已加群(1–3群)</span>
             </label>
             <label class="flex cursor-pointer items-center gap-1.5 font-medium">
               <input v-model="saveNoteToSelf" type="checkbox" />
-              <span>向自身收藏夹发一条日常备忘</span>
+              <span>收藏夹日常备忘</span>
+            </label>
+            <label
+              class="flex cursor-pointer items-center gap-1.5 font-medium text-[var(--accent)]"
+              title="勾选的养号账号需至少有 2 个设置了公开 @username，自动随机两两配对带打字态互发问候并互相已读回复"
+            >
+              <input v-model="enableP2pChat" type="checkbox" />
+              <span>池内账号互聊养号 (P2P)</span>
+            </label>
+          </div>
+
+          <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-12 sm:items-center">
+            <label class="flex items-center gap-1.5 text-[var(--muted)] sm:col-span-5">
+              每次抽样频道数
+              <input
+                v-model.number="channelsPerRun"
+                type="number"
+                min="0"
+                max="50"
+                class="input !w-16 !bg-[var(--surface)] !py-1 tabular-nums text-xs"
+                title="0 表示浏览全部配置频道；填 2 或 3 表示每次每号随机抽样不同子集"
+              />
+              <span>(0=全部)</span>
+            </label>
+            <label v-if="sendReactions" class="flex items-center gap-1.5 text-[var(--muted)] sm:col-span-4">
+              点赞概率
+              <input
+                v-model.number="reactionProbability"
+                type="number"
+                min="0"
+                max="100"
+                class="input !w-16 !bg-[var(--surface)] !py-1 tabular-nums text-xs"
+              />
+              <span>%</span>
+            </label>
+            <label class="flex items-center gap-1.5 text-[var(--muted)] sm:col-span-3">
+              并发数
+              <select v-model.number="concurrency" class="select !w-auto !bg-[var(--surface)] !py-1 !text-xs">
+                <option :value="1">1</option>
+                <option :value="2">2</option>
+                <option :value="3">3</option>
+                <option :value="5">5</option>
+              </select>
             </label>
           </div>
 
           <div v-if="sendReactions" class="grid grid-cols-1 gap-2 sm:grid-cols-12 sm:items-center">
             <label class="text-[var(--muted)] sm:col-span-3">Emoji 候选池</label>
             <input v-model="emojisText" class="input !bg-[var(--surface)] sm:col-span-9" placeholder="👍 ❤️ 🔥 👏 🎉" />
+          </div>
+
+          <div v-if="enableP2pChat">
+            <label class="mb-1 block text-[var(--muted)]">
+              池内互聊日常短句池（每行一条，支持 Spintax；配对账号自动带正在输入态往返互聊）
+            </label>
+            <textarea v-model="p2pMessagesText" rows="2" class="textarea !bg-[var(--surface)] text-xs"></textarea>
           </div>
 
           <div v-if="saveNoteToSelf">
@@ -310,22 +438,72 @@ async function deleteWarmupTask(id: string) {
           </div>
         </div>
 
-        <div class="surface-muted space-y-2.5 p-3.5">
+        <div class="surface-muted space-y-2.5 p-3.5 text-xs">
           <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
-            <div class="sm:col-span-7">
+            <div class="sm:col-span-5">
               <label class="mb-1 block text-[11.5px] font-medium text-[var(--ink-secondary)]">计划名称（选填）</label>
               <input v-model="scheduleName" class="input !bg-[var(--surface)] text-xs" placeholder="如：新号池早间养号" />
             </div>
-            <div class="sm:col-span-5">
+            <div class="sm:col-span-4">
               <label class="mb-1 block text-[11.5px] font-medium text-[var(--ink-secondary)]">每日触发时间</label>
               <input v-model="dailyTime" type="time" class="input !bg-[var(--surface)] text-xs tabular-nums" />
             </div>
+            <div class="sm:col-span-3">
+              <label
+                class="mb-1 block text-[11.5px] font-medium text-[var(--ink-secondary)]"
+                title="每日在设定时刻前后随机偏移 ±N 分钟执行，消除整点上线机械特征"
+              >
+                抖动(±分)
+              </label>
+              <input v-model.number="scheduleJitter" type="number" min="0" max="180" class="input !bg-[var(--surface)] text-xs tabular-nums" />
+            </div>
           </div>
+
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="text-[11px] text-[var(--muted)]">星期（不选=每天）：</span>
+            <button
+              v-for="w in WEEKDAY_OPTS"
+              :key="w.d"
+              type="button"
+              class="btn btn-xs !px-2"
+              :class="
+                scheduleWeekdays.includes(w.d)
+                  ? '!bg-[var(--ink-field)] !text-[var(--ink-field-text)]'
+                  : '!bg-[var(--surface)]'
+              "
+              @click="toggleScheduleWeekday(w.d)"
+            >
+              {{ w.l }}
+            </button>
+          </div>
+
+          <div v-if="availableAccountTags.length > 0" class="space-y-1">
+            <div class="text-[11px] text-[var(--muted)]">
+              动态绑定账号标签（勾选后每日自动拉取该标签下全部健康号，新号打标即纳管）：
+            </div>
+            <div class="flex flex-wrap gap-1">
+              <button
+                v-for="tg in availableAccountTags"
+                :key="tg"
+                type="button"
+                class="btn btn-xs"
+                :class="
+                  scheduleTags.has(tg)
+                    ? '!bg-[var(--accent)] !text-white'
+                    : '!bg-[var(--surface)]'
+                "
+                @click="toggleScheduleTag(tg)"
+              >
+                #{{ tg }}
+              </button>
+            </div>
+          </div>
+
           <div class="flex justify-end">
             <button
               type="button"
               class="btn btn-accent btn-xs"
-              :disabled="savingSchedule || selectedIds.size === 0"
+              :disabled="savingSchedule || (selectedIds.size === 0 && scheduleTags.size === 0)"
               @click="saveDailySchedule"
             >
               <CalendarClock class="h-3.5 w-3.5" />

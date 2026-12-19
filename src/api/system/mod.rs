@@ -6,6 +6,7 @@
 //! - [`logs_backup`]：操作日志多维查询/导出、磁盘缓存统计与清理、ZIP 备份导出与跨库恢复
 
 pub mod logs_backup;
+pub mod proxies;
 pub mod settings_db;
 pub mod templates_schedules;
 pub mod users;
@@ -14,14 +15,18 @@ pub use logs_backup::{
     clean_storage, clear_logs, download_backup_zip, export_logs, export_logs_csv,
     get_storage_stats, list_logs, restore_backup_zip,
 };
+pub use proxies::{
+    assign_proxies_from_pool, delete_proxy, import_proxies, list_proxies, replace_failed_proxies,
+    test_proxies,
+};
 pub use settings_db::{
     get_settings, migrate_from_sqlite_handler, save_settings, test_mysql_handler,
     test_notification, test_proxy_handler,
 };
 pub use templates_schedules::{
-    clean_dead_groups_from_presets, delete_preset, delete_schedule, delete_template, list_presets,
-    list_schedules, list_templates, preview_spintax, run_schedule_now, save_preset, save_schedule,
-    save_template, toggle_schedule,
+    clean_dead_groups_from_presets, delete_preset, delete_schedule, delete_template,
+    leave_dead_groups, list_presets, list_schedules, list_templates, preview_spintax,
+    run_schedule_now, save_preset, save_schedule, save_template, toggle_schedule,
 };
 pub use users::{create_user, delete_user, list_users, update_user};
 
@@ -109,6 +114,7 @@ pub async fn dashboard_handler(
             "op_breakdown": analytics.op_breakdown,
             "tag_health": analytics.tag_health,
             "today_direct_by_account": analytics.today_direct_by_account,
+            "today_quotas": analytics.today_quotas,
             "dead_groups": analytics.dead_groups,
             "data_dir": if is_support { String::new() } else { cfg.data_dir.to_string_lossy().to_string() },
             "db_backend": if storage.is_mysql() { "mysql" } else { "sqlite" },

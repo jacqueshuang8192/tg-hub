@@ -18,14 +18,18 @@ import type {
   ChatMessageItem,
   DashboardData,
   DedupEntry,
+  DialogNoteRecord,
   DialogSummary,
   JoinedGroupInfo,
+  LeadCrmStatus,
+  LeadFunnelStats,
   LeadPoolEntry,
   LogEntry,
   MessageTemplate,
   MessagesPage,
   MysqlTestResult,
   PanelUser,
+  ProxyPoolItem,
   ProxyTestResult,
   ProxyType,
   ScheduledJob,
@@ -96,6 +100,45 @@ export const api = {
     username?: string
     password?: string
   }) => request<ProxyTestResult>('/api/proxy/test', { method: 'POST', body: JSON.stringify(payload) }),
+  listProxies: () =>
+    request<{
+      proxies: ProxyPoolItem[]
+      summary: { total: number; ok: number; failed: number; untested: number }
+    }>('/api/proxies'),
+  importProxies: (payload: {
+    proxy_lines: string
+    default_proxy_type?: ProxyType
+    note?: string
+  }) =>
+    request<{ added: number; skipped: number; total: number }>('/api/proxies/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteProxy: (id: string) =>
+    request<{ ok: boolean }>(`/api/proxies/${id}`, { method: 'DELETE' }),
+  testProxies: (ids: string[] = []) =>
+    request<{
+      total: number
+      ok_count: number
+      fail_count: number
+      results: { id: string; endpoint: string; ok: boolean; status: string; latency_ms: number; message: string }[]
+    }>('/api/proxies/test', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+  assignProxiesFromPool: (account_ids: string[], prefer_healthy = true) =>
+    request<{ updated: number }>('/api/proxies/assign', {
+      method: 'POST',
+      body: JSON.stringify({ account_ids, prefer_healthy }),
+    }),
+  replaceFailedProxies: (dead_proxy_id?: string) =>
+    request<{
+      replaced: number
+      details: { account_id: string; phone: string; from: string; to: string }[]
+    }>('/api/proxies/replace-failed', {
+      method: 'POST',
+      body: JSON.stringify({ dead_proxy_id }),
+    }),
   listTemplates: () => request<MessageTemplate[]>('/api/templates'),
   saveTemplate: (payload: { id?: string; name: string; category: string; content: string }) =>
     request<MessageTemplate>('/api/templates', { method: 'POST', body: JSON.stringify(payload) }),
@@ -154,6 +197,16 @@ export const api = {
   cleanDeadGroupsFromPresets: (payload: { group_ids?: number[]; group_titles?: string[] }) =>
     request<{ ok: boolean; updated_presets: number; removed_targets: number }>(
       '/api/presets/clean-dead-groups',
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+  leaveDeadGroups: (payload: {
+    group_ids?: number[]
+    group_titles?: string[]
+    interval?: number
+    interval_max?: number | null
+  }) =>
+    request<{ task: TaskRecord; target_count: number; skipped_creators: number }>(
+      '/api/presets/leave-dead-groups',
       { method: 'POST', body: JSON.stringify(payload) },
     ),
   listSchedules: () => request<ScheduledJob[]>('/api/schedules'),
@@ -325,12 +378,19 @@ export const api = {
     }),
   startWarmup: (payload: {
     account_ids: string[]
+    account_tags?: string[]
     channel_links: string[]
+    channels_per_run?: number
     read_messages: boolean
     send_reactions: boolean
+    reaction_probability?: number
     reaction_emojis?: string[]
+    browse_joined_groups?: boolean
     save_note_to_self: boolean
     self_messages?: string[]
+    enable_p2p_chat?: boolean
+    p2p_messages?: string[]
+    concurrency?: number
     action_interval_min: number
     action_interval_max: number
     account_interval: number
@@ -354,15 +414,15 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(conn),
     }),
-  checkLogin: (account_ids: string[], interval?: number) =>
+  checkLogin: (account_ids: string[], interval?: number, concurrency?: number) =>
     request<TaskRecord>('/api/accounts/check-login', {
       method: 'POST',
-      body: JSON.stringify({ account_ids, interval }),
+      body: JSON.stringify({ account_ids, interval, concurrency }),
     }),
-  checkRestrictions: (account_ids: string[], interval?: number) =>
+  checkRestrictions: (account_ids: string[], interval?: number, concurrency?: number) =>
     request<TaskRecord>('/api/accounts/check-restrictions', {
       method: 'POST',
-      body: JSON.stringify({ account_ids, interval }),
+      body: JSON.stringify({ account_ids, interval, concurrency }),
     }),
   getApiDefaults: () => request<{ api_id: number | null; api_hash: string }>('/api/accounts/api-defaults'),
   phoneLoginStart: (
@@ -402,21 +462,76 @@ export const api = {
     unread_only?: boolean
     private_only?: boolean
     account_ids?: string[]
+    tag?: string
     limit_per_account?: number
   }) => {
     const qs = new URLSearchParams()
     if (opts?.unread_only) qs.set('unread_only', 'true')
     if (opts?.private_only !== undefined) qs.set('private_only', String(opts.private_only))
     if (opts?.account_ids?.length) qs.set('account_ids', opts.account_ids.join(','))
+    if (opts?.tag?.trim()) qs.set('tag', opts.tag.trim())
     if (opts?.limit_per_account) qs.set('limit_per_account', String(opts.limit_per_account))
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
     return request<{
       items: UnifiedInboxItem[]
       scanned_accounts: number
+      total_eligible_accounts?: number
       failed_accounts: { phone: string; error: string }[]
       total_unread: number
     }>(`/api/inbox${suffix}`)
   },
+  listInboxNotes: (account_id?: string) => {
+    const suffix = account_id ? `?account_id=${encodeURIComponent(account_id)}` : ''
+    return request<DialogNoteRecord[]>(`/api/inbox/notes${suffix}`)
+  },
+  saveInboxNote: (payload: {
+    account_id: string
+    dialog_id: number
+    assignee: string
+    note: string
+    status?: 'open' | 'following' | 'resolved'
+  }) =>
+    request<DialogNoteRecord>('/api/inbox/notes', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteInboxNote: (account_id: string, dialog_id: number) =>
+    request<{ removed: boolean }>(
+      `/api/inbox/notes?account_id=${encodeURIComponent(account_id)}&dialog_id=${dialog_id}`,
+      { method: 'DELETE' },
+    ),
+  quickSaveInboxLead: (payload: {
+    user_id: number
+    username?: string
+    name?: string
+    phone?: string
+    tag?: string
+    status?: LeadCrmStatus
+    note?: string
+  }) =>
+    request<{ ok: boolean; status: LeadCrmStatus }>('/api/inbox/quick-lead', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  quickBlacklistInboxUser: (user_id: number, title = '') =>
+    request<{ ok: boolean }>('/api/inbox/quick-blacklist', {
+      method: 'POST',
+      body: JSON.stringify({ user_id, title }),
+    }),
+  editAccountMessage: (
+    id: string,
+    msgId: number,
+    payload: {
+      dialog_id: number
+      access_hash?: string | null
+      text: string
+      dialog_title?: string
+    },
+  ) =>
+    request<{ ok: boolean; text: string }>(`/api/accounts/${id}/messages/${msgId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
   listAccountDialogs: (id: string, opts?: { limit?: number; reconnect?: boolean }) => {
     const qs = new URLSearchParams()
     if (opts?.limit) qs.set('limit', String(opts.limit))
@@ -585,6 +700,7 @@ export const api = {
     concurrency?: number
     daily_limit_per_account?: number
     shuffle_targets?: boolean
+    auto_mute_archive?: boolean
   }) =>
     request<TaskRecord>('/api/groups/join', { method: 'POST', body: JSON.stringify(payload) }),
   startLeaveTask: (payload: {
@@ -670,18 +786,45 @@ export const api = {
       leads: ScrapedLead[]
       stats: ScrapeStats
     }>('/api/direct/scrape', { method: 'POST', body: JSON.stringify(payload) }),
-  listLeadPool: (params?: { tag?: string; q?: string; limit?: number }) => {
+  listLeadPool: (params?: {
+    tag?: string
+    status?: string
+    q?: string
+    limit?: number
+    exclude_dedup?: boolean
+  }) => {
     const qs = new URLSearchParams()
     if (params?.tag?.trim()) qs.set('tag', params.tag.trim())
+    if (params?.status?.trim() && params.status !== 'all') qs.set('status', params.status.trim())
     if (params?.q?.trim()) qs.set('q', params.q.trim())
     if (params?.limit) qs.set('limit', String(params.limit))
+    if (params?.exclude_dedup) qs.set('exclude_dedup', 'true')
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
-    return request<{ entries: LeadPoolEntry[]; total: number }>(`/api/direct/leads${suffix}`)
+    return request<{ entries: LeadPoolEntry[]; total: number; funnel: LeadFunnelStats }>(
+      `/api/direct/leads${suffix}`,
+    )
   },
   saveLeadPool: (leads: ScrapedLead[], tag = '') =>
-    request<{ saved: number; total: number }>('/api/direct/leads', {
+    request<{ saved: number; total: number; funnel?: LeadFunnelStats }>('/api/direct/leads', {
       method: 'POST',
       body: JSON.stringify({ leads, tag }),
+    }),
+  updateLeadPoolItem: (
+    user_id: number,
+    payload: { status?: LeadCrmStatus; tag?: string; note?: string },
+  ) =>
+    request<{ ok: boolean; funnel: LeadFunnelStats }>(`/api/direct/leads/${user_id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  batchUpdateLeadPool: (payload: {
+    user_ids: number[]
+    status?: LeadCrmStatus | ''
+    tag?: string
+  }) =>
+    request<{ updated: number; funnel: LeadFunnelStats }>('/api/direct/leads/batch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   deleteLeadPool: (user_ids: number[]) =>
     request<{ removed: number; total: number }>('/api/direct/leads/delete', {
@@ -689,9 +832,10 @@ export const api = {
       body: JSON.stringify({ user_ids }),
     }),
   clearLeadPool: () => request<{ cleared: number }>('/api/direct/leads', { method: 'DELETE' }),
-  buildLeadPoolExportUrl: (params?: { tag?: string; q?: string }) => {
+  buildLeadPoolExportUrl: (params?: { tag?: string; status?: string; q?: string }) => {
     const qs = new URLSearchParams()
     if (params?.tag?.trim()) qs.set('tag', params.tag.trim())
+    if (params?.status?.trim() && params.status !== 'all') qs.set('status', params.status.trim())
     if (params?.q?.trim()) qs.set('q', params.q.trim())
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
     return `/api/direct/leads/export${suffix}`

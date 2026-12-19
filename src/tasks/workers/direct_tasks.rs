@@ -1014,6 +1014,8 @@ pub(super) async fn run_direct(
                     if use_ledger {
                         let _ = mgr.storage.dedup_mark_sent(rec.user_id);
                     }
+                    // 若该用户在本地线索池中，自动将跟进状态从 new 推进为 contacted
+                    let _ = mgr.storage.advance_lead_status_if_present(rec.user_id, "contacted");
                     mgr.record_item(&task.id, &key, seq, &sender_label, &rec_label, "成功", &note);
                     mgr.append_log(&sender_phone, &format!("单发 · {rec_label}"), "成功", &note);
                     if task.kind == TaskKind::DirectKeyword {

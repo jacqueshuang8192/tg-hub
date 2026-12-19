@@ -534,6 +534,7 @@ pub fn role_allows_route(role: &str, method: &str, raw_path: &str) -> bool {
         || path == "/auth/password"
         || path == "/dashboard"
         || path == "/inbox"
+        || path.starts_with("/inbox/")
         || path.starts_with("/auto-reply")
         || path == "/broadcast/image"
         || path == "/templates/preview"

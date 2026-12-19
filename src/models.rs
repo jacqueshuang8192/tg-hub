@@ -601,6 +601,17 @@ pub struct DailyQuotaRow {
     pub updated_at: String,
 }
 
+/// 首页看板展示用的单账号今日三维配额汇总（私信 / 群发 / 加群）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountDailyQuotaSummary {
+    pub account_id: String,
+    pub phone: String,
+    pub label: String,
+    pub direct_sent: usize,
+    pub broadcast_sent: usize,
+    pub group_joins: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DedupEntry {
     pub user_id: i64,
@@ -766,7 +777,11 @@ pub struct ScrapedLead {
     pub source_group: String,
 }
 
-/// 本地持久化线索池条目（支持多群去重沉淀、标签分组、筛选与一键导入名单私发）。
+fn default_lead_status() -> String {
+    "new".to_string()
+}
+
+/// 本地持久化线索池条目（支持多群去重沉淀、标签分组、CRM 跟进漏斗与一键导入名单私发）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeadPoolEntry {
     pub user_id: i64,
@@ -786,8 +801,86 @@ pub struct LeadPoolEntry {
     pub is_premium: bool,
     #[serde(default)]
     pub tag: String,
+    /// CRM 跟进状态：`"new"` | `"contacted"` | `"replied"` | `"converted"` | `"ignored"`
+    #[serde(default = "default_lead_status")]
+    pub status: String,
+    /// 运营/客服手动备注
+    #[serde(default)]
+    pub note: String,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// 线索池转化漏斗统计（用于量化引流触达与回复转化率）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LeadFunnelStats {
+    pub total: usize,
+    pub new_count: usize,
+    pub contacted: usize,
+    pub replied: usize,
+    pub converted: usize,
+    pub ignored: usize,
+    pub reply_rate_pct: f64,
+    pub conversion_rate_pct: f64,
+}
+
+/// 客服聚合收件箱对话认领与跟进备注记录（防多客服同时抢答同一客户）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DialogNoteRecord {
+    pub account_id: String,
+    pub dialog_id: i64,
+    #[serde(default)]
+    pub assignee: String,
+    #[serde(default)]
+    pub note: String,
+    /// `"open"` | `"following"` | `"resolved"`
+    #[serde(default)]
+    pub status: String,
+    pub updated_at: String,
+}
+
+fn default_proxy_status() -> String {
+    "untested".to_string()
+}
+
+/// 持久化可复用代理资产池条目（支持批量测速、绑号密度统计与坏代理一键替换迁移）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyPoolEntry {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub proxy_type: ProxyType,
+    pub addr: String,
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    /// `"untested"` | `"ok"` | `"failed"`
+    #[serde(default = "default_proxy_status")]
+    pub status: String,
+    #[serde(default)]
+    pub latency_ms: u64,
+    #[serde(default)]
+    pub last_checked_at: String,
+    #[serde(default)]
+    pub last_error: String,
+    #[serde(default)]
+    pub note: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl ProxyPoolEntry {
+    /// 返回标准化节点键（`socks5://host:port`），用于跨账号统计同 IP 绑号密度与死代理精准匹配。
+    pub fn endpoint_key(&self) -> String {
+        format!(
+            "{}://{}:{}",
+            self.proxy_type.as_str(),
+            self.addr.trim().to_ascii_lowercase(),
+            self.port
+        )
+    }
 }
 
 /// 跨账号聚合收件箱条目（用于客服工作台集中查看全号未读私聊与 777000 验证码）。

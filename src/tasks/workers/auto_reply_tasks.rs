@@ -378,13 +378,18 @@ pub(super) async fn run_auto_reply(
                 continue;
             }
 
-            if rules.is_empty() || incoming.is_empty() {
+            if incoming.is_empty() {
                 continue;
             }
 
             for (uid, sender_name, sender_uname, peer_ref, msg_id, incoming_text) in incoming {
                 if cancel.is_cancelled() {
                     break;
+                }
+                // 只要收到来自本地线索池用户的私聊回复，立即自动推进 CRM 漏斗状态为 replied
+                let _ = mgr.storage.advance_lead_status_if_present(uid, "replied");
+                if rules.is_empty() {
+                    continue;
                 }
                 let matched_pair = rules.iter().find_map(|rule| {
                     match_auto_reply_rule_with_keyword(rule, &incoming_text)

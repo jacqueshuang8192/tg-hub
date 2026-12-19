@@ -408,6 +408,8 @@ export interface ScrapeStats {
   filtered_non_premium?: number
 }
 
+export type LeadCrmStatus = 'new' | 'contacted' | 'replied' | 'converted' | 'ignored'
+
 export interface LeadPoolEntry {
   user_id: number
   username: string
@@ -418,6 +420,47 @@ export interface LeadPoolEntry {
   last_seen_label: string
   is_premium: boolean
   tag: string
+  status: LeadCrmStatus
+  note: string
+  created_at: string
+  updated_at: string
+}
+
+export interface LeadFunnelStats {
+  total: number
+  new_count: number
+  contacted: number
+  replied: number
+  converted: number
+  ignored: number
+  reply_rate_pct: number
+  conversion_rate_pct: number
+}
+
+export interface DialogNoteRecord {
+  account_id: string
+  dialog_id: number
+  assignee: string
+  note: string
+  status: 'open' | 'following' | 'resolved'
+  updated_at: string
+}
+
+export interface ProxyPoolItem {
+  id: string
+  name: string
+  proxy_type: ProxyType
+  addr: string
+  port: number
+  username: string
+  has_auth: boolean
+  status: 'untested' | 'ok' | 'failed'
+  latency_ms: number
+  last_checked_at: string
+  last_error: string
+  note: string
+  bound_accounts: number
+  endpoint: string
   created_at: string
   updated_at: string
 }
@@ -465,6 +508,15 @@ export interface DeadGroupDiagnostic {
   in_presets: number
 }
 
+export interface AccountDailyQuotaSummary {
+  account_id: string
+  phone: string
+  label: string
+  direct_sent: number
+  broadcast_sent: number
+  group_joins: number
+}
+
 export interface DashboardData {
   version: string
   days?: number
@@ -483,6 +535,7 @@ export interface DashboardData {
   op_breakdown?: OpBreakdownRow[]
   tag_health?: TagHealthRow[]
   today_direct_by_account?: Record<string, number>
+  today_quotas?: AccountDailyQuotaSummary[]
   dead_groups?: DeadGroupDiagnostic[]
   data_dir: string
   db_backend?: 'sqlite' | 'mysql'

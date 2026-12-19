@@ -8,23 +8,35 @@
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
+  Ban,
   Bookmark,
+  CheckCircle2,
   ChevronUp,
   Copy,
   CornerUpLeft,
+  Database,
   Download,
   FileText,
   Filter,
   KeyRound,
   MessageSquare,
+  Pencil,
   Radio,
   RefreshCw,
   Search,
   Shield,
   Trash2,
+  UserCheck,
   ZoomIn,
 } from 'lucide-vue-next'
-import { accountLabel, api, type ChatMessageItem, type DialogSummary, type UnifiedInboxItem } from '../api/client'
+import {
+  accountLabel,
+  api,
+  type ChatMessageItem,
+  type DialogNoteRecord,
+  type DialogSummary,
+  type UnifiedInboxItem,
+} from '../api/client'
 import ChatComposer from '../components/history/ChatComposer.vue'
 import DialogListSidebar from '../components/history/DialogListSidebar.vue'
 import MediaLightbox, { type LightboxPayload } from '../components/history/MediaLightbox.vue'
@@ -79,6 +91,157 @@ const lightbox = ref<LightboxPayload | null>(null)
 // 引用回复目标与消息滚动容器
 const replyTarget = ref<ChatMessageItem | null>(null)
 const scrollBox = ref<HTMLElement | null>(null)
+
+// 客服协同（会话认领备注）与编辑已发消息
+const dialogNotesMap = ref<Record<string, DialogNoteRecord>>({})
+const showCrmBar = ref(false)
+const crmNoteDraft = ref('')
+const crmSaving = ref(false)
+const editingMsg = ref<ChatMessageItem | null>(null)
+const editingMsgText = ref('')
+const editingMsgBusy = ref(false)
+
+const activeDialogNote = computed<DialogNoteRecord | null>(() => {
+  if (!selectedAccountId.value || !activeDialog.value) return null
+  return dialogNotesMap.value[`${selectedAccountId.value}:${activeDialog.value.dialog_id}`] || null
+})
+
+const isPrivateCustomerDialog = computed(
+  () =>
+    Boolean(activeDialog.value) &&
+    activeDialog.value?.dialog_type === 'private' &&
+    !activeDialog.value?.is_official &&
+    !activeDialog.value?.is_self &&
+    (activeDialog.value?.dialog_id ?? 0) > 0,
+)
+
+async function loadDialogNotes() {
+  try {
+    const list = await api.listInboxNotes()
+    const next: Record<string, DialogNoteRecord> = {}
+    for (const r of list) {
+      next[`${r.account_id}:${r.dialog_id}`] = r
+    }
+    dialogNotesMap.value = next
+  } catch {
+    // non-fatal
+  }
+}
+
+watch(
+  () => `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}`,
+  () => {
+    crmNoteDraft.value = activeDialogNote.value?.note || ''
+  },
+)
+
+async function toggleClaimDialog() {
+  if (!selectedAccountId.value || !activeDialog.value || crmSaving.value) return
+  crmSaving.value = true
+  try {
+    const cur = activeDialogNote.value
+    const alreadyMine = cur?.assignee && cur.assignee === store.username
+    const saved = await api.saveInboxNote({
+      account_id: selectedAccountId.value,
+      dialog_id: activeDialog.value.dialog_id,
+      assignee: alreadyMine ? '' : '__self__',
+      note: crmNoteDraft.value.trim(),
+      status: alreadyMine ? 'open' : 'following',
+    })
+    dialogNotesMap.value[`${saved.account_id}:${saved.dialog_id}`] = saved
+    toast(alreadyMine ? '已取消认领该对话' : `已认领该对话（跟进人：${saved.assignee}）`, 'success')
+  } catch (e: any) {
+    toast(e.message || '操作失败', 'error')
+  } finally {
+    crmSaving.value = false
+  }
+}
+
+async function saveDialogCrmNote() {
+  if (!selectedAccountId.value || !activeDialog.value || crmSaving.value) return
+  crmSaving.value = true
+  try {
+    const cur = activeDialogNote.value
+    const saved = await api.saveInboxNote({
+      account_id: selectedAccountId.value,
+      dialog_id: activeDialog.value.dialog_id,
+      assignee: cur?.assignee || '__self__',
+      note: crmNoteDraft.value.trim(),
+      status: cur?.status || 'following',
+    })
+    dialogNotesMap.value[`${saved.account_id}:${saved.dialog_id}`] = saved
+    toast('客服会话备注已保存', 'success')
+  } catch (e: any) {
+    toast(e.message || '保存备注失败', 'error')
+  } finally {
+    crmSaving.value = false
+  }
+}
+
+async function quickSaveCustomerToPool(status: 'replied' | 'converted') {
+  if (!activeDialog.value || !isPrivateCustomerDialog.value) return
+  try {
+    await api.quickSaveInboxLead({
+      user_id: activeDialog.value.dialog_id,
+      username: activeDialog.value.username || '',
+      name: activeDialog.value.title || '',
+      phone: activeDialog.value.phone || '',
+      status,
+      note: crmNoteDraft.value.trim(),
+    })
+    toast(
+      status === 'converted' ? '已将该客户标记为「已转化」并存入线索池' : '已将该客户建档至线索池（已回复）',
+      'success',
+    )
+  } catch (e: any) {
+    toast(e.message || '线索建档失败', 'error')
+  }
+}
+
+async function quickBlacklistCustomer() {
+  if (!activeDialog.value || !isPrivateCustomerDialog.value) return
+  const ok = await askConfirm({
+    title: '一键拉黑该客户（加入私信防重黑名单）',
+    message: `确定将「${activeDialog.value.title}」(${activeDialog.value.dialog_id}) 加入全局私信黑名单？后续监控与私信任务将永久跳过该用户。`,
+    confirmText: '确认拉黑',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    await api.quickBlacklistInboxUser(activeDialog.value.dialog_id, activeDialog.value.title)
+    toast('已加入全局私信黑名单', 'success')
+  } catch (e: any) {
+    toast(e.message || '拉黑失败', 'error')
+  }
+}
+
+function openEditOwnMessage(m: ChatMessageItem) {
+  editingMsg.value = m
+  editingMsgText.value = m.text || ''
+}
+
+async function submitEditOwnMessage() {
+  if (!selectedAccountId.value || !activeDialog.value || !editingMsg.value) return
+  const trimmed = editingMsgText.value.trim()
+  if (!trimmed) return toast('消息内容不能为空', 'error')
+  editingMsgBusy.value = true
+  try {
+    await api.editAccountMessage(selectedAccountId.value, editingMsg.value.id, {
+      dialog_id: activeDialog.value.dialog_id,
+      access_hash: activeDialog.value.access_hash,
+      text: trimmed,
+      dialog_title: activeDialog.value.title,
+    })
+    editingMsg.value.text = trimmed
+    editingMsg.value.edited = true
+    editingMsg.value = null
+    toast('消息已修改', 'success')
+  } catch (e: any) {
+    toast(e.message || '编辑消息失败', 'error')
+  } finally {
+    editingMsgBusy.value = false
+  }
+}
 
 // 实时增量轮询（600 条内存上限）与引用跳转高亮
 const MAX_LIVE_MESSAGES = 600
@@ -581,6 +744,7 @@ watch(timePreset, (val) => {
 onMounted(() => {
   window.addEventListener('keydown', onGlobalKeydown)
   pollTimer = setInterval(pollNewMessages, 6000)
+  loadDialogNotes()
   // 仅在「单号会话」模式下初始化选中账号并拉取对话；若经由 ⌘K 直达聚合收件箱则跳过多余的单号 RPC
   if (sidebarMode.value === 'single') {
     if (store.historyAccountId && store.accounts.some((a) => a.id === store.historyAccountId)) {
@@ -618,6 +782,7 @@ onBeforeUnmount(() => {
       :dialogs="dialogs"
       :dialog-counts="dialogCounts"
       :active-dialog-id="activeDialog?.dialog_id ?? null"
+      :dialog-notes-map="dialogNotesMap"
       :loading="loadingDialogs"
       :error="dialogError"
       @refresh="loadDialogs(true)"
@@ -673,7 +838,34 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div class="flex shrink-0 items-center gap-1.5">
+          <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+            <button
+              class="btn btn-xs"
+              :class="
+                activeDialogNote?.assignee
+                  ? '!bg-[#dcf2e7] !text-[#0a6b48] dark:!bg-emerald-500/20 dark:!text-emerald-200'
+                  : ''
+              "
+              :disabled="crmSaving"
+              :title="
+                activeDialogNote?.assignee
+                  ? `当前跟进客服：${activeDialogNote.assignee}（点击切换认领）`
+                  : '认领此对话，提示其他客服正在跟进'
+              "
+              @click="toggleClaimDialog"
+            >
+              <UserCheck class="h-3 w-3" />
+              {{ activeDialogNote?.assignee ? `跟进:${activeDialogNote.assignee}` : '认领' }}
+            </button>
+            <button
+              class="btn btn-xs"
+              :class="showCrmBar || activeDialogNote?.note ? '!bg-[var(--accent-soft)] !text-[var(--accent)]' : ''"
+              title="展开客户备注与线索快捷建档/拉黑工具条"
+              @click="showCrmBar = !showCrmBar"
+            >
+              <Database class="h-3 w-3" />
+              CRM
+            </button>
             <button
               class="btn btn-xs"
               :class="livePoll ? '!bg-[#dcf2e7] !text-[#0a6b48] dark:!bg-emerald-500/20 dark:!text-emerald-200' : ''"
@@ -706,6 +898,41 @@ onBeforeUnmount(() => {
             <button class="btn btn-xs" title="导出 JSON 聊天记录" @click="exportCurrent('json')">
               <Download class="h-3 w-3" />
               JSON
+            </button>
+          </div>
+        </div>
+
+        <!-- 客服协同备注 & 快捷 CRM 建档栏 -->
+        <div
+          v-if="showCrmBar"
+          class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-4 py-2 text-xs"
+        >
+          <div class="flex min-w-[220px] flex-1 items-center gap-1.5">
+            <input
+              v-model="crmNoteDraft"
+              class="input flex-1 !bg-[var(--surface)] !py-1 !text-xs"
+              placeholder="输入客户跟进备注（所有客服可见）…"
+              @keyup.enter="saveDialogCrmNote"
+            />
+            <button class="btn btn-primary btn-xs shrink-0" :disabled="crmSaving" @click="saveDialogCrmNote">
+              存备注
+            </button>
+          </div>
+          <div v-if="isPrivateCustomerDialog" class="flex flex-wrap items-center gap-1.5">
+            <button class="btn btn-xs" @click="quickSaveCustomerToPool('replied')">
+              <Database class="h-3 w-3" />
+              入线索池
+            </button>
+            <button
+              class="btn btn-xs !bg-[#dcf2e7] !text-[#0a6b48] dark:!bg-emerald-500/20 dark:!text-emerald-200"
+              @click="quickSaveCustomerToPool('converted')"
+            >
+              <CheckCircle2 class="h-3 w-3" />
+              标已转化
+            </button>
+            <button class="btn btn-danger btn-xs" @click="quickBlacklistCustomer">
+              <Ban class="h-3 w-3" />
+              拉黑防重
             </button>
           </div>
         </div>
@@ -851,6 +1078,15 @@ onBeforeUnmount(() => {
                     @click="copyText(entry.msg.text)"
                   >
                     <Copy class="h-3 w-3" />
+                  </button>
+                  <button
+                    v-if="entry.msg.text && activeDialog.can_send"
+                    type="button"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)]"
+                    title="编辑已发消息"
+                    @click="openEditOwnMessage(entry.msg)"
+                  >
+                    <Pencil class="h-3 w-3" />
                   </button>
                   <button
                     v-if="activeDialog.can_send"
@@ -1125,6 +1361,31 @@ onBeforeUnmount(() => {
         />
       </template>
     </section>
+
+    <!-- 编辑自己已发消息弹窗 -->
+    <div
+      v-if="editingMsg"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="editingMsg = null"
+    >
+      <div class="modal-panel w-full max-w-md space-y-3.5 p-6">
+        <h3 class="text-[15px] font-semibold text-[var(--ink)]">编辑已发送消息 (#{{ editingMsg.id }})</h3>
+        <textarea
+          v-model="editingMsgText"
+          rows="4"
+          class="textarea text-xs"
+          placeholder="输入修改后的消息文本…"
+        ></textarea>
+        <div class="flex justify-end gap-2">
+          <button class="btn" @click="editingMsg = null">取消</button>
+          <button class="btn btn-primary" :disabled="editingMsgBusy" @click="submitEditOwnMessage">
+            {{ editingMsgBusy ? '保存中…' : '确认修改' }}
+          </button>
+        </div>
+      </div>
+    </div>
 
     <!-- 全屏图片灯箱预览 -->
     <MediaLightbox :item="lightbox" @close="lightbox = null" />
