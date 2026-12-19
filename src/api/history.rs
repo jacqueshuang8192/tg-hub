@@ -26,8 +26,66 @@ pub struct ListDialogsQuery {
     pub reconnect: bool,
 }
 
+/// 客服在收件箱回复消息后自动执行双闭环：
+/// 1. 若该对话尚无人认领，自动认领为当前客服（`status = "following"`），防多客服抢答撞单；
+/// 2. 若目标为正整数私聊用户且已存在于本地 CRM 线索池，自动推进其状态至 `replied`（不降级已转化/已忽略）。
+fn auto_claim_and_advance_crm(
+    state: &AppState,
+    account_id: &str,
+    dialog_id: i64,
+    operator_username: &str,
+) -> (Option<crate::models::DialogNoteRecord>, bool) {
+    let mut auto_claimed = None;
+    let op = operator_username.trim();
+    if !op.is_empty() && dialog_id != 0 {
+        let existing = state
+            .storage
+            .get_dialog_note(account_id, dialog_id)
+            .ok()
+            .flatten();
+        let need_claim = match existing.as_ref() {
+            None => true,
+            Some(dn) => dn.assignee.trim().is_empty(),
+        };
+        if need_claim {
+            let rec = crate::models::DialogNoteRecord {
+                account_id: account_id.to_string(),
+                dialog_id,
+                assignee: op.to_string(),
+                note: existing.as_ref().map(|d| d.note.clone()).unwrap_or_default(),
+                status: existing
+                    .as_ref()
+                    .map(|d| {
+                        if d.status == "resolved" {
+                            "following".to_string()
+                        } else if d.status.trim().is_empty() || d.status == "open" {
+                            "following".to_string()
+                        } else {
+                            d.status.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| "following".to_string()),
+                updated_at: crate::storage::now_str(),
+            };
+            if state.storage.upsert_dialog_note(&rec).is_ok() {
+                auto_claimed = Some(rec);
+            }
+        }
+    }
+    let crm_advanced = if dialog_id > 0 {
+        state
+            .storage
+            .advance_lead_status_if_present(dialog_id, "replied")
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    (auto_claimed, crm_advanced)
+}
+
 pub async fn list_dialogs(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(account_id): Path<String>,
     Query(q): Query<ListDialogsQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
@@ -35,6 +93,7 @@ pub async fn list_dialogs(
         .storage
         .get_account(&account_id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
 
     if q.reconnect {
@@ -109,6 +168,7 @@ pub struct ListMessagesQuery {
 
 pub async fn list_messages(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(account_id): Path<String>,
     Query(q): Query<ListMessagesQuery>,
 ) -> AppResult<Json<crate::telegram::history_ops::MessagesPage>> {
@@ -116,6 +176,7 @@ pub async fn list_messages(
         .storage
         .get_account(&account_id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
     let managed = state
         .history_pool
@@ -148,6 +209,7 @@ pub struct MarkReadReq {
 
 pub async fn mark_read(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(account_id): Path<String>,
     Json(req): Json<MarkReadReq>,
 ) -> AppResult<Json<serde_json::Value>> {
@@ -155,6 +217,7 @@ pub async fn mark_read(
         .storage
         .get_account(&account_id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
     let managed = state
         .history_pool
@@ -176,6 +239,7 @@ pub struct ResolveDialogReq {
 
 pub async fn resolve_dialog(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(account_id): Path<String>,
     Json(req): Json<ResolveDialogReq>,
 ) -> AppResult<Json<serde_json::Value>> {
@@ -183,6 +247,7 @@ pub async fn resolve_dialog(
         .storage
         .get_account(&account_id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
     let managed = state
         .history_pool
@@ -212,6 +277,7 @@ pub async fn delete_message(
         .storage
         .get_account(&account_id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
     let managed = state
         .history_pool
@@ -253,6 +319,7 @@ pub async fn edit_message(
         .storage
         .get_account(&account_id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
     let managed = state
         .history_pool
@@ -301,6 +368,7 @@ pub async fn send_message(
         .storage
         .get_account(&account_id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
     let managed = state
         .history_pool
@@ -314,6 +382,8 @@ pub async fn send_message(
         .await?;
 
     let msg = send_dialog_reply(&managed.client, peer_ref, &req.text, req.reply_to_id).await?;
+    let (auto_claimed, crm_advanced) =
+        auto_claim_and_advance_crm(&state, &acc.id, req.dialog_id, &principal.username);
 
     let target_desc = if req.dialog_title.trim().is_empty() {
         format!("对话 {}", req.dialog_id)
@@ -329,7 +399,11 @@ pub async fn send_message(
         &principal.username,
     );
 
-    Ok(Json(json!({ "message": msg })))
+    Ok(Json(json!({
+        "message": msg,
+        "auto_claimed": auto_claimed,
+        "crm_advanced": crm_advanced,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -490,6 +564,7 @@ pub fn sanitize_media_response(raw_content_type: &str, force_download: bool) -> 
 
 pub async fn get_message_media(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path((account_id, msg_id)): Path<(String, i32)>,
     Query(q): Query<MediaQuery>,
     headers: HeaderMap,
@@ -498,6 +573,7 @@ pub async fn get_message_media(
         .storage
         .get_account(&account_id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     let cache_dir = state.config.media_cache_dir();
     // 纵深防御：为外部媒体响应叠加严格沙箱 CSP，阻断任何脚本或同源凭据访问
     let media_csp = "default-src 'none'; media-src 'self'; img-src 'self'; sandbox".to_string();
@@ -641,6 +717,7 @@ pub async fn send_media_message(
         .storage
         .get_account(&account_id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
 
     let mut dialog_id: Option<i64> = None;
@@ -729,6 +806,8 @@ pub async fn send_media_message(
         as_file,
     )
     .await?;
+    let (auto_claimed, crm_advanced) =
+        auto_claim_and_advance_crm(&state, &acc.id, did, &principal.username);
 
     let target_desc = if dialog_title.trim().is_empty() {
         format!("对话 {did}")
@@ -750,7 +829,11 @@ pub async fn send_media_message(
         &principal.username,
     );
 
-    Ok(Json(json!({ "message": msg })))
+    Ok(Json(json!({
+        "message": msg,
+        "auto_claimed": auto_claimed,
+        "crm_advanced": crm_advanced,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -772,6 +855,7 @@ fn default_export_format() -> String {
 
 pub async fn export_messages(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(account_id): Path<String>,
     Query(q): Query<ExportMessagesQuery>,
 ) -> AppResult<impl IntoResponse> {
@@ -779,6 +863,7 @@ pub async fn export_messages(
         .storage
         .get_account(&account_id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
     let managed = state
         .history_pool
@@ -899,10 +984,16 @@ pub fn extract_otp_from_text(text: &str) -> Option<String> {
 /// 并发汇总多个账号的未读私聊与 777000 官方验证码，按最新消息时间倒序聚合返回。
 pub async fn unified_inbox(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Query(q): Query<UnifiedInboxQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
     let settings = state.storage.get_settings()?;
-    let all_accounts = state.storage.list_accounts()?;
+    let all_accounts: Vec<crate::models::AccountRecord> = state
+        .storage
+        .list_accounts()?
+        .into_iter()
+        .filter(|a| principal.allows_account(a))
+        .collect();
     let selected_filter: Option<std::collections::HashSet<String>> = q
         .account_ids
         .as_deref()
@@ -1060,9 +1151,20 @@ pub struct InboxNotesQuery {
 
 pub async fn list_inbox_notes(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Query(q): Query<InboxNotesQuery>,
 ) -> AppResult<Json<Vec<crate::models::DialogNoteRecord>>> {
-    let notes = state.storage.list_dialog_notes(q.account_id.as_deref())?;
+    let mut notes = state.storage.list_dialog_notes(q.account_id.as_deref())?;
+    if principal.is_account_scoped() {
+        let allowed_ids: std::collections::HashSet<String> = state
+            .storage
+            .list_accounts()?
+            .into_iter()
+            .filter(|a| principal.allows_account(a))
+            .map(|a| a.id)
+            .collect();
+        notes.retain(|n| allowed_ids.contains(&n.account_id));
+    }
     Ok(Json(notes))
 }
 
@@ -1084,10 +1186,21 @@ pub async fn save_inbox_note(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<SaveInboxNoteReq>,
 ) -> AppResult<Json<crate::models::DialogNoteRecord>> {
-    if req.account_id.trim().is_empty() || req.dialog_id == 0 {
+    let aid = req.account_id.trim();
+    if aid.is_empty() || req.dialog_id == 0 {
         return Err(AppError::bad_request("缺少有效的账号 ID 或对话 ID"));
     }
-    let assignee = if req.assignee.trim() == "__self__" {
+    if let Some(acc) = state.storage.get_account(aid)? {
+        principal.ensure_account_access(&acc)?;
+    }
+    let prev_assignee = state
+        .storage
+        .get_dialog_note(aid, req.dialog_id)
+        .ok()
+        .flatten()
+        .map(|d| d.assignee)
+        .unwrap_or_default();
+    let assignee: String = if req.assignee.trim() == "__self__" {
         principal.username.clone()
     } else {
         req.assignee.trim().chars().take(60).collect()
@@ -1098,14 +1211,23 @@ pub async fn save_inbox_note(
         _ => "open",
     };
     let rec = crate::models::DialogNoteRecord {
-        account_id: req.account_id.trim().to_string(),
+        account_id: aid.to_string(),
         dialog_id: req.dialog_id,
-        assignee,
+        assignee: assignee.clone(),
         note: req.note.trim().chars().take(480).collect(),
         status: status.to_string(),
         updated_at: crate::storage::now_str(),
     };
     state.storage.upsert_dialog_note(&rec)?;
+    if !assignee.is_empty() && assignee != prev_assignee && assignee != principal.username {
+        state.tasks.append_audit_log(
+            "-",
+            "收件箱转派对话",
+            "成功",
+            &format!("对话 {} 转派给 {}", req.dialog_id, assignee),
+            &principal.username,
+        );
+    }
     Ok(Json(rec))
 }
 
@@ -1117,12 +1239,51 @@ pub struct DeleteInboxNoteQuery {
 
 pub async fn delete_inbox_note(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Query(q): Query<DeleteInboxNoteQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let removed = state
-        .storage
-        .delete_dialog_note(q.account_id.trim(), q.dialog_id)?;
+    let aid = q.account_id.trim();
+    if let Some(acc) = state.storage.get_account(aid)? {
+        principal.ensure_account_access(&acc)?;
+    }
+    let removed = state.storage.delete_dialog_note(aid, q.dialog_id)?;
     Ok(Json(json!({ "removed": removed })))
+}
+
+/// 查询指定私聊客户在本地 CRM 线索池中的建档记录（供收件箱头部直显客户来源、标签、跟进阶段与追单次数）。
+pub async fn get_inbox_lead(
+    State(state): State<AppState>,
+    Path(user_id): Path<i64>,
+) -> AppResult<Json<serde_json::Value>> {
+    let lead = state.storage.get_lead_by_user_id(user_id)?;
+    Ok(Json(json!({ "lead": lead })))
+}
+
+/// 返回可用于对话转派的活跃团队成员清单（仅公开用户名与角色标签，绝不暴露密码哈希或敏感信息）。
+pub async fn list_inbox_agents(
+    State(state): State<AppState>,
+) -> AppResult<Json<serde_json::Value>> {
+    let mut agents = vec![json!({
+        "username": state.config.admin_username,
+        "role": "admin",
+        "role_label": crate::auth::role_label("admin"),
+    })];
+    if let Ok(users) = state.storage.list_panel_users() {
+        for u in users {
+            if !u.enabled {
+                continue;
+            }
+            if u.username.eq_ignore_ascii_case(&state.config.admin_username) {
+                continue;
+            }
+            agents.push(json!({
+                "username": u.username,
+                "role": u.role,
+                "role_label": crate::auth::role_label(&u.role),
+            }));
+        }
+    }
+    Ok(Json(json!({ "agents": agents })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1169,6 +1330,8 @@ pub async fn quick_save_inbox_lead(
         tag: req.tag.trim().chars().take(40).collect(),
         status: status.to_string(),
         note: req.note.trim().chars().take(400).collect(),
+        follow_up_count: 0,
+        last_contacted_at: String::new(),
         created_at: now.clone(),
         updated_at: now,
     };
@@ -1180,6 +1343,7 @@ pub async fn quick_save_inbox_lead(
         if req.tag.trim().is_empty() { None } else { Some(req.tag.trim()) },
         if req.note.trim().is_empty() { None } else { Some(req.note.trim()) },
     );
+    let saved_lead = state.storage.get_lead_by_user_id(req.user_id).ok().flatten();
     state.tasks.append_audit_log(
         "-",
         "收件箱快捷线索建档",
@@ -1187,7 +1351,7 @@ pub async fn quick_save_inbox_lead(
         &format!("用户 {} ({}) · 状态={status}", req.name.trim(), req.user_id),
         &principal.username,
     );
-    Ok(Json(json!({ "ok": true, "status": status })))
+    Ok(Json(json!({ "ok": true, "status": status, "lead": saved_lead })))
 }
 
 #[derive(Debug, Deserialize)]

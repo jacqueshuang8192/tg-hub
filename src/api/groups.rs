@@ -43,6 +43,7 @@ pub struct PrecheckLinksReq {
 /// 批量轻量化预检验活目标群组/频道/共享文件夹链接（不实际加群，单次上限 50 条）。
 pub async fn precheck_links(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<PrecheckLinksReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     let acc_id = req.account_id.trim();
@@ -59,6 +60,7 @@ pub async fn precheck_links(
         .storage
         .get_account(acc_id)?
         .ok_or_else(|| AppError::not_found("指定的探测账号不存在"))?;
+    principal.ensure_account_access(&account)?;
     if account.status == "登录失效" {
         return Err(AppError::bad_request("该探测账号已登录失效，请换一个健康账号。"));
     }
@@ -96,9 +98,13 @@ pub struct SyncQuery {
 /// Extract joinable links from a master account's cached joined groups.
 pub async fn sync_from_master(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(account_id): Path<String>,
     Query(q): Query<SyncQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if let Some(acc) = state.storage.get_account(&account_id)? {
+        principal.ensure_account_access(&acc)?;
+    }
     let cached = state
         .storage
         .get_joined_groups_cache(&account_id)?
@@ -173,6 +179,7 @@ pub async fn start_join_task(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先选择加群账号。"));
     }
+    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     let targets = parse_group_targets(&req.text)?;
     let settings = state.storage.get_settings()?;
     let group_interval = req.group_interval.unwrap_or(settings.group_interval);
@@ -243,6 +250,8 @@ pub async fn start_leave_task(
     if req.targets.is_empty() {
         return Err(AppError::bad_request("请选择需要退出的群组。"));
     }
+    let target_acc_ids: Vec<String> = req.targets.iter().map(|t| t.account_id.clone()).collect();
+    principal.ensure_account_ids_access(&state.storage, &target_acc_ids)?;
     let interval = req.interval.unwrap_or(5);
     if !(1..=86400).contains(&interval) {
         return Err(AppError::bad_request("退群间隔必须为 1–86400 秒。"));

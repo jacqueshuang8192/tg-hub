@@ -60,6 +60,23 @@ pub async fn save_settings(
     if settings.auto_backup_keep == 0 || settings.auto_backup_keep > 30 {
         return Err(AppError::bad_request("本地滚动备份保留份数需在 1–30 份之间"));
     }
+    if settings.daily_digest_enabled
+        && chrono::NaiveTime::parse_from_str(settings.daily_digest_time.trim(), "%H:%M").is_err()
+    {
+        return Err(AppError::bad_request("每日运营战报推送时间格式无效，请使用 HH:MM"));
+    }
+    if settings.global_daily_direct_limit > 100_000
+        || settings.global_daily_broadcast_limit > 100_000
+        || settings.global_daily_join_limit > 10_000
+    {
+        return Err(AppError::bad_request("全局单号每日安全配额上限数值超出允许范围"));
+    }
+    if settings.new_account_protect_days > 365 {
+        return Err(AppError::bad_request("新号孵化保护天数不能超过 365 天"));
+    }
+    if !(10..=100).contains(&settings.new_account_quota_percent) {
+        return Err(AppError::bad_request("新号保护配额折算比例需在 10%–100% 之间"));
+    }
     if settings.account_interval > 86_400
         || settings.group_interval > 86_400
         || !(1..=86_400).contains(&settings.send_interval)
@@ -193,6 +210,45 @@ pub async fn test_notification(
     )
     .await?;
     Ok(Json(json!({ "ok": true, "message": msg })))
+}
+
+/// 立即生成并推送一份「每日运营战报」至已配置的 Webhook / Telegram Bot 渠道（支持传入页面草稿通道参数）。
+pub async fn send_daily_digest_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<TestNotifyReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let mut settings = state.storage.get_settings()?;
+    if let Some(w) = req.notify_webhook_url {
+        settings.notify_webhook_url = w;
+    }
+    if let Some(t) = req.notify_tg_bot_token {
+        settings.notify_tg_bot_token = t;
+    }
+    if let Some(c) = req.notify_tg_chat_id {
+        settings.notify_tg_chat_id = c;
+    }
+    let storage = state.storage.clone();
+    let (title, body) = tokio::task::spawn_blocking(move || {
+        crate::notify::build_daily_digest_report(&storage)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("生成每日运营战报线程异常: {e}")))??;
+
+    let msg = send_notification(&settings, "daily_digest", &title, &body).await?;
+    state.tasks.append_audit_log(
+        "-",
+        "手动推送运营战报",
+        "成功",
+        &msg,
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "message": msg,
+        "title": title,
+        "preview": body,
+    })))
 }
 
 #[derive(Debug, Deserialize)]

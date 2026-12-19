@@ -670,6 +670,8 @@ pub(super) async fn run_direct(
                 tag: auto_tag,
                 status: "new".into(),
                 note: lead_note,
+                follow_up_count: 0,
+                last_contacted_at: String::new(),
                 created_at: now_ts_str.clone(),
                 updated_at: now_ts_str,
             }]);
@@ -735,7 +737,8 @@ pub(super) async fn run_direct(
             }
 
             // Pick next healthy sender from pool (rotating round-robin)
-            let cur_day = Local::now().format("%Y-%m-%d").to_string();
+            let now_dt = Local::now().naive_local();
+            let cur_day = now_dt.format("%Y-%m-%d").to_string();
             let now_inst = Instant::now();
             let mut chosen_idx: Option<usize> = None;
             let mut day_quotas_cache: Option<HashMap<String, crate::models::DailyQuotaRow>> = None;
@@ -766,11 +769,19 @@ pub(super) async fn run_direct(
                 if !entry.retire_state.is_active() {
                     continue;
                 }
-                if cfg.daily_limit_per_account > 0 && entry.sent_today >= cfg.daily_limit_per_account
-                {
+                let eff_daily_limit = crate::models::effective_account_daily_limit(
+                    cfg.daily_limit_per_account,
+                    settings.global_daily_direct_limit,
+                    &entry.account,
+                    &settings,
+                    now_dt,
+                );
+                if eff_daily_limit > 0 && entry.sent_today >= eff_daily_limit {
+                    let is_new_p =
+                        crate::models::is_account_new_protected(&entry.account, &settings, now_dt);
                     entry.retire_state = SenderRetireState::DailyCapReached(format!(
-                        "已达今日私信上限 ({} 条)",
-                        cfg.daily_limit_per_account
+                        "已达今日私信上限 ({eff_daily_limit} 条{})",
+                        if is_new_p { "·新号保护" } else { "" }
                     ));
                     if !entry.same_as_reader {
                         entry.lease = None;
@@ -883,6 +894,13 @@ pub(super) async fn run_direct(
                     .iter()
                     .any(|e| matches!(e.retire_state, SenderRetireState::DailyCapReached(_)));
                 if any_daily_capped {
+                    let cap_hint = if cfg.daily_limit_per_account > 0 {
+                        format!("{} 条/号", cfg.daily_limit_per_account)
+                    } else if settings.global_daily_direct_limit > 0 {
+                        format!("全局护栏 {} 条/号", settings.global_daily_direct_limit)
+                    } else {
+                        "已达上限".to_string()
+                    };
                     if is_watch {
                         if logged_daily_sleep_day != cur_day {
                             logged_daily_sleep_day = cur_day.clone();
@@ -891,16 +909,15 @@ pub(super) async fn run_direct(
                                 &format!("{} · 跨日休眠", task.kind.display_name()),
                                 "跳过",
                                 &format!(
-                                    "发送池全部账号已达今日上限（{} 条/号），任务保持在线并等待次日 00:00 自动恢复",
-                                    cfg.daily_limit_per_account
+                                    "发送池全部账号已达今日上限（{cap_hint}），任务保持在线并等待次日 00:00 自动恢复"
                                 ),
                             );
                         }
                         {
                             let mut t = task_lock.lock().unwrap();
                             t.summary = format!(
-                                "今日配额已满（{} 条/号）· 休眠等待次日 00:00 自动恢复 · 已成功 {}",
-                                cfg.daily_limit_per_account, t.succeeded
+                                "今日配额已满（{cap_hint}）· 休眠等待次日 00:00 自动恢复 · 已成功 {}",
+                                t.succeeded
                             );
                             mgr.save_task_snapshot(&mut t);
                         }
@@ -946,8 +963,7 @@ pub(super) async fn run_direct(
                         &mut t,
                         "已停止",
                         &format!(
-                            "发送池已达今日私信上限（每号 {} 条），任务已暂停；次日点击「继续」将自动跳过已发成员续跑",
-                            cfg.daily_limit_per_account
+                            "发送池已达今日私信上限（{cap_hint}），任务已暂停；次日点击「继续」将自动跳过已发成员续跑"
                         ),
                     );
                     *task = t;
@@ -1035,7 +1051,35 @@ pub(super) async fn run_direct(
                 }
             };
 
-            if use_ledger {
+            // 受控二次追单模式（Follow-up）：严格拦截黑名单以及 CRM 已回复/已转化/已忽略客户，放行沉默已触达线索
+            if cfg.followup_mode {
+                if mgr.storage.dedup_is_blacklisted(rec.user_id).unwrap_or(false) {
+                    mgr.record_item(
+                        &task.id,
+                        &key,
+                        seq,
+                        &sender_label,
+                        &rec_label,
+                        "跳过",
+                        "位于全局黑名单，追单已拦截",
+                    );
+                    break;
+                }
+                if let Ok(Some(lead)) = mgr.storage.get_lead_by_user_id(rec.user_id) {
+                    if matches!(lead.status.as_str(), "replied" | "converted" | "ignored") {
+                        mgr.record_item(
+                            &task.id,
+                            &key,
+                            seq,
+                            &sender_label,
+                            &rec_label,
+                            "跳过",
+                            &format!("CRM 状态为「{}」，二次追单自动跳过以免打扰", lead.status),
+                        );
+                        break;
+                    }
+                }
+            } else if use_ledger {
                 match mgr.storage.dedup_reserve(rec.user_id, sender_uid) {
                     Ok(true) => {}
                     Ok(false) => {
@@ -1123,13 +1167,20 @@ pub(super) async fn run_direct(
                         DailyQuotaKind::Direct,
                         1,
                     );
-                    if use_ledger {
+                    if use_ledger && !cfg.followup_mode {
                         let _ = mgr.storage.dedup_mark_sent(rec.user_id);
                     }
-                    // 若该用户在本地线索池中，自动将跟进状态从 new 推进为 contacted
-                    let _ = mgr.storage.advance_lead_status_if_present(rec.user_id, "contacted");
-                    mgr.record_item(&task.id, &key, seq, &sender_label, &rec_label, "成功", &note);
-                    mgr.append_log(&sender_phone, &format!("单发 · {rec_label}"), "成功", &note);
+                    // 若该用户在本地线索池中，记录触达时间、自动推进 new -> contacted，追单模式同步累加 follow_up_count
+                    let _ = mgr
+                        .storage
+                        .record_lead_contacted(rec.user_id, cfg.followup_mode);
+                    let final_note = if cfg.followup_mode {
+                        format!("[二次追单] {note}")
+                    } else {
+                        note
+                    };
+                    mgr.record_item(&task.id, &key, seq, &sender_label, &rec_label, "成功", &final_note);
+                    mgr.append_log(&sender_phone, &format!("单发 · {rec_label}"), "成功", &final_note);
                     if task.kind == TaskKind::DirectKeyword {
                         mgr.notify_alert(
                             "keyword_hit",
@@ -1140,13 +1191,13 @@ pub(super) async fn run_direct(
                     break;
                 }
                 DirectSendOutcome::Stopped => {
-                    if use_ledger {
+                    if use_ledger && !cfg.followup_mode {
                         let _ = mgr.storage.dedup_release(rec.user_id);
                     }
                     break 'recv_loop;
                 }
                 DirectSendOutcome::Skipped(note) => {
-                    if use_ledger {
+                    if use_ledger && !cfg.followup_mode {
                         let _ = mgr.storage.dedup_release(rec.user_id);
                     }
                     mgr.record_item(&task.id, &key, seq, &sender_label, &rec_label, "跳过", &note);
@@ -1159,8 +1210,8 @@ pub(super) async fn run_direct(
                     break;
                 }
                 DirectSendOutcome::FloodCooldown { wait_secs, note } => {
-                    // 未实际送达：释放防重占位，仅将该号置入定时冷却，立刻由号池其余健康号接力发送本条线索
-                    if use_ledger {
+                    // 未实际送达：释放防重占位（追单模式未写入占位则跳过释放），仅将该号置入定时冷却，立刻由号池其余健康号接力发送本条线索
+                    if use_ledger && !cfg.followup_mode {
                         let _ = mgr.storage.dedup_release(rec.user_id);
                     }
                     sender_pool[s_idx].retire_state = SenderRetireState::FloodCooldown {
@@ -1183,7 +1234,7 @@ pub(super) async fn run_direct(
                 }
                 DirectSendOutcome::StopWithReason(st, note) => {
                     sent_any = true;
-                    if use_ledger && st != "结果未知" {
+                    if use_ledger && !cfg.followup_mode && st != "结果未知" {
                         let _ = mgr.storage.dedup_release(rec.user_id);
                     }
                     if st != "结果未知" {

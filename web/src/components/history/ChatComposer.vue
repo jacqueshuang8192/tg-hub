@@ -7,7 +7,12 @@
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { BookText, FileText, ImagePlus, Languages, Paperclip, Send, Sparkles, X } from 'lucide-vue-next'
-import { api, type ChatMessageItem, type DialogSummary } from '../../api/client'
+import {
+  api,
+  type ChatMessageItem,
+  type DialogNoteRecord,
+  type DialogSummary,
+} from '../../api/client'
 import { store, toast } from '../../stores/app'
 import AppSelect from '../AppSelect.vue'
 
@@ -20,7 +25,15 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'clear-reply'): void
-  (e: 'sent', payload: { message: ChatMessageItem; previewText: string }): void
+  (
+    e: 'sent',
+    payload: {
+      message: ChatMessageItem
+      previewText: string
+      autoClaimed?: DialogNoteRecord | null
+      crmAdvanced?: boolean
+    },
+  ): void
 }>()
 
 const replyText = ref('')
@@ -180,6 +193,8 @@ async function sendReply() {
   sending.value = true
   try {
     let sentMsg: ChatMessageItem
+    let autoClaimed: DialogNoteRecord | null = null
+    let crmAdvanced = false
     const wasAsFile = pendingAsFile.value
     if (pendingImage.value) {
       const fd = new FormData()
@@ -198,6 +213,8 @@ async function sendReply() {
       fd.append('file', pendingImage.value, pendingImage.value.name || 'attachment.bin')
       const res = await api.sendAccountMedia(props.accountId, fd)
       sentMsg = res.message
+      autoClaimed = res.auto_claimed ?? null
+      crmAdvanced = Boolean(res.crm_advanced)
     } else {
       const res = await api.sendAccountReply(props.accountId, {
         dialog_id: props.dialog.dialog_id,
@@ -207,13 +224,15 @@ async function sendReply() {
         dialog_title: props.dialog.title,
       })
       sentMsg = res.message
+      autoClaimed = res.auto_claimed ?? null
+      crmAdvanced = Boolean(res.crm_advanced)
     }
 
     const previewText = body ? body.slice(0, 120) : wasAsFile ? '[文件]' : '[图片]'
     replyText.value = ''
     clearPendingAttachment()
     emit('clear-reply')
-    emit('sent', { message: sentMsg, previewText })
+    emit('sent', { message: sentMsg, previewText, autoClaimed, crmAdvanced })
   } catch (e: any) {
     toast(e.message || '发送失败', 'error')
   } finally {

@@ -248,6 +248,9 @@ pub struct DirectTaskConfig {
     /// 发送私信前先发送「正在输入」状态并停顿 1–2 秒，提升拟真度
     #[serde(default)]
     pub simulate_typing: bool,
+    /// 受控二次追单模式（Follow-up）：跳过一次性已发防重锁，但仍严格拦截黑名单以及 CRM 中已回复/已转化/已忽略的客户，成功发送后自动递增 `follow_up_count`
+    #[serde(default)]
+    pub followup_mode: bool,
 }
 
 fn default_slowmode_skip_secs() -> u64 {

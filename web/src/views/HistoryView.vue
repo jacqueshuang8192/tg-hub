@@ -36,8 +36,12 @@ import {
   type ChatMessageItem,
   type DialogNoteRecord,
   type DialogSummary,
+  type InboxAgentInfo,
+  type LeadCrmStatus,
+  type LeadPoolEntry,
   type UnifiedInboxItem,
 } from '../api/client'
+import AppSelect from '../components/AppSelect.vue'
 import ChatComposer from '../components/history/ChatComposer.vue'
 import DialogListSidebar from '../components/history/DialogListSidebar.vue'
 import MediaLightbox, { type LightboxPayload } from '../components/history/MediaLightbox.vue'
@@ -93,14 +97,34 @@ const lightbox = ref<LightboxPayload | null>(null)
 const replyTarget = ref<ChatMessageItem | null>(null)
 const scrollBox = ref<HTMLElement | null>(null)
 
-// 客服协同（会话认领备注）与编辑已发消息
+// 客服协同（会话认领备注、转派同事、CRM 客户档案直显）与编辑已发消息
 const dialogNotesMap = ref<Record<string, DialogNoteRecord>>({})
+const inboxAgents = ref<InboxAgentInfo[]>([])
+const activeLead = ref<LeadPoolEntry | null>(null)
+const loadingActiveLead = ref(false)
 const showCrmBar = ref(false)
 const crmNoteDraft = ref('')
 const crmSaving = ref(false)
 const editingMsg = ref<ChatMessageItem | null>(null)
 const editingMsgText = ref('')
 const editingMsgBusy = ref(false)
+
+const CRM_STAGE_OPTIONS: { value: LeadCrmStatus; label: string }[] = [
+  { value: 'new', label: '未触达' },
+  { value: 'contacted', label: '已触达' },
+  { value: 'replied', label: '已回复' },
+  { value: 'converted', label: '已转化' },
+  { value: 'ignored', label: '已忽略' },
+]
+
+const handoffAgentOptions = computed(() => [
+  { value: '', label: '未指派（待认领）' },
+  ...inboxAgents.value.map((a) => ({
+    value: a.username,
+    label: a.username === store.username ? `${a.username} (我)` : a.username,
+    hint: a.role_label,
+  })),
+])
 
 const activeDialogNote = computed<DialogNoteRecord | null>(() => {
   if (!selectedAccountId.value || !activeDialog.value) return null
@@ -129,12 +153,72 @@ async function loadDialogNotes() {
   }
 }
 
+async function loadInboxAgents() {
+  try {
+    const res = await api.listInboxAgents()
+    inboxAgents.value = res.agents || []
+  } catch {
+    // non-fatal
+  }
+}
+
+async function loadActiveLead(userId: number | null) {
+  if (!userId || userId <= 0) {
+    activeLead.value = null
+    return
+  }
+  loadingActiveLead.value = true
+  try {
+    const res = await api.getInboxLead(userId)
+    if (activeDialog.value?.dialog_id === userId) {
+      activeLead.value = res.lead || null
+    }
+  } catch {
+    if (activeDialog.value?.dialog_id === userId) {
+      activeLead.value = null
+    }
+  } finally {
+    loadingActiveLead.value = false
+  }
+}
+
 watch(
   () => `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}`,
   () => {
     crmNoteDraft.value = activeDialogNote.value?.note || ''
+    if (isPrivateCustomerDialog.value && activeDialog.value) {
+      loadActiveLead(activeDialog.value.dialog_id)
+    } else {
+      activeLead.value = null
+    }
   },
 )
+
+async function assignDialogToAgent(targetAssignee: string) {
+  if (!selectedAccountId.value || !activeDialog.value || crmSaving.value) return
+  crmSaving.value = true
+  try {
+    const cur = activeDialogNote.value
+    const saved = await api.saveInboxNote({
+      account_id: selectedAccountId.value,
+      dialog_id: activeDialog.value.dialog_id,
+      assignee: targetAssignee,
+      note: crmNoteDraft.value.trim() || cur?.note || '',
+      status: targetAssignee ? 'following' : 'open',
+    })
+    dialogNotesMap.value[`${saved.account_id}:${saved.dialog_id}`] = saved
+    toast(
+      targetAssignee
+        ? `已将对话转派给「${saved.assignee}」跟进`
+        : '已取消认领，对话恢复为待认领',
+      'success',
+    )
+  } catch (e: any) {
+    toast(e.message || '转派失败', 'error')
+  } finally {
+    crmSaving.value = false
+  }
+}
 
 async function toggleClaimDialog() {
   if (!selectedAccountId.value || !activeDialog.value || crmSaving.value) return
@@ -179,10 +263,10 @@ async function saveDialogCrmNote() {
   }
 }
 
-async function quickSaveCustomerToPool(status: 'replied' | 'converted') {
+async function quickSaveCustomerToPool(status: LeadCrmStatus) {
   if (!activeDialog.value || !isPrivateCustomerDialog.value) return
   try {
-    await api.quickSaveInboxLead({
+    const res = await api.quickSaveInboxLead({
       user_id: activeDialog.value.dialog_id,
       username: activeDialog.value.username || '',
       name: activeDialog.value.title || '',
@@ -190,10 +274,19 @@ async function quickSaveCustomerToPool(status: 'replied' | 'converted') {
       status,
       note: crmNoteDraft.value.trim(),
     })
-    toast(
-      status === 'converted' ? '已将该客户标记为「已转化」并存入线索池' : '已将该客户建档至线索池（已回复）',
-      'success',
-    )
+    if (res.lead) {
+      activeLead.value = res.lead
+    } else {
+      loadActiveLead(activeDialog.value.dialog_id)
+    }
+    const labelMap: Record<LeadCrmStatus, string> = {
+      new: '未触达',
+      contacted: '已触达',
+      replied: '已回复',
+      converted: '已转化',
+      ignored: '已忽略',
+    }
+    toast(`已更新客户 CRM 状态为「${labelMap[status]}」`, 'success')
   } catch (e: any) {
     toast(e.message || '线索建档失败', 'error')
   }
@@ -597,12 +690,24 @@ function exportCurrent(format: 'txt' | 'json') {
 }
 
 /** 处理底部回复输入栏发送成功事件：追加消息气泡、更新对话预览并滚动到底部。 */
-async function onComposerSent(payload: { message: ChatMessageItem; previewText: string }) {
+async function onComposerSent(payload: {
+  message: ChatMessageItem
+  previewText: string
+  autoClaimed?: DialogNoteRecord | null
+  crmAdvanced?: boolean
+}) {
   messages.value.push(payload.message)
   if (activeDialog.value) {
     activeDialog.value.last_message_text = payload.previewText
     activeDialog.value.last_message_time = payload.message.date
     activeDialog.value.last_message_ts = payload.message.date_ts
+  }
+  if (payload.autoClaimed) {
+    dialogNotesMap.value[`${payload.autoClaimed.account_id}:${payload.autoClaimed.dialog_id}`] =
+      payload.autoClaimed
+  }
+  if (payload.crmAdvanced && activeDialog.value && isPrivateCustomerDialog.value) {
+    loadActiveLead(activeDialog.value.dialog_id)
   }
   await scrollToBottom()
 }
@@ -775,6 +880,7 @@ onMounted(() => {
   window.addEventListener('keydown', onGlobalKeydown)
   pollTimer = setInterval(pollNewMessages, 6000)
   loadDialogNotes()
+  loadInboxAgents()
   // 仅在「单号会话」模式下初始化选中账号并拉取对话；若经由 ⌘K 直达聚合收件箱则跳过多余的单号 RPC
   if (sidebarMode.value === 'single') {
     if (store.historyAccountId && store.accounts.some((a) => a.id === store.historyAccountId)) {
@@ -880,13 +986,26 @@ onBeforeUnmount(() => {
               :title="
                 activeDialogNote?.assignee
                   ? `当前跟进客服：${activeDialogNote.assignee}（点击切换认领）`
-                  : '认领此对话，提示其他客服正在跟进'
+                  : '认领此对话，提示其他客服正在跟进（发送回复时也会自动认领）'
               "
               @click="toggleClaimDialog"
             >
               <UserCheck class="h-3 w-3" />
               {{ activeDialogNote?.assignee ? `跟进:${activeDialogNote.assignee}` : '认领' }}
             </button>
+            <AppSelect
+              v-if="inboxAgents.length > 1"
+              :model-value="activeDialogNote?.assignee || ''"
+              :options="handoffAgentOptions"
+              placeholder="转派…"
+              size="xs"
+              fit
+              align="right"
+              :menu-min-width="156"
+              :disabled="crmSaving"
+              title="将当前对话转派给其他团队客服跟进"
+              @update:model-value="assignDialogToAgent"
+            />
             <button
               class="btn btn-xs"
               :class="showCrmBar || activeDialogNote?.note ? '!bg-[var(--accent-soft)] !text-[var(--accent)]' : ''"
@@ -929,6 +1048,50 @@ onBeforeUnmount(() => {
               <Download class="h-3 w-3" />
               JSON
             </button>
+          </div>
+        </div>
+
+        <!-- 私聊客户 CRM 档案直显条（来源群 / 标签 / 追单次数 / 漏斗阶段一键切换） -->
+        <div
+          v-if="isPrivateCustomerDialog && (activeLead || loadingActiveLead)"
+          class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] bg-[var(--accent-soft)]/45 px-4 py-1.5 text-[11.5px]"
+        >
+          <div class="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span class="inline-flex items-center gap-1 font-semibold text-[var(--accent)]">
+              <Database class="h-3 w-3" />
+              CRM 档案
+            </span>
+            <template v-if="activeLead">
+              <span v-if="activeLead.source_group" class="badge badge-gray !py-0.5 !text-[10.5px]">
+                来源: {{ activeLead.source_group }}
+              </span>
+              <span v-if="activeLead.tag" class="badge badge-blue !py-0.5 !text-[10.5px]">
+                #{{ activeLead.tag }}
+              </span>
+              <span
+                v-if="(activeLead.follow_up_count ?? 0) > 0"
+                class="badge badge-amber !py-0.5 !text-[10.5px] tabular-nums"
+              >
+                已追单 {{ activeLead.follow_up_count }} 次
+              </span>
+              <span v-if="activeLead.note" class="truncate max-w-[240px] text-[var(--ink-secondary)]" :title="activeLead.note">
+                · {{ activeLead.note }}
+              </span>
+            </template>
+            <span v-else class="text-[var(--muted)]">读取客户线索档案中…</span>
+          </div>
+          <div v-if="activeLead" class="flex shrink-0 items-center gap-1.5">
+            <span class="text-[11px] text-[var(--muted)]">跟进阶段</span>
+            <AppSelect
+              :model-value="activeLead.status"
+              :options="CRM_STAGE_OPTIONS"
+              size="xs"
+              surface="card"
+              fit
+              align="right"
+              :menu-min-width="118"
+              @update:model-value="quickSaveCustomerToPool"
+            />
           </div>
         </div>
 

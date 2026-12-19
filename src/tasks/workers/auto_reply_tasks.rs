@@ -436,6 +436,8 @@ pub(super) async fn run_auto_reply(
                         tag,
                         status: "new".into(),
                         note: String::new(),
+                        follow_up_count: 0,
+                        last_contacted_at: String::new(),
                         created_at: now_ts_str.clone(),
                         updated_at: now_ts_str,
                     }]);

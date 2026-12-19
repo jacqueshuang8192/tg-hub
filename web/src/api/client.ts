@@ -20,6 +20,7 @@ import type {
   DedupEntry,
   DialogNoteRecord,
   DialogSummary,
+  InboxAgentInfo,
   JoinedGroupInfo,
   LeadCrmStatus,
   LeadFunnelStats,
@@ -59,12 +60,14 @@ export const api = {
       authenticated: boolean
       username: string | null
       role?: UserRole | null
+      allowed_tags?: string[]
       is_default_password: boolean
     }>('/api/auth/me'),
   login: (username: string, password: string) =>
     request<{
       username: string
       role?: UserRole
+      allowed_tags?: string[]
       token: string
       expires_at: number
       is_default_password: boolean
@@ -81,11 +84,22 @@ export const api = {
 
   // RBAC Team Sub-Users (Admin only)
   listUsers: () => request<PanelUser[]>('/api/users'),
-  createUser: (payload: { username: string; password: string; role: UserRole; remark?: string }) =>
-    request<PanelUser>('/api/users', { method: 'POST', body: JSON.stringify(payload) }),
+  createUser: (payload: {
+    username: string
+    password: string
+    role: UserRole
+    remark?: string
+    allowed_tags?: string[]
+  }) => request<PanelUser>('/api/users', { method: 'POST', body: JSON.stringify(payload) }),
   updateUser: (
     id: string,
-    payload: { role?: UserRole; enabled?: boolean; remark?: string; password?: string },
+    payload: {
+      role?: UserRole
+      enabled?: boolean
+      remark?: string
+      password?: string
+      allowed_tags?: string[]
+    },
   ) => request<PanelUser>(`/api/users/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   deleteUser: (id: string) => request<{ ok: boolean }>(`/api/users/${id}`, { method: 'DELETE' }),
 
@@ -165,6 +179,18 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  sendDailyDigest: (payload: {
+    notify_webhook_url?: string
+    notify_tg_bot_token?: string
+    notify_tg_chat_id?: string
+  }) =>
+    request<{ ok: boolean; message: string; title: string; preview: string }>(
+      '/api/notifications/daily-digest',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
   testTranslate: (payload: {
     translate_provider?: string
     translate_api_url?: string
@@ -634,10 +660,13 @@ export const api = {
     status?: LeadCrmStatus
     note?: string
   }) =>
-    request<{ ok: boolean; status: LeadCrmStatus }>('/api/inbox/quick-lead', {
+    request<{ ok: boolean; status: LeadCrmStatus; lead?: LeadPoolEntry | null }>('/api/inbox/quick-lead', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  getInboxLead: (user_id: number) =>
+    request<{ lead: LeadPoolEntry | null }>(`/api/inbox/lead/${user_id}`),
+  listInboxAgents: () => request<{ agents: InboxAgentInfo[] }>('/api/inbox/agents'),
   quickBlacklistInboxUser: (user_id: number, title = '') =>
     request<{ ok: boolean }>('/api/inbox/quick-blacklist', {
       method: 'POST',
@@ -728,12 +757,20 @@ export const api = {
       dialog_title?: string
     },
   ) =>
-    request<{ message: ChatMessageItem }>(`/api/accounts/${id}/messages/send`, {
+    request<{
+      message: ChatMessageItem
+      auto_claimed?: DialogNoteRecord | null
+      crm_advanced?: boolean
+    }>(`/api/accounts/${id}/messages/send`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
   sendAccountMedia: (id: string, form: FormData) =>
-    request<{ message: ChatMessageItem }>(`/api/accounts/${id}/messages/send-media`, {
+    request<{
+      message: ChatMessageItem
+      auto_claimed?: DialogNoteRecord | null
+      crm_advanced?: boolean
+    }>(`/api/accounts/${id}/messages/send-media`, {
       method: 'POST',
       body: form,
     }),
@@ -895,6 +932,7 @@ export const api = {
     lead_tag?: string
     capture_only?: boolean
     simulate_typing?: boolean
+    followup_mode?: boolean
   }) =>
     request<TaskRecord>('/api/direct/tasks', { method: 'POST', body: JSON.stringify(payload) }),
   scrapeLeads: (payload: {
@@ -927,6 +965,8 @@ export const api = {
     q?: string
     limit?: number
     exclude_dedup?: boolean
+    silent_hours?: number
+    max_followups?: number
   }) => {
     const qs = new URLSearchParams()
     if (params?.tag?.trim()) qs.set('tag', params.tag.trim())
@@ -934,6 +974,12 @@ export const api = {
     if (params?.q?.trim()) qs.set('q', params.q.trim())
     if (params?.limit) qs.set('limit', String(params.limit))
     if (params?.exclude_dedup) qs.set('exclude_dedup', 'true')
+    if (params?.silent_hours && params.silent_hours > 0) {
+      qs.set('silent_hours', String(params.silent_hours))
+    }
+    if (params?.max_followups !== undefined && params.max_followups >= 0) {
+      qs.set('max_followups', String(params.max_followups))
+    }
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
     return request<{ entries: LeadPoolEntry[]; total: number; funnel: LeadFunnelStats }>(
       `/api/direct/leads${suffix}`,

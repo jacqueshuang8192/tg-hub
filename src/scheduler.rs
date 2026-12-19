@@ -322,6 +322,65 @@ pub fn spawn_scheduler(
                         });
                     }
                 }
+
+                // 5. 每日定时运营战报推送（按 settings.daily_digest_enabled / daily_digest_time 每日推送一次）
+                if settings.daily_digest_enabled
+                    && settings.notify_enabled
+                    && (!settings.notify_webhook_url.trim().is_empty()
+                        || (!settings.notify_tg_bot_token.trim().is_empty()
+                            && !settings.notify_tg_chat_id.trim().is_empty()))
+                {
+                    let now_dt = Local::now().naive_local();
+                    let today_str = now_dt.format("%Y-%m-%d").to_string();
+                    let now_hm = now_dt.format("%H:%M").to_string();
+                    let target_hm = settings.daily_digest_time.trim();
+                    let already_sent = storage
+                        .get_meta_value("last_daily_digest_day")
+                        .ok()
+                        .flatten()
+                        .map(|d| d == today_str)
+                        .unwrap_or(false);
+                    if !already_sent && target_hm.len() == 5 && now_hm.as_str() >= target_hm {
+                        let _ = storage.set_meta_value("last_daily_digest_day", &today_str);
+                        let st_dig = Arc::clone(&storage);
+                        let tasks_dig = Arc::clone(&tasks);
+                        let sets_dig = settings.clone();
+                        tokio::spawn(async move {
+                            let built = tokio::task::spawn_blocking(move || {
+                                crate::notify::build_daily_digest_report(&st_dig)
+                            })
+                            .await;
+                            match built {
+                                Ok(Ok((title, body))) => {
+                                    match crate::notify::send_notification(
+                                        &sets_dig,
+                                        "daily_digest",
+                                        &title,
+                                        &body,
+                                    )
+                                    .await
+                                    {
+                                        Ok(msg) => {
+                                            info!("每日运营战报推送成功: {msg}");
+                                            tasks_dig.append_log("-", "每日运营战报", "成功", &msg);
+                                        }
+                                        Err(e) => {
+                                            warn!("每日运营战报推送失败: {e}");
+                                            tasks_dig.append_log(
+                                                "-",
+                                                "每日运营战报",
+                                                "失败",
+                                                &e.to_string(),
+                                            );
+                                        }
+                                    }
+                                }
+                                Ok(Err(e)) => warn!("生成每日运营战报失败: {e}"),
+                                Err(e) => warn!("生成每日运营战报线程异常: {e}"),
+                            }
+                        });
+                    }
+                }
             }
         }
     });

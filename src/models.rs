@@ -500,6 +500,34 @@ pub struct AppSettings {
     pub translate_model: String,
     #[serde(default = "default_translate_target")]
     pub translate_default_target: String,
+    // Global per-account daily safety quota guardrails & new-account protection ramp
+    /// 全局单号每日私信上限（0 表示不限；任务级上限与全局上限同时设置时取较严格值）
+    #[serde(default)]
+    pub global_daily_direct_limit: usize,
+    /// 全局单号每日群发上限（0 表示不限）
+    #[serde(default)]
+    pub global_daily_broadcast_limit: usize,
+    /// 全局单号每日加群上限（0 表示不限）
+    #[serde(default)]
+    pub global_daily_join_limit: usize,
+    /// 新号孵化保护天数（0 表示关闭；导入未满 N 天或带有「新号/new/warmup/孵化」标签的账号自动按折算比例限额）
+    #[serde(default)]
+    pub new_account_protect_days: u32,
+    /// 新号保护配额折算百分比（10–100，默认 40%，至少保留 1 次）
+    #[serde(default = "default_new_account_quota_pct")]
+    pub new_account_quota_percent: u8,
+    // Scheduled daily operations digest notification (Telegram Bot / Webhook)
+    #[serde(default)]
+    pub daily_digest_enabled: bool,
+    #[serde(default = "default_daily_digest_time")]
+    pub daily_digest_time: String,
+}
+
+fn default_new_account_quota_pct() -> u8 {
+    40
+}
+fn default_daily_digest_time() -> String {
+    "21:30".to_string()
 }
 
 fn default_backup_time() -> String {
@@ -606,7 +634,67 @@ impl Default for AppSettings {
             translate_api_key: String::new(),
             translate_model: default_translate_model(),
             translate_default_target: default_translate_target(),
+            global_daily_direct_limit: 0,
+            global_daily_broadcast_limit: 0,
+            global_daily_join_limit: 0,
+            new_account_protect_days: 0,
+            new_account_quota_percent: default_new_account_quota_pct(),
+            daily_digest_enabled: false,
+            daily_digest_time: default_daily_digest_time(),
         }
+    }
+}
+
+/// 判断账号是否命中「新号孵化保护」条件：
+/// 1. `new_account_protect_days > 0`；
+/// 2. 账号导入时间距 `now_dt` 不满 `new_account_protect_days` 天，或账号标签包含 `新号 / new / warmup / 孵化`（忽略大小写）。
+pub fn is_account_new_protected(
+    acc: &AccountRecord,
+    settings: &AppSettings,
+    now_dt: chrono::NaiveDateTime,
+) -> bool {
+    if settings.new_account_protect_days == 0 {
+        return false;
+    }
+    let has_new_tag = acc.tags.iter().any(|t| {
+        let low = t.trim().to_ascii_lowercase();
+        matches!(low.as_str(), "新号" | "new" | "warmup" | "孵化" | "养号")
+    });
+    if has_new_tag {
+        return true;
+    }
+    if let Ok(created) =
+        chrono::NaiveDateTime::parse_from_str(acc.created_at.trim(), "%Y-%m-%d %H:%M:%S")
+    {
+        let age_days = (now_dt - created).num_days();
+        if age_days >= 0 && (age_days as u32) < settings.new_account_protect_days {
+            return true;
+        }
+    }
+    false
+}
+
+/// 计算单账号在指定维度下的实际生效每日配额上限（`0` 表示不限制）：
+/// - 任务级上限与全局护栏同时大于 0 时取较小（更严格）值；
+/// - 若账号命中新号孵化保护，则再按 `new_account_quota_percent`（10%–100%）折算，至少保留 1 次。
+pub fn effective_account_daily_limit(
+    task_limit: usize,
+    global_limit: usize,
+    acc: &AccountRecord,
+    settings: &AppSettings,
+    now_dt: chrono::NaiveDateTime,
+) -> usize {
+    let base = match (task_limit, global_limit) {
+        (0, 0) => return 0,
+        (t, 0) => t,
+        (0, g) => g,
+        (t, g) => t.min(g),
+    };
+    if is_account_new_protected(acc, settings, now_dt) {
+        let pct = settings.new_account_quota_percent.clamp(10, 100) as usize;
+        ((base * pct) / 100).max(1)
+    } else {
+        base
     }
 }
 
@@ -662,7 +750,7 @@ pub struct DailyQuotaRow {
     pub updated_at: String,
 }
 
-/// 首页看板展示用的单账号今日三维配额汇总（私信 / 群发 / 加群）。
+/// 首页看板展示用的单账号今日三维配额汇总（私信 / 群发 / 加群 + 全局护栏上限与新号保护标识）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountDailyQuotaSummary {
     pub account_id: String,
@@ -671,6 +759,14 @@ pub struct AccountDailyQuotaSummary {
     pub direct_sent: usize,
     pub broadcast_sent: usize,
     pub group_joins: usize,
+    #[serde(default)]
+    pub direct_limit: usize,
+    #[serde(default)]
+    pub broadcast_limit: usize,
+    #[serde(default)]
+    pub join_limit: usize,
+    #[serde(default)]
+    pub is_new_protected: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -762,9 +858,12 @@ pub struct PanelUser {
     pub enabled: bool,
     #[serde(default)]
     pub remark: String,
-    /// 子账号专属会话令牌版本号：改密、改角色或禁用时仅递增该用户版本，避免误踢管理员与其他成员下线
+    /// 子账号专属会话令牌版本号：改密、改角色、改权限标签或禁用时仅递增该用户版本，避免误踢管理员与其他成员下线
     #[serde(default = "default_panel_user_token_version")]
     pub token_version: i64,
+    /// 可访问账号分组标签白名单（留空表示不限，可访问全量账号；非空时仅可见并操作带有任一匹配标签的账号）
+    #[serde(default)]
+    pub allowed_tags: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -874,6 +973,12 @@ pub struct LeadPoolEntry {
     /// 运营/客服手动备注
     #[serde(default)]
     pub note: String,
+    /// 二次追单（Follow-up）已执行次数
+    #[serde(default)]
+    pub follow_up_count: u32,
+    /// 最近一次私信触达/追单时间（`YYYY-MM-DD HH:MM:SS`，用于沉默线索筛选）
+    #[serde(default)]
+    pub last_contacted_at: String,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -999,6 +1104,44 @@ pub struct DeadGroupDiagnostic {
     pub last_error: String,
     pub last_failed_at: String,
     pub in_presets: usize,
+}
+
+/// 来源群组 / 渠道转化 ROI 排行统计行。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceRoiRow {
+    pub source_group: String,
+    pub total: usize,
+    pub contacted: usize,
+    pub replied: usize,
+    pub converted: usize,
+    pub reply_rate_pct: f64,
+    pub conversion_rate_pct: f64,
+}
+
+/// 团队成员（客服 / 运营）工作量汇总统计行。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OperatorWorkloadRow {
+    pub operator: String,
+    pub replies: usize,
+    pub claimed_dialogs: usize,
+    pub total_ops: usize,
+}
+
+/// 失败原因分类归因统计行（限流 / 双向受限 / 隐私拒绝 / 禁言无权限 / 掉线失效 / 代理网络 / 其他）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FailureReasonRow {
+    pub reason: String,
+    pub count: usize,
+    pub pct: f64,
+}
+
+/// 同代理出口高密度绑号预警行（单节点绑定过多账号易触发连坐风控）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyOverloadRow {
+    pub endpoint: String,
+    pub bound_accounts: usize,
+    pub account_labels: Vec<String>,
+    pub pool_status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

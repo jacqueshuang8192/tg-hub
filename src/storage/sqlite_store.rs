@@ -170,6 +170,7 @@ impl SqliteStore {
                  enabled INTEGER NOT NULL DEFAULT 1,
                  remark TEXT NOT NULL DEFAULT '',
                  token_version INTEGER NOT NULL DEFAULT 1,
+                 allowed_tags_json TEXT NOT NULL DEFAULT '[]',
                  created_at TEXT NOT NULL,
                  updated_at TEXT NOT NULL
              );
@@ -214,6 +215,8 @@ impl SqliteStore {
                  tag TEXT NOT NULL DEFAULT '',
                  status TEXT NOT NULL DEFAULT 'new',
                  note TEXT NOT NULL DEFAULT '',
+                 follow_up_count INTEGER NOT NULL DEFAULT 0,
+                 last_contacted_at TEXT NOT NULL DEFAULT '',
                  created_at TEXT NOT NULL,
                  updated_at TEXT NOT NULL
              );
@@ -285,6 +288,10 @@ impl SqliteStore {
             [],
         );
         let _ = conn.execute(
+            "ALTER TABLE panel_users ADD COLUMN allowed_tags_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+        let _ = conn.execute(
             "ALTER TABLE auto_reply_rules ADD COLUMN parse_mode TEXT NOT NULL DEFAULT 'plain'",
             [],
         );
@@ -302,6 +309,14 @@ impl SqliteStore {
         );
         let _ = conn.execute(
             "ALTER TABLE lead_pool ADD COLUMN note TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE lead_pool ADD COLUMN follow_up_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE lead_pool ADD COLUMN last_contacted_at TEXT NOT NULL DEFAULT ''",
             [],
         );
         let _ = conn.execute(
@@ -1522,6 +1537,18 @@ impl SqliteStore {
         Ok(found.is_some())
     }
 
+    pub fn dedup_is_blacklisted(&self, user_id: i64) -> AppResult<bool> {
+        let conn = self.dedup_db.lock().unwrap();
+        let found: Option<i32> = conn
+            .query_row(
+                "SELECT 1 FROM recipients WHERE user_id=?1 AND status='blacklist'",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
     pub fn dedup_reserve(&self, user_id: i64, sender_id: i64) -> AppResult<bool> {
         let conn = self.dedup_db.lock().unwrap();
         let n = conn.execute(
@@ -1677,7 +1704,8 @@ impl SqliteStore {
     pub fn list_panel_users(&self) -> AppResult<Vec<PanelUser>> {
         let conn = self.db.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at, COALESCE(token_version, 1)
+            "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at,
+                    COALESCE(token_version, 1), COALESCE(allowed_tags_json, '[]')
              FROM panel_users ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], map_panel_user_row)?;
@@ -1692,7 +1720,8 @@ impl SqliteStore {
         let conn = self.db.lock().unwrap();
         let res = conn
             .query_row(
-                "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at, COALESCE(token_version, 1)
+                "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at,
+                        COALESCE(token_version, 1), COALESCE(allowed_tags_json, '[]')
                  FROM panel_users WHERE id = ?1",
                 params![id],
                 map_panel_user_row,
@@ -1705,7 +1734,8 @@ impl SqliteStore {
         let conn = self.db.lock().unwrap();
         let res = conn
             .query_row(
-                "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at, COALESCE(token_version, 1)
+                "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at,
+                        COALESCE(token_version, 1), COALESCE(allowed_tags_json, '[]')
                  FROM panel_users WHERE lower(username) = lower(?1)",
                 params![username.trim()],
                 map_panel_user_row,
@@ -1717,9 +1747,10 @@ impl SqliteStore {
     pub fn upsert_panel_user(&self, user: &PanelUser) -> AppResult<()> {
         let conn = self.db.lock().unwrap();
         let ver = user.token_version.max(1);
+        let tags_json = serde_json::to_string(&user.allowed_tags).unwrap_or_else(|_| "[]".into());
         conn.execute(
-            "INSERT INTO panel_users(id, username, password_hash, role, enabled, remark, token_version, created_at, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO panel_users(id, username, password_hash, role, enabled, remark, token_version, allowed_tags_json, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET
                 username=excluded.username,
                 password_hash=excluded.password_hash,
@@ -1727,6 +1758,7 @@ impl SqliteStore {
                 enabled=excluded.enabled,
                 remark=excluded.remark,
                 token_version=excluded.token_version,
+                allowed_tags_json=excluded.allowed_tags_json,
                 updated_at=excluded.updated_at",
             params![
                 user.id,
@@ -1736,6 +1768,7 @@ impl SqliteStore {
                 if user.enabled { 1 } else { 0 },
                 user.remark,
                 ver,
+                tags_json,
                 user.created_at,
                 user.updated_at,
             ],
@@ -1908,8 +1941,8 @@ impl SqliteStore {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO lead_pool(
                     user_id, username, name, phone, source_group, source, last_seen_label,
-                    is_premium, tag, status, note, created_at, updated_at
-                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+                    is_premium, tag, status, note, follow_up_count, last_contacted_at, created_at, updated_at
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
                  ON CONFLICT(user_id) DO UPDATE SET
                     username = CASE WHEN excluded.username != '' THEN excluded.username ELSE lead_pool.username END,
                     name = CASE WHEN excluded.name != '' THEN excluded.name ELSE lead_pool.name END,
@@ -1921,6 +1954,8 @@ impl SqliteStore {
                     tag = CASE WHEN excluded.tag != '' THEN excluded.tag ELSE lead_pool.tag END,
                     status = CASE WHEN excluded.status != '' AND excluded.status != 'new' THEN excluded.status ELSE lead_pool.status END,
                     note = CASE WHEN excluded.note != '' THEN excluded.note ELSE lead_pool.note END,
+                    follow_up_count = MAX(COALESCE(lead_pool.follow_up_count, 0), excluded.follow_up_count),
+                    last_contacted_at = CASE WHEN excluded.last_contacted_at != '' THEN excluded.last_contacted_at ELSE COALESCE(lead_pool.last_contacted_at, '') END,
                     updated_at = excluded.updated_at",
             )?;
             for e in entries {
@@ -1944,6 +1979,8 @@ impl SqliteStore {
                     e.tag,
                     st,
                     e.note,
+                    e.follow_up_count as i64,
+                    e.last_contacted_at,
                     e.created_at,
                     e.updated_at,
                 ])?;
@@ -1968,7 +2005,8 @@ impl SqliteStore {
         let q_f = q.map(str::trim).filter(|s| !s.is_empty());
         let mut sql = String::from(
             "SELECT user_id, username, name, phone, source_group, source, last_seen_label,
-                    is_premium, tag, status, note, created_at, updated_at
+                    is_premium, tag, status, note, created_at, updated_at,
+                    COALESCE(follow_up_count, 0), COALESCE(last_contacted_at, '')
              FROM lead_pool WHERE 1=1",
         );
         let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
@@ -2062,6 +2100,50 @@ impl SqliteStore {
         Ok(updated)
     }
 
+    /// 按 Telegram `user_id` 精确查询单条 CRM 线索（用于聚合收件箱头部直显客户档案及追单前状态核验）。
+    pub fn get_lead_by_user_id(&self, user_id: i64) -> AppResult<Option<LeadPoolEntry>> {
+        if user_id <= 0 {
+            return Ok(None);
+        }
+        let conn = self.db.lock().unwrap();
+        let res = conn
+            .query_row(
+                "SELECT user_id, username, name, phone, source_group, source, last_seen_label,
+                        is_premium, tag, status, note, created_at, updated_at,
+                        COALESCE(follow_up_count, 0), COALESCE(last_contacted_at, '')
+                 FROM lead_pool WHERE user_id = ?1",
+                params![user_id],
+                map_lead_pool_row,
+            )
+            .optional()?;
+        Ok(res)
+    }
+
+    /// 记录私信触达 / 二次追单成功：更新 `last_contacted_at`，必要时推进 `new -> contacted` 并累加 `follow_up_count`。
+    pub fn record_lead_contacted(&self, user_id: i64, is_followup: bool) -> AppResult<bool> {
+        if user_id <= 0 {
+            return Ok(false);
+        }
+        let conn = self.db.lock().unwrap();
+        let now = now_str();
+        let sql = if is_followup {
+            "UPDATE lead_pool
+             SET status = CASE WHEN status = 'new' THEN 'contacted' ELSE status END,
+                 follow_up_count = COALESCE(follow_up_count, 0) + 1,
+                 last_contacted_at = ?1,
+                 updated_at = ?1
+             WHERE user_id = ?2"
+        } else {
+            "UPDATE lead_pool
+             SET status = CASE WHEN status = 'new' THEN 'contacted' ELSE status END,
+                 last_contacted_at = ?1,
+                 updated_at = ?1
+             WHERE user_id = ?2"
+        };
+        let n = conn.execute(sql, params![now, user_id])?;
+        Ok(n > 0)
+    }
+
     /// 漏斗状态单调自动推进：私信触达将 `new -> contacted`，收到客户回复/自动回复命中将 `new|contacted -> replied`，绝不降级已转化/无效线索。
     pub fn advance_lead_status_if_present(&self, user_id: i64, next_status: &str) -> AppResult<bool> {
         if user_id <= 0 {
@@ -2070,7 +2152,7 @@ impl SqliteStore {
         let conn = self.db.lock().unwrap();
         let now = now_str();
         let sql = match next_status {
-            "contacted" => "UPDATE lead_pool SET status = 'contacted', updated_at = ?1 WHERE user_id = ?2 AND status = 'new'",
+            "contacted" => "UPDATE lead_pool SET status = 'contacted', last_contacted_at = ?1, updated_at = ?1 WHERE user_id = ?2 AND status = 'new'",
             "replied" => "UPDATE lead_pool SET status = 'replied', updated_at = ?1 WHERE user_id = ?2 AND status IN ('new', 'contacted')",
             _ => return Ok(false),
         };
@@ -2175,6 +2257,32 @@ impl SqliteStore {
             }
         }
         Ok(out)
+    }
+
+    pub fn get_dialog_note(
+        &self,
+        account_id: &str,
+        dialog_id: i64,
+    ) -> AppResult<Option<DialogNoteRecord>> {
+        let conn = self.db.lock().unwrap();
+        let res = conn
+            .query_row(
+                "SELECT account_id, dialog_id, assignee, note, status, updated_at
+                 FROM dialog_notes WHERE account_id = ?1 AND dialog_id = ?2",
+                params![account_id, dialog_id],
+                |r| {
+                    Ok(DialogNoteRecord {
+                        account_id: r.get(0)?,
+                        dialog_id: r.get(1)?,
+                        assignee: r.get(2)?,
+                        note: r.get(3)?,
+                        status: r.get(4)?,
+                        updated_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(res)
     }
 
     pub fn upsert_dialog_note(&self, rec: &DialogNoteRecord) -> AppResult<()> {
@@ -2609,6 +2717,7 @@ fn map_account_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AccountRecord> {
 fn map_panel_user_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PanelUser> {
     let enabled: i32 = r.get(4)?;
     let token_version: i64 = r.get(8).unwrap_or(1).max(1);
+    let tags_json: String = r.get(9).unwrap_or_else(|_| "[]".to_string());
     Ok(PanelUser {
         id: r.get(0)?,
         username: r.get(1)?,
@@ -2617,6 +2726,7 @@ fn map_panel_user_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PanelUser> {
         enabled: enabled != 0,
         remark: r.get(5)?,
         token_version,
+        allowed_tags: serde_json::from_str(&tags_json).unwrap_or_default(),
         created_at: r.get(6)?,
         updated_at: r.get(7)?,
     })
@@ -2684,6 +2794,8 @@ fn map_proxy_pool_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProxyPoolEntry>
 fn map_lead_pool_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LeadPoolEntry> {
     let prem: i32 = r.get(7)?;
     let status: String = r.get(9)?;
+    let follow_up_count: i64 = r.get(13).unwrap_or(0);
+    let last_contacted_at: String = r.get(14).unwrap_or_default();
     Ok(LeadPoolEntry {
         user_id: r.get(0)?,
         username: r.get(1)?,
@@ -2700,6 +2812,8 @@ fn map_lead_pool_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LeadPoolEntry> {
             status
         },
         note: r.get(10)?,
+        follow_up_count: follow_up_count.max(0) as u32,
+        last_contacted_at,
         created_at: r.get(11)?,
         updated_at: r.get(12)?,
     })

@@ -309,6 +309,7 @@ async function bootstrapAuth() {
     store.authenticated = me.authenticated
     store.username = me.username || ''
     store.role = me.role || 'admin'
+    store.allowedTags = Array.isArray(me.allowed_tags) ? me.allowed_tags : []
     store.isDefaultPassword = me.is_default_password
     if (me.authenticated) {
       if (!validTabs.value.has(activeTab.value)) {
@@ -580,6 +581,25 @@ onBeforeUnmount(() => {
               </div>
               <div class="text-[10.5px] text-[var(--muted)]">
                 {{ store.sseConnected ? '实时同步在线' : '正在重连…' }}
+              </div>
+              <div
+                v-if="store.allowedTags.length > 0"
+                class="mt-1 flex flex-wrap gap-1"
+                :title="`仅限访问标签分组：${store.allowedTags.join('、')}`"
+              >
+                <span
+                  v-for="tg in store.allowedTags.slice(0, 2)"
+                  :key="tg"
+                  class="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[9.5px] font-semibold text-[var(--accent)]"
+                >
+                  限 #{{ tg }}
+                </span>
+                <span
+                  v-if="store.allowedTags.length > 2"
+                  class="text-[9.5px] text-[var(--muted)]"
+                >
+                  +{{ store.allowedTags.length - 2 }}
+                </span>
               </div>
             </div>
           </div>

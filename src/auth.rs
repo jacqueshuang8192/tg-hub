@@ -133,7 +133,7 @@ fn default_role_admin() -> String {
     "admin".to_string()
 }
 
-/// 注入到已鉴权请求扩展中的当前登录操作者身份（供权限校验、SSE 会话吊销核验与操作日志审计使用）。
+/// 注入到已鉴权请求扩展中的当前登录操作者身份（供权限校验、SSE 会话吊销核验、账号标签隔离与操作日志审计使用）。
 #[derive(Debug, Clone)]
 pub struct AuthPrincipal {
     pub username: String,
@@ -142,6 +142,55 @@ pub struct AuthPrincipal {
     pub is_primary_admin: bool,
     /// 签发该 JWT 时的主体令牌版本号，供长连接 SSE 心跳周期复核是否已被改密/禁用/改角色吊销
     pub token_version: i64,
+    /// 子账号允许访问的 Telegram 账号分组标签白名单（`admin` 或空数组表示不限）
+    pub allowed_tags: Vec<String>,
+}
+
+impl AuthPrincipal {
+    /// 判断当前登录主体是否处于账号标签分组隔离模式（非超级管理员且配置了标签白名单）。
+    pub fn is_account_scoped(&self) -> bool {
+        self.role != "admin" && !self.allowed_tags.is_empty()
+    }
+
+    /// 判断当前主体是否有权查看/操作指定 Telegram 账号。
+    pub fn allows_account(&self, acc: &crate::models::AccountRecord) -> bool {
+        if !self.is_account_scoped() {
+            return true;
+        }
+        acc.tags.iter().any(|t| {
+            let tl = t.trim();
+            !tl.is_empty()
+                && self
+                    .allowed_tags
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(tl))
+        })
+    }
+
+    /// 校验单个账号访问权限，越权时返回 `403 Forbidden`。
+    pub fn ensure_account_access(&self, acc: &crate::models::AccountRecord) -> AppResult<()> {
+        if self.allows_account(acc) {
+            return Ok(());
+        }
+        Err(AppError::forbidden(format!(
+            "当前子账号仅授权访问标签 [{}] 下的账号，无权操作账号 {}",
+            self.allowed_tags.join(" / "),
+            acc.display_label()
+        )))
+    }
+
+    /// 批量校验一组账号 ID 是否全部处于当前主体的标签授权范围内。
+    pub fn ensure_account_ids_access(&self, storage: &Storage, ids: &[String]) -> AppResult<()> {
+        if !self.is_account_scoped() || ids.is_empty() {
+            return Ok(());
+        }
+        for id in ids {
+            if let Some(acc) = storage.get_account(id)? {
+                self.ensure_account_access(&acc)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,6 +220,7 @@ pub struct ChangePasswordPayload {
 pub struct LoginResponse {
     pub username: String,
     pub role: String,
+    pub allowed_tags: Vec<String>,
     pub token: String,
     pub expires_at: i64,
     pub is_default_password: bool,
@@ -438,12 +488,12 @@ pub async fn require_auth_middleware(
     // 按主体分别校验令牌版本：主管理员校验全局 token_version；子账号校验自身 panel_users.token_version，互不误伤
     let is_primary_admin =
         constant_time_eq(claims.sub.trim().as_bytes(), state.config.admin_username.as_bytes());
-    let effective_role = if is_primary_admin {
+    let (effective_role, allowed_tags) = if is_primary_admin {
         let expected_ver = state.token_version.load(Ordering::Relaxed);
         if claims.ver != expected_ver {
             return AppError::unauthorized("未登录或登录已过期，请重新登录").into_response();
         }
-        "admin".to_string()
+        ("admin".to_string(), Vec::new())
     } else {
         let storage_for_user = state.storage.clone();
         let sub_username = claims.sub.clone();
@@ -455,7 +505,14 @@ pub async fn require_auth_middleware(
         .and_then(Result::ok)
         .flatten();
         match lookup {
-            Some(u) if u.enabled && claims.ver == u.token_version => u.role,
+            Some(u) if u.enabled && claims.ver == u.token_version => {
+                let tags = if u.role == "admin" {
+                    Vec::new()
+                } else {
+                    u.allowed_tags
+                };
+                (u.role, tags)
+            }
             Some(u) if !u.enabled => {
                 return AppError::unauthorized("当前子账号已被管理员禁用，请重新登录")
                     .into_response();
@@ -484,6 +541,7 @@ pub async fn require_auth_middleware(
         role: effective_role,
         is_primary_admin,
         token_version: claims.ver,
+        allowed_tags,
     });
     next.run(req).await
 }
@@ -517,6 +575,7 @@ pub fn role_allows_route(role: &str, method: &str, raw_path: &str) -> bool {
         || path.starts_with("/system/storage/clean")
         || (path == "/logs" && method == "DELETE")
         || path == "/notifications/test"
+        || path == "/notifications/daily-digest"
         || path == "/settings/translate-test"
         || (path.starts_with("/accounts/")
             && (path.ends_with("/2fa") || path.ends_with("/devices/kick")))
@@ -593,6 +652,7 @@ pub async fn login_handler(
         Ok {
             username: String,
             role: String,
+            allowed_tags: Vec<String>,
             token_ver: i64,
             is_primary: bool,
         },
@@ -618,6 +678,7 @@ pub async fn login_handler(
                 return AuthOutcome::Ok {
                     username: cfg_for_auth.admin_username.clone(),
                     role: "admin".to_string(),
+                    allowed_tags: Vec::new(),
                     token_ver: global_ver,
                     is_primary: true,
                 };
@@ -635,9 +696,15 @@ pub async fn login_handler(
                     sub_user.updated_at = crate::storage::now_str();
                     let _ = storage_for_auth.upsert_panel_user(&sub_user);
                 }
+                let allowed_tags = if sub_user.role == "admin" {
+                    Vec::new()
+                } else {
+                    sub_user.allowed_tags
+                };
                 return AuthOutcome::Ok {
                     username: sub_user.username,
                     role: sub_user.role,
+                    allowed_tags,
                     token_ver: sub_user.token_version.max(1),
                     is_primary: false,
                 };
@@ -648,13 +715,14 @@ pub async fn login_handler(
     .await
     .map_err(|e| AppError::internal(format!("登录密码校验线程异常: {e}")))?;
 
-    let (username, authed_role, token_ver, is_primary) = match outcome {
+    let (username, authed_role, allowed_tags, token_ver, is_primary) = match outcome {
         AuthOutcome::Ok {
             username,
             role,
+            allowed_tags,
             token_ver,
             is_primary,
-        } => (username, role, token_ver, is_primary),
+        } => (username, role, allowed_tags, token_ver, is_primary),
         AuthOutcome::Disabled => {
             return Err(AppError::unauthorized("该账号已被管理员禁用"));
         }
@@ -687,6 +755,7 @@ pub async fn login_handler(
         Json(LoginResponse {
             username,
             role: authed_role,
+            allowed_tags,
             token,
             expires_at,
             is_default_password,
@@ -718,6 +787,7 @@ pub async fn me_handler(State(state): State<AppState>, req: Request) -> impl Int
                         "authenticated": true,
                         "username": claims.sub,
                         "role": "admin",
+                        "allowed_tags": Vec::<String>::new(),
                         "is_default_password": is_using_default_password(&state.config, &state.storage),
                     }));
                 }
@@ -733,10 +803,16 @@ pub async fn me_handler(State(state): State<AppState>, req: Request) -> impl Int
                 .flatten();
                 if let Some(u) = user_opt {
                     if u.enabled && claims.ver == u.token_version {
+                        let allowed_tags = if u.role == "admin" {
+                            Vec::new()
+                        } else {
+                            u.allowed_tags
+                        };
                         return Json(json!({
                             "authenticated": true,
                             "username": u.username,
                             "role": u.role,
+                            "allowed_tags": allowed_tags,
                             "is_default_password": false,
                         }));
                     }
@@ -749,6 +825,7 @@ pub async fn me_handler(State(state): State<AppState>, req: Request) -> impl Int
         "authenticated": false,
         "username": null,
         "role": null,
+        "allowed_tags": Vec::<String>::new(),
         "is_default_password": false,
     }))
 }

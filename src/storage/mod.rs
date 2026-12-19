@@ -20,10 +20,11 @@ use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
 use crate::models::{
     AccountDailyQuotaSummary, AccountRecord, AccountStatRow, AppSettings, AutoReplyRule,
-    DailyQuotaKind, DailyQuotaRow, DailyStatPoint, DeadGroupDiagnostic, DedupEntry,
-    DialogNoteRecord, JoinedGroupInfo, LeadFunnelStats, LeadPoolEntry, LogEntry, MessageTemplate,
-    OpBreakdownRow, PanelUser, ProxyPoolEntry, ScheduledJob, StorageUsageStats, TagHealthRow,
-    TargetPreset, TaskItemRecord, TaskKind, TaskRecord,
+    ConnectionMode, DailyQuotaKind, DailyQuotaRow, DailyStatPoint, DeadGroupDiagnostic, DedupEntry,
+    DialogNoteRecord, FailureReasonRow, JoinedGroupInfo, LeadFunnelStats, LeadPoolEntry, LogEntry,
+    MessageTemplate, OpBreakdownRow, OperatorWorkloadRow, PanelUser, ProxyOverloadRow,
+    ProxyPoolEntry, ScheduledJob, SourceRoiRow, StorageUsageStats, TagHealthRow, TargetPreset,
+    TaskItemRecord, TaskKind, TaskRecord, effective_account_daily_limit, is_account_new_protected,
 };
 
 pub use mysql_store::{normalize_mysql_dsn, test_mysql_dsn};
@@ -96,6 +97,8 @@ struct PanelUserBackupRecord {
     remark: String,
     #[serde(default = "default_backup_token_ver")]
     token_version: i64,
+    #[serde(default)]
+    allowed_tags: Vec<String>,
     created_at: String,
     updated_at: String,
 }
@@ -114,6 +117,7 @@ impl From<&PanelUser> for PanelUserBackupRecord {
             enabled: u.enabled,
             remark: u.remark.clone(),
             token_version: u.token_version.max(1),
+            allowed_tags: u.allowed_tags.clone(),
             created_at: u.created_at.clone(),
             updated_at: u.updated_at.clone(),
         }
@@ -130,6 +134,7 @@ impl From<PanelUserBackupRecord> for PanelUser {
             enabled: r.enabled,
             remark: r.remark,
             token_version: r.token_version.max(1),
+            allowed_tags: r.allowed_tags,
             created_at: r.created_at,
             updated_at: r.updated_at,
         }
@@ -748,6 +753,13 @@ impl Storage {
         }
     }
 
+    pub fn dedup_is_blacklisted(&self, user_id: i64) -> AppResult<bool> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.dedup_is_blacklisted(user_id),
+            DbBackend::Mysql(m) => m.dedup_is_blacklisted(user_id),
+        }
+    }
+
     /// Atomically reserve a user_id before sending. Returns true if newly reserved, false if already sent/sending.
     pub fn dedup_reserve(&self, user_id: i64, sender_id: i64) -> AppResult<bool> {
         match &self.backend {
@@ -1316,6 +1328,20 @@ impl Storage {
         }
     }
 
+    pub fn get_lead_by_user_id(&self, user_id: i64) -> AppResult<Option<LeadPoolEntry>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.get_lead_by_user_id(user_id),
+            DbBackend::Mysql(m) => m.get_lead_by_user_id(user_id),
+        }
+    }
+
+    pub fn record_lead_contacted(&self, user_id: i64, is_followup: bool) -> AppResult<bool> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.record_lead_contacted(user_id, is_followup),
+            DbBackend::Mysql(m) => m.record_lead_contacted(user_id, is_followup),
+        }
+    }
+
     pub fn advance_lead_status_if_present(&self, user_id: i64, next_status: &str) -> AppResult<bool> {
         match &self.backend {
             DbBackend::Sqlite(s) => s.advance_lead_status_if_present(user_id, next_status),
@@ -1357,6 +1383,17 @@ impl Storage {
         match &self.backend {
             DbBackend::Sqlite(s) => s.list_dialog_notes(account_id),
             DbBackend::Mysql(m) => m.list_dialog_notes(account_id),
+        }
+    }
+
+    pub fn get_dialog_note(
+        &self,
+        account_id: &str,
+        dialog_id: i64,
+    ) -> AppResult<Option<DialogNoteRecord>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.get_dialog_note(account_id, dialog_id),
+            DbBackend::Mysql(m) => m.get_dialog_note(account_id, dialog_id),
         }
     }
 
@@ -1618,8 +1655,10 @@ impl Storage {
         presets: &[TargetPreset],
     ) -> AppResult<DashboardAnalytics> {
         let logs = self.read_logs(15000)?;
+        let settings = self.get_settings().unwrap_or_default();
         let n = days.clamp(1, 30);
-        let today = Local::now().date_naive();
+        let now_dt = Local::now().naive_local();
+        let today = now_dt.date();
         let today_str = today.format("%Y-%m-%d").to_string();
 
         let mut date_order = Vec::with_capacity(n);
@@ -1635,6 +1674,9 @@ impl Storage {
         let mut by_acc: HashMap<String, (usize, usize, usize)> = HashMap::new();
         let mut by_op: HashMap<&'static str, (usize, usize, usize)> = HashMap::new();
         let mut today_direct: HashMap<String, usize> = HashMap::new();
+        let mut by_operator: HashMap<String, (usize, usize)> = HashMap::new(); // (replies, total_ops)
+        let mut by_fail_reason: HashMap<&'static str, usize> = HashMap::new();
+        let mut total_fail_classified = 0usize;
 
         for entry in &logs {
             let day = entry.time.get(0..10).unwrap_or("");
@@ -1671,33 +1713,71 @@ impl Storage {
                 op_slot.1 += 1;
             } else if is_fail {
                 op_slot.2 += 1;
+                let reason = classify_failure_reason(&entry.state, &entry.note);
+                *by_fail_reason.entry(reason).or_insert(0) += 1;
+                total_fail_classified += 1;
             }
 
             if day == today_str && is_ok && cat == "私信触达" && !entry.phone.trim().is_empty() {
                 *today_direct.entry(entry.phone.clone()).or_insert(0) += 1;
             }
+
+            let op_user = entry.operator.trim();
+            if !op_user.is_empty() && op_user != "-" {
+                let slot = by_operator.entry(op_user.to_string()).or_insert((0, 0));
+                slot.1 += 1;
+                if is_ok
+                    && (entry.op.contains("在线回复")
+                        || entry.op.contains("在线发附件")
+                        || entry.op.contains("自动回复"))
+                {
+                    slot.0 += 1;
+                }
+            }
         }
 
-        // 叠加独立持久化配额表计数（取较大值），汇总今日三维配额（私信 / 群发 / 加群）
+        // 叠加独立持久化配额表计数（取较大值），汇总今日三维配额（私信 / 群发 / 加群）并附带账号级生效护栏上限
         let mut today_quota_map: HashMap<String, AccountDailyQuotaSummary> = HashMap::new();
+        let make_quota_summary = |acc: &AccountRecord| AccountDailyQuotaSummary {
+            account_id: acc.id.clone(),
+            phone: acc.phone.clone(),
+            label: acc.display_label(),
+            direct_sent: 0,
+            broadcast_sent: 0,
+            group_joins: 0,
+            direct_limit: effective_account_daily_limit(
+                0,
+                settings.global_daily_direct_limit,
+                acc,
+                &settings,
+                now_dt,
+            ),
+            broadcast_limit: effective_account_daily_limit(
+                0,
+                settings.global_daily_broadcast_limit,
+                acc,
+                &settings,
+                now_dt,
+            ),
+            join_limit: effective_account_daily_limit(
+                0,
+                settings.global_daily_join_limit,
+                acc,
+                &settings,
+                now_dt,
+            ),
+            is_new_protected: is_account_new_protected(acc, &settings, now_dt),
+        };
         let phone_to_acc: HashMap<&str, &AccountRecord> = accounts
             .iter()
             .filter(|a| !a.phone.trim().is_empty())
             .map(|a| (a.phone.as_str(), a))
             .collect();
         for (phone, cnt) in &today_direct {
-            if let Some(acc) = phone_to_acc.get(phone.as_str()) {
-                today_quota_map.insert(
-                    acc.id.clone(),
-                    AccountDailyQuotaSummary {
-                        account_id: acc.id.clone(),
-                        phone: acc.phone.clone(),
-                        label: acc.display_label(),
-                        direct_sent: *cnt,
-                        broadcast_sent: 0,
-                        group_joins: 0,
-                    },
-                );
+            if let Some(&acc) = phone_to_acc.get(phone.as_str()) {
+                let mut row = make_quota_summary(acc);
+                row.direct_sent = *cnt;
+                today_quota_map.insert(acc.id.clone(), row);
             }
         }
         if let Ok(quotas) = self.get_daily_quotas_for_day(&today_str) {
@@ -1718,14 +1798,7 @@ impl Storage {
                     }
                     let slot = today_quota_map
                         .entry(acc.id.clone())
-                        .or_insert_with(|| AccountDailyQuotaSummary {
-                            account_id: acc.id.clone(),
-                            phone: acc.phone.clone(),
-                            label: acc.display_label(),
-                            direct_sent: 0,
-                            broadcast_sent: 0,
-                            group_joins: 0,
-                        });
+                        .or_insert_with(|| make_quota_summary(acc));
                     slot.direct_sent = slot.direct_sent.max(row.direct_sent);
                     slot.broadcast_sent = slot.broadcast_sent.max(row.broadcast_sent);
                     slot.group_joins = slot.group_joins.max(row.group_joins);
@@ -1892,6 +1965,178 @@ impl Storage {
         dead_groups.sort_by(|a, b| b.fail_count.cmp(&a.fail_count));
         dead_groups.truncate(20);
 
+        // 1. 来源群组 / 渠道转化 ROI 排行
+        let mut by_source: HashMap<String, (usize, usize, usize, usize)> = HashMap::new();
+        if let Ok(leads) = self.list_leads(None, None, None, 20_000) {
+            for lead in leads {
+                let src = if !lead.source_group.trim().is_empty() {
+                    lead.source_group.trim().to_string()
+                } else if !lead.tag.trim().is_empty() {
+                    format!("#{}", lead.tag.trim())
+                } else {
+                    "未标来源".to_string()
+                };
+                let slot = by_source.entry(src).or_insert((0, 0, 0, 0));
+                slot.0 += 1;
+                match lead.status.as_str() {
+                    "contacted" => slot.1 += 1,
+                    "replied" => slot.2 += 1,
+                    "converted" => slot.3 += 1,
+                    _ => {}
+                }
+            }
+        }
+        let mut source_roi: Vec<SourceRoiRow> = by_source
+            .into_iter()
+            .map(|(source_group, (total, contacted, replied, converted))| {
+                let reached = contacted + replied + converted;
+                let responded = replied + converted;
+                let reply_rate_pct = if reached > 0 {
+                    ((responded as f64 / reached as f64) * 1000.0).round() / 10.0
+                } else {
+                    0.0
+                };
+                let conversion_rate_pct = if reached > 0 {
+                    ((converted as f64 / reached as f64) * 1000.0).round() / 10.0
+                } else {
+                    0.0
+                };
+                SourceRoiRow {
+                    source_group,
+                    total,
+                    contacted: reached,
+                    replied: responded,
+                    converted,
+                    reply_rate_pct,
+                    conversion_rate_pct,
+                }
+            })
+            .collect();
+        source_roi.sort_by(|a, b| {
+            b.converted
+                .cmp(&a.converted)
+                .then_with(|| b.replied.cmp(&a.replied))
+                .then_with(|| b.total.cmp(&a.total))
+        });
+        source_roi.truncate(10);
+
+        // 2. 团队客服 / 运营工作量汇总（近 N 日日志回复 + 当前认领中对话数）
+        let mut claimed_by_op: HashMap<String, usize> = HashMap::new();
+        if let Ok(notes) = self.list_dialog_notes(None) {
+            let allowed_acc_ids: HashSet<&str> = accounts.iter().map(|a| a.id.as_str()).collect();
+            for dn in notes {
+                if !allowed_acc_ids.contains(dn.account_id.as_str()) {
+                    continue;
+                }
+                let who = dn.assignee.trim();
+                if !who.is_empty() && dn.status != "resolved" {
+                    *claimed_by_op.entry(who.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut all_ops_names: HashSet<String> = by_operator.keys().cloned().collect();
+        all_ops_names.extend(claimed_by_op.keys().cloned());
+        let mut operator_workload: Vec<OperatorWorkloadRow> = all_ops_names
+            .into_iter()
+            .map(|operator| {
+                let (replies, total_ops) = by_operator.get(&operator).copied().unwrap_or((0, 0));
+                let claimed_dialogs = claimed_by_op.get(&operator).copied().unwrap_or(0);
+                OperatorWorkloadRow {
+                    operator,
+                    replies,
+                    claimed_dialogs,
+                    total_ops,
+                }
+            })
+            .collect();
+        operator_workload.sort_by(|a, b| {
+            b.replies
+                .cmp(&a.replies)
+                .then_with(|| b.claimed_dialogs.cmp(&a.claimed_dialogs))
+                .then_with(|| b.total_ops.cmp(&a.total_ops))
+        });
+        operator_workload.truncate(12);
+
+        // 3. 失败根因分类占比
+        let mut failure_reasons: Vec<FailureReasonRow> = by_fail_reason
+            .into_iter()
+            .map(|(reason, count)| {
+                let pct = if total_fail_classified > 0 {
+                    ((count as f64 / total_fail_classified as f64) * 1000.0).round() / 10.0
+                } else {
+                    0.0
+                };
+                FailureReasonRow {
+                    reason: reason.to_string(),
+                    count,
+                    pct,
+                }
+            })
+            .collect();
+        failure_reasons.sort_by(|a, b| b.count.cmp(&a.count));
+
+        // 4. 同代理节点高密度绑号预警（单 IP 绑定 >= 4 个正常账号即触发风控提醒）
+        let pool_status_map: HashMap<String, String> = self
+            .list_proxy_pool()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| (p.endpoint_key(), p.status))
+            .collect();
+        let mut ep_accounts: HashMap<String, Vec<String>> = HashMap::new();
+        for acc in accounts {
+            if acc.status == "登录失效" {
+                continue;
+            }
+            let ep_opt = match acc.connection.mode {
+                ConnectionMode::Proxy
+                    if !acc.connection.addr.trim().is_empty() && acc.connection.port > 0 =>
+                {
+                    Some(format!(
+                        "{}://{}:{}",
+                        acc.connection.proxy_type.as_str(),
+                        acc.connection.addr.trim().to_ascii_lowercase(),
+                        acc.connection.port
+                    ))
+                }
+                ConnectionMode::Global
+                    if settings.proxy_mode == "proxy"
+                        && !settings.proxy_host.trim().is_empty()
+                        && settings.proxy_port > 0 =>
+                {
+                    Some(format!(
+                        "{}://{}:{} (全局)",
+                        settings.proxy_type.as_str(),
+                        settings.proxy_host.trim().to_ascii_lowercase(),
+                        settings.proxy_port
+                    ))
+                }
+                _ => None,
+            };
+            if let Some(ep) = ep_opt {
+                ep_accounts.entry(ep).or_default().push(acc.display_label());
+            }
+        }
+        let mut proxy_overloads: Vec<ProxyOverloadRow> = ep_accounts
+            .into_iter()
+            .filter(|(_, list)| list.len() >= 4)
+            .map(|(endpoint, mut labels)| {
+                let base_ep = endpoint.strip_suffix(" (全局)").unwrap_or(&endpoint);
+                let pool_status = pool_status_map
+                    .get(base_ep)
+                    .cloned()
+                    .unwrap_or_else(|| "untracked".to_string());
+                let bound_accounts = labels.len();
+                labels.truncate(8);
+                ProxyOverloadRow {
+                    endpoint,
+                    bound_accounts,
+                    account_labels: labels,
+                    pool_status,
+                }
+            })
+            .collect();
+        proxy_overloads.sort_by(|a, b| b.bound_accounts.cmp(&a.bound_accounts));
+
         Ok(DashboardAnalytics {
             daily_stats,
             account_stats,
@@ -1900,6 +2145,10 @@ impl Storage {
             today_direct_by_account: today_direct,
             today_quotas,
             dead_groups,
+            source_roi,
+            operator_workload,
+            failure_reasons,
+            proxy_overloads,
         })
     }
 }
@@ -1914,6 +2163,61 @@ pub struct DashboardAnalytics {
     pub today_direct_by_account: HashMap<String, usize>,
     pub today_quotas: Vec<AccountDailyQuotaSummary>,
     pub dead_groups: Vec<DeadGroupDiagnostic>,
+    pub source_roi: Vec<SourceRoiRow>,
+    pub operator_workload: Vec<OperatorWorkloadRow>,
+    pub failure_reasons: Vec<FailureReasonRow>,
+    pub proxy_overloads: Vec<ProxyOverloadRow>,
+}
+
+/// 将失败日志的状态与备注归类为可指导运营决策的根因桶。
+pub fn classify_failure_reason(state: &str, note: &str) -> &'static str {
+    let combined = format!("{} {}", state, note).to_ascii_lowercase();
+    if combined.contains("peer_flood")
+        || combined.contains("双向")
+        || combined.contains("永久受限")
+        || combined.contains("spam")
+    {
+        "双向受限 / PEER_FLOOD"
+    } else if combined.contains("flood")
+        || combined.contains("限流")
+        || combined.contains("slowmode")
+        || combined.contains("慢速")
+    {
+        "限流 / 慢速等待"
+    } else if combined.contains("privacy")
+        || combined.contains("隐私")
+        || combined.contains("user_is_blocked")
+        || combined.contains("拉黑")
+    {
+        "对方隐私拒收 / 拉黑"
+    } else if combined.contains("write_forbidden")
+        || combined.contains("banned")
+        || combined.contains("禁言")
+        || combined.contains("无发言权限")
+        || combined.contains("channel_private")
+        || combined.contains("chat_admin_required")
+    {
+        "群禁言 / 无权限"
+    } else if combined.contains("登录失效")
+        || combined.contains("auth_key")
+        || combined.contains("session_revoked")
+        || combined.contains("user_deactivated")
+        || combined.contains("封号")
+        || combined.contains("掉线")
+    {
+        "账号失效 / 掉线"
+    } else if combined.contains("proxy")
+        || combined.contains("代理")
+        || combined.contains("timeout")
+        || combined.contains("超时")
+        || combined.contains("connect")
+        || combined.contains("连接")
+        || combined.contains("socks")
+    {
+        "代理 / 网络超时"
+    } else {
+        "其他失败"
+    }
 }
 
 /// 剥离群发任务明细中的轮次前缀（例如 `"第1轮 · 某群组"` → `"某群组"`），确保跨轮次死群归并与预设名精确匹配。

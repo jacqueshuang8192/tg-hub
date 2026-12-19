@@ -77,10 +77,19 @@ const draft = ref<AppSettings>({
   translate_api_key: '',
   translate_model: 'gpt-4o-mini',
   translate_default_target: 'zh-CN',
+  global_daily_direct_limit: 0,
+  global_daily_broadcast_limit: 0,
+  global_daily_join_limit: 0,
+  new_account_protect_days: 0,
+  new_account_quota_percent: 40,
+  daily_digest_enabled: false,
+  daily_digest_time: '21:30',
 })
 const exclText = ref('')
 const saving = ref(false)
 const testingNotify = ref(false)
+const sendingDigest = ref(false)
+const digestPreview = ref('')
 const testingTranslate = ref(false)
 const translateTestOutput = ref('')
 const storageStats = ref<StorageUsageStats | null>(null)
@@ -257,6 +266,24 @@ async function sendTestNotify() {
   }
 }
 
+async function sendDailyDigestNow() {
+  sendingDigest.value = true
+  digestPreview.value = ''
+  try {
+    const res = await api.sendDailyDigest({
+      notify_webhook_url: draft.value.notify_webhook_url,
+      notify_tg_bot_token: draft.value.notify_tg_bot_token,
+      notify_tg_chat_id: draft.value.notify_tg_chat_id,
+    })
+    digestPreview.value = `${res.title}\n${res.preview}`
+    toast(res.message || '每日运营战报已推送', 'success')
+  } catch (e: any) {
+    toast(e.message || '推送运营战报失败', 'error')
+  } finally {
+    sendingDigest.value = false
+  }
+}
+
 async function runTranslateTest() {
   testingTranslate.value = true
   translateTestOutput.value = ''
@@ -287,21 +314,54 @@ onMounted(() => {
 
 // RBAC 团队子账号管理状态（仅 admin 可见与操作）
 const isAdmin = computed(() => store.role === 'admin')
+const allKnownAccountTags = computed(() => {
+  const set = new Set<string>()
+  for (const a of store.accounts) {
+    for (const t of a.tags || []) {
+      const clean = t.trim()
+      if (clean) set.add(clean)
+    }
+  }
+  return Array.from(set).sort()
+})
 const newUserForm = ref<{
   username: string
   password: string
   role: UserRole
   remark: string
+  allowedTagsText: string
 }>({
   username: '',
   password: '',
   role: 'operator',
   remark: '',
+  allowedTagsText: '',
 })
 const creatingUser = ref(false)
 const updatingUserId = ref<string | null>(null)
 const resetPassTargetId = ref<string | null>(null)
 const resetPassValue = ref('')
+const editScopeTargetId = ref<string | null>(null)
+const editScopeTagsText = ref('')
+
+function parseTagsCsv(raw: string): string[] {
+  return Array.from(
+    new Set(
+      raw
+        .split(/[,，;；\n]+/)
+        .map((s) => s.trim().replace(/^#/, ''))
+        .filter(Boolean),
+    ),
+  )
+}
+
+function appendTagToInput(current: string, tag: string): string {
+  const list = parseTagsCsv(current)
+  const idx = list.findIndex((x) => x.toLowerCase() === tag.toLowerCase())
+  if (idx >= 0) list.splice(idx, 1)
+  else list.push(tag)
+  return list.join(', ')
+}
 
 async function submitCreateUser() {
   const uname = newUserForm.value.username.trim()
@@ -309,19 +369,43 @@ async function submitCreateUser() {
   if (newUserForm.value.password.trim().length < 6) return toast('子账号密码至少 6 位', 'error')
   creatingUser.value = true
   try {
+    const allowed_tags =
+      newUserForm.value.role === 'admin' ? [] : parseTagsCsv(newUserForm.value.allowedTagsText)
     await api.createUser({
       username: uname,
       password: newUserForm.value.password.trim(),
       role: newUserForm.value.role,
       remark: newUserForm.value.remark.trim(),
+      allowed_tags,
     })
     toast(`已创建子账号 ${uname}（${roleLabel(newUserForm.value.role)}）`, 'success')
-    newUserForm.value = { username: '', password: '', role: 'operator', remark: '' }
+    newUserForm.value = { username: '', password: '', role: 'operator', remark: '', allowedTagsText: '' }
     await refreshPanelUsers()
   } catch (e: any) {
     toast(e.message || '创建子账号失败', 'error')
   } finally {
     creatingUser.value = false
+  }
+}
+
+async function submitEditSubUserScope(u: PanelUser) {
+  updatingUserId.value = u.id
+  try {
+    const allowed_tags = u.role === 'admin' ? [] : parseTagsCsv(editScopeTagsText.value)
+    await api.updateUser(u.id, { allowed_tags })
+    toast(
+      allowed_tags.length > 0
+        ? `已将 ${u.username} 权限隔离至标签 [${allowed_tags.join(' / ')}]`
+        : `已解除 ${u.username} 的账号分组限制（可访问全部账号）`,
+      'success',
+    )
+    editScopeTargetId.value = null
+    editScopeTagsText.value = ''
+    await refreshPanelUsers()
+  } catch (e: any) {
+    toast(e.message || '更新账号范围失败', 'error')
+  } finally {
+    updatingUserId.value = null
   }
 }
 
@@ -787,6 +871,80 @@ async function submitPasswordChange() {
         </div>
       </div>
 
+      <!-- 账号级全局安全日配额护栏 & 新号孵化保护 -->
+      <div class="border-t border-[var(--line-subtle)] pt-5">
+        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <ShieldCheck class="h-4 w-4 text-[var(--accent)]" />
+            <div>
+              <h4 class="text-[13.5px] font-semibold text-slate-800">账号级全局安全日配额护栏与新号保护</h4>
+              <p class="text-[11px] text-slate-500">
+                跨任务统一生效（`0` = 不限）；建任务未填上限或超限时自动取较严格值，防多任务并发超发封号。
+              </p>
+            </div>
+          </div>
+        </div>
+        <div class="surface-muted grid grid-cols-2 gap-3 p-4 md:grid-cols-3">
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-600">全局单号日私信上限</label>
+            <input
+              v-model.number="draft.global_daily_direct_limit"
+              type="number"
+              min="0"
+              max="100000"
+              class="input tabular-nums !bg-[var(--surface)]"
+              placeholder="0=不限，建议 30"
+            />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-600">全局单号日群发上限</label>
+            <input
+              v-model.number="draft.global_daily_broadcast_limit"
+              type="number"
+              min="0"
+              max="100000"
+              class="input tabular-nums !bg-[var(--surface)]"
+              placeholder="0=不限，建议 120"
+            />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-600">全局单号日加群上限</label>
+            <input
+              v-model.number="draft.global_daily_join_limit"
+              type="number"
+              min="0"
+              max="10000"
+              class="input tabular-nums !bg-[var(--surface)]"
+              placeholder="0=不限，建议 10"
+            />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-600">新号孵化保护期（天）</label>
+            <input
+              v-model.number="draft.new_account_protect_days"
+              type="number"
+              min="0"
+              max="365"
+              class="input tabular-nums !bg-[var(--surface)]"
+              placeholder="0=关闭，建议 7"
+            />
+          </div>
+          <div class="col-span-2 md:col-span-2">
+            <label class="mb-1 block text-xs font-medium text-slate-600">
+              新号配额折算比例（%）
+              <span class="font-normal text-slate-400">· 导入未满保护期或带 `#新号` 标签的账号自动按此比例限额</span>
+            </label>
+            <input
+              v-model.number="draft.new_account_quota_percent"
+              type="number"
+              min="10"
+              max="100"
+              class="input tabular-nums !bg-[var(--surface)]"
+            />
+          </div>
+        </div>
+      </div>
+
       <div class="border-t border-[var(--line-subtle)] pt-5">
         <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2">
@@ -841,11 +999,42 @@ async function submitPasswordChange() {
                 <span>{{ ev.label }}</span>
               </label>
             </div>
-            <button type="button" class="btn btn-xs" :disabled="testingNotify" @click="sendTestNotify">
-              <Send class="h-3 w-3" />
-              {{ testingNotify ? '推送中…' : '发送测试通知' }}
-            </button>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button type="button" class="btn btn-xs" :disabled="testingNotify" @click="sendTestNotify">
+                <Send class="h-3 w-3" />
+                {{ testingNotify ? '推送中…' : '发送测试通知' }}
+              </button>
+              <button
+                type="button"
+                class="btn btn-xs !border-[var(--accent-ring)] !text-[var(--accent)]"
+                :disabled="sendingDigest"
+                @click="sendDailyDigestNow"
+              >
+                <Activity class="h-3 w-3" />
+                {{ sendingDigest ? '生成中…' : '立即试发今日战报' }}
+              </button>
+            </div>
           </div>
+
+          <!-- 每日定时运营战报 -->
+          <div class="mt-2 flex flex-wrap items-center justify-between gap-2.5 border-t border-[var(--line-subtle)] pt-3 text-xs">
+            <label class="flex cursor-pointer items-center gap-2 font-medium text-[var(--ink)]">
+              <input type="checkbox" v-model="draft.daily_digest_enabled" />
+              <span>开启每日定时运营战报（汇总群发/私信成效、CRM 漏斗、异常号与代理风控）</span>
+            </label>
+            <div class="flex items-center gap-1.5">
+              <span class="text-[var(--muted)]">每日推送时间</span>
+              <input
+                v-model="draft.daily_digest_time"
+                type="time"
+                class="input !h-7 !w-28 !bg-[var(--surface)] !py-0 !text-xs mono"
+              />
+            </div>
+          </div>
+          <pre
+            v-if="digestPreview"
+            class="mt-2 max-h-48 overflow-auto whitespace-pre-wrap rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface)] p-3 text-[11px] leading-relaxed text-[var(--ink-secondary)] mono"
+          >{{ digestPreview }}</pre>
         </div>
       </div>
 
@@ -1057,6 +1246,30 @@ async function submitPasswordChange() {
             class="input !bg-[var(--surface)] text-xs"
             placeholder="备注（如：白班客服 / 推广组）"
           />
+          <div v-if="newUserForm.role !== 'admin'" class="sm:col-span-2 space-y-1.5">
+            <input
+              v-model="newUserForm.allowedTagsText"
+              class="input !bg-[var(--surface)] text-xs"
+              placeholder="可访问账号分组标签（逗号分隔，留空 = 全部账号，如：欧美线, VIP）"
+            />
+            <div v-if="allKnownAccountTags.length > 0" class="flex flex-wrap items-center gap-1">
+              <span class="text-[10.5px] text-[var(--muted)]">快捷点选标签：</span>
+              <button
+                v-for="tg in allKnownAccountTags"
+                :key="tg"
+                type="button"
+                class="rounded-full border px-2 py-0.5 text-[10.5px] transition"
+                :class="
+                  parseTagsCsv(newUserForm.allowedTagsText).some((x) => x.toLowerCase() === tg.toLowerCase())
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
+                    : 'border-[var(--line-subtle)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'
+                "
+                @click="newUserForm.allowedTagsText = appendTagToInput(newUserForm.allowedTagsText, tg)"
+              >
+                #{{ tg }}
+              </button>
+            </div>
+          </div>
           <div class="sm:col-span-2 flex justify-end">
             <button type="submit" class="btn btn-primary btn-xs" :disabled="creatingUser">
               <UserPlus class="h-3.5 w-3.5" />
@@ -1088,6 +1301,21 @@ async function submitPasswordChange() {
                     · {{ u.remark }}
                   </span>
                 </div>
+                <div v-if="u.role !== 'admin'" class="mt-1 flex flex-wrap items-center gap-1">
+                  <span
+                    v-if="!u.allowed_tags || u.allowed_tags.length === 0"
+                    class="rounded bg-[var(--surface)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]"
+                  >
+                    账号范围：全部分组
+                  </span>
+                  <span
+                    v-for="tg in u.allowed_tags || []"
+                    :key="tg"
+                    class="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]"
+                  >
+                    限 #{{ tg }}
+                  </span>
+                </div>
               </div>
               <div class="flex flex-wrap items-center gap-1.5">
                 <AppSelect
@@ -1103,6 +1331,23 @@ async function submitPasswordChange() {
                   :disabled="updatingUserId === u.id"
                   @update:model-value="changeSubUserRole(u, $event)"
                 />
+                <button
+                  v-if="u.role !== 'admin'"
+                  type="button"
+                  class="btn btn-xs"
+                  @click="
+                    () => {
+                      if (editScopeTargetId === u.id) {
+                        editScopeTargetId = null
+                      } else {
+                        editScopeTargetId = u.id
+                        editScopeTagsText = (u.allowed_tags || []).join(', ')
+                      }
+                    }
+                  "
+                >
+                  分组范围
+                </button>
                 <button
                   type="button"
                   class="btn btn-xs"
@@ -1125,6 +1370,39 @@ async function submitPasswordChange() {
                 </button>
                 <button type="button" class="btn btn-danger btn-xs" @click="removeSubUser(u)">
                   <Trash2 class="h-3 w-3" />
+                </button>
+              </div>
+            </div>
+            <div v-if="editScopeTargetId === u.id" class="mt-2 space-y-1.5 rounded-[7px] border border-[var(--line-subtle)] bg-[var(--surface)] p-2">
+              <div class="flex items-center gap-1.5">
+                <input
+                  v-model="editScopeTagsText"
+                  class="input !h-7 flex-1 !bg-[var(--field-bg)] text-xs"
+                  placeholder="逗号分隔允许访问的标签（留空 = 不限制全量可见）"
+                />
+                <button
+                  type="button"
+                  class="btn btn-primary btn-xs shrink-0"
+                  :disabled="updatingUserId === u.id"
+                  @click="submitEditSubUserScope(u)"
+                >
+                  保存范围
+                </button>
+              </div>
+              <div v-if="allKnownAccountTags.length > 0" class="flex flex-wrap gap-1">
+                <button
+                  v-for="tg in allKnownAccountTags"
+                  :key="tg"
+                  type="button"
+                  class="rounded-full border px-2 py-0.5 text-[10px] transition"
+                  :class="
+                    parseTagsCsv(editScopeTagsText).some((x) => x.toLowerCase() === tg.toLowerCase())
+                      ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
+                      : 'border-[var(--line-subtle)] text-[var(--muted)] hover:text-[var(--ink)]'
+                  "
+                  @click="editScopeTagsText = appendTagToInput(editScopeTagsText, tg)"
+                >
+                  #{{ tg }}
                 </button>
               </div>
             </div>

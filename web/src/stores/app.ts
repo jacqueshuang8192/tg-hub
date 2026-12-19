@@ -73,6 +73,7 @@ export const store = reactive({
   authenticated: false,
   username: '' as string,
   role: 'admin' as UserRole,
+  allowedTags: [] as string[],
   isDefaultPassword: false,
   defaultPasswordBannerDismissed: false,
   sseConnected: false,
@@ -98,6 +99,8 @@ export const store = reactive({
   historyOpenInbox: false as boolean,
   /** 由「线索采集」页一键带入「指定名单私发」的草稿目标列表 */
   directListDraftTargets: '' as string,
+  /** 若由「线索 CRM → 沉默待追单」一键带入，则自动在名单私发页开启受控二次追单模式 */
+  directListDraftFollowup: false as boolean,
   confirmDialog: null as ConfirmOptions | null,
 })
 
@@ -112,6 +115,7 @@ export function clearSessionState() {
   store.authenticated = false
   store.username = ''
   store.role = 'admin'
+  store.allowedTags = []
   store.isDefaultPassword = false
   store.accounts = []
   store.tasks = []
@@ -128,6 +132,7 @@ export function clearSessionState() {
   store.historyAccountId = ''
   store.historyOpenInbox = false
   store.directListDraftTargets = ''
+  store.directListDraftFollowup = false
   if (confirmResolver) {
     confirmResolver(false)
     confirmResolver = null

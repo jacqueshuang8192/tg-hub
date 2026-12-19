@@ -21,8 +21,8 @@ pub use proxies::{
     test_proxies,
 };
 pub use settings_db::{
-    get_settings, migrate_from_sqlite_handler, save_settings, test_mysql_handler,
-    test_notification, test_proxy_handler, test_translate_handler,
+    get_settings, migrate_from_sqlite_handler, save_settings, send_daily_digest_handler,
+    test_mysql_handler, test_notification, test_proxy_handler, test_translate_handler,
 };
 pub use templates_schedules::{
     clean_dead_groups_from_presets, delete_preset, delete_schedule, delete_template,
@@ -59,9 +59,14 @@ pub async fn dashboard_handler(
     let storage = state.storage.clone();
     let cfg = state.config.clone();
     let is_support = principal.role == "support";
+    let principal_for_dash = principal.clone();
 
     let payload = tokio::task::spawn_blocking(move || -> AppResult<serde_json::Value> {
-        let accounts = storage.list_accounts()?;
+        let accounts: Vec<crate::models::AccountRecord> = storage
+            .list_accounts()?
+            .into_iter()
+            .filter(|a| principal_for_dash.allows_account(a))
+            .collect();
         let tasks = if is_support {
             storage.list_tasks(Some(&[TaskKind::AutoReply]))?
         } else {
@@ -137,6 +142,10 @@ pub async fn dashboard_handler(
             "today_direct_by_account": analytics.today_direct_by_account,
             "today_quotas": analytics.today_quotas,
             "dead_groups": analytics.dead_groups,
+            "source_roi": if is_support { Vec::new() } else { analytics.source_roi },
+            "operator_workload": analytics.operator_workload,
+            "failure_reasons": if is_support { Vec::new() } else { analytics.failure_reasons },
+            "proxy_overloads": if is_support { Vec::new() } else { analytics.proxy_overloads },
             "lead_funnel": lead_funnel,
             "proxy_pool_summary": proxy_pool_summary,
             "data_dir": if is_support { String::new() } else { cfg.data_dir.to_string_lossy().to_string() },

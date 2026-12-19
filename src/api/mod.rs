@@ -97,6 +97,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/proxies/replace-failed", post(system::replace_failed_proxies))
         .route("/proxies/{id}", delete(system::delete_proxy))
         .route("/notifications/test", post(system::test_notification))
+        .route("/notifications/daily-digest", post(system::send_daily_digest_handler))
         .route("/settings/translate-test", post(system::test_translate_handler))
         .route("/system/storage", get(system::get_storage_stats))
         .route("/system/storage/clean", post(system::clean_storage))
@@ -183,6 +184,8 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(history::delete_inbox_note),
         )
         .route("/inbox/quick-lead", post(history::quick_save_inbox_lead))
+        .route("/inbox/lead/{user_id}", get(history::get_inbox_lead))
+        .route("/inbox/agents", get(history::list_inbox_agents))
         .route("/inbox/quick-blacklist", post(history::quick_blacklist_inbox_user))
         .route("/inbox/translate", post(history::translate_inbox_text))
         .route("/inbox/ai-draft", post(history::ai_draft_inbox_reply))
@@ -525,6 +528,12 @@ async fn sse_handler(
                 msg = rx.recv() => {
                     match msg {
                         Ok(ev) => {
+                            // 账号标签分组隔离：过滤掉不属于当前子账号授权标签范围的账号实时推送事件
+                            if let SseEvent::AccountUpdated(ref acc) = ev {
+                                if !principal.allows_account(acc) {
+                                    continue;
+                                }
+                            }
                             if let Some(filtered) = filter_sse_event_for_role(ev, &principal.role, &mut allowed_task_ids) {
                                 if let Ok(payload) = serde_json::to_string(&filtered) {
                                     yield Ok::<Event, Infallible>(Event::default().data(payload));

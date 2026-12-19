@@ -8,6 +8,7 @@
  */
 import { computed, onMounted, ref } from 'vue'
 import {
+  Clock,
   Crosshair,
   Database,
   Download,
@@ -15,6 +16,7 @@ import {
   FolderOpen,
   Pencil,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
   Sparkles,
@@ -79,6 +81,8 @@ const poolStatusFilter = ref<'all' | LeadCrmStatus>('all')
 const poolTagFilter = ref('')
 const poolSearch = ref('')
 const poolExcludeDedup = ref(false)
+const poolSilentHours = ref<number>(0)
+const poolMaxFollowups = ref<number>(-1)
 const selectedPoolIds = ref<Set<number>>(new Set())
 const batchStatus = ref<'' | LeadCrmStatus>('')
 const batchTag = ref('')
@@ -247,6 +251,42 @@ async function manualSaveToPool() {
   }
 }
 
+const SILENT_HOURS_OPTIONS = [
+  { value: 0, label: '全部触达状态' },
+  { value: 24, label: '沉默 > 24h 未回复' },
+  { value: 48, label: '沉默 > 48h 未回复' },
+  { value: 72, label: '沉默 > 72h 未回复' },
+  { value: 168, label: '沉默 > 7 天未回复' },
+]
+
+const MAX_FOLLOWUP_OPTIONS = [
+  { value: -1, label: '不限追单次数' },
+  { value: 0, label: '仅未追单（0次）' },
+  { value: 1, label: '已追单 ≤ 1 次' },
+  { value: 2, label: '已追单 ≤ 2 次' },
+]
+
+function onSilentHoursChange(hours: number) {
+  const wasSilent = poolSilentHours.value > 0
+  poolSilentHours.value = hours
+  if (hours > 0) {
+    poolStatusFilter.value = 'contacted'
+    poolExcludeDedup.value = false
+  } else if (wasSilent) {
+    poolStatusFilter.value = 'all'
+    poolMaxFollowups.value = -1
+  }
+  loadLeadPool(false)
+}
+
+function selectFunnelStatus(status: 'all' | LeadCrmStatus) {
+  poolStatusFilter.value = status
+  if (status !== 'contacted') {
+    poolSilentHours.value = 0
+  }
+  loadLeadPool(false)
+}
+
 async function loadLeadPool(silent = false) {
   poolLoading.value = true
   try {
@@ -255,6 +295,8 @@ async function loadLeadPool(silent = false) {
       status: poolStatusFilter.value,
       q: poolSearch.value.trim() || undefined,
       exclude_dedup: poolExcludeDedup.value,
+      silent_hours: poolSilentHours.value > 0 ? poolSilentHours.value : undefined,
+      max_followups: poolMaxFollowups.value >= 0 ? poolMaxFollowups.value : undefined,
       limit: 500,
     })
     poolEntries.value = res.entries
@@ -406,13 +448,22 @@ function exportPoolCsv() {
   window.open(url, '_blank', 'noopener,noreferrer')
 }
 
-function sendPoolToDirectList() {
-  const src = selectedPoolEntries.value.length > 0 ? selectedPoolEntries.value : poolEntries.value
-  if (src.length === 0) return toast('当前没有可带入的线索', 'info')
+function sendPoolToDirectList(followup = false) {
+  const rawSrc = selectedPoolEntries.value.length > 0 ? selectedPoolEntries.value : poolEntries.value
+  if (rawSrc.length === 0) return toast('当前没有可带入的线索', 'info')
+  const src = followup
+    ? rawSrc.filter((l) => l.status !== 'replied' && l.status !== 'converted' && l.status !== 'ignored')
+    : rawSrc
+  if (src.length === 0) {
+    return toast('所选线索均已回复、已转化或已标记无效，无需二次追单', 'info')
+  }
   const lines = src.map((l) => (l.username ? `@${l.username}` : String(l.user_id)))
   store.directListDraftTargets = lines.join('\n')
+  store.directListDraftFollowup = followup
   toast(
-    `已带入 ${lines.length} 条${selectedPoolEntries.value.length > 0 ? '已勾选' : '当前筛选'}线索到「指定名单私发」`,
+    followup
+      ? `已带入 ${lines.length} 条沉默线索至「指定名单私发」（已自动开启受控二次追单模式）`
+      : `已带入 ${lines.length} 条${selectedPoolEntries.value.length > 0 ? '已勾选' : '当前筛选'}线索到「指定名单私发」`,
     'success',
   )
   emit('navigate', 'direct_list')
@@ -466,6 +517,7 @@ function sendToDirectList() {
   if (filteredLeads.value.length === 0) return toast('当前没有可带入的线索', 'info')
   const lines = filteredLeads.value.map((l) => (l.username ? `@${l.username}` : String(l.user_id)))
   store.directListDraftTargets = lines.join('\n')
+  store.directListDraftFollowup = false
   toast(`已带入 ${lines.length} 条目标到「指定名单私发」`, 'success')
   emit('navigate', 'direct_list')
 }
@@ -734,13 +786,8 @@ function activityBadgeClass(label?: string): string {
         <button
           type="button"
           class="card cursor-pointer p-3.5 text-left transition hover:border-[var(--accent)]"
-          :class="poolStatusFilter === 'all' ? 'ring-1 ring-[var(--accent)]' : ''"
-          @click="
-            () => {
-              poolStatusFilter = 'all'
-              loadLeadPool(false)
-            }
-          "
+          :class="poolStatusFilter === 'all' && poolSilentHours === 0 ? 'ring-1 ring-[var(--accent)]' : ''"
+          @click="selectFunnelStatus('all')"
         >
           <div class="text-[11.5px] text-[var(--muted)]">线索池总量</div>
           <div class="mt-1 tabular-nums text-xl font-bold text-[var(--ink)]">{{ funnel.total }}</div>
@@ -749,12 +796,7 @@ function activityBadgeClass(label?: string): string {
           type="button"
           class="card cursor-pointer p-3.5 text-left transition hover:border-[var(--accent)]"
           :class="poolStatusFilter === 'new' ? 'ring-1 ring-[var(--accent)]' : ''"
-          @click="
-            () => {
-              poolStatusFilter = 'new'
-              loadLeadPool(false)
-            }
-          "
+          @click="selectFunnelStatus('new')"
         >
           <div class="text-[11.5px] text-[var(--muted)]">未触达 (New)</div>
           <div class="mt-1 tabular-nums text-xl font-bold text-slate-700 dark:text-slate-200">{{ funnel.new_count }}</div>
@@ -763,12 +805,7 @@ function activityBadgeClass(label?: string): string {
           type="button"
           class="card cursor-pointer p-3.5 text-left transition hover:border-[var(--accent)]"
           :class="poolStatusFilter === 'contacted' ? 'ring-1 ring-[var(--accent)]' : ''"
-          @click="
-            () => {
-              poolStatusFilter = 'contacted'
-              loadLeadPool(false)
-            }
-          "
+          @click="selectFunnelStatus('contacted')"
         >
           <div class="text-[11.5px] text-[var(--muted)]">已私信 (Contacted)</div>
           <div class="mt-1 tabular-nums text-xl font-bold text-[var(--accent)]">{{ funnel.contacted }}</div>
@@ -777,12 +814,7 @@ function activityBadgeClass(label?: string): string {
           type="button"
           class="card cursor-pointer p-3.5 text-left transition hover:border-[var(--accent)]"
           :class="poolStatusFilter === 'replied' ? 'ring-1 ring-[var(--accent)]' : ''"
-          @click="
-            () => {
-              poolStatusFilter = 'replied'
-              loadLeadPool(false)
-            }
-          "
+          @click="selectFunnelStatus('replied')"
         >
           <div class="flex items-center justify-between text-[11.5px] text-[var(--muted)]">
             <span>已回复</span>
@@ -796,12 +828,7 @@ function activityBadgeClass(label?: string): string {
           type="button"
           class="card cursor-pointer p-3.5 text-left transition hover:border-[var(--accent)]"
           :class="poolStatusFilter === 'converted' ? 'ring-1 ring-[var(--accent)]' : ''"
-          @click="
-            () => {
-              poolStatusFilter = 'converted'
-              loadLeadPool(false)
-            }
-          "
+          @click="selectFunnelStatus('converted')"
         >
           <div class="flex items-center justify-between text-[11.5px] text-[var(--muted)]">
             <span>已转化</span>
@@ -815,12 +842,7 @@ function activityBadgeClass(label?: string): string {
           type="button"
           class="card cursor-pointer p-3.5 text-left transition hover:border-[var(--accent)]"
           :class="poolStatusFilter === 'ignored' ? 'ring-1 ring-[var(--accent)]' : ''"
-          @click="
-            () => {
-              poolStatusFilter = 'ignored'
-              loadLeadPool(false)
-            }
-          "
+          @click="selectFunnelStatus('ignored')"
         >
           <div class="text-[11.5px] text-[var(--muted)]">无效 / 拉黑</div>
           <div class="mt-1 tabular-nums text-xl font-bold text-rose-600 dark:text-rose-400">{{ funnel.ignored }}</div>
@@ -846,8 +868,25 @@ function activityBadgeClass(label?: string): string {
                   @keyup.enter="loadLeadPool(false)"
                 />
               </div>
+              <AppSelect
+                :model-value="poolSilentHours"
+                :options="SILENT_HOURS_OPTIONS"
+                size="xs"
+                fit
+                :menu-min-width="168"
+                @update:model-value="onSilentHoursChange($event)"
+              />
+              <AppSelect
+                v-if="poolSilentHours > 0 || poolStatusFilter === 'contacted'"
+                v-model="poolMaxFollowups"
+                :options="MAX_FOLLOWUP_OPTIONS"
+                size="xs"
+                fit
+                :menu-min-width="148"
+                @update:model-value="loadLeadPool(false)"
+              />
               <label class="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--ink-secondary)]">
-                <input v-model="poolExcludeDedup" type="checkbox" @change="loadLeadPool(false)" />
+                <input v-model="poolExcludeDedup" type="checkbox" :disabled="poolSilentHours > 0" @change="loadLeadPool(false)" />
                 <span>跳过防重库已发</span>
               </label>
               <button class="btn btn-xs" :disabled="poolLoading" @click="loadLeadPool(false)">
@@ -868,7 +907,21 @@ function activityBadgeClass(label?: string): string {
                 <FileSpreadsheet class="h-3 w-3" />
                 导出 CSV
               </button>
-              <button class="btn btn-accent btn-xs" :disabled="poolEntries.length === 0" @click="sendPoolToDirectList">
+              <button
+                v-if="poolSilentHours > 0 || poolStatusFilter === 'contacted'"
+                class="btn btn-primary btn-xs"
+                :disabled="poolEntries.length === 0"
+                title="带入指定名单私发并自动开启「受控二次追单模式」（放行沉默未回复客户，严格拦截黑名单与已回复/已转化客户）"
+                @click="sendPoolToDirectList(true)"
+              >
+                <RotateCcw class="h-3 w-3" />
+                {{
+                  selectedPoolIds.size > 0
+                    ? `一键二次追单 (${selectedPoolIds.size})`
+                    : `一键二次追单 (${poolEntries.length})`
+                }}
+              </button>
+              <button class="btn btn-accent btn-xs" :disabled="poolEntries.length === 0" @click="sendPoolToDirectList(false)">
                 <Send class="h-3 w-3" />
                 {{
                   selectedPoolIds.size > 0
@@ -881,6 +934,24 @@ function activityBadgeClass(label?: string): string {
                 清空
               </button>
             </div>
+          </div>
+
+          <!-- 沉默线索筛选提示条 -->
+          <div
+            v-if="poolSilentHours > 0"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-amber-300/60 bg-amber-50/75 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200"
+          >
+            <span class="flex items-center gap-1.5">
+              <Clock class="h-3.5 w-3.5 shrink-0" />
+              当前筛选：已私信且超过 <strong>{{ poolSilentHours }} 小时</strong>仍未回复的沉默线索（已自动排除黑名单），点击「一键二次追单」即可定向唤醒。
+            </span>
+            <button
+              type="button"
+              class="text-xs font-medium underline hover:opacity-80"
+              @click="onSilentHoursChange(0)"
+            >
+              退出沉默筛选
+            </button>
           </div>
 
           <!-- 勾选批量操作栏 -->
@@ -953,13 +1024,21 @@ function activityBadgeClass(label?: string): string {
                   </div>
                 </td>
                 <td>
-                  <AppSelect
-                    :model-value="e.status"
-                    :options="CRM_STATUS_OPTIONS"
-                    size="xs"
-                    fit
-                    @update:model-value="updateLeadStatus(e, $event)"
-                  />
+                  <div class="flex flex-col items-start gap-1">
+                    <AppSelect
+                      :model-value="e.status"
+                      :options="CRM_STATUS_OPTIONS"
+                      size="xs"
+                      fit
+                      @update:model-value="updateLeadStatus(e, $event)"
+                    />
+                    <span
+                      v-if="(e.follow_up_count ?? 0) > 0"
+                      class="badge badge-amber !px-1.5 !py-0 !text-[10px] tabular-nums"
+                    >
+                      已追单 {{ e.follow_up_count }} 次
+                    </span>
+                  </div>
                 </td>
                 <td>
                   <div class="max-w-[160px] truncate text-xs text-[var(--ink-secondary)]">
@@ -978,7 +1057,12 @@ function activityBadgeClass(label?: string): string {
                     <span v-if="!e.tag && !e.note" class="text-xs text-[var(--muted)]">—</span>
                   </div>
                 </td>
-                <td class="tabular-nums text-xs text-[var(--muted)]">{{ e.updated_at }}</td>
+                <td class="tabular-nums text-xs text-[var(--muted)]">
+                  <div>{{ e.updated_at }}</div>
+                  <div v-if="e.last_contacted_at" class="mt-0.5 text-[10.5px] text-[var(--accent)]">
+                    触达 {{ e.last_contacted_at }}
+                  </div>
+                </td>
                 <td class="text-right">
                   <div class="inline-flex items-center gap-1">
                     <button class="btn btn-xs" title="编辑标签与跟进备注" @click="openNoteEditor(e)">

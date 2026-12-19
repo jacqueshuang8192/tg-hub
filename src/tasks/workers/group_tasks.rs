@@ -130,9 +130,17 @@ pub(super) async fn run_join_groups(
                 pending_targets.shuffle(&mut rand::rng());
             }
 
-            // 单号每日加群上限预检（避免已达上限的号无谓建连）
-            let mut quota_day = Local::now().format("%Y-%m-%d").to_string();
-            let mut joins_today = if cfg_arc.daily_limit_per_account > 0 {
+            // 综合任务级上限 + 全局安全日配额护栏 + 新号保护档位计算本号实际日加群上限
+            let now_dt = Local::now().naive_local();
+            let eff_join_limit = crate::models::effective_account_daily_limit(
+                cfg_arc.daily_limit_per_account,
+                settings.global_daily_join_limit,
+                acc,
+                &settings,
+                now_dt,
+            );
+            let mut quota_day = now_dt.format("%Y-%m-%d").to_string();
+            let mut joins_today = if eff_join_limit > 0 {
                 mgr.storage
                     .get_daily_quotas_for_day(&quota_day)
                     .ok()
@@ -141,12 +149,9 @@ pub(super) async fn run_join_groups(
             } else {
                 0
             };
-            if cfg_arc.daily_limit_per_account > 0
-                && joins_today >= cfg_arc.daily_limit_per_account
-            {
+            if eff_join_limit > 0 && joins_today >= eff_join_limit {
                 let cap_note = format!(
-                    "已达单号今日加群上限（{} 个），本次跳过",
-                    cfg_arc.daily_limit_per_account
+                    "已达单号今日加群上限（{eff_join_limit} 个），本次跳过"
                 );
                 for tgt in &pending_targets {
                     let seq = seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -186,7 +191,7 @@ pub(super) async fn run_join_groups(
                     break;
                 }
                 // 实时检查单号每日加群上限（跨午夜自动重新核对）
-                if cfg_arc.daily_limit_per_account > 0 {
+                if eff_join_limit > 0 {
                     let cur_day = Local::now().format("%Y-%m-%d").to_string();
                     if cur_day != quota_day {
                         quota_day = cur_day;
@@ -197,10 +202,9 @@ pub(super) async fn run_join_groups(
                             .and_then(|m| m.get(&aid).map(|q| q.group_joins))
                             .unwrap_or(0);
                     }
-                    if joins_today >= cfg_arc.daily_limit_per_account {
+                    if joins_today >= eff_join_limit {
                         let cap_note = format!(
-                            "已达单号今日加群上限（{} 个），剩余目标已跳过",
-                            cfg_arc.daily_limit_per_account
+                            "已达单号今日加群上限（{eff_join_limit} 个），剩余目标已跳过"
                         );
                         for rem_t in pending_targets.iter().skip(t_idx) {
                             let rseq = seq_counter.fetch_add(1, Ordering::Relaxed) + 1;

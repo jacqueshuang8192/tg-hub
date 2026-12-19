@@ -50,7 +50,7 @@ pub fn redact_account_for_role(mut acc: AccountRecord, role: &str) -> AccountRec
     acc
 }
 
-/// 获取当前面板中全部已导入账号列表（按 RBAC 角色自动脱敏客服不可见的代理账密）。
+/// 获取当前面板中全部已导入账号列表（按 RBAC 角色与标签白名单过滤，并自动脱敏客服不可见的代理账密）。
 pub async fn list_accounts(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -59,6 +59,7 @@ pub async fn list_accounts(
         .storage
         .list_accounts()?
         .into_iter()
+        .filter(|a| principal.allows_account(a))
         .map(|a| redact_account_for_role(a, &principal.role))
         .collect();
     Ok(Json(list))
@@ -101,6 +102,7 @@ pub async fn delete_accounts(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<DeleteAccountsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    principal.ensure_account_ids_access(&state.storage, &req.ids)?;
     // 先记录待删文件路径，待数据库事务提交成功并逐出连接池后再删盘，避免 DB 失败导致协议文件提前丢失
     let mut files_to_remove: Vec<(String, String)> = Vec::new();
     if req.remove_files {
@@ -146,6 +148,7 @@ pub struct UpdateRemarkReq {
 
 pub async fn update_remark(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
     Json(req): Json<UpdateRemarkReq>,
 ) -> AppResult<Json<AccountRecord>> {
@@ -157,6 +160,7 @@ pub async fn update_remark(
         .storage
         .get_account(&id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     acc.remark = trimmed.to_string();
     acc.updated_at = now_str();
     state.storage.upsert_account(&acc)?;
@@ -166,6 +170,7 @@ pub async fn update_remark(
 
 pub async fn update_connection(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
     Json(conn): Json<AccountConnection>,
 ) -> AppResult<Json<AccountRecord>> {
@@ -182,6 +187,7 @@ pub async fn update_connection(
         .storage
         .get_account(&id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     acc.connection = conn;
     acc.updated_at = now_str();
     state.storage.upsert_account(&acc)?;
@@ -213,6 +219,7 @@ pub async fn batch_update_connection(
     if req.account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选需要修改连接的账号"));
     }
+    principal.ensure_account_ids_access(&state.storage, &req.account_ids)?;
 
     let mut updated_accounts = Vec::new();
     match req.mode.as_str() {
@@ -301,11 +308,13 @@ pub struct BatchRemarkReq {
 
 pub async fn batch_update_remark(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchRemarkReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     if req.account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选需要修改备注的账号"));
     }
+    principal.ensure_account_ids_access(&state.storage, &req.account_ids)?;
     let trimmed = req.remark.trim();
     if trimmed.chars().count() > 100 {
         return Err(AppError::bad_request("备注最多 100 字。"));
@@ -349,6 +358,7 @@ pub struct UpdateTagsReq {
 /// 更新单个账号的分组标签。
 pub async fn update_tags(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
     Json(req): Json<UpdateTagsReq>,
 ) -> AppResult<Json<AccountRecord>> {
@@ -356,6 +366,7 @@ pub async fn update_tags(
         .storage
         .get_account(&id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     acc.tags = normalize_tags(&req.tags);
     acc.updated_at = now_str();
     state.storage.upsert_account(&acc)?;
@@ -379,11 +390,13 @@ fn default_tag_mode() -> String {
 /// 批量为多个账号设置、追加或移除分组标签。
 pub async fn batch_update_tags(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchTagsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     if req.account_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个账号"));
     }
+    principal.ensure_account_ids_access(&state.storage, &req.account_ids)?;
     let incoming = normalize_tags(&req.tags);
     let mut updated = 0usize;
     for id in &req.account_ids {

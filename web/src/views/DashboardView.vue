@@ -7,6 +7,8 @@
  */
 import { computed, ref } from 'vue'
 import {
+  Activity,
+  AlertTriangle,
   ArrowUpRight,
   Bot,
   Crosshair,
@@ -20,6 +22,8 @@ import {
   ShieldAlert,
   Sparkles,
   Trash2,
+  TrendingUp,
+  UserCheck,
   UserPlus,
   Users,
 } from 'lucide-vue-next'
@@ -44,6 +48,10 @@ const deadGroups = computed(() => store.dashboard?.dead_groups || [])
 const leadFunnel = computed(() => store.dashboard?.lead_funnel || null)
 const proxyPoolSummary = computed(() => store.dashboard?.proxy_pool_summary || null)
 const todayQuotas = computed(() => store.dashboard?.today_quotas || [])
+const proxyOverloads = computed(() => store.dashboard?.proxy_overloads || [])
+const sourceRoi = computed(() => store.dashboard?.source_roi || [])
+const operatorWorkload = computed(() => store.dashboard?.operator_workload || [])
+const failureReasons = computed(() => store.dashboard?.failure_reasons || [])
 const todayQuotaTotals = computed(() => {
   let direct = 0
   let broadcast = 0
@@ -55,6 +63,28 @@ const todayQuotaTotals = computed(() => {
   }
   return { direct, broadcast, joins, total: direct + broadcast + joins }
 })
+
+function quotaMaxRatio(q: {
+  direct_sent: number
+  broadcast_sent: number
+  group_joins: number
+  direct_limit?: number
+  broadcast_limit?: number
+  join_limit?: number
+}): number {
+  const ratios: number[] = []
+  if (q.direct_limit && q.direct_limit > 0) ratios.push(q.direct_sent / q.direct_limit)
+  if (q.broadcast_limit && q.broadcast_limit > 0) ratios.push(q.broadcast_sent / q.broadcast_limit)
+  if (q.join_limit && q.join_limit > 0) ratios.push(q.group_joins / q.join_limit)
+  if (ratios.length === 0) return 0
+  return Math.min(100, Math.round(Math.max(...ratios) * 100))
+}
+
+function quotaBarColor(pct: number): string {
+  if (pct >= 100) return 'bg-rose-500'
+  if (pct >= 80) return 'bg-amber-500'
+  return 'bg-[var(--accent)]'
+}
 const currentDays = computed(() => store.dashboard?.days || store.dashboardDays || 7)
 
 const maxDailyTotal = computed(() =>
@@ -497,6 +527,42 @@ const isSupportRole = computed(() => store.role === 'support')
       </button>
     </section>
 
+    <!-- Band 2.75: 同 IP 代理高密度关联预警（当单代理绑定 >= 4 个账号时自动浮出） -->
+    <section
+      v-if="!isSupportRole && proxyOverloads.length > 0"
+      class="card border-rose-300/65 bg-rose-50/55 p-4 dark:border-rose-500/35 dark:bg-rose-500/10"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-2.5">
+        <div class="flex items-center gap-2">
+          <AlertTriangle class="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
+          <span class="text-[13.5px] font-bold text-rose-800 dark:text-rose-200">
+            同 IP 代理高密度关联预警（{{ proxyOverloads.length }} 个节点超载）
+          </span>
+          <span class="text-xs text-rose-700/85 dark:text-rose-200/80">
+            单个代理出口挂载 ≥ 4 个账号存在连坐封控风险，建议拆分独立代理节点
+          </span>
+        </div>
+        <button type="button" class="btn btn-xs" @click="emit('navigate', 'accounts')">
+          前往账号代理分流
+        </button>
+      </div>
+      <div class="mt-2.5 grid grid-cols-1 gap-2 md:grid-cols-2 lg:grid-cols-3">
+        <div
+          v-for="p in proxyOverloads.slice(0, 6)"
+          :key="p.endpoint"
+          class="rounded-[9px] border border-rose-200/80 bg-[var(--surface)] px-3 py-2 text-xs dark:border-rose-500/25"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <span class="mono truncate font-semibold text-[var(--ink)]" :title="p.endpoint">{{ p.endpoint }}</span>
+            <span class="badge badge-red shrink-0 tabular-nums">{{ p.bound_accounts }} 个账号</span>
+          </div>
+          <div class="mt-1 truncate text-[11px] text-[var(--muted)]" :title="p.account_labels.join(' / ')">
+            {{ p.account_labels.slice(0, 4).join(' · ') }}{{ p.account_labels.length > 4 ? ` 等 ${p.account_labels.length} 号` : '' }}
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- Band 3: 12-Col 工作流直达栈 + 实时任务动态 -->
     <section class="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
       <div class="card p-5 lg:col-span-7">
@@ -765,25 +831,51 @@ const isSupportRole = computed(() => store.role === 'support')
 
         <div v-if="todayQuotas.length > 0" class="mt-4 border-t border-[var(--line-subtle)] pt-3">
           <div class="mb-2 flex flex-wrap items-center justify-between gap-1 text-[11.5px]">
-            <span class="font-medium text-[var(--muted)]">今日三维配额消耗</span>
-            <span class="tabular-nums text-[var(--ink-secondary)]">
-              私信 <strong>{{ todayQuotaTotals.direct }}</strong> · 群发
-              <strong>{{ todayQuotaTotals.broadcast }}</strong> · 加群
-              <strong>{{ todayQuotaTotals.joins }}</strong>
-            </span>
+            <span class="font-medium text-[var(--muted)]">今日单号配额护栏</span>
+            <div class="flex items-center gap-2">
+              <span class="tabular-nums text-[var(--ink-secondary)]">
+                私信 <strong>{{ todayQuotaTotals.direct }}</strong> · 群发
+                <strong>{{ todayQuotaTotals.broadcast }}</strong> · 加群
+                <strong>{{ todayQuotaTotals.joins }}</strong>
+              </span>
+              <button
+                v-if="store.role === 'admin'"
+                type="button"
+                class="text-[11px] font-medium text-[var(--accent)] hover:underline"
+                @click="emit('navigate', 'settings')"
+              >
+                配额设置
+              </button>
+            </div>
           </div>
-          <div class="flex flex-wrap gap-1.5">
-            <span
-              v-for="q in todayQuotas.slice(0, 6)"
+          <div class="space-y-1.5">
+            <div
+              v-for="q in todayQuotas.slice(0, 5)"
               :key="q.account_id"
-              class="mono rounded-full border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-2.5 py-0.5 text-[11px] text-[var(--ink)]"
-              :title="`${q.label}：私信 ${q.direct_sent} / 群发 ${q.broadcast_sent} / 加群 ${q.group_joins}`"
+              class="rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-2.5 py-2 text-[11px]"
             >
-              {{ q.phone || q.label }}:
-              <template v-if="q.direct_sent"> 私<strong>{{ q.direct_sent }}</strong></template>
-              <template v-if="q.broadcast_sent"> 群<strong>{{ q.broadcast_sent }}</strong></template>
-              <template v-if="q.group_joins"> 加<strong>{{ q.group_joins }}</strong></template>
-            </span>
+              <div class="flex items-center justify-between gap-1.5">
+                <div class="flex min-w-0 items-center gap-1.5">
+                  <span class="mono truncate font-semibold text-[var(--ink)]">{{ q.phone || q.label }}</span>
+                  <span v-if="q.is_new_protected" class="badge badge-amber !px-1.5 !py-0 !text-[9.5px]">新号保护</span>
+                </div>
+                <span class="shrink-0 tabular-nums text-[var(--ink-secondary)]">
+                  私 <strong>{{ q.direct_sent }}</strong><template v-if="q.direct_limit">/{{ q.direct_limit }}</template>
+                  · 群 <strong>{{ q.broadcast_sent }}</strong><template v-if="q.broadcast_limit">/{{ q.broadcast_limit }}</template>
+                  · 加 <strong>{{ q.group_joins }}</strong><template v-if="q.join_limit">/{{ q.join_limit }}</template>
+                </span>
+              </div>
+              <div
+                v-if="(q.direct_limit || 0) > 0 || (q.broadcast_limit || 0) > 0 || (q.join_limit || 0) > 0"
+                class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface)]"
+              >
+                <div
+                  class="h-full rounded-full transition-all duration-300"
+                  :class="quotaBarColor(quotaMaxRatio(q))"
+                  :style="{ width: `${quotaMaxRatio(q)}%` }"
+                ></div>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -844,6 +936,131 @@ const isSupportRole = computed(() => store.role === 'support')
             </div>
             <div class="mt-1 truncate text-[11px] text-[var(--muted)]" :title="dg.last_error">
               {{ dg.last_error || '群发失败（可能禁言/被踢/失效）' }}
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Band 6: 深度运营复盘（来源群组转化 ROI + 失败根因分类 + 团队客服工作量） -->
+    <section class="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
+      <!-- 6 列：来源群组转化 ROI 排行 -->
+      <div v-if="!isSupportRole" class="card flex flex-col p-5 lg:col-span-6">
+        <div class="mb-3.5 flex items-center justify-between gap-2">
+          <div class="flex items-center gap-1.5">
+            <TrendingUp class="h-4 w-4 text-[var(--accent)]" />
+            <h3 class="text-[14.5px] font-bold tracking-[-0.02em] text-[var(--ink)]">来源群组转化 ROI 排行</h3>
+          </div>
+          <button type="button" class="btn btn-xs" @click="emit('navigate', 'leads')">进入 CRM</button>
+        </div>
+
+        <div
+          v-if="sourceRoi.length === 0"
+          class="flex flex-1 flex-col items-center justify-center rounded-[11px] border border-dashed border-[var(--line)] bg-[var(--surface-alt)] p-6 text-center text-xs text-[var(--muted)]"
+        >
+          <p class="font-semibold text-[var(--ink)]">暂无来源群组转化数据</p>
+          <p class="mt-1 text-[11.5px]">通过多群线索采集或关键词监听沉淀线索后，将自动核算各来源群的回复率与成交率</p>
+        </div>
+        <div v-else class="space-y-1.5">
+          <div
+            v-for="row in sourceRoi.slice(0, 6)"
+            :key="row.source_group"
+            class="rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3.5 py-2.5 text-xs"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <span class="truncate font-semibold text-[var(--ink)]" :title="row.source_group">
+                {{ row.source_group }}
+              </span>
+              <div class="flex shrink-0 items-center gap-2 tabular-nums">
+                <span class="text-[var(--muted)]">线索 {{ row.total }}</span>
+                <span class="text-amber-600 dark:text-amber-400">回复 {{ row.reply_rate_pct.toFixed(1) }}%</span>
+                <span class="badge badge-green">转化 {{ row.conversion_rate_pct.toFixed(1) }}%</span>
+              </div>
+            </div>
+            <div class="mt-2 flex items-center gap-2">
+              <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--surface)]">
+                <div
+                  class="h-full rounded-full bg-[var(--accent)] transition-all duration-300"
+                  :style="{ width: `${Math.min(100, Math.round(row.reply_rate_pct))}%` }"
+                ></div>
+              </div>
+              <span class="shrink-0 tabular-nums text-[10.5px] text-[var(--muted)]">
+                触达 {{ row.contacted }} · 成交 {{ row.converted }}
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 3 列：失败根因分类归因 -->
+      <div class="card flex flex-col p-5" :class="isSupportRole ? 'lg:col-span-6' : 'lg:col-span-3'">
+        <div class="mb-3.5 flex items-baseline justify-between gap-2">
+          <div class="flex items-center gap-1.5">
+            <Activity class="h-4 w-4 text-rose-600 dark:text-rose-400" />
+            <h3 class="text-[14.5px] font-bold tracking-[-0.02em] text-[var(--ink)]">失败根因归因</h3>
+          </div>
+          <span class="text-[11px] text-[var(--muted)]">近 {{ currentDays }} 天</span>
+        </div>
+
+        <div
+          v-if="failureReasons.length === 0"
+          class="flex flex-1 flex-col items-center justify-center rounded-[11px] border border-dashed border-[var(--line)] bg-[var(--surface-alt)] p-5 text-center text-xs text-[var(--muted)]"
+        >
+          <p class="font-semibold text-[var(--ink)]">近期零失败异常</p>
+          <p class="mt-1 text-[11px]">自动按限流 / 代理 / 权限 / 失效归类排查</p>
+        </div>
+        <div v-else class="space-y-2">
+          <div
+            v-for="row in failureReasons.slice(0, 6)"
+            :key="row.reason"
+            class="rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2 text-xs"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <span class="truncate font-semibold text-[var(--ink)]" :title="row.reason">{{ row.reason }}</span>
+              <span class="shrink-0 tabular-nums text-[11px] text-rose-600 dark:text-rose-400">
+                {{ row.count }} ({{ row.pct.toFixed(0) }}%)
+              </span>
+            </div>
+            <div class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface)]">
+              <div
+                class="h-full rounded-full bg-rose-500/80 transition-all duration-300"
+                :style="{ width: `${Math.min(100, Math.max(4, Math.round(row.pct)))}%` }"
+              ></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 3 列：团队客服工作量 -->
+      <div class="card flex flex-col p-5" :class="isSupportRole ? 'lg:col-span-6' : 'lg:col-span-3'">
+        <div class="mb-3.5 flex items-baseline justify-between gap-2">
+          <div class="flex items-center gap-1.5">
+            <UserCheck class="h-4 w-4 text-[var(--accent)]" />
+            <h3 class="text-[14.5px] font-bold tracking-[-0.02em] text-[var(--ink)]">团队工作量</h3>
+          </div>
+          <span class="text-[11px] text-[var(--muted)]">近 {{ currentDays }} 天</span>
+        </div>
+
+        <div
+          v-if="operatorWorkload.length === 0"
+          class="flex flex-1 flex-col items-center justify-center rounded-[11px] border border-dashed border-[var(--line)] bg-[var(--surface-alt)] p-5 text-center text-xs text-[var(--muted)]"
+        >
+          <p class="font-semibold text-[var(--ink)]">暂无客服协作记录</p>
+          <p class="mt-1 text-[11px]">收件箱认领跟进与人工回复将自动统计绩效</p>
+        </div>
+        <div v-else class="space-y-1.5">
+          <div
+            v-for="op in operatorWorkload.slice(0, 6)"
+            :key="op.operator"
+            class="rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2 text-xs"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <span class="truncate font-semibold text-[var(--ink)]">{{ op.operator }}</span>
+              <span class="badge badge-blue shrink-0 tabular-nums">跟进 {{ op.claimed_dialogs }}</span>
+            </div>
+            <div class="mt-1 flex items-center justify-between tabular-nums text-[11px] text-[var(--muted)]">
+              <span>客服回复 <strong class="text-[var(--ink)]">{{ op.replies }}</strong></span>
+              <span>总操作 <strong class="text-[var(--ink)]">{{ op.total_ops }}</strong></span>
             </div>
           </div>
         </div>

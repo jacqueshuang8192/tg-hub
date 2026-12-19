@@ -24,6 +24,7 @@ async function doLogin() {
     store.authenticated = true
     store.username = res.username
     store.role = res.role || 'admin'
+    store.allowedTags = Array.isArray(res.allowed_tags) ? res.allowed_tags : []
     store.isDefaultPassword = res.is_default_password
     loginPass.value = ''
     await refreshAll()

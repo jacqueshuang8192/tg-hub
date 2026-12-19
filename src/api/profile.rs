@@ -112,12 +112,14 @@ pub struct CheckUsernamesReq {
 
 pub async fn check_usernames(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<CheckUsernamesReq>,
 ) -> AppResult<Json<crate::models::TaskRecord>> {
     let account_ids = dedup_account_ids(&req.account_ids);
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选账号。"));
     }
+    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     let interval = req.interval.unwrap_or(2);
     if interval > 86_400 {
         return Err(AppError::bad_request("用户名检测间隔不能超过 86400 秒。"));
@@ -159,6 +161,7 @@ pub async fn apply_profile(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先导入并勾选账号。"));
     }
+    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     let has_name_pool = req.plan.first_names.iter().any(|s| !s.trim().is_empty());
     let has_about_pool = req.plan.abouts.iter().any(|s| !s.trim().is_empty());
     let has_avatar_pool = req.plan.avatar_paths.iter().any(|s| !s.trim().is_empty());

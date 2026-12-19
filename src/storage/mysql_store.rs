@@ -271,6 +271,7 @@ impl MysqlStore {
                 enabled TINYINT(1) NOT NULL DEFAULT 1,
                 remark VARCHAR(255) NOT NULL DEFAULT '',
                 token_version BIGINT NOT NULL DEFAULT 1,
+                allowed_tags_json VARCHAR(1024) NOT NULL DEFAULT '[]',
                 created_at VARCHAR(32) NOT NULL,
                 updated_at VARCHAR(32) NOT NULL,
                 UNIQUE KEY uk_panel_users_username (username)
@@ -314,6 +315,8 @@ impl MysqlStore {
                 tag VARCHAR(64) NOT NULL DEFAULT '',
                 status VARCHAR(32) NOT NULL DEFAULT 'new',
                 note VARCHAR(512) NOT NULL DEFAULT '',
+                follow_up_count INT NOT NULL DEFAULT 0,
+                last_contacted_at VARCHAR(32) NOT NULL DEFAULT '',
                 created_at VARCHAR(32) NOT NULL,
                 updated_at VARCHAR(32) NOT NULL,
                 KEY idx_lead_pool_tag (tag),
@@ -374,6 +377,9 @@ impl MysqlStore {
             "ALTER TABLE panel_users ADD COLUMN token_version BIGINT NOT NULL DEFAULT 1",
         );
         let _ = conn.query_drop(
+            "ALTER TABLE panel_users ADD COLUMN allowed_tags_json VARCHAR(1024) NOT NULL DEFAULT '[]'",
+        );
+        let _ = conn.query_drop(
             "ALTER TABLE auto_reply_rules ADD COLUMN parse_mode VARCHAR(32) NOT NULL DEFAULT 'plain'",
         );
         let _ = conn.query_drop(
@@ -387,6 +393,12 @@ impl MysqlStore {
         );
         let _ = conn.query_drop(
             "ALTER TABLE lead_pool ADD COLUMN note VARCHAR(512) NOT NULL DEFAULT ''",
+        );
+        let _ = conn.query_drop(
+            "ALTER TABLE lead_pool ADD COLUMN follow_up_count INT NOT NULL DEFAULT 0",
+        );
+        let _ = conn.query_drop(
+            "ALTER TABLE lead_pool ADD COLUMN last_contacted_at VARCHAR(32) NOT NULL DEFAULT ''",
         );
         let _ = conn.query_drop("ALTER TABLE lead_pool ADD KEY idx_lead_pool_status (status)");
         Ok(())
@@ -1302,6 +1314,15 @@ impl MysqlStore {
         Ok(found.is_some())
     }
 
+    pub fn dedup_is_blacklisted(&self, user_id: i64) -> AppResult<bool> {
+        let mut conn = self.conn()?;
+        let found: Option<i64> = conn.exec_first(
+            "SELECT 1 FROM dedup_recipients WHERE user_id=? AND status='blacklist'",
+            (user_id,),
+        )?;
+        Ok(found.is_some())
+    }
+
     pub fn dedup_reserve(&self, user_id: i64, sender_id: i64) -> AppResult<bool> {
         let mut conn = self.conn()?;
         conn.exec_drop(
@@ -1440,7 +1461,8 @@ impl MysqlStore {
     pub fn list_panel_users(&self) -> AppResult<Vec<PanelUser>> {
         let mut conn = self.conn()?;
         let rows: Vec<PanelUser> = conn.query_map(
-            "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at, COALESCE(token_version, 1)
+            "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at,
+                    COALESCE(token_version, 1), COALESCE(allowed_tags_json, '[]')
              FROM panel_users ORDER BY created_at ASC",
             map_panel_user_row,
         )?;
@@ -1450,7 +1472,8 @@ impl MysqlStore {
     pub fn get_panel_user(&self, id: &str) -> AppResult<Option<PanelUser>> {
         let mut conn = self.conn()?;
         let row: Option<Row> = conn.exec_first(
-            "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at, COALESCE(token_version, 1)
+            "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at,
+                    COALESCE(token_version, 1), COALESCE(allowed_tags_json, '[]')
              FROM panel_users WHERE id = ?",
             (id,),
         )?;
@@ -1460,7 +1483,8 @@ impl MysqlStore {
     pub fn get_panel_user_by_username(&self, username: &str) -> AppResult<Option<PanelUser>> {
         let mut conn = self.conn()?;
         let row: Option<Row> = conn.exec_first(
-            "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at, COALESCE(token_version, 1)
+            "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at,
+                    COALESCE(token_version, 1), COALESCE(allowed_tags_json, '[]')
              FROM panel_users WHERE LOWER(username) = LOWER(?)",
             (username.trim(),),
         )?;
@@ -1470,6 +1494,7 @@ impl MysqlStore {
     pub fn upsert_panel_user(&self, user: &PanelUser) -> AppResult<()> {
         let enabled = if user.enabled { 1i64 } else { 0i64 };
         let ver = user.token_version.max(1);
+        let tags_json = serde_json::to_string(&user.allowed_tags).unwrap_or_else(|_| "[]".into());
         let params: Vec<Value> = vec![
             user.id.clone().into(),
             user.username.clone().into(),
@@ -1478,6 +1503,7 @@ impl MysqlStore {
             enabled.into(),
             user.remark.clone().into(),
             ver.into(),
+            tags_json.clone().into(),
             user.created_at.clone().into(),
             user.updated_at.clone().into(),
             // ON DUPLICATE KEY UPDATE:
@@ -1487,14 +1513,15 @@ impl MysqlStore {
             enabled.into(),
             user.remark.clone().into(),
             ver.into(),
+            tags_json.into(),
             user.updated_at.clone().into(),
         ];
         let mut conn = self.conn()?;
         conn.exec_drop(
-            "INSERT INTO panel_users(id, username, password_hash, role, enabled, remark, token_version, created_at, updated_at)
-             VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO panel_users(id, username, password_hash, role, enabled, remark, token_version, allowed_tags_json, created_at, updated_at)
+             VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
-                username=?, password_hash=?, role=?, enabled=?, remark=?, token_version=?, updated_at=?",
+                username=?, password_hash=?, role=?, enabled=?, remark=?, token_version=?, allowed_tags_json=?, updated_at=?",
             params,
         )?;
         Ok(())
@@ -1668,8 +1695,8 @@ impl MysqlStore {
             let stmt = tx.prep(
                 "INSERT INTO lead_pool(
                     user_id, username, name, phone, source_group, source, last_seen_label,
-                    is_premium, tag, status, note, created_at, updated_at
-                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    is_premium, tag, status, note, follow_up_count, last_contacted_at, created_at, updated_at
+                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                  ON DUPLICATE KEY UPDATE
                     username = IF(VALUES(username) != '', VALUES(username), username),
                     name = IF(VALUES(name) != '', VALUES(name), name),
@@ -1681,6 +1708,8 @@ impl MysqlStore {
                     tag = IF(VALUES(tag) != '', VALUES(tag), tag),
                     status = IF(VALUES(status) != '' AND VALUES(status) != 'new', VALUES(status), status),
                     note = IF(VALUES(note) != '', VALUES(note), note),
+                    follow_up_count = GREATEST(COALESCE(follow_up_count, 0), VALUES(follow_up_count)),
+                    last_contacted_at = IF(VALUES(last_contacted_at) != '', VALUES(last_contacted_at), COALESCE(last_contacted_at, '')),
                     updated_at = VALUES(updated_at)",
             )?;
             for e in chunk {
@@ -1704,6 +1733,8 @@ impl MysqlStore {
                     e.tag.clone().into(),
                     st.into(),
                     e.note.clone().into(),
+                    (e.follow_up_count as i64).into(),
+                    e.last_contacted_at.clone().into(),
                     e.created_at.clone().into(),
                     e.updated_at.clone().into(),
                 ];
@@ -1724,7 +1755,8 @@ impl MysqlStore {
     ) -> AppResult<Vec<LeadPoolEntry>> {
         let mut sql = String::from(
             "SELECT user_id, username, name, phone, source_group, source, last_seen_label,
-                    is_premium, tag, status, note, created_at, updated_at
+                    is_premium, tag, status, note, created_at, updated_at,
+                    COALESCE(follow_up_count, 0), COALESCE(last_contacted_at, '')
              FROM lead_pool WHERE 1=1",
         );
         let mut params: Vec<Value> = Vec::new();
@@ -1814,18 +1846,66 @@ impl MysqlStore {
         Ok(updated)
     }
 
+    pub fn get_lead_by_user_id(&self, user_id: i64) -> AppResult<Option<LeadPoolEntry>> {
+        if user_id <= 0 {
+            return Ok(None);
+        }
+        let mut conn = self.conn()?;
+        let row: Option<Row> = conn.exec_first(
+            "SELECT user_id, username, name, phone, source_group, source, last_seen_label,
+                    is_premium, tag, status, note, created_at, updated_at,
+                    COALESCE(follow_up_count, 0), COALESCE(last_contacted_at, '')
+             FROM lead_pool WHERE user_id = ?",
+            (user_id,),
+        )?;
+        Ok(row.map(map_lead_pool_row))
+    }
+
+    pub fn record_lead_contacted(&self, user_id: i64, is_followup: bool) -> AppResult<bool> {
+        if user_id <= 0 {
+            return Ok(false);
+        }
+        let mut conn = self.conn()?;
+        let now = now_str();
+        let sql = if is_followup {
+            "UPDATE lead_pool
+             SET status = IF(status = 'new', 'contacted', status),
+                 follow_up_count = COALESCE(follow_up_count, 0) + 1,
+                 last_contacted_at = ?,
+                 updated_at = ?
+             WHERE user_id = ?"
+        } else {
+            "UPDATE lead_pool
+             SET status = IF(status = 'new', 'contacted', status),
+                 last_contacted_at = ?,
+                 updated_at = ?
+             WHERE user_id = ?"
+        };
+        conn.exec_drop(sql, (&now, &now, user_id))?;
+        Ok(conn.affected_rows() > 0)
+    }
+
     pub fn advance_lead_status_if_present(&self, user_id: i64, next_status: &str) -> AppResult<bool> {
         if user_id <= 0 {
             return Ok(false);
         }
         let mut conn = self.conn()?;
         let now = now_str();
-        let sql = match next_status {
-            "contacted" => "UPDATE lead_pool SET status = 'contacted', updated_at = ? WHERE user_id = ? AND status = 'new'",
-            "replied" => "UPDATE lead_pool SET status = 'replied', updated_at = ? WHERE user_id = ? AND status IN ('new', 'contacted')",
+        match next_status {
+            "contacted" => {
+                conn.exec_drop(
+                    "UPDATE lead_pool SET status = 'contacted', last_contacted_at = ?, updated_at = ? WHERE user_id = ? AND status = 'new'",
+                    (&now, &now, user_id),
+                )?;
+            }
+            "replied" => {
+                conn.exec_drop(
+                    "UPDATE lead_pool SET status = 'replied', updated_at = ? WHERE user_id = ? AND status IN ('new', 'contacted')",
+                    (&now, user_id),
+                )?;
+            }
             _ => return Ok(false),
-        };
-        conn.exec_drop(sql, (now, user_id))?;
+        }
         Ok(conn.affected_rows() > 0)
     }
 
@@ -1916,6 +1996,27 @@ impl MysqlStore {
                 )?
             };
         Ok(rows)
+    }
+
+    pub fn get_dialog_note(
+        &self,
+        account_id: &str,
+        dialog_id: i64,
+    ) -> AppResult<Option<DialogNoteRecord>> {
+        let mut conn = self.conn()?;
+        let row: Option<Row> = conn.exec_first(
+            "SELECT account_id, dialog_id, assignee, note, status, updated_at
+             FROM dialog_notes WHERE account_id = ? AND dialog_id = ?",
+            (account_id, dialog_id),
+        )?;
+        Ok(row.map(|mut r| DialogNoteRecord {
+            account_id: col_str(&mut r, 0),
+            dialog_id: col_i64(&mut r, 1),
+            assignee: col_str(&mut r, 2),
+            note: col_str(&mut r, 3),
+            status: col_str(&mut r, 4),
+            updated_at: col_str(&mut r, 5),
+        }))
     }
 
     pub fn upsert_dialog_note(&self, rec: &DialogNoteRecord) -> AppResult<()> {
@@ -2531,6 +2632,7 @@ fn map_account_row(mut r: Row) -> AccountRecord {
 }
 
 fn map_panel_user_row(mut r: Row) -> PanelUser {
+    let tags_json = col_str(&mut r, 9);
     PanelUser {
         id: col_str(&mut r, 0),
         username: col_str(&mut r, 1),
@@ -2539,6 +2641,7 @@ fn map_panel_user_row(mut r: Row) -> PanelUser {
         enabled: col_bool(&mut r, 4),
         remark: col_str(&mut r, 5),
         token_version: col_i64(&mut r, 8).max(1),
+        allowed_tags: serde_json::from_str(&tags_json).unwrap_or_default(),
         created_at: col_str(&mut r, 6),
         updated_at: col_str(&mut r, 7),
     }
@@ -2600,6 +2703,8 @@ fn map_proxy_pool_row(mut r: Row) -> ProxyPoolEntry {
 
 fn map_lead_pool_row(mut r: Row) -> LeadPoolEntry {
     let status = col_str(&mut r, 9);
+    let follow_up_count = col_i64(&mut r, 13).max(0) as u32;
+    let last_contacted_at = col_str(&mut r, 14);
     LeadPoolEntry {
         user_id: col_i64(&mut r, 0),
         username: col_str(&mut r, 1),
@@ -2616,6 +2721,8 @@ fn map_lead_pool_row(mut r: Row) -> LeadPoolEntry {
             status
         },
         note: col_str(&mut r, 10),
+        follow_up_count,
+        last_contacted_at,
         created_at: col_str(&mut r, 11),
         updated_at: col_str(&mut r, 12),
     }

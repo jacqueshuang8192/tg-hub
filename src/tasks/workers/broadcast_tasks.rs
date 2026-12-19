@@ -332,9 +332,22 @@ pub(super) async fn run_broadcast(
                     mgr.save_task_snapshot(&mut t);
                 };
 
-                // 若配置了单号每日群发上限，先核验今日是否已达上限（避免无谓建连）
-                let mut quota_day = Local::now().format("%Y-%m-%d").to_string();
-                let mut sent_today_for_acc = if cfg_arc.daily_limit_per_account > 0 {
+                // 综合任务级上限 + 全局安全日配额护栏 + 新号保护档位计算本号实际日上限
+                let now_dt = Local::now().naive_local();
+                let eff_broadcast_limit = acc_map
+                    .get(&aid)
+                    .map(|a| {
+                        crate::models::effective_account_daily_limit(
+                            cfg_arc.daily_limit_per_account,
+                            settings.global_daily_broadcast_limit,
+                            a,
+                            &settings,
+                            now_dt,
+                        )
+                    })
+                    .unwrap_or(cfg_arc.daily_limit_per_account);
+                let mut quota_day = now_dt.format("%Y-%m-%d").to_string();
+                let mut sent_today_for_acc = if eff_broadcast_limit > 0 {
                     mgr.storage
                         .get_daily_quotas_for_day(&quota_day)
                         .ok()
@@ -343,13 +356,10 @@ pub(super) async fn run_broadcast(
                 } else {
                     0
                 };
-                if cfg_arc.daily_limit_per_account > 0
-                    && sent_today_for_acc >= cfg_arc.daily_limit_per_account
-                {
+                if eff_broadcast_limit > 0 && sent_today_for_acc >= eff_broadcast_limit {
                     round_capped_accounts.lock().unwrap().insert(aid.clone());
                     let cap_note = format!(
-                        "已达单号今日群发上限（{} 条），本轮自动跳过",
-                        cfg_arc.daily_limit_per_account
+                        "已达单号今日群发上限（{eff_broadcast_limit} 条），本轮自动跳过"
                     );
                     for (t_idx, target) in &pending_items {
                         let seq = ((round - 1) as usize * per_round + *t_idx) as i64;
@@ -472,7 +482,7 @@ pub(super) async fn run_broadcast(
                     let target_display = format_broadcast_target_display(round, target);
 
                     // 单号每日群发上限实时检查（跨午夜自动清零重新读取）
-                    if cfg_arc.daily_limit_per_account > 0 {
+                    if eff_broadcast_limit > 0 {
                         let cur_day = Local::now().format("%Y-%m-%d").to_string();
                         if cur_day != quota_day {
                             quota_day = cur_day;
@@ -483,11 +493,10 @@ pub(super) async fn run_broadcast(
                                 .and_then(|m| m.get(&aid).map(|q| q.broadcast_sent))
                                 .unwrap_or(0);
                         }
-                        if sent_today_for_acc >= cfg_arc.daily_limit_per_account {
+                        if sent_today_for_acc >= eff_broadcast_limit {
                             round_capped_accounts.lock().unwrap().insert(aid.clone());
                             let cap_note = format!(
-                                "已达单号今日群发上限（{} 条），本轮剩余目标跳过",
-                                cfg_arc.daily_limit_per_account
+                                "已达单号今日群发上限（{eff_broadcast_limit} 条），本轮剩余目标跳过"
                             );
                             for (rt_idx, rtarget) in pending_items.iter().skip(pos) {
                                 let rseq = ((round - 1) as usize * per_round + *rt_idx) as i64;
@@ -862,9 +871,7 @@ pub(super) async fn run_broadcast(
                     if cancel.is_cancelled() {
                         return;
                     }
-                    if cfg_arc.daily_limit_per_account > 0
-                        && sent_today_for_acc >= cfg_arc.daily_limit_per_account
-                    {
+                    if eff_broadcast_limit > 0 && sent_today_for_acc >= eff_broadcast_limit {
                         round_capped_accounts.lock().unwrap().insert(aid.clone());
                         mgr.record_item(
                             &task_id,
@@ -874,8 +881,7 @@ pub(super) async fn run_broadcast(
                             &target_display,
                             "跳过",
                             &format!(
-                                "已达单号今日群发上限（{} 条），慢速延后目标跳过",
-                                cfg_arc.daily_limit_per_account
+                                "已达单号今日群发上限（{eff_broadcast_limit} 条），慢速延后目标跳过"
                             ),
                         );
                         continue;
@@ -1191,14 +1197,21 @@ pub(super) async fn run_broadcast(
         // - 有限轮次群发：优雅停止并保留断点（次日可点击继续）
         let capped_cnt = round_capped_accounts.lock().unwrap().len();
         let live_cnt = total_accounts.saturating_sub(dead_cnt);
-        if cfg.daily_limit_per_account > 0 && capped_cnt >= live_cnt && live_cnt > 0 {
+        let any_broadcast_cap =
+            cfg.daily_limit_per_account > 0 || settings.global_daily_broadcast_limit > 0;
+        if any_broadcast_cap && capped_cnt >= live_cnt && live_cnt > 0 {
+            let cap_hint = if cfg.daily_limit_per_account > 0 {
+                format!("{} 条/号", cfg.daily_limit_per_account)
+            } else {
+                format!("全局护栏 {} 条/号", settings.global_daily_broadcast_limit)
+            };
             if cfg.rounds == 0 {
                 let cap_day = Local::now().format("%Y-%m-%d").to_string();
                 {
                     let mut t = task_lock.lock().unwrap();
                     t.summary = format!(
-                        "今日群发配额已满（{} 条/号）· 休眠等待次日 00:00 自动恢复 · 已成功 {}",
-                        cfg.daily_limit_per_account, t.succeeded
+                        "今日群发配额已满（{cap_hint}）· 休眠等待次日 00:00 自动恢复 · 已成功 {}",
+                        t.succeeded
                     );
                     mgr.save_task_snapshot(&mut t);
                 }

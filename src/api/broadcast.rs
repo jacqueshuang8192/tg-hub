@@ -106,6 +106,8 @@ pub async fn create_task(
     if req.targets.is_empty() {
         return Err(AppError::bad_request("请先选择账号与已加入的群组 / 频道。"));
     }
+    let target_acc_ids: Vec<String> = req.targets.iter().map(|t| t.account_id.clone()).collect();
+    principal.ensure_account_ids_access(&state.storage, &target_acc_ids)?;
     validate_broadcast_content(&req.content, true)?;
     crate::config::validate_content_upload_paths(&state.config.uploads_dir(), &req.content)?;
     let settings = state.storage.get_settings()?;

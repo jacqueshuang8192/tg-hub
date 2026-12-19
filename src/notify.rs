@@ -757,3 +757,118 @@ pub async fn generate_copy_variants(
     }
     Ok(variants)
 }
+
+/// 生成「每日运营战报」标题与正文（汇总今日群发/私信/加群成效、CRM 漏斗、号池健康、代理池风险与客服工作量）。
+pub fn build_daily_digest_report(storage: &Storage) -> AppResult<(String, String)> {
+    let now = chrono::Local::now();
+    let today_str = now.format("%Y-%m-%d").to_string();
+    let accounts = storage.list_accounts()?;
+    let presets = storage.list_target_presets().unwrap_or_default();
+    let analytics = storage.compute_dashboard_analytics(1, &accounts, &presets)?;
+    let funnel = storage.lead_funnel_stats().unwrap_or_default();
+    let proxies = storage.list_proxy_pool().unwrap_or_default();
+
+    let total_acc = accounts.len();
+    let valid_acc = accounts.iter().filter(|a| a.status == "可用").count();
+    let restricted_acc = accounts
+        .iter()
+        .filter(|a| a.restriction_status == "双向受限" || a.restriction_status == "永久受限")
+        .count();
+    let invalid_acc = accounts.iter().filter(|a| a.status == "登录失效").count();
+
+    let (day_total, day_ok, day_fail) = analytics
+        .daily_stats
+        .last()
+        .map(|d| (d.total, d.succeeded, d.failed))
+        .unwrap_or((0, 0, 0));
+    let ok_rate = if day_total > 0 {
+        ((day_ok as f64 / day_total as f64) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+
+    let today_direct_sum: usize = analytics.today_quotas.iter().map(|q| q.direct_sent).sum();
+    let today_bc_sum: usize = analytics.today_quotas.iter().map(|q| q.broadcast_sent).sum();
+    let today_join_sum: usize = analytics.today_quotas.iter().map(|q| q.group_joins).sum();
+
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(format!(
+        "1. 今日执行概览：共 {day_total} 次（成功 {day_ok} / 失败 {day_fail}，成功率 {ok_rate:.1}%）"
+    ));
+    lines.push(format!(
+        "   - 群发 {today_bc_sum} 条 · 私信 {today_direct_sum} 条 · 加群 {today_join_sum} 次"
+    ));
+    if !analytics.op_breakdown.is_empty() {
+        let parts: Vec<String> = analytics
+            .op_breakdown
+            .iter()
+            .map(|r| format!("{} {}/{}", r.category, r.succeeded, r.total))
+            .collect();
+        lines.push(format!("   - 分类明细：{}", parts.join(" | ")));
+    }
+    lines.push(format!(
+        "2. CRM 线索漏斗：总计 {}（新线索 {} / 已触达 {} / 已回复 {} / 已转化 {}）",
+        funnel.total, funnel.new_count, funnel.contacted, funnel.replied, funnel.converted
+    ));
+    lines.push(format!(
+        "   - 回复率 {:.1}% · 转化率 {:.1}%",
+        funnel.reply_rate_pct, funnel.conversion_rate_pct
+    ));
+    lines.push(format!(
+        "3. 号池健康：共 {total_acc} 号（可用 {valid_acc} / 受限 {restricted_acc} / 失效 {invalid_acc}）"
+    ));
+    let abnormal: Vec<String> = accounts
+        .iter()
+        .filter(|a| {
+            a.status == "登录失效"
+                || a.restriction_status == "双向受限"
+                || a.restriction_status == "永久受限"
+        })
+        .take(6)
+        .map(|a| {
+            let tag = if a.status == "登录失效" {
+                "失效"
+            } else {
+                a.restriction_status.as_str()
+            };
+            format!("{}[{}]", a.display_label(), tag)
+        })
+        .collect();
+    if !abnormal.is_empty() {
+        lines.push(format!("   - 需关注账号：{}", abnormal.join("、")));
+    }
+
+    let bad_proxies = proxies.iter().filter(|p| p.status == "failed").count();
+    let overloaded_cnt = analytics.proxy_overloads.len();
+    if !proxies.is_empty() || overloaded_cnt > 0 {
+        lines.push(format!(
+            "4. 代理风控：共 {} 个节点（故障 {} 个 / 同 IP 超载预警 {} 个）",
+            proxies.len(),
+            bad_proxies,
+            overloaded_cnt
+        ));
+    }
+
+    if !analytics.failure_reasons.is_empty() {
+        let top_fails: Vec<String> = analytics
+            .failure_reasons
+            .iter()
+            .take(3)
+            .map(|f| format!("{} {}次({:.0}%)", f.reason, f.count, f.pct))
+            .collect();
+        lines.push(format!("5. 失败根因 Top：{}", top_fails.join(" · ")));
+    }
+
+    if !analytics.operator_workload.is_empty() {
+        let top_ops: Vec<String> = analytics
+            .operator_workload
+            .iter()
+            .take(5)
+            .map(|o| format!("{}(回复{}/认领{})", o.operator, o.replies, o.claimed_dialogs))
+            .collect();
+        lines.push(format!("6. 团队今日活跃：{}", top_ops.join(" · ")));
+    }
+
+    let title = format!("每日运营战报 ({today_str})");
+    Ok((title, lines.join("\n")))
+}

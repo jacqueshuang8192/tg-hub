@@ -49,12 +49,14 @@ fn dedup_account_ids(ids: &[String]) -> Vec<String> {
 
 pub async fn start_login_check(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<AccountIdsReq>,
 ) -> AppResult<Json<crate::models::TaskRecord>> {
     let account_ids = dedup_account_ids(&req.account_ids);
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选账号。"));
     }
+    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     let settings = state.storage.get_settings()?;
     let interval = req.interval.unwrap_or(settings.account_interval);
     if interval > 86_400 {
@@ -81,12 +83,14 @@ pub async fn start_login_check(
 
 pub async fn start_restriction_check(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<AccountIdsReq>,
 ) -> AppResult<Json<crate::models::TaskRecord>> {
     let account_ids = dedup_account_ids(&req.account_ids);
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选账号。"));
     }
+    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     let settings = state.storage.get_settings()?;
     let interval = req.interval.unwrap_or(settings.account_interval);
     if interval > 86_400 {
@@ -114,8 +118,12 @@ pub async fn start_restriction_check(
 /// 读取账号已加入群组缓存（若无缓存可调用 POST 刷新接口从 Telegram 实时拉取）。
 pub async fn get_joined_groups(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if let Some(acc) = state.storage.get_account(&id)? {
+        principal.ensure_account_access(&acc)?;
+    }
     let cached = state.storage.get_joined_groups_cache(&id)?;
     match cached {
         Some((fetched_at, complete, note, groups)) => Ok(Json(json!({
@@ -137,12 +145,14 @@ pub async fn get_joined_groups(
 
 pub async fn refresh_joined_groups(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
     let acc = state
         .storage
         .get_account(&id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
     let cancel = CancellationToken::new();
     let (complete, note, groups) =
@@ -175,6 +185,7 @@ pub struct MuteArchiveReq {
 
 pub async fn start_mute_archive(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
     Json(req): Json<MuteArchiveReq>,
 ) -> AppResult<Json<crate::models::TaskRecord>> {
@@ -182,6 +193,7 @@ pub async fn start_mute_archive(
         .storage
         .get_account(&id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     let mut settings = state.storage.get_settings()?;
     let exclusions = req
         .exclusions
@@ -213,13 +225,20 @@ pub async fn start_mute_archive(
 
 pub async fn batch_test_proxy(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<AccountIdsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     let settings = state.storage.get_settings()?;
     let deduped_ids = dedup_account_ids(&req.account_ids);
     let target_accounts: Vec<AccountRecord> = if deduped_ids.is_empty() {
-        state.storage.list_accounts()?
+        state
+            .storage
+            .list_accounts()?
+            .into_iter()
+            .filter(|a| principal.allows_account(a))
+            .collect()
     } else {
+        principal.ensure_account_ids_access(&state.storage, &deduped_ids)?;
         let mut out = Vec::new();
         for id in &deduped_ids {
             if let Some(a) = state.storage.get_account(id)? {
@@ -282,13 +301,20 @@ pub async fn batch_test_proxy(
 
 pub async fn batch_refresh_groups(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<AccountIdsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     let settings = state.storage.get_settings()?;
     let deduped_ids = dedup_account_ids(&req.account_ids);
     let target_accounts: Vec<AccountRecord> = if deduped_ids.is_empty() {
-        state.storage.list_accounts()?
+        state
+            .storage
+            .list_accounts()?
+            .into_iter()
+            .filter(|a| principal.allows_account(a))
+            .collect()
     } else {
+        principal.ensure_account_ids_access(&state.storage, &deduped_ids)?;
         let mut out = Vec::new();
         for id in &deduped_ids {
             if let Some(a) = state.storage.get_account(id)? {
@@ -352,12 +378,14 @@ pub async fn batch_refresh_groups(
 
 pub async fn list_devices(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
     let acc = state
         .storage
         .get_account(&id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
     let devices = list_active_devices(&acc, &settings, &state.history_pool).await?;
     Ok(Json(json!({ "devices": devices })))
@@ -454,7 +482,12 @@ pub async fn start_warmup_task(
 ) -> AppResult<Json<crate::models::TaskRecord>> {
     cfg.account_ids = dedup_account_ids(&cfg.account_ids);
     if cfg.account_ids.is_empty() && !cfg.account_tags.is_empty() {
-        let all_accs = state.storage.list_accounts()?;
+        let all_accs: Vec<AccountRecord> = state
+            .storage
+            .list_accounts()?
+            .into_iter()
+            .filter(|a| principal.allows_account(a))
+            .collect();
         cfg.account_ids = crate::tasks::workers::resolve_warmup_account_ids(&cfg, &all_accs);
     }
     if cfg.account_ids.is_empty() {
@@ -462,6 +495,7 @@ pub async fn start_warmup_task(
             "请至少勾选一个需要养号的账号，或选择包含健康账号的分组标签",
         ));
     }
+    principal.ensure_account_ids_access(&state.storage, &cfg.account_ids)?;
     cfg.channel_links = cfg
         .channel_links
         .into_iter()

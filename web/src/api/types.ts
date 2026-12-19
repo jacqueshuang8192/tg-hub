@@ -177,6 +177,13 @@ export interface AppSettings {
   translate_api_key?: string
   translate_model?: string
   translate_default_target?: string
+  global_daily_direct_limit?: number
+  global_daily_broadcast_limit?: number
+  global_daily_join_limit?: number
+  new_account_protect_days?: number
+  new_account_quota_percent?: number
+  daily_digest_enabled?: boolean
+  daily_digest_time?: string
 }
 
 export interface LocalBackupInfo {
@@ -381,8 +388,15 @@ export interface PanelUser {
   role: UserRole
   enabled: boolean
   remark: string
+  allowed_tags?: string[]
   created_at: string
   updated_at: string
+}
+
+export interface InboxAgentInfo {
+  username: string
+  role: UserRole
+  role_label: string
 }
 
 export interface AutoReplyRule {
@@ -466,6 +480,8 @@ export interface LeadPoolEntry {
   tag: string
   status: LeadCrmStatus
   note: string
+  follow_up_count?: number
+  last_contacted_at?: string
   created_at: string
   updated_at: string
 }
@@ -559,6 +575,40 @@ export interface AccountDailyQuotaSummary {
   direct_sent: number
   broadcast_sent: number
   group_joins: number
+  direct_limit?: number
+  broadcast_limit?: number
+  join_limit?: number
+  is_new_protected?: boolean
+}
+
+export interface SourceRoiRow {
+  source_group: string
+  total: number
+  contacted: number
+  replied: number
+  converted: number
+  reply_rate_pct: number
+  conversion_rate_pct: number
+}
+
+export interface OperatorWorkloadRow {
+  operator: string
+  replies: number
+  claimed_dialogs: number
+  total_ops: number
+}
+
+export interface FailureReasonRow {
+  reason: string
+  count: number
+  pct: number
+}
+
+export interface ProxyOverloadRow {
+  endpoint: string
+  bound_accounts: number
+  account_labels: string[]
+  pool_status: string
 }
 
 export interface DashboardData {
@@ -581,6 +631,10 @@ export interface DashboardData {
   today_direct_by_account?: Record<string, number>
   today_quotas?: AccountDailyQuotaSummary[]
   dead_groups?: DeadGroupDiagnostic[]
+  source_roi?: SourceRoiRow[]
+  operator_workload?: OperatorWorkloadRow[]
+  failure_reasons?: FailureReasonRow[]
+  proxy_overloads?: ProxyOverloadRow[]
   lead_funnel?: LeadFunnelStats | null
   proxy_pool_summary?: {
     total: number

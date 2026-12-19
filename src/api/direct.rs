@@ -89,6 +89,9 @@ pub struct CreateDirectReq {
     /// 发私信前模拟「正在输入」状态
     #[serde(default)]
     pub simulate_typing: bool,
+    /// 受控二次追单模式（Follow-up）：跳过一次性已发防重锁，但仍拦截黑名单与已回复/已转化/已忽略客户
+    #[serde(default)]
+    pub followup_mode: bool,
 }
 
 fn default_match_mode() -> String {
@@ -165,6 +168,12 @@ pub async fn create_task(
         sender_ids.push(req.sender_account_id.clone());
         req.sender_account_id.clone()
     };
+
+    let mut all_used_ids = sender_ids.clone();
+    if !req.reader_account_id.trim().is_empty() {
+        all_used_ids.push(req.reader_account_id.clone());
+    }
+    principal.ensure_account_ids_access(&state.storage, &all_used_ids)?;
 
     let exclude_kws: Vec<String> = req
         .exclude_keywords
@@ -317,6 +326,7 @@ pub async fn create_task(
         lead_tag: req.lead_tag.trim().chars().take(40).collect(),
         capture_only: req.capture_only,
         simulate_typing: req.simulate_typing,
+        followup_mode: req.followup_mode && kind == TaskKind::DirectList,
     };
 
     let task = state.tasks.start_task(
@@ -387,6 +397,7 @@ fn default_true_direct() -> bool {
 /// 从单个或多个群组采集可见成员或近期活跃发言者线索（支持活跃度/Premium 过滤、跨群去重与直存线索池）。
 pub async fn scrape_leads(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<ScrapeLeadsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     let mut target_gids: Vec<i64> = Vec::new();
@@ -410,6 +421,7 @@ pub async fn scrape_leads(
         .storage
         .get_account(&req.account_id)?
         .ok_or_else(|| AppError::not_found("读取账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
     let lease = state
         .history_pool
@@ -507,6 +519,8 @@ pub async fn scrape_leads(
                 tag: tag_clean.clone(),
                 status: "new".to_string(),
                 note: String::new(),
+                follow_up_count: 0,
+                last_contacted_at: String::new(),
                 created_at: now.clone(),
                 updated_at: now.clone(),
             })
@@ -543,18 +557,49 @@ pub struct LeadPoolQuery {
     pub limit: Option<usize>,
     #[serde(default)]
     pub exclude_dedup: bool,
+    /// 可选沉默时长过滤（小时）：仅返回 `status == "contacted"` 且距离上次触达/更新时间超过 N 小时仍未回复的线索
+    pub silent_hours: Option<u64>,
+    /// 可选追单次数上限过滤（与 `silent_hours` 配合防反复骚扰，例如 `max_followups=2`）
+    pub max_followups: Option<u32>,
 }
 
 pub async fn list_lead_pool(
     State(state): State<AppState>,
     Query(q): Query<LeadPoolQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
+    let effective_status = if q.silent_hours.unwrap_or(0) > 0 {
+        Some("contacted")
+    } else {
+        q.status.as_deref()
+    };
     let mut entries = state.storage.list_leads(
         q.tag.as_deref(),
-        q.status.as_deref(),
+        effective_status,
         q.q.as_deref(),
         q.limit.unwrap_or(500),
     )?;
+    if let Some(hours) = q.silent_hours.filter(|&h| h > 0) {
+        let cutoff = chrono::Local::now().naive_local() - chrono::Duration::hours(hours as i64);
+        entries.retain(|e| {
+            if e.status != "contacted" {
+                return false;
+            }
+            if state.storage.dedup_is_blacklisted(e.user_id).unwrap_or(false) {
+                return false;
+            }
+            let ts_raw = if !e.last_contacted_at.trim().is_empty() {
+                e.last_contacted_at.trim()
+            } else {
+                e.updated_at.trim()
+            };
+            chrono::NaiveDateTime::parse_from_str(ts_raw, "%Y-%m-%d %H:%M:%S")
+                .map(|dt| dt <= cutoff)
+                .unwrap_or(false)
+        });
+    }
+    if let Some(max_fu) = q.max_followups {
+        entries.retain(|e| e.follow_up_count <= max_fu);
+    }
     if q.exclude_dedup {
         entries.retain(|e| !state.storage.dedup_contains(e.user_id).unwrap_or(false));
     }
@@ -598,6 +643,8 @@ pub async fn save_lead_pool(
             tag: tag_clean.clone(),
             status: "new".to_string(),
             note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: String::new(),
             created_at: now.clone(),
             updated_at: now.clone(),
         })
@@ -773,6 +820,8 @@ pub async fn import_lead_pool(
                 tag: tag_clean.clone(),
                 status: status.to_string(),
                 note: note_clean.clone(),
+                follow_up_count: 0,
+                last_contacted_at: String::new(),
                 created_at: now.clone(),
                 updated_at: now.clone(),
             });
@@ -784,18 +833,20 @@ pub async fn import_lead_pool(
 
     if !usernames.is_empty() {
         let probe_acc = if let Some(aid) = req.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            state
+            let acc = state
                 .storage
                 .get_account(aid)?
-                .ok_or_else(|| AppError::not_found("指定的解析账号不存在"))?
+                .ok_or_else(|| AppError::not_found("指定的解析账号不存在"))?;
+            principal.ensure_account_access(&acc)?;
+            acc
         } else {
             state
                 .storage
                 .list_accounts()?
                 .into_iter()
-                .find(|a| a.status != "登录失效")
+                .find(|a| a.status != "登录失效" && principal.allows_account(a))
                 .ok_or_else(|| {
-                    AppError::bad_request("解析 @用户名需要至少一个健康账号，请先导入可用账号。")
+                    AppError::bad_request("解析 @用户名需要至少一个授权范围内的健康账号，请先导入可用账号。")
                 })?
         };
         if probe_acc.status == "登录失效" {
@@ -858,6 +909,8 @@ pub async fn import_lead_pool(
                                 tag: tag_clean.clone(),
                                 status: status.to_string(),
                                 note: note_clean.clone(),
+                                follow_up_count: 0,
+                                last_contacted_at: String::new(),
                                 created_at: now.clone(),
                                 updated_at: now.clone(),
                             });
@@ -1294,6 +1347,7 @@ pub async fn start_auto_reply_task(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个需要开启私聊自动回复的账号"));
     }
+    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     let rules = state.storage.list_auto_reply_rules()?;
     if !rules.iter().any(|r| r.enabled) {
         return Err(AppError::bad_request("请先创建并启用至少一条自动回复规则"));

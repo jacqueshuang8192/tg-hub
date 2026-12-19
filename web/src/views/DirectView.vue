@@ -111,8 +111,16 @@ const customTargetsText = ref<string>(
       ? initDraft.customTargetsText
       : '',
 )
+const followupMode = ref<boolean>(
+  props.mode === 'list'
+    ? store.directListDraftFollowup || Boolean(initDraft.followupMode)
+    : false,
+)
 if (props.mode === 'list' && store.directListDraftTargets) {
   store.directListDraftTargets = ''
+}
+if (props.mode === 'list' && store.directListDraftFollowup) {
+  store.directListDraftFollowup = false
 }
 const consent = ref(false)
 const useDedupLedger = ref<boolean>(
@@ -203,6 +211,16 @@ function hydrateDraftForMode(m: DirectMode) {
     } else {
       customTargetsText.value = typeof d.customTargetsText === 'string' ? d.customTargetsText : ''
     }
+    if (m === 'list') {
+      if (store.directListDraftFollowup) {
+        followupMode.value = true
+        store.directListDraftFollowup = false
+      } else {
+        followupMode.value = Boolean(d.followupMode)
+      }
+    } else {
+      followupMode.value = false
+    }
     // 切换不同私信模式时同步重置已上传配图与同意勾选，防止跨模式串图
     uploadedImages.value = []
     consent.value = false
@@ -237,6 +255,7 @@ watch(
     matchMode,
     listReaderAccountId,
     customTargetsText,
+    followupMode,
     useDedupLedger,
     altTextsRaw,
     saveToLeadPool,
@@ -266,6 +285,7 @@ watch(
       matchMode: matchMode.value,
       listReaderAccountId: listReaderAccountId.value,
       customTargetsText: customTargetsText.value,
+      followupMode: followupMode.value,
       useDedupLedger: useDedupLedger.value,
       altTextsRaw: altTextsRaw.value,
       saveToLeadPool: saveToLeadPool.value,
@@ -458,10 +478,14 @@ async function submit() {
       lead_tag: leadTag.value.trim(),
       capture_only: isCaptureOnly,
       simulate_typing: simulateTyping.value,
+      followup_mode: props.mode === 'list' && followupMode.value,
     })
     draftCtrl.runSilently(() => {
       taskName.value = ''
-      if (props.mode === 'list') customTargetsText.value = ''
+      if (props.mode === 'list') {
+        customTargetsText.value = ''
+        followupMode.value = false
+      }
       removeSessionDraft(draftKey(props.mode))
     })
     toast('单发 / 监控任务已启动', 'success')
@@ -697,7 +721,7 @@ async function del(id: string) {
       </div>
 
       <!-- Mode specific config -->
-      <div v-if="mode === 'list'" class="space-y-1.5">
+      <div v-if="mode === 'list'" class="space-y-2">
         <div class="flex items-center justify-between gap-2">
           <label class="text-xs font-medium text-slate-600">
             目标用户名 / ID 名单（每行一个，支持 @username、https://t.me/username 或数字用户 ID，自动去重）
@@ -710,6 +734,27 @@ async function del(id: string) {
           class="textarea mono text-xs"
           placeholder="@alice&#10;https://t.me/bob_trader&#10;123456789"
         ></textarea>
+        <div
+          class="rounded-[8px] border px-3.5 py-2.5 text-xs transition"
+          :class="
+            followupMode
+              ? 'border-amber-300/70 bg-amber-50/75 text-amber-900 dark:border-amber-500/35 dark:bg-amber-500/10 dark:text-amber-100'
+              : 'border-[var(--line-subtle)] bg-[var(--surface-alt)] text-[var(--ink-secondary)]'
+          "
+        >
+          <label class="flex cursor-pointer items-center gap-2 font-semibold">
+            <input v-model="followupMode" type="checkbox" />
+            <span>开启受控二次追单模式（Follow-up）</span>
+            <span v-if="followupMode" class="badge badge-amber">已启用追单放行</span>
+          </label>
+          <p class="mt-1 text-[11.5px] opacity-85">
+            {{
+              followupMode
+                ? '将放行防重账本中历史已私信（sent）的沉默客户并自动累计 CRM 追单次数；但系统仍强制拦截「黑名单」与 CRM 中已回复 / 已转化 / 无效客户，绝不重复打扰已成交或拒收用户。'
+                : '默认跳过所有历史已私信用户。若需对 CRM 线索池中沉默超过 24h–72h 未回复的客户发起二次唤醒话术，可勾选此项。'
+            }}
+          </p>
+        </div>
       </div>
 
       <div v-if="mode === 'watch'" class="grid grid-cols-1 gap-3 md:grid-cols-2">

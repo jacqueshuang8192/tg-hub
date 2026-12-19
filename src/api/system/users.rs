@@ -32,6 +32,25 @@ pub async fn list_users(State(state): State<AppState>) -> AppResult<Json<Vec<Pan
     Ok(Json(state.storage.list_panel_users()?))
 }
 
+fn normalize_allowed_tags(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        for part in item.split([',', '，', ';', '；']) {
+            let t: String = part.trim().trim_start_matches('#').chars().take(32).collect();
+            if t.is_empty() {
+                continue;
+            }
+            if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&t)) {
+                out.push(t);
+            }
+            if out.len() >= 20 {
+                return out;
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CreateUserReq {
     pub username: String,
@@ -39,6 +58,8 @@ pub struct CreateUserReq {
     pub role: String,
     #[serde(default)]
     pub remark: String,
+    #[serde(default)]
+    pub allowed_tags: Vec<String>,
 }
 
 /// 创建新的团队子账号。
@@ -75,6 +96,11 @@ pub async fn create_user(
         .await
         .map_err(|e| AppError::internal(format!("子账号密码哈希线程异常: {e}")))?;
 
+    let allowed_tags = if role == "admin" {
+        Vec::new()
+    } else {
+        normalize_allowed_tags(&req.allowed_tags)
+    };
     let now = now_str();
     let user = PanelUser {
         id: uuid::Uuid::new_v4().to_string(),
@@ -84,15 +110,21 @@ pub async fn create_user(
         enabled: true,
         remark: req.remark.trim().chars().take(100).collect(),
         token_version: 1,
+        allowed_tags,
         created_at: now.clone(),
         updated_at: now,
     };
     state.storage.upsert_panel_user(&user)?;
+    let scope_desc = if user.allowed_tags.is_empty() {
+        "全部分组".to_string()
+    } else {
+        format!("限标签 [{}]", user.allowed_tags.join(","))
+    };
     let _ = state.storage.append_log_with_operator(
         "-",
         "创建子账号",
         "成功",
-        &format!("{}（{}）", user.username, role_label(&user.role)),
+        &format!("{}（{} / {scope_desc}）", user.username, role_label(&user.role)),
         &principal.username,
     );
     Ok(Json(user))
@@ -104,6 +136,7 @@ pub struct UpdateUserReq {
     pub enabled: Option<bool>,
     pub remark: Option<String>,
     pub password: Option<String>,
+    pub allowed_tags: Option<Vec<String>>,
 }
 
 /// 更新子账号角色、启用状态、备注或重置密码；若禁用/改密/改角色则仅递增该子账号独立令牌版本强制下线，不误伤管理员与其他成员。
@@ -134,6 +167,19 @@ pub async fn update_user(
     }
     if let Some(ref remark) = req.remark {
         user.remark = remark.trim().chars().take(100).collect();
+    }
+    if let Some(ref tags_raw) = req.allowed_tags {
+        let next_tags = if user.role == "admin" {
+            Vec::new()
+        } else {
+            normalize_allowed_tags(tags_raw)
+        };
+        if user.allowed_tags != next_tags {
+            user.allowed_tags = next_tags;
+            need_revoke = true;
+        }
+    } else if user.role == "admin" && !user.allowed_tags.is_empty() {
+        user.allowed_tags.clear();
     }
     if let Some(ref pw_raw) = req.password {
         let pw = pw_raw.trim().to_string();

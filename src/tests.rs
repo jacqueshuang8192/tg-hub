@@ -628,6 +628,7 @@ fn test_mysql_storage_full_roundtrip() {
         enabled: true,
         remark: "白班客服".into(),
         token_version: 1,
+        allowed_tags: Vec::new(),
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -887,6 +888,7 @@ fn test_mysql_storage_full_roundtrip() {
             enabled: true,
             remark: "迁移客服".into(),
             token_version: 2,
+            allowed_tags: Vec::new(),
             created_at: now.clone(),
             updated_at: now.clone(),
         })
@@ -1437,6 +1439,7 @@ fn test_new_features_tags_rbac_autoreply_and_analytics() {
         enabled: true,
         remark: "运营".into(),
         token_version: 1,
+        allowed_tags: Vec::new(),
         created_at: now.clone(),
         updated_at: now.clone(),
     })
@@ -2040,6 +2043,7 @@ fn test_rbac_hardening_secret_masking_token_isolation_and_pool_sig() {
         enabled: true,
         remark: String::new(),
         token_version: 1,
+        allowed_tags: Vec::new(),
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -3543,6 +3547,8 @@ fn test_round14_plan_b_protocol_and_business_upgrades() {
             tag: "高意向".into(),
             status: "new".into(),
             note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: String::new(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -3558,6 +3564,8 @@ fn test_round14_plan_b_protocol_and_business_upgrades() {
             tag: "普通".into(),
             status: "new".into(),
             note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: String::new(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -3788,6 +3796,8 @@ fn test_round15_stage_abc_business_suite() {
             tag: "A组".into(),
             status: "new".into(),
             note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: String::new(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -3803,6 +3813,8 @@ fn test_round15_stage_abc_business_suite() {
             tag: "A组".into(),
             status: "new".into(),
             note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: String::new(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -3818,6 +3830,8 @@ fn test_round15_stage_abc_business_suite() {
             tag: "B组".into(),
             status: "new".into(),
             note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: String::new(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -4292,6 +4306,8 @@ fn test_round16_ha_security_and_crm_suite() {
         tag: "VIP".into(),
         status: "converted".into(),
         note: "已成交".into(),
+        follow_up_count: 0,
+        last_contacted_at: String::new(),
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -4308,6 +4324,8 @@ fn test_round16_ha_security_and_crm_suite() {
         tag: "关键词".into(),
         status: "new".into(),
         note: String::new(),
+        follow_up_count: 0,
+        last_contacted_at: String::new(),
         created_at: now.clone(),
         updated_at: now,
     };
@@ -4549,4 +4567,227 @@ fn test_round18_ai_copilot_lead_import_suite() {
     assert!(role_allows_route("operator", "POST", "/api/templates/ai-variants"));
     assert!(role_allows_route("operator", "POST", "/api/direct/leads/import"));
     assert!(role_allows_route("admin", "POST", "/api/direct/leads/import"));
+}
+
+#[test]
+fn test_round19_enterprise_ops_suite() {
+    use crate::auth::{AuthPrincipal, role_allows_route};
+    use crate::models::{
+        AccountConnection, AccountRecord, AppSettings, ConnectionMode, DialogNoteRecord,
+        LeadPoolEntry, PanelUser, ProxyType, effective_account_daily_limit,
+        is_account_new_protected,
+    };
+    use crate::notify::build_daily_digest_report;
+    use crate::storage::{Storage, classify_failure_reason};
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r19_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("app.db"),
+        tmp.join("dedup.db"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+    let now_dt = chrono::Local::now().naive_local();
+    let now = now_dt.format("%Y-%m-%d %H:%M:%S").to_string();
+    let old_created = (now_dt - chrono::Duration::days(30))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+
+    let make_acc = |id: &str, phone: &str, tags: Vec<&str>, created: &str, proxy_host: &str| AccountRecord {
+        id: id.into(),
+        session_path: format!("/tmp/{id}.session"),
+        json_path: String::new(),
+        phone: phone.into(),
+        fingerprint: id.into(),
+        name: id.into(),
+        username: id.into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection {
+            mode: ConnectionMode::Proxy,
+            proxy_type: ProxyType::Socks5,
+            addr: proxy_host.into(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+            password_required: false,
+        },
+        remark: String::new(),
+        tags: tags.into_iter().map(String::from).collect(),
+        is_master: false,
+        created_at: created.into(),
+        updated_at: now.clone(),
+    };
+
+    // 1. 全局安全日配额护栏 + 新号保护档位计算
+    let mut settings = AppSettings::default();
+    settings.global_daily_direct_limit = 30;
+    settings.global_daily_broadcast_limit = 100;
+    settings.global_daily_join_limit = 10;
+    settings.new_account_protect_days = 7;
+    settings.new_account_quota_percent = 40;
+    st.save_settings(&settings).unwrap();
+
+    let old_acc = make_acc("old_1", "+10001", vec!["欧美线"], &old_created, "10.0.0.1");
+    let new_age_acc = make_acc("new_1", "+10002", vec!["欧美线"], &now, "10.0.0.1");
+    let new_tag_acc = make_acc("new_2", "+10003", vec!["东南亚", "新号"], &old_created, "10.0.0.1");
+    let acc4 = make_acc("acc_4", "+10004", vec!["欧美线"], &old_created, "10.0.0.1");
+
+    assert!(!is_account_new_protected(&old_acc, &settings, now_dt));
+    assert!(is_account_new_protected(&new_age_acc, &settings, now_dt));
+    assert!(is_account_new_protected(&new_tag_acc, &settings, now_dt));
+
+    assert_eq!(effective_account_daily_limit(0, 30, &old_acc, &settings, now_dt), 30);
+    assert_eq!(effective_account_daily_limit(50, 30, &old_acc, &settings, now_dt), 30);
+    assert_eq!(effective_account_daily_limit(20, 30, &old_acc, &settings, now_dt), 20);
+    assert_eq!(effective_account_daily_limit(0, 30, &new_age_acc, &settings, now_dt), 12);
+    assert_eq!(effective_account_daily_limit(2, 30, &new_tag_acc, &settings, now_dt), 1);
+
+    for a in [&old_acc, &new_age_acc, &new_tag_acc, &acc4] {
+        st.upsert_account(a).unwrap();
+    }
+
+    // 2. Scoped RBAC（allowed_tags）持久化与账号隔离校验
+    let scoped_user = PanelUser {
+        id: "u_scoped_1".into(),
+        username: "eu_support".into(),
+        password_hash: crate::auth::hash_password("ScopedPass#1"),
+        role: "support".into(),
+        enabled: true,
+        remark: "欧美客服".into(),
+        token_version: 1,
+        allowed_tags: vec!["欧美线".into()],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_panel_user(&scoped_user).unwrap();
+    let loaded_u = st.get_panel_user("u_scoped_1").unwrap().unwrap();
+    assert_eq!(loaded_u.allowed_tags, vec!["欧美线"]);
+
+    let p_scoped = AuthPrincipal {
+        username: "eu_support".into(),
+        role: "support".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        allowed_tags: loaded_u.allowed_tags,
+    };
+    assert!(p_scoped.is_account_scoped());
+    assert!(p_scoped.allows_account(&old_acc));
+    assert!(!p_scoped.allows_account(&new_tag_acc));
+    assert!(p_scoped.ensure_account_access(&new_tag_acc).is_err());
+
+    assert!(role_allows_route("support", "GET", "/api/inbox/lead/12345"));
+    assert!(role_allows_route("support", "GET", "/api/inbox/agents"));
+    assert!(!role_allows_route("support", "POST", "/api/notifications/daily-digest"));
+    assert!(!role_allows_route("operator", "POST", "/api/notifications/daily-digest"));
+    assert!(role_allows_route("admin", "POST", "/api/notifications/daily-digest"));
+
+    // 3. CRM 二次追单计数、触达时间戳、黑名单防护与单条查询
+    let leads = vec![
+        LeadPoolEntry {
+            user_id: 90101,
+            username: "alpha_c".into(),
+            name: "Alpha".into(),
+            phone: String::new(),
+            source_group: "高质量跨境群".into(),
+            source: "active_sender".into(),
+            last_seen_label: "在线".into(),
+            is_premium: true,
+            tag: "VIP".into(),
+            status: "new".into(),
+            note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: String::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        LeadPoolEntry {
+            user_id: 90102,
+            username: "beta_c".into(),
+            name: "Beta".into(),
+            phone: String::new(),
+            source_group: "高质量跨境群".into(),
+            source: "member".into(),
+            last_seen_label: "一周内".into(),
+            is_premium: false,
+            tag: "VIP".into(),
+            status: "converted".into(),
+            note: "已付款".into(),
+            follow_up_count: 0,
+            last_contacted_at: String::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+    ];
+    st.upsert_leads(&leads).unwrap();
+    assert!(st.record_lead_contacted(90101, false).unwrap());
+    let after_first = st.get_lead_by_user_id(90101).unwrap().unwrap();
+    assert_eq!(after_first.status, "contacted");
+    assert_eq!(after_first.follow_up_count, 0);
+    assert!(!after_first.last_contacted_at.is_empty());
+
+    assert!(st.record_lead_contacted(90101, true).unwrap());
+    let after_fu = st.get_lead_by_user_id(90101).unwrap().unwrap();
+    assert_eq!(after_fu.follow_up_count, 1);
+
+    st.dedup_add_blacklist(&[90103]).unwrap();
+    assert!(st.dedup_is_blacklisted(90103).unwrap());
+    assert!(!st.dedup_is_blacklisted(90101).unwrap());
+
+    // 4. 对话认领单条读取、运营复盘 ROI / 客服工作量 / 失败归因 / 同 IP 超载预警与每日战报生成
+    st.upsert_dialog_note(&DialogNoteRecord {
+        account_id: "old_1".into(),
+        dialog_id: 90101,
+        assignee: "eu_support".into(),
+        note: "等待报价确认".into(),
+        status: "following".into(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    assert_eq!(
+        st.get_dialog_note("old_1", 90101).unwrap().unwrap().assignee,
+        "eu_support"
+    );
+
+    st.append_log_with_operator("+10001", "在线回复 · Alpha", "成功", "已报价", "eu_support")
+        .unwrap();
+    st.append_log("+10001", "单发 · Test", "失败", "USER_PRIVACY_RESTRICTED 隐私限制")
+        .unwrap();
+    st.append_log("+10002", "群发 · 某群", "失败", "CHAT_WRITE_FORBIDDEN 群禁言")
+        .unwrap();
+
+    assert_eq!(
+        classify_failure_reason("失败", "PEER_FLOOD 双向受限"),
+        "双向受限 / PEER_FLOOD"
+    );
+    assert_eq!(
+        classify_failure_reason("失败", "USER_PRIVACY_RESTRICTED"),
+        "对方隐私拒收 / 拉黑"
+    );
+
+    let all_accs = st.list_accounts().unwrap();
+    let analytics = st.compute_dashboard_analytics(7, &all_accs, &[]).unwrap();
+    assert_eq!(analytics.proxy_overloads.len(), 1);
+    assert_eq!(analytics.proxy_overloads[0].bound_accounts, 4);
+    assert_eq!(analytics.source_roi.len(), 1);
+    assert_eq!(analytics.source_roi[0].source_group, "高质量跨境群");
+    assert_eq!(analytics.source_roi[0].converted, 1);
+    assert!(analytics
+        .operator_workload
+        .iter()
+        .any(|o| o.operator == "eu_support" && o.replies == 1 && o.claimed_dialogs == 1));
+    assert!(analytics.failure_reasons.len() >= 2);
+
+    let (dig_title, dig_body) = build_daily_digest_report(&st).unwrap();
+    assert!(dig_title.contains("每日运营战报"));
+    assert!(dig_body.contains("CRM 线索漏斗"));
+    assert!(dig_body.contains("同 IP 超载预警 1 个"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }
