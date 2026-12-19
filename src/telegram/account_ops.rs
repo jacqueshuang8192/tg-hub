@@ -14,6 +14,8 @@ use grammers_client::SignInError;
 use grammers_client::client::{LoginToken, PasswordToken};
 use grammers_client::message::InputMessage;
 use grammers_client::peer::Peer;
+use grammers_mtsender::InvocationError;
+use grammers_session::Session;
 use grammers_tl_types as tl;
 use hmac::Hmac;
 use image::{ImageFormat, ImageReader, Limits, Rgb, RgbImage};
@@ -1166,6 +1168,7 @@ pub struct PendingLogin {
     pub api_id: i32,
     pub api_hash: String,
     pub device_profile: DeviceProfile,
+    pub is_qr: bool,
     pub login_token: Option<LoginToken>,
     pub password_token: Option<PasswordToken>,
     pub connection: AccountConnection,
@@ -1185,6 +1188,121 @@ pub struct PhoneLoginStepResult {
     pub note: String,
     pub hint: Option<String>,
     pub account: Option<AccountRecord>,
+}
+
+/// 原生二维码扫码登录状态返回体。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct QrLoginStepResult {
+    pub login_id: String,
+    /// `"waiting"` | `"password_required"` | `"completed"`
+    pub stage: String,
+    pub qr_url: Option<String>,
+    pub expires_at: Option<i32>,
+    pub note: String,
+    pub hint: Option<String>,
+    pub account: Option<AccountRecord>,
+}
+
+/// 将 Telegram `auth.exportLoginToken` 返回的二进制 token 编码为官方扫码 URI（`tg://login?token=...`）。
+pub fn format_qr_login_url(token: &[u8]) -> String {
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
+    format!("tg://login?token={encoded}")
+}
+
+/// 将已通过验证的交互式登录会话安全落盘为标准 Telethon `.session` + `.json` 主号文件。
+async fn finalize_logged_in_user(
+    guard: &PendingLogin,
+    user: &grammers_client::peer::User,
+    masters_dir: &Path,
+    remark: &str,
+) -> AppResult<AccountRecord> {
+    let logged_phone = user
+        .phone()
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| {
+            if p.starts_with('+') {
+                p.to_string()
+            } else {
+                format!("+{p}")
+            }
+        })
+        .unwrap_or_else(|| {
+            if !guard.phone.is_empty() {
+                guard.phone.clone()
+            } else {
+                format!("+id{}", user.id().bare_id_unchecked())
+            }
+        });
+
+    let stem = format!(
+        "master_{}_{}",
+        logged_phone.trim_start_matches('+'),
+        &uuid::Uuid::new_v4().to_string()[..8]
+    );
+    let first = user.first_name().unwrap_or_default().to_string();
+    let last = user.last_name().unwrap_or_default().to_string();
+    let uname = user.username().unwrap_or_default().to_string();
+
+    let dir_owned = masters_dir.to_path_buf();
+    let stem_owned = stem.clone();
+    let session_arc = Arc::clone(&guard.managed.session);
+    let api_id_val = guard.api_id;
+    let api_hash_owned = guard.api_hash.clone();
+    let phone_owned = logged_phone.clone();
+    let first_owned = first.clone();
+    let last_owned = last.clone();
+    let uname_owned = uname.clone();
+    let device_profile_val = guard.device_profile;
+    let (session_path, json_path, fp) = tokio::task::spawn_blocking(move || {
+        save_as_telethon_files_with_profile(
+            &dir_owned,
+            &stem_owned,
+            &session_arc,
+            api_id_val,
+            &api_hash_owned,
+            &phone_owned,
+            &first_owned,
+            &last_owned,
+            &uname_owned,
+            Some(&device_profile_val),
+        )
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("会话落盘线程异常: {e}")))??;
+
+    let now = now_str();
+    let default_remark = if guard.is_qr {
+        "扫码登录主号"
+    } else {
+        "手动登录主号"
+    };
+    Ok(AccountRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        session_path: session_path.to_string_lossy().to_string(),
+        json_path: json_path.to_string_lossy().to_string(),
+        phone: logged_phone,
+        fingerprint: fp,
+        name: user.full_name(),
+        username: uname,
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: guard.connection.clone(),
+        remark: if remark.trim().is_empty() {
+            default_remark.into()
+        } else {
+            remark.trim().to_string()
+        },
+        tags: vec!["主号".into()],
+        is_master: true,
+        created_at: now.clone(),
+        updated_at: now,
+    })
 }
 
 impl PhoneLoginManager {
@@ -1236,6 +1354,7 @@ impl PhoneLoginManager {
             api_id,
             api_hash: trimmed_hash.to_string(),
             device_profile,
+            is_qr: false,
             login_token: Some(token),
             password_token: None,
             connection,
@@ -1328,81 +1447,7 @@ impl PhoneLoginManager {
             return Err(AppError::bad_request("登录状态已失效，请重新开始"));
         };
 
-        let logged_phone = user
-            .phone()
-            .map(|p| {
-                if p.starts_with('+') {
-                    p.to_string()
-                } else {
-                    format!("+{p}")
-                }
-            })
-            .unwrap_or_else(|| guard.phone.clone());
-
-        let stem = format!(
-            "master_{}_{}",
-            logged_phone.trim_start_matches('+'),
-            &uuid::Uuid::new_v4().to_string()[..8]
-        );
-        let first = user.first_name().unwrap_or_default().to_string();
-        let last = user.last_name().unwrap_or_default().to_string();
-        let uname = user.username().unwrap_or_default().to_string();
-
-        // 在阻塞线程池中落盘 SQLite .session 与 .json 元数据，避免阻塞 Tokio 异步线程
-        let dir_owned = masters_dir.to_path_buf();
-        let stem_owned = stem.clone();
-        let session_arc = Arc::clone(&guard.managed.session);
-        let api_id_val = guard.api_id;
-        let api_hash_owned = guard.api_hash.clone();
-        let phone_owned = logged_phone.clone();
-        let first_owned = first.clone();
-        let last_owned = last.clone();
-        let uname_owned = uname.clone();
-        let device_profile_val = guard.device_profile;
-        let (session_path, json_path, fp) = tokio::task::spawn_blocking(move || {
-            save_as_telethon_files_with_profile(
-                &dir_owned,
-                &stem_owned,
-                &session_arc,
-                api_id_val,
-                &api_hash_owned,
-                &phone_owned,
-                &first_owned,
-                &last_owned,
-                &uname_owned,
-                Some(&device_profile_val),
-            )
-        })
-        .await
-        .map_err(|e| AppError::internal(format!("会话落盘线程异常: {e}")))??;
-
-        let now = now_str();
-        let acc = AccountRecord {
-            id: uuid::Uuid::new_v4().to_string(),
-            session_path: session_path.to_string_lossy().to_string(),
-            json_path: json_path.to_string_lossy().to_string(),
-            phone: logged_phone,
-            fingerprint: fp,
-            name: user.full_name(),
-            username: uname.to_string(),
-            status: "可用".into(),
-            about: None,
-            restriction_status: String::new(),
-            restriction_checked_at: String::new(),
-            restriction_note: String::new(),
-            restriction_raw: String::new(),
-            restriction_until: String::new(),
-            connection: guard.connection.clone(),
-            remark: if remark.trim().is_empty() {
-                "手动登录主号".into()
-            } else {
-                remark.trim().to_string()
-            },
-            tags: vec!["主号".into()],
-            is_master: true,
-            created_at: now.clone(),
-            updated_at: now,
-        };
+        let acc = finalize_logged_in_user(&guard, &user, masters_dir, remark).await?;
 
         drop(guard);
         self.sessions.lock().await.remove(login_id);
@@ -1413,6 +1458,297 @@ impl PhoneLoginManager {
             note: "登录成功，已保存并加入账号管理".into(),
             hint: None,
             account: Some(acc),
+        })
+    }
+
+    /// 发起原生 Telegram 二维码扫码登录（调用 `auth.exportLoginToken`，返回 `tg://login?token=...`）。
+    pub async fn start_qr_login(
+        &self,
+        api_id: i32,
+        api_hash: &str,
+        proxy: Option<ProxyConfig>,
+        connection: AccountConnection,
+    ) -> AppResult<QrLoginStepResult> {
+        let trimmed_hash = api_hash.trim();
+        if api_id <= 0
+            || trimmed_hash.len() != 32
+            || !trimmed_hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(AppError::bad_request("请填写有效的 API ID 和 API Hash"));
+        }
+
+        self.cleanup_expired().await;
+        if self.sessions.lock().await.len() >= 20 {
+            return Err(AppError::bad_request(
+                "当前进行中的在线登录会话过多（上限 20 个），请先完成或取消已有登录窗口后再试",
+            ));
+        }
+
+        let device_profile = pick_random_device_profile();
+        let managed =
+            ManagedClient::connect_fresh(api_id, trimmed_hash, proxy, Some(&device_profile))
+                .await?;
+
+        let export_req = tl::functions::auth::ExportLoginToken {
+            api_id,
+            api_hash: trimmed_hash.to_string(),
+            except_ids: Vec::new(),
+        };
+
+        let mut token_res = tokio::time::timeout(
+            Duration::from_secs(30),
+            managed.client.invoke(&export_req),
+        )
+        .await
+        .map_err(|_| AppError::bad_request("获取登录二维码超时，请检查网络或代理设置"))?;
+
+        // 若当前默认 DC 要求迁移（303），立即切换 home DC 并重试一次
+        if let Err(InvocationError::Rpc(ref err)) = token_res {
+            if err.code == 303 {
+                if let Some(new_dc) = err.value {
+                    managed
+                        .session
+                        .set_home_dc_id(new_dc as i32)
+                        .await
+                        .map_err(|e| AppError::internal(format!("切换 DC 失败: {e}")))?;
+                    token_res = tokio::time::timeout(
+                        Duration::from_secs(25),
+                        managed.client.invoke(&export_req),
+                    )
+                    .await
+                    .map_err(|_| AppError::bad_request("迁移 DC 后获取二维码超时"))?;
+                }
+            }
+        }
+
+        let exported = token_res.map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+        let (qr_url, expires_at) = match exported {
+            tl::enums::auth::LoginToken::Token(tok) => {
+                (format_qr_login_url(&tok.token), tok.expires)
+            }
+            tl::enums::auth::LoginToken::MigrateTo(m) => {
+                managed
+                    .session
+                    .set_home_dc_id(m.dc_id)
+                    .await
+                    .map_err(|e| AppError::internal(format!("切换 DC 失败: {e}")))?;
+                match tokio::time::timeout(
+                    Duration::from_secs(25),
+                    managed.client.invoke(&export_req),
+                )
+                .await
+                .map_err(|_| AppError::bad_request("迁移数据中心后获取二维码超时"))?
+                .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?
+                {
+                    tl::enums::auth::LoginToken::Token(tok) => {
+                        (format_qr_login_url(&tok.token), tok.expires)
+                    }
+                    _ => {
+                        return Err(AppError::bad_request(
+                            "Telegram 返回了异常的二维码令牌状态，请重试。",
+                        ));
+                    }
+                }
+            }
+            tl::enums::auth::LoginToken::Success(_) => {
+                return Err(AppError::bad_request("新会话状态异常，请重新获取二维码。"));
+            }
+        };
+
+        let login_id = uuid::Uuid::new_v4().to_string();
+        let pending = Arc::new(Mutex::new(PendingLogin {
+            managed,
+            phone: String::new(),
+            api_id,
+            api_hash: trimmed_hash.to_string(),
+            device_profile,
+            is_qr: true,
+            login_token: None,
+            password_token: None,
+            connection,
+            created_at: Instant::now(),
+        }));
+        self.sessions.lock().await.insert(login_id.clone(), pending);
+
+        Ok(QrLoginStepResult {
+            login_id,
+            stage: "waiting".into(),
+            qr_url: Some(qr_url),
+            expires_at: Some(expires_at),
+            note: "请使用手机端 Telegram（设置 → 设备 → 连接桌面设备）扫描二维码".into(),
+            hint: None,
+            account: None,
+        })
+    }
+
+    /// 轮询二维码扫码状态：自动处理 30 秒令牌刷新、跨 DC 迁移（`auth.importLoginToken`）与 2FA 密码承接。
+    pub async fn poll_qr_login(
+        &self,
+        login_id: &str,
+        masters_dir: &Path,
+        remark: &str,
+    ) -> AppResult<QrLoginStepResult> {
+        let entry = {
+            let map = self.sessions.lock().await;
+            map.get(login_id).cloned()
+        }
+        .ok_or_else(|| AppError::bad_request("扫码登录会话不存在或已过期，请重新生成二维码"))?;
+
+        let mut guard = entry.lock().await;
+        if let Some(ref pw_tok) = guard.password_token {
+            return Ok(QrLoginStepResult {
+                login_id: login_id.to_string(),
+                stage: "password_required".into(),
+                qr_url: None,
+                expires_at: None,
+                note: "扫码已确认，该账号开启了两步验证（2FA），请输入云密码完成登录。".into(),
+                hint: pw_tok.hint().map(|s| s.to_string()),
+                account: None,
+            });
+        }
+
+        let export_req = tl::functions::auth::ExportLoginToken {
+            api_id: guard.api_id,
+            api_hash: guard.api_hash.clone(),
+            except_ids: Vec::new(),
+        };
+
+        let poll_res = tokio::time::timeout(
+            Duration::from_secs(20),
+            guard.managed.client.invoke(&export_req),
+        )
+        .await
+        .map_err(|_| AppError::bad_request("轮询扫码状态超时，请检查网络或代理"))?;
+
+        let outcome = match poll_res {
+            Ok(tl::enums::auth::LoginToken::MigrateTo(m)) => {
+                // 手机端扫码账号位于其他 DC：先切换 home_dc_id，再向目标 DC 提交 importLoginToken
+                guard
+                    .managed
+                    .session
+                    .set_home_dc_id(m.dc_id)
+                    .await
+                    .map_err(|e| AppError::internal(format!("迁移目标 DC {} 失败: {e}", m.dc_id)))?;
+                let import_req = tl::functions::auth::ImportLoginToken { token: m.token };
+                tokio::time::timeout(
+                    Duration::from_secs(25),
+                    guard.managed.client.invoke(&import_req),
+                )
+                .await
+                .map_err(|_| AppError::bad_request("跨数据中心确认扫码登录超时"))?
+            }
+            other => other,
+        };
+
+        match outcome {
+            Ok(tl::enums::auth::LoginToken::Token(tok)) => Ok(QrLoginStepResult {
+                login_id: login_id.to_string(),
+                stage: "waiting".into(),
+                qr_url: Some(format_qr_login_url(&tok.token)),
+                expires_at: Some(tok.expires),
+                note: "等待手机端 Telegram 扫码确认（二维码每 30 秒自动刷新）".into(),
+                hint: None,
+                account: None,
+            }),
+            Ok(tl::enums::auth::LoginToken::MigrateTo(_)) => Ok(QrLoginStepResult {
+                login_id: login_id.to_string(),
+                stage: "waiting".into(),
+                qr_url: None,
+                expires_at: None,
+                note: "正在切换 Telegram 数据中心，请稍候…".into(),
+                hint: None,
+                account: None,
+            }),
+            Ok(tl::enums::auth::LoginToken::Success(succ)) => {
+                if matches!(
+                    succ.authorization,
+                    tl::enums::auth::Authorization::SignUpRequired(_)
+                ) {
+                    return Err(AppError::bad_request("该账号尚未完成注册，无法导入。"));
+                }
+                let user = tokio::time::timeout(
+                    Duration::from_secs(20),
+                    guard.managed.client.get_me(),
+                )
+                .await
+                .map_err(|_| AppError::bad_request("扫码成功但读取账号资料超时"))?
+                .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+
+                let acc = finalize_logged_in_user(&guard, &user, masters_dir, remark).await?;
+                drop(guard);
+                self.sessions.lock().await.remove(login_id);
+                Ok(QrLoginStepResult {
+                    login_id: login_id.to_string(),
+                    stage: "completed".into(),
+                    qr_url: None,
+                    expires_at: None,
+                    note: "扫码登录成功，已自动转换为标准协议号并加入账号管理".into(),
+                    hint: None,
+                    account: Some(acc),
+                })
+            }
+            Err(InvocationError::Rpc(rpc)) if rpc.name == "SESSION_PASSWORD_NEEDED" => {
+                let pw_res = tokio::time::timeout(
+                    Duration::from_secs(20),
+                    guard
+                        .managed
+                        .client
+                        .invoke(&tl::functions::account::GetPassword {}),
+                )
+                .await
+                .map_err(|_| AppError::bad_request("读取两步验证参数超时"))?
+                .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+                let tl::enums::account::Password::Password(pw) = pw_res;
+                let pw_tok = PasswordToken::new(pw);
+                let hint = pw_tok.hint().map(|s| s.to_string());
+                guard.password_token = Some(pw_tok);
+                Ok(QrLoginStepResult {
+                    login_id: login_id.to_string(),
+                    stage: "password_required".into(),
+                    qr_url: None,
+                    expires_at: None,
+                    note: "扫码已确认，此账号开启了两步验证（2FA），请输入密码。".into(),
+                    hint,
+                    account: None,
+                })
+            }
+            Err(InvocationError::Rpc(rpc)) if rpc.code == 303 => {
+                if let Some(new_dc) = rpc.value {
+                    let _ = guard.managed.session.set_home_dc_id(new_dc as i32).await;
+                }
+                Ok(QrLoginStepResult {
+                    login_id: login_id.to_string(),
+                    stage: "waiting".into(),
+                    qr_url: None,
+                    expires_at: None,
+                    note: "正在重定向至账号所属数据中心…".into(),
+                    hint: None,
+                    account: None,
+                })
+            }
+            Err(e) => Err(AppError::bad_request(safe_invocation_error(&e))),
+        }
+    }
+
+    /// 扫码确认后提交 2FA 两步验证云密码，复用到 `submit_secret` 的 SRP 校验与落盘链路。
+    pub async fn submit_qr_password(
+        &self,
+        login_id: &str,
+        password: &str,
+        masters_dir: &Path,
+        remark: &str,
+    ) -> AppResult<QrLoginStepResult> {
+        let step = self
+            .submit_secret(login_id, password, masters_dir, remark)
+            .await?;
+        Ok(QrLoginStepResult {
+            login_id: step.login_id,
+            stage: step.stage,
+            qr_url: None,
+            expires_at: None,
+            note: step.note,
+            hint: step.hint,
+            account: step.account,
         })
     }
 

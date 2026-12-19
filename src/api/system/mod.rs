@@ -97,6 +97,26 @@ pub async fn dashboard_handler(
                 || cfg.dedup_db_path().is_file()
                 || cfg.logs_path().is_file());
 
+        let lead_funnel = if is_support {
+            None
+        } else {
+            storage.lead_funnel_stats().ok()
+        };
+        let proxy_pool_summary = if is_support {
+            None
+        } else {
+            let list = storage.list_proxy_pool().unwrap_or_default();
+            let ok = list.iter().filter(|p| p.status == "ok").count();
+            let failed = list.iter().filter(|p| p.status == "failed").count();
+            let untested = list.len().saturating_sub(ok + failed);
+            Some(json!({
+                "total": list.len(),
+                "ok": ok,
+                "failed": failed,
+                "untested": untested,
+            }))
+        };
+
         Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "days": days,
@@ -117,6 +137,8 @@ pub async fn dashboard_handler(
             "today_direct_by_account": analytics.today_direct_by_account,
             "today_quotas": analytics.today_quotas,
             "dead_groups": analytics.dead_groups,
+            "lead_funnel": lead_funnel,
+            "proxy_pool_summary": proxy_pool_summary,
             "data_dir": if is_support { String::new() } else { cfg.data_dir.to_string_lossy().to_string() },
             "db_backend": if storage.is_mysql() { "mysql" } else { "sqlite" },
             "db_label": if is_support { String::new() } else { cfg.db_backend_label() },

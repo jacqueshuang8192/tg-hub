@@ -733,7 +733,7 @@ async function runMuteArchive(saveExcl: boolean) {
           </button>
           <button class="btn" @click="openPhoneLogin">
             <Phone class="h-3.5 w-3.5" />
-            手机号登录主号
+            扫码 / 手机登录
           </button>
           <button
             v-if="store.accounts.length > 0 && store.role === 'admin'"
@@ -986,7 +986,7 @@ async function runMuteArchive(saveExcl: boolean) {
           </button>
           <button class="btn" @click="openPhoneLogin">
             <Phone class="h-4 w-4" />
-            手机号登录主号
+            扫码 / 手机登录
           </button>
         </div>
       </div>

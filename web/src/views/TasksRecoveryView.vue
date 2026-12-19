@@ -91,6 +91,7 @@ function jobTypeLabel(t: ScheduledJob['job_type']) {
   if (t === 'broadcast') return '定时群发'
   if (t === 'login_check') return '登录体检'
   if (t === 'warmup') return '自动养号'
+  if (t === 'join_groups') return '定时加群'
   if (t === 'proxy_check') return '代理池巡检'
   return '双向体检'
 }

@@ -796,6 +796,10 @@ pub struct SaveAutoReplyRuleReq {
     pub notify_on_hit: bool,
     #[serde(default = "default_ar_cooldown")]
     pub cooldown_minutes: u64,
+    #[serde(default)]
+    pub ai_enabled: bool,
+    #[serde(default)]
+    pub ai_prompt: String,
 }
 
 fn default_plain_pm() -> String {
@@ -818,8 +822,13 @@ pub async fn save_auto_reply_rule(
         return Err(AppError::bad_request("请填写自动回复规则名称"));
     }
     let reply_text = req.reply_text.trim();
-    if reply_text.is_empty() && req.image_path.as_deref().unwrap_or("").trim().is_empty() {
-        return Err(AppError::bad_request("请填写回复文案或上传配图"));
+    if !req.ai_enabled
+        && reply_text.is_empty()
+        && req.image_path.as_deref().unwrap_or("").trim().is_empty()
+    {
+        return Err(AppError::bad_request(
+            "请填写回复文案或上传配图（或启用 AI 智能回复）",
+        ));
     }
     let match_mode = match req.match_mode.as_str() {
         "regex" => "regex".to_string(),
@@ -891,6 +900,8 @@ pub async fn save_auto_reply_rule(
             .filter(|s| !s.is_empty()),
         notify_on_hit: req.notify_on_hit,
         cooldown_minutes: req.cooldown_minutes.min(10080),
+        ai_enabled: req.ai_enabled,
+        ai_prompt: req.ai_prompt.trim().chars().take(4000).collect(),
         created_at,
         updated_at: now,
     };

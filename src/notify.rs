@@ -490,3 +490,102 @@ pub async fn translate_text_with_settings(
         .ok_or_else(|| AppError::bad_request("翻译接口未返回有效译文内容"))?;
     Ok(translated.to_string())
 }
+
+/// 借助系统设置中配置的 OpenAI 兼容大模型生成拟人私聊自动回复（结合最近对话上下文与业务知识库 Prompt）。
+pub async fn generate_ai_auto_reply(
+    settings: &AppSettings,
+    rule_prompt: &str,
+    history: &[(bool, String)],
+    sender_name: &str,
+    latest_message: &str,
+) -> AppResult<String> {
+    if !settings.translate_enabled {
+        return Err(AppError::bad_request("系统设置未启用 AI / 翻译大模型引擎"));
+    }
+    if settings.translate_provider.trim().eq_ignore_ascii_case("deepl") {
+        return Err(AppError::bad_request(
+            "AI 智能回复需在系统设置中选择 OpenAI 兼容协议（DeepL 仅支持翻译）",
+        ));
+    }
+    let api_url = settings.translate_api_url.trim();
+    if api_url.is_empty() {
+        return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
+    }
+    validate_webhook_url(api_url)?;
+    validate_webhook_resolved_ips(api_url).await?;
+
+    let model = if settings.translate_model.trim().is_empty() {
+        "gpt-4o-mini"
+    } else {
+        settings.translate_model.trim()
+    };
+    let custom_prompt: String = rule_prompt.trim().chars().take(3000).collect();
+    let sys_content = if custom_prompt.is_empty() {
+        format!(
+            "你是一名专业友好的 Telegram 人工客服。当前客户称呼：{sender_name}。请使用与客户相同的语言进行简洁、自然的纯文本回复（不超过 3 句话），不要编造未知的价格或链接。"
+        )
+    } else {
+        format!(
+            "你是一名专业友好的 Telegram 人工客服。当前客户称呼：{sender_name}。请严格依据下方业务知识与要求，使用与客户相同的语言自然简洁地回复（纯文本，不要暴露你是 AI 模型）：\n{custom_prompt}"
+        )
+    };
+
+    let mut messages = vec![json!({ "role": "system", "content": sys_content })];
+    for (outgoing, body) in history.iter().take(6) {
+        let trimmed: String = body.trim().chars().take(500).collect();
+        if trimmed.is_empty() {
+            continue;
+        }
+        messages.push(json!({
+            "role": if *outgoing { "assistant" } else { "user" },
+            "content": trimmed
+        }));
+    }
+    let latest_trimmed: String = latest_message.trim().chars().take(1000).collect();
+    let already_last = history
+        .last()
+        .map(|(out, txt)| !*out && txt.trim() == latest_trimmed)
+        .unwrap_or(false);
+    if !already_last && !latest_trimmed.is_empty() {
+        messages.push(json!({ "role": "user", "content": latest_trimmed }));
+    }
+
+    let payload = json!({
+        "model": model,
+        "temperature": 0.5,
+        "max_tokens": 400,
+        "messages": messages,
+    });
+
+    let client = build_telegram_bot_client(settings)?;
+    let mut req = client.post(api_url).json(&payload);
+    let api_key = settings.translate_api_key.trim();
+    if !api_key.is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+    let resp = tokio::time::timeout(Duration::from_secs(18), req.send())
+        .await
+        .map_err(|_| AppError::bad_request("AI 回复接口超时 (18s)"))?
+        .map_err(|e| AppError::bad_request(format!("AI 回复请求失败: {}", e.without_url())))?;
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(120).collect();
+        return Err(AppError::bad_request(format!("AI 回复 HTTP {code}: {snippet}")));
+    }
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::bad_request(format!("解析 AI 回复响应失败: {e}")))?;
+    let reply = val
+        .get("choices")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::bad_request("AI 接口未返回有效回复正文"))?;
+    Ok(reply.chars().take(2000).collect())
+}

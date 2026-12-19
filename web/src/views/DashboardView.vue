@@ -22,6 +22,8 @@ const accountStats = computed(() => store.dashboard?.account_stats || [])
 const opBreakdown = computed(() => store.dashboard?.op_breakdown || [])
 const tagHealth = computed(() => store.dashboard?.tag_health || [])
 const deadGroups = computed(() => store.dashboard?.dead_groups || [])
+const leadFunnel = computed(() => store.dashboard?.lead_funnel || null)
+const proxyPoolSummary = computed(() => store.dashboard?.proxy_pool_summary || null)
 const todayQuotas = computed(() => store.dashboard?.today_quotas || [])
 const todayQuotaTotals = computed(() => {
   let direct = 0
@@ -363,6 +365,77 @@ const isSupportRole = computed(() => store.role === 'support')
           </div>
         </div>
       </div>
+    </section>
+
+    <!-- Band 2.5: 线索池 CRM 漏斗 & 代理资产池健康全景卡片 -->
+    <section
+      v-if="!isSupportRole && (leadFunnel || proxyPoolSummary)"
+      class="grid grid-cols-1 gap-2 lg:grid-cols-12"
+    >
+      <button
+        v-if="leadFunnel"
+        class="card-interactive flex flex-wrap items-center justify-between gap-4 p-4 text-left lg:col-span-7"
+        @click="emit('navigate', 'leads')"
+      >
+        <div>
+          <div class="flex items-center gap-2">
+            <span class="text-[13px] font-semibold text-[var(--ink)]">线索池 CRM 转化漏斗</span>
+            <span class="badge badge-blue tabular-nums">共 {{ leadFunnel.total }} 条线索</span>
+          </div>
+          <div class="mt-2 flex flex-wrap items-center gap-3 text-xs text-[var(--muted)] tabular-nums">
+            <span>待触达 <strong class="text-[var(--ink)]">{{ leadFunnel.new_count }}</strong></span>
+            <span>已私信 <strong class="text-[var(--ink)]">{{ leadFunnel.contacted }}</strong></span>
+            <span>已回复 <strong class="text-[var(--accent)]">{{ leadFunnel.replied }}</strong></span>
+            <span>已转化 <strong class="text-emerald-600 dark:text-emerald-400">{{ leadFunnel.converted }}</strong></span>
+          </div>
+        </div>
+        <div class="flex items-center gap-4 text-right tabular-nums">
+          <div>
+            <div class="text-[10.5px] text-[var(--muted)]">回复率</div>
+            <div class="text-[18px] font-bold text-[var(--ink)]">{{ leadFunnel.reply_rate_pct.toFixed(1) }}%</div>
+          </div>
+          <div>
+            <div class="text-[10.5px] text-[var(--muted)]">转化率</div>
+            <div class="text-[18px] font-bold text-emerald-600 dark:text-emerald-400">
+              {{ leadFunnel.conversion_rate_pct.toFixed(1) }}%
+            </div>
+          </div>
+          <ArrowUpRight class="h-4 w-4 text-[var(--muted)]" />
+        </div>
+      </button>
+
+      <button
+        v-if="proxyPoolSummary"
+        class="card-interactive flex flex-wrap items-center justify-between gap-4 p-4 text-left lg:col-span-5"
+        :class="
+          proxyPoolSummary.failed > 0
+            ? 'border-rose-300/80 dark:border-rose-500/40'
+            : ''
+        "
+        @click="emit('navigate', 'accounts')"
+      >
+        <div>
+          <div class="flex items-center gap-2">
+            <span class="text-[13px] font-semibold text-[var(--ink)]">持久化代理资产池</span>
+            <span
+              v-if="proxyPoolSummary.failed > 0"
+              class="badge badge-red tabular-nums"
+            >
+              {{ proxyPoolSummary.failed }} 节点失效
+            </span>
+            <span v-else class="badge badge-green tabular-nums">
+              {{ proxyPoolSummary.total > 0 ? '全部正常' : '未导入' }}
+            </span>
+          </div>
+          <div class="mt-2 flex flex-wrap items-center gap-3 text-xs text-[var(--muted)] tabular-nums">
+            <span>总计 <strong class="text-[var(--ink)]">{{ proxyPoolSummary.total }}</strong></span>
+            <span>健康 <strong class="text-emerald-600 dark:text-emerald-400">{{ proxyPoolSummary.ok }}</strong></span>
+            <span>失效 <strong class="text-rose-600 dark:text-rose-400">{{ proxyPoolSummary.failed }}</strong></span>
+            <span>待测 <strong class="text-[var(--ink)]">{{ proxyPoolSummary.untested }}</strong></span>
+          </div>
+        </div>
+        <ArrowUpRight class="h-4 w-4 shrink-0 text-[var(--muted)]" />
+      </button>
     </section>
 
     <!-- Band 3: 12-Col Asymmetric Deck (Filled Bar Workflow Stack + Live Task Feed) -->

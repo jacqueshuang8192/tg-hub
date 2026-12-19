@@ -854,7 +854,7 @@ impl Storage {
     ) -> Option<ScheduledJob> {
         if !matches!(
             job.job_type.as_str(),
-            "broadcast" | "warmup" | "login_check" | "restriction_check" | "proxy_check"
+            "broadcast" | "warmup" | "join_groups" | "login_check" | "restriction_check" | "proxy_check"
         ) || !matches!(job.schedule_kind.as_str(), "once" | "daily")
         {
             return None;

@@ -11,7 +11,7 @@ use crate::error::{AppError, AppResult};
 use crate::models::{BroadcastTarget, MessageTemplate, ScheduledJob, TargetPreset};
 use crate::scheduler::execute_scheduled_job;
 use crate::storage::now_str;
-use crate::tasks::workers::{BroadcastTaskConfig, WarmupTaskConfig};
+use crate::tasks::workers::{BroadcastTaskConfig, JoinGroupsTaskConfig, WarmupTaskConfig};
 use crate::telegram::parser::render_spintax;
 
 /// 获取全部已保存的话术模板。
@@ -474,6 +474,34 @@ pub(crate) fn validate_schedule_payload(
                 if iv > 86_400 {
                     return Err(AppError::bad_request("定时体检间隔不能超过 86400 秒"));
                 }
+            }
+        }
+        "join_groups" => {
+            let mut cfg: JoinGroupsTaskConfig = serde_json::from_value(payload.clone())
+                .map_err(|e| AppError::bad_request(format!("定时加群配置格式无效: {e}")))?;
+            if cfg.targets.is_empty() {
+                if let Some(raw_text) = payload.get("text").and_then(|v| v.as_str()) {
+                    cfg.targets = crate::telegram::parser::parse_group_targets(raw_text)?;
+                }
+            }
+            if cfg.targets.is_empty() {
+                return Err(AppError::bad_request("定时加群计划至少需要一个目标群组/频道链接"));
+            }
+            if cfg.group_interval > 86_400 {
+                return Err(AppError::bad_request("定时加群单群间隔不能超过 86400 秒"));
+            }
+            if let Some(mx) = cfg.group_interval_max {
+                if mx < cfg.group_interval || mx > 86_400 {
+                    return Err(AppError::bad_request(
+                        "定时加群随机间隔上限必须不小于下限且不超过 86400 秒",
+                    ));
+                }
+            }
+            if cfg.account_interval > 86_400 {
+                return Err(AppError::bad_request("定时加群账号间隔不能超过 86400 秒"));
+            }
+            if cfg.daily_limit_per_account > 1000 {
+                return Err(AppError::bad_request("定时加群单号日上限不能超过 1000 群"));
             }
         }
         "proxy_check" => {}

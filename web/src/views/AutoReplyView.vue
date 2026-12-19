@@ -16,6 +16,7 @@ import {
   Plus,
   Power,
   RotateCcw,
+  Sparkles,
   Square,
   Trash2,
   X,
@@ -38,6 +39,8 @@ const ruleImagePath = ref<string | null>(null)
 const ruleImagePreview = ref<string>('')
 const ruleCooldown = ref(60)
 const ruleNotifyOnHit = ref(false)
+const ruleAiEnabled = ref(false)
+const ruleAiPrompt = ref('')
 const ruleEnabled = ref(true)
 const uploadingImg = ref(false)
 const savingRule = ref(false)
@@ -77,6 +80,8 @@ function resetRuleForm() {
   ruleImagePreview.value = ''
   ruleCooldown.value = 60
   ruleNotifyOnHit.value = false
+  ruleAiEnabled.value = false
+  ruleAiPrompt.value = ''
   ruleEnabled.value = true
 }
 
@@ -94,6 +99,8 @@ function loadRuleForEdit(r: AutoReplyRule) {
   ruleImagePreview.value = ''
   ruleCooldown.value = r.cooldown_minutes
   ruleNotifyOnHit.value = r.notify_on_hit
+  ruleAiEnabled.value = !!r.ai_enabled
+  ruleAiPrompt.value = r.ai_prompt || ''
   ruleEnabled.value = r.enabled
 }
 
@@ -129,8 +136,8 @@ async function submitRule() {
   if (ruleMatchMode.value !== 'any' && keywords.length === 0) {
     return toast('非兜底模式请至少填写一个触发关键词', 'error')
   }
-  if (!ruleReplyText.value.trim() && !ruleImagePath.value) {
-    return toast('请填写回复文案或上传配图', 'error')
+  if (!ruleAiEnabled.value && !ruleReplyText.value.trim() && !ruleImagePath.value) {
+    return toast('请填写回复文案或上传配图（或开启 AI 智能回复）', 'error')
   }
   savingRule.value = true
   try {
@@ -147,6 +154,8 @@ async function submitRule() {
       image_path: ruleImagePath.value,
       notify_on_hit: ruleNotifyOnHit.value,
       cooldown_minutes: Math.max(0, Number(ruleCooldown.value) || 0),
+      ai_enabled: ruleAiEnabled.value,
+      ai_prompt: ruleAiPrompt.value.trim(),
     })
     toast(editingId.value ? '自动回复规则已更新（运行中任务自动热加载）' : '自动回复规则已创建', 'success')
     resetRuleForm()
@@ -348,10 +357,34 @@ function matchModeLabel(m: string): string {
             </div>
           </div>
 
+          <div class="rounded-[6px] border border-[var(--border)] bg-[var(--surface-alt)]/70 p-3 space-y-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <label class="flex cursor-pointer items-center gap-2 text-xs font-medium text-[var(--ink)]">
+                <input v-model="ruleAiEnabled" type="checkbox" />
+                <Sparkles class="h-3.5 w-3.5 text-violet-500" />
+                <span>启用 AI 拟人智能回复（读取最近 6 条对话上下文）</span>
+              </label>
+              <span class="text-[11px] text-[var(--muted)]">
+                复用「系统设置 → 翻译与 AI 模型」接口配置；超时/故障时自动降级为下方静态话术
+              </span>
+            </div>
+            <div v-if="ruleAiEnabled">
+              <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">
+                AI 角色设定与业务知识库提示词（System Prompt，留空使用默认专业客服人设）
+              </label>
+              <textarea
+                v-model="ruleAiPrompt"
+                rows="3"
+                class="textarea text-xs"
+                placeholder="例如：你是 XX 品牌海外客服专员，语气友好简短（不超过 2 句话），使用客户相同的语言回复。套餐：基础版 29U/月，专业版 79U/月；如需人工开通请引导客户留下邮箱。"
+              ></textarea>
+            </div>
+          </div>
+
           <div class="space-y-1.5">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <label class="block text-xs font-medium text-[var(--ink-secondary)]">
-                自动回复内容（支持 <code>{你好|您好}</code> 与
+                {{ ruleAiEnabled ? 'AI 故障兜底话术（强烈建议填写，支持 Spintax 与变量）' : '自动回复内容' }}（支持 <code>{你好|您好}</code> 与
                 <code v-pre>{{name}}</code> / <code v-pre>{{username}}</code> / <code v-pre>{{keyword}}</code>）
               </label>
               <select v-model="ruleParseMode" class="select !w-auto !py-1 !text-xs">
@@ -452,6 +485,9 @@ function matchModeLabel(m: string): string {
                   <span class="badge badge-gray mono">P{{ r.priority }}</span>
                   <span class="font-semibold text-[var(--ink)]">{{ r.name }}</span>
                   <span class="badge badge-blue">{{ matchModeLabel(r.match_mode) }}</span>
+                  <span v-if="r.ai_enabled" class="badge bg-violet-100 text-violet-700 dark:bg-violet-950/60 dark:text-violet-300">
+                    <Sparkles class="mr-0.5 inline h-3 w-3" />AI 智能
+                  </span>
                   <span v-if="r.parse_mode && r.parse_mode !== 'plain'" class="badge badge-gray uppercase">
                     {{ r.parse_mode }}
                   </span>
@@ -486,7 +522,14 @@ function matchModeLabel(m: string): string {
                 </span>
               </div>
               <p class="mt-2 line-clamp-2 text-[var(--ink-secondary)]">
-                {{ r.reply_text || '（仅发送配图）' }}
+                <template v-if="r.ai_enabled">
+                  <span class="font-medium text-violet-600 dark:text-violet-300">[AI 提示词]</span>
+                  {{ r.ai_prompt || '默认拟人客服人设' }}
+                  <span v-if="r.reply_text" class="text-[var(--muted)]"> · 兜底：{{ r.reply_text }}</span>
+                </template>
+                <template v-else>
+                  {{ r.reply_text || '（仅发送配图）' }}
+                </template>
               </p>
             </div>
           </div>

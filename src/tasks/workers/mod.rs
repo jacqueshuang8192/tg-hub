@@ -16,6 +16,8 @@ mod profile_tasks;
 mod warmup_tasks;
 
 pub use auto_reply_tasks::AutoReplyTaskConfig;
+#[cfg(test)]
+pub(crate) use broadcast_tasks::is_broadcast_round_fully_skipped;
 pub use warmup_tasks::WarmupTaskConfig;
 pub(crate) use warmup_tasks::resolve_warmup_account_ids;
 
@@ -110,7 +112,12 @@ pub struct ProfileEditTaskConfig {
 /// 批量加群任务配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JoinGroupsTaskConfig {
+    #[serde(default)]
     pub account_ids: Vec<String>,
+    /// 定时加群动态分组标签（非空时调度器按标签动态拉取当前健康账号）
+    #[serde(default)]
+    pub account_tags: Vec<String>,
+    #[serde(default)]
     pub targets: Vec<GroupTarget>,
     #[serde(default = "default_interval_10")]
     pub group_interval: u64,

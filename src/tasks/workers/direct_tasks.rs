@@ -597,7 +597,13 @@ pub(super) async fn run_direct(
     }
     drop(tx);
 
-    let mut seq = 0i64;
+    // 断点恢复时从该任务已有明细最大 seq 接续递增，防止序号回零与进度总数回退
+    let mut seq: i64 = mgr
+        .storage
+        .list_task_items(&task.id)
+        .ok()
+        .and_then(|v| v.iter().map(|i| i.seq).max())
+        .unwrap_or(skip_keys.len() as i64);
     let mut sent_any = false;
     let mut seen_this_task: HashSet<i64> = HashSet::new();
     // 批量单发、发言者监控、关键词检测与指定名单私发默认统一接入全局防重账本与黑名单保护
@@ -622,7 +628,7 @@ pub(super) async fn run_direct(
         seq += 1;
         {
             let mut t = task_lock.lock().unwrap();
-            t.total = seq as usize;
+            t.total = t.total.max(seq as usize);
         }
         let rec_label = if rec.username.is_empty() {
             format!("{} ({})", rec.name, rec.user_id)

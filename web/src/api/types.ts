@@ -196,7 +196,7 @@ export interface TargetPreset {
 export interface ScheduledJob {
   id: string
   name: string
-  job_type: 'broadcast' | 'login_check' | 'restriction_check' | 'warmup' | 'proxy_check'
+  job_type: 'broadcast' | 'login_check' | 'restriction_check' | 'warmup' | 'join_groups' | 'proxy_check'
   schedule_kind: 'once' | 'daily'
   run_at: string
   daily_time: string
@@ -398,8 +398,34 @@ export interface AutoReplyRule {
   image_path?: string | null
   notify_on_hit: boolean
   cooldown_minutes: number
+  ai_enabled?: boolean
+  ai_prompt?: string
   created_at: string
   updated_at: string
+}
+
+export interface LinkPrecheckItem {
+  link: string
+  label: string
+  target_kind: 'public' | 'invite' | 'folder'
+  status: 'ok' | 'already_joined' | 'approval_required' | 'paid' | 'invalid' | 'error'
+  entity_type: string
+  title: string
+  participants_count: number | null
+  request_needed: boolean
+  is_broadcast: boolean
+  note: string
+}
+
+export interface LinkPrecheckResponse {
+  account_id: string
+  account_label: string
+  total: number
+  valid_count: number
+  invalid_count: number
+  channel_count: number
+  approval_count: number
+  items: LinkPrecheckItem[]
 }
 
 export interface ScrapedLead {
@@ -555,6 +581,13 @@ export interface DashboardData {
   today_direct_by_account?: Record<string, number>
   today_quotas?: AccountDailyQuotaSummary[]
   dead_groups?: DeadGroupDiagnostic[]
+  lead_funnel?: LeadFunnelStats | null
+  proxy_pool_summary?: {
+    total: number
+    ok: number
+    failed: number
+    untested: number
+  } | null
   data_dir: string
   db_backend?: 'sqlite' | 'mysql'
   db_label?: string

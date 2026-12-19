@@ -3,8 +3,8 @@
  * 批量加群视图：支持公开链接、私有邀请码、共享文件夹与主号群组同步，自动暂存草稿至 sessionStorage。
  */
 import { computed, ref, watch } from 'vue'
-import { FolderSync, Sparkles } from 'lucide-vue-next'
-import { accountLabel, api, statusBadgeClass } from '../api/client'
+import { CalendarClock, FolderSync, SearchCheck, Sparkles, Trash2 } from 'lucide-vue-next'
+import { accountLabel, api, statusBadgeClass, type LinkPrecheckResponse } from '../api/client'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
 import {
   createDraftController,
@@ -12,7 +12,7 @@ import {
   removeSessionDraft,
   writeSessionDraft,
 } from '../composables/useSessionDraft'
-import { askConfirm, store, toast } from '../stores/app'
+import { askConfirm, refreshSchedules, store, toast } from '../stores/app'
 
 const DRAFT_KEY = 'tg_panel_draft_join'
 const draftCtrl = createDraftController()
@@ -86,6 +86,34 @@ const syncExcludeMasterId = ref('')
 const organizing = ref(false)
 const creating = ref(false)
 
+// 批量链接预检验活状态
+const precheckProbeAccountId = ref('')
+const prechecking = ref(false)
+const precheckResult = ref<LinkPrecheckResponse | null>(null)
+
+// 定时加群计划弹窗状态
+const showSchedModal = ref(false)
+const schedName = ref('每日分批自动加群')
+const schedKind = ref<'daily' | 'once'>('daily')
+const schedDailyTime = ref('10:00')
+const schedRunAt = ref('')
+const schedJitter = ref(15)
+const schedWeekdays = ref<number[]>([])
+const schedAccountTags = ref('')
+const savingSched = ref(false)
+
+const healthyAccounts = computed(() => store.accounts.filter((a) => a.status !== '登录失效'))
+const availableTags = computed(() => {
+  const s = new Set<string>()
+  for (const a of store.accounts) {
+    for (const t of a.tags || []) {
+      const v = t.trim()
+      if (v) s.add(v)
+    }
+  }
+  return Array.from(s).sort()
+})
+
 /** 同步裁剪从草稿恢复或已删除的账号勾选 ID，避免幽灵计数和提交已删账号。 */
 watch(
   () => store.accounts,
@@ -132,6 +160,154 @@ async function organizeLinks() {
     toast(e.message, 'error')
   } finally {
     organizing.value = false
+  }
+}
+
+async function runPrecheckLinks() {
+  if (prechecking.value) return
+  if (!linksText.value.trim()) return toast('请先粘贴待检测的群组或频道链接', 'error')
+  let probeId = precheckProbeAccountId.value
+  if (!probeId || !healthyAccounts.value.some((a) => a.id === probeId)) {
+    const firstSelected = Array.from(selectedIds.value).find((id) =>
+      healthyAccounts.value.some((a) => a.id === id),
+    )
+    probeId = firstSelected || healthyAccounts.value[0]?.id || ''
+    precheckProbeAccountId.value = probeId
+  }
+  if (!probeId) return toast('当前没有可用的健康账号用于探测验活', 'error')
+  prechecking.value = true
+  try {
+    const res = await api.precheckGroupLinks(probeId, linksText.value)
+    precheckResult.value = res
+    toast(
+      `验活完成：有效 ${res.valid_count} / 总 ${res.total}（失效 ${res.invalid_count}，频道 ${res.channel_count}，需审批 ${res.approval_count}）`,
+      res.invalid_count > 0 ? 'info' : 'success',
+    )
+  } catch (e: any) {
+    toast(e.message || '批量验活失败', 'error')
+  } finally {
+    prechecking.value = false
+  }
+}
+
+function filterPrecheckedLinks(opts: { dropChannels?: boolean; dropApproval?: boolean }) {
+  if (!precheckResult.value) return
+  const kept = precheckResult.value.items.filter((it) => {
+    const valid =
+      it.status === 'ok' || it.status === 'already_joined' || it.status === 'approval_required'
+    if (!valid) return false
+    if (opts.dropChannels && it.is_broadcast) return false
+    if (opts.dropApproval && it.request_needed) return false
+    return true
+  })
+  const removed = precheckResult.value.items.length - kept.length
+  linksText.value = kept.map((it) => it.link).join('\n')
+  precheckResult.value = {
+    ...precheckResult.value,
+    items: kept,
+    total: kept.length,
+    valid_count: kept.length,
+    invalid_count: 0,
+    channel_count: kept.filter((i) => i.is_broadcast).length,
+    approval_count: kept.filter((i) => i.request_needed).length,
+  }
+  toast(`已剔除 ${removed} 条目标，保留 ${kept.length} 条可用链接`, 'success')
+}
+
+function precheckStatusBadge(status: string): string {
+  if (status === 'ok') return 'badge-green'
+  if (status === 'already_joined') return 'badge-blue'
+  if (status === 'approval_required') return 'badge-amber'
+  return 'badge-red'
+}
+
+function precheckStatusText(status: string): string {
+  if (status === 'ok') return '可加入'
+  if (status === 'already_joined') return '探测号已在内'
+  if (status === 'approval_required') return '需审批'
+  if (status === 'paid') return '付费频道'
+  if (status === 'invalid') return '已失效'
+  return '探测异常'
+}
+
+function openScheduleModal() {
+  if (!linksText.value.trim()) return toast('请先填写目标群组/频道链接', 'error')
+  if (taskName.value.trim()) schedName.value = taskName.value.trim()
+  showSchedModal.value = true
+}
+
+function toggleSchedWeekday(d: number) {
+  if (schedWeekdays.value.includes(d)) {
+    schedWeekdays.value = schedWeekdays.value.filter((x) => x !== d)
+  } else {
+    schedWeekdays.value = [...schedWeekdays.value, d].sort((a, b) => a - b)
+  }
+}
+
+function toggleSchedTagChip(tag: string) {
+  const list = schedAccountTags.value
+    .split(/[,，\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const idx = list.indexOf(tag)
+  if (idx >= 0) list.splice(idx, 1)
+  else list.push(tag)
+  schedAccountTags.value = list.join(', ')
+}
+
+async function saveJoinSchedule() {
+  if (savingSched.value) return
+  if (!schedName.value.trim()) return toast('请填写定时计划名称', 'error')
+  if (!linksText.value.trim()) return toast('请先填写目标链接', 'error')
+  const tags = schedAccountTags.value
+    .split(/[,，\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const ids = Array.from(selectedIds.value).filter((id) => id !== syncExcludeMasterId.value)
+  if (tags.length === 0 && ids.length === 0) {
+    return toast('请勾选加群账号，或在下方填写动态分组标签', 'error')
+  }
+  savingSched.value = true
+  try {
+    const parsed = await api.parseLinks(linksText.value)
+    linksText.value = parsed.formatted
+    const maxVal =
+      groupIntervalMax.value === '' || groupIntervalMax.value === null
+        ? null
+        : Number(groupIntervalMax.value)
+    const jitter =
+      schedKind.value === 'daily'
+        ? Math.max(0, Math.min(180, Number(schedJitter.value) || 0))
+        : 0
+    await api.saveSchedule({
+      name: schedName.value.trim(),
+      job_type: 'join_groups',
+      schedule_kind: schedKind.value,
+      daily_time: schedKind.value === 'daily' ? schedDailyTime.value : '',
+      run_at: schedKind.value === 'once' ? schedRunAt.value : '',
+      enabled: true,
+      payload: {
+        account_ids: tags.length > 0 ? [] : ids,
+        account_tags: tags,
+        targets: parsed.targets,
+        group_interval: Number(groupInterval.value) || 10,
+        group_interval_max: maxVal && maxVal > 0 ? maxVal : null,
+        account_interval: Number(accountInterval.value) || 3,
+        concurrency: Number(concurrency.value) || 1,
+        daily_limit_per_account: Math.max(0, Number(dailyLimitPerAccount.value) || 0),
+        shuffle_targets: shuffleTargets.value,
+        auto_mute_archive: autoMuteArchive.value,
+        jitter_minutes: jitter,
+        weekdays: schedKind.value === 'daily' ? [...schedWeekdays.value] : [],
+      },
+    })
+    await refreshSchedules()
+    showSchedModal.value = false
+    toast('已加入定时加群计划（可在「任务与恢复」页面随时管理或试跑）', 'success')
+  } catch (e: any) {
+    toast(e.message || '保存定时加群计划失败', 'error')
+  } finally {
+    savingSched.value = false
   }
 }
 
@@ -306,6 +482,15 @@ async function del(id: string) {
               <Sparkles class="h-3.5 w-3.5" />
               {{ organizing ? '整理中…' : '整理去重' }}
             </button>
+            <button
+              class="btn btn-sm"
+              :disabled="prechecking || healthyAccounts.length === 0"
+              title="使用单个健康账号无痕探测目标链接有效性、群人数、是否纯广播频道或需审批（单次上限 50 条）"
+              @click="runPrecheckLinks"
+            >
+              <SearchCheck class="h-3.5 w-3.5 text-emerald-600" />
+              {{ prechecking ? '验活探测中…' : '批量验活' }}
+            </button>
           </div>
         </div>
         <input v-model="taskName" class="input" placeholder="任务名称（可选，留空自动生成）" />
@@ -380,11 +565,117 @@ async function del(id: string) {
                 已解析 {{ parseInfo.count }} 个（文件夹 {{ parseInfo.folder_count }}）
               </span>
             </div>
-            <button class="btn btn-primary" :disabled="creating" @click="createJoinTask">
-              {{ creating ? '创建中…' : '创建加群任务' }}
-            </button>
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                class="btn"
+                title="将当前目标链接、每日限额与静音归档参数保存为每日自动定时加群计划"
+                @click="openScheduleModal"
+              >
+                <CalendarClock class="h-3.5 w-3.5" />
+                加入定时加群
+              </button>
+              <button class="btn btn-primary" :disabled="creating" @click="createJoinTask">
+                {{ creating ? '创建中…' : '创建加群任务' }}
+              </button>
+            </div>
           </div>
         </div>
+      </div>
+    </div>
+
+    <!-- Precheck Results Panel -->
+    <div v-if="precheckResult" class="card overflow-hidden">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-5 py-3">
+        <div class="flex flex-wrap items-center gap-2">
+          <SearchCheck class="h-4 w-4 text-emerald-600" />
+          <h3 class="text-[14px] font-semibold text-slate-900">链接预检验活结果</h3>
+          <span class="badge badge-green tabular-nums">有效 {{ precheckResult.valid_count }}</span>
+          <span v-if="precheckResult.invalid_count > 0" class="badge badge-red tabular-nums">
+            失效/付费 {{ precheckResult.invalid_count }}
+          </span>
+          <span v-if="precheckResult.channel_count > 0" class="badge badge-amber tabular-nums">
+            广播频道 {{ precheckResult.channel_count }}
+          </span>
+          <span v-if="precheckResult.approval_count > 0" class="badge badge-gray tabular-nums">
+            需审批 {{ precheckResult.approval_count }}
+          </span>
+          <span class="text-[11px] text-slate-400">探测号：{{ precheckResult.account_label }}</span>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <select
+            v-model="precheckProbeAccountId"
+            class="select !w-auto !py-1 !text-xs"
+            title="切换探测账号"
+          >
+            <option v-for="a in healthyAccounts" :key="a.id" :value="a.id">
+              {{ accountLabel(a) }}
+            </option>
+          </select>
+          <button
+            v-if="precheckResult.invalid_count > 0"
+            type="button"
+            class="btn btn-xs"
+            @click="filterPrecheckedLinks({})"
+          >
+            <Trash2 class="h-3 w-3" />
+            剔除失效链接
+          </button>
+          <button
+            v-if="precheckResult.invalid_count > 0 || precheckResult.channel_count > 0"
+            type="button"
+            class="btn btn-xs"
+            @click="filterPrecheckedLinks({ dropChannels: true })"
+          >
+            <Trash2 class="h-3 w-3" />
+            剔除失效与频道
+          </button>
+          <button
+            v-if="precheckResult.approval_count > 0"
+            type="button"
+            class="btn btn-xs"
+            @click="filterPrecheckedLinks({ dropChannels: true, dropApproval: true })"
+          >
+            仅留免审群组
+          </button>
+          <button type="button" class="btn btn-ghost btn-xs" @click="precheckResult = null">
+            收起
+          </button>
+        </div>
+      </div>
+      <div class="table-wrap max-h-72 overflow-y-auto">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>目标链接</th>
+              <th>状态</th>
+              <th>类型</th>
+              <th>群组/频道名称</th>
+              <th>人数/规模</th>
+              <th>说明</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="it in precheckResult.items" :key="it.link">
+              <td class="mono max-w-[220px] truncate text-xs text-slate-700" :title="it.link">
+                {{ it.label || it.link }}
+              </td>
+              <td>
+                <span class="badge" :class="precheckStatusBadge(it.status)">
+                  {{ precheckStatusText(it.status) }}
+                </span>
+              </td>
+              <td class="text-xs text-slate-600">{{ it.entity_type }}</td>
+              <td class="max-w-[200px] truncate text-xs font-medium text-slate-800" :title="it.title">
+                {{ it.title || '-' }}
+              </td>
+              <td class="tabular-nums text-xs text-slate-600">
+                {{ it.participants_count !== null ? it.participants_count.toLocaleString() : '-' }}
+              </td>
+              <td class="text-xs text-slate-500">{{ it.note }}</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
     </div>
 
@@ -433,6 +724,98 @@ async function del(id: string) {
             </tr>
           </tbody>
         </table>
+      </div>
+    </div>
+
+    <!-- Schedule Join Groups Modal -->
+    <div v-if="showSchedModal" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="showSchedModal = false">
+      <div class="modal-panel w-full max-w-lg p-6">
+        <h3 class="text-[15.5px] font-semibold text-slate-900">保存为定时加群计划</h3>
+        <p class="mt-1 text-xs text-slate-500">
+          配合「单号日上限（如 5–10 群）+ 随机打乱 + 每日随机抖动」，可让新号库每天温和渐进扩群，大幅降低批量入群风控。
+        </p>
+        <div class="mt-4 space-y-3">
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-600">计划名称</label>
+            <input v-model="schedName" class="input" placeholder="例如：新号每日渐进加群" />
+          </div>
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-600">调度周期</label>
+              <select v-model="schedKind" class="select">
+                <option value="daily">每日循环执行</option>
+                <option value="once">单次定时执行</option>
+              </select>
+            </div>
+            <div v-if="schedKind === 'daily'">
+              <label class="mb-1 block text-xs font-medium text-slate-600">每日触发时间</label>
+              <input v-model="schedDailyTime" type="time" class="input tabular-nums" />
+            </div>
+            <div v-else>
+              <label class="mb-1 block text-xs font-medium text-slate-600">单次执行时间</label>
+              <input v-model="schedRunAt" type="datetime-local" class="input tabular-nums" />
+            </div>
+          </div>
+          <div v-if="schedKind === 'daily'" class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-600">随机抖动（±分钟，防整点特征）</label>
+              <input v-model.number="schedJitter" type="number" min="0" max="180" class="input tabular-nums" />
+            </div>
+            <div>
+              <label class="mb-1 block text-xs font-medium text-slate-600">执行星期（不选为每天）</label>
+              <div class="flex flex-wrap gap-1 pt-1">
+                <button
+                  v-for="(lbl, idx) in ['一', '二', '三', '四', '五', '六', '日']"
+                  :key="idx"
+                  type="button"
+                  class="rounded px-2 py-1 text-[11px] font-medium transition-colors"
+                  :class="
+                    schedWeekdays.includes(idx + 1)
+                      ? 'bg-[var(--accent)] text-white'
+                      : 'bg-[var(--surface-alt)] text-slate-600 hover:bg-[var(--surface-hover)]'
+                  "
+                  @click="toggleSchedWeekday(idx + 1)"
+                >
+                  周{{ lbl }}
+                </button>
+              </div>
+            </div>
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-slate-600">
+              动态账号标签（可选，逗号分隔；留空则使用当前勾选的 {{ selectedIds.size }} 个账号）
+            </label>
+            <input
+              v-model="schedAccountTags"
+              class="input text-xs"
+              placeholder="例如：新号, 推广组A（每次触发时自动拉取命中标签的健康号）"
+            />
+            <div v-if="availableTags.length > 0" class="mt-1.5 flex flex-wrap gap-1">
+              <button
+                v-for="tag in availableTags"
+                :key="tag"
+                type="button"
+                class="rounded bg-[var(--surface-alt)] px-2 py-0.5 text-[11px] text-slate-600 hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                @click="toggleSchedTagChip(tag)"
+              >
+                + {{ tag }}
+              </button>
+            </div>
+          </div>
+          <div class="rounded-[6px] bg-[var(--surface-alt)] px-3 py-2 text-[11px] text-slate-600">
+            将继承当前页面的目标链接、间隔（{{ groupInterval }}s）、单号日上限（{{
+              dailyLimitPerAccount > 0 ? `${dailyLimitPerAccount} 群` : '不限'
+            }}）、{{ shuffleTargets ? '随机乱序' : '按序' }}与{{
+              autoMuteArchive ? '入群静音归档' : '常规通知'
+            }}设置。
+          </div>
+        </div>
+        <div class="mt-5 flex justify-end gap-2">
+          <button type="button" class="btn" @click="showSchedModal = false">取消</button>
+          <button type="button" class="btn btn-primary" :disabled="savingSched" @click="saveJoinSchedule">
+            {{ savingSched ? '保存中…' : '保存定时加群计划' }}
+          </button>
+        </div>
       </div>
     </div>
 

@@ -35,6 +35,59 @@ pub async fn parse_links(Json(req): Json<ParseLinksReq>) -> AppResult<Json<serde
 }
 
 #[derive(Debug, Deserialize)]
+pub struct PrecheckLinksReq {
+    pub account_id: String,
+    pub text: String,
+}
+
+/// 批量轻量化预检验活目标群组/频道/共享文件夹链接（不实际加群，单次上限 50 条）。
+pub async fn precheck_links(
+    State(state): State<AppState>,
+    Json(req): Json<PrecheckLinksReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc_id = req.account_id.trim();
+    if acc_id.is_empty() {
+        return Err(AppError::bad_request("请选择一个用于探测验活的健康账号。"));
+    }
+    let targets = parse_group_targets(&req.text)?;
+    if targets.len() > 50 {
+        return Err(AppError::bad_request(
+            "单次批量验活最多支持 50 条链接，请分批检测以免触发官方限频。",
+        ));
+    }
+    let account = state
+        .storage
+        .get_account(acc_id)?
+        .ok_or_else(|| AppError::not_found("指定的探测账号不存在"))?;
+    if account.status == "登录失效" {
+        return Err(AppError::bad_request("该探测账号已登录失效，请换一个健康账号。"));
+    }
+    let settings = state.storage.get_settings()?;
+    let lease = state
+        .history_pool
+        .acquire_task_session(&account, &settings)
+        .await?;
+    let items = crate::telegram::group_ops::precheck_group_targets(lease.client(), &targets).await;
+    let valid_count = items
+        .iter()
+        .filter(|i| matches!(i.status.as_str(), "ok" | "already_joined" | "approval_required"))
+        .count();
+    let invalid_count = items.len().saturating_sub(valid_count);
+    let channel_count = items.iter().filter(|i| i.is_broadcast).count();
+    let approval_count = items.iter().filter(|i| i.request_needed).count();
+    Ok(Json(json!({
+        "account_id": account.id,
+        "account_label": account.display_label(),
+        "total": items.len(),
+        "valid_count": valid_count,
+        "invalid_count": invalid_count,
+        "channel_count": channel_count,
+        "approval_count": approval_count,
+        "items": items,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
 pub struct SyncQuery {
     #[serde(default)]
     pub include_channels: bool,
@@ -140,6 +193,7 @@ pub async fn start_join_task(
     let total = account_ids.len().saturating_mul(targets.len());
     let cfg = JoinGroupsTaskConfig {
         account_ids,
+        account_tags: Vec::new(),
         targets,
         group_interval,
         group_interval_max,

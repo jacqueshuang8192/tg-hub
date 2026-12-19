@@ -660,6 +660,8 @@ fn test_mysql_storage_full_roundtrip() {
         image_path: None,
         notify_on_hit: true,
         cooldown_minutes: 30,
+        ai_enabled: false,
+        ai_prompt: String::new(),
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -1339,6 +1341,8 @@ fn test_new_features_tags_rbac_autoreply_and_analytics() {
         image_path: None,
         notify_on_hit: true,
         cooldown_minutes: 60,
+        ai_enabled: false,
+        ai_prompt: String::new(),
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -1358,6 +1362,8 @@ fn test_new_features_tags_rbac_autoreply_and_analytics() {
         image_path: None,
         notify_on_hit: false,
         cooldown_minutes: 120,
+        ai_enabled: false,
+        ai_prompt: String::new(),
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -1646,6 +1652,8 @@ fn test_csrf_guard_otp_cache_audit_csv_and_vacuum_backup() {
         image_path: None,
         notify_on_hit: false,
         cooldown_minutes: 30,
+        ai_enabled: false,
+        ai_prompt: String::new(),
         created_at: now.clone(),
         updated_at: now.clone(),
     })
@@ -1784,6 +1792,8 @@ fn test_upload_protection_webhook_ssrf_proxy_status_and_scheduler_guard() {
         image_path: Some(ar_img.to_string_lossy().to_string()),
         notify_on_hit: false,
         cooldown_minutes: 60,
+        ai_enabled: false,
+        ai_prompt: String::new(),
         created_at: now.clone(),
         updated_at: now.clone(),
     })
@@ -2684,6 +2694,8 @@ fn test_round9_csp_preservation_sse_rbac_and_ring_logs() {
         image_path: None,
         notify_on_hit: false,
         cooldown_minutes: 5,
+        ai_enabled: false,
+        ai_prompt: String::new(),
         created_at: "2026-12-17 09:00:00".into(),
         updated_at: "2026-12-17 09:00:00".into(),
     };
@@ -2761,6 +2773,8 @@ fn test_round10_backup_restore_sanitization() {
         image_path: Some(escape_img.to_string_lossy().to_string()),
         notify_on_hit: false,
         cooldown_minutes: 5,
+        ai_enabled: false,
+        ai_prompt: String::new(),
         created_at: "2026-12-17 09:00:00".into(),
         updated_at: "2026-12-17 09:00:00".into(),
     };
@@ -3487,6 +3501,8 @@ fn test_round14_plan_b_protocol_and_business_upgrades() {
         image_path: None,
         notify_on_hit: true,
         cooldown_minutes: 30,
+        ai_enabled: false,
+        ai_prompt: String::new(),
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -4301,6 +4317,198 @@ fn test_round16_ha_security_and_crm_suite() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].user_id, 88001);
     assert_eq!(rows[0].note, "已成交");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round17_resume_ai_precheck_qr_suite() {
+    use crate::api::system::templates_schedules::validate_schedule_payload;
+    use crate::auth::role_allows_route;
+    use crate::models::{AutoReplyRule, ScheduledJob};
+    use crate::storage::Storage;
+    use crate::tasks::workers::{JoinGroupsTaskConfig, is_broadcast_round_fully_skipped};
+    use crate::telegram::account_ops::format_qr_login_url;
+    use base64::Engine;
+    use std::collections::HashSet;
+    use std::io::Write;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r17_{}", uuid::Uuid::new_v4()));
+    let uploads = tmp.join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let st = Storage::open(
+        tmp.join("app.db"),
+        tmp.join("dedup.db"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+    let now = crate::storage::now_str();
+
+    // 1. 方向 1：无限/多轮群发断点续跑已完结轮次快进判定
+    let mut skip_keys: HashSet<String> = HashSet::new();
+    skip_keys.insert("r1:t0".into());
+    skip_keys.insert("r1:t1".into());
+    skip_keys.insert("r1:t2".into());
+    skip_keys.insert("r2:t0".into());
+    assert!(is_broadcast_round_fully_skipped(1, 3, &skip_keys));
+    assert!(!is_broadcast_round_fully_skipped(2, 3, &skip_keys));
+    assert!(!is_broadcast_round_fully_skipped(1, 0, &skip_keys));
+
+    // 2. 方向 2：AI 拟人智能自动回复字段 SQLite 持久化、toggle 保持、旧 JSON 兼容及快照恢复一致
+    let ai_rule = AutoReplyRule {
+        id: "ar-ai-r17".into(),
+        name: "AI 售前顾问".into(),
+        enabled: true,
+        priority: 5,
+        match_mode: "any".into(),
+        keywords: Vec::new(),
+        exclude_keywords: Vec::new(),
+        reply_text: "您好，人工客服稍后为您解答。".into(),
+        parse_mode: "plain".into(),
+        image_path: None,
+        notify_on_hit: true,
+        cooldown_minutes: 15,
+        ai_enabled: true,
+        ai_prompt: "你是专业跨境客服，简短礼貌回复。".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_auto_reply_rule(&ai_rule).unwrap();
+    let fetched = st.list_auto_reply_rules().unwrap();
+    assert_eq!(fetched.len(), 1);
+    assert!(fetched[0].ai_enabled);
+    assert_eq!(fetched[0].ai_prompt, "你是专业跨境客服，简短礼貌回复。");
+    // toggle 启停不能丢失 ai_enabled / ai_prompt
+    let toggled = st.toggle_auto_reply_rule("ar-ai-r17", false).unwrap().unwrap();
+    assert!(!toggled.enabled);
+    assert!(toggled.ai_enabled);
+    assert_eq!(toggled.ai_prompt, "你是专业跨境客服，简短礼貌回复。");
+    // 兼容旧版未含 ai_enabled/ai_prompt 的自动回复规则 JSON
+    let legacy_ar: AutoReplyRule = serde_json::from_value(serde_json::json!({
+        "id": "legacy-1",
+        "name": "旧规则",
+        "enabled": true,
+        "priority": 10,
+        "match_mode": "contains",
+        "keywords": ["价格"],
+        "reply_text": "100U",
+        "created_at": now,
+        "updated_at": now,
+    }))
+    .unwrap();
+    assert!(!legacy_ar.ai_enabled);
+    assert!(legacy_ar.ai_prompt.is_empty());
+
+    // 3. 方向 3：定时加群（join_groups）参数校验、动态标签兼容与备份恢复放行
+    assert!(
+        validate_schedule_payload(
+            &uploads,
+            "join_groups",
+            &serde_json::json!({
+                "account_tags": ["新号"],
+                "text": "@telegram\nhttps://t.me/+AbCdEfGhIj",
+                "group_interval": 15,
+                "group_interval_max": 30,
+                "account_interval": 5,
+                "concurrency": 2,
+                "daily_limit_per_account": 8,
+                "shuffle_targets": true,
+                "auto_mute_archive": true,
+                "jitter_minutes": 15,
+                "weekdays": [1, 2, 3, 4, 5]
+            })
+        )
+        .is_ok()
+    );
+    // 空目标与超额单号日上限必须拦截
+    assert!(
+        validate_schedule_payload(
+            &uploads,
+            "join_groups",
+            &serde_json::json!({ "account_ids": ["a1"], "targets": [] })
+        )
+        .is_err()
+    );
+    assert!(
+        validate_schedule_payload(
+            &uploads,
+            "join_groups",
+            &serde_json::json!({
+                "text": "@telegram",
+                "daily_limit_per_account": 1500
+            })
+        )
+        .is_err()
+    );
+    let legacy_join: JoinGroupsTaskConfig = serde_json::from_value(serde_json::json!({
+        "account_ids": ["a1"],
+        "targets": []
+    }))
+    .unwrap();
+    assert!(legacy_join.account_tags.is_empty());
+
+    // ZIP 恢复应完整保留 join_groups 定时计划与 ai_enabled 自动回复规则
+    let join_job = ScheduledJob {
+        id: "sched-join-r17".into(),
+        name: "每日渐进加群".into(),
+        job_type: "join_groups".into(),
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "10:00".into(),
+        enabled: true,
+        payload: serde_json::json!({ "text": "@telegram", "daily_limit_per_account": 5 }),
+        last_run_at: String::new(),
+        last_status: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let mut zip_buf = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_buf));
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("backup_meta.json", opts).unwrap();
+        zw.write_all(br#"{"engine":"mysql"}"#).unwrap();
+        zw.start_file("scheduled_jobs.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&vec![join_job]).unwrap())
+            .unwrap();
+        zw.start_file("auto_reply_rules.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&vec![ai_rule]).unwrap())
+            .unwrap();
+        zw.finish().unwrap();
+    }
+    let st2 = Storage::open(
+        tmp.join("app2.db"),
+        tmp.join("dedup2.db"),
+        tmp.join("logs2.jsonl"),
+    )
+    .unwrap();
+    let rep = st2
+        .restore_from_backup_zip_safe(&zip_buf, Some(&uploads), "admin")
+        .unwrap();
+    assert_eq!(rep.scheduled_jobs, 1);
+    assert_eq!(rep.auto_reply_rules, 1);
+    let restored_rules = st2.list_auto_reply_rules().unwrap();
+    assert!(restored_rules[0].ai_enabled);
+    assert_eq!(restored_rules[0].ai_prompt, "你是专业跨境客服，简短礼貌回复。");
+
+    // 4. 方向 4：原生二维码登录 URI 编码无损性与新接口 RBAC 边界
+    let raw_token: Vec<u8> = (0u8..32u8).collect();
+    let qr_uri = format_qr_login_url(&raw_token);
+    assert!(qr_uri.starts_with("tg://login?token="));
+    let b64_part = qr_uri.trim_start_matches("tg://login?token=");
+    assert!(!b64_part.contains('='));
+    assert!(!b64_part.contains('+'));
+    assert!(!b64_part.contains('/'));
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(b64_part)
+        .unwrap();
+    assert_eq!(decoded, raw_token);
+
+    assert!(!role_allows_route("support", "POST", "/api/groups/precheck"));
+    assert!(!role_allows_route("support", "POST", "/api/accounts/qr-login/start"));
+    assert!(role_allows_route("operator", "POST", "/api/groups/precheck"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/qr-login/start"));
+    assert!(role_allows_route("admin", "POST", "/api/accounts/qr-login/poll"));
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -804,6 +804,12 @@ pub struct AutoReplyRule {
     /// 同一用户触发冷却分钟数（默认 60 分钟，防循环刷屏）
     #[serde(default = "default_cooldown_minutes")]
     pub cooldown_minutes: u64,
+    /// 是否启用大模型 AI 拟人智能回复（复用系统设置中的 OpenAI 兼容接口；调用失败时自动降级回 `reply_text` 静态话术）
+    #[serde(default)]
+    pub ai_enabled: bool,
+    /// AI 客服角色设定与业务知识库提示词（System Prompt）
+    #[serde(default)]
+    pub ai_prompt: String,
     pub created_at: String,
     pub updated_at: String,
 }

@@ -288,6 +288,8 @@ impl MysqlStore {
                 image_path TEXT NULL,
                 notify_on_hit TINYINT(1) NOT NULL DEFAULT 0,
                 cooldown_minutes BIGINT NOT NULL DEFAULT 60,
+                ai_enabled TINYINT(1) NOT NULL DEFAULT 0,
+                ai_prompt LONGTEXT NULL,
                 created_at VARCHAR(32) NOT NULL,
                 updated_at VARCHAR(32) NOT NULL,
                 KEY idx_auto_reply_priority (priority)
@@ -373,6 +375,12 @@ impl MysqlStore {
         );
         let _ = conn.query_drop(
             "ALTER TABLE auto_reply_rules ADD COLUMN parse_mode VARCHAR(32) NOT NULL DEFAULT 'plain'",
+        );
+        let _ = conn.query_drop(
+            "ALTER TABLE auto_reply_rules ADD COLUMN ai_enabled TINYINT(1) NOT NULL DEFAULT 0",
+        );
+        let _ = conn.query_drop(
+            "ALTER TABLE auto_reply_rules ADD COLUMN ai_prompt LONGTEXT NULL",
         );
         let _ = conn.query_drop(
             "ALTER TABLE lead_pool ADD COLUMN status VARCHAR(32) NOT NULL DEFAULT 'new'",
@@ -1505,7 +1513,7 @@ impl MysqlStore {
         let rows: Vec<AutoReplyRule> = conn.query_map(
             "SELECT id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
                     reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at,
-                    COALESCE(parse_mode, 'plain')
+                    COALESCE(parse_mode, 'plain'), COALESCE(ai_enabled, 0), COALESCE(ai_prompt, '')
              FROM auto_reply_rules ORDER BY priority ASC, updated_at DESC",
             map_auto_reply_rule_row,
         )?;
@@ -1517,6 +1525,7 @@ impl MysqlStore {
         let ex_json = serde_json::to_string(&rule.exclude_keywords).unwrap_or_else(|_| "[]".into());
         let enabled = if rule.enabled { 1i64 } else { 0i64 };
         let notify = if rule.notify_on_hit { 1i64 } else { 0i64 };
+        let ai_en = if rule.ai_enabled { 1i64 } else { 0i64 };
         let pm = if matches!(rule.parse_mode.as_str(), "markdown" | "html") {
             rule.parse_mode.clone()
         } else {
@@ -1539,6 +1548,8 @@ impl MysqlStore {
             img_val.clone(),
             notify.into(),
             (rule.cooldown_minutes as i64).into(),
+            ai_en.into(),
+            rule.ai_prompt.clone().into(),
             rule.created_at.clone().into(),
             rule.updated_at.clone().into(),
             // ON DUPLICATE KEY UPDATE:
@@ -1553,17 +1564,21 @@ impl MysqlStore {
             img_val,
             notify.into(),
             (rule.cooldown_minutes as i64).into(),
+            ai_en.into(),
+            rule.ai_prompt.clone().into(),
             rule.updated_at.clone().into(),
         ];
         let mut conn = self.conn()?;
         conn.exec_drop(
             "INSERT INTO auto_reply_rules(
                 id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
-                reply_text, parse_mode, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at
-             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                reply_text, parse_mode, image_path, notify_on_hit, cooldown_minutes,
+                ai_enabled, ai_prompt, created_at, updated_at
+             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
              ON DUPLICATE KEY UPDATE
                 name=?, enabled=?, priority=?, match_mode=?, keywords_json=?, exclude_keywords_json=?,
-                reply_text=?, parse_mode=?, image_path=?, notify_on_hit=?, cooldown_minutes=?, updated_at=?",
+                reply_text=?, parse_mode=?, image_path=?, notify_on_hit=?, cooldown_minutes=?,
+                ai_enabled=?, ai_prompt=?, updated_at=?",
             params,
         )?;
         Ok(())
@@ -1583,7 +1598,7 @@ impl MysqlStore {
         let row: Option<Row> = conn.exec_first(
             "SELECT id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
                     reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at,
-                    COALESCE(parse_mode, 'plain')
+                    COALESCE(parse_mode, 'plain'), COALESCE(ai_enabled, 0), COALESCE(ai_prompt, '')
              FROM auto_reply_rules WHERE id = ?",
             (id,),
         )?;
@@ -2552,6 +2567,8 @@ fn map_auto_reply_rule_row(mut r: Row) -> AutoReplyRule {
         image_path: col_opt_str(&mut r, 8),
         notify_on_hit: col_bool(&mut r, 9),
         cooldown_minutes: col_i64(&mut r, 10).max(0) as u64,
+        ai_enabled: col_bool(&mut r, 14),
+        ai_prompt: col_str(&mut r, 15),
         created_at: col_str(&mut r, 11),
         updated_at: col_str(&mut r, 12),
     }

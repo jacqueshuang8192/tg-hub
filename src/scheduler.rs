@@ -19,7 +19,8 @@ use crate::models::{AccountRecord, ScheduledJob, TaskKind};
 use crate::storage::{Storage, clean_cache_dirs_with_protected, now_str};
 use crate::tasks::TaskManager;
 use crate::tasks::workers::{
-    AccountIdsTaskConfig, BroadcastTaskConfig, ProxyCheckTaskConfig, WarmupTaskConfig,
+    AccountIdsTaskConfig, BroadcastTaskConfig, JoinGroupsTaskConfig, ProxyCheckTaskConfig,
+    WarmupTaskConfig,
 };
 use crate::telegram::account_ops::PhoneLoginManager;
 use crate::telegram::history_ops::HistoryClientPool;
@@ -600,6 +601,58 @@ pub(crate) fn execute_scheduled_job(
             }
             Err(e) => Err(crate::error::AppError::bad_request(format!(
                 "养号计划配置无效: {e}"
+            ))),
+        },
+        "join_groups" => match serde_json::from_value::<JoinGroupsTaskConfig>(job.payload.clone()) {
+            Ok(mut cfg) => {
+                if cfg.targets.is_empty() {
+                    if let Some(raw_text) = job.payload.get("text").and_then(|v| v.as_str()) {
+                        if let Ok(parsed) = crate::telegram::parser::parse_group_targets(raw_text) {
+                            cfg.targets = parsed;
+                        }
+                    }
+                }
+                let all_accounts = storage.list_accounts().unwrap_or_default();
+                if !cfg.account_tags.is_empty() {
+                    cfg.account_ids = resolve_account_ids_by_tags(&all_accounts, &cfg.account_tags);
+                } else {
+                    let invalid_ids: std::collections::HashSet<String> = all_accounts
+                        .iter()
+                        .filter(|a| a.status == "登录失效")
+                        .map(|a| a.id.clone())
+                        .collect();
+                    if cfg.account_ids.is_empty() {
+                        cfg.account_ids = all_accounts
+                            .into_iter()
+                            .filter(|a| a.status != "登录失效")
+                            .map(|a| a.id)
+                            .collect();
+                    } else {
+                        cfg.account_ids.retain(|id| !invalid_ids.contains(id));
+                    }
+                }
+                if cfg.account_ids.is_empty() {
+                    Err(crate::error::AppError::bad_request(
+                        "当前无可加群的健康账号（已自动跳过登录失效账号）",
+                    ))
+                } else if cfg.targets.is_empty() {
+                    Err(crate::error::AppError::bad_request("定时加群目标链接为空"))
+                } else {
+                    cfg.concurrency = cfg.concurrency.clamp(1, 5);
+                    cfg.daily_limit_per_account = cfg.daily_limit_per_account.min(1000);
+                    let total = cfg.account_ids.len().saturating_mul(cfg.targets.len());
+                    let name = format!("[定时] {}", job.name);
+                    let tagged = tag_scheduled_payload(
+                        serde_json::to_value(cfg).unwrap_or_default(),
+                        &job.id,
+                    );
+                    tasks
+                        .start_task(name, TaskKind::JoinGroups, tagged, total)
+                        .map(|t| format!("已启动加群任务 ({})", &t.id[..8]))
+                }
+            }
+            Err(e) => Err(crate::error::AppError::bad_request(format!(
+                "定时加群配置无效: {e}"
             ))),
         },
         "proxy_check" => {

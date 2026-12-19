@@ -33,6 +33,16 @@ struct AccountBroadcastSession {
     photo_cache: HashMap<usize, grammers_client::media::Media>,
 }
 
+/// 判断某轮群发的全部目标是否均已在 `skip_keys` 中（用于断点恢复/容器重启续跑零等待快进）。
+pub(crate) fn is_broadcast_round_fully_skipped(
+    round: u32,
+    per_round: usize,
+    skip_keys: &HashSet<String>,
+) -> bool {
+    per_round > 0
+        && (0..per_round).all(|t_idx| skip_keys.contains(&format!("r{round}:t{t_idx}")))
+}
+
 /// 生成群发目标的展示标题（包含轮次与可选论坛子话题编号）。
 fn format_broadcast_target_display(round: u32, target: &BroadcastTarget) -> String {
     match target.topic_id {
@@ -176,9 +186,21 @@ pub(super) async fn run_broadcast(
         if cfg.rounds > 0 && round > cfg.rounds {
             break;
         }
+        // 断点恢复/容器重启自动续跑快进：若整轮所有目标已处理，零等待跳过本轮并保持 total 单调不回退
+        if is_broadcast_round_fully_skipped(round, per_round, skip_keys) {
+            if cfg.rounds == 0 {
+                let mut t = task_lock.lock().unwrap();
+                t.total = t.total.max(per_round * round as usize);
+            }
+            if cfg.rounds > 0 && round >= cfg.rounds {
+                break;
+            }
+            round += 1;
+            continue;
+        }
         if cfg.rounds == 0 {
             let mut t = task_lock.lock().unwrap();
-            t.total = per_round * round as usize;
+            t.total = t.total.max(per_round * round as usize);
             mgr.save_task_snapshot(&mut t);
         }
 

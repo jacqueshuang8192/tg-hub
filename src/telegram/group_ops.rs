@@ -968,3 +968,343 @@ pub fn peer_ref_from_parts(id: i64, access_hash: Option<i64>) -> Option<PeerRef>
         .unwrap_or_else(PeerAuth::default);
     Some(PeerRef { id: pid, auth })
 }
+
+/// 单条待加群/频道/共享文件夹链接的轻量化预检验活结果。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LinkPrecheckItem {
+    pub link: String,
+    pub label: String,
+    /// `"public"` | `"invite"` | `"folder"`
+    pub target_kind: String,
+    /// `"ok"` | `"already_joined"` | `"approval_required"` | `"paid"` | `"invalid"` | `"error"`
+    pub status: String,
+    /// `"群组"` | `"频道"` | `"文件夹"` | `"未知"`
+    pub entity_type: String,
+    pub title: String,
+    pub participants_count: Option<i32>,
+    pub request_needed: bool,
+    pub is_broadcast: bool,
+    pub note: String,
+}
+
+fn chat_meta_from_tl(chat: &tl::enums::Chat) -> (String, String, bool, Option<i32>) {
+    match chat {
+        tl::enums::Chat::Channel(c) => {
+            let is_bc = c.broadcast;
+            let et = if is_bc { "频道" } else { "群组" }.to_string();
+            (c.title.clone(), et, is_bc, c.participants_count)
+        }
+        tl::enums::Chat::Chat(c) => (
+            c.title.clone(),
+            "群组".to_string(),
+            false,
+            Some(c.participants_count),
+        ),
+        _ => (String::new(), "未知".to_string(), false, None),
+    }
+}
+
+/// 使用单个探测账号的共享 `Client` 批量轻量化验活目标链接（不实际加群），
+/// 识别公开/私有群组、广播频道、管理员审批群、付费订阅频道及失效链接。
+pub async fn precheck_group_targets(client: &Client, targets: &[GroupTarget]) -> Vec<LinkPrecheckItem> {
+    let mut out = Vec::with_capacity(targets.len());
+    for (idx, target) in targets.iter().enumerate() {
+        if idx > 0 {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+        let target_kind = match target.kind {
+            GroupTargetKind::Public => "public",
+            GroupTargetKind::Invite => "invite",
+            GroupTargetKind::Folder => "folder",
+        }
+        .to_string();
+
+        let item = match target.kind {
+            GroupTargetKind::Public => {
+                match tokio::time::timeout(
+                    Duration::from_secs(15),
+                    client.resolve_username(&target.value),
+                )
+                .await
+                {
+                    Ok(Ok(Some(Peer::Channel(c)))) => {
+                        let is_bc = c.raw.broadcast;
+                        let et = if is_bc { "频道" } else { "群组" };
+                        let already = !c.raw.left;
+                        LinkPrecheckItem {
+                            link: target.link.clone(),
+                            label: target.label.clone(),
+                            target_kind,
+                            status: if already { "already_joined" } else { "ok" }.into(),
+                            entity_type: et.into(),
+                            title: c.raw.title.clone(),
+                            participants_count: c.raw.participants_count,
+                            request_needed: false,
+                            is_broadcast: is_bc,
+                            note: if already {
+                                format!("探测号已在该{et}内")
+                            } else {
+                                format!("有效公开{et}")
+                            },
+                        }
+                    }
+                    Ok(Ok(Some(Peer::Group(g)))) => {
+                        let (title, et, is_bc, cnt) = chat_meta_from_tl(&g.raw);
+                        let left = match &g.raw {
+                            tl::enums::Chat::Channel(ch) => ch.left,
+                            tl::enums::Chat::Chat(ch) => ch.left,
+                            _ => true,
+                        };
+                        LinkPrecheckItem {
+                            link: target.link.clone(),
+                            label: target.label.clone(),
+                            target_kind,
+                            status: if !left { "already_joined" } else { "ok" }.into(),
+                            entity_type: et,
+                            title,
+                            participants_count: cnt,
+                            request_needed: false,
+                            is_broadcast: is_bc,
+                            note: if !left {
+                                "探测号已在该群内".into()
+                            } else {
+                                "有效公开群组".into()
+                            },
+                        }
+                    }
+                    Ok(Ok(Some(_))) => LinkPrecheckItem {
+                        link: target.link.clone(),
+                        label: target.label.clone(),
+                        target_kind,
+                        status: "invalid".into(),
+                        entity_type: "未知".into(),
+                        title: String::new(),
+                        participants_count: None,
+                        request_needed: false,
+                        is_broadcast: false,
+                        note: "目标为个人/机器人或非标准群组实体".into(),
+                    },
+                    Ok(Ok(None)) => LinkPrecheckItem {
+                        link: target.link.clone(),
+                        label: target.label.clone(),
+                        target_kind,
+                        status: "invalid".into(),
+                        entity_type: "未知".into(),
+                        title: String::new(),
+                        participants_count: None,
+                        request_needed: false,
+                        is_broadcast: false,
+                        note: "用户名不存在或已注销".into(),
+                    },
+                    Ok(Err(e)) => {
+                        let raw = format!("{e:?}");
+                        let is_invalid = raw.contains("USERNAME_NOT_OCCUPIED")
+                            || raw.contains("USERNAME_INVALID");
+                        LinkPrecheckItem {
+                            link: target.link.clone(),
+                            label: target.label.clone(),
+                            target_kind,
+                            status: if is_invalid { "invalid" } else { "error" }.into(),
+                            entity_type: "未知".into(),
+                            title: String::new(),
+                            participants_count: None,
+                            request_needed: false,
+                            is_broadcast: false,
+                            note: safe_invocation_error(&e),
+                        }
+                    }
+                    Err(_) => LinkPrecheckItem {
+                        link: target.link.clone(),
+                        label: target.label.clone(),
+                        target_kind,
+                        status: "error".into(),
+                        entity_type: "未知".into(),
+                        title: String::new(),
+                        participants_count: None,
+                        request_needed: false,
+                        is_broadcast: false,
+                        note: "探测超时".into(),
+                    },
+                }
+            }
+            GroupTargetKind::Invite => {
+                let req = tl::functions::messages::CheckChatInvite {
+                    hash: target.value.clone(),
+                };
+                match tokio::time::timeout(Duration::from_secs(15), client.invoke(&req)).await {
+                    Ok(Ok(tl::enums::ChatInvite::Already(a))) => {
+                        let (title, et, is_bc, cnt) = chat_meta_from_tl(&a.chat);
+                        LinkPrecheckItem {
+                            link: target.link.clone(),
+                            label: target.label.clone(),
+                            target_kind,
+                            status: "already_joined".into(),
+                            entity_type: et,
+                            title,
+                            participants_count: cnt,
+                            request_needed: false,
+                            is_broadcast: is_bc,
+                            note: "探测号已在群内（邀请链接仍有效）".into(),
+                        }
+                    }
+                    Ok(Ok(tl::enums::ChatInvite::Invite(inv))) => {
+                        let is_bc = inv.broadcast && !inv.megagroup;
+                        let et = if is_bc { "频道" } else { "群组" };
+                        let (status, note) = if inv.subscription_pricing.is_some() {
+                            ("paid", "付费订阅频道，无法自动加入".to_string())
+                        } else if inv.request_needed {
+                            ("approval_required", format!("需管理员审批入{et}"))
+                        } else {
+                            ("ok", format!("有效私有{et}邀请"))
+                        };
+                        LinkPrecheckItem {
+                            link: target.link.clone(),
+                            label: target.label.clone(),
+                            target_kind,
+                            status: status.into(),
+                            entity_type: et.into(),
+                            title: inv.title,
+                            participants_count: Some(inv.participants_count),
+                            request_needed: inv.request_needed,
+                            is_broadcast: is_bc,
+                            note,
+                        }
+                    }
+                    Ok(Ok(tl::enums::ChatInvite::Peek(p))) => {
+                        let (title, et, is_bc, cnt) = chat_meta_from_tl(&p.chat);
+                        LinkPrecheckItem {
+                            link: target.link.clone(),
+                            label: target.label.clone(),
+                            target_kind,
+                            status: "ok".into(),
+                            entity_type: et,
+                            title,
+                            participants_count: cnt,
+                            request_needed: false,
+                            is_broadcast: is_bc,
+                            note: "有效预览邀请链接".into(),
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        let raw = format!("{e:?}");
+                        let is_invalid = raw.contains("INVITE_HASH_EXPIRED")
+                            || raw.contains("INVITE_HASH_INVALID")
+                            || raw.contains("INVITE_HASH_EMPTY");
+                        LinkPrecheckItem {
+                            link: target.link.clone(),
+                            label: target.label.clone(),
+                            target_kind,
+                            status: if is_invalid { "invalid" } else { "error" }.into(),
+                            entity_type: "未知".into(),
+                            title: String::new(),
+                            participants_count: None,
+                            request_needed: false,
+                            is_broadcast: false,
+                            note: if is_invalid {
+                                "邀请链接已过期或已被撤销".into()
+                            } else {
+                                safe_invocation_error(&e)
+                            },
+                        }
+                    }
+                    Err(_) => LinkPrecheckItem {
+                        link: target.link.clone(),
+                        label: target.label.clone(),
+                        target_kind,
+                        status: "error".into(),
+                        entity_type: "未知".into(),
+                        title: String::new(),
+                        participants_count: None,
+                        request_needed: false,
+                        is_broadcast: false,
+                        note: "探测超时".into(),
+                    },
+                }
+            }
+            GroupTargetKind::Folder => {
+                let req = tl::functions::chatlists::CheckChatlistInvite {
+                    slug: target.value.clone(),
+                };
+                match tokio::time::timeout(Duration::from_secs(15), client.invoke(&req)).await {
+                    Ok(Ok(tl::enums::chatlists::ChatlistInvite::Already(a))) => {
+                        let total = a.chats.len();
+                        let missing = a.missing_peers.len();
+                        LinkPrecheckItem {
+                            link: target.link.clone(),
+                            label: target.label.clone(),
+                            target_kind,
+                            status: if missing == 0 { "already_joined" } else { "ok" }.into(),
+                            entity_type: "文件夹".into(),
+                            title: format!("共享文件夹（共 {total} 群）"),
+                            participants_count: Some(total as i32),
+                            request_needed: false,
+                            is_broadcast: false,
+                            note: if missing == 0 {
+                                "探测号已加入文件夹内全部目标".into()
+                            } else {
+                                format!("有效共享文件夹（待加 {missing} / 共 {total}）")
+                            },
+                        }
+                    }
+                    Ok(Ok(tl::enums::chatlists::ChatlistInvite::Invite(i))) => {
+                        let total = i.chats.len();
+                        let tl::enums::TextWithEntities::Entities(t) = &i.title;
+                        let title = if t.text.trim().is_empty() {
+                            format!("共享文件夹（共 {total} 群）")
+                        } else {
+                            format!("{}（共 {total} 群）", t.text.trim())
+                        };
+                        LinkPrecheckItem {
+                            link: target.link.clone(),
+                            label: target.label.clone(),
+                            target_kind,
+                            status: "ok".into(),
+                            entity_type: "文件夹".into(),
+                            title,
+                            participants_count: Some(total as i32),
+                            request_needed: false,
+                            is_broadcast: false,
+                            note: format!("有效共享文件夹（含 {total} 个群组/频道）"),
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        let raw = format!("{e:?}");
+                        let is_invalid = raw.contains("INVITE_SLUG_EXPIRED")
+                            || raw.contains("INVITE_SLUG_INVALID")
+                            || raw.contains("INVITE_SLUG_EMPTY");
+                        LinkPrecheckItem {
+                            link: target.link.clone(),
+                            label: target.label.clone(),
+                            target_kind,
+                            status: if is_invalid { "invalid" } else { "error" }.into(),
+                            entity_type: "文件夹".into(),
+                            title: String::new(),
+                            participants_count: None,
+                            request_needed: false,
+                            is_broadcast: false,
+                            note: if is_invalid {
+                                "共享文件夹链接已失效".into()
+                            } else {
+                                safe_invocation_error(&e)
+                            },
+                        }
+                    }
+                    Err(_) => LinkPrecheckItem {
+                        link: target.link.clone(),
+                        label: target.label.clone(),
+                        target_kind,
+                        status: "error".into(),
+                        entity_type: "文件夹".into(),
+                        title: String::new(),
+                        participants_count: None,
+                        request_needed: false,
+                        is_broadcast: false,
+                        note: "探测超时".into(),
+                    },
+                }
+            }
+        };
+        out.push(item);
+    }
+    out
+}

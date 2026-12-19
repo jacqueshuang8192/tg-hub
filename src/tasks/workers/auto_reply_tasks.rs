@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{WaitKind, extract_wait_error, safe_invocation_error};
 use crate::models::{AutoReplyRule, LeadPoolEntry, TaskRecord};
-use crate::notify::emit_alert_async;
+use crate::notify::{emit_alert_async, generate_ai_auto_reply};
 use crate::scheduler::is_within_active_window;
 use crate::storage::now_str;
 use crate::tasks::TaskManager;
@@ -206,7 +206,13 @@ pub(super) async fn run_auto_reply(
     let rule_filter: HashSet<String> = cfg.rule_ids.iter().cloned().collect();
     // 冷却缓存使用 UTC Unix 秒时间戳，与持久化表 auto_reply_cooldowns 对齐，重启不丢失
     let mut cooldowns: HashMap<(String, i64, String), i64> = HashMap::new();
-    let mut item_seq: i64 = 0;
+    // 恢复任务时接续既有最大明细序号，保持明细严格按时间正序
+    let mut item_seq: i64 = mgr
+        .storage
+        .list_task_items(&task.id)
+        .ok()
+        .and_then(|v| v.iter().map(|i| i.seq).max())
+        .unwrap_or(0);
 
     task.summary = format!(
         "正在监听 {} 个账号的新私聊消息（每 {} 秒轮询）",
@@ -502,8 +508,70 @@ pub(super) async fn run_auto_reply(
                     group_title: "",
                     keyword: &matched_kw,
                 };
-                let rendered = render_message_template(&rule.reply_text, &tpl_ctx);
-                let parse_mode = rule.parse_mode.as_str();
+                let static_fallback = render_message_template(&rule.reply_text, &tpl_ctx);
+                let mut ai_reply_tag = String::new();
+                let rendered = if rule.ai_enabled {
+                    // 拉取最近 6 条私聊记录作为多轮对话上下文
+                    let mut ctx_turns: Vec<(bool, String)> = Vec::new();
+                    let mut h_iter = sess_client.iter_messages(peer_ref).limit(6);
+                    while let Ok(Ok(Some(m))) =
+                        tokio::time::timeout(Duration::from_secs(8), h_iter.next()).await
+                    {
+                        let txt = m.text().trim().to_string();
+                        if !txt.is_empty() {
+                            ctx_turns.push((m.outgoing(), txt));
+                        }
+                    }
+                    ctx_turns.reverse();
+                    let cur_settings = mgr.storage.get_settings().unwrap_or_default();
+                    match generate_ai_auto_reply(
+                        &cur_settings,
+                        &rule.ai_prompt,
+                        &ctx_turns,
+                        &sender_name,
+                        &incoming_text,
+                    )
+                    .await
+                    {
+                        Ok(ai_txt) => {
+                            ai_reply_tag = "[AI] ".to_string();
+                            ai_txt
+                        }
+                        Err(e) => {
+                            if !static_fallback.trim().is_empty()
+                                || rule.image_path.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+                            {
+                                ai_reply_tag = format!("[AI降级静态·{e}] ");
+                                static_fallback
+                            } else {
+                                item_seq += 1;
+                                task.processed += 1;
+                                task.failed += 1;
+                                task.total = task.total.max(task.processed);
+                                let err_note = format!("AI 生成回复失败且无静态兜底文案：{e}");
+                                mgr.record_item(
+                                    &task.id,
+                                    &format!("ar:{}:{}:{}", sess.account_id, uid, msg_id),
+                                    item_seq,
+                                    &sess.label,
+                                    &sender_name,
+                                    "失败",
+                                    &err_note,
+                                );
+                                mgr.append_log(&sess.phone, "私聊自动回复", "失败", &err_note);
+                                mgr.save_task_snapshot(task);
+                                continue;
+                            }
+                        }
+                    }
+                } else {
+                    static_fallback
+                };
+                let parse_mode = if ai_reply_tag.starts_with("[AI]") {
+                    "plain"
+                } else {
+                    rule.parse_mode.as_str()
+                };
                 let target_key = format!("dm:{uid}");
                 let mut hit_fatal_reason: Option<String> = None;
 
@@ -643,7 +711,7 @@ pub(super) async fn run_auto_reply(
                         let _ = mark_dialog_read(&sess_client, peer_ref).await;
                         task.succeeded += 1;
                         let preview_in: String = incoming_text.chars().take(40).collect();
-                        let note = format!("命中规则「{}」· 来信：{}", rule.name, preview_in);
+                        let note = format!("{ai_reply_tag}命中规则「{}」· 来信：{}", rule.name, preview_in);
                         mgr.record_item(
                             &task.id,
                             &format!("ar:{}:{}:{}", sess.account_id, uid, msg_id),

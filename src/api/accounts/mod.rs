@@ -12,7 +12,10 @@ pub mod security_groups;
 pub use import_export::{
     export_accounts, export_string_sessions, import_accounts, import_string_sessions,
 };
-pub use phone_login::{get_api_defaults, phone_login_cancel, phone_login_start, phone_login_submit};
+pub use phone_login::{
+    get_api_defaults, phone_login_cancel, phone_login_start, phone_login_submit, qr_login_cancel,
+    qr_login_password, qr_login_poll, qr_login_start,
+};
 pub use security_groups::{
     batch_refresh_groups, batch_test_proxy, get_joined_groups, get_twofa, kick_devices,
     list_devices, refresh_joined_groups, start_batch_security_harden, start_login_check,

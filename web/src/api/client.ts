@@ -24,6 +24,7 @@ import type {
   LeadCrmStatus,
   LeadFunnelStats,
   LeadPoolEntry,
+  LinkPrecheckResponse,
   LocalBackupInfo,
   LogEntry,
   MessageTemplate,
@@ -245,7 +246,13 @@ export const api = {
   saveSchedule: (payload: {
     id?: string
     name: string
-    job_type: 'broadcast' | 'login_check' | 'restriction_check' | 'warmup'
+    job_type:
+      | 'broadcast'
+      | 'login_check'
+      | 'restriction_check'
+      | 'warmup'
+      | 'join_groups'
+      | 'proxy_check'
     schedule_kind: 'once' | 'daily'
     run_at?: string
     daily_time?: string
@@ -501,6 +508,47 @@ export const api = {
     ),
   phoneLoginCancel: (login_id: string) =>
     request<{ ok: boolean }>(`/api/accounts/phone-login/${login_id}`, { method: 'DELETE' }),
+  qrLoginStart: (api_id: number, api_hash: string, connection?: AccountConnection) =>
+    request<{
+      login_id: string
+      stage: string
+      qr_url?: string | null
+      expires_at?: number | null
+      note: string
+      hint?: string | null
+      account?: AccountRecord | null
+    }>('/api/accounts/qr-login/start', {
+      method: 'POST',
+      body: JSON.stringify({ api_id, api_hash, connection }),
+    }),
+  qrLoginPoll: (login_id: string, remark: string) =>
+    request<{
+      login_id: string
+      stage: string
+      qr_url?: string | null
+      expires_at?: number | null
+      note: string
+      hint?: string | null
+      account?: AccountRecord | null
+    }>('/api/accounts/qr-login/poll', {
+      method: 'POST',
+      body: JSON.stringify({ login_id, remark }),
+    }),
+  qrLoginPassword: (login_id: string, password: string, remark: string) =>
+    request<{
+      login_id: string
+      stage: string
+      qr_url?: string | null
+      expires_at?: number | null
+      note: string
+      hint?: string | null
+      account?: AccountRecord | null
+    }>('/api/accounts/qr-login/password', {
+      method: 'POST',
+      body: JSON.stringify({ login_id, password, remark }),
+    }),
+  qrLoginCancel: (login_id: string) =>
+    request<{ ok: boolean }>(`/api/accounts/qr-login/${login_id}`, { method: 'DELETE' }),
   getJoinedGroups: (id: string) =>
     request<{ cached: boolean; fetched_at: string; complete: boolean; note: string; groups: JoinedGroupInfo[] }>(
       `/api/accounts/${id}/joined-groups`,
@@ -745,6 +793,11 @@ export const api = {
       '/api/groups/parse',
       { method: 'POST', body: JSON.stringify({ text }) },
     ),
+  precheckGroupLinks: (account_id: string, text: string) =>
+    request<LinkPrecheckResponse>('/api/groups/precheck', {
+      method: 'POST',
+      body: JSON.stringify({ account_id, text }),
+    }),
   syncFromMaster: (account_id: string, include_channels: boolean) =>
     request<{ master_account_id: string; syncable_count: number; skipped_no_link: number; formatted: string }>(
       `/api/groups/sync/${account_id}?include_channels=${include_channels}`,
@@ -918,6 +971,8 @@ export const api = {
     image_path?: string | null
     notify_on_hit: boolean
     cooldown_minutes: number
+    ai_enabled?: boolean
+    ai_prompt?: string
   }) =>
     request<AutoReplyRule>('/api/auto-reply/rules', {
       method: 'POST',

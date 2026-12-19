@@ -187,6 +187,8 @@ impl SqliteStore {
                  image_path TEXT,
                  notify_on_hit INTEGER NOT NULL DEFAULT 0,
                  cooldown_minutes INTEGER NOT NULL DEFAULT 60,
+                 ai_enabled INTEGER NOT NULL DEFAULT 0,
+                 ai_prompt TEXT NOT NULL DEFAULT '',
                  created_at TEXT NOT NULL,
                  updated_at TEXT NOT NULL
              );
@@ -284,6 +286,14 @@ impl SqliteStore {
         );
         let _ = conn.execute(
             "ALTER TABLE auto_reply_rules ADD COLUMN parse_mode TEXT NOT NULL DEFAULT 'plain'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE auto_reply_rules ADD COLUMN ai_enabled INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE auto_reply_rules ADD COLUMN ai_prompt TEXT NOT NULL DEFAULT ''",
             [],
         );
         let _ = conn.execute(
@@ -445,23 +455,34 @@ impl SqliteStore {
             }
 
             if table_exists("auto_reply_rules") {
-                let has_parse_mode = conn
+                let ar_cols: Vec<String> = conn
                     .prepare("PRAGMA table_info(auto_reply_rules)")
                     .ok()
                     .and_then(|mut s| {
                         s.query_map([], |r| r.get::<_, String>(1))
                             .ok()
-                            .map(|it| it.flatten().any(|c| c == "parse_mode"))
+                            .map(|it| it.flatten().collect())
                     })
-                    .unwrap_or(false);
-                let pm_expr = if has_parse_mode {
+                    .unwrap_or_default();
+                let pm_expr = if ar_cols.iter().any(|c| c == "parse_mode") {
                     "COALESCE(parse_mode, 'plain')"
                 } else {
                     "'plain'"
                 };
+                let ai_en_expr = if ar_cols.iter().any(|c| c == "ai_enabled") {
+                    "COALESCE(ai_enabled, 0)"
+                } else {
+                    "0"
+                };
+                let ai_pr_expr = if ar_cols.iter().any(|c| c == "ai_prompt") {
+                    "COALESCE(ai_prompt, '')"
+                } else {
+                    "''"
+                };
                 let sql = format!(
                     "SELECT id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
-                            reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at, {pm_expr}
+                            reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at,
+                            {pm_expr}, {ai_en_expr}, {ai_pr_expr}
                      FROM auto_reply_rules ORDER BY priority ASC, updated_at DESC"
                 );
                 let mut stmt = conn.prepare(&sql)?;
@@ -1735,7 +1756,7 @@ impl SqliteStore {
         let mut stmt = conn.prepare(
             "SELECT id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
                     reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at,
-                    COALESCE(parse_mode, 'plain')
+                    COALESCE(parse_mode, 'plain'), COALESCE(ai_enabled, 0), COALESCE(ai_prompt, '')
              FROM auto_reply_rules ORDER BY priority ASC, updated_at DESC",
         )?;
         let rows = stmt.query_map([], map_auto_reply_rule_row)?;
@@ -1758,8 +1779,9 @@ impl SqliteStore {
         conn.execute(
             "INSERT INTO auto_reply_rules(
                 id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
-                reply_text, parse_mode, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+                reply_text, parse_mode, image_path, notify_on_hit, cooldown_minutes,
+                ai_enabled, ai_prompt, created_at, updated_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
              ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name,
                 enabled=excluded.enabled,
@@ -1772,6 +1794,8 @@ impl SqliteStore {
                 image_path=excluded.image_path,
                 notify_on_hit=excluded.notify_on_hit,
                 cooldown_minutes=excluded.cooldown_minutes,
+                ai_enabled=excluded.ai_enabled,
+                ai_prompt=excluded.ai_prompt,
                 updated_at=excluded.updated_at",
             params![
                 rule.id,
@@ -1786,6 +1810,8 @@ impl SqliteStore {
                 rule.image_path,
                 if rule.notify_on_hit { 1 } else { 0 },
                 rule.cooldown_minutes as i64,
+                if rule.ai_enabled { 1 } else { 0 },
+                rule.ai_prompt,
                 rule.created_at,
                 rule.updated_at,
             ],
@@ -1807,7 +1833,7 @@ impl SqliteStore {
             .query_row(
                 "SELECT id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
                         reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at,
-                        COALESCE(parse_mode, 'plain')
+                        COALESCE(parse_mode, 'plain'), COALESCE(ai_enabled, 0), COALESCE(ai_prompt, '')
                  FROM auto_reply_rules WHERE id = ?1",
                 params![id],
                 map_auto_reply_rule_row,
@@ -2603,6 +2629,8 @@ fn map_auto_reply_rule_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AutoReplyR
     let notify: i32 = r.get(9)?;
     let cd: i64 = r.get(10)?;
     let parse_mode: String = r.get(13).unwrap_or_else(|_| "plain".to_string());
+    let ai_enabled: i32 = r.get(14).unwrap_or(0);
+    let ai_prompt: String = r.get(15).unwrap_or_default();
     Ok(AutoReplyRule {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -2620,6 +2648,8 @@ fn map_auto_reply_rule_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AutoReplyR
         image_path: r.get(8)?,
         notify_on_hit: notify != 0,
         cooldown_minutes: cd.max(0) as u64,
+        ai_enabled: ai_enabled != 0,
+        ai_prompt,
         created_at: r.get(11)?,
         updated_at: r.get(12)?,
     })
