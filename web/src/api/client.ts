@@ -24,6 +24,7 @@ import type {
   LeadCrmStatus,
   LeadFunnelStats,
   LeadPoolEntry,
+  LocalBackupInfo,
   LogEntry,
   MessageTemplate,
   MessagesPage,
@@ -158,11 +159,42 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  testTranslate: (payload: {
+    translate_provider?: string
+    translate_api_url?: string
+    translate_api_key?: string
+    translate_model?: string
+    target_lang?: string
+    sample_text?: string
+  }) =>
+    request<{ ok: boolean; translated: string; message: string }>('/api/settings/translate-test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  translateInboxText: (text: string, target_lang?: string) =>
+    request<{ translated: string; target_lang: string; provider: string }>('/api/inbox/translate', {
+      method: 'POST',
+      body: JSON.stringify({ text, target_lang: target_lang || '' }),
+    }),
   getStorageStats: () => request<StorageUsageStats>('/api/system/storage'),
   cleanStorage: (clear_all_media: boolean, clear_uploads = false) =>
     request<{ removed_files: number; freed_bytes: number; stats: StorageUsageStats }>(
       '/api/system/storage/clean',
       { method: 'POST', body: JSON.stringify({ clear_all_media, clear_uploads }) },
+    ),
+  listLocalBackups: () => request<LocalBackupInfo[]>('/api/system/backups'),
+  runLocalBackup: () =>
+    request<{ filename: string; size_bytes: number; pruned_count: number }>('/api/system/backups/run', {
+      method: 'POST',
+    }),
+  deleteLocalBackup: (filename: string) =>
+    request<{ ok: boolean }>(`/api/system/backups/${encodeURIComponent(filename)}`, {
+      method: 'DELETE',
+    }),
+  restoreLocalBackup: (filename: string) =>
+    request<{ ok: boolean; message: string }>(
+      `/api/system/backups/${encodeURIComponent(filename)}/restore`,
+      { method: 'POST' },
     ),
   testMysql: (payload: {
     dsn?: string
@@ -273,12 +305,39 @@ export const api = {
     api_id?: number | null
     api_hash?: string
     remark?: string
+    tags?: string[]
     connection?: AccountConnection
   }) =>
     request<{ added: number; skipped: number; errors: string[]; accounts: AccountRecord[] }>(
       '/api/accounts/import-string',
       { method: 'POST', body: JSON.stringify(payload) },
     ),
+  exportStringSessions: (ids: string[]) =>
+    request<{
+      count: number
+      items: { id: string; phone: string; remark: string; string_session: string }[]
+      text: string
+    }>('/api/accounts/export-string', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+  startBatchSecurityHarden: (payload: {
+    account_ids: string[]
+    hide_phone: boolean
+    restrict_group_invite: boolean
+    hide_last_seen: boolean
+    kick_other_devices: boolean
+    set_twofa: boolean
+    current_twofa_password?: string
+    new_twofa_password?: string
+    twofa_hint?: string
+    interval?: number
+    concurrency?: number
+  }) =>
+    request<TaskRecord>('/api/accounts/batch-security', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   batchTestProxy: (account_ids: string[]) =>
     request<{ total: number; ok_count: number; fail_count: number; results: BatchProxyResultRow[] }>(
       '/api/accounts/batch-test-proxy',
@@ -760,6 +819,11 @@ export const api = {
     use_dedup_ledger?: boolean
     active_start?: string | null
     active_end?: string | null
+    alt_texts?: string[]
+    save_to_lead_pool?: boolean
+    lead_tag?: string
+    capture_only?: boolean
+    simulate_typing?: boolean
   }) =>
     request<TaskRecord>('/api/direct/tasks', { method: 'POST', body: JSON.stringify(payload) }),
   scrapeLeads: (payload: {
@@ -874,6 +938,11 @@ export const api = {
     reply_delay_secs?: number
     reply_delay_max?: number | null
     skip_bots?: boolean
+    auto_save_lead?: boolean
+    lead_tag?: string
+    active_start?: string | null
+    active_end?: string | null
+    simulate_typing?: boolean
   }) =>
     request<TaskRecord>('/api/auto-reply/tasks', {
       method: 'POST',

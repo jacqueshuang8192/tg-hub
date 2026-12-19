@@ -17,12 +17,47 @@ use crate::models::{AccountConnection, AccountRecord, ConnectionMode};
 use crate::storage::{now_str, read_zip_entry_limited};
 use crate::telegram::proxy::validate_proxy;
 use crate::telegram::session::{
-    build_account_metadata_json, parse_tdata_zip, parse_telethon_string_session,
-    pick_deterministic_device_profile, read_account_metadata, read_telethon_session,
-    save_raw_telethon_files, session_fingerprint,
+    build_account_metadata_json, encode_telethon_string_session, parse_tdata_zip,
+    parse_telethon_string_session, pick_deterministic_device_profile, read_account_metadata,
+    read_telethon_session, save_raw_telethon_files, session_fingerprint,
 };
 
 use super::{TDESKTOP_FALLBACK_API_HASH, TDESKTOP_FALLBACK_API_ID};
+
+/// 清洗并保序去重导入时附带的初始账号标签（最多 10 个，单个最长 24 字符）。
+fn sanitize_import_tags(raw: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for t in raw {
+        let clean: String = t.trim().trim_start_matches('#').chars().take(24).collect();
+        let norm = clean.to_ascii_lowercase();
+        if !clean.is_empty() && seen.insert(norm) {
+            out.push(clean);
+            if out.len() >= 10 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 解析 multipart 中的 `tags` 字段（兼容 JSON 字符串数组或逗号/空格/换行分隔）。
+fn parse_import_tags_field(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with('[') {
+        if let Ok(arr) = serde_json::from_str::<Vec<String>>(trimmed) {
+            return sanitize_import_tags(&arr);
+        }
+    }
+    let parts: Vec<String> = trimmed
+        .split(|c: char| matches!(c, ',' | '，' | '\n' | '\r' | ';'))
+        .map(String::from)
+        .collect();
+    sanitize_import_tags(&parts)
+}
 
 /// 账号导入汇总结果（新增数、跳过数、错误明细及新增账号列表）。
 #[derive(Debug, Serialize)]
@@ -42,6 +77,7 @@ pub async fn import_accounts(
     mut multipart: Multipart,
 ) -> AppResult<Json<ImportSummary>> {
     let mut remark = String::new();
+    let mut import_tags: Vec<String> = Vec::new();
     let mut tdata_passcode = String::new();
     let mut connection = AccountConnection::default();
     let mut raw_uploads: Vec<(String, Vec<u8>)> = Vec::new();
@@ -55,6 +91,12 @@ pub async fn import_accounts(
         if name == "remark" {
             if let Ok(txt) = field.text().await {
                 remark = txt.trim().chars().take(100).collect();
+            }
+            continue;
+        }
+        if name == "tags" {
+            if let Ok(txt) = field.text().await {
+                import_tags = parse_import_tags_field(&txt);
             }
             continue;
         }
@@ -357,7 +399,7 @@ pub async fn import_accounts(
                 restriction_until: String::new(),
                 connection: connection.clone(),
                 remark: remark.clone(),
-                tags: Vec::new(),
+                tags: import_tags.clone(),
                 is_master: false,
                 created_at: now.clone(),
                 updated_at: now,
@@ -421,7 +463,7 @@ pub async fn import_accounts(
                                     } else {
                                         remark.clone()
                                     },
-                                    tags: Vec::new(),
+                                    tags: import_tags.clone(),
                                     is_master: false,
                                     created_at: now.clone(),
                                     updated_at: now,
@@ -476,6 +518,8 @@ pub struct ImportStringSessionReq {
     pub api_hash: Option<String>,
     #[serde(default)]
     pub remark: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub connection: Option<AccountConnection>,
 }
 
@@ -510,6 +554,7 @@ pub async fn import_string_sessions(
     let req_api_id = req.api_id.unwrap_or(0);
     let req_api_hash = req.api_hash.unwrap_or_default().trim().to_string();
     let remark_clean: String = req.remark.trim().chars().take(100).collect();
+    let import_tags = sanitize_import_tags(&req.tags);
     let sessions_dir = state.config.sessions_dir();
     let storage = state.storage.clone();
     let tasks = state.tasks.clone();
@@ -588,7 +633,7 @@ pub async fn import_string_sessions(
                                 } else {
                                     remark_clean.clone()
                                 },
-                                tags: Vec::new(),
+                                tags: import_tags.clone(),
                                 is_master: false,
                                 created_at: now.clone(),
                                 updated_at: now,
@@ -750,5 +795,70 @@ pub async fn export_accounts(
         ],
         bytes,
     ))
+}
+
+/// 批量导出选中（或全部）账号为标准 Telethon v1 StringSession（仅超级管理员可用）。
+pub async fn export_string_sessions(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<ExportAccountsReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let storage = state.storage.clone();
+    let ids = req.ids;
+    let items = tokio::task::spawn_blocking(move || -> AppResult<Vec<serde_json::Value>> {
+        let all = storage.list_accounts()?;
+        let targets: Vec<AccountRecord> = if ids.is_empty() {
+            all
+        } else {
+            let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+            all.into_iter()
+                .filter(|a| wanted.contains(a.id.as_str()))
+                .collect()
+        };
+        if targets.is_empty() {
+            return Err(AppError::bad_request("没有可导出的账号"));
+        }
+        let mut out = Vec::new();
+        for acc in targets {
+            let Ok(telethon) = read_telethon_session(std::path::Path::new(&acc.session_path)) else {
+                continue;
+            };
+            let Ok(ss) = encode_telethon_string_session(&telethon) else {
+                continue;
+            };
+            out.push(serde_json::json!({
+                "id": acc.id,
+                "phone": acc.phone,
+                "remark": acc.remark,
+                "string_session": ss,
+            }));
+        }
+        if out.is_empty() {
+            return Err(AppError::bad_request("选中账号均无法读取有效的本地 .session 文件"));
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("导出 StringSession 线程异常: {e}")))??;
+
+    let text = items
+        .iter()
+        .filter_map(|v| v.get("string_session").and_then(|s| s.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    state.tasks.append_audit_log(
+        "-",
+        "导出 StringSession",
+        "成功",
+        &format!("已导出 {} 条 Telethon v1 StringSession", items.len()),
+        &principal.username,
+    );
+
+    Ok(Json(serde_json::json!({
+        "count": items.len(),
+        "items": items,
+        "text": text,
+    })))
 }
 

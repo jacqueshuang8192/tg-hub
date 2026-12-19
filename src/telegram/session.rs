@@ -152,6 +152,36 @@ pub fn parse_telethon_string_session(raw: &str) -> AppResult<TelethonSessionData
     })
 }
 
+/// 将 [`TelethonSessionData`] 编码为标准 Telethon v1 StringSession（`1` + URL-safe Base64）。
+pub fn encode_telethon_string_session(data: &TelethonSessionData) -> AppResult<String> {
+    let dc_byte = u8::try_from(data.dc_id)
+        .map_err(|_| AppError::bad_request(format!("无效的 DC 编号: {}", data.dc_id)))?;
+    let port = if data.port == 0 { 443 } else { data.port };
+    let mut raw = Vec::with_capacity(275);
+    raw.push(dc_byte);
+
+    let ip_str = if data.server_address.trim().is_empty() {
+        default_dc_ip(data.dc_id)
+    } else {
+        data.server_address.trim()
+    };
+    if let Ok(v4) = ip_str.parse::<Ipv4Addr>() {
+        raw.extend_from_slice(&v4.octets());
+    } else if let Ok(v6) = ip_str.parse::<Ipv6Addr>() {
+        raw.extend_from_slice(&v6.octets());
+    } else if let Ok(v4) = default_dc_ip(data.dc_id).parse::<Ipv4Addr>() {
+        raw.extend_from_slice(&v4.octets());
+    } else {
+        return Err(AppError::bad_request("无法解析会话服务器 IP 地址"));
+    }
+
+    raw.extend_from_slice(&port.to_be_bytes());
+    raw.extend_from_slice(&data.auth_key);
+
+    let encoded = base64::engine::general_purpose::URL_SAFE.encode(&raw);
+    Ok(format!("1{encoded}"))
+}
+
 /// Write raw `TelethonSessionData` to a standard Telethon `.session` + `.json` pair.
 pub fn save_raw_telethon_files(
     dir: &Path,

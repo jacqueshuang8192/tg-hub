@@ -34,6 +34,8 @@ export function taskKindName(k: TaskKind): string {
     direct_list: '名单私发',
     auto_reply: '私聊自动回复',
     warmup: '自动养号',
+    proxy_check: '代理池巡检',
+    security_harden: '批量安全加固',
   }
   return m[k] || k
 }

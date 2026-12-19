@@ -66,6 +66,7 @@ impl AppConfig {
         std::fs::create_dir_all(data_dir.join("manual_masters"))?;
         std::fs::create_dir_all(data_dir.join("uploads"))?;
         std::fs::create_dir_all(data_dir.join("media_cache"))?;
+        std::fs::create_dir_all(data_dir.join("backups"))?;
 
         let admin_username = std::env::var("ADMIN_USERNAME")
             .ok()
@@ -164,6 +165,10 @@ impl AppConfig {
 
     pub fn media_cache_dir(&self) -> PathBuf {
         self.data_dir.join("media_cache")
+    }
+
+    pub fn backups_dir(&self) -> PathBuf {
+        self.data_dir.join("backups")
     }
 
     pub fn db_path(&self) -> PathBuf {

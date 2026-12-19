@@ -50,6 +50,11 @@ const pollInterval = ref(10)
 const replyDelayMin = ref(2)
 const replyDelayMax = ref<number | string>(6)
 const skipBots = ref(true)
+const autoSaveLead = ref(true)
+const autoLeadTag = ref('主动咨询')
+const dutyStart = ref('')
+const dutyEnd = ref('')
+const simulateTyping = ref(true)
 const startingTask = ref(false)
 
 const autoReplyTasks = computed(() => store.tasks.filter((t) => t.kind === 'auto_reply'))
@@ -223,6 +228,11 @@ async function startWatcherTask() {
           ? Number(replyDelayMax.value)
           : null,
       skip_bots: skipBots.value,
+      auto_save_lead: autoSaveLead.value,
+      lead_tag: autoLeadTag.value.trim(),
+      active_start: dutyStart.value.trim() || null,
+      active_end: dutyEnd.value.trim() || null,
+      simulate_typing: simulateTyping.value,
     })
     toast(`已启动私聊自动回复监听（${ids.length} 个账号）`, 'success')
     taskName.value = ''
@@ -588,10 +598,43 @@ function matchModeLabel(m: string): string {
           </div>
         </div>
 
-        <label class="flex cursor-pointer items-center gap-2 text-xs text-[var(--ink-secondary)]">
-          <input v-model="skipBots" type="checkbox" />
-          <span>自动忽略机器人与 Telegram 777000 官方通知号</span>
-        </label>
+        <div class="grid grid-cols-2 gap-2.5">
+          <div>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+              值守时段开始（留空 7×24）
+            </label>
+            <input v-model="dutyStart" type="time" class="input text-xs" title="例如 22:00 表示仅夜间自动值守" />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+              值守时段结束（支持跨午夜）
+            </label>
+            <input v-model="dutyEnd" type="time" class="input text-xs" title="例如 08:30" />
+          </div>
+        </div>
+
+        <div class="space-y-1.5 rounded-[6px] bg-[var(--surface-alt)] p-3 text-xs">
+          <label class="flex cursor-pointer items-center gap-2 text-[var(--ink-secondary)]">
+            <input v-model="skipBots" type="checkbox" />
+            <span>自动忽略机器人与 Telegram 777000 官方通知号</span>
+          </label>
+          <label class="flex cursor-pointer items-center gap-2 text-[var(--ink-secondary)]">
+            <input v-model="simulateTyping" type="checkbox" />
+            <span>回复前发送「正在输入」状态提升拟真度</span>
+          </label>
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+            <label class="flex cursor-pointer items-center gap-2 text-[var(--ink-secondary)]">
+              <input v-model="autoSaveLead" type="checkbox" />
+              <span>陌生客户主动私聊自动录入线索池</span>
+            </label>
+            <input
+              v-if="autoSaveLead"
+              v-model="autoLeadTag"
+              class="input !h-7 !w-28 !bg-[var(--surface)] !text-xs"
+              placeholder="主动咨询"
+            />
+          </div>
+        </div>
 
         <button
           type="button"

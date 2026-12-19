@@ -508,14 +508,16 @@ pub fn role_allows_route(role: &str, method: &str, raw_path: &str) -> bool {
     }
     let path = raw_path.strip_prefix("/api").unwrap_or(raw_path);
 
-    // 超级管理员专属路由（子账号管理、协议号导出、系统级存储/MySQL/备份恢复、审计日志清空、告警探针与账号二步验证/踢设备）
+    // 超级管理员专属路由（子账号管理、协议号导出、批量安全加固、系统级存储/MySQL/备份恢复、审计日志清空、告警与翻译探针、单号二步验证/踢设备）
     if path.starts_with("/users")
-        || path == "/accounts/export"
+        || path.starts_with("/accounts/export")
+        || path == "/accounts/batch-security"
         || path.starts_with("/system/backup")
         || path.starts_with("/system/mysql")
         || path.starts_with("/system/storage/clean")
         || (path == "/logs" && method == "DELETE")
         || path == "/notifications/test"
+        || path == "/settings/translate-test"
         || (path.starts_with("/accounts/")
             && (path.ends_with("/2fa") || path.ends_with("/devices/kick")))
     {

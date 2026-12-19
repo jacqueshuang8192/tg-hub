@@ -694,10 +694,12 @@ pub async fn send_one_direct<R>(
     recipient: &DirectRecipient,
     recipient_peer: PeerRef,
     content: &BroadcastContent,
+    text_override: Option<&str>,
     preloaded_images: &[(String, Vec<u8>)],
     image_seq: usize,
     photo_cache: &mut HashMap<usize, Media>,
     forward_src: Option<&ResolvedForward>,
+    simulate_typing: bool,
     limiter: &BroadcastLimiter,
     cancel: &CancellationToken,
     mut report_wait: R,
@@ -718,11 +720,29 @@ where
         group_title: &recipient.source_group_title,
         keyword: &recipient.matched_keyword,
     };
+    let raw_text = text_override.unwrap_or(&content.text);
     let rendered_text = if content.kind == "text" || content.kind == "photo" {
-        render_message_template(&content.text, &tpl_ctx)
+        render_message_template(raw_text, &tpl_ctx)
     } else {
         String::new()
     };
+
+    if simulate_typing && !cancel.is_cancelled() {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            sender_client.invoke(&tl::functions::messages::SetTyping {
+                peer: recipient_peer.into(),
+                top_msg_id: None,
+                action: tl::enums::SendMessageAction::SendMessageTypingAction,
+            }),
+        )
+        .await;
+        let pause_ms = rand::Rng::random_range(&mut rand::rng(), 900u64..=2100u64);
+        tokio::select! {
+            _ = cancel.cancelled() => return DirectSendOutcome::Stopped,
+            _ = tokio::time::sleep(Duration::from_millis(pause_ms)) => {}
+        }
+    }
 
     let res = request_with_wait_policy(
         limiter,

@@ -9,12 +9,14 @@ pub mod import_export;
 pub mod phone_login;
 pub mod security_groups;
 
-pub use import_export::{export_accounts, import_accounts, import_string_sessions};
+pub use import_export::{
+    export_accounts, export_string_sessions, import_accounts, import_string_sessions,
+};
 pub use phone_login::{get_api_defaults, phone_login_cancel, phone_login_start, phone_login_submit};
 pub use security_groups::{
     batch_refresh_groups, batch_test_proxy, get_joined_groups, get_twofa, kick_devices,
-    list_devices, refresh_joined_groups, start_login_check, start_mute_archive,
-    start_restriction_check, start_warmup_task, update_twofa,
+    list_devices, refresh_joined_groups, start_batch_security_harden, start_login_check,
+    start_mute_archive, start_restriction_check, start_warmup_task, update_twofa,
 };
 
 use std::path::PathBuf;

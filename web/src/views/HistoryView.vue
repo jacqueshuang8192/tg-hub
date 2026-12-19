@@ -19,6 +19,7 @@ import {
   FileText,
   Filter,
   KeyRound,
+  Languages,
   MessageSquare,
   Pencil,
   Radio,
@@ -625,6 +626,35 @@ const activeAccountLabel = computed(() => {
   return acc ? accountLabel(acc) : ''
 })
 
+// 消息实时翻译结果缓存（切对话自动清空）
+const translatedMap = ref<Record<number, string>>({})
+const translatingMsgId = ref<number | null>(null)
+const translateEnabled = computed(() => Boolean(store.settings?.translate_enabled))
+
+watch(
+  () => `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}`,
+  () => {
+    translatedMap.value = {}
+    translatingMsgId.value = null
+  },
+)
+
+async function translateMessage(msg: ChatMessageItem) {
+  if (!msg.text?.trim() || translatingMsgId.value === msg.id) return
+  translatingMsgId.value = msg.id
+  try {
+    const res = await api.translateInboxText(
+      msg.text,
+      store.settings?.translate_default_target || 'zh-CN',
+    )
+    translatedMap.value = { ...translatedMap.value, [msg.id]: res.translated }
+  } catch (e: any) {
+    toast(e.message || '翻译失败', 'error')
+  } finally {
+    if (translatingMsgId.value === msg.id) translatingMsgId.value = null
+  }
+}
+
 /** 从「全号聚合收件箱」点击某条对话：无缝切换至归属账号并在右侧打开该对话准备回复。 */
 async function openInboxItem(item: UnifiedInboxItem) {
   const summary: DialogSummary = {
@@ -1071,6 +1101,19 @@ onBeforeUnmount(() => {
                   class="mb-1 flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100"
                 >
                   <button
+                    v-if="entry.msg.text && translateEnabled"
+                    type="button"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)]"
+                    :disabled="translatingMsgId === entry.msg.id"
+                    title="翻译该条消息"
+                    @click="translateMessage(entry.msg)"
+                  >
+                    <Languages
+                      class="h-3 w-3"
+                      :class="translatingMsgId === entry.msg.id ? 'animate-pulse text-[var(--accent)]' : ''"
+                    />
+                  </button>
+                  <button
                     v-if="entry.msg.text"
                     type="button"
                     class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]"
@@ -1310,6 +1353,33 @@ onBeforeUnmount(() => {
                       {{ entry.msg.text }}
                     </div>
                     <div
+                      v-if="translatedMap[entry.msg.id]"
+                      class="mt-1.5 rounded-[4px] border-l-2 px-2.5 py-1.5 text-[12.5px] leading-relaxed whitespace-pre-wrap break-words"
+                      :class="
+                        entry.msg.outgoing
+                          ? 'border-white/60 bg-white/15 text-white'
+                          : 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--ink)]'
+                      "
+                    >
+                      <div class="mb-0.5 flex items-center justify-between text-[10px] opacity-75">
+                        <span>译文</span>
+                        <button
+                          type="button"
+                          class="hover:underline"
+                          @click="
+                            () => {
+                              const next = { ...translatedMap }
+                              delete next[entry.msg.id]
+                              translatedMap = next
+                            }
+                          "
+                        >
+                          收起
+                        </button>
+                      </div>
+                      {{ translatedMap[entry.msg.id] }}
+                    </div>
+                    <div
                       class="mt-1 flex items-center justify-end gap-2 text-[10.5px]"
                       :class="entry.msg.outgoing ? 'text-white/75' : 'text-[var(--muted)]'"
                     >
@@ -1335,6 +1405,19 @@ onBeforeUnmount(() => {
                     @click="replyTarget = entry.msg"
                   >
                     <CornerUpLeft class="h-3 w-3" />
+                  </button>
+                  <button
+                    v-if="entry.msg.text && translateEnabled"
+                    type="button"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)]"
+                    :disabled="translatingMsgId === entry.msg.id"
+                    title="翻译该条消息"
+                    @click="translateMessage(entry.msg)"
+                  >
+                    <Languages
+                      class="h-3 w-3"
+                      :class="translatingMsgId === entry.msg.id ? 'animate-pulse text-[var(--accent)]' : ''"
+                    />
                   </button>
                   <button
                     v-if="entry.msg.text"

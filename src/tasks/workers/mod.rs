@@ -33,6 +33,50 @@ use crate::tasks::TaskManager;
 
 // ---------- 任务配置结构体（序列化保存于 TaskRecord.config） ----------
 
+/// 代理资产池定时巡检与坏代理自动故障切换任务配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyCheckTaskConfig {
+    /// 检测到失效代理后是否自动将受影响账号切换至池内负载最轻的健康节点（默认 true）
+    #[serde(default = "default_true_worker_cfg")]
+    pub auto_replace: bool,
+    /// 发现失效节点或发生故障切换时是否触发外部告警通知（默认 true）
+    #[serde(default = "default_true_worker_cfg")]
+    pub notify: bool,
+}
+
+/// 批量账号安全加固任务配置（隐私保护 / 踢出旧设备 / 2FA 云密码；密码仅存短期内存令牌不落库）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecurityHardenTaskConfig {
+    pub account_ids: Vec<String>,
+    /// 隐藏手机号（设为无人可见）
+    #[serde(default)]
+    pub hide_phone: bool,
+    /// 禁止陌生人拉进群组/频道（设为仅联系人）
+    #[serde(default)]
+    pub restrict_group_invite: bool,
+    /// 隐藏最后上线时间（设为无人可见）
+    #[serde(default)]
+    pub hide_last_seen: bool,
+    /// 一键踢出除当前会话外的全部其他在线设备
+    #[serde(default)]
+    pub kick_other_devices: bool,
+    /// 是否批量设置/更新两步验证（2FA）云密码
+    #[serde(default)]
+    pub set_twofa: bool,
+    /// 仅存内存的 2FA 密码凭据令牌（绝不将明文密码写入数据库或日志）
+    #[serde(default)]
+    pub twofa_secret_id: Option<String>,
+    /// 2FA 密码提示语
+    #[serde(default)]
+    pub twofa_hint: String,
+    /// 账号间防风控间隔（秒，默认 3）
+    #[serde(default = "default_interval_3")]
+    pub interval: u64,
+    /// 并发数（1..=3，默认 1）
+    #[serde(default = "default_concurrency_1")]
+    pub concurrency: usize,
+}
+
 /// 仅包含账号 ID 列表、单号间隔与并发数的通用任务配置（登录检测 / 双向检测）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountIdsTaskConfig {
@@ -182,6 +226,21 @@ pub struct DirectTaskConfig {
     /// 可选私信活跃发送时段结束时间（本地 `HH:MM`，例如 `"22:30"`）
     #[serde(default)]
     pub active_end: Option<String>,
+    /// 多文案轮播候选池（与 `content.text` 合并轮换，支持 Spintax 与模板变量）
+    #[serde(default)]
+    pub alt_texts: Vec<String>,
+    /// 命中/采集到的目标用户自动写入本地线索池（保留既有 CRM 进度不降级）
+    #[serde(default)]
+    pub save_to_lead_pool: bool,
+    /// 自动写入线索池时附加的分组标签（留空时关键词模式默认使用命中词）
+    #[serde(default)]
+    pub lead_tag: String,
+    /// 仅采集入线索池 + 触发告警，不自动发送冷私信（适用于高风控场景）
+    #[serde(default)]
+    pub capture_only: bool,
+    /// 发送私信前先发送「正在输入」状态并停顿 1–2 秒，提升拟真度
+    #[serde(default)]
+    pub simulate_typing: bool,
 }
 
 fn default_slowmode_skip_secs() -> u64 {
@@ -256,6 +315,10 @@ pub async fn run_task(
         }
         TaskKind::AutoReply => auto_reply_tasks::run_auto_reply(&mgr, &mut task, &cancel).await,
         TaskKind::Warmup => warmup_tasks::run_warmup(&mgr, &mut task, &skip_keys, &cancel).await,
+        TaskKind::ProxyCheck => account_tasks::run_proxy_check(&mgr, &mut task, &cancel).await,
+        TaskKind::SecurityHarden => {
+            account_tasks::run_security_harden(&mgr, &mut task, &skip_keys, &cancel).await
+        }
     }
 }
 

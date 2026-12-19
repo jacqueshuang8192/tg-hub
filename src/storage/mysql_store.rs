@@ -2100,6 +2100,29 @@ impl MysqlStore {
         Ok(())
     }
 
+    pub fn get_meta_value(&self, key: &str) -> AppResult<Option<String>> {
+        let mut conn = self.conn()?;
+        let val: Option<String> = conn.exec_first(
+            "SELECT value FROM settings WHERE `key` = ?",
+            (key,),
+        )?;
+        Ok(val)
+    }
+
+    pub fn set_meta_value(&self, key: &str, value: &str) -> AppResult<()> {
+        let mut conn = self.conn()?;
+        if value.is_empty() {
+            conn.exec_drop("DELETE FROM settings WHERE `key` = ?", (key,))?;
+        } else {
+            conn.exec_drop(
+                "INSERT INTO settings(`key`, value) VALUES(?, ?)
+                 ON DUPLICATE KEY UPDATE value = ?",
+                (key, value, value),
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn get_token_version(&self) -> AppResult<i64> {
         let mut conn = self.conn()?;
         let val: Option<String> =
@@ -2390,13 +2413,15 @@ impl MysqlStore {
         }
 
         if !snap.lead_pool.is_empty() {
-            let _ = self.upsert_leads(&snap.lead_pool);
+            report.lead_pool += self.upsert_leads(&snap.lead_pool).unwrap_or(0);
         }
         for dn in &snap.dialog_notes {
-            let _ = self.upsert_dialog_note(dn);
+            if self.upsert_dialog_note(dn).is_ok() {
+                report.dialog_notes += 1;
+            }
         }
         if !snap.proxy_pool.is_empty() {
-            let _ = self.upsert_proxy_pool_entries(&snap.proxy_pool);
+            report.proxy_pool += self.upsert_proxy_pool_entries(&snap.proxy_pool).unwrap_or(0);
         }
 
         if !snap.daily_quotas.is_empty() {

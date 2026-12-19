@@ -302,6 +302,10 @@ pub enum TaskKind {
     AutoReply,
     /// 自动化养号保活任务（阅览频道、随机点赞与收藏夹互动）
     Warmup,
+    /// 代理资产池巡检与坏代理自动故障切换
+    ProxyCheck,
+    /// 批量账号安全加固（隐私保护 / 踢出旧设备 / 2FA 云密码）
+    SecurityHarden,
 }
 
 impl TaskKind {
@@ -321,6 +325,8 @@ impl TaskKind {
             Self::DirectList => "direct_list",
             Self::AutoReply => "auto_reply",
             Self::Warmup => "warmup",
+            Self::ProxyCheck => "proxy_check",
+            Self::SecurityHarden => "security_harden",
         }
     }
 
@@ -340,6 +346,8 @@ impl TaskKind {
             "direct_list" => Some(Self::DirectList),
             "auto_reply" => Some(Self::AutoReply),
             "warmup" => Some(Self::Warmup),
+            "proxy_check" => Some(Self::ProxyCheck),
+            "security_harden" => Some(Self::SecurityHarden),
             _ => None,
         }
     }
@@ -361,6 +369,8 @@ impl TaskKind {
             Self::DirectList => "名单私发",
             Self::AutoReply => "私聊自动回复",
             Self::Warmup => "自动养号",
+            Self::ProxyCheck => "代理池巡检",
+            Self::SecurityHarden => "批量安全加固",
         }
     }
 }
@@ -468,6 +478,47 @@ pub struct AppSettings {
     pub media_cache_max_mb: u64,
     #[serde(default = "default_cache_max_days")]
     pub media_cache_max_days: u64,
+    // 7x24 resident task auto-resume & scheduled local rolling backup
+    #[serde(default = "default_true")]
+    pub auto_resume_resident_tasks: bool,
+    #[serde(default)]
+    pub auto_backup_enabled: bool,
+    #[serde(default = "default_backup_time")]
+    pub auto_backup_time: String,
+    #[serde(default = "default_backup_keep")]
+    pub auto_backup_keep: usize,
+    // Optional translation engine for multilingual support inbox (OpenAI-compatible / DeepL)
+    #[serde(default)]
+    pub translate_enabled: bool,
+    #[serde(default = "default_translate_provider")]
+    pub translate_provider: String,
+    #[serde(default = "default_translate_api_url")]
+    pub translate_api_url: String,
+    #[serde(default)]
+    pub translate_api_key: String,
+    #[serde(default = "default_translate_model")]
+    pub translate_model: String,
+    #[serde(default = "default_translate_target")]
+    pub translate_default_target: String,
+}
+
+fn default_backup_time() -> String {
+    "03:30".to_string()
+}
+fn default_backup_keep() -> usize {
+    7
+}
+fn default_translate_provider() -> String {
+    "openai".to_string()
+}
+fn default_translate_api_url() -> String {
+    "https://api.openai.com/v1/chat/completions".to_string()
+}
+fn default_translate_model() -> String {
+    "gpt-4o-mini".to_string()
+}
+fn default_translate_target() -> String {
+    "zh-CN".to_string()
 }
 
 fn default_notify_events() -> Vec<String> {
@@ -545,6 +596,16 @@ impl Default for AppSettings {
             notify_events: default_notify_events(),
             media_cache_max_mb: default_cache_max_mb(),
             media_cache_max_days: default_cache_max_days(),
+            auto_resume_resident_tasks: true,
+            auto_backup_enabled: false,
+            auto_backup_time: default_backup_time(),
+            auto_backup_keep: default_backup_keep(),
+            translate_enabled: false,
+            translate_provider: default_translate_provider(),
+            translate_api_url: default_translate_api_url(),
+            translate_api_key: String::new(),
+            translate_model: default_translate_model(),
+            translate_default_target: default_translate_target(),
         }
     }
 }

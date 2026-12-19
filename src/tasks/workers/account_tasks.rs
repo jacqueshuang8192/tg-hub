@@ -6,15 +6,23 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-use crate::models::TaskRecord;
+use crate::api::system::proxies::{
+    account_proxy_endpoint_key, compute_proxy_bound_counts, pick_least_loaded_proxy,
+};
+use crate::models::{AccountConnection, ConnectionMode, ProxyConfig, TaskRecord};
 use crate::storage::now_str;
 use crate::tasks::TaskManager;
 use crate::telegram::account_ops::{
-    check_account_login, check_account_restriction, check_username_for_account,
+    apply_account_privacy, check_account_login, check_account_restriction,
+    check_username_for_account, kick_account_devices, update_twofa_password,
 };
 use crate::telegram::limiter::sleep_with_countdown;
+use crate::telegram::proxy::test_proxy_connectivity;
 
-use super::{AccountIdsTaskConfig, UsernameCheckTaskConfig, load_account_map};
+use super::{
+    AccountIdsTaskConfig, ProxyCheckTaskConfig, SecurityHardenTaskConfig, UsernameCheckTaskConfig,
+    load_account_map,
+};
 
 // ---------- 1. Login Check ----------
 
@@ -328,4 +336,401 @@ pub(super) async fn run_username_check(
         status,
         &format!("检测完成：可用 {}，未通过 {}（尚未修改资料）", task.succeeded, task.failed),
     );
+}
+
+// ---------- 4. Proxy Pool Health Check & Auto-Failover ----------
+
+/// 执行持久化代理资产池定时巡检任务：并发测速更新健康态，并可选自动将绑定失效代理的账号切换至负载最轻的健康节点。
+pub(super) async fn run_proxy_check(
+    mgr: &Arc<TaskManager>,
+    task: &mut TaskRecord,
+    cancel: &CancellationToken,
+) {
+    let cfg: ProxyCheckTaskConfig = serde_json::from_value(task.config.clone()).unwrap_or(
+        ProxyCheckTaskConfig {
+            auto_replace: true,
+            notify: true,
+        },
+    );
+    let proxies = match mgr.storage.list_proxy_pool() {
+        Ok(list) => list,
+        Err(e) => {
+            mgr.finish_worker(task, "异常结束", &format!("读取代理资产池失败: {e}"));
+            return;
+        }
+    };
+    if proxies.is_empty() {
+        mgr.finish_worker(task, "已完成", "代理资产池为空，跳过本次巡检");
+        return;
+    }
+
+    task.total = proxies.len();
+    task.summary = format!("正在并发测速 {} 条代理节点…", proxies.len());
+    mgr.save_task_snapshot(task);
+
+    let sem = Arc::new(Semaphore::new(8));
+    let task_lock = Arc::new(StdMutex::new(task.clone()));
+    let mut handles = Vec::with_capacity(proxies.len());
+
+    for (idx, p) in proxies.into_iter().enumerate() {
+        let sem = Arc::clone(&sem);
+        let mgr = Arc::clone(mgr);
+        let task_lock = Arc::clone(&task_lock);
+        let cancel = cancel.clone();
+        handles.push(tokio::spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return None;
+            };
+            if cancel.is_cancelled() {
+                return None;
+            }
+            let pcfg = ProxyConfig {
+                proxy_type: p.proxy_type,
+                addr: p.addr.clone(),
+                port: p.port,
+                username: p.username.clone(),
+                password: p.password.clone(),
+            };
+            let res = test_proxy_connectivity(&pcfg).await;
+            let status_str = if res.ok { "ok" } else { "failed" };
+            let _ = mgr.storage.update_proxy_pool_health(
+                &p.id,
+                status_str,
+                res.latency_ms,
+                if res.ok { "" } else { &res.message },
+            );
+
+            let task_id = task_lock.lock().unwrap().id.clone();
+            let key = format!("px:{}", p.id);
+            let target_label = p.endpoint_key();
+            let state = if res.ok { "成功" } else { "失败" };
+            let note = if res.ok {
+                format!("连通正常 · {} ms", res.latency_ms)
+            } else {
+                res.message.clone()
+            };
+            mgr.record_item(&task_id, &key, idx as i64, "代理池", &target_label, state, &note);
+            {
+                let mut t = task_lock.lock().unwrap();
+                mgr.recount_task_from_items(&mut t);
+                t.summary = format!(
+                    "已测速 {} / {}（可用 {}，失效 {}）",
+                    t.processed, t.total, t.succeeded, t.failed
+                );
+                mgr.save_task_snapshot(&mut t);
+            }
+            Some((p, res.ok, res.latency_ms, res.message))
+        }));
+    }
+
+    let mut tested_ok = 0usize;
+    let mut tested_failed = 0usize;
+    let mut failed_endpoints: HashSet<String> = HashSet::new();
+    for h in handles {
+        if let Ok(Some((p, ok, _, _))) = h.await {
+            if ok {
+                tested_ok += 1;
+            } else {
+                tested_failed += 1;
+                failed_endpoints.insert(p.endpoint_key());
+            }
+        }
+    }
+
+    *task = task_lock.lock().unwrap().clone();
+    if cancel.is_cancelled() {
+        mgr.finish_worker(task, "已停止", "代理池巡检已手动停止");
+        return;
+    }
+
+    // 若开启坏代理自动切换，则将绑定到失效节点的账号平滑迁移到池内负载最轻的健康代理
+    let mut switched_accounts = 0usize;
+    let mut unswitched_accounts = 0usize;
+    let mut switch_details: Vec<String> = Vec::new();
+    if cfg.auto_replace && !failed_endpoints.is_empty() {
+        let refreshed_proxies = mgr.storage.list_proxy_pool().unwrap_or_default();
+        let healthy: Vec<_> = refreshed_proxies
+            .into_iter()
+            .filter(|p| p.status == "ok")
+            .collect();
+        let accounts = mgr.storage.list_accounts().unwrap_or_default();
+        let mut load_map = compute_proxy_bound_counts(&accounts);
+        let now = now_str();
+
+        for mut acc in accounts {
+            let Some(cur_ep) = account_proxy_endpoint_key(&acc.connection) else {
+                continue;
+            };
+            if !failed_endpoints.contains(&cur_ep) {
+                continue;
+            }
+            if let Some(best) = pick_least_loaded_proxy(&healthy, &load_map) {
+                let next_ep = best.endpoint_key();
+                if let Some(cnt) = load_map.get_mut(&cur_ep) {
+                    *cnt = cnt.saturating_sub(1);
+                }
+                *load_map.entry(next_ep.clone()).or_insert(0) += 1;
+                acc.connection = AccountConnection {
+                    mode: ConnectionMode::Proxy,
+                    proxy_type: best.proxy_type,
+                    addr: best.addr.clone(),
+                    port: best.port,
+                    username: best.username.clone(),
+                    password: best.password.clone(),
+                    password_required: false,
+                };
+                acc.updated_at = now.clone();
+                if mgr.storage.upsert_account(&acc).is_ok() {
+                    mgr.invalidate_account_session(&acc.id).await;
+                    mgr.emit_account(&acc);
+                    switched_accounts += 1;
+                    switch_details.push(format!("{} → {}", acc.display_label(), next_ep));
+                    mgr.append_log(
+                        &acc.phone,
+                        "代理自动故障切换",
+                        "成功",
+                        &format!("失效代理 {cur_ep} 已自动切换至健康节点 {next_ep}"),
+                    );
+                }
+            } else {
+                unswitched_accounts += 1;
+            }
+        }
+    }
+
+    mgr.recount_task_from_items(task);
+    task.stats = serde_json::json!({
+        "tested_ok": tested_ok,
+        "tested_failed": tested_failed,
+        "switched_accounts": switched_accounts,
+        "unswitched_accounts": unswitched_accounts,
+    });
+    let summary = if switched_accounts > 0 || unswitched_accounts > 0 {
+        format!(
+            "代理池巡检完成：可用 {tested_ok}，失效 {tested_failed}；已自动切换 {switched_accounts} 个账号至健康节点{}",
+            if unswitched_accounts > 0 {
+                format!("（另有 {unswitched_accounts} 个账号因无可用备用节点未切换）")
+            } else {
+                String::new()
+            }
+        )
+    } else {
+        format!("代理池巡检完成：可用 {tested_ok}，失效 {tested_failed}")
+    };
+
+    if cfg.notify && (tested_failed > 0 || switched_accounts > 0) {
+        let mut body = summary.clone();
+        if !switch_details.is_empty() {
+            let preview: Vec<_> = switch_details.iter().take(10).cloned().collect();
+            body.push_str(&format!("\n切换明细：\n{}", preview.join("\n")));
+        }
+        mgr.notify_alert("account_error", "代理资产池巡检告警".into(), body);
+    }
+
+    let final_status = if tested_failed > 0 && unswitched_accounts > 0 {
+        "完成（有失败）"
+    } else {
+        "已完成"
+    };
+    mgr.finish_worker(task, final_status, &summary);
+}
+
+// ---------- 5. Batch Security Hardening (Privacy / Kick Devices / 2FA) ----------
+
+/// 执行批量账号安全加固任务（隐藏手机号、禁止陌生人拉群、隐藏上线时间、踢出其他设备、统一设 2FA 云密码）。
+pub(super) async fn run_security_harden(
+    mgr: &Arc<TaskManager>,
+    task: &mut TaskRecord,
+    skip_keys: &HashSet<String>,
+    cancel: &CancellationToken,
+) {
+    let cfg: SecurityHardenTaskConfig = match serde_json::from_value(task.config.clone()) {
+        Ok(c) => c,
+        Err(e) => {
+            mgr.finish_worker(task, "异常结束", &format!("批量安全加固配置损坏: {e}"));
+            return;
+        }
+    };
+    if cfg.account_ids.is_empty() {
+        mgr.finish_worker(task, "异常结束", "未选择要安全加固的账号");
+        return;
+    }
+
+    let twofa_creds = if cfg.set_twofa {
+        match cfg
+            .twofa_secret_id
+            .as_deref()
+            .and_then(|tok| mgr.get_ephemeral_twofa_secret(tok))
+        {
+            Some(pair) => Some(pair),
+            None => {
+                mgr.finish_worker(
+                    task,
+                    "异常结束",
+                    "2FA 内存密码凭据已失效（安全策略不落盘保存密码），请重新发起批量加固任务",
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let settings = Arc::new(mgr.storage.get_settings().unwrap_or_default());
+    let acc_map = Arc::new(load_account_map(mgr));
+    task.total = cfg.account_ids.len();
+    task.summary = format!("正在批量安全加固 {} 个账号…", cfg.account_ids.len());
+    mgr.save_task_snapshot(task);
+
+    let concurrency = cfg.concurrency.clamp(1, 3).min(cfg.account_ids.len().max(1));
+    let sem = Arc::new(Semaphore::new(concurrency));
+    let task_lock = Arc::new(StdMutex::new(task.clone()));
+    let cfg_arc = Arc::new(cfg.clone());
+    let skip_arc = Arc::new(skip_keys.clone());
+    let creds_arc = Arc::new(twofa_creds);
+    let mut handles = Vec::with_capacity(cfg.account_ids.len());
+
+    for (idx, aid) in cfg.account_ids.iter().enumerate() {
+        let aid = aid.clone();
+        let mgr = Arc::clone(mgr);
+        let sem = Arc::clone(&sem);
+        let task_lock = Arc::clone(&task_lock);
+        let cfg_arc = Arc::clone(&cfg_arc);
+        let skip_arc = Arc::clone(&skip_arc);
+        let settings = Arc::clone(&settings);
+        let acc_map = Arc::clone(&acc_map);
+        let creds_arc = Arc::clone(&creds_arc);
+        let cancel = cancel.clone();
+
+        handles.push(tokio::spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
+            };
+            if cancel.is_cancelled() {
+                return;
+            }
+            let key = format!("sec:{aid}");
+            if skip_arc.contains(&key) {
+                return;
+            }
+            let task_id = task_lock.lock().unwrap().id.clone();
+            let Some(acc) = acc_map.get(&aid) else {
+                mgr.record_item(&task_id, &key, idx as i64, &aid, "安全加固", "失败", "账号已移除");
+                let mut t = task_lock.lock().unwrap();
+                mgr.recount_task_from_items(&mut t);
+                mgr.save_task_snapshot(&mut t);
+                return;
+            };
+            let label = acc.display_label();
+            mgr.record_item(&task_id, &key, idx as i64, &label, "安全加固", "执行中", "正在应用隐私与安全策略…");
+
+            let mut ok_parts: Vec<String> = Vec::new();
+            let mut err_parts: Vec<String> = Vec::new();
+
+            if cfg_arc.hide_phone || cfg_arc.restrict_group_invite || cfg_arc.hide_last_seen {
+                match apply_account_privacy(
+                    acc,
+                    &settings,
+                    &mgr.history_pool,
+                    cfg_arc.hide_phone,
+                    cfg_arc.restrict_group_invite,
+                    cfg_arc.hide_last_seen,
+                )
+                .await
+                {
+                    Ok(applied) => ok_parts.extend(applied),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
+                        err_parts.push(msg);
+                    }
+                }
+            }
+
+            if !cancel.is_cancelled() && cfg_arc.kick_other_devices {
+                match kick_account_devices(acc, &settings, &mgr.history_pool, None).await {
+                    Ok(()) => ok_parts.push("踢出其他设备".to_string()),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
+                        err_parts.push(format!("踢设备失败: {msg}"));
+                    }
+                }
+            }
+
+            if !cancel.is_cancelled() && cfg_arc.set_twofa {
+                if let Some((ref cur_pw, ref new_pw)) = *creds_arc {
+                    match update_twofa_password(
+                        acc,
+                        &settings,
+                        &mgr.history_pool,
+                        cur_pw,
+                        new_pw,
+                        &cfg_arc.twofa_hint,
+                    )
+                    .await
+                    {
+                        Ok(()) => ok_parts.push("更新 2FA 密码".to_string()),
+                        Err(e) => {
+                            let msg = e.to_string();
+                            mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
+                            err_parts.push(format!("2FA 失败: {msg}"));
+                        }
+                    }
+                }
+            }
+
+            let (state, note) = if err_parts.is_empty() {
+                ("成功", format!("已完成：{}", ok_parts.join("、")))
+            } else if ok_parts.is_empty() {
+                ("失败", err_parts.join("；"))
+            } else {
+                (
+                    "失败",
+                    format!("部分成功（{}）；失败：{}", ok_parts.join("、"), err_parts.join("；")),
+                )
+            };
+
+            mgr.record_item(&task_id, &key, idx as i64, &label, "安全加固", state, &note);
+            mgr.append_log(&acc.phone, "批量安全加固", state, &note);
+            {
+                let mut t = task_lock.lock().unwrap();
+                mgr.recount_task_from_items(&mut t);
+                t.summary = format!(
+                    "已加固 {} / {}（成功 {}，失败 {}）",
+                    t.processed, t.total, t.succeeded, t.failed
+                );
+                mgr.save_task_snapshot(&mut t);
+            }
+
+            if idx + 1 < cfg_arc.account_ids.len() && cfg_arc.interval > 0 {
+                let _ = sleep_with_countdown(cfg_arc.interval, &cancel, |_| {}).await;
+            }
+        }));
+    }
+
+    for h in handles {
+        let _ = h.await;
+    }
+
+    // 无论任务完成或取消，立即擦除内存中的 2FA 密码凭据
+    if let Some(ref tok) = cfg.twofa_secret_id {
+        mgr.remove_ephemeral_twofa_secret(tok);
+    }
+
+    *task = task_lock.lock().unwrap().clone();
+    mgr.recount_task_from_items(task);
+    if cancel.is_cancelled() {
+        mgr.finish_worker(task, "已停止", "批量安全加固已停止，已完成的账号策略仍生效");
+    } else {
+        let st = if task.failed > 0 { "完成（有失败）" } else { "已完成" };
+        mgr.finish_worker(
+            task,
+            st,
+            &format!(
+                "批量安全加固完成：成功 {}，失败 {}",
+                task.succeeded, task.failed
+            ),
+        );
+    }
 }

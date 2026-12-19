@@ -70,6 +70,21 @@ pub fn classify_runtime_issue_from_note(note: &str) -> Option<AccountRuntimeIssu
     None
 }
 
+/// 判断一条任务是否属于 7×24 常驻监听或无限循环任务（适合容器重启后自动续跑）。
+pub fn is_resident_task(task: &TaskRecord) -> bool {
+    match task.kind {
+        TaskKind::AutoReply | TaskKind::DirectWatch | TaskKind::DirectKeyword => true,
+        TaskKind::Broadcast => task
+            .config
+            .get("rounds")
+            .and_then(|v| v.as_u64())
+            == Some(0),
+        _ => false,
+    }
+}
+
+const META_PENDING_AUTO_RESUME: &str = "pending_auto_resume_tasks";
+
 /// 全局任务生命周期管理器，协调后台异步任务执行、取消信号、限流与 SSE 状态广播。
 pub struct TaskManager {
     pub storage: Arc<Storage>,
@@ -81,6 +96,8 @@ pub struct TaskManager {
     running: Mutex<HashMap<String, CancellationToken>>,
     /// 当全部运行中任务退出时唤醒优雅停机等待者
     idle_notify: Notify,
+    /// 批量安全加固 2FA 密码短期内存暂存池（绝不落盘，任务结束或超时自动擦除）
+    twofa_secrets: Mutex<HashMap<String, (String, String, Instant)>>,
 }
 
 /// RAII 守卫：确保后台任务无论正常结束、取消还是异常退出，都会自动从 `running` 表中移除。
@@ -110,7 +127,30 @@ impl TaskManager {
             sse_tx,
             running: Mutex::new(HashMap::new()),
             idle_notify: Notify::new(),
+            twofa_secrets: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// 将批量安全加固使用的 2FA 密码暂存于进程内存并返回短期随机令牌（绝不写入数据库）。
+    pub fn store_ephemeral_twofa_secret(&self, current_pw: String, new_pw: String) -> String {
+        let mut map = self.twofa_secrets.lock().unwrap();
+        let now = Instant::now();
+        map.retain(|_, (_, _, ts)| now.duration_since(*ts) < Duration::from_secs(3600));
+        let token = uuid::Uuid::new_v4().to_string();
+        map.insert(token.clone(), (current_pw, new_pw, now));
+        token
+    }
+
+    /// 读取批量 2FA 短期内存密码（不删除，供同批多号复用）。
+    pub fn get_ephemeral_twofa_secret(&self, token: &str) -> Option<(String, String)> {
+        let map = self.twofa_secrets.lock().unwrap();
+        map.get(token).map(|(c, n, _)| (c.clone(), n.clone()))
+    }
+
+    /// 任务结束后立即擦除批量 2FA 内存密码。
+    pub fn remove_ephemeral_twofa_secret(&self, token: &str) {
+        let mut map = self.twofa_secrets.lock().unwrap();
+        map.remove(token);
     }
 
     /// 在后台任务连接某账号前，优先复用全局统一会话池中的活跃连接（获取 RAII 租约），
@@ -140,6 +180,109 @@ impl TaskManager {
         if map.is_empty() {
             self.idle_notify.notify_waiters();
         }
+    }
+
+    /// 在优雅停机前捕获所有仍在运行的 7×24 常驻任务 ID 并写入持久化元数据，供下次容器重启自动续跑。
+    pub fn capture_resident_tasks_for_auto_resume(&self) -> Vec<String> {
+        let running = self.running_ids();
+        let mut resident_ids = Vec::new();
+        for tid in running {
+            if let Ok(Some(t)) = self.storage.get_task(&tid) {
+                if is_resident_task(&t) {
+                    resident_ids.push(tid);
+                }
+            }
+        }
+        if !resident_ids.is_empty() {
+            if let Ok(json_str) = serde_json::to_string(&resident_ids) {
+                let _ = self
+                    .storage
+                    .set_meta_value(META_PENDING_AUTO_RESUME, &json_str);
+            }
+        } else {
+            let _ = self.storage.set_meta_value(META_PENDING_AUTO_RESUME, "");
+        }
+        resident_ids
+    }
+
+    /// 进程启动时读取并清空上次停机记录的常驻任务列表；若全局开关允许，则错峰自动续跑并推送通知。
+    pub fn spawn_boot_auto_resume(self: &Arc<Self>, cancel: CancellationToken) {
+        let raw = match self.storage.get_meta_value(META_PENDING_AUTO_RESUME) {
+            Ok(Some(v)) if !v.trim().is_empty() => v,
+            _ => return,
+        };
+        // 立刻清空待续跑队列，避免容器异常崩溃循环触发重复拉起
+        let _ = self.storage.set_meta_value(META_PENDING_AUTO_RESUME, "");
+        let ids: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        if ids.is_empty() {
+            return;
+        }
+        let enabled = self
+            .storage
+            .get_settings()
+            .map(|s| s.auto_resume_resident_tasks)
+            .unwrap_or(true);
+        if !enabled {
+            return;
+        }
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            // 等待 HTTP 与调度器完成初始化后再错峰恢复
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(4)) => {}
+            }
+            let mut resumed_names = Vec::new();
+            let mut failed_notes = Vec::new();
+            for (idx, tid) in ids.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                if idx > 0 {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    }
+                }
+                let Ok(Some(t)) = mgr.storage.get_task(tid) else {
+                    continue;
+                };
+                if !is_resident_task(&t) || mgr.is_running(tid) {
+                    continue;
+                }
+                match mgr.resume_task(tid) {
+                    Ok(rt) => {
+                        resumed_names.push(rt.name.clone());
+                        mgr.append_log(
+                            "-",
+                            "容器重启自动续跑",
+                            "成功",
+                            &format!("已自动恢复常驻任务「{}」", rt.name),
+                        );
+                    }
+                    Err(e) => {
+                        failed_notes.push(format!("{} ({e})", t.name));
+                    }
+                }
+            }
+            if !resumed_names.is_empty() || !failed_notes.is_empty() {
+                let mut body = String::new();
+                if !resumed_names.is_empty() {
+                    body.push_str(&format!(
+                        "已自动恢复 {} 个常驻任务：{}",
+                        resumed_names.len(),
+                        resumed_names.join("、")
+                    ));
+                }
+                if !failed_notes.is_empty() {
+                    if !body.is_empty() {
+                        body.push('\n');
+                    }
+                    body.push_str(&format!("恢复失败：{}", failed_notes.join("；")));
+                }
+                mgr.notify_alert("task_done", "容器重启自动续跑常驻任务".into(), body);
+            }
+        });
     }
 
     /// 向全部运行中任务发送取消信号并在超时窗口内等待其完成断点落盘，返回超时后仍未退出的任务数。

@@ -74,6 +74,21 @@ pub struct CreateDirectReq {
     /// 可选私信活跃时段结束时间（本地 `HH:MM`）
     #[serde(default)]
     pub active_end: Option<String>,
+    /// 多文案轮播候选池
+    #[serde(default)]
+    pub alt_texts: Vec<String>,
+    /// 命中/采集目标自动写入本地线索池
+    #[serde(default)]
+    pub save_to_lead_pool: bool,
+    /// 自动写入线索池的标签
+    #[serde(default)]
+    pub lead_tag: String,
+    /// 仅采集入线索池 + 告警，不自动冷发私信（仅监控/关键词模式支持）
+    #[serde(default)]
+    pub capture_only: bool,
+    /// 发私信前模拟「正在输入」状态
+    #[serde(default)]
+    pub simulate_typing: bool,
 }
 
 fn default_match_mode() -> String {
@@ -89,14 +104,21 @@ pub async fn create_task(
     if name.is_empty() {
         return Err(AppError::bad_request("请填写任务名称。"));
     }
-    if !req.consent_confirmed {
+    if req.capture_only && !matches!(req.mode.as_str(), "watch" | "keyword") {
         return Err(AppError::bad_request(
-            "请确认本次将接收消息的成员已同意接收。",
+            "「仅采集入线索池不冷发」仅适用于实时发言监控或关键词监控模式。",
         ));
     }
-    // Photo + caption is now enabled for direct messaging!
-    validate_broadcast_content(&req.content, true)?;
-    crate::config::validate_content_upload_paths(&state.config.uploads_dir(), &req.content)?;
+    if !req.capture_only {
+        if !req.consent_confirmed {
+            return Err(AppError::bad_request(
+                "请确认本次将接收消息的成员已同意接收。",
+            ));
+        }
+        // Photo + caption is now enabled for direct messaging!
+        validate_broadcast_content(&req.content, true)?;
+        crate::config::validate_content_upload_paths(&state.config.uploads_dir(), &req.content)?;
+    }
     let interval = req.interval.unwrap_or(15);
     if !(1..=86400).contains(&interval) {
         return Err(AppError::bad_request("发送间隔必须为 1–86400 秒。"));
@@ -263,6 +285,13 @@ pub async fn create_task(
         }
     }
 
+    let alt_texts: Vec<String> = req
+        .alt_texts
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(20)
+        .collect();
     let cfg = DirectTaskConfig {
         reader_account_id: req.reader_account_id,
         sender_account_id: sender_id,
@@ -283,6 +312,11 @@ pub async fn create_task(
         use_dedup_ledger: req.use_dedup_ledger,
         active_start,
         active_end,
+        alt_texts,
+        save_to_lead_pool: req.save_to_lead_pool || req.capture_only,
+        lead_tag: req.lead_tag.trim().chars().take(40).collect(),
+        capture_only: req.capture_only,
+        simulate_typing: req.simulate_typing,
     };
 
     let task = state.tasks.start_task(
@@ -907,6 +941,16 @@ pub struct StartAutoReplyTaskReq {
     pub reply_delay_max: Option<u64>,
     #[serde(default = "default_true_direct")]
     pub skip_bots: bool,
+    #[serde(default)]
+    pub auto_save_lead: bool,
+    #[serde(default)]
+    pub lead_tag: String,
+    #[serde(default)]
+    pub active_start: Option<String>,
+    #[serde(default)]
+    pub active_end: Option<String>,
+    #[serde(default = "default_true_direct")]
+    pub simulate_typing: bool,
 }
 
 fn default_ar_poll() -> u64 {
@@ -949,6 +993,26 @@ pub async fn start_auto_reply_task(
     let reply_delay_max = req
         .reply_delay_max
         .map(|v| v.min(120).max(reply_delay_secs));
+    let active_start = req
+        .active_start
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let active_end = req
+        .active_end
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if active_start.is_some() != active_end.is_some() {
+        return Err(AppError::bad_request(
+            "自动回复值守时段需同时填写开始和结束时间（或同时留空表示 7×24 全天）。",
+        ));
+    }
+    if let (Some(st), Some(ed)) = (&active_start, &active_end) {
+        if chrono::NaiveTime::parse_from_str(st, "%H:%M").is_err()
+            || chrono::NaiveTime::parse_from_str(ed, "%H:%M").is_err()
+        {
+            return Err(AppError::bad_request("值守时段格式无效，需为 HH:MM（如 22:00 ~ 08:30）"));
+        }
+    }
     let cfg = AutoReplyTaskConfig {
         account_ids,
         rule_ids: req.rule_ids,
@@ -956,6 +1020,11 @@ pub async fn start_auto_reply_task(
         reply_delay_secs,
         reply_delay_max,
         skip_bots: req.skip_bots,
+        auto_save_lead: req.auto_save_lead,
+        lead_tag: req.lead_tag.trim().chars().take(40).collect(),
+        active_start,
+        active_end,
+        simulate_typing: req.simulate_typing,
     };
     let acc_count = cfg.account_ids.len();
     let task = state.tasks.start_task(

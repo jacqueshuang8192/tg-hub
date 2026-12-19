@@ -16,7 +16,7 @@ const runningSchedId = ref('')
 // Create scheduled health-check modal
 const showNewSched = ref(false)
 const newSchedName = ref('每日全号登录体检')
-const newSchedJobType = ref<'login_check' | 'restriction_check'>('login_check')
+const newSchedJobType = ref<'login_check' | 'restriction_check' | 'proxy_check'>('login_check')
 const newSchedKind = ref<'daily' | 'once'>('daily')
 const newSchedDailyTime = ref('08:30')
 const newSchedRunAt = ref('')
@@ -24,6 +24,7 @@ const newSchedJitter = ref(10)
 const newSchedWeekdays = ref<number[]>([])
 const newSchedConcurrency = ref(3)
 const newSchedTags = ref<Set<string>>(new Set())
+const newSchedProxyAutoReplace = ref(true)
 const savingSched = ref(false)
 
 const WEEKDAY_LABELS: Record<number, string> = { 1: '一', 2: '二', 3: '三', 4: '四', 5: '五', 6: '六', 7: '日' }
@@ -90,6 +91,7 @@ function jobTypeLabel(t: ScheduledJob['job_type']) {
   if (t === 'broadcast') return '定时群发'
   if (t === 'login_check') return '登录体检'
   if (t === 'warmup') return '自动养号'
+  if (t === 'proxy_check') return '代理池巡检'
   return '双向体检'
 }
 
@@ -97,6 +99,27 @@ async function createHealthSchedule() {
   if (!newSchedName.value.trim()) return toast('请填写计划名称', 'error')
   savingSched.value = true
   try {
+    const jitter =
+      newSchedKind.value === 'daily'
+        ? Math.max(0, Math.min(180, Number(newSchedJitter.value) || 0))
+        : 0
+    const weekdays = newSchedKind.value === 'daily' ? [...newSchedWeekdays.value] : []
+    const payload =
+      newSchedJobType.value === 'proxy_check'
+        ? {
+            auto_replace: newSchedProxyAutoReplace.value,
+            notify: true,
+            jitter_minutes: jitter,
+            weekdays,
+          }
+        : {
+            account_ids: [],
+            account_tags: Array.from(newSchedTags.value),
+            interval: 3,
+            concurrency: newSchedConcurrency.value,
+            jitter_minutes: jitter,
+            weekdays,
+          }
     await api.saveSchedule({
       name: newSchedName.value.trim(),
       job_type: newSchedJobType.value,
@@ -104,21 +127,11 @@ async function createHealthSchedule() {
       daily_time: newSchedKind.value === 'daily' ? newSchedDailyTime.value : '',
       run_at: newSchedKind.value === 'once' ? newSchedRunAt.value.replace('T', ' ') : '',
       enabled: true,
-      payload: {
-        account_ids: [],
-        account_tags: Array.from(newSchedTags.value),
-        interval: 3,
-        concurrency: newSchedConcurrency.value,
-        jitter_minutes:
-          newSchedKind.value === 'daily'
-            ? Math.max(0, Math.min(180, Number(newSchedJitter.value) || 0))
-            : 0,
-        weekdays: newSchedKind.value === 'daily' ? [...newSchedWeekdays.value] : [],
-      },
+      payload,
     })
     await refreshSchedules()
     showNewSched.value = false
-    toast('定时体检计划已创建', 'success')
+    toast('定时巡检计划已创建', 'success')
   } catch (e: any) {
     toast(e.message || '创建计划失败', 'error')
   } finally {
@@ -510,8 +523,8 @@ async function stopAll() {
     <div v-if="showNewSched" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="showNewSched = false">
       <div class="modal-panel w-full max-w-md space-y-4 p-6">
         <div>
-          <h3 class="text-[15.5px] font-semibold text-slate-900">新建定时账号体检</h3>
-          <p class="mt-0.5 text-xs text-slate-500">到点自动对当前全部已导入账号执行检测，异常时自动通过 Webhook / Bot 告警。</p>
+          <h3 class="text-[15.5px] font-semibold text-slate-900">新建定时巡检计划</h3>
+          <p class="mt-0.5 text-xs text-slate-500">支持全号登录体检、@SpamBot 双向体检以及代理资产池定时测速自愈。</p>
         </div>
         <div>
           <label class="mb-1 block text-xs font-medium text-slate-600">计划名称</label>
@@ -519,10 +532,11 @@ async function stopAll() {
         </div>
         <div class="grid grid-cols-2 gap-3">
           <div>
-            <label class="mb-1 block text-xs font-medium text-slate-600">体检类型</label>
+            <label class="mb-1 block text-xs font-medium text-slate-600">巡检类型</label>
             <select v-model="newSchedJobType" class="select">
               <option value="login_check">全号登录检测</option>
               <option value="restriction_check">全号 @SpamBot 双向检测</option>
+              <option value="proxy_check">代理池巡检 + 自动切坏代理</option>
             </select>
           </div>
           <div>
@@ -571,7 +585,13 @@ async function stopAll() {
           <label class="mb-1 block text-xs font-medium text-slate-600">单次执行时间</label>
           <input v-model="newSchedRunAt" type="datetime-local" class="input" />
         </div>
-        <div v-if="availableSchedTags.length > 0" class="space-y-1">
+        <div v-if="newSchedJobType === 'proxy_check'" class="rounded-[6px] bg-[var(--surface-alt)] px-3 py-2.5 text-xs">
+          <label class="flex cursor-pointer items-center gap-2 text-slate-700">
+            <input v-model="newSchedProxyAutoReplace" type="checkbox" class="rounded" />
+            发现失效代理节点时，自动将受影响账号无缝切换至池内最轻负载健康代理
+          </label>
+        </div>
+        <div v-else-if="availableSchedTags.length > 0" class="space-y-1">
           <label class="block text-xs font-medium text-slate-600">
             按分组标签动态筛选账号（不选=全部账号）
           </label>

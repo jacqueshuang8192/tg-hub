@@ -476,6 +476,7 @@ pub(crate) fn validate_schedule_payload(
                 }
             }
         }
+        "proxy_check" => {}
         _ => return Err(AppError::bad_request("不支持的定时任务类型")),
     }
     Ok(())

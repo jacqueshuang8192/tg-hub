@@ -81,6 +81,8 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&phone_logins),
         shutdown_cancel.clone(),
     );
+    // 5.5 若上次停机前存在运行中的 7×24 常驻任务，按设置错峰自动恢复
+    tasks.spawn_boot_auto_resume(shutdown_cancel.clone());
 
     // 6. 装配 Axum 路由并绑定监听地址
     let state = AppState {
@@ -157,6 +159,13 @@ async fn shutdown_signal(
     shutdown_cancel.cancel();
 
     let running_count = tasks.running_ids().len();
+    let captured_resident = tasks.capture_resident_tasks_for_auto_resume();
+    if !captured_resident.is_empty() {
+        info!(
+            "已登记 {} 个常驻任务，下次容器启动将按设置自动续跑。",
+            captured_resident.len()
+        );
+    }
     info!("收到退出信号，正在停止 {running_count} 个运行中任务并等待断点落盘...");
     // 主动释放聊天长连接池与未完成交互式登录连接，避免残留 Telegram 会话占用
     history_pool.clear_all().await;

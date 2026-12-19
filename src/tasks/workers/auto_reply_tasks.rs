@@ -10,16 +10,18 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{Local, Utc};
 use grammers_client::media::Media;
 use grammers_client::peer::Peer;
 use grammers_session::types::PeerRef;
+use grammers_tl_types as tl;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{WaitKind, extract_wait_error, safe_invocation_error};
-use crate::models::{AutoReplyRule, TaskRecord};
+use crate::models::{AutoReplyRule, LeadPoolEntry, TaskRecord};
 use crate::notify::emit_alert_async;
+use crate::scheduler::is_within_active_window;
 use crate::storage::now_str;
 use crate::tasks::TaskManager;
 use crate::telegram::broadcast_ops::{build_formatted_message, send_photo_with_cache};
@@ -81,6 +83,21 @@ pub struct AutoReplyTaskConfig {
     /// 跳过机器人账号（默认 true）
     #[serde(default = "default_true_ar")]
     pub skip_bots: bool,
+    /// 收到陌生客户主动私聊时自动录入本地线索池（并推进为 replied，不降级已转化客户）
+    #[serde(default)]
+    pub auto_save_lead: bool,
+    /// 自动录入线索池时附带的标签（默认「主动咨询」）
+    #[serde(default)]
+    pub lead_tag: String,
+    /// 可选值守生效时段开始时间（本地 `HH:MM`，例如夜间值守 `"22:00"`；留空表示 7×24 全天）
+    #[serde(default)]
+    pub active_start: Option<String>,
+    /// 可选值守生效时段结束时间（本地 `HH:MM`，例如 `"08:30"`）
+    #[serde(default)]
+    pub active_end: Option<String>,
+    /// 回复前发送「正在输入」状态提升拟真度（默认 true）
+    #[serde(default = "default_true_ar")]
+    pub simulate_typing: bool,
 }
 
 fn default_poll_10() -> u64 {
@@ -382,13 +399,43 @@ pub(super) async fn run_auto_reply(
                 continue;
             }
 
+            // 检查当前是否在值守生效时段内（不在窗口内时已更新 last_seen 高水位，跳过自动回复防积压爆发）
+            let in_duty_window = is_within_active_window(
+                cfg.active_start.as_deref(),
+                cfg.active_end.as_deref(),
+                Local::now().time(),
+            );
+
             for (uid, sender_name, sender_uname, peer_ref, msg_id, incoming_text) in incoming {
                 if cancel.is_cancelled() {
                     break;
                 }
-                // 只要收到来自本地线索池用户的私聊回复，立即自动推进 CRM 漏斗状态为 replied
+                // 收到主动私信：若启用自动入线索池则幂等写入（status="new" 不覆盖已有进度），随后单调推进为 replied
+                if cfg.auto_save_lead {
+                    let now_ts_str = now_str();
+                    let tag = if cfg.lead_tag.trim().is_empty() {
+                        "主动咨询".to_string()
+                    } else {
+                        cfg.lead_tag.trim().chars().take(40).collect()
+                    };
+                    let _ = mgr.storage.upsert_leads(&[LeadPoolEntry {
+                        user_id: uid,
+                        username: sender_uname.clone(),
+                        name: sender_name.clone(),
+                        phone: String::new(),
+                        source_group: sess.label.clone(),
+                        source: "inbound_dm".into(),
+                        last_seen_label: "在线".into(),
+                        is_premium: false,
+                        tag,
+                        status: "new".into(),
+                        note: String::new(),
+                        created_at: now_ts_str.clone(),
+                        updated_at: now_ts_str,
+                    }]);
+                }
                 let _ = mgr.storage.advance_lead_status_if_present(uid, "replied");
-                if rules.is_empty() {
+                if !in_duty_window || rules.is_empty() {
                     continue;
                 }
                 let matched_pair = rules.iter().find_map(|rule| {
@@ -424,7 +471,18 @@ pub(super) async fn run_auto_reply(
                     }
                 }
 
-                // 模拟真人阅读与打字延迟
+                // 模拟真人阅读与打字延迟（可选发送正在输入状态）
+                if cfg.simulate_typing {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        sess_client.invoke(&tl::functions::messages::SetTyping {
+                            peer: peer_ref.into(),
+                            top_msg_id: None,
+                            action: tl::enums::SendMessageAction::SendMessageTypingAction,
+                        }),
+                    )
+                    .await;
+                }
                 let delay = pick_interval(cfg.reply_delay_secs, cfg.reply_delay_max);
                 if delay > 0 {
                     let completed = sleep_with_countdown(delay, cancel, |rem| {

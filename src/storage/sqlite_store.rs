@@ -2410,6 +2410,31 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub fn get_meta_value(&self, key: &str) -> AppResult<Option<String>> {
+        let conn = self.db.lock().unwrap();
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_meta_value(&self, key: &str, value: &str) -> AppResult<()> {
+        let conn = self.db.lock().unwrap();
+        if value.is_empty() {
+            conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+        } else {
+            conn.execute(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES(?1, ?2)",
+                params![key, value],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn get_token_version(&self) -> AppResult<i64> {
         let conn = self.db.lock().unwrap();
         let val: Option<String> = conn

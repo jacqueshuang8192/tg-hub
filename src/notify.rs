@@ -334,3 +334,159 @@ pub async fn send_notification(
     }
     Ok(delivered.join("，"))
 }
+
+/// 借助全局配置的 OpenAI 兼容或 DeepL API 为客服收件箱提供多语实时翻译（强制 SSRF 校验并遵循全局代理）。
+pub async fn translate_text_with_settings(
+    settings: &AppSettings,
+    text: &str,
+    target_lang: &str,
+) -> AppResult<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::bad_request("请输入需要翻译的文本"));
+    }
+    if trimmed.chars().count() > 4000 {
+        return Err(AppError::bad_request("单次翻译文本不能超过 4000 字符"));
+    }
+    let api_url = settings.translate_api_url.trim();
+    if api_url.is_empty() {
+        return Err(AppError::bad_request("请先在系统设置中配置翻译 API 地址"));
+    }
+    validate_webhook_url(api_url)?;
+    validate_webhook_resolved_ips(api_url).await?;
+
+    let api_key = settings.translate_api_key.trim();
+    let provider = settings.translate_provider.trim().to_ascii_lowercase();
+    let lang = if target_lang.trim().is_empty() {
+        settings.translate_default_target.trim()
+    } else {
+        target_lang.trim()
+    };
+    let lang = if lang.is_empty() { "zh-CN" } else { lang };
+    let client = build_telegram_bot_client(settings)?;
+
+    let lang_lower = lang.to_ascii_lowercase();
+    if provider == "deepl" {
+        if api_key.is_empty() {
+            return Err(AppError::bad_request("DeepL 翻译需要填写 API Key"));
+        }
+        let deepl_lang = match lang_lower.as_str() {
+            "zh" | "zh-cn" | "zh-hans" => "ZH",
+            "zh-tw" | "zh-hant" => "ZH-HANT",
+            "en" | "en-us" => "EN-US",
+            "en-gb" => "EN-GB",
+            "ja" => "JA",
+            "ko" => "KO",
+            "ru" => "RU",
+            "es" => "ES",
+            "fr" => "FR",
+            "de" => "DE",
+            "pt" => "PT-PT",
+            other => other,
+        };
+        let payload = json!({
+            "text": [trimmed],
+            "target_lang": deepl_lang.to_ascii_uppercase(),
+        });
+        let resp = client
+            .post(api_url)
+            .header("Authorization", format!("DeepL-Auth-Key {api_key}"))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| AppError::bad_request(format!("DeepL 请求失败: {}", e.without_url())))?;
+        if !resp.status().is_success() {
+            let code = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            let snippet: String = body.chars().take(160).collect();
+            return Err(AppError::bad_request(format!(
+                "DeepL 返回 HTTP {code}: {snippet}"
+            )));
+        }
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| AppError::bad_request(format!("解析 DeepL 响应失败: {e}")))?;
+        let translated = val
+            .get("translations")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|item| item.get("text"))
+            .and_then(|t| t.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::bad_request("DeepL 未返回译文内容"))?;
+        return Ok(translated.to_string());
+    }
+
+    // 默认按 OpenAI 兼容 Chat Completions 协议调用（兼容 OpenAI / DeepSeek / OpenRouter / OneAPI / 本地 Ollama）
+    let model = if settings.translate_model.trim().is_empty() {
+        "gpt-4o-mini"
+    } else {
+        settings.translate_model.trim()
+    };
+    let lang_desc = match lang_lower.as_str() {
+        "zh" | "zh-cn" | "zh-hans" => "Simplified Chinese (简体中文)",
+        "zh-tw" | "zh-hant" => "Traditional Chinese (繁體中文)",
+        "en" | "en-us" => "English",
+        "ru" => "Russian",
+        "es" => "Spanish",
+        "ja" => "Japanese",
+        "ko" => "Korean",
+        "vi" => "Vietnamese",
+        "th" => "Thai",
+        "id" => "Indonesian",
+        "pt" => "Portuguese",
+        "fr" => "French",
+        "de" => "German",
+        "ar" => "Arabic",
+        other => other,
+    };
+    let payload = json!({
+        "model": model,
+        "temperature": 0.2,
+        "messages": [
+            {
+                "role": "system",
+                "content": format!(
+                    "You are a concise, natural customer-service translator. Translate the user's message into {lang_desc}. Preserve tone, emojis, usernames, numbers, URLs, and line breaks. Output ONLY the translated text without quotes or explanations."
+                )
+            },
+            {
+                "role": "user",
+                "content": trimmed
+            }
+        ]
+    });
+    let mut req_builder = client.post(api_url).json(&payload);
+    if !api_key.is_empty() {
+        req_builder = req_builder.bearer_auth(api_key);
+    }
+    let resp = req_builder
+        .send()
+        .await
+        .map_err(|e| AppError::bad_request(format!("翻译接口请求失败: {}", e.without_url())))?;
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(160).collect();
+        return Err(AppError::bad_request(format!(
+            "翻译接口返回 HTTP {code}: {snippet}"
+        )));
+    }
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::bad_request(format!("解析翻译接口响应失败: {e}")))?;
+    let translated = val
+        .get("choices")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::bad_request("翻译接口未返回有效译文内容"))?;
+    Ok(translated.to_string())
+}

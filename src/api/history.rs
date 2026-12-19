@@ -1219,3 +1219,35 @@ pub async fn quick_blacklist_inbox_user(
     );
     Ok(Json(json!({ "ok": true })))
 }
+
+#[derive(Debug, Deserialize)]
+pub struct TranslateInboxReq {
+    pub text: String,
+    #[serde(default)]
+    pub target_lang: String,
+}
+
+/// 客服收件箱多语言实时翻译接口（对 admin / operator / support 均开放，密钥由后端保管不泄露给前端）。
+pub async fn translate_inbox_text(
+    State(state): State<AppState>,
+    Json(req): Json<TranslateInboxReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let settings = state.storage.get_settings()?;
+    if !settings.translate_enabled {
+        return Err(AppError::bad_request(
+            "尚未开启翻译引擎，请管理员前往「系统设置」配置并启用翻译接口",
+        ));
+    }
+    let target = if req.target_lang.trim().is_empty() {
+        settings.translate_default_target.clone()
+    } else {
+        req.target_lang.trim().to_string()
+    };
+    let translated =
+        crate::notify::translate_text_with_settings(&settings, &req.text, &target).await?;
+    Ok(Json(json!({
+        "translated": translated,
+        "target_lang": target,
+        "provider": settings.translate_provider,
+    })))
+}

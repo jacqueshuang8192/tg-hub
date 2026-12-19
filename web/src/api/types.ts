@@ -97,6 +97,8 @@ export type TaskKind =
   | 'direct_list'
   | 'auto_reply'
   | 'warmup'
+  | 'proxy_check'
+  | 'security_harden'
 
 export interface TaskRecord {
   id: string
@@ -165,6 +167,22 @@ export interface AppSettings {
   notify_events?: string[]
   media_cache_max_mb?: number
   media_cache_max_days?: number
+  auto_resume_resident_tasks?: boolean
+  auto_backup_enabled?: boolean
+  auto_backup_time?: string
+  auto_backup_keep?: number
+  translate_enabled?: boolean
+  translate_provider?: 'openai' | 'deepl' | string
+  translate_api_url?: string
+  translate_api_key?: string
+  translate_model?: string
+  translate_default_target?: string
+}
+
+export interface LocalBackupInfo {
+  filename: string
+  size_bytes: number
+  created_at: string
 }
 
 export interface TargetPreset {
@@ -178,7 +196,7 @@ export interface TargetPreset {
 export interface ScheduledJob {
   id: string
   name: string
-  job_type: 'broadcast' | 'login_check' | 'restriction_check' | 'warmup'
+  job_type: 'broadcast' | 'login_check' | 'restriction_check' | 'warmup' | 'proxy_check'
   schedule_kind: 'once' | 'daily'
   run_at: string
   daily_time: string

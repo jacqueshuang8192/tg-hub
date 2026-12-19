@@ -55,6 +55,12 @@ pub struct SqliteMigrationReport {
     pub task_items: usize,
     pub dedup_entries: usize,
     pub logs: usize,
+    #[serde(default)]
+    pub lead_pool: usize,
+    #[serde(default)]
+    pub dialog_notes: usize,
+    #[serde(default)]
+    pub proxy_pool: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -73,6 +79,10 @@ pub struct BackupRestoreReport {
     pub daily_quotas: usize,
     #[serde(default)]
     pub lead_pool: usize,
+    #[serde(default)]
+    pub dialog_notes: usize,
+    #[serde(default)]
+    pub proxy_pool: usize,
 }
 
 /// 仅供整库备份 ZIP 序列化使用的团队子账号快照结构（包含密码哈希与令牌版本，区别于对外 HTTP API 的脱敏 [`PanelUser`]）。
@@ -239,6 +249,20 @@ impl Storage {
         }
     }
 
+    pub fn get_meta_value(&self, key: &str) -> AppResult<Option<String>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.get_meta_value(key),
+            DbBackend::Mysql(m) => m.get_meta_value(key),
+        }
+    }
+
+    pub fn set_meta_value(&self, key: &str, value: &str) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.set_meta_value(key, value),
+            DbBackend::Mysql(m) => m.set_meta_value(key, value),
+        }
+    }
+
     pub fn get_token_version(&self) -> AppResult<i64> {
         match &self.backend {
             DbBackend::Sqlite(s) => s.get_token_version(),
@@ -393,6 +417,8 @@ impl Storage {
                         "dedup_entries": dedup.len(),
                         "daily_quotas": daily_quotas.len(),
                         "lead_pool": lead_pool.len(),
+                        "dialog_notes": dialog_notes.len(),
+                        "proxy_pool": proxy_pool.len(),
                         "logs": logs.len(),
                     }
                 });
@@ -813,6 +839,11 @@ impl Storage {
                 settings.send_interval_max = None;
             }
         }
+        settings.auto_backup_keep = settings.auto_backup_keep.clamp(1, 30);
+        if crate::notify::validate_webhook_url(&settings.translate_api_url).is_err() {
+            settings.translate_api_url = "https://api.openai.com/v1/chat/completions".into();
+            settings.translate_enabled = false;
+        }
         settings
     }
 
@@ -823,7 +854,7 @@ impl Storage {
     ) -> Option<ScheduledJob> {
         if !matches!(
             job.job_type.as_str(),
-            "broadcast" | "warmup" | "login_check" | "restriction_check"
+            "broadcast" | "warmup" | "login_check" | "restriction_check" | "proxy_check"
         ) || !matches!(job.schedule_kind.as_str(), "once" | "daily")
         {
             return None;
@@ -1019,13 +1050,15 @@ impl Storage {
             if let Some(bytes) = read_entry(&mut archive, "dialog_notes.json")? {
                 if let Ok(list) = serde_json::from_slice::<Vec<DialogNoteRecord>>(&bytes) {
                     for dn in &list {
-                        let _ = self.upsert_dialog_note(dn);
+                        if self.upsert_dialog_note(dn).is_ok() {
+                            report.dialog_notes += 1;
+                        }
                     }
                 }
             }
             if let Some(bytes) = read_entry(&mut archive, "proxy_pool.json")? {
                 if let Ok(list) = serde_json::from_slice::<Vec<ProxyPoolEntry>>(&bytes) {
-                    let _ = self.upsert_proxy_pool_entries(&list);
+                    report.proxy_pool += self.upsert_proxy_pool_entries(&list).unwrap_or(0);
                 }
             }
             return Ok(report);
@@ -1108,10 +1141,12 @@ impl Storage {
             report.lead_pool += self.upsert_leads(&snap.lead_pool).unwrap_or(0);
         }
         for dn in &snap.dialog_notes {
-            let _ = self.upsert_dialog_note(dn);
+            if self.upsert_dialog_note(dn).is_ok() {
+                report.dialog_notes += 1;
+            }
         }
         if !snap.proxy_pool.is_empty() {
-            let _ = self.upsert_proxy_pool_entries(&snap.proxy_pool);
+            report.proxy_pool += self.upsert_proxy_pool_entries(&snap.proxy_pool).unwrap_or(0);
         }
         Ok(report)
     }

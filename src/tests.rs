@@ -4008,3 +4008,299 @@ fn test_round15_stage_abc_business_suite() {
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&tmp2);
 }
+
+#[test]
+fn test_round16_ha_security_and_crm_suite() {
+    use crate::api::system::logs_backup::{create_and_prune_local_backup, validate_backup_filename};
+    use crate::api::system::settings_db::redact_settings_for_role;
+    use crate::api::system::templates_schedules::validate_schedule_payload;
+    use crate::auth::role_allows_route;
+    use crate::config::AppConfig;
+    use crate::models::{
+        AppSettings, DialogNoteRecord, LeadPoolEntry, ProxyPoolEntry, ProxyType, TaskKind,
+        TaskRecord,
+    };
+    use crate::storage::Storage;
+    use crate::tasks::{TaskManager, is_resident_task};
+    use crate::tasks::workers::{AutoReplyTaskConfig, DirectTaskConfig, SecurityHardenTaskConfig};
+    use crate::telegram::history_ops::HistoryClientPool;
+    use crate::telegram::session::{
+        TelethonSessionData, encode_telethon_string_session, parse_telethon_string_session,
+    };
+    use std::io::Write;
+    use std::sync::Arc;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r16_{}", uuid::Uuid::new_v4()));
+    let uploads = tmp.join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "strong_password".into(),
+        is_default_password: false,
+        jwt_secret: "0123456789abcdef0123456789abcdef".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(
+            cfg.db_path(),
+            cfg.dedup_db_path(),
+            cfg.logs_path(),
+        )
+        .unwrap(),
+    );
+    let now = crate::storage::now_str();
+
+    // 1. 方向 A：KV 元数据读写、常驻任务识别与停机捕获、本地滚动快照备份与校验、proxy_check 定时校验
+    st.set_meta_value("test_key_r16", "hello").unwrap();
+    assert_eq!(
+        st.get_meta_value("test_key_r16").unwrap().as_deref(),
+        Some("hello")
+    );
+    st.set_meta_value("test_key_r16", "").unwrap();
+    assert!(st.get_meta_value("test_key_r16").unwrap().is_none());
+
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let mgr = TaskManager::new(
+        Arc::clone(&st),
+        uploads.clone(),
+        Arc::new(HistoryClientPool::new()),
+        sse_tx,
+    );
+    let mk_task = |id: &str, kind: TaskKind, config: serde_json::Value| TaskRecord {
+        id: id.into(),
+        name: format!("task-{id}"),
+        kind,
+        status: "执行中".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 0,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config,
+        stats: serde_json::json!({}),
+    };
+    let t_ar = mk_task("t-ar", TaskKind::AutoReply, serde_json::json!({}));
+    let t_bc_inf = mk_task("t-bc0", TaskKind::Broadcast, serde_json::json!({ "rounds": 0 }));
+    let t_bc_fin = mk_task("t-bc3", TaskKind::Broadcast, serde_json::json!({ "rounds": 3 }));
+    assert!(is_resident_task(&t_ar));
+    assert!(is_resident_task(&t_bc_inf));
+    assert!(!is_resident_task(&t_bc_fin));
+
+    st.create_task(&t_ar).unwrap();
+    st.create_task(&t_bc_inf).unwrap();
+    st.create_task(&t_bc_fin).unwrap();
+    mgr.insert_running_for_test("t-ar");
+    mgr.insert_running_for_test("t-bc0");
+    mgr.insert_running_for_test("t-bc3");
+    let captured = mgr.capture_resident_tasks_for_auto_resume();
+    assert_eq!(captured.len(), 2);
+    assert!(captured.contains(&"t-ar".to_string()));
+    assert!(captured.contains(&"t-bc0".to_string()));
+    assert!(!captured.contains(&"t-bc3".to_string()));
+
+    // 本地备份文件名安全校验 + 滚动裁剪
+    assert!(validate_backup_filename("auto-backup-sqlite-20261219-033000.zip").is_ok());
+    assert!(validate_backup_filename("../evil.zip").is_err());
+    assert!(validate_backup_filename("sub/file.zip").is_err());
+    assert!(validate_backup_filename("not_a_zip.txt").is_err());
+    let b1 = create_and_prune_local_backup(&st, &cfg, "bak1", 2).unwrap();
+    assert!(b1.size_bytes > 0);
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    let _b2 = create_and_prune_local_backup(&st, &cfg, "bak2", 2).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    let b3 = create_and_prune_local_backup(&st, &cfg, "bak3", 2).unwrap();
+    assert_eq!(b3.pruned_count, 1);
+
+    assert!(validate_schedule_payload(&uploads, "proxy_check", &serde_json::json!({ "auto_replace": true })).is_ok());
+
+    // 备份恢复报告准确回显 dialog_notes 与 proxy_pool 计数
+    let dn = DialogNoteRecord {
+        account_id: "acc_a".into(),
+        dialog_id: 90001,
+        assignee: "kf1".into(),
+        note: "高意向".into(),
+        status: "following".into(),
+        updated_at: now.clone(),
+    };
+    let px = ProxyPoolEntry {
+        id: "px_r16".into(),
+        name: "jp-1".into(),
+        proxy_type: ProxyType::Socks5,
+        addr: "10.0.1.1".into(),
+        port: 1080,
+        username: String::new(),
+        password: String::new(),
+        status: "ok".into(),
+        latency_ms: 55,
+        last_checked_at: now.clone(),
+        last_error: String::new(),
+        note: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let mut zip_buf = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_buf));
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("backup_meta.json", opts).unwrap();
+        zw.write_all(br#"{"engine":"mysql"}"#).unwrap();
+        zw.start_file("dialog_notes.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&vec![dn]).unwrap()).unwrap();
+        zw.start_file("proxy_pool.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&vec![px]).unwrap()).unwrap();
+        zw.finish().unwrap();
+    }
+    let rep = st
+        .restore_from_backup_zip_safe(&zip_buf, Some(&uploads), "admin")
+        .unwrap();
+    assert_eq!(rep.dialog_notes, 1);
+    assert_eq!(rep.proxy_pool, 1);
+
+    // 2. 方向 B：StringSession 无损双向编解码（IPv4 & IPv6）、2FA 短期内存令牌不落盘与 RBAC 边界
+    let mut key = [0u8; 256];
+    for (i, b) in key.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(7).wrapping_add(13);
+    }
+    let orig_v4 = TelethonSessionData {
+        dc_id: 4,
+        server_address: "149.154.167.91".into(),
+        port: 443,
+        auth_key: key,
+    };
+    let encoded_v4 = encode_telethon_string_session(&orig_v4).unwrap();
+    assert!(encoded_v4.starts_with('1'));
+    let decoded_v4 = parse_telethon_string_session(&encoded_v4).unwrap();
+    assert_eq!(decoded_v4.dc_id, 4);
+    assert_eq!(decoded_v4.server_address, "149.154.167.91");
+    assert_eq!(decoded_v4.port, 443);
+    assert_eq!(decoded_v4.auth_key, key);
+
+    let orig_v6 = TelethonSessionData {
+        dc_id: 2,
+        server_address: "2001:67c:4e8:f002::a".into(),
+        port: 443,
+        auth_key: key,
+    };
+    let decoded_v6 = parse_telethon_string_session(&encode_telethon_string_session(&orig_v6).unwrap()).unwrap();
+    assert_eq!(decoded_v6.server_address, "2001:67c:4e8:f002::a");
+
+    let secret_tok = mgr.store_ephemeral_twofa_secret("oldPass".into(), "newPass99".into());
+    assert_eq!(
+        mgr.get_ephemeral_twofa_secret(&secret_tok),
+        Some(("oldPass".into(), "newPass99".into()))
+    );
+    let sec_cfg_json = serde_json::to_string(&SecurityHardenTaskConfig {
+        account_ids: vec!["acc_a".into()],
+        hide_phone: true,
+        restrict_group_invite: true,
+        hide_last_seen: false,
+        kick_other_devices: true,
+        set_twofa: true,
+        twofa_secret_id: Some(secret_tok.clone()),
+        twofa_hint: "hint".into(),
+        interval: 3,
+        concurrency: 2,
+    })
+    .unwrap();
+    assert!(!sec_cfg_json.contains("newPass99"));
+    assert!(!sec_cfg_json.contains("oldPass"));
+    mgr.remove_ephemeral_twofa_secret(&secret_tok);
+    assert!(mgr.get_ephemeral_twofa_secret(&secret_tok).is_none());
+
+    // RBAC 精细权限边界
+    assert!(role_allows_route("admin", "POST", "/api/accounts/batch-security"));
+    assert!(role_allows_route("admin", "POST", "/api/accounts/export-string"));
+    assert!(role_allows_route("admin", "POST", "/api/system/backups/run"));
+    assert!(role_allows_route("admin", "POST", "/api/settings/translate-test"));
+    assert!(!role_allows_route("operator", "POST", "/api/accounts/batch-security"));
+    assert!(!role_allows_route("operator", "POST", "/api/accounts/export-string"));
+    assert!(!role_allows_route("operator", "GET", "/api/system/backups"));
+    assert!(!role_allows_route("operator", "POST", "/api/settings/translate-test"));
+    assert!(!role_allows_route("support", "POST", "/api/accounts/batch-security"));
+    assert!(role_allows_route("support", "POST", "/api/inbox/translate"));
+    assert!(role_allows_route("operator", "POST", "/api/inbox/translate"));
+
+    // 3. 方向 C：翻译密钥按角色脱敏、旧版任务配置向下兼容、CRM 线索自动入池不降级已转化客户
+    let full_settings = AppSettings {
+        translate_enabled: true,
+        translate_api_key: "sk-secret-key".into(),
+        translate_default_target: "zh-CN".into(),
+        ..AppSettings::default()
+    };
+    let sup_settings = redact_settings_for_role(full_settings.clone(), "support");
+    assert!(sup_settings.translate_enabled);
+    assert!(sup_settings.translate_api_key.is_empty());
+    let adm_settings = redact_settings_for_role(full_settings, "admin");
+    assert_eq!(adm_settings.translate_api_key, "sk-secret-key");
+
+    let legacy_ar: AutoReplyTaskConfig =
+        serde_json::from_value(serde_json::json!({ "account_ids": ["acc_a"] })).unwrap();
+    assert!(!legacy_ar.auto_save_lead);
+    assert!(legacy_ar.simulate_typing);
+    assert!(legacy_ar.active_start.is_none());
+
+    let legacy_dm: DirectTaskConfig = serde_json::from_value(serde_json::json!({
+        "reader_account_id": "a1",
+        "sender_account_id": "a1",
+        "group_id": 123,
+        "group_title": "G",
+        "content": { "kind": "text", "text": "hi" }
+    }))
+    .unwrap();
+    assert!(!legacy_dm.capture_only);
+    assert!(!legacy_dm.save_to_lead_pool);
+    assert!(legacy_dm.alt_texts.is_empty());
+
+    // 验证自动入池（status="new"）绝不降级已转化为 converted 的老客户
+    let converted_lead = LeadPoolEntry {
+        user_id: 88001,
+        username: "vip_buyer".into(),
+        name: "VIP".into(),
+        phone: String::new(),
+        source_group: "老群".into(),
+        source: "manual".into(),
+        last_seen_label: "在线".into(),
+        is_premium: true,
+        tag: "VIP".into(),
+        status: "converted".into(),
+        note: "已成交".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_leads(&[converted_lead]).unwrap();
+    let re_captured = LeadPoolEntry {
+        user_id: 88001,
+        username: "vip_buyer".into(),
+        name: "VIP".into(),
+        phone: String::new(),
+        source_group: "新群".into(),
+        source: "keyword_hit".into(),
+        last_seen_label: "刚发言".into(),
+        is_premium: false,
+        tag: "关键词".into(),
+        status: "new".into(),
+        note: String::new(),
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    st.upsert_leads(&[re_captured]).unwrap();
+    assert!(!st.advance_lead_status_if_present(88001, "replied").unwrap());
+    let rows = st.list_leads(None, Some("converted"), None, 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].user_id, 88001);
+    assert_eq!(rows[0].note, "已成交");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

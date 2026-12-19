@@ -5,8 +5,8 @@
  * 支持：引用回复提示条、图片/文件选择、剪贴板 Ctrl+V 粘贴截图与文件、拖拽上传附件、
  * 快捷话术模板插入以及只读对话（如 777000 官方通知或无权限频道）提示。
  */
-import { onBeforeUnmount, ref, watch } from 'vue'
-import { BookText, FileText, ImagePlus, Paperclip, Send, X } from 'lucide-vue-next'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { BookText, FileText, ImagePlus, Languages, Paperclip, Send, X } from 'lucide-vue-next'
 import { api, type ChatMessageItem, type DialogSummary } from '../../api/client'
 import { store, toast } from '../../stores/app'
 
@@ -30,6 +30,24 @@ const docInputRef = ref<HTMLInputElement | null>(null)
 const showQuickTemplates = ref(false)
 const sending = ref(false)
 const dragOver = ref(false)
+const translateTargetLang = ref('en')
+const translatingDraft = ref(false)
+const translateEnabled = computed(() => Boolean(store.settings?.translate_enabled))
+
+async function translateDraftText() {
+  const raw = replyText.value.trim()
+  if (!raw || translatingDraft.value) return
+  translatingDraft.value = true
+  try {
+    const res = await api.translateInboxText(raw, translateTargetLang.value)
+    replyText.value = res.translated
+    toast(`已译为 ${translateTargetLang.value}，确认无误后按 Enter 发送`, 'success')
+  } catch (e: any) {
+    toast(e.message || '翻译失败', 'error')
+  } finally {
+    translatingDraft.value = false
+  }
+}
 
 /** 切换对话或账号时自动重置输入框与待发送附件。 */
 watch(
@@ -307,6 +325,36 @@ onBeforeUnmount(() => {
       >
         <BookText class="h-4 w-4" />
       </button>
+      <div
+        v-if="translateEnabled"
+        class="flex h-10 shrink-0 items-center overflow-hidden rounded-[6px] border border-[var(--line)] bg-[var(--surface-alt)]"
+        title="将输入框文案一键翻译成目标语言"
+      >
+        <select
+          v-model="translateTargetLang"
+          class="h-full bg-transparent px-1.5 text-[11px] font-medium text-[var(--ink)] outline-none"
+        >
+          <option value="en">EN</option>
+          <option value="ru">RU</option>
+          <option value="es">ES</option>
+          <option value="ja">JA</option>
+          <option value="ko">KO</option>
+          <option value="vi">VI</option>
+          <option value="th">TH</option>
+          <option value="id">ID</option>
+          <option value="zh-TW">繁</option>
+          <option value="zh-CN">简</option>
+        </select>
+        <button
+          type="button"
+          class="inline-flex h-full items-center justify-center border-l border-[var(--line)] px-2 text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--accent)] disabled:opacity-40"
+          :disabled="translatingDraft || !replyText.trim()"
+          title="将输入内容翻译为左侧所选语种"
+          @click="translateDraftText"
+        >
+          <Languages class="h-3.5 w-3.5" :class="translatingDraft ? 'animate-pulse text-[var(--accent)]' : ''" />
+        </button>
+      </div>
       <textarea
         v-model="replyText"
         rows="1"

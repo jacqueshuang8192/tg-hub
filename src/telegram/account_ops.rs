@@ -596,6 +596,7 @@ pub fn classify_spambot_reply_detailed(raw: &str) -> (String, String, String) {
     )
 }
 
+#[cfg(test)]
 pub fn classify_spambot_reply(raw: &str) -> (String, String) {
     let (status, note, _until) = classify_spambot_reply_detailed(raw);
     (status, note)
@@ -1713,4 +1714,70 @@ pub async fn update_twofa_password(
     .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
 
     Ok(())
+}
+
+/// 批量/单号设置 Telegram 账号隐私保护（隐藏手机号、禁止陌生人拉群、隐藏最后上线时间）。
+pub async fn apply_account_privacy(
+    account: &AccountRecord,
+    settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
+    hide_phone: bool,
+    restrict_group_invite: bool,
+    hide_last_seen: bool,
+) -> AppResult<Vec<String>> {
+    let lease = history_pool.acquire_task_session(account, settings).await?;
+    let mut applied = Vec::new();
+
+    if hide_phone {
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            lease.client().invoke(&tl::functions::account::SetPrivacy {
+                key: tl::enums::InputPrivacyKey::PhoneNumber,
+                rules: vec![tl::enums::InputPrivacyRule::InputPrivacyValueDisallowAll],
+            }),
+        )
+        .await
+        .map_err(|_| AppError::bad_request("设置隐藏手机号超时"))?
+        .map_err(|e| AppError::bad_request(format!("隐藏手机号失败: {}", safe_invocation_error(&e))))?;
+
+        let _ = tokio::time::timeout(
+            Duration::from_secs(15),
+            lease.client().invoke(&tl::functions::account::SetPrivacy {
+                key: tl::enums::InputPrivacyKey::AddedByPhone,
+                rules: vec![tl::enums::InputPrivacyRule::InputPrivacyValueAllowContacts],
+            }),
+        )
+        .await;
+        applied.push("隐藏手机号".to_string());
+    }
+
+    if restrict_group_invite {
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            lease.client().invoke(&tl::functions::account::SetPrivacy {
+                key: tl::enums::InputPrivacyKey::ChatInvite,
+                rules: vec![tl::enums::InputPrivacyRule::InputPrivacyValueAllowContacts],
+            }),
+        )
+        .await
+        .map_err(|_| AppError::bad_request("设置禁止陌生人拉群超时"))?
+        .map_err(|e| AppError::bad_request(format!("禁止陌生人拉群失败: {}", safe_invocation_error(&e))))?;
+        applied.push("禁止陌生人拉群".to_string());
+    }
+
+    if hide_last_seen {
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            lease.client().invoke(&tl::functions::account::SetPrivacy {
+                key: tl::enums::InputPrivacyKey::StatusTimestamp,
+                rules: vec![tl::enums::InputPrivacyRule::InputPrivacyValueDisallowAll],
+            }),
+        )
+        .await
+        .map_err(|_| AppError::bad_request("设置隐藏上线时间超时"))?
+        .map_err(|e| AppError::bad_request(format!("隐藏上线时间失败: {}", safe_invocation_error(&e))))?;
+        applied.push("隐藏上线时间".to_string());
+    }
+
+    Ok(applied)
 }

@@ -38,6 +38,7 @@ import {
 } from '../api/client'
 import AccountSecurityModal from '../components/accounts/AccountSecurityModal.vue'
 import BatchProxyModal from '../components/accounts/BatchProxyModal.vue'
+import BatchSecurityModal from '../components/accounts/BatchSecurityModal.vue'
 import PhoneLoginModal from '../components/accounts/PhoneLoginModal.vue'
 import ProxyPoolModal from '../components/accounts/ProxyPoolModal.vue'
 import { askConfirm, store, toast } from '../stores/app'
@@ -117,6 +118,7 @@ const importTab = ref<'files' | 'string'>('files')
 const importFiles = ref<File[]>([])
 const importDragging = ref(false)
 const importRemark = ref('')
+const importTagsText = ref('')
 const importPasscode = ref('')
 const importStringText = ref('')
 const importErrors = ref<string[]>([])
@@ -143,6 +145,15 @@ const batchTestData = ref<{
 
 // 账号安全弹窗（活跃设备与 2FA）目标账号
 const securityAccount = ref<AccountRecord | null>(null)
+// 批量账号安全加固弹窗开关
+const showBatchSecurity = ref(false)
+// StringSession 导出结果弹窗
+const exportingString = ref(false)
+const exportedStringData = ref<{
+  count: number
+  text: string
+  items: { id: string; phone: string; remark: string; string_session: string }[]
+} | null>(null)
 
 // 手机号交互式登录弹窗开关
 const showPhoneLogin = ref(false)
@@ -389,10 +400,48 @@ async function submitBatchRemark() {
   }
 }
 
+async function exportStringSessions() {
+  if (exportingString.value) return
+  exportingString.value = true
+  try {
+    const ids = Array.from(selectedIds.value)
+    exportedStringData.value = await api.exportStringSessions(ids)
+    toast(`已生成 ${exportedStringData.value.count} 条 Telethon StringSession`, 'success')
+  } catch (e: any) {
+    toast(e.message || '导出 StringSession 失败', 'error')
+  } finally {
+    exportingString.value = false
+  }
+}
+
+async function copyExportedStrings() {
+  if (!exportedStringData.value?.text) return
+  try {
+    await navigator.clipboard.writeText(exportedStringData.value.text)
+    toast('已复制全部 StringSession 到剪贴板', 'success')
+  } catch {
+    toast('复制失败，请手动全选复制', 'error')
+  }
+}
+
+function downloadExportedStrings() {
+  if (!exportedStringData.value?.text) return
+  const blob = new Blob([exportedStringData.value.text], { type: 'text/plain;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `tg-string-sessions-${Date.now()}.txt`
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
 function openImportModal() {
   importErrors.value = []
   importFiles.value = []
   importStringText.value = ''
+  importTagsText.value = ''
   importPasscode.value = ''
   importTab.value = 'files'
   showImport.value = true
@@ -424,9 +473,14 @@ async function doImport() {
         toast('请粘贴至少一条 Telethon StringSession', 'error')
         return
       }
+      const parsedTags = importTagsText.value
+        .split(/[,，\n;]+/)
+        .map((s) => s.trim().replace(/^#/, ''))
+        .filter(Boolean)
       res = await api.importStringSessions({
         sessions_text: importStringText.value,
         remark: importRemark.value.trim(),
+        tags: parsedTags,
         connection: importConn.value,
       })
     } else {
@@ -436,6 +490,7 @@ async function doImport() {
       }
       const fd = new FormData()
       fd.append('remark', importRemark.value.trim())
+      if (importTagsText.value.trim()) fd.append('tags', importTagsText.value.trim())
       if (importPasscode.value) fd.append('passcode', importPasscode.value)
       fd.append('connection', JSON.stringify(importConn.value))
       for (const f of importFiles.value) {
@@ -452,6 +507,7 @@ async function doImport() {
       importFiles.value = []
       importStringText.value = ''
       importRemark.value = ''
+      importTagsText.value = ''
     }
   } catch (e: any) {
     toast(e.message || '导入失败', 'error')
@@ -688,6 +744,16 @@ async function runMuteArchive(saveExcl: boolean) {
             <Download class="h-3.5 w-3.5" />
             {{ exporting ? '打包中…' : selectedIds.size > 0 ? `导出已选 (${selectedIds.size})` : '导出全部备份' }}
           </button>
+          <button
+            v-if="store.accounts.length > 0 && store.role === 'admin'"
+            class="btn"
+            :disabled="exportingString"
+            title="导出标准 Telethon v1 StringSession 文本（便于跨工具/脚本复用）"
+            @click="exportStringSessions"
+          >
+            <KeyRound class="h-3.5 w-3.5" />
+            {{ exportingString ? '导出中…' : '导出 StringSession' }}
+          </button>
           <div class="mx-0.5 hidden h-5 w-px bg-slate-200 sm:block"></div>
           <select
             v-model.number="checkConcurrency"
@@ -735,6 +801,16 @@ async function runMuteArchive(saveExcl: boolean) {
           <button class="btn" :disabled="selectedIds.size === 0" @click="openBatchTags">
             <Tag class="h-3.5 w-3.5" />
             批量标签
+          </button>
+          <button
+            v-if="store.role === 'admin'"
+            class="btn"
+            :disabled="selectedIds.size === 0"
+            title="批量应用隐私保护（隐藏手机号/禁拉群/隐上线）、踢出其他设备或统一设 2FA"
+            @click="showBatchSecurity = true"
+          >
+            <ShieldCheck class="h-3.5 w-3.5 text-[var(--accent)]" />
+            批量安全加固
           </button>
           <button class="btn btn-danger" :disabled="selectedIds.size === 0" @click="removeSelected">
             <Trash2 class="h-3.5 w-3.5" />
@@ -1157,6 +1233,10 @@ async function runMuteArchive(saveExcl: boolean) {
               <input v-model="importRemark" class="input" placeholder="如：美区号-批次A" />
             </div>
             <div>
+              <label class="mb-1 block text-xs font-medium text-slate-600">初始分组标签（可选，逗号分隔）</label>
+              <input v-model="importTagsText" class="input" placeholder="如：新号池, 欧美, 客服号" />
+            </div>
+            <div class="sm:col-span-2">
               <label class="mb-1 block text-xs font-medium text-slate-600">默认连接方式</label>
               <select v-model="importConn.mode" class="select">
                 <option value="global">跟随全局设置</option>
@@ -1540,5 +1620,48 @@ async function runMuteArchive(saveExcl: boolean) {
 
     <!-- 账号安全管理弹窗（活跃设备与 2FA） -->
     <AccountSecurityModal :account="securityAccount" @close="securityAccount = null" />
+
+    <!-- 批量账号安全加固弹窗 -->
+    <BatchSecurityModal
+      :open="showBatchSecurity"
+      :account-ids="Array.from(selectedIds)"
+      @close="showBatchSecurity = false"
+    />
+
+    <!-- StringSession 导出结果弹窗 -->
+    <div
+      v-if="exportedStringData"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="exportedStringData = null"
+    >
+      <div class="modal-panel w-full max-w-2xl space-y-3 p-6">
+        <div class="flex items-center justify-between gap-2">
+          <div>
+            <h3 class="text-[15.5px] font-semibold text-slate-900">
+              已导出 {{ exportedStringData.count }} 条 Telethon StringSession
+            </h3>
+            <p class="mt-0.5 text-xs text-slate-500">
+              每行一条标准 Telethon v1 字符串会话，请妥善保管切勿泄露给无关人员。
+            </p>
+          </div>
+          <button class="btn btn-xs" @click="exportedStringData = null">关闭</button>
+        </div>
+        <textarea
+          :value="exportedStringData.text"
+          readonly
+          rows="8"
+          class="textarea mono text-[11px]"
+        ></textarea>
+        <div class="flex justify-end gap-2">
+          <button class="btn btn-sm" @click="copyExportedStrings">复制全部</button>
+          <button class="btn btn-primary btn-sm" @click="downloadExportedStrings">
+            <Download class="h-3.5 w-3.5" />
+            下载 .txt
+          </button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>

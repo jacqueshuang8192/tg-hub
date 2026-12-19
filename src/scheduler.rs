@@ -18,7 +18,9 @@ use crate::config::AppConfig;
 use crate::models::{AccountRecord, ScheduledJob, TaskKind};
 use crate::storage::{Storage, clean_cache_dirs_with_protected, now_str};
 use crate::tasks::TaskManager;
-use crate::tasks::workers::{AccountIdsTaskConfig, BroadcastTaskConfig, WarmupTaskConfig};
+use crate::tasks::workers::{
+    AccountIdsTaskConfig, BroadcastTaskConfig, ProxyCheckTaskConfig, WarmupTaskConfig,
+};
 use crate::telegram::account_ops::PhoneLoginManager;
 use crate::telegram::history_ops::HistoryClientPool;
 
@@ -252,6 +254,73 @@ pub fn spawn_scheduler(
                     }
                 })
                 .await;
+            }
+
+            // 4. 每日定时本地滚动自动快照备份（按 settings.auto_backup_enabled / auto_backup_time 每日触发一次）
+            if let Ok(settings) = storage.get_settings() {
+                if settings.auto_backup_enabled {
+                    let now_dt = Local::now().naive_local();
+                    let today_str = now_dt.format("%Y-%m-%d").to_string();
+                    let now_hm = now_dt.format("%H:%M").to_string();
+                    let target_hm = settings.auto_backup_time.trim();
+                    let already_ran = storage
+                        .get_meta_value("last_auto_backup_day")
+                        .ok()
+                        .flatten()
+                        .map(|d| d == today_str)
+                        .unwrap_or(false);
+                    if !already_ran && target_hm.len() == 5 && now_hm.as_str() >= target_hm {
+                        // 立即标记当日已执行，避免异常循环重试
+                        let _ = storage.set_meta_value("last_auto_backup_day", &today_str);
+                        let st_bak = Arc::clone(&storage);
+                        let cfg_bak = cfg.clone();
+                        let tasks_bak = Arc::clone(&tasks);
+                        let keep = settings.auto_backup_keep.clamp(1, 30);
+                        tokio::spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                crate::api::system::logs_backup::create_and_prune_local_backup(
+                                    &st_bak,
+                                    &cfg_bak,
+                                    "auto-backup",
+                                    keep,
+                                )
+                            })
+                            .await;
+                            match res {
+                                Ok(Ok(info)) => {
+                                    info!(
+                                        "每日自动备份完成：{}（{} 字节，自动清理 {} 份旧备份）",
+                                        info.filename, info.size_bytes, info.pruned_count
+                                    );
+                                    tasks_bak.append_log(
+                                        "-",
+                                        "每日自动备份",
+                                        "成功",
+                                        &format!(
+                                            "生成 {}（{} KB，保留最近 {} 份，清理 {} 份旧快照）",
+                                            info.filename,
+                                            (info.size_bytes / 1024).max(1),
+                                            keep,
+                                            info.pruned_count
+                                        ),
+                                    );
+                                }
+                                Ok(Err(e)) => {
+                                    warn!("每日自动备份失败: {e}");
+                                    tasks_bak.append_log(
+                                        "-",
+                                        "每日自动备份",
+                                        "失败",
+                                        &e.to_string(),
+                                    );
+                                }
+                                Err(e) => {
+                                    warn!("每日自动备份线程异常: {e}");
+                                }
+                            }
+                        });
+                    }
+                }
             }
         }
     });
@@ -533,6 +602,22 @@ pub(crate) fn execute_scheduled_job(
                 "养号计划配置无效: {e}"
             ))),
         },
+        "proxy_check" => {
+            let cfg = serde_json::from_value::<ProxyCheckTaskConfig>(job.payload.clone())
+                .unwrap_or(ProxyCheckTaskConfig {
+                    auto_replace: true,
+                    notify: true,
+                });
+            let total = storage.list_proxy_pool().map(|v| v.len()).unwrap_or(0);
+            let name = format!("[定时] {}", job.name);
+            let tagged = tag_scheduled_payload(
+                serde_json::to_value(cfg).unwrap_or_default(),
+                &job.id,
+            );
+            tasks
+                .start_task(name, TaskKind::ProxyCheck, tagged, total)
+                .map(|t| format!("已启动代理池巡检任务 ({})", &t.id[..8]))
+        }
         other => Err(crate::error::AppError::bad_request(format!(
             "不支持的定时任务类型: {other}"
         ))),

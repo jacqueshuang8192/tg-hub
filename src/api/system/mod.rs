@@ -12,8 +12,9 @@ pub mod templates_schedules;
 pub mod users;
 
 pub use logs_backup::{
-    clean_storage, clear_logs, download_backup_zip, export_logs, export_logs_csv,
-    get_storage_stats, list_logs, restore_backup_zip,
+    clean_storage, clear_logs, delete_local_backup, download_backup_zip, download_local_backup,
+    export_logs, export_logs_csv, get_storage_stats, list_local_backups, list_logs,
+    restore_backup_zip, restore_local_backup, run_local_backup,
 };
 pub use proxies::{
     assign_proxies_from_pool, delete_proxy, import_proxies, list_proxies, replace_failed_proxies,
@@ -21,7 +22,7 @@ pub use proxies::{
 };
 pub use settings_db::{
     get_settings, migrate_from_sqlite_handler, save_settings, test_mysql_handler,
-    test_notification, test_proxy_handler,
+    test_notification, test_proxy_handler, test_translate_handler,
 };
 pub use templates_schedules::{
     clean_dead_groups_from_presets, delete_preset, delete_schedule, delete_template,

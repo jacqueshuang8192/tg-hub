@@ -30,6 +30,7 @@ import {
   api,
   roleLabel,
   type AppSettings,
+  type LocalBackupInfo,
   type MysqlTestResult,
   type PanelUser,
   type ProxyTestResult,
@@ -65,11 +66,26 @@ const draft = ref<AppSettings>({
   notify_events: ['account_error', 'rate_limit', 'task_done', 'keyword_hit'],
   media_cache_max_mb: 500,
   media_cache_max_days: 7,
+  auto_resume_resident_tasks: true,
+  auto_backup_enabled: false,
+  auto_backup_time: '03:30',
+  auto_backup_keep: 7,
+  translate_enabled: false,
+  translate_provider: 'openai',
+  translate_api_url: 'https://api.openai.com/v1/chat/completions',
+  translate_api_key: '',
+  translate_model: 'gpt-4o-mini',
+  translate_default_target: 'zh-CN',
 })
 const exclText = ref('')
 const saving = ref(false)
 const testingNotify = ref(false)
+const testingTranslate = ref(false)
+const translateTestOutput = ref('')
 const storageStats = ref<StorageUsageStats | null>(null)
+const localBackups = ref<LocalBackupInfo[]>([])
+const runningLocalBackup = ref(false)
+const busyBackupName = ref('')
 const cleaningCache = ref(false)
 const restoringBackup = ref(false)
 const restoreInputRef = ref<HTMLInputElement | null>(null)
@@ -100,6 +116,74 @@ async function loadStorageStats() {
     storageStats.value = await api.getStorageStats()
   } catch {
     // ignore
+  }
+}
+
+async function loadLocalBackups() {
+  try {
+    localBackups.value = await api.listLocalBackups()
+  } catch {
+    // ignore
+  }
+}
+
+async function createLocalBackupNow() {
+  runningLocalBackup.value = true
+  try {
+    const res = await api.runLocalBackup()
+    toast(
+      `已生成服务端快照 ${res.filename}（${formatBytes(res.size_bytes)}${res.pruned_count > 0 ? `，清理 ${res.pruned_count} 份旧备份` : ''}）`,
+      'success',
+    )
+    await loadLocalBackups()
+  } catch (e: any) {
+    toast(e.message || '生成本地快照失败', 'error')
+  } finally {
+    runningLocalBackup.value = false
+  }
+}
+
+function downloadLocalBackupFile(filename: string) {
+  window.open(`/api/system/backups/${encodeURIComponent(filename)}`, '_blank', 'noopener,noreferrer')
+}
+
+async function restoreLocalBackupFile(filename: string) {
+  const ok = await askConfirm({
+    title: '从本地快照恢复数据',
+    message: `确定从服务端备份「${filename}」恢复全局设置、模板、目标组、定时计划、防重账本、线索池、会话备注与代理池？不会删除现有账号文件。`,
+    confirmText: '确认恢复',
+  })
+  if (!ok) return
+  busyBackupName.value = filename
+  try {
+    const res = await api.restoreLocalBackup(filename)
+    toast(res.message || '恢复完成', 'success')
+    await refreshAll()
+    await loadStorageStats()
+  } catch (e: any) {
+    toast(e.message || '恢复失败', 'error')
+  } finally {
+    busyBackupName.value = ''
+  }
+}
+
+async function deleteLocalBackupFile(filename: string) {
+  const ok = await askConfirm({
+    title: '删除本地备份快照',
+    message: `确定永久删除服务端备份文件「${filename}」？`,
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
+  busyBackupName.value = filename
+  try {
+    await api.deleteLocalBackup(filename)
+    toast('已删除本地备份快照', 'success')
+    await loadLocalBackups()
+  } catch (e: any) {
+    toast(e.message || '删除失败', 'error')
+  } finally {
+    busyBackupName.value = ''
   }
 }
 
@@ -172,9 +256,30 @@ async function sendTestNotify() {
   }
 }
 
+async function runTranslateTest() {
+  testingTranslate.value = true
+  translateTestOutput.value = ''
+  try {
+    const res = await api.testTranslate({
+      translate_provider: draft.value.translate_provider,
+      translate_api_url: draft.value.translate_api_url,
+      translate_api_key: draft.value.translate_api_key,
+      translate_model: draft.value.translate_model,
+      target_lang: draft.value.translate_default_target || 'zh-CN',
+    })
+    translateTestOutput.value = res.translated
+    toast(res.message || '翻译测试成功', 'success')
+  } catch (e: any) {
+    toast(e.message || '翻译测试失败', 'error')
+  } finally {
+    testingTranslate.value = false
+  }
+}
+
 onMounted(() => {
   if (store.role === 'admin') {
     loadStorageStats()
+    loadLocalBackups()
     refreshPanelUsers()
   }
 })
@@ -743,6 +848,105 @@ async function submitPasswordChange() {
         </div>
       </div>
 
+      <!-- 出海客服多语实时翻译引擎（OpenAI 兼容 / DeepL） -->
+      <div class="border-t border-[var(--line-subtle)] pt-5">
+        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <Globe class="h-4 w-4 text-[var(--accent)]" />
+            <div>
+              <h4 class="text-[13.5px] font-semibold text-slate-800">出海客服多语实时翻译引擎</h4>
+              <p class="text-[11px] text-slate-500">
+                开启后，全部角色（含客服子账号）可在收件箱一键翻译客户外语来信，并在输入栏将中文一键译成目标语种发出；API Key 仅由服务端保管不暴露前端。
+              </p>
+            </div>
+          </div>
+          <label class="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700">
+            <input v-model="draft.translate_enabled" type="checkbox" class="rounded" />
+            <span>启用翻译</span>
+          </label>
+        </div>
+
+        <div v-if="draft.translate_enabled" class="surface-muted space-y-3 p-4 text-xs">
+          <div class="grid grid-cols-1 gap-3 md:grid-cols-3">
+            <div>
+              <label class="mb-1 block font-medium text-slate-600">接口协议</label>
+              <select
+                v-model="draft.translate_provider"
+                class="select !bg-[var(--surface)]"
+                @change="
+                  () => {
+                    if (draft.translate_provider === 'deepl' && (!draft.translate_api_url || draft.translate_api_url.includes('openai'))) {
+                      draft.translate_api_url = 'https://api-free.deepl.com/v2/translate'
+                    } else if (draft.translate_provider === 'openai' && draft.translate_api_url?.includes('deepl')) {
+                      draft.translate_api_url = 'https://api.openai.com/v1/chat/completions'
+                    }
+                  }
+                "
+              >
+                <option value="openai">OpenAI 兼容（OpenAI / DeepSeek / OpenRouter / OneAPI）</option>
+                <option value="deepl">DeepL API（Free / Pro）</option>
+              </select>
+            </div>
+            <div v-if="draft.translate_provider !== 'deepl'">
+              <label class="mb-1 block font-medium text-slate-600">模型名称</label>
+              <input
+                v-model="draft.translate_model"
+                class="input mono !bg-[var(--surface)]"
+                placeholder="gpt-4o-mini / deepseek-chat"
+              />
+            </div>
+            <div>
+              <label class="mb-1 block font-medium text-slate-600">收件箱默认译入语种</label>
+              <select v-model="draft.translate_default_target" class="select !bg-[var(--surface)]">
+                <option value="zh-CN">简体中文 (zh-CN)</option>
+                <option value="zh-TW">繁體中文 (zh-TW)</option>
+                <option value="en">English (en)</option>
+                <option value="ru">Русский (ru)</option>
+                <option value="es">Español (es)</option>
+                <option value="ja">日本語 (ja)</option>
+              </select>
+            </div>
+          </div>
+          <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <div>
+              <label class="mb-1 block font-medium text-slate-600">API 请求地址</label>
+              <input
+                v-model="draft.translate_api_url"
+                class="input mono !bg-[var(--surface)]"
+                placeholder="https://api.openai.com/v1/chat/completions"
+              />
+            </div>
+            <div>
+              <label class="mb-1 block font-medium text-slate-600">API Key</label>
+              <input
+                v-model="draft.translate_api_key"
+                type="password"
+                autocomplete="off"
+                class="input mono !bg-[var(--surface)]"
+                placeholder="sk-... 或 DeepL Auth Key"
+              />
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+            <span v-if="translateTestOutput" class="text-[11.5px] font-medium text-emerald-700 dark:text-emerald-300">
+              测试译文：{{ translateTestOutput }}
+            </span>
+            <span v-else class="text-[11px] text-slate-400">
+              自动遵守上方全局代理配置（国内服务器访问海外 API 可直走全局代理）
+            </span>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="testingTranslate"
+              @click="runTranslateTest"
+            >
+              <Send class="h-3 w-3" />
+              {{ testingTranslate ? '测试中…' : '测试翻译接口' }}
+            </button>
+          </div>
+        </div>
+      </div>
+
       <div class="flex items-center justify-between border-t border-[var(--line-subtle)] pt-4">
         <span class="text-xs text-slate-400">修改后对下一次新创建的任务生效</span>
         <button class="btn btn-primary" :disabled="saving" @click="save">
@@ -1155,6 +1359,87 @@ async function submitPasswordChange() {
           <div>
             <label class="mb-1 block text-xs font-medium text-slate-600">自动保留天数</label>
             <input v-model.number="draft.media_cache_max_days" type="number" min="1" max="365" class="input tabular-nums" />
+          </div>
+        </div>
+
+        <!-- 7x24 高可用：容器重启自动续跑 & 每日滚动本地快照 -->
+        <div class="surface-muted space-y-3 rounded-[6px] p-3 text-xs">
+          <label class="flex cursor-pointer items-center justify-between gap-2">
+            <div>
+              <div class="font-semibold text-slate-800">容器重启 / 镜像升级自动续跑常驻任务</div>
+              <div class="text-[11px] text-slate-500">
+                优雅停机时自动登记运行中的私聊自动回复、群监控私信及无限循环群发，重启后 4 秒错峰恢复并告警
+              </div>
+            </div>
+            <input v-model="draft.auto_resume_resident_tasks" type="checkbox" class="rounded" />
+          </label>
+          <div class="border-t border-[var(--line-subtle)] pt-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <label class="flex cursor-pointer items-center gap-2 font-semibold text-slate-800">
+                <input v-model="draft.auto_backup_enabled" type="checkbox" class="rounded" />
+                开启每日本地滚动自动备份
+              </label>
+              <button
+                type="button"
+                class="btn btn-xs"
+                :disabled="runningLocalBackup"
+                @click="createLocalBackupNow"
+              >
+                {{ runningLocalBackup ? '生成中…' : '立即生成服务端快照' }}
+              </button>
+            </div>
+            <div class="mt-2 grid grid-cols-2 gap-2.5">
+              <div>
+                <label class="mb-1 block text-[11px] text-slate-500">每日自动备份时刻</label>
+                <input v-model="draft.auto_backup_time" type="time" class="input !h-8 !bg-[var(--surface)] text-xs" />
+              </div>
+              <div>
+                <label class="mb-1 block text-[11px] text-slate-500">最多保留份数（1–30）</label>
+                <input
+                  v-model.number="draft.auto_backup_keep"
+                  type="number"
+                  min="1"
+                  max="30"
+                  class="input !h-8 !bg-[var(--surface)] text-xs tabular-nums"
+                />
+              </div>
+            </div>
+            <div v-if="localBackups.length > 0" class="mt-2.5 space-y-1.5 border-t border-[var(--line-subtle)] pt-2">
+              <div class="text-[11px] font-medium text-slate-500">
+                服务端本地快照（DATA_DIR/backups · {{ localBackups.length }} 份）
+              </div>
+              <div
+                v-for="bak in localBackups"
+                :key="bak.filename"
+                class="flex flex-wrap items-center justify-between gap-2 rounded bg-[var(--surface)] px-2.5 py-1.5 text-[11.5px]"
+              >
+                <div class="min-w-0 flex-1">
+                  <div class="mono truncate font-medium text-slate-800">{{ bak.filename }}</div>
+                  <div class="tabular-nums text-[10.5px] text-slate-400">
+                    {{ bak.created_at }} · {{ formatBytes(bak.size_bytes) }}
+                  </div>
+                </div>
+                <div class="flex shrink-0 items-center gap-1">
+                  <button type="button" class="btn btn-xs" @click="downloadLocalBackupFile(bak.filename)">下载</button>
+                  <button
+                    type="button"
+                    class="btn btn-xs"
+                    :disabled="busyBackupName === bak.filename"
+                    @click="restoreLocalBackupFile(bak.filename)"
+                  >
+                    恢复
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-danger btn-xs"
+                    :disabled="busyBackupName === bak.filename"
+                    @click="deleteLocalBackupFile(bak.filename)"
+                  >
+                    删
+                  </button>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
 

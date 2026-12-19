@@ -97,10 +97,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/proxies/replace-failed", post(system::replace_failed_proxies))
         .route("/proxies/{id}", delete(system::delete_proxy))
         .route("/notifications/test", post(system::test_notification))
+        .route("/settings/translate-test", post(system::test_translate_handler))
         .route("/system/storage", get(system::get_storage_stats))
         .route("/system/storage/clean", post(system::clean_storage))
         .route("/system/backup", get(system::download_backup_zip))
         .route("/system/backup/restore", post(system::restore_backup_zip))
+        .route("/system/backups", get(system::list_local_backups))
+        .route("/system/backups/run", post(system::run_local_backup))
+        .route(
+            "/system/backups/{name}",
+            get(system::download_local_backup).delete(system::delete_local_backup),
+        )
+        .route("/system/backups/{name}/restore", post(system::restore_local_backup))
         .route("/system/mysql/test", post(system::test_mysql_handler))
         .route(
             "/system/mysql/migrate-from-sqlite",
@@ -138,6 +146,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/accounts/import", post(accounts::import_accounts))
         .route("/accounts/import-string", post(accounts::import_string_sessions))
         .route("/accounts/export", post(accounts::export_accounts))
+        .route("/accounts/export-string", post(accounts::export_string_sessions))
+        .route("/accounts/batch-security", post(accounts::start_batch_security_harden))
         .route("/accounts/batch-connection", post(accounts::batch_update_connection))
         .route("/accounts/batch-remark", post(accounts::batch_update_remark))
         .route("/accounts/batch-tags", post(accounts::batch_update_tags))
@@ -169,6 +179,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/inbox/quick-lead", post(history::quick_save_inbox_lead))
         .route("/inbox/quick-blacklist", post(history::quick_blacklist_inbox_user))
+        .route("/inbox/translate", post(history::translate_inbox_text))
         .route("/accounts/{id}/dialogs", get(history::list_dialogs))
         .route("/accounts/{id}/dialogs/read", post(history::mark_read))
         .route("/accounts/{id}/dialogs/resolve", post(history::resolve_dialog))

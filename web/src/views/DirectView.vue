@@ -116,6 +116,21 @@ const consent = ref(false)
 const useDedupLedger = ref<boolean>(
   typeof initDraft.useDedupLedger === 'boolean' ? initDraft.useDedupLedger : true,
 )
+const altTextsRaw = ref<string>(
+  typeof initDraft.altTextsRaw === 'string' ? initDraft.altTextsRaw : '',
+)
+const saveToLeadPool = ref<boolean>(
+  typeof initDraft.saveToLeadPool === 'boolean'
+    ? initDraft.saveToLeadPool
+    : props.mode === 'keyword' || props.mode === 'watch',
+)
+const leadTag = ref<string>(typeof initDraft.leadTag === 'string' ? initDraft.leadTag : '')
+const captureOnly = ref<boolean>(
+  (props.mode === 'keyword' || props.mode === 'watch') && Boolean(initDraft.captureOnly),
+)
+const simulateTyping = ref<boolean>(
+  typeof initDraft.simulateTyping === 'boolean' ? initDraft.simulateTyping : true,
+)
 // 防连点提交锁，避免连续点击创建重复私信/监听任务
 const submitting = ref(false)
 
@@ -172,6 +187,12 @@ function hydrateDraftForMode(m: DirectMode) {
     uploadedImages.value = []
     consent.value = false
     useDedupLedger.value = typeof d.useDedupLedger === 'boolean' ? d.useDedupLedger : true
+    altTextsRaw.value = typeof d.altTextsRaw === 'string' ? d.altTextsRaw : ''
+    saveToLeadPool.value =
+      typeof d.saveToLeadPool === 'boolean' ? d.saveToLeadPool : m === 'keyword' || m === 'watch'
+    leadTag.value = typeof d.leadTag === 'string' ? d.leadTag : ''
+    captureOnly.value = (m === 'keyword' || m === 'watch') && Boolean(d.captureOnly)
+    simulateTyping.value = typeof d.simulateTyping === 'boolean' ? d.simulateTyping : true
   })
 }
 
@@ -197,6 +218,11 @@ watch(
     listReaderAccountId,
     customTargetsText,
     useDedupLedger,
+    altTextsRaw,
+    saveToLeadPool,
+    leadTag,
+    captureOnly,
+    simulateTyping,
   ],
   () => {
     if (draftCtrl.isSuppressed()) return
@@ -221,6 +247,11 @@ watch(
       listReaderAccountId: listReaderAccountId.value,
       customTargetsText: customTargetsText.value,
       useDedupLedger: useDedupLedger.value,
+      altTextsRaw: altTextsRaw.value,
+      saveToLeadPool: saveToLeadPool.value,
+      leadTag: leadTag.value,
+      captureOnly: captureOnly.value,
+      simulateTyping: simulateTyping.value,
     })
   },
   { deep: true },
@@ -326,7 +357,10 @@ async function submit() {
   } else if (pickedGroups.value.length === 0) {
     return toast('请先选择读取账号与目标群组', 'error')
   }
-  if (!consent.value) return toast('请勾选确认接收成员已同意接收此次私信', 'error')
+  const isCaptureMode = (props.mode === 'watch' || props.mode === 'keyword') && captureOnly.value
+  if (!isCaptureMode && !consent.value) {
+    return toast('请勾选确认接收成员已同意接收此次私信', 'error')
+  }
 
   const keywords = keywordsText.value
     .split('\n')
@@ -357,6 +391,12 @@ async function submit() {
         ? `${pickedGroups.value[0].group_title} 等 ${pickedGroups.value.length} 群`
         : pickedGroups.value[0].group_title
   const senders = senderPoolIds.value.length > 0 ? [...senderPoolIds.value] : [readerAccountId]
+
+  const isCaptureOnly = (props.mode === 'watch' || props.mode === 'keyword') && captureOnly.value
+  const altTexts = altTextsRaw.value
+    .split(/\n---\n/)
+    .map((s) => s.trim())
+    .filter(Boolean)
 
   submitting.value = true
   try {
@@ -389,10 +429,15 @@ async function submit() {
       keywords: props.mode === 'keyword' ? keywords : undefined,
       exclude_keywords: excludeKeywords,
       match_mode: matchMode.value,
-      consent_confirmed: consent.value,
+      consent_confirmed: isCaptureOnly ? true : consent.value,
       use_dedup_ledger: useDedupLedger.value,
       active_start: activeStart.value.trim() || null,
       active_end: activeEnd.value.trim() || null,
+      alt_texts: altTexts,
+      save_to_lead_pool: saveToLeadPool.value || isCaptureOnly,
+      lead_tag: leadTag.value.trim(),
+      capture_only: isCaptureOnly,
+      simulate_typing: simulateTyping.value,
     })
     draftCtrl.runSilently(() => {
       taskName.value = ''
@@ -717,6 +762,46 @@ async function del(id: string) {
         </div>
       </div>
 
+      <!-- 线索沉淀 & 仅采集不冷发模式（仅监控/关键词模式支持只采集不冷发） -->
+      <div class="surface-muted space-y-2.5 rounded-[6px] p-3.5 text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex flex-wrap items-center gap-4">
+            <label class="flex cursor-pointer items-center gap-2 font-medium text-slate-800">
+              <input v-model="saveToLeadPool" type="checkbox" :disabled="captureOnly" />
+              <span>命中/采集用户自动沉淀至本地线索池</span>
+            </label>
+            <label
+              v-if="mode === 'watch' || mode === 'keyword'"
+              class="flex cursor-pointer items-center gap-2 font-medium text-[var(--accent)]"
+              title="开启后仅实时捕获目标并写入线索池 + 触发告警，不发送冷私信，零 PEER_FLOOD 风险"
+            >
+              <input v-model="captureOnly" type="checkbox" />
+              <span>仅采集入库 + 告警（不自动冷发私信）</span>
+            </label>
+            <label
+              v-if="!captureOnly"
+              class="flex cursor-pointer items-center gap-2 text-slate-700"
+              title="发私信前发送「正在输入」状态并停顿 1–2 秒，提升真人拟真度"
+            >
+              <input v-model="simulateTyping" type="checkbox" />
+              <span>发前模拟正在输入</span>
+            </label>
+          </div>
+          <div v-if="saveToLeadPool || captureOnly" class="flex items-center gap-1.5">
+            <span class="text-slate-500">入池标签：</span>
+            <input
+              v-model="leadTag"
+              class="input !h-7 !w-36 !bg-[var(--surface)] !text-xs"
+              placeholder="留空按命中词打标"
+            />
+          </div>
+        </div>
+        <p v-if="captureOnly" class="rounded bg-emerald-500/10 px-2.5 py-1.5 text-[11.5px] text-emerald-800 dark:text-emerald-200">
+          当前已开启「仅采集不冷发」：监控命中后仅写入线索池并通过 Webhook / Bot 推送告警，绝不消耗私信配额或触发冷私信限流，适合高客单价精准线索交由主号/客服人工跟进。
+        </p>
+      </div>
+
+      <template v-if="!captureOnly">
       <div class="flex flex-wrap items-end gap-4">
         <div>
           <label class="mb-1.5 block text-xs font-medium text-slate-600">发送内容模式</label>
@@ -792,6 +877,17 @@ async function del(id: string) {
         </div>
         <MessageTemplateBar v-model="text" category="direct" />
         <textarea v-model="text" rows="3" class="textarea" placeholder="请输入要发送的私信内容，支持 {词A|词B} 随机化与 {{name}} 变量…"></textarea>
+        <div>
+          <label class="mb-1 block text-[11.5px] font-medium text-slate-500">
+            多文案轮播候选池（选填，用单独一行 <code class="mono">---</code> 分隔多套话术，按序号轮换防同质化）
+          </label>
+          <textarea
+            v-model="altTextsRaw"
+            rows="2"
+            class="textarea text-xs"
+            placeholder="备选话术 2（支持 Spintax 与 {{name}} / {{keyword}}）&#10;---&#10;备选话术 3"
+          ></textarea>
+        </div>
       </div>
       <div v-else-if="contentMode === 'photo'" class="space-y-2.5">
         <div class="flex flex-wrap items-center gap-3">
@@ -837,6 +933,7 @@ async function del(id: string) {
           <span>无来源复制转发（隐藏原频道转发标识）</span>
         </label>
       </div>
+      </template>
 
       <div class="surface-muted flex flex-wrap items-center justify-between gap-3 px-4 py-3">
         <div class="space-y-1.5">
@@ -844,14 +941,14 @@ async function del(id: string) {
             <input type="checkbox" v-model="useDedupLedger" />
             <span>接入全局防重账本与黑名单（跳过已触达及拉黑用户，支持全模式防重复骚扰）</span>
           </label>
-          <label class="flex cursor-pointer items-center gap-2.5 text-xs text-slate-700">
+          <label v-if="!captureOnly" class="flex cursor-pointer items-center gap-2.5 text-xs text-slate-700">
             <input type="checkbox" v-model="consent" />
             <span>我确认本次将接收消息的人员已同意接收此次私信（单号遇限流自动切换号池或冷却，绝不重复重发）</span>
           </label>
         </div>
         <button class="btn btn-primary shrink-0" :disabled="submitting" @click="submit">
           <Send class="h-3.5 w-3.5" />
-          {{ submitting ? '创建中…' : modeMeta.button }}
+          {{ submitting ? '创建中…' : captureOnly ? '创建仅采集监控任务' : modeMeta.button }}
         </button>
       </div>
     </div>

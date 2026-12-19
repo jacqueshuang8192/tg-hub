@@ -11,8 +11,11 @@ use chrono::Local;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::models::{AccountRecord, DailyQuotaKind, DirectRecipient, TaskKind, TaskRecord};
+use crate::models::{
+    AccountRecord, DailyQuotaKind, DirectRecipient, LeadPoolEntry, TaskKind, TaskRecord,
+};
 use crate::scheduler::{is_within_active_window, seconds_until_window_start};
+use crate::storage::now_str;
 use crate::tasks::TaskManager;
 use crate::telegram::broadcast_ops::{
     ResolvedForward, preload_content_images, resolve_forward_source,
@@ -120,13 +123,26 @@ pub(super) async fn run_direct(
             return;
         }
     };
-    let preloaded_images = match preload_content_images(&mgr.uploads_dir, &cfg.content).await {
-        Ok(imgs) => imgs,
-        Err(e) => {
-            mgr.finish_worker(task, "异常结束", &e.to_string());
-            return;
+    let preloaded_images = if cfg.capture_only {
+        Vec::new()
+    } else {
+        match preload_content_images(&mgr.uploads_dir, &cfg.content).await {
+            Ok(imgs) => imgs,
+            Err(e) => {
+                mgr.finish_worker(task, "异常结束", &e.to_string());
+                return;
+            }
         }
     };
+    let mut text_pool: Vec<String> = Vec::new();
+    if !cfg.content.text.trim().is_empty() {
+        text_pool.push(cfg.content.text.clone());
+    }
+    for alt in &cfg.alt_texts {
+        if !alt.trim().is_empty() {
+            text_pool.push(alt.clone());
+        }
+    }
 
     let settings = mgr.storage.get_settings().unwrap_or_default();
     let Some(reader_acc) = mgr.storage.get_account(&cfg.reader_account_id).ok().flatten() else {
@@ -614,6 +630,87 @@ pub(super) async fn run_direct(
             format!("{} (@{})", rec.name, rec.username)
         };
 
+        // 若开启「自动沉淀线索池」或「仅采集入库不冷发」，优先将命中目标幂等写入 lead_pool（保留既有 CRM 进度不降级）
+        if cfg.save_to_lead_pool || cfg.capture_only {
+            let now_ts_str = now_str();
+            let auto_tag = if !cfg.lead_tag.trim().is_empty() {
+                cfg.lead_tag.trim().chars().take(40).collect()
+            } else if !rec.matched_keyword.trim().is_empty() {
+                rec.matched_keyword.trim().chars().take(40).collect()
+            } else if task.kind == TaskKind::DirectWatch {
+                "发言监控".to_string()
+            } else {
+                "私信获客".to_string()
+            };
+            let source_kind = match task.kind {
+                TaskKind::DirectKeyword => "keyword_hit",
+                TaskKind::DirectWatch => "chat_watch",
+                _ => "direct_batch",
+            };
+            let lead_note = if !rec.matched_keyword.trim().is_empty() {
+                format!("命中词：{}", rec.matched_keyword.trim())
+            } else {
+                String::new()
+            };
+            let _ = mgr.storage.upsert_leads(&[LeadPoolEntry {
+                user_id: rec.user_id,
+                username: rec.username.clone(),
+                name: rec.name.clone(),
+                phone: String::new(),
+                source_group: rec.source_group_title.clone(),
+                source: source_kind.into(),
+                last_seen_label: "刚发言".into(),
+                is_premium: false,
+                tag: auto_tag,
+                status: "new".into(),
+                note: lead_note,
+                created_at: now_ts_str.clone(),
+                updated_at: now_ts_str,
+            }]);
+        }
+
+        // 「仅采集入线索池 + 告警，不自动冷发」模式：零私信零 PEER_FLOOD 风险
+        if cfg.capture_only {
+            let hit_note = if rec.matched_keyword.trim().is_empty() {
+                format!("已沉淀至线索池（来源群：{}，仅采集未私发）", rec.source_group_title)
+            } else {
+                format!(
+                    "命中「{}」并已沉淀至线索池（来源群：{}，仅采集未私发）",
+                    rec.matched_keyword, rec.source_group_title
+                )
+            };
+            mgr.record_item(
+                &task.id,
+                &key,
+                seq,
+                &reader_acc.display_label(),
+                &rec_label,
+                "成功",
+                &hit_note,
+            );
+            mgr.append_log(&reader_acc.phone, &format!("线索采集 · {rec_label}"), "成功", &hit_note);
+            if task.kind == TaskKind::DirectKeyword {
+                mgr.notify_alert(
+                    "keyword_hit",
+                    format!("关键词命中并已入线索池 ({})", task.name),
+                    format!(
+                        "目标用户：{rec_label}\n来源群：{}\n命中词：{}\n已自动写入线索池，请客服/主号人工跟进。",
+                        rec.source_group_title, rec.matched_keyword
+                    ),
+                );
+            }
+            {
+                let mut t = task_lock.lock().unwrap();
+                mgr.recount_task_from_items(&mut t);
+                t.summary = format!(
+                    "仅采集模式 · 已捕获入库 {} 条线索",
+                    t.succeeded
+                );
+                mgr.save_task_snapshot(&mut t);
+            }
+            continue;
+        }
+
         // 单条收件人的发送/切号接力循环（支持活跃窗口休眠、长时 FloodWait 切号与 7×24 跨日配额自动恢复）
         loop {
             if cancel.is_cancelled() {
@@ -971,6 +1068,13 @@ pub(super) async fn run_direct(
             );
 
             let target_key = format!("dm:{}", rec.user_id);
+            let text_override: Option<&str> = if text_pool.len() > 1 {
+                text_pool
+                    .get((seq as usize).saturating_sub(1) % text_pool.len())
+                    .map(String::as_str)
+            } else {
+                None
+            };
             let outcome = {
                 let entry = &mut sender_pool[s_idx];
                 let sc = entry.client.as_ref().unwrap().clone();
@@ -982,10 +1086,12 @@ pub(super) async fn run_direct(
                     &rec,
                     recipient_peer,
                     &cfg.content,
+                    text_override,
                     &preloaded_images,
                     seq as usize,
                     &mut entry.photo_cache,
                     fwd.as_ref(),
+                    cfg.simulate_typing,
                     &mgr.limiter,
                     cancel,
                     |wstate, rem| {

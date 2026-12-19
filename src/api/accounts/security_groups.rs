@@ -15,7 +15,9 @@ use crate::auth::AuthPrincipal;
 use crate::error::{AppError, AppResult};
 use crate::models::{AccountRecord, TaskKind};
 use crate::storage::now_str;
-use crate::tasks::workers::{AccountIdsTaskConfig, MuteArchiveTaskConfig, WarmupTaskConfig};
+use crate::tasks::workers::{
+    AccountIdsTaskConfig, MuteArchiveTaskConfig, SecurityHardenTaskConfig, WarmupTaskConfig,
+};
 use crate::telegram::account_ops::{
     get_twofa_status, kick_account_devices, list_active_devices, update_twofa_password,
 };
@@ -503,6 +505,114 @@ pub async fn start_warmup_task(
         "启动自动养号",
         "成功",
         &format!("{name}（共 {total} 个账号）"),
+        &principal.username,
+    );
+    Ok(Json(task))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchSecurityHardenReq {
+    pub account_ids: Vec<String>,
+    #[serde(default)]
+    pub hide_phone: bool,
+    #[serde(default)]
+    pub restrict_group_invite: bool,
+    #[serde(default)]
+    pub hide_last_seen: bool,
+    #[serde(default)]
+    pub kick_other_devices: bool,
+    #[serde(default)]
+    pub set_twofa: bool,
+    #[serde(default)]
+    pub current_twofa_password: String,
+    #[serde(default)]
+    pub new_twofa_password: String,
+    #[serde(default)]
+    pub twofa_hint: String,
+    pub interval: Option<u64>,
+    pub concurrency: Option<usize>,
+}
+
+/// 一键启动批量账号安全加固后台任务（隐私保护 / 踢出旧设备 / 2FA 云密码；仅超级管理员可用）。
+pub async fn start_batch_security_harden(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<BatchSecurityHardenReq>,
+) -> AppResult<Json<crate::models::TaskRecord>> {
+    let account_ids = dedup_account_ids(&req.account_ids);
+    if account_ids.is_empty() {
+        return Err(AppError::bad_request("请至少勾选一个要执行安全加固的账号"));
+    }
+    if !req.hide_phone
+        && !req.restrict_group_invite
+        && !req.hide_last_seen
+        && !req.kick_other_devices
+        && !req.set_twofa
+    {
+        return Err(AppError::bad_request("请至少勾选一项安全加固策略"));
+    }
+    let twofa_secret_id = if req.set_twofa {
+        if req.new_twofa_password.trim().len() < 4 {
+            return Err(AppError::bad_request("批量设置的新 2FA 云密码至少需要 4 位字符"));
+        }
+        Some(
+            state.tasks.store_ephemeral_twofa_secret(
+                req.current_twofa_password.clone(),
+                req.new_twofa_password.clone(),
+            ),
+        )
+    } else {
+        None
+    };
+
+    let interval = req.interval.unwrap_or(3).min(3600);
+    let concurrency = req.concurrency.unwrap_or(1).clamp(1, 3);
+    let total = account_ids.len();
+    let cfg = SecurityHardenTaskConfig {
+        account_ids,
+        hide_phone: req.hide_phone,
+        restrict_group_invite: req.restrict_group_invite,
+        hide_last_seen: req.hide_last_seen,
+        kick_other_devices: req.kick_other_devices,
+        set_twofa: req.set_twofa,
+        twofa_secret_id,
+        twofa_hint: req.twofa_hint.trim().chars().take(64).collect(),
+        interval,
+        concurrency,
+    };
+
+    let mut actions = Vec::new();
+    if cfg.hide_phone {
+        actions.push("隐号");
+    }
+    if cfg.restrict_group_invite {
+        actions.push("禁拉群");
+    }
+    if cfg.hide_last_seen {
+        actions.push("隐上线");
+    }
+    if cfg.kick_other_devices {
+        actions.push("踢设备");
+    }
+    if cfg.set_twofa {
+        actions.push("设2FA");
+    }
+    let name = format!(
+        "批量安全加固 ({total}号·{}) {}",
+        actions.join("/"),
+        chrono::Local::now().format("%H:%M:%S")
+    );
+    let task = state.tasks.start_task(
+        name.clone(),
+        TaskKind::SecurityHarden,
+        serde_json::to_value(cfg).unwrap(),
+        total,
+    )?;
+    state.tasks.append_audit_log(
+        "-",
+        "启动批量安全加固",
+        "成功",
+        &format!("{name}（策略：{}）", actions.join("、")),
         &principal.username,
     );
     Ok(Json(task))

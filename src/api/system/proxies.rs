@@ -16,7 +16,7 @@ use crate::models::{AccountConnection, ConnectionMode, ProxyConfig, ProxyPoolEnt
 use crate::storage::now_str;
 use crate::telegram::proxy::{parse_proxy_lines, test_proxy_connectivity};
 
-fn account_proxy_endpoint_key(conn: &AccountConnection) -> Option<String> {
+pub(crate) fn account_proxy_endpoint_key(conn: &AccountConnection) -> Option<String> {
     if conn.mode == ConnectionMode::Proxy && !conn.addr.trim().is_empty() && conn.port > 0 {
         Some(format!(
             "{}://{}:{}",
@@ -30,7 +30,7 @@ fn account_proxy_endpoint_key(conn: &AccountConnection) -> Option<String> {
 }
 
 /// 统计每个标准化代理节点（`type://host:port`）当前绑定的账号数。
-fn compute_proxy_bound_counts(accounts: &[crate::models::AccountRecord]) -> HashMap<String, usize> {
+pub(crate) fn compute_proxy_bound_counts(accounts: &[crate::models::AccountRecord]) -> HashMap<String, usize> {
     let mut map = HashMap::new();
     for a in accounts {
         if let Some(ep) = account_proxy_endpoint_key(&a.connection) {

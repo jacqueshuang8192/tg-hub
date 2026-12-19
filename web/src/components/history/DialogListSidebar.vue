@@ -73,6 +73,7 @@ const inboxError = ref('')
 const inboxUnreadOnly = ref(false)
 const inboxPrivateOnly = ref(true)
 const inboxTagFilter = ref('')
+const inboxClaimFilter = ref<'all' | 'unread' | 'unclaimed' | 'mine'>('all')
 const inboxAutoPoll = ref(true)
 const inboxSoundEnabled = ref(false)
 const inboxSearch = ref('')
@@ -143,18 +144,41 @@ const filteredDialogs = computed(() => {
   })
 })
 
+const inboxClaimCounts = computed(() => {
+  let unread = 0
+  let unclaimed = 0
+  let mine = 0
+  const me = store.username || ''
+  for (const item of inboxItems.value) {
+    if (item.unread_count > 0 || item.otp_code) unread += 1
+    const assignee = noteForDialog(item.account_id, item.dialog_id)?.assignee || ''
+    if (!assignee) unclaimed += 1
+    else if (me && assignee === me) mine += 1
+  }
+  return { all: inboxItems.value.length, unread, unclaimed, mine }
+})
+
 const filteredInbox = computed(() => {
   const q = inboxSearch.value.trim().toLowerCase()
-  if (!q) return inboxItems.value
-  return inboxItems.value.filter(
-    (item) =>
+  const me = store.username || ''
+  return inboxItems.value.filter((item) => {
+    const assignee = noteForDialog(item.account_id, item.dialog_id)?.assignee || ''
+    if (inboxClaimFilter.value === 'unread' && item.unread_count === 0 && !item.otp_code) {
+      return false
+    }
+    if (inboxClaimFilter.value === 'unclaimed' && assignee) return false
+    if (inboxClaimFilter.value === 'mine' && (!me || assignee !== me)) return false
+    if (!q) return true
+    return (
       item.title.toLowerCase().includes(q) ||
       item.username.toLowerCase().includes(q) ||
       item.account_phone.toLowerCase().includes(q) ||
       item.account_label.toLowerCase().includes(q) ||
       item.last_message_text.toLowerCase().includes(q) ||
-      (item.otp_code && item.otp_code.includes(q)),
-  )
+      assignee.toLowerCase().includes(q) ||
+      (item.otp_code && item.otp_code.includes(q))
+    )
+  })
 })
 
 let inboxPendingReload = false
@@ -483,9 +507,33 @@ async function startNewChatByUsername() {
             <input
               v-model="inboxSearch"
               class="input !py-1.5 !pl-8 !text-xs"
-              placeholder="搜索客户名 / 手机号 / 验证码…"
+              placeholder="搜索客户名 / 手机号 / 验证码 / 跟进人…"
             />
           </div>
+        </div>
+
+        <!-- 多客服协作快捷过滤 Tab：全部 / 未读 / 待认领 / 我认领 -->
+        <div class="grid grid-cols-4 gap-1 rounded-[6px] bg-[var(--surface-alt)] p-1">
+          <button
+            v-for="tab in [
+              { k: 'all', l: '全部', c: inboxClaimCounts.all },
+              { k: 'unread', l: '未读', c: inboxClaimCounts.unread },
+              { k: 'unclaimed', l: '待认领', c: inboxClaimCounts.unclaimed },
+              { k: 'mine', l: '我认领', c: inboxClaimCounts.mine },
+            ]"
+            :key="tab.k"
+            type="button"
+            class="flex cursor-pointer flex-col items-center justify-center rounded-[4px] py-1 text-center transition-colors"
+            :class="
+              inboxClaimFilter === tab.k
+                ? 'bg-[var(--ink-field)] text-[var(--ink-field-text)]'
+                : 'text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]'
+            "
+            @click="inboxClaimFilter = tab.k as any"
+          >
+            <span class="text-[11px] font-semibold leading-tight">{{ tab.l }}</span>
+            <span class="tabular-nums mt-0.5 text-[10px] leading-none opacity-75">{{ tab.c }}</span>
+          </button>
         </div>
 
         <div v-if="inboxLoadedOnce" class="flex items-center justify-between text-[11px] text-[var(--muted)]">

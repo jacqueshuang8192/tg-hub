@@ -9,7 +9,10 @@ use crate::api::AppState;
 use crate::auth::AuthPrincipal;
 use crate::error::{AppError, AppResult};
 use crate::models::{AppSettings, ConnectionMode, ProxyConfig, ProxyType};
-use crate::notify::{send_notification, validate_telegram_bot_token, validate_webhook_url};
+use crate::notify::{
+    send_notification, translate_text_with_settings, validate_telegram_bot_token,
+    validate_webhook_url,
+};
 use crate::storage::{MysqlTestResult, normalize_mysql_dsn, test_mysql_dsn};
 use crate::telegram::proxy::{
     ProxyTestResult, global_proxy_from_settings, test_direct_connectivity, test_proxy_connectivity,
@@ -23,6 +26,7 @@ pub fn redact_settings_for_role(mut settings: AppSettings, role: &str) -> AppSet
         settings.notify_webhook_url.clear();
         settings.notify_tg_bot_token.clear();
         settings.notify_tg_chat_id.clear();
+        settings.translate_api_key.clear();
     }
     settings
 }
@@ -45,6 +49,17 @@ pub async fn save_settings(
     let _ = global_proxy_from_settings(&settings)?;
     validate_webhook_url(&settings.notify_webhook_url)?;
     validate_telegram_bot_token(&settings.notify_tg_bot_token)?;
+    if !settings.translate_api_url.trim().is_empty() {
+        validate_webhook_url(&settings.translate_api_url)?;
+    }
+    if settings.auto_backup_enabled
+        && chrono::NaiveTime::parse_from_str(settings.auto_backup_time.trim(), "%H:%M").is_err()
+    {
+        return Err(AppError::bad_request("每日自动备份时间格式无效，请使用 HH:MM"));
+    }
+    if settings.auto_backup_keep == 0 || settings.auto_backup_keep > 30 {
+        return Err(AppError::bad_request("本地滚动备份保留份数需在 1–30 份之间"));
+    }
     if settings.account_interval > 86_400
         || settings.group_interval > 86_400
         || !(1..=86_400).contains(&settings.send_interval)
@@ -180,6 +195,56 @@ pub async fn test_notification(
     Ok(Json(json!({ "ok": true, "message": msg })))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct TestTranslateReq {
+    pub translate_provider: Option<String>,
+    pub translate_api_url: Option<String>,
+    pub translate_api_key: Option<String>,
+    pub translate_model: Option<String>,
+    pub target_lang: Option<String>,
+    pub sample_text: Option<String>,
+}
+
+/// 管理员在线测试翻译引擎连通性与输出质量（支持直接传入未保存的草稿参数测试）。
+pub async fn test_translate_handler(
+    State(state): State<AppState>,
+    Json(req): Json<TestTranslateReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let mut settings = state.storage.get_settings()?;
+    if let Some(p) = req.translate_provider {
+        settings.translate_provider = p;
+    }
+    if let Some(u) = req.translate_api_url {
+        settings.translate_api_url = u;
+    }
+    if let Some(k) = req.translate_api_key {
+        if !k.trim().is_empty() {
+            settings.translate_api_key = k;
+        }
+    }
+    if let Some(m) = req.translate_model {
+        settings.translate_model = m;
+    }
+    let sample = req
+        .sample_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Hello, how much is the monthly plan?");
+    let target = req
+        .target_lang
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("zh-CN");
+    let translated = translate_text_with_settings(&settings, sample, target).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "translated": translated,
+        "message": format!("翻译连通正常：{translated}"),
+    })))
+}
+
 /// MySQL / MariaDB 连通性测试与一键 SQLite 迁移接口。
 #[derive(Debug, Deserialize)]
 pub struct TestMysqlReq {
@@ -266,7 +331,7 @@ pub async fn migrate_from_sqlite_handler(
     .map_err(|e| AppError::internal(format!("SQLite 迁移线程异常: {e}")))??;
 
     let msg = format!(
-        "迁移完成：账号 {} 条、群缓存 {} 条、模板 {} 条、目标组 {} 条、定时任务 {} 条、自动回复规则 {} 条、团队子账号 {} 个、任务 {} 条（明细 {} 条）、防重记录 {} 条、日志 {} 条",
+        "迁移完成：账号 {} 条、群缓存 {} 条、模板 {} 条、目标组 {} 条、定时任务 {} 条、自动回复规则 {} 条、团队子账号 {} 个、任务 {} 条（明细 {} 条）、防重记录 {} 条、线索池 {} 条、会话备注 {} 条、代理池 {} 条、日志 {} 条",
         report.accounts,
         report.joined_groups_caches,
         report.templates,
@@ -277,6 +342,9 @@ pub async fn migrate_from_sqlite_handler(
         report.tasks,
         report.task_items,
         report.dedup_entries,
+        report.lead_pool,
+        report.dialog_notes,
+        report.proxy_pool,
         report.logs
     );
     state.tasks.append_audit_log(

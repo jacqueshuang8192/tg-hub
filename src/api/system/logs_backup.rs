@@ -1,18 +1,19 @@
 //! 操作日志检索与导出、磁盘缓存统计/清理，以及 SQLite/MySQL 跨库 ZIP 备份恢复接口。
 
 use axum::Json;
-use axum::extract::{Extension, Multipart, Query, State};
+use axum::extract::{Extension, Multipart, Path, Query, State};
 use axum::http::header;
 use axum::response::IntoResponse;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::api::AppState;
 use crate::auth::AuthPrincipal;
+use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
 use crate::models::{ConnectionMode, LogEntry};
 use crate::storage::{
-    LogFilter, clean_cache_dirs_with_protected, compute_storage_usage, format_logs_as_csv,
+    LogFilter, Storage, clean_cache_dirs_with_protected, compute_storage_usage, format_logs_as_csv,
 };
 
 /// 日志多维查询参数（支持手机号、状态、日期起止与关键字过滤）。
@@ -308,7 +309,7 @@ pub async fn restore_backup_zip(
     }
 
     let msg = format!(
-        "恢复完成（{}）：全局设置 {} 项、模板 {} 条、目标组 {} 条、定时计划 {} 条、自动回复规则 {} 条、团队子账号 {} 个、防重记录 {} 条、每日配额 {} 条、线索池 {} 条",
+        "恢复完成（{}）：全局设置 {} 项、模板 {} 条、目标组 {} 条、定时计划 {} 条、自动回复规则 {} 条、团队子账号 {} 个、防重记录 {} 条、每日配额 {} 条、线索池 {} 条、客服会话备注 {} 条、代理资产池 {} 条",
         if report.source_format == "json_snapshot" {
             "MySQL JSON 快照"
         } else {
@@ -322,11 +323,282 @@ pub async fn restore_backup_zip(
         report.panel_users,
         report.dedup_entries,
         report.daily_quotas,
-        report.lead_pool
+        report.lead_pool,
+        report.dialog_notes,
+        report.proxy_pool
     );
     state.tasks.append_audit_log(
         "-",
         "上传恢复备份",
+        "成功",
+        &msg,
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "report": report,
+        "message": msg,
+    })))
+}
+
+// ---------- 本地定时滚动备份管理（列表 / 立即生成 / 下载 / 恢复 / 删除） ----------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalBackupInfo {
+    pub filename: String,
+    pub size_bytes: u64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalBackupCreated {
+    pub filename: String,
+    pub size_bytes: u64,
+    pub pruned_count: usize,
+}
+
+/// 严格校验本地备份文件名，仅允许 `[A-Za-z0-9._-]` 且以 `.zip` 结尾，杜绝目录穿越。
+pub fn validate_backup_filename(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 120
+        || !trimmed.ends_with(".zip")
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(AppError::bad_request("备份文件名不合法"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 生成一份本地整库快照 ZIP 写入 `DATA_DIR/backups/`，并按 `keep_latest` 自动裁剪多余旧快照。
+pub fn create_and_prune_local_backup(
+    storage: &Storage,
+    cfg: &AppConfig,
+    prefix: &str,
+    keep_latest: usize,
+) -> AppResult<LocalBackupCreated> {
+    let dir = cfg.backups_dir();
+    std::fs::create_dir_all(&dir)?;
+    let bytes = storage.build_backup_zip_for_config(cfg)?;
+    let engine_tag = if storage.is_mysql() { "mysql" } else { "sqlite" };
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let filename = format!("{prefix}-{engine_tag}-{stamp}.zip");
+    let dest = dir.join(&filename);
+    std::fs::write(&dest, &bytes)?;
+    let size_bytes = bytes.len() as u64;
+
+    // 滚动裁剪：仅保留最新的 keep_latest 份 .zip 快照
+    let keep = keep_latest.clamp(1, 30);
+    let mut entries: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("zip"))
+                    .unwrap_or(false)
+            {
+                let mtime = ent
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                entries.push((mtime, p));
+            }
+        }
+    }
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut pruned_count = 0usize;
+    for (_, old_path) in entries.into_iter().skip(keep) {
+        if old_path != dest && std::fs::remove_file(&old_path).is_ok() {
+            pruned_count += 1;
+        }
+    }
+
+    Ok(LocalBackupCreated {
+        filename,
+        size_bytes,
+        pruned_count,
+    })
+}
+
+/// 列出服务器 `DATA_DIR/backups/` 下全部已保存的本地整库快照（按修改时间倒序）。
+pub async fn list_local_backups(
+    State(state): State<AppState>,
+) -> AppResult<Json<Vec<LocalBackupInfo>>> {
+    let dir = state.config.backups_dir();
+    let list = tokio::task::spawn_blocking(move || -> AppResult<Vec<LocalBackupInfo>> {
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut rows: Vec<(std::time::SystemTime, LocalBackupInfo)> = Vec::new();
+        for ent in std::fs::read_dir(&dir)?.flatten() {
+            let p = ent.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if validate_backup_filename(fname).is_err() {
+                continue;
+            }
+            let meta = match ent.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            let created_at = chrono::DateTime::<chrono::Local>::from(mtime)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string();
+            rows.push((
+                mtime,
+                LocalBackupInfo {
+                    filename: fname.to_string(),
+                    size_bytes: meta.len(),
+                    created_at,
+                },
+            ));
+        }
+        rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.filename.cmp(&a.1.filename)));
+        Ok(rows.into_iter().map(|(_, info)| info).collect())
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("列举本地备份线程异常: {e}")))??;
+    Ok(Json(list))
+}
+
+/// 立即在服务端生成一份本地整库滚动备份快照并按保留上限清理旧文件。
+pub async fn run_local_backup(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> AppResult<Json<LocalBackupCreated>> {
+    let storage = state.storage.clone();
+    let cfg = state.config.clone();
+    let keep = state
+        .storage
+        .get_settings()
+        .map(|s| s.auto_backup_keep)
+        .unwrap_or(7)
+        .clamp(1, 30);
+    let created = tokio::task::spawn_blocking(move || {
+        create_and_prune_local_backup(&storage, &cfg, "manual-backup", keep)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("生成本地快照线程异常: {e}")))??;
+
+    state.tasks.append_audit_log(
+        "-",
+        "生成本地快照备份",
+        "成功",
+        &format!(
+            "{}（{} KB，清理 {} 份旧快照）",
+            created.filename,
+            (created.size_bytes / 1024).max(1),
+            created.pruned_count
+        ),
+        &principal.username,
+    );
+    Ok(Json(created))
+}
+
+/// 下载服务端 `DATA_DIR/backups/` 中的指定快照 ZIP。
+pub async fn download_local_backup(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> AppResult<impl IntoResponse> {
+    let safe_name = validate_backup_filename(&name)?;
+    let full = state.config.backups_dir().join(&safe_name);
+    if !full.is_file() {
+        return Err(AppError::not_found("指定的本地备份快照不存在"));
+    }
+    let bytes = tokio::fs::read(&full).await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/zip".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{safe_name}\""),
+            ),
+        ],
+        bytes,
+    ))
+}
+
+/// 删除服务端 `DATA_DIR/backups/` 中的指定快照 ZIP。
+pub async fn delete_local_backup(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(name): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let safe_name = validate_backup_filename(&name)?;
+    let full = state.config.backups_dir().join(&safe_name);
+    if !full.is_file() {
+        return Err(AppError::not_found("指定的本地备份快照不存在"));
+    }
+    tokio::fs::remove_file(&full).await?;
+    state.tasks.append_audit_log(
+        "-",
+        "删除本地快照备份",
+        "成功",
+        &safe_name,
+        &principal.username,
+    );
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// 直接从服务端 `DATA_DIR/backups/` 中的指定快照 ZIP 执行一键恢复。
+pub async fn restore_local_backup(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(name): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let safe_name = validate_backup_filename(&name)?;
+    let full = state.config.backups_dir().join(&safe_name);
+    if !full.is_file() {
+        return Err(AppError::not_found("指定的本地备份快照不存在"));
+    }
+    let bytes = tokio::fs::read(&full).await?;
+    let storage = state.storage.clone();
+    let uploads_dir = state.config.uploads_dir();
+    let admin_username = state.config.admin_username.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        storage.restore_from_backup_zip_safe(&bytes, Some(&uploads_dir), &admin_username)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("恢复本地快照线程异常: {e}")))??;
+
+    if report.settings > 0 {
+        if let Ok(accounts) = state.storage.list_accounts() {
+            for acc in accounts {
+                if acc.connection.mode == ConnectionMode::Global {
+                    state.history_pool.evict(&acc.id).await;
+                }
+            }
+        }
+    }
+    let msg = format!(
+        "已从本地快照 {safe_name} 恢复：设置 {}、模板 {}、预设 {}、定时 {}、自动回复 {}、子账号 {}、防重 {}、配额 {}、线索池 {}、会话备注 {}、代理池 {}",
+        report.settings,
+        report.templates,
+        report.target_presets,
+        report.scheduled_jobs,
+        report.auto_reply_rules,
+        report.panel_users,
+        report.dedup_entries,
+        report.daily_quotas,
+        report.lead_pool,
+        report.dialog_notes,
+        report.proxy_pool
+    );
+    state.tasks.append_audit_log(
+        "-",
+        "恢复本地快照备份",
         "成功",
         &msg,
         &principal.username,
