@@ -31,13 +31,8 @@ use crate::telegram::group_ops::{load_dialog_map, peer_ref_from_parts};
 use crate::telegram::limiter::{WaitOutcome, pick_interval, request_with_wait, sleep_with_countdown};
 use crate::telegram::parser::{TemplateContext, render_message_template};
 
-/// 单条文本替换规则（按顺序执行，空 `find` 自动忽略）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TextReplacementRule {
-    pub find: String,
-    #[serde(default)]
-    pub replace: String,
-}
+/// 单条文本替换规则（定义于 [`crate::models::TextReplacementRule`] 并在此再导出以兼容现有引用）。
+pub use crate::models::TextReplacementRule;
 
 /// 频道 / 群组 7×24 实时搬运任务配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]

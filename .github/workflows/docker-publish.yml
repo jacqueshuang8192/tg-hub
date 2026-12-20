@@ -31,10 +31,23 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  # 1. 快速质量门禁：校验前端 TypeScript + 构建产物（供 rust-embed 嵌入）并运行 Rust 全量单元测试
+  # 1. 快速质量门禁：校验前端 TypeScript + 构建产物（供 rust-embed 嵌入）并运行 Rust 全量单元测试（含真实 MySQL 8.4 集成回归）
   verify:
-    name: Verify Frontend & Rust Tests
+    name: Verify Frontend & Rust Tests (SQLite + MySQL 8.4)
     runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci_mysql_password
+          MYSQL_DATABASE: tg_panel_ci
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pci_mysql_password --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -62,7 +75,9 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Run Rust unit tests
+      - name: Run Rust unit & real MySQL 8.4 integration tests
+        env:
+          TEST_MYSQL_URL: mysql://root:ci_mysql_password@127.0.0.1:3306/tg_panel_ci
         run: cargo test --locked
 
   # 2. 构建并自动推送 Docker 镜像至 GitHub Container Registry (ghcr.io/jacqueshuang8192/tg-hub)

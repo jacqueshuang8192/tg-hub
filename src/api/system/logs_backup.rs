@@ -356,7 +356,7 @@ pub async fn restore_backup_zip(
     }
 
     let msg = format!(
-        "恢复完成（{}）：全局设置 {} 项、模板 {} 条、目标组 {} 条、定时计划 {} 条、自动回复规则 {} 条、AI 知识库 {} 条、团队子账号 {} 个、防重记录 {} 条、每日配额 {} 条、线索池 {} 条、客服会话备注 {} 条、代理资产池 {} 条",
+        "恢复完成（{}）：全局设置 {} 项、模板 {} 条、目标组 {} 条、搬运预设 {} 条、定时计划 {} 条、自动回复规则 {} 条、AI 知识库 {} 条、API Key {} 个、团队子账号 {} 个、防重记录 {} 条、每日配额 {} 条、线索池 {} 条、客服会话备注 {} 条、代理资产池 {} 条",
         if report.source_format == "json_snapshot" {
             "MySQL JSON 快照"
         } else {
@@ -365,9 +365,11 @@ pub async fn restore_backup_zip(
         report.settings,
         report.templates,
         report.target_presets,
+        report.relay_presets,
         report.scheduled_jobs,
         report.auto_reply_rules,
         report.knowledge_base,
+        report.api_keys,
         report.panel_users,
         report.dedup_entries,
         report.daily_quotas,
@@ -631,13 +633,15 @@ pub async fn restore_local_backup(
         }
     }
     let msg = format!(
-        "已从本地快照 {safe_name} 恢复：设置 {}、模板 {}、预设 {}、定时 {}、自动回复 {}、知识库 {}、子账号 {}、防重 {}、配额 {}、线索池 {}、会话备注 {}、代理池 {}",
+        "已从本地快照 {safe_name} 恢复：设置 {}、模板 {}、预设 {}、搬运预设 {}、定时 {}、自动回复 {}、知识库 {}、API Key {}、子账号 {}、防重 {}、配额 {}、线索池 {}、会话备注 {}、代理池 {}",
         report.settings,
         report.templates,
         report.target_presets,
+        report.relay_presets,
         report.scheduled_jobs,
         report.auto_reply_rules,
         report.knowledge_base,
+        report.api_keys,
         report.panel_users,
         report.dedup_entries,
         report.daily_quotas,

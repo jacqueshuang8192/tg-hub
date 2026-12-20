@@ -246,6 +246,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/broadcast/test-send", post(broadcast::test_send_to_saved_messages))
         .route("/broadcast/tasks", post(broadcast::create_task))
         .route("/relay/preview", post(growth::preview_relay_pipeline))
+        .route("/relay/presets", get(growth::list_relay_presets).post(growth::save_relay_preset))
+        .route("/relay/presets/{id}", delete(growth::delete_relay_preset))
         .route("/relay/tasks", post(growth::create_relay_task))
         // Direct messages, lead scraping, persistent lead pool, auto-reply & dedup ledger
         .route("/direct/tasks", post(direct::create_task))

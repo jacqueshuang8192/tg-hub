@@ -2606,6 +2606,25 @@ impl MysqlStore {
                 report.api_keys += 1;
             }
         }
+        if !snap.relay_presets.is_empty() {
+            let mut merged: Vec<crate::models::RelayPreset> = self
+                .get_meta_value("relay_presets_json")
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            for p in &snap.relay_presets {
+                if let Some(pos) = merged.iter().position(|x| x.id == p.id) {
+                    merged[pos] = p.clone();
+                } else {
+                    merged.push(p.clone());
+                }
+                report.relay_presets += 1;
+            }
+            if let Ok(raw) = serde_json::to_string(&merged) {
+                let _ = self.set_meta_value("relay_presets_json", &raw);
+            }
+        }
 
         if !snap.daily_quotas.is_empty() {
             let mut conn = self.conn()?;

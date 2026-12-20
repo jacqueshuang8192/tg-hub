@@ -8,18 +8,242 @@
 use std::collections::HashSet;
 
 use axum::Json;
-use axum::extract::{Extension, State};
+use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 
 use crate::api::AppState;
 use crate::auth::AuthPrincipal;
 use crate::error::{AppError, AppResult};
-use crate::models::{BroadcastTarget, TaskKind, TaskRecord};
+use crate::models::{BroadcastTarget, RelayPreset, TaskKind, TaskRecord};
 use crate::tasks::workers::{
     ChannelRelayTaskConfig, CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig,
     SpamAppealTaskConfig, TextReplacementRule, apply_relay_text_pipeline,
 };
 use crate::telegram::parser::parse_message_link;
+
+#[derive(Debug, Deserialize)]
+pub struct SaveRelayPresetReq {
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub sources: Vec<BroadcastTarget>,
+    #[serde(default)]
+    pub targets: Vec<BroadcastTarget>,
+    #[serde(default = "default_poll_15")]
+    pub poll_interval_secs: u64,
+    #[serde(default = "default_iv_3")]
+    pub send_interval: u64,
+    #[serde(default)]
+    pub send_interval_max: Option<u64>,
+    #[serde(default)]
+    pub include_keywords: Vec<String>,
+    #[serde(default)]
+    pub exclude_keywords: Vec<String>,
+    #[serde(default)]
+    pub replacements: Vec<TextReplacementRule>,
+    #[serde(default)]
+    pub strip_links: bool,
+    #[serde(default)]
+    pub append_footer: String,
+    #[serde(default = "default_true_req")]
+    pub drop_author: bool,
+    #[serde(default)]
+    pub ai_rewrite: bool,
+    #[serde(default)]
+    pub ai_prompt: String,
+    #[serde(default)]
+    pub no_webpage: bool,
+    #[serde(default)]
+    pub silent: bool,
+    #[serde(default)]
+    pub active_start: Option<String>,
+    #[serde(default)]
+    pub active_end: Option<String>,
+}
+
+fn relay_preset_allowed_for_principal(
+    preset: &RelayPreset,
+    principal: &AuthPrincipal,
+    allowed_ids: &HashSet<String>,
+) -> bool {
+    if !principal.is_account_scoped() {
+        return true;
+    }
+    let refs: Vec<&str> = preset
+        .sources
+        .iter()
+        .chain(preset.targets.iter())
+        .map(|x| x.account_id.as_str())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if refs.is_empty() {
+        return true;
+    }
+    refs.into_iter().all(|id| allowed_ids.contains(id))
+}
+
+/// 列出可复用频道搬运方案预设（遵守账号标签分组隔离）。
+pub async fn list_relay_presets(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> AppResult<Json<Vec<RelayPreset>>> {
+    let list = state.storage.list_relay_presets()?;
+    if !principal.is_account_scoped() {
+        return Ok(Json(list));
+    }
+    let allowed_ids: HashSet<String> = state
+        .storage
+        .list_accounts()?
+        .into_iter()
+        .filter(|a| principal.allows_account(a))
+        .map(|a| a.id)
+        .collect();
+    Ok(Json(
+        list.into_iter()
+            .filter(|p| relay_preset_allowed_for_principal(p, &principal, &allowed_ids))
+            .collect(),
+    ))
+}
+
+/// 保存或更新一条频道搬运方案预设。
+pub async fn save_relay_preset(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<SaveRelayPresetReq>,
+) -> AppResult<Json<RelayPreset>> {
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(AppError::bad_request("请填写搬运预设方案名称"));
+    }
+    let all_acc_ids: Vec<String> = req
+        .sources
+        .iter()
+        .chain(req.targets.iter())
+        .map(|x| x.account_id.clone())
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    principal.ensure_account_ids_access(&state.storage, &all_acc_ids)?;
+
+    let now = crate::storage::now_str();
+    let preset_id = req
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let existing = state
+        .storage
+        .list_relay_presets()
+        .ok()
+        .and_then(|v| v.into_iter().find(|p| p.id == preset_id));
+    if let Some(ref prev) = existing {
+        if principal.is_account_scoped() {
+            let allowed_ids: HashSet<String> = state
+                .storage
+                .list_accounts()?
+                .into_iter()
+                .filter(|a| principal.allows_account(a))
+                .map(|a| a.id)
+                .collect();
+            if !relay_preset_allowed_for_principal(prev, &principal, &allowed_ids) {
+                return Err(AppError::forbidden("无权覆盖其他分组的频道搬运预设方案"));
+            }
+        }
+    }
+    let created_at = existing
+        .map(|p| p.created_at)
+        .unwrap_or_else(|| now.clone());
+    let preset = RelayPreset {
+        id: preset_id,
+        name: name.chars().take(80).collect(),
+        sources: req.sources.into_iter().take(20).collect(),
+        targets: req.targets.into_iter().take(50).collect(),
+        poll_interval_secs: req.poll_interval_secs.clamp(5, 3600),
+        send_interval: req.send_interval.min(3600),
+        send_interval_max: req
+            .send_interval_max
+            .map(|m| m.clamp(req.send_interval.min(3600), 3600)),
+        include_keywords: req
+            .include_keywords
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .take(50)
+            .collect(),
+        exclude_keywords: req
+            .exclude_keywords
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .take(50)
+            .collect(),
+        replacements: req
+            .replacements
+            .into_iter()
+            .filter(|r| !r.find.trim().is_empty())
+            .take(40)
+            .collect(),
+        strip_links: req.strip_links,
+        append_footer: req.append_footer.chars().take(600).collect(),
+        drop_author: req.drop_author,
+        ai_rewrite: req.ai_rewrite,
+        ai_prompt: req.ai_prompt.chars().take(1200).collect(),
+        no_webpage: req.no_webpage,
+        silent: req.silent,
+        active_start: req
+            .active_start
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        active_end: req
+            .active_end
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        created_at,
+        updated_at: now,
+    };
+    state.storage.upsert_relay_preset(&preset)?;
+    state.tasks.append_audit_log(
+        "-",
+        "保存搬运预设",
+        "成功",
+        &preset.name,
+        &principal.username,
+    );
+    Ok(Json(preset))
+}
+
+/// 删除指定的频道搬运方案预设。
+pub async fn delete_relay_preset(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        let allowed_ids: HashSet<String> = state
+            .storage
+            .list_accounts()?
+            .into_iter()
+            .filter(|a| principal.allows_account(a))
+            .map(|a| a.id)
+            .collect();
+        if let Some(prev) = state
+            .storage
+            .list_relay_presets()?
+            .into_iter()
+            .find(|p| p.id == id)
+        {
+            if !relay_preset_allowed_for_principal(&prev, &principal, &allowed_ids) {
+                return Err(AppError::forbidden("无权删除其他分组的频道搬运预设方案"));
+            }
+        }
+    }
+    let ok = state.storage.delete_relay_preset(&id)?;
+    if !ok {
+        return Err(AppError::not_found("搬运预设方案不存在"));
+    }
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
 
 // ---------- 1. 7x24 Channel / Group Auto-Relay ----------
 

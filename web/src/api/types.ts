@@ -660,6 +660,30 @@ export interface TextReplacementRule {
   replace: string
 }
 
+export interface RelayPreset {
+  id: string
+  name: string
+  sources: BroadcastTarget[]
+  targets: BroadcastTarget[]
+  poll_interval_secs: number
+  send_interval: number
+  send_interval_max?: number | null
+  include_keywords: string[]
+  exclude_keywords: string[]
+  replacements: TextReplacementRule[]
+  strip_links: boolean
+  append_footer: string
+  drop_author: boolean
+  ai_rewrite: boolean
+  ai_prompt: string
+  no_webpage: boolean
+  silent: boolean
+  active_start?: string | null
+  active_end?: string | null
+  created_at: string
+  updated_at: string
+}
+
 export interface WebhookDeliveryRecord {
   id: string
   time: string

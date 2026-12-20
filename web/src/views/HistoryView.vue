@@ -266,6 +266,21 @@ async function saveDialogCrmNote() {
   }
 }
 
+async function clearDialogCrmNote() {
+  if (!selectedAccountId.value || !activeDialog.value || crmSaving.value) return
+  crmSaving.value = true
+  try {
+    await api.deleteInboxNote(selectedAccountId.value, activeDialog.value.dialog_id)
+    delete dialogNotesMap.value[`${selectedAccountId.value}:${activeDialog.value.dialog_id}`]
+    crmNoteDraft.value = ''
+    toast('已清空该会话的协同备注与认领记录', 'info')
+  } catch (e: any) {
+    toast(e.message || '清空备注失败', 'error')
+  } finally {
+    crmSaving.value = false
+  }
+}
+
 async function quickSaveCustomerToPool(status: LeadCrmStatus) {
   if (!activeDialog.value || !isPrivateCustomerDialog.value) return
   try {
@@ -1235,6 +1250,15 @@ onBeforeUnmount(() => {
             />
             <button class="btn btn-primary btn-xs shrink-0" :disabled="crmSaving" @click="saveDialogCrmNote">
               存备注
+            </button>
+            <button
+              v-if="activeDialogNote"
+              class="btn btn-ghost btn-xs shrink-0 text-rose-600"
+              :disabled="crmSaving"
+              title="删除该会话的协同备注与跟进认领记录"
+              @click="clearDialogCrmNote"
+            >
+              清空备注
             </button>
           </div>
           <div v-if="isPrivateCustomerDialog" class="flex flex-wrap items-center gap-1.5">

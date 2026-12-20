@@ -768,6 +768,64 @@ pub struct TargetPreset {
     pub updated_at: String,
 }
 
+/// 频道搬运单条文本替换规则（按顺序执行，空 `find` 自动忽略）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextReplacementRule {
+    pub find: String,
+    #[serde(default)]
+    pub replace: String,
+}
+
+/// 可复用 7×24 频道/群组搬运方案预设（持久化于双引擎 `app_meta`，支持备份恢复与跨库迁移）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayPreset {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub sources: Vec<BroadcastTarget>,
+    #[serde(default)]
+    pub targets: Vec<BroadcastTarget>,
+    #[serde(default = "default_relay_poll_15")]
+    pub poll_interval_secs: u64,
+    #[serde(default = "default_relay_iv_3")]
+    pub send_interval: u64,
+    #[serde(default)]
+    pub send_interval_max: Option<u64>,
+    #[serde(default)]
+    pub include_keywords: Vec<String>,
+    #[serde(default)]
+    pub exclude_keywords: Vec<String>,
+    #[serde(default)]
+    pub replacements: Vec<TextReplacementRule>,
+    #[serde(default)]
+    pub strip_links: bool,
+    #[serde(default)]
+    pub append_footer: String,
+    #[serde(default = "default_true")]
+    pub drop_author: bool,
+    #[serde(default)]
+    pub ai_rewrite: bool,
+    #[serde(default)]
+    pub ai_prompt: String,
+    #[serde(default)]
+    pub no_webpage: bool,
+    #[serde(default)]
+    pub silent: bool,
+    #[serde(default)]
+    pub active_start: Option<String>,
+    #[serde(default)]
+    pub active_end: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn default_relay_poll_15() -> u64 {
+    15
+}
+fn default_relay_iv_3() -> u64 {
+    3
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduledJob {
     pub id: String,

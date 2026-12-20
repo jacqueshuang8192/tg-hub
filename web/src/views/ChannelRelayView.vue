@@ -5,14 +5,17 @@
  * 监听源频道/源群新帖（高水位持久化不重复搬运历史旧帖），支持关键词白名单、广告屏蔽词、
  * 顺序文本替换（如替换 @handle）、自动剥离外链水印、无痕复制转发、追加自有尾部文案以及 AI 自动洗稿。
  */
-import { computed, ref } from 'vue'
-import { FlaskConical, FolderOpen, Play, Repeat, Sparkles, Square, Trash2 } from 'lucide-vue-next'
+import { computed, onMounted, ref } from 'vue'
+import { Bookmark, FlaskConical, FolderOpen, Pencil, Play, Repeat, Save, Sparkles, Square, Trash2 } from 'lucide-vue-next'
 import {
   api,
   statusBadgeClass,
   type BroadcastTarget,
+  type RelayPreset,
+  type TaskRecord,
   type TextReplacementRule,
 } from '../api/client'
+import AppSelect from '../components/AppSelect.vue'
 import TargetPickerModal from '../components/TargetPickerModal.vue'
 import { askConfirm, store, toast } from '../stores/app'
 
@@ -40,6 +43,135 @@ const appendFooter = ref('')
 const aiRewrite = ref(false)
 const aiPrompt = ref('')
 const launching = ref(false)
+
+// 可复用搬运方案预设
+const presets = ref<RelayPreset[]>([])
+const selectedPresetId = ref('')
+const presetNameDraft = ref('')
+const savingPreset = ref(false)
+
+async function loadRelayPresets(silent = true) {
+  try {
+    presets.value = await api.listRelayPresets()
+  } catch (e: any) {
+    if (!silent) toast(e.message || '加载搬运预设失败', 'error')
+  }
+}
+
+onMounted(() => {
+  loadRelayPresets(true)
+})
+
+function applyRelayConfigObject(cfg: Partial<RelayPreset>, nameHint?: string) {
+  if (nameHint) taskName.value = nameHint
+  sources.value = Array.isArray(cfg.sources) ? [...cfg.sources] : []
+  targets.value = Array.isArray(cfg.targets) ? [...cfg.targets] : []
+  pollIntervalSecs.value = Number(cfg.poll_interval_secs || 15)
+  sendInterval.value = Number(cfg.send_interval ?? 3)
+  sendIntervalMax.value = cfg.send_interval_max != null ? Number(cfg.send_interval_max) : ''
+  includeKeywordsText.value = Array.isArray(cfg.include_keywords) ? cfg.include_keywords.join('\n') : ''
+  excludeKeywordsText.value = Array.isArray(cfg.exclude_keywords) ? cfg.exclude_keywords.join('\n') : ''
+  replacementsText.value = Array.isArray(cfg.replacements)
+    ? cfg.replacements.map((r) => `${r.find} => ${r.replace}`).join('\n')
+    : ''
+  stripLinks.value = Boolean(cfg.strip_links)
+  appendFooter.value = cfg.append_footer || ''
+  dropAuthor.value = cfg.drop_author !== false
+  aiRewrite.value = Boolean(cfg.ai_rewrite)
+  aiPrompt.value = cfg.ai_prompt || ''
+  noWebpage.value = Boolean(cfg.no_webpage)
+  silent.value = Boolean(cfg.silent)
+  activeStart.value = cfg.active_start || ''
+  activeEnd.value = cfg.active_end || ''
+}
+
+function onSelectPreset(id: string) {
+  selectedPresetId.value = id
+  const found = presets.value.find((p) => p.id === id)
+  if (!found) {
+    presetNameDraft.value = ''
+    return
+  }
+  presetNameDraft.value = found.name
+  applyRelayConfigObject(found, found.name)
+  toast(`已载入搬运预设「${found.name}」`, 'info')
+}
+
+function loadFromRelayTask(t: TaskRecord) {
+  const cfg = (t.config || {}) as Partial<RelayPreset>
+  selectedPresetId.value = ''
+  presetNameDraft.value = t.name
+  applyRelayConfigObject(cfg, t.name)
+  toast(`已将任务「${t.name}」的全部搬运规则载入编辑器`, 'info')
+  window.scrollTo({ top: 0, behavior: 'smooth' })
+}
+
+async function saveCurrentAsPreset() {
+  const name = presetNameDraft.value.trim() || taskName.value.trim()
+  if (!name) return toast('请先填写预设名称（或任务名称）', 'error')
+  savingPreset.value = true
+  try {
+    const saved = await api.saveRelayPreset({
+      id: selectedPresetId.value || undefined,
+      name,
+      sources: sources.value,
+      targets: targets.value,
+      poll_interval_secs: Math.max(5, Number(pollIntervalSecs.value) || 15),
+      send_interval: Math.max(0, Number(sendInterval.value) || 3),
+      send_interval_max:
+        sendIntervalMax.value !== '' && Number(sendIntervalMax.value) > 0
+          ? Number(sendIntervalMax.value)
+          : null,
+      include_keywords: includeKeywordsText.value
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      exclude_keywords: excludeKeywordsText.value
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      replacements: parseReplacements(),
+      strip_links: stripLinks.value,
+      append_footer: appendFooter.value.trim(),
+      drop_author: dropAuthor.value,
+      ai_rewrite: aiRewrite.value,
+      ai_prompt: aiPrompt.value.trim(),
+      no_webpage: noWebpage.value,
+      silent: silent.value,
+      active_start: activeStart.value.trim() || null,
+      active_end: activeEnd.value.trim() || null,
+    })
+    await loadRelayPresets(true)
+    selectedPresetId.value = saved.id
+    presetNameDraft.value = saved.name
+    toast(`搬运预设「${saved.name}」已保存`, 'success')
+  } catch (e: any) {
+    toast(e.message || '保存搬运预设失败', 'error')
+  } finally {
+    savingPreset.value = false
+  }
+}
+
+async function removeSelectedPreset() {
+  const found = presets.value.find((p) => p.id === selectedPresetId.value)
+  if (!found) return
+  const ok = await askConfirm({
+    title: '删除搬运预设方案',
+    message: `确定删除搬运预设「${found.name}」？不影响正在运行的搬运任务。`,
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    await api.deleteRelayPreset(found.id)
+    selectedPresetId.value = ''
+    presetNameDraft.value = ''
+    await loadRelayPresets(true)
+    toast(`已删除搬运预设「${found.name}」`, 'info')
+  } catch (e: any) {
+    toast(e.message || '删除搬运预设失败', 'error')
+  }
+}
 
 // 在线洗稿与过滤规则试跑预览状态
 const showPreviewBox = ref(false)
@@ -206,6 +338,54 @@ async function del(id: string) {
           <button class="btn btn-primary" :disabled="launching" @click="startRelay">
             <Play class="h-3.5 w-3.5" />
             {{ launching ? '启动中…' : '启动实时搬运' }}
+          </button>
+        </div>
+      </div>
+
+      <!-- 可复用搬运方案预设栏 -->
+      <div class="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3.5 py-2.5 text-xs">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="inline-flex items-center gap-1 font-medium text-[var(--ink-secondary)]">
+            <Bookmark class="h-3.5 w-3.5 text-[var(--accent)]" />
+            搬运方案预设
+          </span>
+          <AppSelect
+            :model-value="selectedPresetId"
+            :options="[
+              { value: '', label: presets.length > 0 ? `选择已存预设 (${presets.length})…` : '暂无已存搬运预设' },
+              ...presets.map((p) => ({ value: p.id, label: p.name })),
+            ]"
+            size="xs"
+            surface="card"
+            fit
+            :menu-min-width="200"
+            @update:model-value="onSelectPreset($event)"
+          />
+          <button
+            v-if="selectedPresetId"
+            type="button"
+            class="btn btn-ghost btn-xs text-rose-600"
+            title="删除当前选中的搬运预设"
+            @click="removeSelectedPreset"
+          >
+            <Trash2 class="h-3 w-3" />
+            删除预设
+          </button>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <input
+            v-model="presetNameDraft"
+            class="input !w-44 !bg-[var(--surface)] !py-1 !text-xs"
+            placeholder="方案名称（如：币圈快讯洗稿）"
+          />
+          <button
+            type="button"
+            class="btn btn-xs"
+            :disabled="savingPreset"
+            @click="saveCurrentAsPreset"
+          >
+            <Save class="h-3 w-3" />
+            {{ savingPreset ? '保存中…' : selectedPresetId ? '更新预设' : '存为预设' }}
           </button>
         </div>
       </div>
@@ -448,6 +628,14 @@ async function del(id: string) {
               </td>
               <td class="text-right">
                 <div class="inline-flex items-center gap-1.5">
+                  <button
+                    class="btn btn-xs"
+                    title="将该任务的源/目标、替换规则与 AI 提示词载入上方编辑器复用或微调"
+                    @click="loadFromRelayTask(t)"
+                  >
+                    <Pencil class="h-3 w-3" />
+                    载入编辑
+                  </button>
                   <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
                   <button
                     v-if="['执行中', '正在停止'].includes(t.status)"

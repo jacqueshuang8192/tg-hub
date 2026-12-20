@@ -38,6 +38,7 @@ import type {
   ProxyPoolItem,
   ProxyTestResult,
   ProxyType,
+  RelayPreset,
   ScheduledJob,
   ScrapedLead,
   ScrapeStats,
@@ -1009,6 +1010,30 @@ export const api = {
         body: form,
       },
     ),
+  listRelayPresets: () => request<RelayPreset[]>('/api/relay/presets'),
+  saveRelayPreset: (payload: {
+    id?: string
+    name: string
+    sources: BroadcastTarget[]
+    targets: BroadcastTarget[]
+    poll_interval_secs?: number
+    send_interval?: number
+    send_interval_max?: number | null
+    include_keywords?: string[]
+    exclude_keywords?: string[]
+    replacements?: TextReplacementRule[]
+    strip_links?: boolean
+    append_footer?: string
+    drop_author?: boolean
+    ai_rewrite?: boolean
+    ai_prompt?: string
+    no_webpage?: boolean
+    silent?: boolean
+    active_start?: string | null
+    active_end?: string | null
+  }) => request<RelayPreset>('/api/relay/presets', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteRelayPreset: (id: string) =>
+    request<{ ok: boolean }>(`/api/relay/presets/${id}`, { method: 'DELETE' }),
   createRelayTask: (payload: {
     name?: string
     sources: BroadcastTarget[]

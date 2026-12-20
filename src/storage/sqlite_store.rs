@@ -50,6 +50,7 @@ pub struct SqliteSnapshot {
     pub proxy_pool: Vec<ProxyPoolEntry>,
     pub knowledge_base: Vec<KnowledgeBaseEntry>,
     pub api_keys: Vec<ApiKeyRecord>,
+    pub relay_presets: Vec<crate::models::RelayPreset>,
 }
 
 impl SqliteStore {
@@ -439,6 +440,7 @@ impl SqliteStore {
             proxy_pool: Vec::new(),
             knowledge_base: Vec::new(),
             api_keys: Vec::new(),
+            relay_presets: Vec::new(),
         };
 
         if db_path.is_file() {
@@ -791,6 +793,21 @@ impl SqliteStore {
                 )?;
                 for row in stmt.query_map([], map_api_key_row)? {
                     snap.api_keys.push(row?);
+                }
+            }
+
+            if table_exists("settings") {
+                if let Ok(Some(raw_presets)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'relay_presets_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(list) = serde_json::from_str::<Vec<crate::models::RelayPreset>>(&raw_presets) {
+                        snap.relay_presets = list;
+                    }
                 }
             }
         }

@@ -896,6 +896,58 @@ fn test_mysql_storage_full_roundtrip() {
         })
         .unwrap();
         sq.upsert_auto_reply_rule(&ar).unwrap();
+        sq.upsert_kb_entry(&crate::models::KnowledgeBaseEntry {
+            id: "sq_mig_kb1".into(),
+            title: "MySQL 迁移知识库".into(),
+            category: "FAQ".into(),
+            keywords: vec!["套餐".into()],
+            content: "月付 99 USDT".into(),
+            always_include: false,
+            enabled: true,
+            priority: 10,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+        sq.upsert_api_key(&crate::models::ApiKeyRecord {
+            id: "sq_mig_ak1".into(),
+            name: "CI Key".into(),
+            key_prefix: "tghub_ci01".into(),
+            key_hash: crate::auth::hash_api_key("tghub_ci01_secret"),
+            role: "operator".into(),
+            allowed_tags: vec!["核心".into()],
+            enabled: true,
+            last_used_at: String::new(),
+            created_at: now.clone(),
+        })
+        .unwrap();
+        sq.upsert_relay_preset(&crate::models::RelayPreset {
+            id: "sq_mig_rp1".into(),
+            name: "快讯搬运预设".into(),
+            sources: vec![],
+            targets: vec![],
+            poll_interval_secs: 15,
+            send_interval: 3,
+            send_interval_max: Some(6),
+            include_keywords: vec!["BTC".into()],
+            exclude_keywords: vec!["广告".into()],
+            replacements: vec![crate::models::TextReplacementRule {
+                find: "@old".into(),
+                replace: "@new".into(),
+            }],
+            strip_links: true,
+            append_footer: "— 官方频道".into(),
+            drop_author: true,
+            ai_rewrite: false,
+            ai_prompt: String::new(),
+            no_webpage: true,
+            silent: false,
+            active_start: None,
+            active_end: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
         sq.dedup_reserve(99001, 5).unwrap();
         sq.dedup_mark_sent(99001).unwrap();
         sq.append_log("+8613999998888", "迁移测试", "成功", "来自SQLite").unwrap();
@@ -904,8 +956,24 @@ fn test_mysql_storage_full_roundtrip() {
     assert_eq!(rep1.accounts, 1);
     assert_eq!(rep1.auto_reply_rules, 1);
     assert_eq!(rep1.panel_users, 1);
+    assert_eq!(rep1.knowledge_base, 1);
+    assert_eq!(rep1.api_keys, 1);
+    assert_eq!(rep1.relay_presets, 1);
     assert_eq!(rep1.dedup_entries, 1);
     assert_eq!(rep1.logs, 1);
+    assert_eq!(st2.list_kb_entries().unwrap().len(), 1);
+    assert_eq!(st2.list_api_keys().unwrap().len(), 1);
+    assert_eq!(st2.list_relay_presets().unwrap().len(), 1);
+    assert_eq!(
+        st2.increment_daily_quota(
+            "mysql_acc_1",
+            "2026-12-20",
+            crate::models::DailyQuotaKind::GroupInvite,
+            1
+        )
+        .unwrap(),
+        1
+    );
     assert!(st2.get_account("sqlite_migrated_acc").unwrap().is_some());
     assert_eq!(
         st2.get_panel_user_by_username("mig_support")
@@ -949,6 +1017,9 @@ fn test_mysql_storage_full_roundtrip() {
         "scheduled_jobs.json",
         "auto_reply_rules.json",
         "panel_users.json",
+        "knowledge_base.json",
+        "api_keys.json",
+        "relay_presets.json",
         "tasks.json",
         "task_items.json",
         "dedup.json",
@@ -979,7 +1050,11 @@ fn test_mysql_storage_full_roundtrip() {
     assert_eq!(xrep.scheduled_jobs, 1);
     assert_eq!(xrep.auto_reply_rules, 1);
     assert_eq!(xrep.panel_users, 1);
+    assert_eq!(xrep.knowledge_base, 1);
+    assert_eq!(xrep.api_keys, 1);
+    assert_eq!(xrep.relay_presets, 1);
     assert!(xrep.dedup_entries >= 2);
+    assert_eq!(sq_fresh.list_relay_presets().unwrap().len(), 1);
     assert_eq!(sq_fresh.get_settings().unwrap().send_interval, 17);
     // 验证从 MySQL 快照跨库恢复的子账号保留完整密码哈希与令牌版本
     let restored_u = sq_fresh
@@ -994,6 +1069,9 @@ fn test_mysql_storage_full_roundtrip() {
     let _ = std::fs::remove_dir_all(&tmp_restore);
 
     // Cleanup assertions
+    assert!(st2.delete_kb_entry("sq_mig_kb1").unwrap());
+    assert!(st2.delete_api_key("sq_mig_ak1").unwrap());
+    assert!(st2.delete_relay_preset("sq_mig_rp1").unwrap());
     assert!(st2.delete_panel_user("sq_mig_u1").unwrap());
     assert!(st2.delete_auto_reply_rule("mysql_ar_1").unwrap());
     assert!(st2.delete_template("tpl_1").unwrap());
@@ -5449,4 +5527,115 @@ fn test_round24_schedule_preset_scoped_rbac() {
         &admin,
         &HashSet::new(),
     ));
+}
+
+#[test]
+fn test_round25_relay_presets_and_backup_roundtrip() {
+    use crate::auth::role_allows_route;
+    use crate::config::AppConfig;
+    use crate::models::{BroadcastTarget, RelayPreset, TextReplacementRule};
+    use crate::storage::{Storage, now_str};
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r25_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("tg_panel.sqlite3"),
+        tmp.join("detection_sent.sqlite3"),
+        tmp.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let now = now_str();
+
+    // 1. RelayPreset CRUD（创建、更新、列表排序与删除）
+    let preset = RelayPreset {
+        id: "rp-1".into(),
+        name: "币圈行情搬运".into(),
+        sources: vec![BroadcastTarget {
+            account_id: "acc1".into(),
+            account_label: "+10001".into(),
+            group_id: -1001001,
+            group_title: "源行情频道".into(),
+            group_type: "频道".into(),
+            access_hash: Some(111),
+            peer_kind: "channel".into(),
+            topic_id: None,
+        }],
+        targets: vec![BroadcastTarget {
+            account_id: "acc2".into(),
+            account_label: "+10002".into(),
+            group_id: -1002002,
+            group_title: "自有分发频道".into(),
+            group_type: "频道".into(),
+            access_hash: Some(222),
+            peer_kind: "channel".into(),
+            topic_id: None,
+        }],
+        poll_interval_secs: 20,
+        send_interval: 3,
+        send_interval_max: Some(8),
+        include_keywords: vec!["BTC".into(), "ETH".into()],
+        exclude_keywords: vec!["广告".into()],
+        replacements: vec![TextReplacementRule {
+            find: "@source".into(),
+            replace: "@mybrand".into(),
+        }],
+        strip_links: true,
+        append_footer: "— 关注 @mybrand".into(),
+        drop_author: true,
+        ai_rewrite: true,
+        ai_prompt: "提炼为三行中文快讯".into(),
+        no_webpage: true,
+        silent: false,
+        active_start: Some("08:00".into()),
+        active_end: Some("23:30".into()),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_relay_preset(&preset).unwrap();
+    let list = st.list_relay_presets().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].name, "币圈行情搬运");
+    assert_eq!(list[0].replacements[0].replace, "@mybrand");
+
+    // 2. SQLite 备份 ZIP → 跨库恢复完整保留 relay_presets
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let zip_bytes = st.build_backup_zip_for_config(&cfg).unwrap();
+    let tmp2 = std::env::temp_dir().join(format!("tg_panel_r25_res_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp2).unwrap();
+    let st_restored = Storage::open(
+        tmp2.join("tg_panel.sqlite3"),
+        tmp2.join("detection_sent.sqlite3"),
+        tmp2.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let rep = st_restored.restore_from_backup_zip(&zip_bytes).unwrap();
+    assert_eq!(rep.relay_presets, 1);
+    let restored_list = st_restored.list_relay_presets().unwrap();
+    assert_eq!(restored_list.len(), 1);
+    assert_eq!(restored_list[0].ai_prompt, "提炼为三行中文快讯");
+    assert!(st_restored.delete_relay_preset("rp-1").unwrap());
+    assert!(st_restored.list_relay_presets().unwrap().is_empty());
+
+    // 3. RBAC 路由校验：admin/operator 可管理搬运预设，support 禁止访问
+    assert!(role_allows_route("admin", "GET", "/api/relay/presets"));
+    assert!(role_allows_route("operator", "POST", "/api/relay/presets"));
+    assert!(role_allows_route("operator", "DELETE", "/api/relay/presets/rp-1"));
+    assert!(!role_allows_route("support", "GET", "/api/relay/presets"));
+    assert!(!role_allows_route("support", "POST", "/api/relay/presets"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&tmp2);
 }

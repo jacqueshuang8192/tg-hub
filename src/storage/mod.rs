@@ -67,6 +67,8 @@ pub struct SqliteMigrationReport {
     pub knowledge_base: usize,
     #[serde(default)]
     pub api_keys: usize,
+    #[serde(default)]
+    pub relay_presets: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -93,6 +95,8 @@ pub struct BackupRestoreReport {
     pub knowledge_base: usize,
     #[serde(default)]
     pub api_keys: usize,
+    #[serde(default)]
+    pub relay_presets: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -463,6 +467,12 @@ impl Storage {
                 let proxy_pool = mysql.list_proxy_pool().unwrap_or_default();
                 let knowledge_base = mysql.list_kb_entries().unwrap_or_default();
                 let api_keys = mysql.list_api_keys().unwrap_or_default();
+                let relay_presets: Vec<crate::models::RelayPreset> = mysql
+                    .get_meta_value("relay_presets_json")
+                    .ok()
+                    .flatten()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
 
                 let meta = serde_json::json!({
                     "engine": "mysql",
@@ -484,6 +494,7 @@ impl Storage {
                         "proxy_pool": proxy_pool.len(),
                         "knowledge_base": knowledge_base.len(),
                         "api_keys": api_keys.len(),
+                        "relay_presets": relay_presets.len(),
                         "logs": logs.len(),
                     }
                 });
@@ -530,6 +541,7 @@ impl Storage {
                     let api_key_records: Vec<ApiKeyBackupRecord> =
                         api_keys.iter().map(ApiKeyBackupRecord::from).collect();
                     write_json(&mut zw, opts, "api_keys.json", &api_key_records)?;
+                    write_json(&mut zw, opts, "relay_presets.json", &relay_presets)?;
 
                     let mut logs_jsonl = String::new();
                     for l in logs.iter().rev() {
@@ -1178,6 +1190,15 @@ impl Storage {
                     }
                 }
             }
+            if let Some(bytes) = read_entry(&mut archive, "relay_presets.json")? {
+                if let Ok(list) = serde_json::from_slice::<Vec<crate::models::RelayPreset>>(&bytes) {
+                    for preset in &list {
+                        if self.upsert_relay_preset(preset).is_ok() {
+                            report.relay_presets += 1;
+                        }
+                    }
+                }
+            }
             return Ok(report);
         }
 
@@ -1278,7 +1299,53 @@ impl Storage {
                 report.api_keys += 1;
             }
         }
+        for preset in &snap.relay_presets {
+            if self.upsert_relay_preset(preset).is_ok() {
+                report.relay_presets += 1;
+            }
+        }
         Ok(report)
+    }
+
+    // ---------- Channel Relay Presets (stored in app_meta across SQLite & MySQL) ----------
+
+    pub fn list_relay_presets(&self) -> AppResult<Vec<crate::models::RelayPreset>> {
+        let Some(raw) = self.get_meta_value("relay_presets_json")? else {
+            return Ok(Vec::new());
+        };
+        let mut list: Vec<crate::models::RelayPreset> =
+            serde_json::from_str(&raw).unwrap_or_default();
+        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.name.cmp(&b.name)));
+        Ok(list)
+    }
+
+    pub fn upsert_relay_preset(&self, preset: &crate::models::RelayPreset) -> AppResult<()> {
+        let mut list = self.list_relay_presets()?;
+        if let Some(pos) = list.iter().position(|x| x.id == preset.id) {
+            list[pos] = preset.clone();
+        } else {
+            list.push(preset.clone());
+        }
+        if list.len() > 100 {
+            list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            list.truncate(100);
+        }
+        let raw = serde_json::to_string(&list)
+            .map_err(|e| AppError::internal(format!("序列化搬运预设失败: {e}")))?;
+        self.set_meta_value("relay_presets_json", &raw)
+    }
+
+    pub fn delete_relay_preset(&self, id: &str) -> AppResult<bool> {
+        let mut list = self.list_relay_presets()?;
+        let before = list.len();
+        list.retain(|x| x.id != id);
+        if list.len() == before {
+            return Ok(false);
+        }
+        let raw = serde_json::to_string(&list)
+            .map_err(|e| AppError::internal(format!("序列化搬运预设失败: {e}")))?;
+        self.set_meta_value("relay_presets_json", &raw)?;
+        Ok(true)
     }
 
     // ---------- Panel Sub-Users (RBAC) ----------
