@@ -341,6 +341,27 @@ struct AutoReplySession {
     retired_reason: Option<String>,
 }
 
+/// 裁剪 7×24 自动回复内存冷却缓存：先清理超过 24 小时的过期项；若高流量下 24 小时内条目仍超上限，
+/// 则按最老时间戳淘汰至 75% 容量（持久化表 `auto_reply_cooldowns` 仍保存全量权威冷却记录），避免每轮 O(N) 空转扫描。
+pub(crate) fn prune_cooldown_cache(
+    cooldowns: &mut HashMap<(String, i64, String), i64>,
+    now_ts: i64,
+    max_entries: usize,
+) {
+    let cutoff = now_ts - 24 * 3600;
+    cooldowns.retain(|_, ts| *ts >= cutoff);
+    if cooldowns.len() > max_entries {
+        let target = (max_entries * 3 / 4).max(1);
+        let mut entries: Vec<((String, i64, String), i64)> =
+            cooldowns.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        entries.sort_by_key(|(_, ts)| *ts);
+        let drop_n = entries.len().saturating_sub(target);
+        for (k, _) in entries.into_iter().take(drop_n) {
+            cooldowns.remove(&k);
+        }
+    }
+}
+
 /// 建立单个自动回复监听会话并初始化各私聊与附加答疑群的高水位消息 ID（避免误回复接入前的历史旧消息）。
 async fn open_auto_reply_session(
     mgr: &TaskManager,
@@ -563,8 +584,7 @@ pub(super) async fn run_auto_reply(
             .collect();
 
         if cooldowns.len() > 20_000 {
-            let cutoff = Utc::now().timestamp() - 24 * 3600;
-            cooldowns.retain(|_, ts| *ts >= cutoff);
+            prune_cooldown_cache(&mut cooldowns, Utc::now().timestamp(), 20_000);
         }
 
         let mut active_sessions = 0usize;
@@ -830,7 +850,7 @@ pub(super) async fn run_auto_reply(
 
                 // 持久化冷却期去重：优先查内存缓存，缺失时回查数据库表，容器重启后也不重复骚扰同一客户
                 let cd_key = (sess.account_id.clone(), uid, rule.id.clone());
-                let cd_secs = rule.cooldown_minutes.saturating_mul(60) as i64;
+                let cd_secs = rule.cooldown_minutes.min(525_600).saturating_mul(60) as i64;
                 if cd_secs > 0 {
                     let now_ts = Utc::now().timestamp();
                     let last_ts = match cooldowns.get(&cd_key).copied() {
@@ -1018,6 +1038,9 @@ pub(super) async fn run_auto_reply(
                                 match wres {
                                     Ok(new_media) => {
                                         if let Some(m) = new_media {
+                                            if sess.photo_cache.len() >= 128 {
+                                                sess.photo_cache.clear();
+                                            }
                                             sess.photo_cache.insert(img_raw.to_string(), m);
                                         }
                                         Ok(())
@@ -1094,6 +1117,9 @@ pub(super) async fn run_auto_reply(
                                 match wres {
                                     Ok(new_media) => {
                                         if let Some(m) = new_media {
+                                            if sess.photo_cache.len() >= 128 {
+                                                sess.photo_cache.clear();
+                                            }
                                             sess.photo_cache.insert(doc_raw.to_string(), m);
                                         }
                                         Ok(())
@@ -1519,7 +1545,7 @@ pub(super) async fn run_auto_reply(
 
                         // 群聊独立持久化冷却键：使用负向 group_id，与正向私聊 uid 彻底隔离
                         let cd_key = (sess.account_id.clone(), gt.group_id, rule.id.clone());
-                        let cd_secs = rule.cooldown_minutes.saturating_mul(60) as i64;
+                        let cd_secs = rule.cooldown_minutes.min(525_600).saturating_mul(60) as i64;
                         if cd_secs > 0 {
                             let now_ts = Utc::now().timestamp();
                             let last_ts = match cooldowns.get(&cd_key).copied() {
@@ -1706,6 +1732,9 @@ pub(super) async fn run_auto_reply(
                                         match wres {
                                             Ok(new_media) => {
                                                 if let Some(m) = new_media {
+                                                    if sess.photo_cache.len() >= 128 {
+                                                        sess.photo_cache.clear();
+                                                    }
                                                     sess.photo_cache.insert(img_raw.to_string(), m);
                                                 }
                                                 Ok(())
@@ -1782,6 +1811,9 @@ pub(super) async fn run_auto_reply(
                                         match wres {
                                             Ok(new_media) => {
                                                 if let Some(m) = new_media {
+                                                    if sess.photo_cache.len() >= 128 {
+                                                        sess.photo_cache.clear();
+                                                    }
                                                     sess.photo_cache.insert(doc_raw.to_string(), m);
                                                 }
                                                 Ok(())
@@ -2130,6 +2162,9 @@ pub(super) async fn run_auto_reply(
                 }
             }
         }
+
+        // 释放已退役异常会话的内存（last_seen / photo_cache），避免 7×24 多次热备切换后常驻内存缓慢增长
+        sessions.retain(|s| s.retired_reason.is_none() && s.lease.is_some());
 
         if cancel.is_cancelled() {
             break;

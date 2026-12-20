@@ -126,6 +126,36 @@ pub fn compute_backfill_watermark(newest_ids: &[i32], backfill_count: usize) -> 
     newest_ids.get(bf).copied().unwrap_or(0)
 }
 
+/// 为新拉起的热备账号解析源/目标频道的 `PeerRef`：
+/// - 优先从热备账号自身对话列表匹配真实 `PeerRef`；
+/// - 严禁复用已失效旧账号的频道 `access_hash`（MTProto 中 `access_hash` 按账号隔离，跨号复用必定触发 `CHANNEL_INVALID`），
+///   仅对不依赖 `access_hash` 的传统普通群（`peer_kind == "chat"`）允许按群 ID 回退。
+pub(crate) fn resolve_standby_peer<T>(
+    dialog_map: &HashMap<i64, (T, PeerRef)>,
+    target: &BroadcastTarget,
+) -> Option<PeerRef> {
+    if let Some((_, p)) = dialog_map.get(&target.group_id) {
+        return Some(*p);
+    }
+    if target.peer_kind == "chat" {
+        return peer_ref_from_parts(target.group_id, None);
+    }
+    None
+}
+
+/// 生成频道搬运任务明细唯一键（包含可选论坛子话题 ID，避免同群不同话题发生明细覆盖冲突）。
+pub(crate) fn format_relay_item_key(
+    source_group_id: i64,
+    primary_mid: i32,
+    target_group_id: i64,
+    topic_id: Option<i32>,
+) -> String {
+    match topic_id {
+        Some(tid) => format!("relay:{source_group_id}:{primary_mid}:{target_group_id}:t{tid}"),
+        None => format!("relay:{source_group_id}:{primary_mid}:{target_group_id}"),
+    }
+}
+
 /// 内容类型前置过滤（在关键词/替换管线之前执行），返回跳过原因 `Some(...)` 或允许继续 `None`。
 pub fn should_skip_relay_content(
     raw_text: &str,
@@ -780,13 +810,34 @@ pub(super) async fn run_channel_relay(
 
                     let mut unit_aborted = false;
                     let mut unit_any_delivered = false;
+                    let mut unit_attempted_any = false;
 
-                    for (t_idx, (tgt, tgt_peer)) in resolved_targets.iter_mut().enumerate() {
+                    for t_idx in 0..resolved_targets.len() {
                         if cancel.is_cancelled() {
                             unit_aborted = true;
                             break;
                         }
-                        if t_idx > 0 {
+                        let (tgt_account_id, tgt_group_id, tgt_group_title, tgt_account_label, tgt_topic_id, peer_val) = {
+                            let (t, p) = &resolved_targets[t_idx];
+                            (
+                                t.account_id.clone(),
+                                t.group_id,
+                                t.group_title.clone(),
+                                t.account_label.clone(),
+                                t.topic_id,
+                                *p,
+                            )
+                        };
+
+                        let same_account = tgt_account_id == reader_id;
+                        let send_client_owned = if same_account {
+                            reader_lease.client().clone()
+                        } else if let Some(l) = target_leases.get(&tgt_account_id) {
+                            l.client().clone()
+                        } else {
+                            continue;
+                        };
+                        if unit_attempted_any {
                             let iv = pick_interval(cfg.send_interval, cfg.send_interval_max);
                             if iv > 0
                                 && !sleep_with_countdown(iv, cancel, |rem| {
@@ -800,20 +851,16 @@ pub(super) async fn run_channel_relay(
                             }
                             task.countdown.clear();
                         }
-
-                        let same_account = tgt.account_id == reader_id;
-                        let send_client_owned = if same_account {
-                            reader_lease.client().clone()
-                        } else if let Some(l) = target_leases.get(&tgt.account_id) {
-                            l.client().clone()
-                        } else {
-                            continue;
-                        };
+                        unit_attempted_any = true;
                         let send_client = &send_client_owned;
-                        let tkey = format!("relay:{}", tgt.group_id);
-                        let item_key =
-                            format!("relay:{}:{}:{}", src.group_id, primary_mid, tgt.group_id);
-                        let tgt_label = format!("{} → {}", src.group_title, tgt.group_title);
+                        let tkey = format!("relay:{tgt_group_id}");
+                        let item_key = format_relay_item_key(
+                            src.group_id,
+                            primary_mid,
+                            tgt_group_id,
+                            tgt_topic_id,
+                        );
+                        let tgt_label = format!("{} → {}", src.group_title, tgt_group_title);
 
                         // 跨号纯不可下载媒体且无正文：明确记为跳过，不再静默误报成功
                         if !same_account
@@ -828,7 +875,7 @@ pub(super) async fn run_channel_relay(
                                 &task.id,
                                 &item_key,
                                 seq,
-                                &tgt.account_label,
+                                &tgt_account_label,
                                 &tgt_label,
                                 "跳过",
                                 "跨号搬运跳过不可下载媒体（超 25MB 或投票/贴纸等特殊类型）",
@@ -839,14 +886,13 @@ pub(super) async fn run_channel_relay(
                         let mut sent_ok = true;
                         let mut fail_note: Option<String> = None;
                         let mut stopped = false;
-                        let peer_val = *tgt_peer;
-                        let topic_val = tgt.topic_id;
+                        let topic_val = tgt_topic_id;
 
                         if !text_modified && same_account {
                             // 同号无改写：批量原生转发（完整保留单帖或相册组，并遵守无痕去来源与静默发送）
                             let res = request_with_wait(
                                 &mgr.limiter,
-                                &tgt.account_id,
+                                &tgt_account_id,
                                 &tkey,
                                 cancel,
                                 |label, rem| {
@@ -896,7 +942,7 @@ pub(super) async fn run_channel_relay(
                                 };
                                 let res = request_with_wait(
                                     &mgr.limiter,
-                                    &tgt.account_id,
+                                    &tgt_account_id,
                                     &tkey,
                                     cancel,
                                     |label, rem| {
@@ -953,11 +999,11 @@ pub(super) async fn run_channel_relay(
                                     ""
                                 };
                                 let cached = cross_upload_cache
-                                    .get(&(tgt.account_id.clone(), m_idx))
+                                    .get(&(tgt_account_id.clone(), m_idx))
                                     .cloned();
                                 let res = request_with_wait(
                                     &mgr.limiter,
-                                    &tgt.account_id,
+                                    &tgt_account_id,
                                     &tkey,
                                     cancel,
                                     |label, rem| {
@@ -1010,7 +1056,7 @@ pub(super) async fn run_channel_relay(
                                     Ok(maybe_m) => {
                                         if let Some(m) = maybe_m {
                                             cross_upload_cache
-                                                .insert((tgt.account_id.clone(), m_idx), m);
+                                                .insert((tgt_account_id.clone(), m_idx), m);
                                         }
                                     }
                                     Err(WaitOutcome::Stopped) => {
@@ -1028,7 +1074,7 @@ pub(super) async fn run_channel_relay(
                             // 纯文本发送
                             let res = request_with_wait(
                                 &mgr.limiter,
-                                &tgt.account_id,
+                                &tgt_account_id,
                                 &tkey,
                                 cancel,
                                 |label, rem| {
@@ -1088,14 +1134,14 @@ pub(super) async fn run_channel_relay(
                                 &task.id,
                                 &item_key,
                                 seq,
-                                &tgt.account_label,
+                                &tgt_account_label,
                                 &tgt_label,
                                 "成功",
                                 &note,
                             );
                             mgr.append_log(
                                 accounts
-                                    .get(&tgt.account_id)
+                                    .get(&tgt_account_id)
                                     .map(|a| a.phone.as_str())
                                     .unwrap_or("-"),
                                 "频道实时搬运",
@@ -1109,23 +1155,23 @@ pub(super) async fn run_channel_relay(
                                 &task.id,
                                 &item_key,
                                 seq,
-                                &tgt.account_label,
+                                &tgt_account_label,
                                 &tgt_label,
                                 "失败",
                                 &err_note,
                             );
                             mgr.append_log(
                                 accounts
-                                    .get(&tgt.account_id)
+                                    .get(&tgt_account_id)
                                     .map(|a| a.phone.as_str())
                                     .unwrap_or("-"),
                                 "频道实时搬运",
                                 "失败",
                                 &format!("{tgt_label} · {err_note}"),
                             );
-                            // 发布账号触发掉线/封号/受限时立即驱逐失效租约；若配置了热备标签池则级联顺延挑选健康号顶替
+                            // 发布账号触发掉线/封号/受限时立即驱逐失效租约；若配置了热备标签池则级联顺延挑选健康号接管该发布号名下全部目标
                             if let Some(issue) = crate::tasks::classify_runtime_issue_from_note(&err_note) {
-                                mgr.record_account_runtime_issue_from_note(&tgt.account_id, &err_note);
+                                mgr.record_account_runtime_issue_from_note(&tgt_account_id, &err_note);
                                 if !same_account {
                                     if matches!(
                                         issue,
@@ -1133,7 +1179,7 @@ pub(super) async fn run_channel_relay(
                                             | crate::tasks::AccountRuntimeIssue::Frozen
                                     ) || !cfg.standby_tag.trim().is_empty()
                                     {
-                                        if let Some(old_lease) = target_leases.remove(&tgt.account_id) {
+                                        if let Some(old_lease) = target_leases.remove(&tgt_account_id) {
                                             old_lease.invalidate().await;
                                         }
                                     }
@@ -1163,27 +1209,33 @@ pub(super) async fn run_channel_relay(
                                             let dm = load_dialog_map(new_lease.client(), cancel)
                                                 .await
                                                 .unwrap_or_default();
-                                            let new_peer = dm
-                                                .get(&tgt.group_id)
-                                                .map(|(_, p)| *p)
-                                                .or_else(|| {
-                                                    peer_ref_from_parts(tgt.group_id, tgt.access_hash)
-                                                });
-                                            let Some(np) = new_peer else {
+                                            // 严禁复用旧号的频道 access_hash，仅接受热备号自身可访问的目标
+                                            let Some(_) =
+                                                resolve_standby_peer(&dm, &resolved_targets[t_idx].0)
+                                            else {
                                                 continue;
                                             };
-                                            let old_lbl = tgt.account_label.clone();
                                             let new_lbl = standby_acc.display_label();
                                             let new_phone = standby_acc.phone.clone();
-                                            tgt.account_id = standby_acc.id.clone();
-                                            tgt.account_label = new_lbl.clone();
-                                            *tgt_peer = np;
-                                            target_leases.insert(standby_acc.id.clone(), new_lease);
-                                            accounts.insert(standby_acc.id.clone(), standby_acc);
+                                            let standby_id = standby_acc.id.clone();
+                                            // 同步迁移该异常发布号名下的所有目标频道至新热备号，避免其余目标变成无租约孤儿
+                                            let mut rebound_cnt = 0usize;
+                                            for (other_tgt, other_peer) in resolved_targets.iter_mut() {
+                                                if other_tgt.account_id == tgt_account_id {
+                                                    if let Some(np) = resolve_standby_peer(&dm, other_tgt) {
+                                                        other_tgt.account_id = standby_id.clone();
+                                                        other_tgt.account_label = new_lbl.clone();
+                                                        other_tgt.access_hash = None;
+                                                        *other_peer = np;
+                                                        rebound_cnt += 1;
+                                                    }
+                                                }
+                                            }
+                                            target_leases.insert(standby_id.clone(), new_lease);
+                                            accounts.insert(standby_id, standby_acc);
                                             let fo_note = format!(
-                                                "发布号 {old_lbl} 异常，热备池「#{}」已自动切换 {new_lbl} 接管目标「{}」",
-                                                cfg.standby_tag.trim(),
-                                                tgt.group_title
+                                                "发布号 {tgt_account_label} 异常，热备池「#{}」已自动切换 {new_lbl} 接管其 {rebound_cnt} 个发布目标（含「{tgt_group_title}」）",
+                                                cfg.standby_tag.trim()
                                             );
                                             mgr.append_log(
                                                 &new_phone,
@@ -1213,8 +1265,22 @@ pub(super) async fn run_channel_relay(
                         }
                     }
 
-                    if !unit_aborted || unit_any_delivered {
+                    if (!unit_aborted && unit_attempted_any) || unit_any_delivered {
                         new_max_id = new_max_id.max(unit_max_id);
+                    }
+                    // 若全部跨号发布目标均已失去有效连接租约且无可用热备，立即中止任务防静默吞帖推进水位
+                    let any_deliverable_target = resolved_targets
+                        .iter()
+                        .any(|(t, _)| t.account_id == reader_id || target_leases.contains_key(&t.account_id));
+                    if !any_deliverable_target {
+                        let stop_note = "所有目标发布账号均已异常失效且无可用热备接管，搬运任务已自动停止以防漏帖";
+                        mgr.notify_alert(
+                            "account_error",
+                            format!("频道搬运全部发布号失效 ({})", task.name),
+                            stop_note.to_string(),
+                        );
+                        mgr.finish_worker(task, "账号异常停止", stop_note);
+                        return;
                     }
                     if reader_fatal_reason.is_some() || cancel.is_cancelled() {
                         break;
@@ -1286,30 +1352,24 @@ pub(super) async fn run_channel_relay(
                                 .unwrap_or_default();
                             let mut next_sources: Vec<(BroadcastTarget, PeerRef)> = Vec::new();
                             for src in &cfg.sources {
-                                let pref = new_dm
-                                    .get(&src.group_id)
-                                    .map(|(_, p)| *p)
-                                    .or_else(|| peer_ref_from_parts(src.group_id, src.access_hash));
-                                if let Some(p) = pref {
+                                if let Some(p) = resolve_standby_peer(&new_dm, src) {
                                     let mut cloned_src = src.clone();
                                     cloned_src.account_id = standby_acc.id.clone();
                                     cloned_src.account_label = standby_acc.display_label();
+                                    cloned_src.access_hash = None;
                                     next_sources.push((cloned_src, p));
                                 }
                             }
                             if next_sources.is_empty() {
                                 continue;
                             }
-                            // 将原本复用原读取号发送的目标同步切换到新读取号
+                            // 将原本复用原读取号发送的目标同步切换到新读取号（严禁复用旧号频道 access_hash）
                             for (tgt, tgt_peer) in resolved_targets.iter_mut() {
                                 if tgt.account_id == old_reader_id {
-                                    if let Some(np) = new_dm
-                                        .get(&tgt.group_id)
-                                        .map(|(_, p)| *p)
-                                        .or_else(|| peer_ref_from_parts(tgt.group_id, tgt.access_hash))
-                                    {
+                                    if let Some(np) = resolve_standby_peer(&new_dm, tgt) {
                                         tgt.account_id = standby_acc.id.clone();
                                         tgt.account_label = standby_acc.display_label();
+                                        tgt.access_hash = None;
                                         *tgt_peer = np;
                                     }
                                 }

@@ -24,14 +24,14 @@ pub use auto_reply_tasks::{
 #[cfg(test)]
 pub(crate) use auto_reply_tasks::{
     apply_rule_crm_and_assign_actions, is_fatal_auto_reply_error, is_permanent_group_loss_note,
-    record_auto_reply_rule_hit,
+    prune_cooldown_cache, record_auto_reply_rule_hit,
 };
 #[cfg(test)]
 pub(crate) use broadcast_tasks::{
     classify_broadcast_stop_status, is_broadcast_round_fully_skipped, is_target_assigned_in_round,
 };
 #[cfg(test)]
-pub(crate) use direct_tasks::parse_direct_list_target;
+pub(crate) use direct_tasks::{BoundedSeenSet, parse_direct_list_target};
 pub use growth_ops_tasks::{
     CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig, SpamAppealTaskConfig,
 };
@@ -41,7 +41,9 @@ pub use relay_tasks::{
     should_skip_relay_content,
 };
 #[cfg(test)]
-pub use relay_tasks::{compute_backfill_watermark, group_relay_units};
+pub(crate) use relay_tasks::{
+    compute_backfill_watermark, format_relay_item_key, group_relay_units, resolve_standby_peer,
+};
 pub use warmup_tasks::{WarmupTaskConfig, prune_warmup_runs_for_accounts};
 #[cfg(test)]
 pub use warmup_tasks::{

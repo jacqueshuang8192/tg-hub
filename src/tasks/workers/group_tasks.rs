@@ -139,7 +139,7 @@ pub(super) async fn run_join_groups(
 
             // 综合任务级上限 + 全局安全日配额护栏 + 新号保护档位计算本号实际日加群上限
             let now_dt = Local::now().naive_local();
-            let eff_join_limit = crate::models::effective_account_daily_limit(
+            let mut eff_join_limit = crate::models::effective_account_daily_limit(
                 cfg_arc.daily_limit_per_account,
                 settings.global_daily_join_limit,
                 acc,
@@ -197,9 +197,10 @@ pub(super) async fn run_join_groups(
                 if cancel.is_cancelled() {
                     break;
                 }
-                // 实时检查单号每日加群上限（跨午夜自动重新核对）
+                // 实时检查单号每日加群上限（跨午夜自动重新核对并重算新号保护档位）
                 if eff_join_limit > 0 {
-                    let cur_day = Local::now().format("%Y-%m-%d").to_string();
+                    let cur_now = Local::now().naive_local();
+                    let cur_day = cur_now.format("%Y-%m-%d").to_string();
                     if cur_day != quota_day {
                         quota_day = cur_day;
                         joins_today = mgr
@@ -208,6 +209,13 @@ pub(super) async fn run_join_groups(
                             .ok()
                             .and_then(|m| m.get(&aid).map(|q| q.group_joins))
                             .unwrap_or(0);
+                        eff_join_limit = crate::models::effective_account_daily_limit(
+                            cfg_arc.daily_limit_per_account,
+                            settings.global_daily_join_limit,
+                            acc,
+                            &settings,
+                            cur_now,
+                        );
                     }
                     if joins_today >= eff_join_limit {
                         let cap_note = format!(
@@ -266,11 +274,19 @@ pub(super) async fn run_join_groups(
                 }
                 if state == "成功" {
                     joined_any_count += 1;
-                    joins_today += 1;
                     let today_ymd = Local::now().format("%Y-%m-%d").to_string();
-                    let _ = mgr
+                    let db_joins = mgr
                         .storage
-                        .increment_daily_quota(&acc.id, &today_ymd, DailyQuotaKind::GroupJoin, 1);
+                        .increment_daily_quota(&acc.id, &today_ymd, DailyQuotaKind::GroupJoin, 1)
+                        .unwrap_or_else(|_| {
+                            if quota_day == today_ymd {
+                                joins_today + 1
+                            } else {
+                                1
+                            }
+                        });
+                    quota_day = today_ymd;
+                    joins_today = db_joins;
                     if cfg_arc.auto_mute_archive && !joined_peers.is_empty() && !cancel.is_cancelled() {
                         let muted = mute_and_archive_peers(
                             &client,

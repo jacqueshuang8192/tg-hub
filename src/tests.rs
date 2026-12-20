@@ -15857,3 +15857,149 @@ fn test_round86_storage_crash_recovery_batch_dedup_backup_sanitization_and_strea
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round87_worker_standby_peer_isolation_topic_keys_bounded_caches_and_standby_filter() {
+    use crate::models::{AccountConnection, AccountRecord, BroadcastTarget};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::workers::{
+        BoundedSeenSet, format_relay_item_key, pick_standby_account, prune_cooldown_cache,
+        resolve_standby_peer,
+    };
+    use grammers_session::types::{PeerAuth, PeerId, PeerRef};
+    use std::collections::{HashMap, HashSet};
+
+    // 1. resolve_standby_peer 严禁跨号复用旧号频道 access_hash，仅接受热备号自身 dialog_map 或普通群回退
+    let standby_channel_peer = PeerRef {
+        id: PeerId::channel(123_456).unwrap(),
+        auth: PeerAuth::from_hash(999_888),
+    };
+    let mut dm: HashMap<i64, (String, PeerRef)> = HashMap::new();
+    dm.insert(-100_000_123_456, ("JoinedChannel".into(), standby_channel_peer));
+
+    let joined_ch = BroadcastTarget {
+        account_id: "old_acc".into(),
+        account_label: "old".into(),
+        group_id: -100_000_123_456,
+        group_title: "JoinedChannel".into(),
+        group_type: "频道".into(),
+        access_hash: Some(111_222), // 旧号 access_hash
+        peer_kind: "channel".into(),
+        topic_id: None,
+    };
+    let resolved_joined = resolve_standby_peer(&dm, &joined_ch).unwrap();
+    assert_eq!(
+        resolved_joined.auth, standby_channel_peer.auth,
+        "must use standby account's own PeerRef/auth, never dead account's access_hash"
+    );
+
+    let unjoined_ch = BroadcastTarget {
+        account_id: "old_acc".into(),
+        account_label: "old".into(),
+        group_id: -100_000_999_999,
+        group_title: "UnjoinedChannel".into(),
+        group_type: "频道".into(),
+        access_hash: Some(777_666),
+        peer_kind: "channel".into(),
+        topic_id: None,
+    };
+    assert!(
+        resolve_standby_peer(&dm, &unjoined_ch).is_none(),
+        "must NOT reuse dead account's channel access_hash for unjoined standby account"
+    );
+
+    let basic_chat = BroadcastTarget {
+        account_id: "old_acc".into(),
+        account_label: "old".into(),
+        group_id: -555_444,
+        group_title: "BasicGroup".into(),
+        group_type: "群组（普通群）".into(),
+        access_hash: None,
+        peer_kind: "chat".into(),
+        topic_id: None,
+    };
+    assert!(
+        resolve_standby_peer(&dm, &basic_chat).is_some(),
+        "basic chat does not require per-account access_hash"
+    );
+
+    // 2. format_relay_item_key 区分论坛超级群不同子话题，杜绝明细覆盖冲突
+    let k_none = format_relay_item_key(-1001, 42, -1002, None);
+    let k_t10 = format_relay_item_key(-1001, 42, -1002, Some(10));
+    let k_t20 = format_relay_item_key(-1001, 42, -1002, Some(20));
+    assert_eq!(k_none, "relay:-1001:42:-1002");
+    assert_eq!(k_t10, "relay:-1001:42:-1002:t10");
+    assert_ne!(k_t10, k_t20);
+
+    // 3. BoundedSeenSet 有界 FIFO 去重（7×24 监控内存有界）
+    let mut seen = BoundedSeenSet::new(3);
+    assert!(seen.insert(1));
+    assert!(!seen.insert(1));
+    assert!(seen.insert(2));
+    assert!(seen.insert(3));
+    assert_eq!(seen.len(), 3);
+    assert!(seen.insert(4)); // evicts 1
+    assert_eq!(seen.len(), 3);
+    assert!(!seen.insert(2));
+    assert!(seen.insert(1)); // 1 was evicted, can re-enter now
+
+    // 4. prune_cooldown_cache 先清 24h 过期项，超容量时淘汰最老至 75%
+    let now_ts = 1_800_000_000i64;
+    let mut cd: HashMap<(String, i64, String), i64> = HashMap::new();
+    cd.insert(("a".into(), 1, "r1".into()), now_ts - 90_000); // expired (>86400s)
+    for i in 0..20i64 {
+        cd.insert(("a".into(), 100 + i, "r1".into()), now_ts - 1000 + i * 10);
+    }
+    prune_cooldown_cache(&mut cd, now_ts, 12);
+    assert!(!cd.contains_key(&("a".into(), 1, "r1".into())));
+    assert_eq!(cd.len(), 9, "75% of max_entries=12 should remain");
+    assert!(
+        cd.contains_key(&("a".into(), 119, "r1".into())),
+        "newest entries must be retained"
+    );
+    assert!(
+        !cd.contains_key(&("a".into(), 100, "r1".into())),
+        "oldest entries must be evicted"
+    );
+
+    // 5. pick_standby_account 跳过「疑似冻结」「登录失效」「双向受限」并兼容 # 标签前缀
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r87_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let ts = now_str();
+    let make_acc = |id: &str, status: &str, restr: &str| AccountRecord {
+        id: id.into(),
+        session_path: format!("/tmp/{id}.session"),
+        json_path: format!("/tmp/{id}.json"),
+        phone: format!("+861380000{id}"),
+        fingerprint: id.into(),
+        name: id.into(),
+        username: String::new(),
+        status: status.into(),
+        about: None,
+        restriction_status: restr.into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec!["standby".into()],
+        is_master: false,
+        created_at: ts.clone(),
+        updated_at: ts.clone(),
+    };
+    st.upsert_account(&make_acc("1", "疑似冻结", "")).unwrap();
+    st.upsert_account(&make_acc("2", "登录失效", "")).unwrap();
+    st.upsert_account(&make_acc("3", "可用", "双向受限")).unwrap();
+    st.upsert_account(&make_acc("4", "可用", "正常")).unwrap();
+    let picked = pick_standby_account(&st, "#STANDBY", &HashSet::new()).unwrap();
+    assert_eq!(picked.id, "4");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

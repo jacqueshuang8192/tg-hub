@@ -3,7 +3,7 @@
 //! 采用生产者（读取号采集成员/监听群消息）与消费者（多发送号轮询池发信）异步解耦架构，
 //! 通过共享 `Arc<Mutex<TaskRecord>>` 节流持久化任务统计，并依托全局防重账本避免重复触达。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,98 @@ use super::broadcast_tasks::classify_broadcast_stop_status;
 
 fn lock_or_recover<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 有界 FIFO 去重集合（供 7×24 发言监控/关键词私发任务去重，防止长跑数周导致内存无限增长）。
+pub(crate) struct BoundedSeenSet {
+    set: HashSet<i64>,
+    order: VecDeque<i64>,
+    cap: usize,
+}
+
+impl BoundedSeenSet {
+    pub(crate) fn new(cap: usize) -> Self {
+        let cap = cap.max(1);
+        Self {
+            set: HashSet::with_capacity(cap.min(4096)),
+            order: VecDeque::with_capacity(cap.min(4096)),
+            cap,
+        }
+    }
+
+    pub(crate) fn insert(&mut self, id: i64) -> bool {
+        if !self.set.insert(id) {
+            return false;
+        }
+        self.order.push_back(id);
+        while self.order.len() > self.cap {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.set.len()
+    }
+}
+
+/// 当发送池中某账号发生永久故障/掉线/受限时，若配置了热备标签池，自动拉起一个健康备用号加入 `sender_pool`。
+#[allow(clippy::too_many_arguments)]
+fn try_recruit_standby_sender(
+    mgr: &TaskManager,
+    standby_tag: &str,
+    used_sender_ids: &mut HashSet<String>,
+    sender_pool: &mut Vec<SenderPoolEntry>,
+    cur_day: &str,
+    dead_sender_label: &str,
+    stage: &str,
+    send_alert: bool,
+) -> bool {
+    if standby_tag.trim().is_empty() {
+        return false;
+    }
+    let Some(standby_acc) =
+        super::pick_standby_account(&mgr.storage, standby_tag, used_sender_ids)
+    else {
+        return false;
+    };
+    used_sender_ids.insert(standby_acc.id.clone());
+    let standby_label = standby_acc.display_label();
+    let standby_phone = standby_acc.phone.clone();
+    let standby_sent = mgr
+        .storage
+        .get_daily_quotas_for_day(cur_day)
+        .ok()
+        .and_then(|m| m.get(&standby_acc.id).map(|q| q.direct_sent))
+        .unwrap_or(0);
+    sender_pool.push(SenderPoolEntry {
+        account: standby_acc,
+        same_as_reader: false,
+        lease: None,
+        client: None,
+        uid: 0,
+        forward_src: None,
+        photo_cache: HashMap::new(),
+        sent_today: standby_sent,
+        sent_day: cur_day.to_string(),
+        retire_state: SenderRetireState::Active,
+    });
+    let fo_note = format!(
+        "原发送号 {dead_sender_label} {stage}异常隔离，热备池「#{}」已自动顶替加入 {standby_label}",
+        standby_tag.trim()
+    );
+    mgr.append_log(&standby_phone, "单发号池热备切换", "成功", &fo_note);
+    if send_alert {
+        mgr.notify_alert(
+            "account_error",
+            format!("私信发送池热备已顶替 ({standby_label})"),
+            fo_note,
+        );
+    }
+    true
 }
 
 /// 规范化批量指定名单中的单行目标（剥离 BOM/零宽字符、大小写不敏感 `t.me`/`telegram.me`/`telegram.dog`/`www.` 与 `@` 前缀）。
@@ -671,7 +763,7 @@ pub(super) async fn run_direct(
         .and_then(|v| v.iter().map(|i| i.seq).max())
         .unwrap_or(skip_keys.len() as i64);
     let mut sent_any = false;
-    let mut seen_this_task: HashSet<i64> = HashSet::new();
+    let mut seen_this_task = BoundedSeenSet::new(50_000);
     // 批量单发、发言者监控、关键词检测与指定名单私发默认统一接入全局防重账本与黑名单保护
     let use_ledger = cfg.use_dedup_ledger;
     let mut rr_cursor: usize = 0;
@@ -814,8 +906,10 @@ pub(super) async fn run_direct(
             let mut chosen_idx: Option<usize> = None;
             let mut day_quotas_cache: Option<HashMap<String, crate::models::DailyQuotaRow>> = None;
 
-            for attempt in 0..sender_pool.len() {
-                let idx = (rr_cursor + attempt) % sender_pool.len();
+            let mut checked_slots = 0usize;
+            while checked_slots < sender_pool.len() {
+                let idx = (rr_cursor + checked_slots) % sender_pool.len();
+                checked_slots += 1;
                 let entry = &mut sender_pool[idx];
                 if entry.sent_day != cur_day {
                     let qmap = day_quotas_cache.get_or_insert_with(|| {
@@ -878,14 +972,29 @@ pub(super) async fn run_direct(
                         }
                         Err(e) => {
                             let err_str = e.to_string();
+                            let dead_lbl = entry.account.display_label();
                             mgr.record_account_runtime_issue_from_note(&entry.account.id, &err_str);
                             entry.retire_state =
                                 SenderRetireState::PermanentFailure(format!("连接/鉴权失败: {err_str}"));
                             mgr.notify_alert(
                                 "account_error",
-                                format!("单发账号异常 ({})", entry.account.display_label()),
+                                format!("单发账号异常 ({dead_lbl})"),
                                 err_str,
                             );
+                            // 懒连接失败同样支持热备池顺延顶替，避免备用号首个异常就提前终止整池任务
+                            if try_recruit_standby_sender(
+                                mgr,
+                                &cfg.standby_tag,
+                                &mut used_sender_ids,
+                                &mut sender_pool,
+                                &cur_day,
+                                &dead_lbl,
+                                "连接初始化",
+                                true,
+                            ) {
+                                rr_cursor = sender_pool.len() - 1;
+                                checked_slots = 0;
+                            }
                             continue;
                         }
                     }
@@ -898,6 +1007,7 @@ pub(super) async fn run_direct(
                             Ok(f) => entry.forward_src = Some(f),
                             Err(e) => {
                                 let err_str = e.to_string();
+                                let dead_lbl = entry.account.display_label();
                                 mgr.record_account_runtime_issue_from_note(
                                     &entry.account.id,
                                     &err_str,
@@ -918,11 +1028,25 @@ pub(super) async fn run_direct(
                                     entry.lease = None;
                                     entry.client = None;
                                 }
+                                if try_recruit_standby_sender(
+                                    mgr,
+                                    &cfg.standby_tag,
+                                    &mut used_sender_ids,
+                                    &mut sender_pool,
+                                    &cur_day,
+                                    &dead_lbl,
+                                    "读取转发来源",
+                                    false,
+                                ) {
+                                    rr_cursor = sender_pool.len() - 1;
+                                    checked_slots = 0;
+                                }
                                 continue;
                             }
                         },
                         Err(e) => {
                             let err_str = e.to_string();
+                            let dead_lbl = entry.account.display_label();
                             mgr.record_account_runtime_issue_from_note(&entry.account.id, &err_str);
                             if matches!(
                                 crate::tasks::classify_runtime_issue_from_note(&err_str),
@@ -937,6 +1061,19 @@ pub(super) async fn run_direct(
                             if !entry.same_as_reader {
                                 entry.lease = None;
                                 entry.client = None;
+                            }
+                            if try_recruit_standby_sender(
+                                mgr,
+                                &cfg.standby_tag,
+                                &mut used_sender_ids,
+                                &mut sender_pool,
+                                &cur_day,
+                                &dead_lbl,
+                                "拉取对话列表",
+                                false,
+                            ) {
+                                rr_cursor = sender_pool.len() - 1;
+                                checked_slots = 0;
                             }
                             continue;
                         }
@@ -1147,45 +1284,16 @@ pub(super) async fn run_direct(
                                 "失败",
                                 &reason,
                             );
-                            if !cfg.standby_tag.trim().is_empty() {
-                                if let Some(standby_acc) = super::pick_standby_account(
-                                    &mgr.storage,
-                                    &cfg.standby_tag,
-                                    &used_sender_ids,
-                                ) {
-                                    used_sender_ids.insert(standby_acc.id.clone());
-                                    let standby_label = standby_acc.display_label();
-                                    let standby_phone = standby_acc.phone.clone();
-                                    let standby_sent = mgr
-                                        .storage
-                                        .get_daily_quotas_for_day(&cur_day)
-                                        .ok()
-                                        .and_then(|m| m.get(&standby_acc.id).map(|q| q.direct_sent))
-                                        .unwrap_or(0);
-                                    sender_pool.push(SenderPoolEntry {
-                                        account: standby_acc,
-                                        same_as_reader: false,
-                                        lease: None,
-                                        client: None,
-                                        uid: 0,
-                                        forward_src: None,
-                                        photo_cache: HashMap::new(),
-                                        sent_today: standby_sent,
-                                        sent_day: cur_day.clone(),
-                                        retire_state: SenderRetireState::Active,
-                                    });
-                                    let fo_note = format!(
-                                        "原发送号 {sender_label} 解析阶段异常隔离，热备池「#{}」已自动顶替加入 {standby_label}",
-                                        cfg.standby_tag.trim()
-                                    );
-                                    mgr.append_log(
-                                        &standby_phone,
-                                        "单发号池热备切换",
-                                        "成功",
-                                        &fo_note,
-                                    );
-                                }
-                            }
+                            try_recruit_standby_sender(
+                                mgr,
+                                &cfg.standby_tag,
+                                &mut used_sender_ids,
+                                &mut sender_pool,
+                                &cur_day,
+                                &sender_label,
+                                "解析阶段",
+                                false,
+                            );
                             // 立刻切到号池下一健康发送号重试本条收件人
                             continue;
                         }
@@ -1330,13 +1438,25 @@ pub(super) async fn run_direct(
             match outcome {
                 DirectSendOutcome::Sent(note) => {
                     sent_any = true;
-                    sender_pool[s_idx].sent_today += 1;
-                    let _ = mgr.storage.increment_daily_quota(
-                        &sender_account_id,
-                        &cur_day,
-                        DailyQuotaKind::Direct,
-                        1,
-                    );
+                    // 使用发送完成时刻的真实自然日累加并同步跨任务持久化配额，避免跨午夜或并发任务导致本地计数漂移
+                    let actual_day = Local::now().format("%Y-%m-%d").to_string();
+                    let db_sent = mgr
+                        .storage
+                        .increment_daily_quota(
+                            &sender_account_id,
+                            &actual_day,
+                            DailyQuotaKind::Direct,
+                            1,
+                        )
+                        .unwrap_or_else(|_| {
+                            if sender_pool[s_idx].sent_day == actual_day {
+                                sender_pool[s_idx].sent_today + 1
+                            } else {
+                                1
+                            }
+                        });
+                    sender_pool[s_idx].sent_day = actual_day;
+                    sender_pool[s_idx].sent_today = db_sent;
                     if use_ledger && !cfg.followup_mode {
                         let _ = mgr.storage.dedup_mark_sent(rec.user_id);
                     }
@@ -1438,45 +1558,16 @@ pub(super) async fn run_direct(
                         sender_pool[s_idx].client = None;
                     }
                     // 7×24 热备发送池自动顶替：若配置了热备标签池，拉起新健康号无缝加入发送池接续投递
-                    if !cfg.standby_tag.trim().is_empty() {
-                        if let Some(standby_acc) = super::pick_standby_account(
-                            &mgr.storage,
-                            &cfg.standby_tag,
-                            &used_sender_ids,
-                        ) {
-                            used_sender_ids.insert(standby_acc.id.clone());
-                            let standby_label = standby_acc.display_label();
-                            let standby_phone = standby_acc.phone.clone();
-                            let standby_sent = mgr
-                                .storage
-                                .get_daily_quotas_for_day(&cur_day)
-                                .ok()
-                                .and_then(|m| m.get(&standby_acc.id).map(|q| q.direct_sent))
-                                .unwrap_or(0);
-                            sender_pool.push(SenderPoolEntry {
-                                account: standby_acc,
-                                same_as_reader: false,
-                                lease: None,
-                                client: None,
-                                uid: 0,
-                                forward_src: None,
-                                photo_cache: HashMap::new(),
-                                sent_today: standby_sent,
-                                sent_day: cur_day.clone(),
-                                retire_state: SenderRetireState::Active,
-                            });
-                            let fo_note = format!(
-                                "原发送号 {sender_label} 异常隔离，热备池「#{}」已自动顶替加入 {standby_label}",
-                                cfg.standby_tag.trim()
-                            );
-                            mgr.append_log(&standby_phone, "单发号池热备切换", "成功", &fo_note);
-                            mgr.notify_alert(
-                                "account_error",
-                                format!("私信发送池热备已顶替 ({standby_label})"),
-                                fo_note,
-                            );
-                        }
-                    }
+                    try_recruit_standby_sender(
+                        mgr,
+                        &cfg.standby_tag,
+                        &mut used_sender_ids,
+                        &mut sender_pool,
+                        &cur_day,
+                        &sender_label,
+                        "发送阶段",
+                        true,
+                    );
                     let remaining_recoverable = sender_pool
                         .iter()
                         .filter(|e| !e.retire_state.is_permanent_failure())

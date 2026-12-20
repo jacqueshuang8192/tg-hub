@@ -439,7 +439,7 @@ pub(super) async fn run_broadcast(
 
                 // 综合任务级上限 + 全局安全日配额护栏 + 新号保护档位计算本号实际日上限
                 let now_dt = Local::now().naive_local();
-                let eff_broadcast_limit = acc_map
+                let mut eff_broadcast_limit = acc_map
                     .get(&aid)
                     .map(|a| {
                         crate::models::effective_account_daily_limit(
@@ -603,7 +603,8 @@ pub(super) async fn run_broadcast(
 
                     // 单号每日群发上限实时检查（跨午夜自动清零重新读取）
                     if eff_broadcast_limit > 0 {
-                        let cur_day = Local::now().format("%Y-%m-%d").to_string();
+                        let cur_now = Local::now().naive_local();
+                        let cur_day = cur_now.format("%Y-%m-%d").to_string();
                         if cur_day != quota_day {
                             quota_day = cur_day;
                             sent_today_for_acc = mgr
@@ -612,6 +613,15 @@ pub(super) async fn run_broadcast(
                                 .ok()
                                 .and_then(|m| m.get(&aid).map(|q| q.broadcast_sent))
                                 .unwrap_or(0);
+                            if let Some(a) = acc_map.get(&aid) {
+                                eff_broadcast_limit = crate::models::effective_account_daily_limit(
+                                    cfg_arc.daily_limit_per_account,
+                                    settings.global_daily_broadcast_limit,
+                                    a,
+                                    &settings,
+                                    cur_now,
+                                );
+                            }
                         }
                         if sent_today_for_acc >= eff_broadcast_limit {
                             lock_or_recover(&round_capped_accounts).insert(aid.clone());
@@ -834,14 +844,24 @@ pub(super) async fn run_broadcast(
                     match outcome {
                         SendOutcome::Sent { mut note, msg_id } => {
                             sent_in_round = true;
-                            sent_today_for_acc += 1;
                             let today_ymd = Local::now().format("%Y-%m-%d").to_string();
-                            let _ = mgr.storage.increment_daily_quota(
-                                &aid,
-                                &today_ymd,
-                                DailyQuotaKind::Broadcast,
-                                1,
-                            );
+                            let db_sent = mgr
+                                .storage
+                                .increment_daily_quota(
+                                    &aid,
+                                    &today_ymd,
+                                    DailyQuotaKind::Broadcast,
+                                    1,
+                                )
+                                .unwrap_or_else(|_| {
+                                    if quota_day == today_ymd {
+                                        sent_today_for_acc + 1
+                                    } else {
+                                        1
+                                    }
+                                });
+                            quota_day = today_ymd;
+                            sent_today_for_acc = db_sent;
                             // 覆盖式群发（发新删旧）：新消息发出成功后自动撤回本任务上一轮在该群/话题的旧消息
                             if cfg_arc.delete_previous {
                                 if let Some(new_mid) = msg_id {
@@ -1059,7 +1079,8 @@ pub(super) async fn run_broadcast(
                         return;
                     }
                     if eff_broadcast_limit > 0 {
-                        let cur_day = Local::now().format("%Y-%m-%d").to_string();
+                        let cur_now = Local::now().naive_local();
+                        let cur_day = cur_now.format("%Y-%m-%d").to_string();
                         if cur_day != quota_day {
                             quota_day = cur_day;
                             sent_today_for_acc = mgr
@@ -1068,6 +1089,15 @@ pub(super) async fn run_broadcast(
                                 .ok()
                                 .and_then(|m| m.get(&aid).map(|q| q.broadcast_sent))
                                 .unwrap_or(0);
+                            if let Some(a) = acc_map.get(&aid) {
+                                eff_broadcast_limit = crate::models::effective_account_daily_limit(
+                                    cfg_arc.daily_limit_per_account,
+                                    settings.global_daily_broadcast_limit,
+                                    a,
+                                    &settings,
+                                    cur_now,
+                                );
+                            }
                         }
                         if sent_today_for_acc >= eff_broadcast_limit {
                             lock_or_recover(&round_capped_accounts).insert(aid.clone());
@@ -1196,14 +1226,24 @@ pub(super) async fn run_broadcast(
                     match retry_outcome {
                         SendOutcome::Sent { mut note, msg_id } => {
                             sent_in_round = true;
-                            sent_today_for_acc += 1;
                             let today_ymd = Local::now().format("%Y-%m-%d").to_string();
-                            let _ = mgr.storage.increment_daily_quota(
-                                &aid,
-                                &today_ymd,
-                                DailyQuotaKind::Broadcast,
-                                1,
-                            );
+                            let db_sent = mgr
+                                .storage
+                                .increment_daily_quota(
+                                    &aid,
+                                    &today_ymd,
+                                    DailyQuotaKind::Broadcast,
+                                    1,
+                                )
+                                .unwrap_or_else(|_| {
+                                    if quota_day == today_ymd {
+                                        sent_today_for_acc + 1
+                                    } else {
+                                        1
+                                    }
+                                });
+                            quota_day = today_ymd;
+                            sent_today_for_acc = db_sent;
                             if cfg_arc.delete_previous {
                                 if let Some(new_mid) = msg_id {
                                     let prev_mid = lock_or_recover(&last_sent_msg_ids).insert(
