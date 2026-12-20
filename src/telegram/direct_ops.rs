@@ -4,7 +4,7 @@
 //! - 监听循环内置连续 8 次拉取失败/超时自动断线熔断，并将内存去重集合 `seen_users` 上限约束在 20,000 条。
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use grammers_client::Client;
@@ -200,12 +200,38 @@ where
     Ok(())
 }
 
+/// 编译并缓存大小写不敏感关键词正则表达式（进程级上限 512 条），避免高频消息流每条重编 DFA。
+fn compile_cached_regex(pat: &str) -> AppResult<Arc<Regex>> {
+    static REGEX_CACHE: OnceLock<Mutex<HashMap<String, Arc<Regex>>>> = OnceLock::new();
+    let cache = REGEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(re) = guard.get(pat) {
+            return Ok(Arc::clone(re));
+        }
+    }
+    // 限制单条正则 DFA 编译体积上限（2 MB），防止恶意超大重复表达式耗尽内存
+    let compiled = Arc::new(
+        RegexBuilder::new(pat)
+            .case_insensitive(true)
+            .size_limit(2 * 1024 * 1024)
+            .build()
+            .map_err(|e| AppError::bad_request(format!("关键词正则表达式无效 ({pat}): {e}")))?,
+    );
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 512 {
+        guard.clear();
+    }
+    guard.insert(pat.to_string(), Arc::clone(&compiled));
+    Ok(compiled)
+}
+
 /// Match text against include keywords (substring or regex) and exclude keywords.
 pub struct KeywordMatcher {
     pub active: bool,
     pub is_regex: bool,
     pub include_plain: Vec<String>,
-    pub include_regex: Vec<Regex>,
+    pub include_regex: Vec<Arc<Regex>>,
     pub exclude_plain: Vec<String>,
 }
 
@@ -230,13 +256,7 @@ impl KeywordMatcher {
 
         if is_regex {
             for pat in &include_raw {
-                // 限制单条正则 DFA 编译体积上限（2 MB），防止恶意超大重复表达式耗尽内存
-                let re = RegexBuilder::new(pat)
-                    .case_insensitive(true)
-                    .size_limit(2 * 1024 * 1024)
-                    .build()
-                    .map_err(|e| AppError::bad_request(format!("关键词正则表达式无效 ({pat}): {e}")))?;
-                include_regex.push(re);
+                include_regex.push(compile_cached_regex(pat)?);
             }
         } else {
             include_plain = include_raw.into_iter().map(|s| s.to_lowercase()).collect();
@@ -441,7 +461,15 @@ where
                         }
                     }
                     let msg = safe_invocation_error(&e);
-                    if is_auth_invalid_error(&e) {
+                    let fatal_group_loss = matches!(
+                        &e,
+                        grammers_mtsender::InvocationError::Rpc(rpc)
+                            if matches!(
+                                rpc.name.as_str(),
+                                "CHANNEL_PRIVATE" | "USER_BANNED_IN_CHANNEL" | "CHAT_FORBIDDEN"
+                            )
+                    );
+                    if is_auth_invalid_error(&e) || is_account_frozen_error(&e) || fatal_group_loss {
                         fetch_err = Some(msg);
                     } else {
                         poll_failed = true;
@@ -626,17 +654,23 @@ pub async fn resolve_recipient_peer(
             }
         }
         if !recipient.username.is_empty() {
-            if let Ok(Ok(Some(Peer::User(u)))) = tokio::time::timeout(
+            match tokio::time::timeout(
                 Duration::from_secs(15),
                 sender_client.resolve_username(&recipient.username),
             )
             .await
             {
-                if u.id().bare_id() == Some(recipient.user_id) {
-                    if let Ok(Some(r)) = u.to_ref().await {
-                        return Ok(r);
+                Ok(Ok(Some(Peer::User(u)))) => {
+                    if u.id().bare_id() == Some(recipient.user_id) {
+                        if let Ok(Some(r)) = u.to_ref().await {
+                            return Ok(r);
+                        }
                     }
+                    return Err("发送账号解析到的成员身份不匹配或不可用".into());
                 }
+                Ok(Ok(_)) => return Err("发送账号无法识别该成员".into()),
+                Ok(Err(e)) => return Err(safe_invocation_error(&e)),
+                Err(_) => return Err("解析目标成员超时".into()),
             }
         }
         return Err("发送账号无法识别该成员".into());
@@ -894,16 +928,21 @@ pub fn match_auto_reply_rule_with_keyword(rule: &AutoReplyRule, text: &str) -> O
     if rule.match_mode.eq_ignore_ascii_case("any") {
         return Some(String::new());
     }
-    let wo = WatchOptions {
-        history_limit: None,
-        keywords: rule.keywords.clone(),
-        exclude_keywords: rule.exclude_keywords.clone(),
-        match_mode: rule.match_mode.clone(),
-    };
-    KeywordMatcher::build(&wo)
-        .ok()
-        .filter(|m| m.active)
-        .and_then(|m| m.find_matched_keyword(trimmed))
+    if rule.match_mode.eq_ignore_ascii_case("regex") {
+        for pat in rule.keywords.iter().map(|k| k.trim()).filter(|k| !k.is_empty()) {
+            if let Ok(re) = compile_cached_regex(pat) {
+                if let Some(m) = re.find(trimmed) {
+                    return Some(m.as_str().to_string());
+                }
+            }
+        }
+        return None;
+    }
+    rule.keywords
+        .iter()
+        .map(|k| k.trim().to_lowercase())
+        .filter(|k| !k.is_empty())
+        .find(|kw| lower.contains(kw.as_str()))
 }
 
 /// 评估单条私聊自动回复规则是否命中来信正文（支持 `any` 兜底欢迎语、`contains` 与 `regex` 及排除词）。
@@ -992,7 +1031,7 @@ pub async fn scrape_group_leads(
     storage: &Storage,
     seen: &mut HashSet<i64>,
 ) -> AppResult<(Vec<ScrapedLead>, ScrapeStats)> {
-    let limit = opts.limit.clamp(10, 1000);
+    let limit = opts.limit.clamp(1, 1000);
     let mut leads = Vec::new();
     let mut stats = ScrapeStats::default();
     let now_ts = chrono::Utc::now().timestamp();
@@ -1062,7 +1101,12 @@ pub async fn scrape_group_leads(
                 }
                 Ok(Ok(None)) => break,
                 Ok(Err(e)) => return Err(AppError::bad_request(safe_invocation_error(&e))),
-                Err(_) => break,
+                Err(_) => {
+                    if leads.is_empty() {
+                        return Err(AppError::bad_request("读取群消息超时，请检查网络或代理后重试"));
+                    }
+                    break;
+                }
             }
         }
     } else {
@@ -1127,7 +1171,12 @@ pub async fn scrape_group_leads(
                 }
                 Ok(Ok(None)) => break,
                 Ok(Err(e)) => return Err(AppError::bad_request(safe_invocation_error(&e))),
-                Err(_) => break,
+                Err(_) => {
+                    if leads.is_empty() {
+                        return Err(AppError::bad_request("读取群成员超时，请检查网络或代理后重试"));
+                    }
+                    break;
+                }
             }
         }
     }

@@ -127,7 +127,7 @@ pub(super) async fn run_profile_edit(
         if skip_keys.contains(&key) {
             continue;
         }
-        let Some(mut acc) = acc_map.get(aid).cloned() else {
+        let Some(acc) = acc_map.get(aid).cloned() else {
             mgr.record_item(&task.id, &key, idx as i64, aid, "资料修改", "失败", "账号已移除");
             mgr.recount_task_from_items(task);
             task.summary = format!("已处理 {} / {} 个账号", task.processed, task.total);
@@ -195,13 +195,17 @@ pub(super) async fn run_profile_edit(
         .await;
 
         if let Some(u) = updated {
-            acc.name = u.name;
-            acc.username = u.username;
-            acc.about = u.about;
-            acc.status = u.status;
-            acc.updated_at = now_str();
-            let _ = mgr.storage.upsert_account(&acc);
-            mgr.emit_account(&acc);
+            // 回写前重新拉取最新账号记录，避免覆盖执行期间写入的运行时风控状态（登录失效/受限）或并发修改的标签/备注
+            let mut fresh = mgr.storage.get_account(&acc.id).ok().flatten().unwrap_or(acc);
+            fresh.name = u.name;
+            fresh.username = u.username;
+            fresh.about = u.about;
+            if fresh.status != "登录失效" {
+                fresh.status = u.status;
+            }
+            fresh.updated_at = now_str();
+            let _ = mgr.storage.upsert_account(&fresh);
+            mgr.emit_account(&fresh);
         }
 
         let summary_state = if any_failed { "失败" } else { "成功" };

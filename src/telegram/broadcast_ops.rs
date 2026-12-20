@@ -41,11 +41,11 @@ fn build_formatted_with_limit(text: &str, parse_mode: &str, max_utf16: usize) ->
     let safe = truncate_telegram_text(text, max_utf16);
     // 若触发了超长截断，在 HTML/Markdown 模式下回退为纯文本，防止截断到未闭合标签导致 ENTITY_BOUNDS_INVALID
     let effective_mode = if matches!(safe, Cow::Owned(_)) {
-        "plain"
+        String::from("plain")
     } else {
-        parse_mode.trim()
+        parse_mode.trim().to_ascii_lowercase()
     };
-    match effective_mode {
+    match effective_mode.as_str() {
         "markdown" => InputMessage::new().markdown(safe.as_ref()),
         "html" => InputMessage::new().html(safe.as_ref()),
         _ => InputMessage::new().text(safe.as_ref()),
@@ -199,11 +199,13 @@ pub async fn preload_content_images(
     if content.kind != "photo" {
         return Ok(Vec::new());
     }
+    let mut seen_paths = std::collections::HashSet::new();
     let mut paths: Vec<String> = content
         .image_paths
         .iter()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && seen_paths.insert(s.clone()))
+        .take(20)
         .collect();
     if paths.is_empty() {
         if let Some(ref single) = content.image_path {

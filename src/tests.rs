@@ -12943,3 +12943,86 @@ fn test_round66_mute_archive_recount_frozen_note_csrf_bearer_and_task_rename_bou
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round68_cached_regex_matcher_image_pool_dedup_and_case_parse_mode() {
+    use crate::models::{AutoReplyRule, BroadcastContent};
+    use crate::telegram::broadcast_ops::{build_formatted_message, preload_content_images};
+    use crate::telegram::direct_ops::match_auto_reply_rule_with_keyword;
+
+    // 1. match_auto_reply_rule_with_keyword 使用缓存正则引擎：大小写不敏感、排除词优先、非法正则安全降级
+    let now = "2026-12-21 13:00:00".to_string();
+    let regex_rule = AutoReplyRule {
+        id: "r68-re".into(),
+        name: "正则报价".into(),
+        enabled: true,
+        priority: 1,
+        match_mode: "regex".into(),
+        keywords: vec![r"usdt\s*\d+".into(), r"[invalid(".into()],
+        exclude_keywords: vec!["诈骗".into()],
+        reply_text: "私聊报价".into(),
+        parse_mode: "plain".into(),
+        image_path: None,
+        file_path: None,
+        no_webpage: false,
+        notify_on_hit: false,
+        cooldown_minutes: 0,
+        ai_enabled: false,
+        ai_prompt: String::new(),
+        auto_lead_tag: String::new(),
+        auto_lead_status: String::new(),
+        auto_assign_to: String::new(),
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    assert_eq!(
+        match_auto_reply_rule_with_keyword(&regex_rule, "收 USDT 500 急").as_deref(),
+        Some("USDT 500")
+    );
+    // 二次调用命中编译缓存，结果一致
+    assert_eq!(
+        match_auto_reply_rule_with_keyword(&regex_rule, "usdt1000").as_deref(),
+        Some("usdt1000")
+    );
+    // 命中排除词直接拦截
+    assert_eq!(
+        match_auto_reply_rule_with_keyword(&regex_rule, "诈骗 USDT 500"),
+        None
+    );
+
+    // 2. preload_content_images 对重复路径去重且严格限制最多加载 20 张图片
+    let tmp = std::env::temp_dir().join(format!("tg-hub-r68-{}", uuid::Uuid::new_v4().simple()));
+    let uploads = tmp.join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let mut paths = Vec::new();
+    for i in 0..25 {
+        let p = uploads.join(format!("img_{i:02}.png"));
+        std::fs::write(&p, format!("png-{i}")).unwrap();
+        paths.push(p.to_string_lossy().to_string());
+    }
+    // 插入重复路径
+    paths.insert(0, paths[0].clone());
+    let content = BroadcastContent {
+        kind: "photo".into(),
+        text: "配文".into(),
+        image_path: None,
+        image_paths: paths,
+        file_path: None,
+        file_name: String::new(),
+        link: String::new(),
+        parse_mode: "HTML".into(),
+        drop_author: false,
+        no_webpage: false,
+        silent: false,
+    };
+    let loaded = preload_content_images(&uploads, &content).await.unwrap();
+    assert_eq!(loaded.len(), 20);
+    assert_eq!(loaded[0].0, "img_00.png");
+    assert_eq!(loaded[1].0, "img_01.png");
+
+    // 3. build_formatted_message 兼容大写 HTML / Markdown 富文本模式
+    let _m_html = build_formatted_message("<b>Hello</b>", "HTML");
+    let _m_md = build_formatted_message("**Hello**", "Markdown");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -934,7 +934,7 @@ where
                 return (None, false);
             }
             Err(WaitOutcome::Error(e)) => {
-                if is_auth_invalid_error(&e) {
+                if is_auth_invalid_error(&e) || crate::error::is_account_frozen_error(&e) {
                     lease.invalidate().await;
                 }
                 emit(
@@ -984,7 +984,7 @@ where
             Err(WaitOutcome::Error(e)) => {
                 any_failed = true;
                 emit("姓名", "失败", &safe_invocation_error(&e));
-                if is_auth_invalid_error(&e) {
+                if is_auth_invalid_error(&e) || crate::error::is_account_frozen_error(&e) {
                     lease.invalidate().await;
                     return (None, true);
                 }
@@ -1028,7 +1028,7 @@ where
             Err(WaitOutcome::Error(e)) => {
                 any_failed = true;
                 emit("简介", "失败", &safe_invocation_error(&e));
-                if is_auth_invalid_error(&e) {
+                if is_auth_invalid_error(&e) || crate::error::is_account_frozen_error(&e) {
                     lease.invalidate().await;
                     return (None, true);
                 }
@@ -1110,10 +1110,11 @@ where
                         }
                         Err(WaitOutcome::Error(e)) => {
                             any_failed = true;
-                            if is_auth_invalid_error(&e) {
-                                lease.invalidate().await;
-                            }
                             emit("清理旧头像", "失败", &safe_invocation_error(&e));
+                            if is_auth_invalid_error(&e) || crate::error::is_account_frozen_error(&e) {
+                                lease.invalidate().await;
+                                return (None, true);
+                            }
                         }
                     }
                 }
@@ -1124,10 +1125,11 @@ where
             }
             Err(WaitOutcome::Error(e)) => {
                 any_failed = true;
-                if is_auth_invalid_error(&e) {
-                    lease.invalidate().await;
-                }
                 emit("清理旧头像", "失败", &safe_invocation_error(&e));
+                if is_auth_invalid_error(&e) || crate::error::is_account_frozen_error(&e) {
+                    lease.invalidate().await;
+                    return (None, true);
+                }
             }
         }
     }
@@ -1179,10 +1181,11 @@ where
                     }
                     Err(WaitOutcome::Error(e)) => {
                         any_failed = true;
-                        if is_auth_invalid_error(&e) {
-                            lease.invalidate().await;
-                        }
                         emit("头像", "失败", &safe_invocation_error(&e));
+                        if is_auth_invalid_error(&e) || crate::error::is_account_frozen_error(&e) {
+                            lease.invalidate().await;
+                            return (None, true);
+                        }
                     }
                 }
             }
@@ -1228,10 +1231,11 @@ where
             }
             Err(WaitOutcome::Error(e)) => {
                 any_failed = true;
-                if is_auth_invalid_error(&e) {
-                    lease.invalidate().await;
-                }
                 emit("用户名", "失败", &safe_invocation_error(&e));
+                if is_auth_invalid_error(&e) || crate::error::is_account_frozen_error(&e) {
+                    lease.invalidate().await;
+                    return (None, true);
+                }
             }
         }
     }
