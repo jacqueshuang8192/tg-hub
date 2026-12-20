@@ -861,8 +861,8 @@ async function deleteWarmupTask(id: string) {
               <td class="font-medium text-[var(--ink)]">{{ t.name }}</td>
               <td><span class="badge" :class="statusBadgeClass(t.status)">{{ t.status }}</span></td>
               <td class="tabular-nums text-xs">
-                <span class="font-semibold text-emerald-700">{{ t.succeeded }}</span> /
-                <span class="font-semibold text-rose-600">{{ t.failed }}</span>
+                <span class="font-semibold text-emerald-700 dark:text-emerald-400">{{ t.succeeded }}</span> /
+                <span class="font-semibold text-rose-600 dark:text-rose-400">{{ t.failed }}</span>
                 <span class="text-[var(--muted)]"> / 共 {{ t.total }}</span>
               </td>
               <td class="text-xs text-[var(--muted)]">
@@ -1072,8 +1072,8 @@ async function deleteWarmupTask(id: string) {
                 <td class="font-medium text-[var(--ink)]">{{ t.name }}</td>
                 <td><span class="badge" :class="statusBadgeClass(t.status)">{{ t.status }}</span></td>
                 <td class="tabular-nums text-xs">
-                  <span class="font-semibold text-emerald-700">{{ t.succeeded }}</span> /
-                  <span class="font-semibold text-rose-600">{{ t.failed }}</span>
+                  <span class="font-semibold text-emerald-700 dark:text-emerald-400">{{ t.succeeded }}</span> /
+                  <span class="font-semibold text-rose-600 dark:text-rose-400">{{ t.failed }}</span>
                   <span class="text-[var(--muted)]"> / 共 {{ t.total }}</span>
                 </td>
                 <td class="text-xs text-[var(--muted)]">

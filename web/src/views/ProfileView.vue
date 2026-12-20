@@ -311,7 +311,7 @@ const profileTasks = computed(() =>
                 <span
                   v-if="checkResults[a.id]"
                   class="ml-1 font-sans font-semibold"
-                  :class="checkResults[a.id].ok ? 'text-emerald-700' : 'text-rose-600'"
+                  :class="checkResults[a.id].ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'"
                 >
                   ({{ checkResults[a.id].ok ? '可用' : checkResults[a.id].note }})
                 </span>

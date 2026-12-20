@@ -371,20 +371,20 @@ onBeforeUnmount(() => {
       <div class="mt-4 space-y-3.5">
         <div class="grid grid-cols-2 gap-3">
           <div :class="loginMode === 'qr' ? 'col-span-2 sm:col-span-1' : ''">
-            <label class="mb-1 block text-xs font-medium text-slate-600">API ID</label>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">API ID</label>
             <input v-model="apiId" :disabled="stage !== 'init'" class="input mono" placeholder="例如 2040" />
           </div>
           <div v-if="loginMode === 'phone'">
-            <label class="mb-1 block text-xs font-medium text-slate-600">手机号（带国家区号）</label>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">手机号（带国家区号）</label>
             <input v-model="phone" :disabled="stage !== 'init'" class="input mono" placeholder="+8613800000000" />
           </div>
           <div v-else class="col-span-2 sm:col-span-1">
-            <label class="mb-1 block text-xs font-medium text-slate-600">本地备注</label>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">本地备注</label>
             <input v-model="remark" class="input" placeholder="例如：扫码主号 01" />
           </div>
         </div>
         <div>
-          <label class="mb-1 block text-xs font-medium text-slate-600">API Hash（32 位十六进制）</label>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">API Hash（32 位十六进制）</label>
           <input
             v-model="apiHash"
             :disabled="stage !== 'init'"
@@ -393,14 +393,14 @@ onBeforeUnmount(() => {
           />
         </div>
         <div v-if="loginMode === 'phone'">
-          <label class="mb-1 block text-xs font-medium text-slate-600">本地备注</label>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">本地备注</label>
           <input v-model="remark" class="input" />
         </div>
 
         <!-- 专属登录网络 / 独立代理配置（仅初始阶段展示，扫码展示中自动折叠以保持界面清爽） -->
         <div v-if="stage === 'init'" class="space-y-2.5 border-t border-[var(--line-subtle)] pt-3">
           <div class="flex items-center justify-between gap-2">
-            <label class="text-xs font-medium text-slate-600">登录网络 / 独立代理（登录成功后自动绑定到主号）</label>
+            <label class="text-xs font-medium text-[var(--ink-secondary)]">登录网络 / 独立代理（登录成功后自动绑定到主号）</label>
             <button
               type="button"
               class="btn btn-xs"
@@ -469,8 +469,8 @@ onBeforeUnmount(() => {
             "
           >
             <span class="flex items-center gap-1.5">
-              <CheckCircle2 v-if="testResult.ok" class="h-3.5 w-3.5 shrink-0 text-emerald-600" />
-              <ShieldAlert v-else class="h-3.5 w-3.5 shrink-0 text-rose-600" />
+              <CheckCircle2 v-if="testResult.ok" class="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+              <ShieldAlert v-else class="h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
               {{ testResult.message }}
             </span>
             <span v-if="testResult.latency_ms > 0" class="mono shrink-0 font-semibold">{{ testResult.latency_ms }} ms</span>
@@ -490,7 +490,7 @@ onBeforeUnmount(() => {
           <div v-else class="flex h-52 w-52 items-center justify-center rounded-xl bg-white text-xs text-slate-400">
             正在生成二维码…
           </div>
-          <div class="flex flex-wrap items-center justify-center gap-2 text-xs text-slate-600">
+          <div class="flex flex-wrap items-center justify-center gap-2 text-xs text-[var(--ink-secondary)]">
             <span class="inline-flex items-center gap-1.5">
               <span class="h-2 w-2 animate-pulse rounded-full bg-emerald-500"></span>
               正在自动监测扫码状态

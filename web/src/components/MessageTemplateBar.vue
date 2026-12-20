@@ -258,10 +258,10 @@ function insertExample() {
       class="surface-muted space-y-1.5 px-3 py-2.5 text-xs"
     >
       <div class="flex items-center justify-between">
-        <span class="font-medium text-slate-600">随机发送效果预览（每次发送独立抽取）</span>
+        <span class="font-medium text-[var(--ink-secondary)]">随机发送效果预览（每次发送独立抽取）</span>
         <button
           type="button"
-          class="text-slate-400 hover:text-slate-700"
+          class="text-[var(--muted)] hover:text-[var(--ink)]"
           @click="previews = []"
         >
           <X class="h-3.5 w-3.5" />

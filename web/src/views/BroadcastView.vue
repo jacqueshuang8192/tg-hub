@@ -539,7 +539,7 @@ async function del(id: string) {
 
       <div v-if="targets.length > 0" class="surface-muted space-y-2 p-3 text-xs">
         <div class="flex flex-wrap items-center gap-1.5">
-          <span class="tabular-nums font-semibold text-slate-700">
+          <span class="tabular-nums font-semibold text-[var(--ink)]">
             已选 {{ targetAccountsCount }} 个账号、{{ targets.length }} 个目标：
           </span>
           <span v-for="(t, i) in targets.slice(0, 10)" :key="i" class="badge badge-blue">
@@ -561,7 +561,7 @@ async function del(id: string) {
             :key="`${t.account_id}_${t.group_id}_${idx}`"
             class="flex items-center justify-between gap-2 rounded bg-[var(--surface)] px-2.5 py-1.5"
           >
-            <span class="truncate text-slate-700">{{ t.account_label }} → {{ t.group_title }}</span>
+            <span class="truncate text-[var(--ink)]">{{ t.account_label }} → {{ t.group_title }}</span>
             <input
               v-model.number="t.topic_id"
               type="number"
@@ -577,7 +577,7 @@ async function del(id: string) {
       <!-- Segmented Send Mode + Name -->
       <div class="grid grid-cols-1 gap-3.5 md:grid-cols-12">
         <div class="md:col-span-6">
-          <label class="mb-1.5 block text-xs font-medium text-slate-600">发送模式</label>
+          <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">发送模式</label>
           <div class="segmented w-full">
             <button
               v-for="m in [
@@ -597,7 +597,7 @@ async function del(id: string) {
           </div>
         </div>
         <div class="md:col-span-6">
-          <label class="mb-1.5 block text-xs font-medium text-slate-600">任务名称（可选）</label>
+          <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">任务名称（可选）</label>
           <input v-model="taskName" class="input" placeholder="留空自动生成，例如：群发任务 12:30:00" />
         </div>
       </div>
@@ -605,11 +605,11 @@ async function del(id: string) {
       <!-- Timing, Concurrency & Active Time Window -->
       <div class="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-6">
         <div>
-          <label class="mb-1 block text-xs font-medium text-slate-600">单条间隔（秒）</label>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">单条间隔（秒）</label>
           <input v-model.number="sendInterval" type="number" min="1" max="86400" class="input tabular-nums" />
         </div>
         <div>
-          <label class="mb-1 block text-xs font-medium text-slate-600">随机上限（选填）</label>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">随机上限（选填）</label>
           <input
             v-model="sendIntervalMax"
             type="number"
@@ -620,15 +620,15 @@ async function del(id: string) {
           />
         </div>
         <div>
-          <label class="mb-1 block text-xs font-medium text-slate-600">轮数（0=无限）</label>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">轮数（0=无限）</label>
           <input v-model.number="rounds" type="number" min="0" max="10000" class="input tabular-nums" />
         </div>
         <div>
-          <label class="mb-1 block text-xs font-medium text-slate-600">轮次等待（秒）</label>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">轮次等待（秒）</label>
           <input v-model.number="roundInterval" type="number" min="0" max="86400" class="input tabular-nums" />
         </div>
         <div>
-          <label class="mb-1 block text-xs font-medium text-slate-600">多号并发数（1–5）</label>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">多号并发数（1–5）</label>
           <AppSelect
             v-model="concurrency"
             :options="[
@@ -643,7 +643,7 @@ async function del(id: string) {
           />
         </div>
         <div>
-          <label class="mb-1 block text-xs font-medium text-slate-600">活跃时段（留空全天）</label>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">活跃时段（留空全天）</label>
           <div class="flex items-center gap-1">
             <input v-model="activeStart" type="time" class="input !px-1.5 !text-xs" title="开始发送时间" />
             <span class="text-xs text-slate-400">~</span>
@@ -655,7 +655,7 @@ async function del(id: string) {
       <!-- Content area -->
       <div v-if="mode === 'text'" class="space-y-2">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <label class="text-xs font-medium text-slate-600">
+          <label class="text-xs font-medium text-[var(--ink-secondary)]">
             发送文字（支持 Spintax 与 <code v-pre>{{group_title}}</code> / <code v-pre>{{date}}</code> / <code v-pre>{{time}}</code>）
           </label>
           <div class="flex items-center gap-2 text-xs">
@@ -707,11 +707,11 @@ async function del(id: string) {
       </div>
       <div v-else-if="mode === 'forward'" class="space-y-2.5">
         <div>
-          <label class="mb-1 block text-xs font-medium text-slate-600">单条频道消息链接</label>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">单条频道消息链接</label>
           <input v-model="link" class="input mono" placeholder="https://t.me/channelname/123 或 https://t.me/c/123456789/12" />
           <p class="mt-1 text-xs text-slate-500">转发保留原消息格式；链接需含消息编号，私有频道需对应账号已加入。</p>
         </div>
-        <label class="flex cursor-pointer items-center gap-2 text-xs text-slate-700">
+        <label class="flex cursor-pointer items-center gap-2 text-xs text-[var(--ink)]">
           <input type="checkbox" v-model="dropAuthor" />
           <span>无来源复制转发（隐藏「转发自 xxx 频道」头部，呈现为原生消息）</span>
         </label>
@@ -740,7 +740,7 @@ async function del(id: string) {
             </button>
           </div>
           <label class="dropzone flex min-w-[240px] flex-1 cursor-pointer flex-col justify-center px-4 py-4">
-            <span class="flex items-center gap-1.5 text-xs font-medium text-slate-700">
+            <span class="flex items-center gap-1.5 text-xs font-medium text-[var(--ink)]">
               <FileUp class="h-4 w-4 text-slate-400" />
               {{
                 uploadingMedia
@@ -821,7 +821,7 @@ async function del(id: string) {
             </button>
           </div>
           <label class="dropzone flex min-w-[240px] flex-1 cursor-pointer flex-col justify-center px-4 py-4">
-            <span class="flex items-center gap-1.5 text-xs font-medium text-slate-700">
+            <span class="flex items-center gap-1.5 text-xs font-medium text-[var(--ink)]">
               <ImagePlus class="h-4 w-4 text-slate-400" />
               {{ uploadingImg ? '图片上传中…' : '点击选择单张或多张配图（上传多张时按群轮换防重复）' }}
             </span>
@@ -876,7 +876,7 @@ async function del(id: string) {
       </div>
 
       <div class="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line-subtle)] pt-3.5">
-        <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-slate-600">
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-[var(--ink-secondary)]">
           <label class="flex cursor-pointer items-center gap-1.5">
             <input type="checkbox" v-model="shuffleTargets" />
             <span>每轮随机打乱发群顺序</span>
@@ -1083,17 +1083,17 @@ async function del(id: string) {
           </button>
         </div>
         <div v-if="schedKind === 'once'">
-          <label class="mb-1 block text-xs font-medium text-slate-600">计划启动时间（服务器本地时区）</label>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">计划启动时间（服务器本地时区）</label>
           <input v-model="schedRunAt" type="datetime-local" class="input" />
         </div>
         <div v-else class="space-y-2.5">
           <div class="grid grid-cols-2 gap-3">
             <div>
-              <label class="mb-1 block text-xs font-medium text-slate-600">每日启动时刻（HH:MM）</label>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">每日启动时刻（HH:MM）</label>
               <input v-model="schedDailyTime" type="time" class="input" />
             </div>
             <div>
-              <label class="mb-1 block text-xs font-medium text-slate-600">随机抖动（±分钟）</label>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">随机抖动（±分钟）</label>
               <input v-model.number="schedJitter" type="number" min="0" max="180" class="input tabular-nums" />
             </div>
           </div>

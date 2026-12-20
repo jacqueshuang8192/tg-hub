@@ -764,7 +764,7 @@ async function del(id: string) {
           </button>
         </div>
         <div>
-          <label class="mb-1.5 block text-xs font-medium text-slate-600">
+          <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">
             单发送号每日私信上限（0 = 不限）
           </label>
           <input
@@ -782,7 +782,7 @@ async function del(id: string) {
       <!-- Multi-Sender Pool Selector -->
       <div class="surface-muted space-y-2 p-3.5">
         <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <span class="font-semibold text-slate-700">
+          <span class="font-semibold text-[var(--ink)]">
             发送账号轮询池（留空默认与读取账号相同；勾选多个将轮流发送，单号受限自动切下一号）
           </span>
           <button
@@ -829,7 +829,7 @@ async function del(id: string) {
       <!-- Mode specific config -->
       <div v-if="mode === 'list'" class="space-y-2">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <label class="text-xs font-medium text-slate-600">
+          <label class="text-xs font-medium text-[var(--ink-secondary)]">
             目标用户名 / ID 名单（每行一个，支持 @username、https://t.me/username 或数字用户 ID，自动去重）
           </label>
           <div class="flex items-center gap-1.5">
@@ -872,7 +872,7 @@ async function del(id: string) {
 
       <div v-if="mode === 'watch'" class="grid grid-cols-1 gap-3 md:grid-cols-2">
         <div class="space-y-1.5">
-          <label class="block text-xs font-medium text-slate-600">检测范围</label>
+          <label class="block text-xs font-medium text-[var(--ink-secondary)]">检测范围</label>
           <div class="segmented flex-wrap">
             <button
               type="button"
@@ -901,7 +901,7 @@ async function del(id: string) {
           </div>
         </div>
         <div>
-          <label class="mb-1 block text-xs font-medium text-slate-600">排除词（选填，每行一个，命中广告/同行词跳过）</label>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">排除词（选填，每行一个，命中广告/同行词跳过）</label>
           <textarea
             v-model="excludeKeywordsText"
             rows="2"
@@ -914,7 +914,7 @@ async function del(id: string) {
       <div v-if="mode === 'keyword'" class="grid grid-cols-1 gap-3 md:grid-cols-2">
         <div class="space-y-1.5">
           <div class="flex items-center justify-between gap-2">
-            <label class="text-xs font-medium text-slate-600">触发关键词（每行一个）</label>
+            <label class="text-xs font-medium text-[var(--ink-secondary)]">触发关键词（每行一个）</label>
             <AppSelect
               v-model="matchMode"
               :options="[
@@ -935,7 +935,7 @@ async function del(id: string) {
           ></textarea>
         </div>
         <div class="space-y-1.5">
-          <label class="block text-xs font-medium text-slate-600">
+          <label class="block text-xs font-medium text-[var(--ink-secondary)]">
             负面排除词（选填，每行一个；含排除词的消息不触发）
           </label>
           <textarea
@@ -995,7 +995,7 @@ async function del(id: string) {
             </label>
             <label
               v-if="!captureOnly"
-              class="flex cursor-pointer items-center gap-2 text-slate-700"
+              class="flex cursor-pointer items-center gap-2 text-[var(--ink)]"
               title="发私信前发送「正在输入」状态并停顿 1–2 秒，提升真人拟真度"
             >
               <input v-model="simulateTyping" type="checkbox" />
@@ -1019,7 +1019,7 @@ async function del(id: string) {
       <template v-if="!captureOnly">
       <div class="flex flex-wrap items-end gap-4">
         <div>
-          <label class="mb-1.5 block text-xs font-medium text-slate-600">发送内容模式</label>
+          <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">发送内容模式</label>
           <div class="segmented">
             <button
               type="button"
@@ -1056,11 +1056,11 @@ async function del(id: string) {
           </div>
         </div>
         <div class="w-40">
-          <label class="mb-1.5 block text-xs font-medium text-slate-600">单条间隔（秒）</label>
+          <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">单条间隔（秒）</label>
           <input v-model.number="interval" type="number" min="1" max="86400" class="input tabular-nums" />
         </div>
         <div class="w-40">
-          <label class="mb-1.5 block text-xs font-medium text-slate-600">随机上限（留空固定）</label>
+          <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">随机上限（留空固定）</label>
           <input
             v-model="intervalMax"
             type="number"
@@ -1072,7 +1072,7 @@ async function del(id: string) {
         </div>
         <div>
           <label
-            class="mb-1.5 block text-xs font-medium text-slate-600"
+            class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]"
             title="留空表示 24 小时发送；设置后处于非活跃静默时段将自动休眠等待至窗口开启再发送"
           >
             活跃时段（留空全天）
@@ -1087,7 +1087,7 @@ async function del(id: string) {
 
       <div v-if="contentMode === 'text'" class="space-y-2">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <label class="text-xs font-medium text-slate-600">
+          <label class="text-xs font-medium text-[var(--ink-secondary)]">
             私信文字（支持 Spintax 与
             <code v-pre>{{name}}</code> / <code v-pre>{{first_name}}</code> / <code v-pre>{{username}}</code> /
             <code v-pre>{{group_title}}</code> / <code v-pre>{{keyword}}</code>）
@@ -1147,7 +1147,7 @@ async function del(id: string) {
             </button>
           </div>
           <label class="dropzone flex min-w-[220px] flex-1 cursor-pointer flex-col justify-center px-4 py-3.5">
-            <span class="flex items-center gap-1.5 text-xs font-medium text-slate-700">
+            <span class="flex items-center gap-1.5 text-xs font-medium text-[var(--ink)]">
               <ImagePlus class="h-4 w-4 text-slate-400" />
               {{ uploadingImg ? '图片上传中…' : '选择单张或多张私信配图（自动轮换）' }}
             </span>
@@ -1193,7 +1193,7 @@ async function del(id: string) {
             </button>
           </div>
           <label class="dropzone flex min-w-[220px] flex-1 cursor-pointer flex-col justify-center px-4 py-3.5">
-            <span class="flex items-center gap-1.5 text-xs font-medium text-slate-700">
+            <span class="flex items-center gap-1.5 text-xs font-medium text-[var(--ink)]">
               <FileUp class="h-4 w-4 text-slate-400" />
               {{ uploadingMedia ? '附件上传中…' : '选择私信视频 / PDF 资料 / 文档（最大 25MB，多目标秒复用）' }}
             </span>
@@ -1223,15 +1223,15 @@ async function del(id: string) {
       </div>
       <div v-else class="space-y-2">
         <div>
-          <label class="mb-1.5 block text-xs font-medium text-slate-600">单条频道消息链接</label>
+          <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">单条频道消息链接</label>
           <input v-model="link" class="input mono" placeholder="https://t.me/channelname/123" />
         </div>
-        <label class="flex cursor-pointer items-center gap-2 text-xs text-slate-700">
+        <label class="flex cursor-pointer items-center gap-2 text-xs text-[var(--ink)]">
           <input type="checkbox" v-model="dropAuthor" />
           <span>无来源复制转发（隐藏原频道转发标识）</span>
         </label>
       </div>
-      <div class="flex flex-wrap items-center gap-4 text-xs text-slate-600">
+      <div class="flex flex-wrap items-center gap-4 text-xs text-[var(--ink-secondary)]">
         <label class="flex cursor-pointer items-center gap-1.5">
           <input type="checkbox" v-model="noWebpage" />
           <span>关闭链接大卡片预览</span>
@@ -1245,11 +1245,11 @@ async function del(id: string) {
 
       <div class="surface-muted flex flex-wrap items-center justify-between gap-3 px-4 py-3">
         <div class="space-y-1.5">
-          <label class="flex cursor-pointer items-center gap-2.5 text-xs text-slate-700">
+          <label class="flex cursor-pointer items-center gap-2.5 text-xs text-[var(--ink)]">
             <input type="checkbox" v-model="useDedupLedger" />
             <span>接入全局防重账本与黑名单（跳过已触达及拉黑用户，支持全模式防重复骚扰）</span>
           </label>
-          <label v-if="!captureOnly" class="flex cursor-pointer items-center gap-2.5 text-xs text-slate-700">
+          <label v-if="!captureOnly" class="flex cursor-pointer items-center gap-2.5 text-xs text-[var(--ink)]">
             <input type="checkbox" v-model="consent" />
             <span>我确认本次将接收消息的人员已同意接收此次私信（单号遇限流自动切换号池或冷却，绝不重复重发）</span>
           </label>
@@ -1313,7 +1313,7 @@ async function del(id: string) {
                 </span>
                 <span v-else>—</span>
               </td>
-              <td class="text-xs text-slate-600">
+              <td class="text-xs text-[var(--ink-secondary)]">
                 {{ t.summary }}
                 <span v-if="t.countdown" class="tabular-nums ml-1 font-medium text-[#1e56d9]">· {{ t.countdown }}</span>
               </td>

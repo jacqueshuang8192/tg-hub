@@ -1100,7 +1100,7 @@ function activityBadgeClass(label?: string): string {
               title="将已选线索写入全局防重黑名单并标为无效/跳过"
               @click="batchBlacklistSelected"
             >
-              <ShieldBan class="h-3 w-3 text-amber-600" />
+              <ShieldBan class="h-3 w-3 text-amber-600 dark:text-amber-400" />
               批量拉黑
             </button>
             <button

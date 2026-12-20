@@ -431,7 +431,7 @@ function confirm() {
             </button>
             <button
               type="button"
-              class="ml-1 text-[var(--muted)] hover:text-rose-600"
+              class="ml-1 text-[var(--muted)] hover:text-rose-600 dark:hover:text-rose-400"
               title="删除方案"
               @click="removePreset(p.id)"
             >
@@ -472,7 +472,7 @@ function confirm() {
         </div>
 
         <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div class="flex flex-wrap items-center gap-3 text-slate-600">
+          <div class="flex flex-wrap items-center gap-3 text-[var(--ink-secondary)]">
             <label class="flex cursor-pointer items-center gap-1.5">
               <input type="checkbox" v-model="onlyPostable" />
               <span>仅可发言</span>

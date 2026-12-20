@@ -313,7 +313,7 @@ async function retryFailedCurrent() {
             title="仅针对明确失败的目标项创建重跑任务（自动跳过已完成与结果未知项）"
             @click="retryFailedCurrent"
           >
-            <RotateCcw class="h-3.5 w-3.5 text-amber-600" />
+            <RotateCcw class="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
             仅重跑失败
           </button>
           <button

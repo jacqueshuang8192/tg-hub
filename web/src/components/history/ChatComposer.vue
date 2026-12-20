@@ -523,7 +523,7 @@ onBeforeUnmount(() => {
           <button
             v-if="canDeleteTemplate(tpl)"
             type="button"
-            class="cursor-pointer border-l border-[var(--line-subtle)] px-1.5 py-1 text-[var(--muted)] hover:bg-rose-500/10 hover:text-rose-600"
+            class="cursor-pointer border-l border-[var(--line-subtle)] px-1.5 py-1 text-[var(--muted)] hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
             title="删除该快捷话术"
             @click.stop="removeQuickTemplate(tpl)"
           >

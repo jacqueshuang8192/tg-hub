@@ -1442,7 +1442,7 @@ onBeforeUnmount(() => {
                     :title="entry.msg.pinned ? '取消置顶消息' : '静默置顶消息'"
                     @click="togglePinMessage(entry.msg)"
                   >
-                    <PinOff v-if="entry.msg.pinned" class="h-3 w-3 text-amber-600" />
+                    <PinOff v-if="entry.msg.pinned" class="h-3 w-3 text-amber-600 dark:text-amber-400" />
                     <Pin v-else class="h-3 w-3" />
                   </button>
                   <button
@@ -1464,7 +1464,7 @@ onBeforeUnmount(() => {
                   </button>
                   <button
                     type="button"
-                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-rose-500 hover:bg-rose-50 hover:text-rose-700"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-rose-500 hover:bg-rose-50 hover:text-rose-700 dark:text-rose-400 dark:hover:bg-rose-500/15 dark:hover:text-rose-300"
                     title="撤回 / 删除此消息"
                     @click="deleteOwnMessage(entry.msg)"
                   >
@@ -1798,7 +1798,7 @@ onBeforeUnmount(() => {
                     :title="entry.msg.pinned ? '取消置顶消息' : '静默置顶消息'"
                     @click="togglePinMessage(entry.msg)"
                   >
-                    <PinOff v-if="entry.msg.pinned" class="h-3 w-3 text-amber-600" />
+                    <PinOff v-if="entry.msg.pinned" class="h-3 w-3 text-amber-600 dark:text-amber-400" />
                     <Pin v-else class="h-3 w-3" />
                   </button>
                   <button

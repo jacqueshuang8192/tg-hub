@@ -837,7 +837,7 @@ function crmStatusLabel(st?: string): string {
               <span class="mono max-w-[180px] truncate text-[11px] text-[var(--ink)]">已附配图</span>
               <button
                 type="button"
-                class="text-rose-500 hover:text-rose-700"
+                class="text-rose-500 hover:text-rose-700 dark:text-rose-400 dark:hover:text-rose-300"
                 @click="
                   () => {
                     ruleImagePath = null
@@ -859,7 +859,7 @@ function crmStatusLabel(st?: string): string {
               <span class="mono max-w-[160px] truncate text-[11px] text-[var(--ink)]">{{ ruleFileName || '已附文件' }}</span>
               <button
                 type="button"
-                class="text-rose-500 hover:text-rose-700"
+                class="text-rose-500 hover:text-rose-700 dark:text-rose-400 dark:hover:text-rose-300"
                 @click="
                   () => {
                     ruleFilePath = null
@@ -1255,7 +1255,7 @@ function crmStatusLabel(st?: string): string {
               <button
                 v-if="groupTargets.length > 0"
                 type="button"
-                class="text-[11px] text-[var(--muted)] hover:text-rose-600"
+                class="text-[11px] text-[var(--muted)] hover:text-rose-600 dark:hover:text-rose-400"
                 @click="groupTargets = []"
               >
                 清空
@@ -1280,7 +1280,7 @@ function crmStatusLabel(st?: string): string {
               <span class="text-[10px] text-[var(--muted)]">({{ g.account_label }})</span>
               <button
                 type="button"
-                class="ml-0.5 text-[var(--muted)] hover:text-rose-600"
+                class="ml-0.5 text-[var(--muted)] hover:text-rose-600 dark:hover:text-rose-400"
                 @click="removeGroupTarget(g.account_id, g.group_id)"
               >
                 <X class="h-3 w-3" />
@@ -1444,8 +1444,8 @@ function crmStatusLabel(st?: string): string {
               <td class="font-medium text-[var(--ink)]">{{ t.name }}</td>
               <td><span class="badge" :class="statusBadgeClass(t.status)">{{ t.status }}</span></td>
               <td class="tabular-nums text-xs">
-                <span class="font-semibold text-emerald-700">{{ t.succeeded }}</span> /
-                <span class="font-semibold text-rose-600">{{ t.failed }}</span>
+                <span class="font-semibold text-emerald-700 dark:text-emerald-400">{{ t.succeeded }}</span> /
+                <span class="font-semibold text-rose-600 dark:text-rose-400">{{ t.failed }}</span>
               </td>
               <td class="text-xs text-[var(--muted)]">{{ t.summary }}</td>
               <td class="text-right">

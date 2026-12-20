@@ -399,7 +399,7 @@ async function del(id: string) {
           <button
             v-if="selectedPresetId"
             type="button"
-            class="btn btn-ghost btn-xs text-rose-600"
+            class="btn btn-ghost btn-xs text-rose-600 dark:text-rose-400"
             title="删除当前选中的搬运预设"
             @click="removeSelectedPreset"
           >

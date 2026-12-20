@@ -687,7 +687,7 @@ async function del(id: string) {
               title="使用单个健康账号无痕探测目标链接有效性、群人数、是否纯广播频道或需审批（单次上限 50 条）"
               @click="runPrecheckLinks"
             >
-              <SearchCheck class="h-3.5 w-3.5 text-emerald-600" />
+              <SearchCheck class="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
               {{ prechecking ? '验活探测中…' : '批量验活' }}
             </button>
           </div>
@@ -1070,9 +1070,9 @@ async function del(id: string) {
                 <td class="font-medium text-[var(--ink)]">{{ t.name }}</td>
                 <td><span class="badge" :class="statusBadgeClass(t.status)">{{ t.status }}</span></td>
                 <td class="tabular-nums text-xs">
-                  <span class="font-semibold text-emerald-700">{{ t.succeeded }}</span> /
-                  <span class="text-amber-700">{{ t.skipped }}</span> /
-                  <span class="font-semibold text-rose-600">{{ t.failed }}</span>
+                  <span class="font-semibold text-emerald-700 dark:text-emerald-400">{{ t.succeeded }}</span> /
+                  <span class="text-amber-700 dark:text-amber-400">{{ t.skipped }}</span> /
+                  <span class="font-semibold text-rose-600 dark:text-rose-400">{{ t.failed }}</span>
                   <span class="text-[var(--muted)]">（共 {{ t.total }}）</span>
                 </td>
                 <td class="text-xs text-[var(--muted)]">

@@ -396,7 +396,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
             title="批量删除状态为已失效且当前未绑任何账号的闲置代理"
             @click="pruneFailed"
           >
-            <Trash2 class="h-3.5 w-3.5 text-rose-600" />
+            <Trash2 class="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />
             {{ pruning ? '清理中…' : '清理闲置失效' }}
           </button>
           <button
@@ -550,7 +550,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
                     {{ p.latency_ms }}ms
                   </span>
                 </div>
-                <div v-if="p.last_error" class="mt-0.5 max-w-[200px] truncate text-[11px] text-rose-600" :title="p.last_error">
+                <div v-if="p.last_error" class="mt-0.5 max-w-[200px] truncate text-[11px] text-rose-600 dark:text-rose-400" :title="p.last_error">
                   {{ p.last_error }}
                 </div>
               </td>
@@ -618,7 +618,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
                   <button class="btn btn-xs" :disabled="testing" @click="testAll([p.id])">测速</button>
                   <button
                     v-if="!isAccountScoped"
-                    class="btn btn-ghost btn-xs text-rose-600"
+                    class="btn btn-ghost btn-xs text-rose-600 dark:text-rose-400"
                     title="从代理池删除此节点"
                     @click="removeProxy(p)"
                   >

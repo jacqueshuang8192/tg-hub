@@ -294,7 +294,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
               <input v-model="twoFaNewPass" type="password" class="input" placeholder="输入新密码（至少 4 位）" />
             </div>
             <div>
-              <label class="mb-1 block text-xs font-medium text-slate-600">密码提示（可选）</label>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">密码提示（可选）</label>
               <input v-model="twoFaHint" class="input" placeholder="方便记忆的提示词" />
             </div>
           </div>

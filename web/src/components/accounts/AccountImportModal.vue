@@ -210,11 +210,11 @@ async function doImport() {
             @dragleave.prevent="importDragging = false"
             @drop.prevent="onDropFiles"
           >
-            <Upload class="h-6 w-6 text-[#1e56d9]" />
-            <span class="mt-2 text-[13px] font-medium text-slate-700">
+            <Upload class="h-6 w-6 text-[var(--accent)]" />
+            <span class="mt-2 text-[13px] font-medium text-[var(--ink)]">
               点击选择或拖入协议号 / Pyrogram session / tdata ZIP 压缩包
             </span>
-            <span class="mt-1 text-xs text-slate-400">
+            <span class="mt-1 text-xs text-[var(--muted)]">
               自动配对 Telethon/Pyrogram .session + .json，或自动识别 Telegram Desktop tdata ZIP
             </span>
             <span v-if="importFiles.length > 0" class="badge badge-blue mt-3 tabular-nums">
@@ -223,13 +223,13 @@ async function doImport() {
             <input type="file" multiple accept=".session,.json,.zip" class="hidden" @change="onPickFiles" />
           </label>
           <div>
-            <label class="mb-1 block text-xs font-medium text-slate-600">tdata 本地密码（仅加密 tdata 需填，通常留空）</label>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">tdata 本地密码（仅加密 tdata 需填，通常留空）</label>
             <input v-model="importPasscode" type="password" class="input" placeholder="无本地密码留空" />
           </div>
         </template>
         <template v-else>
           <div>
-            <label class="mb-1 block text-xs font-medium text-slate-600">
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
               Telethon v1 StringSession（每行一条，以字符 1 开头）
             </label>
             <textarea
@@ -238,7 +238,7 @@ async function doImport() {
               class="textarea mono text-xs"
               placeholder="1BVtsOHoBu...&#10;1AgAOMTQ5..."
             ></textarea>
-            <p class="mt-1 text-[11px] text-slate-400">
+            <p class="mt-1 text-[11px] text-[var(--muted)]">
               自动沿用已有账号 API 配置（或桌面端默认 API），导入后可直接一键检测登录读取真实手机号。
             </p>
           </div>
@@ -246,7 +246,7 @@ async function doImport() {
 
         <div
           v-if="importErrors.length > 0"
-          class="max-h-28 overflow-y-auto rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700"
+          class="max-h-28 overflow-y-auto rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200"
         >
           <div class="font-semibold">以下条目校验未通过：</div>
           <ul class="mt-1 list-disc pl-4">
@@ -256,11 +256,11 @@ async function doImport() {
 
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div>
-            <label class="mb-1 block text-xs font-medium text-slate-600">批量备注（可选）</label>
-            <input v-model="importRemark" class="input" placeholder="如：美区号-批次A" />
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">批量备注（可选）</label>
+            <input v-model="importRemark" class="input" maxlength="100" placeholder="如：美区号-批次A" />
           </div>
           <div>
-            <label class="mb-1 block text-xs font-medium text-slate-600">初始分组标签（可选，逗号分隔）</label>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">初始分组标签（可选，逗号分隔）</label>
             <input v-model="importTagsText" class="input" placeholder="如：新号池, 欧美, 客服号" />
             <div v-if="quickImportTags.length > 0" class="mt-1.5 flex flex-wrap gap-1">
               <button
@@ -280,7 +280,7 @@ async function doImport() {
             </div>
           </div>
           <div class="sm:col-span-2">
-            <label class="mb-1 block text-xs font-medium text-slate-600">默认连接方式</label>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">默认连接方式</label>
             <AppSelect
               v-model="importConn.mode"
               :options="[

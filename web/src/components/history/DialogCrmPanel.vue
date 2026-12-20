@@ -372,7 +372,7 @@ function intentLabel(level: string): string {
         </button>
         <button
           v-if="dialogNote"
-          class="btn btn-ghost btn-xs shrink-0 text-rose-600"
+          class="btn btn-ghost btn-xs shrink-0 text-rose-600 dark:text-rose-400"
           :disabled="crmSaving"
           title="删除该会话的协同备注与跟进认领记录"
           @click="clearDialogCrmNote"
@@ -428,7 +428,7 @@ function intentLabel(level: string): string {
       <button
         v-if="dialogNote?.follow_up_at"
         type="button"
-        class="btn btn-ghost btn-xs text-rose-600"
+        class="btn btn-ghost btn-xs text-rose-600 dark:text-rose-400"
         :disabled="crmSaving"
         @click="applyQuickFollowUp('clear')"
       >

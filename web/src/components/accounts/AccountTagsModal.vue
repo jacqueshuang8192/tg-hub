@@ -141,7 +141,7 @@ async function submitTagsModal() {
 
       <div v-if="!targetAccount && tagBatchMode === 'replace'" class="space-y-3">
         <div>
-          <label class="mb-1.5 block text-xs font-medium text-slate-600">
+          <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">
             第一步：移除旧标签（逗号分隔，如：新号, 养号期）
           </label>
           <input
@@ -152,7 +152,7 @@ async function submitTagsModal() {
           />
         </div>
         <div>
-          <label class="mb-1.5 block text-xs font-medium text-slate-600">
+          <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">
             第二步：追加新标签（逗号分隔，如：群发主力, 客服专号）
           </label>
           <input
@@ -168,7 +168,7 @@ async function submitTagsModal() {
       </div>
 
       <div v-else>
-        <label class="mb-1.5 block text-xs font-medium text-slate-600">标签列表</label>
+        <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">标签列表</label>
         <input
           v-model="tagDraftText"
           class="input"

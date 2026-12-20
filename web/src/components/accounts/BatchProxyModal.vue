@@ -118,7 +118,7 @@ async function submit() {
             class="textarea mono text-xs leading-relaxed"
             placeholder="socks5://user:pass@1.2.3.4:1080&#10;http://user:pass@5.6.7.8:8080&#10;9.10.11.12:1080:user:pass&#10;13.14.15.16:7890"
           ></textarea>
-          <label class="flex cursor-pointer items-center gap-2 text-xs text-slate-600">
+          <label class="flex cursor-pointer items-center gap-2 text-xs text-[var(--ink-secondary)]">
             <input type="checkbox" v-model="cycle" />
             <span>代理条数少于账号数时自动循环复用</span>
           </label>

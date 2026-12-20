@@ -239,11 +239,11 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 
         <div class="grid grid-cols-2 gap-3 border-t border-[var(--line-subtle)] pt-3">
           <div>
-            <label class="mb-1 block font-medium text-slate-600">单号间隔（秒）</label>
+            <label class="mb-1 block font-medium text-[var(--ink-secondary)]">单号间隔（秒）</label>
             <input v-model.number="interval" type="number" min="0" max="600" class="input tabular-nums" />
           </div>
           <div>
-            <label class="mb-1 block font-medium text-slate-600">执行并发数</label>
+            <label class="mb-1 block font-medium text-[var(--ink-secondary)]">执行并发数</label>
             <AppSelect
               v-model="concurrency"
               :options="[

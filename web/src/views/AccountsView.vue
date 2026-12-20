@@ -718,7 +718,7 @@ function openJoinedGroups(a: AccountRecord) {
             title="针对双向受限账号批量向 @SpamBot 提交多步自动申诉解封"
             @click="showSpamAppeal = true"
           >
-            <LifeBuoy class="h-3.5 w-3.5 text-amber-600" />
+            <LifeBuoy class="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
             @SpamBot 申诉
           </button>
           <button
@@ -1254,8 +1254,8 @@ function openJoinedGroups(a: AccountRecord) {
             "
           >
             <span class="flex items-center gap-1.5">
-              <CheckCircle2 v-if="connTestResult.ok" class="h-3.5 w-3.5 shrink-0 text-emerald-600" />
-              <ShieldAlert v-else class="h-3.5 w-3.5 shrink-0 text-rose-600" />
+              <CheckCircle2 v-if="connTestResult.ok" class="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+              <ShieldAlert v-else class="h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
               {{ connTestResult.message }}
             </span>
             <span v-if="connTestResult.latency_ms > 0" class="mono shrink-0 font-semibold">
@@ -1388,7 +1388,7 @@ function openJoinedGroups(a: AccountRecord) {
     >
       <div class="modal-panel w-full max-w-lg space-y-3.5 p-6">
         <div class="flex items-center gap-2">
-          <LifeBuoy class="h-4.5 w-4.5 text-amber-600" />
+          <LifeBuoy class="h-4.5 w-4.5 text-amber-600 dark:text-amber-400" />
           <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">
             @SpamBot 批量自动申诉解封（已选 {{ selectedIds.size }} 个账号）
           </h3>
