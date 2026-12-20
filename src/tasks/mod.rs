@@ -70,6 +70,23 @@ pub fn classify_runtime_issue_from_note(note: &str) -> Option<AccountRuntimeIssu
     None
 }
 
+/// 判断一条任务明细状态在断点恢复（`resume_task`）时是否应自动跳过（涵盖全部终态与结果未知保护态，避免对已体检的双向账号重复请求 `@SpamBot`）。
+pub(crate) fn is_resume_skipped_item_state(state: &str) -> bool {
+    matches!(
+        state,
+        "成功"
+            | "跳过"
+            | "结果未知"
+            | "待审核"
+            | "已静音并归档"
+            | "可用"
+            | "正常"
+            | "双向受限"
+            | "永久受限"
+            | "登录失效"
+    )
+}
+
 /// 判断一条任务是否属于 7×24 常驻监听或无限循环任务（适合容器重启后自动续跑）。
 pub fn is_resident_task(task: &TaskRecord) -> bool {
     match task.kind {
@@ -512,14 +529,11 @@ impl TaskManager {
             )));
         }
 
-        // Collect item keys that must NOT be re-executed on resume (completed, skipped, pending approval, or uncertain)
+        // Collect item keys that must NOT be re-executed on resume (completed, skipped, pending approval, finalized check results, or uncertain)
         let items = self.storage.list_task_items(task_id)?;
         let mut skip_keys = HashSet::new();
         for it in &items {
-            if matches!(
-                it.state.as_str(),
-                "成功" | "跳过" | "结果未知" | "待审核" | "已静音并归档" | "可用"
-            ) {
+            if is_resume_skipped_item_state(&it.state) {
                 skip_keys.insert(it.item_key.clone());
             }
         }

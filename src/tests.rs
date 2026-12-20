@@ -10990,3 +10990,221 @@ fn test_round56_fatal_autoreply_classifier_and_settings_restore_bounds() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round57_sse_scope_revocation_resume_states_and_apikey_me() {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::body::{Body, to_bytes};
+    use axum::extract::State;
+    use axum::http::Request;
+    use axum::response::IntoResponse;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::{AppState, apply_scoped_sse_filter};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter, generate_api_key, me_handler};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, ApiKeyRecord, LogEntry, SseEvent};
+    use crate::storage::Storage;
+    use crate::tasks::{TaskManager, is_resume_skipped_item_state};
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. 断点续跑状态判定：涵盖 @SpamBot 终态结果（正常/双向受限/永久受限/登录失效）且保留可重试失败态
+    for skipped in [
+        "成功",
+        "跳过",
+        "结果未知",
+        "待审核",
+        "已静音并归档",
+        "可用",
+        "正常",
+        "双向受限",
+        "永久受限",
+        "登录失效",
+    ] {
+        assert!(is_resume_skipped_item_state(skipped), "expected resume skip for {skipped}");
+    }
+    for retryable in ["失败", "未完成", "未通过", "检测失败", "连接失败", "连接超时", "执行中"] {
+        assert!(
+            !is_resume_skipped_item_state(retryable),
+            "must NOT skip retryable state {retryable}"
+        );
+    }
+
+    // 2. 标签隔离 SSE：账号被移出授权标签后立刻下发 AccountDeleted 且同步阻断该手机号后续 LogAdded 推送
+    let scoped = AuthPrincipal {
+        username: "op_south".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["华南".into()],
+    };
+    let mk_acc = |id: &str, phone: &str, tags: Vec<&str>| AccountRecord {
+        id: id.into(),
+        session_path: format!("/tmp/{id}.session"),
+        json_path: format!("/tmp/{id}.json"),
+        phone: phone.into(),
+        fingerprint: format!("fp_{id}"),
+        name: id.into(),
+        username: String::new(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: tags.into_iter().map(String::from).collect(),
+        is_master: false,
+        created_at: "2026-01-01 00:00:00".into(),
+        updated_at: "2026-01-01 00:00:00".into(),
+    };
+
+    let mut allowed_accounts = HashMap::from([
+        ("a1".to_string(), "+15550001".to_string()),
+        ("a2".to_string(), "+15550002".to_string()),
+    ]);
+    let mut allowed_tasks = HashSet::new();
+
+    // 将 a1 改标为「华东」（移出华南）
+    let reassigned = apply_scoped_sse_filter(
+        SseEvent::AccountUpdated(Box::new(mk_acc("a1", "+15550001", vec!["华东"]))),
+        &scoped,
+        "op_south",
+        &mut allowed_accounts,
+        &mut allowed_tasks,
+    );
+    match reassigned {
+        Some(SseEvent::AccountDeleted { id }) => assert_eq!(id, "a1"),
+        other => panic!("expected AccountDeleted(a1) on tag removal, got {other:?}"),
+    }
+    assert!(!allowed_accounts.contains_key("a1"));
+
+    // 紧接着产生 +15550001 的操作日志，必须被彻底拦截
+    let leaked_log = apply_scoped_sse_filter(
+        SseEvent::LogAdded(LogEntry {
+            id: "l1".into(),
+            time: "2026-01-01 00:01:00".into(),
+            phone: "+15550001".into(),
+            op: "群发".into(),
+            state: "成功".into(),
+            note: "华东机密".into(),
+            operator: "op_east".into(),
+        }),
+        &scoped,
+        "op_south",
+        &mut allowed_accounts,
+        &mut allowed_tasks,
+    );
+    assert!(leaked_log.is_none(), "revoked account phone log must NOT leak over SSE");
+
+    // 仍归属华南的 a2 (+15550002) 日志继续正常透传
+    let ok_log = apply_scoped_sse_filter(
+        SseEvent::LogAdded(LogEntry {
+            id: "l2".into(),
+            time: "2026-01-01 00:01:05".into(),
+            phone: "+15550002".into(),
+            op: "群发".into(),
+            state: "成功".into(),
+            note: "华南正常".into(),
+            operator: "op_south".into(),
+        }),
+        &scoped,
+        "op_south",
+        &mut allowed_accounts,
+        &mut allowed_tasks,
+    );
+    assert!(ok_log.is_some());
+
+    // 3. /api/auth/me 原生支持开放 API Key 自检（启用放行并返回 auth_kind/role/allowed_tags，禁用拒绝）
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r57_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _rx) = broadcast::channel::<SseEvent>(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    let (raw_key, key_prefix, key_hash) = generate_api_key();
+    let mut rec = ApiKeyRecord {
+        id: "k_r57".into(),
+        name: "n8n-bot".into(),
+        key_prefix,
+        key_hash,
+        role: "operator".into(),
+        allowed_tags: vec!["华南".into()],
+        enabled: true,
+        last_used_at: String::new(),
+        created_at: "2026-01-01 00:00:00".into(),
+    };
+    st.upsert_api_key(&rec).unwrap();
+
+    let req_ok = Request::builder()
+        .uri("/api/auth/me")
+        .header("x-api-key", &raw_key)
+        .body(Body::empty())
+        .unwrap();
+    let resp_ok = me_handler(State(state.clone()), req_ok).await.into_response();
+    let bytes_ok = to_bytes(resp_ok.into_body(), 1024 * 64).await.unwrap();
+    let body_ok: serde_json::Value = serde_json::from_slice(&bytes_ok).unwrap();
+    assert_eq!(body_ok["authenticated"], true);
+    assert_eq!(body_ok["auth_kind"], "api_key");
+    assert_eq!(body_ok["username"], "apikey:n8n-bot");
+    assert_eq!(body_ok["role"], "operator");
+    assert_eq!(body_ok["allowed_tags"], serde_json::json!(["华南"]));
+
+    // 禁用该 API Key 后再调 /api/auth/me 必须返回 authenticated: false
+    rec.enabled = false;
+    st.upsert_api_key(&rec).unwrap();
+    let req_dis = Request::builder()
+        .uri("/api/auth/me")
+        .header("x-api-key", &raw_key)
+        .body(Body::empty())
+        .unwrap();
+    let resp_dis = me_handler(State(state), req_dis).await.into_response();
+    let bytes_dis = to_bytes(resp_dis.into_body(), 1024 * 64).await.unwrap();
+    let body_dis: serde_json::Value = serde_json::from_slice(&bytes_dis).unwrap();
+    assert_eq!(body_dis["authenticated"], false);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

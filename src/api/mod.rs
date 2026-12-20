@@ -13,7 +13,7 @@ pub mod history;
 pub mod profile;
 pub mod system;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -516,21 +516,115 @@ pub(crate) fn filter_sse_event_for_role(
     }
 }
 
-/// 核验 SSE 长连接对应主体的令牌版本或开放 API Key 是否仍有效（改密/禁用子账号或吊销 API Key 时即时断开推送流）。
+/// 核验 SSE 长连接对应主体的令牌版本、角色、标签范围或开放 API Key 是否仍有效（改密/禁用/收窄标签或吊销 API Key 时即时断开推送流）。
 fn is_sse_principal_active(state: &AppState, principal: &AuthPrincipal) -> bool {
     if let Some(ref kid) = principal.api_key_id {
         return state
             .storage
             .list_api_keys()
-            .map(|keys| keys.iter().any(|k| k.id == *kid && k.enabled))
+            .map(|keys| {
+                keys.iter().any(|k| {
+                    k.id == *kid
+                        && k.enabled
+                        && k.role == principal.role
+                        && (k.role == "admin" || k.allowed_tags == principal.allowed_tags)
+                })
+            })
             .unwrap_or(false);
     }
     if principal.is_primary_admin {
         return state.token_version.load(Ordering::Relaxed) == principal.token_version;
     }
     match state.storage.get_panel_user_by_username(&principal.username) {
-        Ok(Some(u)) => u.enabled && u.token_version == principal.token_version && u.role == principal.role,
+        Ok(Some(u)) => {
+            u.enabled
+                && u.token_version == principal.token_version
+                && u.role == principal.role
+                && (u.role == "admin" || u.allowed_tags == principal.allowed_tags)
+        }
         _ => false,
+    }
+}
+
+/// 账号标签隔离模式下的单条 SSE 事件同步过滤与权限回收：
+/// - 使用 `allowed_accounts: HashMap<account_id, lowercase_phone>` 保持账号 ID 与手机号严格一致；
+/// - 当账号被移出当前子账号授权标签时，立刻从 `allowed_accounts` 移除（同步阻断后续同手机号日志泄露）
+///   并将事件转为 `AccountDeleted`，通知前端实时下线该账号卡片。
+pub(crate) fn apply_scoped_sse_filter(
+    ev: SseEvent,
+    principal: &AuthPrincipal,
+    principal_user_lower: &str,
+    allowed_accounts: &mut HashMap<String, String>,
+    allowed_task_ids: &mut HashSet<String>,
+) -> Option<SseEvent> {
+    match ev {
+        SseEvent::AccountUpdated(acc) => {
+            if principal.allows_account(&acc) {
+                allowed_accounts
+                    .insert(acc.id.clone(), acc.phone.trim().to_ascii_lowercase());
+                Some(SseEvent::AccountUpdated(acc))
+            } else if allowed_accounts.remove(&acc.id).is_some() {
+                Some(SseEvent::AccountDeleted { id: acc.id })
+            } else {
+                None
+            }
+        }
+        SseEvent::AccountDeleted { id } => {
+            if allowed_accounts.remove(&id).is_some() {
+                Some(SseEvent::AccountDeleted { id })
+            } else {
+                None
+            }
+        }
+        SseEvent::TaskUpdated(task) => {
+            let acc_id_set: HashSet<String> = allowed_accounts.keys().cloned().collect();
+            if system::task_allowed_for_principal(&task, principal, &acc_id_set) {
+                allowed_task_ids.insert(task.id.clone());
+                Some(SseEvent::TaskUpdated(task))
+            } else {
+                allowed_task_ids.remove(&task.id);
+                None
+            }
+        }
+        SseEvent::TaskCountdown { id, countdown } => {
+            if allowed_task_ids.contains(&id) {
+                Some(SseEvent::TaskCountdown { id, countdown })
+            } else {
+                None
+            }
+        }
+        SseEvent::TaskItemUpdated(item) => {
+            if allowed_task_ids.contains(&item.task_id) {
+                Some(SseEvent::TaskItemUpdated(item))
+            } else {
+                None
+            }
+        }
+        SseEvent::TaskDeleted { id } => {
+            if !allowed_task_ids.contains(&id) {
+                return None;
+            }
+            if principal.role != "support" {
+                allowed_task_ids.remove(&id);
+            }
+            Some(SseEvent::TaskDeleted { id })
+        }
+        SseEvent::LogAdded(entry) => {
+            let p = entry.phone.trim().to_ascii_lowercase();
+            let op_match = !principal_user_lower.is_empty()
+                && entry.operator.trim().to_ascii_lowercase() == principal_user_lower;
+            let visible = if p.is_empty() || p == "-" {
+                op_match
+            } else {
+                allowed_accounts.values().any(|ap| !ap.is_empty() && ap == &p)
+            };
+            if visible {
+                Some(SseEvent::LogAdded(entry))
+            } else {
+                None
+            }
+        }
+        SseEvent::Heartbeat { ts } => Some(SseEvent::Heartbeat { ts }),
     }
 }
 
@@ -541,10 +635,9 @@ async fn sse_handler(
     let mut rx = state.sse_tx.subscribe();
     let shutdown_cancel = state.shutdown_cancel.clone();
     let is_scoped = principal.is_account_scoped();
-    // 建连时预先缓存有权限的账号 ID / 手机号集合与受权任务 ID 集合，保障标签隔离与客服角色下 SSE 零越权泄露
-    let (mut allowed_account_ids, mut allowed_phones, mut allowed_task_ids): (
-        HashSet<String>,
-        HashSet<String>,
+    // 建连时预先缓存有权限的 (account_id -> phone) 映射与受权任务 ID 集合，保障标签隔离与客服角色下 SSE 零越权泄露
+    let (mut allowed_accounts, mut allowed_task_ids): (
+        HashMap<String, String>,
         HashSet<String>,
     ) = if principal.role == "support" || is_scoped {
         let storage = state.storage.clone();
@@ -556,12 +649,11 @@ async fn sse_handler(
                 .into_iter()
                 .filter(|a| p_clone.allows_account(a))
                 .collect();
-            let acc_ids: HashSet<String> = accs.iter().map(|a| a.id.clone()).collect();
-            let phones: HashSet<String> = accs
+            let acc_map: HashMap<String, String> = accs
                 .iter()
-                .map(|a| a.phone.trim().to_ascii_lowercase())
-                .filter(|p| !p.is_empty())
+                .map(|a| (a.id.clone(), a.phone.trim().to_ascii_lowercase()))
                 .collect();
+            let acc_ids: HashSet<String> = acc_map.keys().cloned().collect();
             let kind_filter = if p_clone.role == "support" {
                 Some(&[TaskKind::AutoReply][..])
             } else {
@@ -574,12 +666,12 @@ async fn sse_handler(
                 .filter(|t| system::task_allowed_for_principal(t, &p_clone, &acc_ids))
                 .map(|t| t.id)
                 .collect();
-            (acc_ids, phones, task_ids)
+            (acc_map, task_ids)
         })
         .await
         .unwrap_or_default()
     } else {
-        (HashSet::new(), HashSet::new(), HashSet::new())
+        (HashMap::new(), HashSet::new())
     };
     let principal_user_lower = principal.username.trim().to_ascii_lowercase();
     let s = stream! {
@@ -615,68 +707,21 @@ async fn sse_handler(
                 msg = rx.recv() => {
                     match msg {
                         Ok(ev) => {
-                            // 账号标签分组隔离：过滤掉不属于当前子账号授权标签范围的账号、任务与日志实时推送事件
-                            if is_scoped {
-                                match &ev {
-                                    SseEvent::AccountUpdated(acc) => {
-                                        if principal.allows_account(acc) {
-                                            allowed_account_ids.insert(acc.id.clone());
-                                            let p = acc.phone.trim().to_ascii_lowercase();
-                                            if !p.is_empty() {
-                                                allowed_phones.insert(p);
-                                            }
-                                        } else {
-                                            allowed_account_ids.remove(&acc.id);
-                                            continue;
-                                        }
-                                    }
-                                    SseEvent::AccountDeleted { id } => {
-                                        if !allowed_account_ids.remove(id) {
-                                            continue;
-                                        }
-                                    }
-                                    SseEvent::TaskUpdated(task) => {
-                                        if system::task_allowed_for_principal(task, &principal, &allowed_account_ids) {
-                                            allowed_task_ids.insert(task.id.clone());
-                                        } else {
-                                            allowed_task_ids.remove(&task.id);
-                                            continue;
-                                        }
-                                    }
-                                    SseEvent::TaskCountdown { id, .. } => {
-                                        if !allowed_task_ids.contains(id) {
-                                            continue;
-                                        }
-                                    }
-                                    SseEvent::TaskItemUpdated(item) => {
-                                        if !allowed_task_ids.contains(&item.task_id) {
-                                            continue;
-                                        }
-                                    }
-                                    SseEvent::TaskDeleted { id } => {
-                                        if !allowed_task_ids.contains(id) {
-                                            continue;
-                                        }
-                                        if principal.role != "support" {
-                                            allowed_task_ids.remove(id);
-                                        }
-                                    }
-                                    SseEvent::LogAdded(entry) => {
-                                        let p = entry.phone.trim().to_ascii_lowercase();
-                                        let op_match = !principal_user_lower.is_empty()
-                                            && entry.operator.trim().to_ascii_lowercase() == principal_user_lower;
-                                        let visible = if p.is_empty() || p == "-" {
-                                            op_match
-                                        } else {
-                                            allowed_phones.contains(&p)
-                                        };
-                                        if !visible {
-                                            continue;
-                                        }
-                                    }
-                                    SseEvent::Heartbeat { .. } => {}
+                            // 账号标签分组隔离：过滤不属于当前子账号授权标签范围的事件并实时回收改标账号权限
+                            let ev = if is_scoped {
+                                match apply_scoped_sse_filter(
+                                    ev,
+                                    &principal,
+                                    &principal_user_lower,
+                                    &mut allowed_accounts,
+                                    &mut allowed_task_ids,
+                                ) {
+                                    Some(passed) => passed,
+                                    None => continue,
                                 }
-                            }
+                            } else {
+                                ev
+                            };
                             if let Some(filtered) = filter_sse_event_for_role(ev, &principal.role, &mut allowed_task_ids) {
                                 if let Ok(payload) = serde_json::to_string(&filtered) {
                                     yield Ok::<Event, Infallible>(Event::default().data(payload));

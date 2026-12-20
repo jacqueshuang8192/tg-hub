@@ -846,7 +846,7 @@ pub async fn login_handler(
     let cookie = build_auth_cookie(&state.config, token.clone());
     let is_default_password = is_primary && is_using_default_password(&state.config, &state.storage);
 
-    let _ = state.storage.append_log_with_operator(
+    state.tasks.append_audit_log(
         "-",
         "控制台登录",
         "成功",
@@ -878,6 +878,41 @@ pub async fn logout_handler(State(state): State<AppState>, jar: CookieJar) -> im
 }
 
 pub async fn me_handler(State(state): State<AppState>, req: Request) -> impl IntoResponse {
+    // 优先支持开放 API Key 自检（供 n8n / 外部脚本验证密钥角色与授权标签范围）
+    if let Some(raw_key) = extract_api_key_from_request(&req) {
+        let key_hash = hash_api_key(&raw_key);
+        let st_lookup = state.storage.clone();
+        let rec_opt = tokio::task::spawn_blocking(move || st_lookup.get_api_key_by_hash(&key_hash))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+        if let Some(rec) = rec_opt {
+            if rec.enabled {
+                let allowed_tags = if rec.role == "admin" {
+                    Vec::new()
+                } else {
+                    rec.allowed_tags
+                };
+                return Json(json!({
+                    "authenticated": true,
+                    "auth_kind": "api_key",
+                    "username": format!("apikey:{}", rec.name),
+                    "role": rec.role,
+                    "allowed_tags": allowed_tags,
+                    "is_default_password": false,
+                }));
+            }
+        }
+        return Json(json!({
+            "authenticated": false,
+            "username": null,
+            "role": null,
+            "allowed_tags": Vec::<String>::new(),
+            "is_default_password": false,
+        }));
+    }
+
     let expected_ver = state.token_version.load(Ordering::Relaxed);
     if let Some(tok) = extract_token_from_request(&req) {
         if let Some(claims) = verify_token_claims(&state.config, &tok) {
@@ -1003,7 +1038,7 @@ pub async fn change_password_handler(
         next_ver,
     )?;
     let cookie = build_auth_cookie(&state.config, token);
-    let _ = state.storage.append_log_with_operator(
+    state.tasks.append_audit_log(
         "-",
         "修改登录密码",
         "成功",
