@@ -117,18 +117,28 @@ pub async fn delete_accounts(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<DeleteAccountsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    principal.ensure_account_ids_access(&state.storage, &req.ids)?;
+    let mut seen_ids = std::collections::HashSet::new();
+    let ids: Vec<String> = req
+        .ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen_ids.insert(s.clone()))
+        .collect();
+    if ids.is_empty() {
+        return Ok(Json(json!({ "deleted": 0 })));
+    }
+    principal.ensure_account_ids_access(&state.storage, &ids)?;
     // 先记录待删文件路径，待数据库事务提交成功并逐出连接池后再删盘，避免 DB 失败导致协议文件提前丢失
     let mut files_to_remove: Vec<(String, String)> = Vec::new();
     if req.remove_files {
-        for id in &req.ids {
+        for id in &ids {
             if let Ok(Some(acc)) = state.storage.get_account(id) {
                 files_to_remove.push((acc.session_path, acc.json_path));
             }
         }
     }
-    let count = state.storage.delete_accounts(&req.ids)?;
-    for id in &req.ids {
+    let count = state.storage.delete_accounts(&ids)?;
+    for id in &ids {
         state.history_pool.force_evict(id).await;
         state
             .tasks
@@ -180,6 +190,18 @@ pub async fn update_remark(
     acc.updated_at = now_str();
     state.storage.upsert_account(&acc)?;
     state.tasks.emit_account(&acc);
+    let preview: String = trimmed.chars().take(40).collect();
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "修改账号备注",
+        "成功",
+        if preview.is_empty() {
+            "已清空备注"
+        } else {
+            &preview
+        },
+        &principal.username,
+    );
     Ok(Json(acc))
 }
 
@@ -208,6 +230,13 @@ pub async fn update_connection(
     state.storage.upsert_account(&acc)?;
     state.history_pool.force_evict(&acc.id).await;
     state.tasks.emit_account(&acc);
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "修改账号连接",
+        "成功",
+        &format!("连接配置更新为：{}", acc.connection.label()),
+        &principal.username,
+    );
     Ok(Json(acc))
 }
 
@@ -231,10 +260,17 @@ pub async fn batch_update_connection(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchConnectionReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.account_ids.is_empty() {
+    let mut seen_ids = std::collections::HashSet::new();
+    let account_ids: Vec<String> = req
+        .account_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen_ids.insert(s.clone()))
+        .collect();
+    if account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选需要修改连接的账号"));
     }
-    principal.ensure_account_ids_access(&state.storage, &req.account_ids)?;
+    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
 
     let mut updated_accounts = Vec::new();
     match req.mode.as_str() {
@@ -251,7 +287,7 @@ pub async fn batch_update_connection(
                     password: conn.password.clone(),
                 })?;
             }
-            for id in &req.account_ids {
+            for id in &account_ids {
                 if let Some(mut acc) = state.storage.get_account(id)? {
                     acc.connection = conn.clone();
                     acc.updated_at = now_str();
@@ -266,14 +302,14 @@ pub async fn batch_update_connection(
         "pool" => {
             let raw = req.proxy_lines.as_deref().unwrap_or("");
             let proxies = parse_proxy_lines(raw, req.default_proxy_type)?;
-            if !req.cycle && proxies.len() < req.account_ids.len() {
+            if !req.cycle && proxies.len() < account_ids.len() {
                 return Err(AppError::bad_request(format!(
                     "代理数量（{} 条）少于所选账号数量（{} 个）；请补充代理或开启「代理不足时循环复用」",
                     proxies.len(),
-                    req.account_ids.len()
+                    account_ids.len()
                 )));
             }
-            for (idx, id) in req.account_ids.iter().enumerate() {
+            for (idx, id) in account_ids.iter().enumerate() {
                 if let Some(mut acc) = state.storage.get_account(id)? {
                     let p = &proxies[idx % proxies.len()];
                     acc.connection = AccountConnection {
@@ -326,16 +362,23 @@ pub async fn batch_update_remark(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchRemarkReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.account_ids.is_empty() {
+    let mut seen_ids = std::collections::HashSet::new();
+    let account_ids: Vec<String> = req
+        .account_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen_ids.insert(s.clone()))
+        .collect();
+    if account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选需要修改备注的账号"));
     }
-    principal.ensure_account_ids_access(&state.storage, &req.account_ids)?;
+    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     let trimmed = req.remark.trim();
     if trimmed.chars().count() > 100 {
         return Err(AppError::bad_request("备注最多 100 字。"));
     }
     let mut updated = 0usize;
-    for id in &req.account_ids {
+    for id in &account_ids {
         if let Some(mut acc) = state.storage.get_account(id)? {
             acc.remark = trimmed.to_string();
             acc.updated_at = now_str();
@@ -434,6 +477,20 @@ pub async fn update_tags(
     acc.updated_at = now_str();
     state.storage.upsert_account(&acc)?;
     state.tasks.emit_account(&acc);
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "更新账号标签",
+        "成功",
+        &format!(
+            "标签更新为：[{}]",
+            if acc.tags.is_empty() {
+                "无".to_string()
+            } else {
+                acc.tags.join(", ")
+            }
+        ),
+        &principal.username,
+    );
     Ok(Json(acc))
 }
 
@@ -491,7 +548,14 @@ pub async fn batch_update_tags(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchTagsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.account_ids.is_empty() {
+    let mut seen_ids = std::collections::HashSet::new();
+    let account_ids: Vec<String> = req
+        .account_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen_ids.insert(s.clone()))
+        .collect();
+    if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个账号"));
     }
     if req.mode == "replace"
@@ -500,10 +564,10 @@ pub async fn batch_update_tags(
     {
         return Err(AppError::bad_request("标签流转请至少填写要移除的旧标签或要追加的新标签"));
     }
-    principal.ensure_account_ids_access(&state.storage, &req.account_ids)?;
+    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     // 先预计算全部账号的新标签并做标签隔离保留校验，保证批量修改原子通过或原子拒绝
-    let mut planned: Vec<(AccountRecord, Vec<String>)> = Vec::with_capacity(req.account_ids.len());
-    for id in &req.account_ids {
+    let mut planned: Vec<(AccountRecord, Vec<String>)> = Vec::with_capacity(account_ids.len());
+    for id in &account_ids {
         if let Some(acc) = state.storage.get_account(id)? {
             let next_tags = apply_account_tag_mutation(
                 acc.tags.clone(),

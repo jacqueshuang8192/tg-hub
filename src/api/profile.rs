@@ -129,9 +129,15 @@ pub async fn check_usernames(
         validate_username_rule(r, account_ids.len())?;
     }
     let count = account_ids.len();
+    let allowed_set: HashSet<&str> = account_ids.iter().map(String::as_str).collect();
+    let candidates: HashMap<String, String> = req
+        .candidates
+        .into_iter()
+        .filter(|(k, _)| allowed_set.contains(k.as_str()))
+        .collect();
     let cfg = UsernameCheckTaskConfig {
         account_ids,
-        candidates: req.candidates,
+        candidates,
         rule: req.rule,
         interval,
     };
@@ -194,7 +200,13 @@ pub async fn apply_profile(
             if fnm.trim().is_empty() {
                 return Err(AppError::bad_request("已勾选姓名，请输入名字或姓名库。"));
             }
+            if fnm.chars().count() > 128 {
+                return Err(AppError::bad_request("名字长度不能超过 128 字符。"));
+            }
         }
+    }
+    if req.plan.last_name.chars().count() > 128 {
+        return Err(AppError::bad_request("姓氏长度不能超过 128 字符。"));
     }
     // 校验统一简介与多行简介池中每一条的长度上限，避免超长模板入库
     if let Some(ref about) = req.plan.about {
@@ -222,9 +234,12 @@ pub async fn apply_profile(
         return Err(AppError::bad_request("资料修改间隔不能超过 86400 秒。"));
     }
     let count = account_ids.len();
+    let allowed_set: HashSet<&str> = account_ids.iter().map(String::as_str).collect();
+    let mut plan = req.plan;
+    plan.usernames.retain(|k, _| allowed_set.contains(k.as_str()));
     let cfg = ProfileEditTaskConfig {
         account_ids,
-        plan: req.plan,
+        plan,
         interval,
     };
     let name = format!("批量修改资料 {}", chrono::Local::now().format("%H:%M:%S"));

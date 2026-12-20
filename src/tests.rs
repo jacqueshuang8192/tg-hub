@@ -13821,3 +13821,380 @@ fn test_round77_group_can_post_rights_and_username_normalization() {
         "Alice_01"
     );
 }
+
+#[tokio::test]
+async fn test_round78_api_dedup_scoped_group_dir_telemetry_and_validation() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path as AxumPath, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::accounts::{
+        BatchConnectionReq, UpdateRemarkReq, UpdateTagsReq, batch_update_connection,
+        start_batch_security_harden, start_warmup_task, update_connection, update_remark,
+        update_tags,
+    };
+    use crate::api::accounts::security_groups::BatchSecurityHardenReq;
+    use crate::api::groups::list_group_directory;
+    use crate::api::growth::{
+        SaveRelayPresetReq, StartEngageReq, save_relay_preset, start_engage_task,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, BroadcastTarget, ConnectionMode, JoinedGroupInfo,
+        ProxyType, SseEvent,
+    };
+    use crate::storage::now_str;
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::WarmupTaskConfig;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r78_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _sse_rx) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    let mk_acc = |id: &str, phone: &str, tag: &str| AccountRecord {
+        id: id.into(),
+        session_path: format!("/tmp/{id}.session"),
+        json_path: format!("/tmp/{id}.json"),
+        phone: phone.into(),
+        fingerprint: format!("fp-{id}"),
+        name: id.into(),
+        username: id.into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec![tag.into()],
+        is_master: false,
+        created_at: now_str(),
+        updated_at: now_str(),
+    };
+
+    let acc_a = mk_acc("acc_r78_a", "+8613800007801", "team_a");
+    let acc_b = mk_acc("acc_r78_b", "+8613800007802", "team_b");
+    storage.upsert_account(&acc_a).unwrap();
+    storage.upsert_account(&acc_b).unwrap();
+
+    // 1. 跨租户群组资产库投递遥测隔离：team_a 运营查看群目录时不得聚合 team_b 账号的群发日志
+    let shared_group = JoinedGroupInfo {
+        id: -100780001,
+        access_hash: Some(123),
+        peer_kind: "channel".into(),
+        title: "共用行业交流群".into(),
+        username: "shared_r78".into(),
+        link: "https://t.me/shared_r78".into(),
+        group_type: "群组（超级群）".into(),
+        participants_count: Some(500),
+        role: "成员".into(),
+        archived: false,
+        is_creator: false,
+        is_broadcast: false,
+        can_post: true,
+    };
+    storage
+        .save_joined_groups(&acc_a.id, true, "ok", std::slice::from_ref(&shared_group))
+        .unwrap();
+    storage
+        .save_joined_groups(&acc_b.id, true, "ok", std::slice::from_ref(&shared_group))
+        .unwrap();
+    storage
+        .append_log("+8613800007801", "群发 · 共用行业交流群", "成功", "ok")
+        .unwrap();
+    storage
+        .append_log("+8613800007802", "群发 · 共用行业交流群", "失败", "other tenant fail")
+        .unwrap();
+    storage
+        .append_log("+8613800007802", "群发 · 共用行业交流群", "失败", "other tenant fail 2")
+        .unwrap();
+
+    let scoped_a = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["team_a".into()],
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    let dir_a = list_group_directory(State(state.clone()), Extension(scoped_a.clone()))
+        .await
+        .unwrap()
+        .0;
+    let entry_a = &dir_a["entries"][0];
+    assert_eq!(entry_a["sent_ok"], 1);
+    assert_eq!(
+        entry_a["sent_fail"], 0,
+        "scoped operator must not see other tenant broadcast failure metrics"
+    );
+
+    let dir_admin = list_group_directory(State(state.clone()), Extension(admin.clone()))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(dir_admin["entries"][0]["sent_ok"], 1);
+    assert_eq!(dir_admin["entries"][0]["sent_fail"], 2);
+
+    // 2. batch_update_connection 对重复 account_ids 去重（1 条代理分配给 [a, a] 不误报代理不足）
+    let pool_res = batch_update_connection(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchConnectionReq {
+            account_ids: vec![acc_a.id.clone(), acc_a.id.clone()],
+            mode: "pool".into(),
+            connection: None,
+            proxy_lines: Some("socks5://1.2.3.4:1080".into()),
+            default_proxy_type: ProxyType::Socks5,
+            cycle: false,
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(pool_res["updated"], 1);
+
+    // 3. 单号备注/连接/标签变更写入完整审计日志
+    let _ = update_remark(
+        State(state.clone()),
+        Extension(admin.clone()),
+        AxumPath(acc_a.id.clone()),
+        Json(UpdateRemarkReq {
+            remark: "主号测试".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    let _ = update_connection(
+        State(state.clone()),
+        Extension(admin.clone()),
+        AxumPath(acc_a.id.clone()),
+        Json(AccountConnection {
+            mode: ConnectionMode::Direct,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let _ = update_tags(
+        State(state.clone()),
+        Extension(admin.clone()),
+        AxumPath(acc_a.id.clone()),
+        Json(UpdateTagsReq {
+            tags: vec!["team_a".into(), "#VIP".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    let logs = storage.read_logs(20).unwrap();
+    assert!(logs.iter().any(|l| l.op == "修改账号备注" && l.operator == "admin"));
+    assert!(logs.iter().any(|l| l.op == "修改账号连接" && l.operator == "admin"));
+    assert!(logs.iter().any(|l| l.op == "更新账号标签" && l.operator == "admin"));
+
+    // 4. 仅启用池内互聊且仅 1 个账号 => 400 拒绝
+    let p2p_err = start_warmup_task(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(WarmupTaskConfig {
+            account_ids: vec![acc_a.id.clone()],
+            account_tags: vec![],
+            channel_links: vec![],
+            channels_per_run: 0,
+            read_messages: true,
+            send_reactions: false,
+            reaction_probability: 0,
+            reaction_emojis: vec![],
+            browse_joined_groups: false,
+            save_note_to_self: false,
+            self_messages: vec![],
+            enable_p2p_chat: true,
+            p2p_messages: vec!["hi".into()],
+            concurrency: 1,
+            action_interval_min: 1,
+            action_interval_max: 2,
+            account_interval: 1,
+            graduate_after_runs: 0,
+            graduate_remove_tag: String::new(),
+            graduate_add_tag: String::new(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(p2p_err.into_response().status(), StatusCode::BAD_REQUEST);
+
+    // 5. 批量安全加固：非 admin 403 拒绝 + 中文 2FA 密码按字符数校验（2 个汉字 6 字节仍 < 4 字符 => 400）
+    let harden_forbid = start_batch_security_harden(
+        State(state.clone()),
+        Extension(scoped_a.clone()),
+        Json(BatchSecurityHardenReq {
+            account_ids: vec![acc_a.id.clone()],
+            hide_phone: true,
+            restrict_group_invite: false,
+            hide_last_seen: false,
+            hide_forwards: false,
+            kick_other_devices: false,
+            set_twofa: false,
+            current_twofa_password: String::new(),
+            new_twofa_password: String::new(),
+            twofa_hint: String::new(),
+            interval: None,
+            concurrency: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(harden_forbid.into_response().status(), StatusCode::FORBIDDEN);
+
+    let harden_short_cjk = start_batch_security_harden(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchSecurityHardenReq {
+            account_ids: vec![acc_a.id.clone()],
+            hide_phone: false,
+            restrict_group_invite: false,
+            hide_last_seen: false,
+            hide_forwards: false,
+            kick_other_devices: false,
+            set_twofa: true,
+            current_twofa_password: String::new(),
+            new_twofa_password: "密码".into(), // 6 bytes but only 2 chars
+            twofa_hint: String::new(),
+            interval: None,
+            concurrency: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        harden_short_cjk.into_response().status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 6. 搬运预设去重 sources/targets 并清洗非法 topic_id <= 0；帖子互动拒绝越界 vote_option_index >= 10
+    let dup_target = BroadcastTarget {
+        account_id: acc_a.id.clone(),
+        account_label: acc_a.display_label(),
+        group_id: -100780001,
+        access_hash: Some(1),
+        peer_kind: "channel".into(),
+        group_title: "目标群".into(),
+        group_type: "群组（超级群）".into(),
+        topic_id: Some(-5),
+    };
+    let preset = save_relay_preset(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(SaveRelayPresetReq {
+            id: None,
+            name: "去重搬运预设".into(),
+            sources: vec![dup_target.clone(), dup_target.clone()],
+            targets: vec![dup_target.clone(), dup_target.clone()],
+            poll_interval_secs: 15,
+            send_interval: 3,
+            send_interval_max: None,
+            include_keywords: vec![],
+            exclude_keywords: vec![],
+            replacements: vec![],
+            strip_links: false,
+            append_footer: String::new(),
+            drop_author: true,
+            ai_rewrite: false,
+            ai_prompt: String::new(),
+            no_webpage: false,
+            silent: false,
+            active_start: None,
+            active_end: None,
+            standby_tag: String::new(),
+            backfill_count: 0,
+            skip_forwarded: false,
+            skip_media_only: false,
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(preset.sources.len(), 1);
+    assert_eq!(preset.targets.len(), 1);
+    assert_eq!(preset.targets[0].topic_id, None);
+
+    let vote_err = start_engage_task(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(StartEngageReq {
+            name: None,
+            account_ids: vec![acc_a.id.clone()],
+            post_link: "https://t.me/demo_chan/12".into(),
+            increment_view: true,
+            send_reaction: false,
+            reaction_emojis: vec![],
+            reaction_probability: 90,
+            vote_option_index: Some(10),
+            enable_comment: false,
+            comment_texts: vec![],
+            interval: 5,
+            interval_max: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(vote_err.into_response().status(), StatusCode::BAD_REQUEST);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

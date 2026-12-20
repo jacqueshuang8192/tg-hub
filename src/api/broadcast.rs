@@ -18,7 +18,8 @@ use crate::telegram::broadcast_ops::{
 };
 use crate::telegram::group_ops::load_dialog_map;
 use crate::telegram::parser::{
-    TemplateContext, render_message_template, validate_broadcast_content,
+    MessageSource, TemplateContext, parse_message_link, render_message_template,
+    validate_broadcast_content,
 };
 
 /// 上传群发/私信/自动回复配图：在阻塞线程池完成格式校验、解码验证、磁盘落盘与 Base64 预览生成。
@@ -265,16 +266,26 @@ pub async fn create_task(
             )));
         }
     }
+    let mut seen_targets = std::collections::HashSet::new();
     let targets: Vec<BroadcastTarget> = req
         .targets
         .into_iter()
         .map(|mut t| {
+            t.account_id = t.account_id.trim().to_string();
             if t.topic_id.is_some_and(|v| v <= 0) {
                 t.topic_id = None;
             }
             t
         })
+        .filter(|t| {
+            !t.account_id.is_empty()
+                && seen_targets.insert((t.account_id.clone(), t.group_id, t.topic_id))
+        })
+        .take(10_000)
         .collect();
+    if targets.is_empty() {
+        return Err(AppError::bad_request("请先选择账号与已加入的群组 / 频道。"));
+    }
     let total = if rounds == 0 {
         targets.len()
     } else {
@@ -326,7 +337,7 @@ pub async fn create_task(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(String::from)
+        .map(|s| s.chars().take(80).collect::<String>())
         .unwrap_or_else(|| format!("群发任务 {}", chrono::Local::now().format("%H:%M:%S")));
 
     let task = state.tasks.start_task(
@@ -500,10 +511,16 @@ pub async fn test_send_to_saved_messages(
                 .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
             }
             "forward" => {
-                let dummy_cancel = tokio_util::sync::CancellationToken::new();
-                let dialogs = load_dialog_map(client, &dummy_cancel)
-                    .await
-                    .unwrap_or_default();
+                // 仅私有频道 `/c/<id>/<msg>` 链接需要加载全量对话表；公开用户名频道直接 resolve_username，免去无谓拉取数百对话的开销与限频
+                let dialogs = match parse_message_link(&req.content.link) {
+                    Ok(MessageSource::ChannelId { .. }) => {
+                        let dummy_cancel = tokio_util::sync::CancellationToken::new();
+                        load_dialog_map(client, &dummy_cancel)
+                            .await
+                            .unwrap_or_default()
+                    }
+                    _ => std::collections::HashMap::new(),
+                };
                 let src = resolve_forward_source(client, &req.content.link, &dialogs).await?;
                 tokio::time::timeout(
                     std::time::Duration::from_secs(25),

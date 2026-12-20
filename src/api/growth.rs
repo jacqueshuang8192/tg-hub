@@ -17,7 +17,7 @@ use crate::error::{AppError, AppResult};
 use crate::models::{BroadcastTarget, RelayPreset, TaskKind, TaskRecord};
 use crate::tasks::workers::{
     ChannelRelayTaskConfig, CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig,
-    SpamAppealTaskConfig, TextReplacementRule, apply_relay_text_pipeline,
+    SpamAppealTaskConfig, TextReplacementRule, apply_relay_text_pipeline, extract_clean_username,
     should_skip_relay_content,
 };
 use crate::telegram::parser::parse_message_link;
@@ -234,11 +234,42 @@ pub async fn save_relay_preset(
     let created_at = existing
         .map(|p| p.created_at)
         .unwrap_or_else(|| now.clone());
+    let mut seen_src = HashSet::new();
+    let clean_sources: Vec<BroadcastTarget> = req
+        .sources
+        .into_iter()
+        .map(|mut s| {
+            s.account_id = s.account_id.trim().to_string();
+            if s.topic_id.is_some_and(|v| v <= 0) {
+                s.topic_id = None;
+            }
+            s
+        })
+        .filter(|s| !s.account_id.is_empty() && seen_src.insert((s.account_id.clone(), s.group_id)))
+        .take(20)
+        .collect();
+    let mut seen_tgt = HashSet::new();
+    let clean_targets: Vec<BroadcastTarget> = req
+        .targets
+        .into_iter()
+        .map(|mut t| {
+            t.account_id = t.account_id.trim().to_string();
+            if t.topic_id.is_some_and(|v| v <= 0) {
+                t.topic_id = None;
+            }
+            t
+        })
+        .filter(|t| {
+            !t.account_id.is_empty()
+                && seen_tgt.insert((t.account_id.clone(), t.group_id, t.topic_id))
+        })
+        .take(50)
+        .collect();
     let preset = RelayPreset {
         id: preset_id,
         name: name.chars().take(80).collect(),
-        sources: req.sources.into_iter().take(20).collect(),
-        targets: req.targets.into_iter().take(50).collect(),
+        sources: clean_sources,
+        targets: clean_targets,
         poll_interval_secs: req.poll_interval_secs.clamp(5, 3600),
         send_interval: req.send_interval.min(3600),
         send_interval_max: req
@@ -399,14 +430,46 @@ pub async fn create_relay_task(
     if req.targets.is_empty() {
         return Err(AppError::bad_request("请至少选择一个搬运发布的目标频道 / 群组"));
     }
-    let primary_reader = req.sources[0].account_id.clone();
+    let primary_reader = req.sources[0].account_id.trim().to_string();
+    let mut seen_src = HashSet::new();
     let sources: Vec<BroadcastTarget> = req
         .sources
         .into_iter()
-        .filter(|s| s.account_id == primary_reader)
+        .map(|mut s| {
+            s.account_id = s.account_id.trim().to_string();
+            if s.topic_id.is_some_and(|v| v <= 0) {
+                s.topic_id = None;
+            }
+            s
+        })
+        .filter(|s| {
+            s.account_id == primary_reader && seen_src.insert((s.account_id.clone(), s.group_id))
+        })
         .take(20)
         .collect();
-    let targets: Vec<BroadcastTarget> = req.targets.into_iter().take(50).collect();
+    let mut seen_tgt = HashSet::new();
+    let targets: Vec<BroadcastTarget> = req
+        .targets
+        .into_iter()
+        .map(|mut t| {
+            t.account_id = t.account_id.trim().to_string();
+            if t.topic_id.is_some_and(|v| v <= 0) {
+                t.topic_id = None;
+            }
+            t
+        })
+        .filter(|t| {
+            !t.account_id.is_empty()
+                && seen_tgt.insert((t.account_id.clone(), t.group_id, t.topic_id))
+        })
+        .take(50)
+        .collect();
+    if sources.is_empty() {
+        return Err(AppError::bad_request("请至少选择一个监听源频道 / 群组"));
+    }
+    if targets.is_empty() {
+        return Err(AppError::bad_request("请至少选择一个搬运发布的目标频道 / 群组"));
+    }
 
     let mut all_acc_ids: Vec<String> = sources.iter().map(|s| s.account_id.clone()).collect();
     all_acc_ids.extend(targets.iter().map(|t| t.account_id.clone()));
@@ -484,7 +547,7 @@ pub async fn create_relay_task(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(String::from)
+        .map(|s| s.chars().take(80).collect::<String>())
         .unwrap_or_else(|| format!("频道搬运 ({src_cnt}源→{tgt_cnt}目标)"));
     let task = state.tasks.start_task(
         name.clone(),
@@ -656,12 +719,14 @@ pub async fn start_invite_task(
     let targets: Vec<String> = req
         .targets
         .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && seen.insert(s.trim_start_matches('@').to_ascii_lowercase()))
+        .filter_map(|s| extract_clean_username(&s))
+        .filter(|u| seen.insert(u.to_ascii_lowercase()))
         .take(5000)
         .collect();
     if targets.is_empty() {
-        return Err(AppError::bad_request("请至少填写一个待拉入的 @用户名"));
+        return Err(AppError::bad_request(
+            "请至少填写一个有效的待拉入 @用户名（如 @alice 或 https://t.me/alice）",
+        ));
     }
 
     let interval = req.interval.clamp(2, 3600);
@@ -681,7 +746,7 @@ pub async fn start_invite_task(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(String::from)
+        .map(|s| s.chars().take(80).collect::<String>())
         .unwrap_or_else(|| format!("批量拉人进群 ({total}人)"));
     let task = state.tasks.start_task(
         name.clone(),
@@ -746,6 +811,13 @@ pub async fn start_engage_task(
     parse_message_link(&post_link)?;
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
 
+    if let Some(opt_idx) = req.vote_option_index {
+        if opt_idx >= 10 {
+            return Err(AppError::bad_request(
+                "投票选项序号无效（Telegram 投票最多包含 10 个选项，序号为 0–9）",
+            ));
+        }
+    }
     if !req.increment_view
         && !req.send_reaction
         && req.vote_option_index.is_none()
@@ -796,7 +868,7 @@ pub async fn start_engage_task(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(String::from)
+        .map(|s| s.chars().take(80).collect::<String>())
         .unwrap_or_else(|| format!("帖子氛围互动 ({total}号)"));
     let task = state.tasks.start_task(
         name.clone(),

@@ -241,7 +241,7 @@ pub async fn start_join_task(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(String::from)
+        .map(|s| s.chars().take(80).collect::<String>())
         .unwrap_or_else(|| format!("加群任务 {}", chrono::Local::now().format("%H:%M:%S")));
 
     let task = state.tasks.start_task(
@@ -273,10 +273,20 @@ pub async fn start_leave_task(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<StartLeaveReq>,
 ) -> AppResult<Json<crate::models::TaskRecord>> {
-    if req.targets.is_empty() {
+    let mut seen_targets = HashSet::new();
+    let targets: Vec<BroadcastTarget> = req
+        .targets
+        .into_iter()
+        .filter(|t| {
+            let aid = t.account_id.trim();
+            !aid.is_empty() && seen_targets.insert((aid.to_string(), t.group_id))
+        })
+        .take(10_000)
+        .collect();
+    if targets.is_empty() {
         return Err(AppError::bad_request("请选择需要退出的群组。"));
     }
-    let target_acc_ids: Vec<String> = req.targets.iter().map(|t| t.account_id.clone()).collect();
+    let target_acc_ids: Vec<String> = targets.iter().map(|t| t.account_id.clone()).collect();
     principal.ensure_account_ids_access(&state.storage, &target_acc_ids)?;
     let interval = req.interval.unwrap_or(5);
     if !(1..=86400).contains(&interval) {
@@ -287,9 +297,9 @@ pub async fn start_leave_task(
             return Err(AppError::bad_request("随机间隔上限必须不小于下限且不超过 86400 秒。"));
         }
     }
-    let total = req.targets.len();
+    let total = targets.len();
     let cfg = LeaveGroupsTaskConfig {
-        targets: req.targets,
+        targets,
         interval,
         interval_max: req.interval_max,
     };
@@ -298,7 +308,7 @@ pub async fn start_leave_task(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(String::from)
+        .map(|s| s.chars().take(80).collect::<String>())
         .unwrap_or_else(|| format!("批量退群 {}", chrono::Local::now().format("%H:%M:%S")));
 
     let task = state.tasks.start_task(
@@ -323,7 +333,13 @@ fn normalize_group_tags(raw: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for t in raw {
-        let clean: String = t.trim().trim_start_matches('#').chars().take(24).collect();
+        let clean: String = t
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .take(24)
+            .collect();
         if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
             out.push(clean);
             if out.len() >= 10 {
@@ -347,11 +363,16 @@ pub async fn list_group_directory(
             .filter(|a| principal.allows_account(a))
             .collect();
 
-        // 统计历史群发日志中各群标题的成功/失败次数（最近 5000 条）
+        // 统计历史群发日志中各群标题的成功/失败次数（最近 5000 条；标签隔离模式下仅聚合受权账号日志，防止跨租户投递遥测泄露）
+        let is_scoped = principal.is_account_scoped();
+        let allowed_phones: HashSet<&str> = accounts.iter().map(|a| a.phone.trim()).collect();
         let mut delivery_by_title: std::collections::HashMap<String, (usize, usize)> =
             std::collections::HashMap::new();
         if let Ok(logs) = storage.read_logs(5000) {
             for log in logs {
+                if is_scoped && !allowed_phones.contains(log.phone.trim()) {
+                    continue;
+                }
                 if let Some(title) = log.op.strip_prefix("群发 · ") {
                     let key = title.trim().to_ascii_lowercase();
                     if key.is_empty() {

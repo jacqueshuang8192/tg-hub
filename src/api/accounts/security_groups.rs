@@ -563,6 +563,7 @@ pub async fn start_warmup_task(
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+        .take(50)
         .collect();
     if cfg.channel_links.is_empty()
         && !cfg.save_note_to_self
@@ -573,6 +574,20 @@ pub async fn start_warmup_task(
             "请至少启用一项养号动作（公开频道 / 浏览已加群 / 收藏夹备忘 / 池内互聊）",
         ));
     }
+    if cfg.enable_p2p_chat
+        && cfg.channel_links.is_empty()
+        && !cfg.save_note_to_self
+        && !cfg.browse_joined_groups
+        && cfg.account_ids.len() < 2
+    {
+        return Err(AppError::bad_request(
+            "仅启用池内互聊养号时，至少需要勾选 2 个账号",
+        ));
+    }
+    cfg.channels_per_run = cfg.channels_per_run.min(50);
+    cfg.reaction_emojis.truncate(20);
+    cfg.self_messages.truncate(50);
+    cfg.p2p_messages.truncate(50);
     if cfg.action_interval_min > 3600
         || cfg.action_interval_max > 3600
         || cfg.account_interval > 3600
@@ -673,6 +688,9 @@ pub async fn start_batch_security_harden(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchSecurityHardenReq>,
 ) -> AppResult<Json<crate::models::TaskRecord>> {
+    if principal.role != "admin" {
+        return Err(AppError::forbidden("仅超级管理员可执行批量账号安全加固"));
+    }
     let account_ids = dedup_account_ids(&req.account_ids);
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少勾选一个要执行安全加固的账号"));
@@ -688,8 +706,11 @@ pub async fn start_batch_security_harden(
         return Err(AppError::bad_request("请至少勾选一项安全加固策略"));
     }
     let twofa_secret_id = if req.set_twofa {
-        if req.new_twofa_password.trim().len() < 4 {
-            return Err(AppError::bad_request("批量设置的新 2FA 云密码至少需要 4 位字符"));
+        let pw_chars = req.new_twofa_password.chars().count();
+        if req.new_twofa_password.trim().is_empty() || !(4..=256).contains(&pw_chars) {
+            return Err(AppError::bad_request(
+                "批量设置的新 2FA 云密码需为 4–256 位有效字符",
+            ));
         }
         Some(
             state.tasks.store_ephemeral_twofa_secret(
