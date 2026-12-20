@@ -29,6 +29,62 @@ use crate::telegram::history_ops::AccountSessionLease;
 use crate::telegram::limiter::{pick_interval, seconds_until_next_midnight, sleep_with_countdown};
 
 use super::DirectTaskConfig;
+use super::broadcast_tasks::classify_broadcast_stop_status;
+
+fn lock_or_recover<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 规范化批量指定名单中的单行目标（剥离 BOM/零宽字符、大小写不敏感 `t.me`/`telegram.me`/`telegram.dog`/`www.` 与 `@` 前缀）。
+pub(crate) fn parse_direct_list_target(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}'
+            )
+        })
+        .trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut s = cleaned;
+    fn strip_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+        let head = input.get(..prefix.len())?;
+        if head.eq_ignore_ascii_case(prefix) {
+            Some(&input[prefix.len()..])
+        } else {
+            None
+        }
+    }
+    for p in ["https://", "http://"] {
+        if let Some(rest) = strip_ci(s, p) {
+            s = rest;
+            break;
+        }
+    }
+    if let Some(rest) = strip_ci(s, "www.") {
+        s = rest;
+    }
+    for dom in ["t.me/", "telegram.me/", "telegram.dog/"] {
+        if let Some(rest) = strip_ci(s, dom) {
+            s = rest;
+            break;
+        }
+    }
+    s = s.trim_start_matches('@');
+    let token = s
+        .split(['/', '?', '#', ',', ' ', '\t'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
 
 // ---------- 9. Direct Messages (Batch Members / Multi-Group Chat Watch / Keyword Watch / Sender Pool) ----------
 
@@ -97,7 +153,7 @@ async fn wait_direct_active_window(
         let rem_secs = seconds_until_window_start(start_label, now_time);
         let mins = (rem_secs + 59) / 60;
         {
-            let mut t = task_lock.lock().unwrap();
+            let mut t = lock_or_recover(task_lock);
             t.countdown = format!("静默休眠 · 等待 {start_label} 恢复私信（约 {mins} 分钟）");
             mgr.emit_task_countdown(&t);
         }
@@ -192,11 +248,13 @@ pub(super) async fn run_direct(
         Ok(Ok(u)) => u,
         Ok(Err(e)) => {
             let msg = crate::error::safe_invocation_error(&e);
-            if crate::error::is_auth_invalid_error(&e) {
+            mgr.record_account_runtime_issue_from_note(&reader_acc.id, &msg);
+            if crate::error::is_auth_invalid_error(&e) || crate::error::is_account_frozen_error(&e)
+            {
                 reader_lease.invalidate().await;
-                mgr.record_account_runtime_issue_from_note(&reader_acc.id, &msg);
             }
-            mgr.finish_worker(task, "异常结束", &format!("读取账号信息失败: {msg}"));
+            let st = classify_broadcast_stop_status(&msg);
+            mgr.finish_worker(task, st, &format!("读取账号信息失败: {msg}"));
             return;
         }
         Err(_) => {
@@ -329,21 +387,15 @@ pub(super) async fn run_direct(
                 if p_cancel.is_cancelled() {
                     break;
                 }
-                let mut item = raw.trim().to_string();
-                if item.is_empty() {
+                if raw.trim().is_empty() {
                     continue;
                 }
                 prog.scanned += 1;
-                for prefix in ["https://t.me/", "http://t.me/", "t.me/", "@"] {
-                    if let Some(rest) = item.strip_prefix(prefix) {
-                        item = rest.to_string();
-                    }
-                }
-                let token = item.split(['/', '?', '#', ',', ' ']).next().unwrap_or("").trim();
-                if token.is_empty() {
+                let Some(token_owned) = parse_direct_list_target(&raw) else {
                     prog.filtered += 1;
                     continue;
-                }
+                };
+                let token = token_owned.as_str();
                 if let Ok(uid) = token.parse::<i64>() {
                     if uid <= 0 || uid == reader_uid || !seen_uid.insert(uid) {
                         prog.duplicate += 1;
@@ -388,7 +440,7 @@ pub(super) async fn run_direct(
                                         | crate::error::WaitKind::SlowModeWait(s) => s.min(120),
                                     };
                                     let cont = sleep_with_countdown(wait_secs, &p_cancel, |rem| {
-                                        let mut t = task_lock_prod.lock().unwrap();
+                                        let mut t = lock_or_recover(&task_lock_prod);
                                         t.countdown = if rem > 0 {
                                             format!("解析用户名限流等待 {rem}s")
                                         } else {
@@ -487,6 +539,18 @@ pub(super) async fn run_direct(
                                 "失败",
                                 format!("解析用户名失败：{reason}"),
                             );
+                            if crate::error::is_auth_invalid_error(&e)
+                                || crate::error::is_account_frozen_error(&e)
+                            {
+                                mgr_prod.record_account_runtime_issue_from_note(
+                                    &reader_acc_id_prod,
+                                    &reason,
+                                );
+                                mgr_prod.invalidate_account_session(&reader_acc_id_prod).await;
+                                return Err(crate::error::AppError::Internal(format!(
+                                    "读取号解析名单时异常中止：{reason}"
+                                )));
+                            }
                         }
                         Err(_) => {
                             prog.unavailable += 1;
@@ -503,13 +567,13 @@ pub(super) async fn run_direct(
                         }
                     }
                 }
-                let mut t = task_lock_prod.lock().unwrap();
+                let mut t = lock_or_recover(&task_lock_prod);
                 t.stats = serde_json::to_value(&prog).unwrap_or_default();
                 mgr_prod.emit_task_countdown(&t);
             }
             prog.read_complete = true;
             prog.phase = "名单解析完成".into();
-            let mut t = task_lock_prod.lock().unwrap();
+            let mut t = lock_or_recover(&task_lock_prod);
             t.stats = serde_json::to_value(&prog).unwrap_or_default();
             mgr_prod.save_task_snapshot(&mut t);
             Ok::<(), crate::error::AppError>(())
@@ -529,7 +593,7 @@ pub(super) async fn run_direct(
         producer_handles.push(tokio::spawn(async move {
             let update_prog = |prog: &crate::telegram::direct_ops::ReadProgress| {
                 let merged = {
-                    let mut map = agg_clone.lock().unwrap();
+                    let mut map = lock_or_recover(&agg_clone);
                     map.insert(gid, prog.clone());
                     let mut total = crate::telegram::direct_ops::ReadProgress {
                         phase: prog.phase.clone(),
@@ -548,7 +612,7 @@ pub(super) async fn run_direct(
                     total
                 };
                 let should_persist = {
-                    let mut lp = last_persist_prod.lock().unwrap();
+                    let mut lp = lock_or_recover(&last_persist_prod);
                     if merged.read_complete
                         || lp
                             .map(|t| t.elapsed() >= Duration::from_secs(2))
@@ -560,7 +624,7 @@ pub(super) async fn run_direct(
                         false
                     }
                 };
-                let mut t = task_lock_prod.lock().unwrap();
+                let mut t = lock_or_recover(&task_lock_prod);
                 t.stats = serde_json::to_value(&merged).unwrap_or_default();
                 if should_persist {
                     mgr_prod.save_task_snapshot(&mut t);
@@ -629,7 +693,7 @@ pub(super) async fn run_direct(
         }
         seq += 1;
         {
-            let mut t = task_lock.lock().unwrap();
+            let mut t = lock_or_recover(&task_lock);
             t.total = t.total.max(seq as usize);
         }
         let rec_label = if rec.username.is_empty() {
@@ -641,8 +705,9 @@ pub(super) async fn run_direct(
         // 若开启「自动沉淀线索池」或「仅采集入库不冷发」，优先将命中目标幂等写入 lead_pool（保留既有 CRM 进度不降级）
         if cfg.save_to_lead_pool || cfg.capture_only {
             let now_ts_str = now_str();
-            let auto_tag = if !cfg.lead_tag.trim().is_empty() {
-                cfg.lead_tag.trim().chars().take(40).collect()
+            let cleaned_cfg_tag = cfg.lead_tag.trim().trim_start_matches('#').trim();
+            let auto_tag = if !cleaned_cfg_tag.is_empty() {
+                cleaned_cfg_tag.chars().take(40).collect()
             } else if !rec.matched_keyword.trim().is_empty() {
                 rec.matched_keyword.trim().chars().take(40).collect()
             } else if task.kind == TaskKind::DirectWatch {
@@ -711,7 +776,7 @@ pub(super) async fn run_direct(
                 );
             }
             {
-                let mut t = task_lock.lock().unwrap();
+                let mut t = lock_or_recover(&task_lock);
                 mgr.recount_task_from_items(&mut t);
                 t.summary = format!(
                     "仅采集模式 · 已捕获入库 {} 条线索",
@@ -738,6 +803,9 @@ pub(super) async fn run_direct(
             {
                 break 'recv_loop;
             }
+
+            // 每次投递动态读取系统设置，确保 7×24 监控/关键词私信实时生效最新全局日配额与新号保护护栏
+            let live_settings = mgr.storage.get_settings().unwrap_or_default();
 
             // Pick next healthy sender from pool (rotating round-robin)
             let now_dt = Local::now().naive_local();
@@ -774,14 +842,17 @@ pub(super) async fn run_direct(
                 }
                 let eff_daily_limit = crate::models::effective_account_daily_limit(
                     cfg.daily_limit_per_account,
-                    settings.global_daily_direct_limit,
+                    live_settings.global_daily_direct_limit,
                     &entry.account,
-                    &settings,
+                    &live_settings,
                     now_dt,
                 );
                 if eff_daily_limit > 0 && entry.sent_today >= eff_daily_limit {
-                    let is_new_p =
-                        crate::models::is_account_new_protected(&entry.account, &settings, now_dt);
+                    let is_new_p = crate::models::is_account_new_protected(
+                        &entry.account,
+                        &live_settings,
+                        now_dt,
+                    );
                     entry.retire_state = SenderRetireState::DailyCapReached(format!(
                         "已达今日私信上限 ({eff_daily_limit} 条{})",
                         if is_new_p { "·新号保护" } else { "" }
@@ -794,7 +865,7 @@ pub(super) async fn run_direct(
                 }
                 // Lazily connect non-reader senders via shared session pool & resolve forward source
                 if entry.client.is_none() {
-                    match mgr.acquire_account_session(&entry.account, &settings).await {
+                    match mgr.acquire_account_session(&entry.account, &live_settings).await {
                         Ok(lease) => {
                             let c = lease.client().clone();
                             if let Ok(Ok(me)) =
@@ -826,8 +897,22 @@ pub(super) async fn run_direct(
                         {
                             Ok(f) => entry.forward_src = Some(f),
                             Err(e) => {
+                                let err_str = e.to_string();
+                                mgr.record_account_runtime_issue_from_note(
+                                    &entry.account.id,
+                                    &err_str,
+                                );
+                                if matches!(
+                                    crate::tasks::classify_runtime_issue_from_note(&err_str),
+                                    Some(
+                                        crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                            | crate::tasks::AccountRuntimeIssue::Frozen
+                                    )
+                                ) {
+                                    mgr.invalidate_account_session(&entry.account.id).await;
+                                }
                                 entry.retire_state = SenderRetireState::PermanentFailure(format!(
-                                    "无法读取转发来源: {e}"
+                                    "无法读取转发来源: {err_str}"
                                 ));
                                 if !entry.same_as_reader {
                                     entry.lease = None;
@@ -837,7 +922,18 @@ pub(super) async fn run_direct(
                             }
                         },
                         Err(e) => {
-                            entry.retire_state = SenderRetireState::PermanentFailure(e.to_string());
+                            let err_str = e.to_string();
+                            mgr.record_account_runtime_issue_from_note(&entry.account.id, &err_str);
+                            if matches!(
+                                crate::tasks::classify_runtime_issue_from_note(&err_str),
+                                Some(
+                                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                        | crate::tasks::AccountRuntimeIssue::Frozen
+                                )
+                            ) {
+                                mgr.invalidate_account_session(&entry.account.id).await;
+                            }
+                            entry.retire_state = SenderRetireState::PermanentFailure(err_str);
                             if !entry.same_as_reader {
                                 entry.lease = None;
                                 entry.client = None;
@@ -867,7 +963,7 @@ pub(super) async fn run_direct(
                     .min();
                 if let Some(wait_secs) = min_flood_wait {
                     {
-                        let mut t = task_lock.lock().unwrap();
+                        let mut t = lock_or_recover(&task_lock);
                         t.summary = format!(
                             "发送池全员限流冷却中（约 {wait_secs}s 后恢复）· 已成功 {}",
                             t.succeeded
@@ -875,7 +971,7 @@ pub(super) async fn run_direct(
                         mgr.save_task_snapshot(&mut t);
                     }
                     let cont = sleep_with_countdown(wait_secs, cancel, |rem| {
-                        let mut t = task_lock.lock().unwrap();
+                        let mut t = lock_or_recover(&task_lock);
                         t.countdown = if rem > 0 {
                             format!("等待发送池限流冷却恢复 · {rem} 秒")
                         } else {
@@ -899,7 +995,7 @@ pub(super) async fn run_direct(
                 if any_daily_capped {
                     let cap_hint = super::format_daily_cap_hint(
                         cfg.daily_limit_per_account,
-                        settings.global_daily_direct_limit,
+                        live_settings.global_daily_direct_limit,
                     );
                     if is_watch {
                         if logged_daily_sleep_day != cur_day {
@@ -914,7 +1010,7 @@ pub(super) async fn run_direct(
                             );
                         }
                         {
-                            let mut t = task_lock.lock().unwrap();
+                            let mut t = lock_or_recover(&task_lock);
                             t.summary = format!(
                                 "今日配额已满（{cap_hint}）· 休眠等待次日 00:00 自动恢复 · 已成功 {}",
                                 t.succeeded
@@ -933,7 +1029,7 @@ pub(super) async fn run_direct(
                             let hrs = rem_secs / 3600;
                             let mins = (rem_secs % 3600 + 59) / 60;
                             {
-                                let mut t = task_lock.lock().unwrap();
+                                let mut t = lock_or_recover(&task_lock);
                                 t.countdown = format!(
                                     "今日配额已满 · 距次日 00:00 自动恢复约 {hrs} 小时 {mins} 分"
                                 );
@@ -946,7 +1042,7 @@ pub(super) async fn run_direct(
                             }
                         }
                         {
-                            let mut t = task_lock.lock().unwrap();
+                            let mut t = lock_or_recover(&task_lock);
                             t.countdown.clear();
                             t.summary = "已进入新的一天，每日私信配额已自动重置，继续监控发送…".into();
                             mgr.save_task_snapshot(&mut t);
@@ -958,7 +1054,7 @@ pub(super) async fn run_direct(
                     for h in producer_handles {
                         let _ = h.await;
                     }
-                    let mut t = task_lock.lock().unwrap().clone();
+                    let mut t = lock_or_recover(&task_lock).clone();
                     mgr.finish_worker(
                         &mut t,
                         "已停止",
@@ -980,12 +1076,8 @@ pub(super) async fn run_direct(
                 for h in producer_handles {
                     let _ = h.await;
                 }
-                let st = if summary_reason.contains("限流") || summary_reason.contains("反垃圾") {
-                    "限流停止"
-                } else {
-                    "异常结束"
-                };
-                let mut t = task_lock.lock().unwrap().clone();
+                let st = classify_broadcast_stop_status(summary_reason);
+                let mut t = lock_or_recover(&task_lock).clone();
                 mgr.finish_worker(&mut t, st, &format!("全部发送账号已停用：{summary_reason}"));
                 *task = t;
                 return;
@@ -1014,7 +1106,7 @@ pub(super) async fn run_direct(
                 let wait_secs = pick_interval(cfg.interval, cfg.interval_max);
                 if wait_secs > 0 {
                     if !sleep_with_countdown(wait_secs, cancel, |rem| {
-                        let mut t = task_lock.lock().unwrap();
+                        let mut t = lock_or_recover(&task_lock);
                         t.countdown = if rem > 0 {
                             format!("{rem} 秒")
                         } else {
@@ -1034,6 +1126,69 @@ pub(super) async fn run_direct(
                 match resolve_recipient_peer(sc, &rec, same_account).await {
                     Ok(p) => p,
                     Err(reason) => {
+                        if let Some(issue) = crate::tasks::classify_runtime_issue_from_note(&reason) {
+                            mgr.record_account_runtime_issue_from_note(&sender_account_id, &reason);
+                            if matches!(
+                                issue,
+                                crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                    | crate::tasks::AccountRuntimeIssue::Frozen
+                            ) {
+                                mgr.invalidate_account_session(&sender_account_id).await;
+                            }
+                            sender_pool[s_idx].retire_state =
+                                SenderRetireState::PermanentFailure(reason.clone());
+                            if !sender_pool[s_idx].same_as_reader {
+                                sender_pool[s_idx].lease = None;
+                                sender_pool[s_idx].client = None;
+                            }
+                            mgr.append_log(
+                                &sender_phone,
+                                &format!("单发解析隔离 · {rec_label}"),
+                                "失败",
+                                &reason,
+                            );
+                            if !cfg.standby_tag.trim().is_empty() {
+                                if let Some(standby_acc) = super::pick_standby_account(
+                                    &mgr.storage,
+                                    &cfg.standby_tag,
+                                    &used_sender_ids,
+                                ) {
+                                    used_sender_ids.insert(standby_acc.id.clone());
+                                    let standby_label = standby_acc.display_label();
+                                    let standby_phone = standby_acc.phone.clone();
+                                    let standby_sent = mgr
+                                        .storage
+                                        .get_daily_quotas_for_day(&cur_day)
+                                        .ok()
+                                        .and_then(|m| m.get(&standby_acc.id).map(|q| q.direct_sent))
+                                        .unwrap_or(0);
+                                    sender_pool.push(SenderPoolEntry {
+                                        account: standby_acc,
+                                        same_as_reader: false,
+                                        lease: None,
+                                        client: None,
+                                        uid: 0,
+                                        forward_src: None,
+                                        photo_cache: HashMap::new(),
+                                        sent_today: standby_sent,
+                                        sent_day: cur_day.clone(),
+                                        retire_state: SenderRetireState::Active,
+                                    });
+                                    let fo_note = format!(
+                                        "原发送号 {sender_label} 解析阶段异常隔离，热备池「#{}」已自动顶替加入 {standby_label}",
+                                        cfg.standby_tag.trim()
+                                    );
+                                    mgr.append_log(
+                                        &standby_phone,
+                                        "单发号池热备切换",
+                                        "成功",
+                                        &fo_note,
+                                    );
+                                }
+                            }
+                            // 立刻切到号池下一健康发送号重试本条收件人
+                            continue;
+                        }
                         mgr.record_item(
                             &task.id,
                             &key,
@@ -1043,7 +1198,7 @@ pub(super) async fn run_direct(
                             "跳过",
                             &reason,
                         );
-                        let mut t = task_lock.lock().unwrap();
+                        let mut t = lock_or_recover(&task_lock);
                         mgr.recount_task_from_items(&mut t);
                         mgr.save_task_snapshot(&mut t);
                         break;
@@ -1095,7 +1250,7 @@ pub(super) async fn run_direct(
                         break;
                     }
                     Err(e) => {
-                        let mut t = task_lock.lock().unwrap().clone();
+                        let mut t = lock_or_recover(&task_lock).clone();
                         mgr.finish_worker(&mut t, "异常结束", &format!("去重库写入失败: {e}"));
                         *task = t;
                         cancel.cancel();
@@ -1160,7 +1315,7 @@ pub(super) async fn run_direct(
                     &mgr.limiter,
                     cancel,
                     |wstate, rem| {
-                        let mut t = task_lock.lock().unwrap();
+                        let mut t = lock_or_recover(&task_lock);
                         t.countdown = if rem > 0 {
                             format!("{sender_label} · {wstate} {rem} 秒")
                         } else {
@@ -1231,8 +1386,12 @@ pub(super) async fn run_direct(
                     if use_ledger && !cfg.followup_mode {
                         let _ = mgr.storage.dedup_release(rec.user_id);
                     }
+                    let bounded_wait = wait_secs.min(7 * 86_400);
+                    let until = Instant::now()
+                        .checked_add(Duration::from_secs(bounded_wait))
+                        .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
                     sender_pool[s_idx].retire_state = SenderRetireState::FloodCooldown {
-                        until: Instant::now() + Duration::from_secs(wait_secs),
+                        until,
                         note: note.clone(),
                     };
                     mgr.append_log(&sender_phone, &format!("单发限流冷却 · {rec_label}"), "跳过", &note);
@@ -1260,12 +1419,17 @@ pub(super) async fn run_direct(
                     mgr.record_item(&task.id, &key, seq, &sender_label, &rec_label, &st, &note);
                     mgr.append_log(&sender_phone, &format!("单发 · {rec_label}"), &st, &note);
 
-                    // 仅隔离当前异常发送号并立即释放其长连接租约；若认证失效同步驱逐全局连接池；有可恢复健康号则无缝接力
+                    // 仅隔离当前异常发送号并立即释放其长连接租约；若认证失效或冻结同步驱逐全局连接池；有可恢复健康号则无缝接力
                     sender_pool[s_idx].retire_state =
                         SenderRetireState::PermanentFailure(note.clone());
                     if st != "结果未知"
-                        && crate::tasks::classify_runtime_issue_from_note(&note)
-                            == Some(crate::tasks::AccountRuntimeIssue::AuthInvalid)
+                        && matches!(
+                            crate::tasks::classify_runtime_issue_from_note(&note),
+                            Some(
+                                crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                    | crate::tasks::AccountRuntimeIssue::Frozen
+                            )
+                        )
                     {
                         mgr.invalidate_account_session(&sender_account_id).await;
                     }
@@ -1322,12 +1486,8 @@ pub(super) async fn run_direct(
                         for h in producer_handles {
                             let _ = h.await;
                         }
-                        let final_st = if note.contains("限流") || note.contains("反垃圾") {
-                            "限流停止"
-                        } else {
-                            "异常结束"
-                        };
-                        let mut t = task_lock.lock().unwrap().clone();
+                        let final_st = classify_broadcast_stop_status(&note);
+                        let mut t = lock_or_recover(&task_lock).clone();
                         mgr.finish_worker(&mut t, final_st, &note);
                         *task = t;
                         return;
@@ -1351,7 +1511,7 @@ pub(super) async fn run_direct(
         }
 
         {
-            let mut t = task_lock.lock().unwrap();
+            let mut t = lock_or_recover(&task_lock);
             mgr.recount_task_from_items(&mut t);
             t.summary = format!(
                 "已处理 {} · 成功 {} · 失败/跳过 {}",
@@ -1373,10 +1533,13 @@ pub(super) async fn run_direct(
         }
     }
 
-    *task = task_lock.lock().unwrap().clone();
+    *task = lock_or_recover(&task_lock).clone();
 
     if let Some(prod_err) = first_prod_err {
-        mgr.finish_worker(task, "异常结束", &prod_err.to_string());
+        let err_s = prod_err.to_string();
+        mgr.record_account_runtime_issue_from_note(&reader_acc.id, &err_s);
+        let st = classify_broadcast_stop_status(&err_s);
+        mgr.finish_worker(task, st, &err_s);
         return;
     }
 

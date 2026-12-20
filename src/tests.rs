@@ -13472,3 +13472,31 @@ fn test_round72_recount_excludes_failover_and_broadcast_stop_status() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round73_direct_list_target_parser() {
+    use crate::tasks::workers::parse_direct_list_target;
+
+    assert_eq!(
+        parse_direct_list_target("\u{feff}HTTPS://WWW.T.ME/Alice_Vip?start=1").as_deref(),
+        Some("Alice_Vip")
+    );
+    assert_eq!(
+        parse_direct_list_target("http://telegram.dog/bob_01/extra").as_deref(),
+        Some("bob_01")
+    );
+    assert_eq!(
+        parse_direct_list_target("Telegram.Me/charlie_dev,备注").as_deref(),
+        Some("charlie_dev")
+    );
+    assert_eq!(
+        parse_direct_list_target("\u{200b}@@david_99").as_deref(),
+        Some("david_99")
+    );
+    assert_eq!(
+        parse_direct_list_target("  123456789  ").as_deref(),
+        Some("123456789")
+    );
+    assert_eq!(parse_direct_list_target("   \u{feff}  "), None);
+    assert_eq!(parse_direct_list_target("https://t.me/"), None);
+}
