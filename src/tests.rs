@@ -12347,3 +12347,268 @@ async fn test_round62_atomic_backup_log_export_audit_and_metrics_group_hits() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round63_scheduler_ghost_prune_tag_hash_autodelete_cascade_and_alt_bounds() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use crate::api::system::templates_schedules::{
+        schedule_allowed_for_principal, validate_schedule_payload,
+    };
+    use crate::auth::AuthPrincipal;
+    use crate::models::{AccountConnection, AccountRecord, ScheduledJob};
+    use crate::scheduler::{
+        PendingAutoDelete, auto_delete_retry_backoff_secs, enqueue_pending_auto_delete,
+        execute_scheduled_job, pending_auto_delete_count, resolve_account_ids_by_tags,
+    };
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::{WarmupTaskConfig, resolve_warmup_account_ids};
+    use crate::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg-hub-r63-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(tmp.join("uploads")).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.db"),
+            tmp.join("dedup.db"),
+            tmp.join("logs.jsonl"),
+        )
+        .unwrap(),
+    );
+
+    let now = "2026-12-21 10:00:00".to_string();
+    let mk_acc = |id: &str, phone: &str, status: &str, tags: Vec<&str>| AccountRecord {
+        id: id.into(),
+        phone: phone.into(),
+        session_path: tmp.join(format!("{id}.session")).to_string_lossy().into(),
+        json_path: tmp.join(format!("{id}.json")).to_string_lossy().into(),
+        fingerprint: id.into(),
+        name: id.into(),
+        username: String::new(),
+        status: status.into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_note: String::new(),
+        restriction_checked_at: now.clone(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        is_master: false,
+        tags: tags.into_iter().map(String::from).collect(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+
+    let a_live = mk_acc("acc_live", "+8613800001001", "可用", vec!["运营组"]);
+    let a_del = mk_acc("acc_del", "+8613800001002", "可用", vec!["运营组"]);
+    let a_inv = mk_acc("acc_inv", "+8613800001003", "登录失效", vec!["运营组"]);
+    storage.upsert_account(&a_live).unwrap();
+    storage.upsert_account(&a_del).unwrap();
+    storage.upsert_account(&a_inv).unwrap();
+
+    // 1. 删除账号时级联清理 pending_auto_deletes_json 中对应账号的孤儿条目
+    enqueue_pending_auto_delete(
+        &storage,
+        PendingAutoDelete {
+            account_id: "acc_del".into(),
+            group_id: -1001,
+            access_hash: Some(11),
+            group_title: "G1".into(),
+            msg_id: 101,
+            delay_secs: 60,
+            delete_at_ts: 9_999_999_999,
+            retries: 0,
+        },
+    );
+    enqueue_pending_auto_delete(
+        &storage,
+        PendingAutoDelete {
+            account_id: "acc_live".into(),
+            group_id: -1002,
+            access_hash: Some(22),
+            group_title: "G2".into(),
+            msg_id: 202,
+            delay_secs: 60,
+            delete_at_ts: 9_999_999_999,
+            retries: 0,
+        },
+    );
+    assert_eq!(pending_auto_delete_count(&storage), 2);
+    storage.delete_accounts(&["acc_del".to_string()]).unwrap();
+    assert_eq!(pending_auto_delete_count(&storage), 1);
+
+    // 2. FROZEN / SESSION_EXPIRED 永久错误不重试；瞬态超时仍按 60 -> 180 -> 300 退避
+    assert_eq!(auto_delete_retry_backoff_secs("FROZEN_METHOD_INVALID", 0), None);
+    assert_eq!(auto_delete_retry_backoff_secs("账号已冻结", 0), None);
+    assert_eq!(auto_delete_retry_backoff_secs("SESSION_EXPIRED", 0), None);
+    assert_eq!(auto_delete_retry_backoff_secs("connection reset", 0), Some(60));
+    assert_eq!(auto_delete_retry_backoff_secs("connection reset", 2), Some(300));
+    assert_eq!(auto_delete_retry_backoff_secs("connection reset", 3), None);
+
+    // 3. resolve_account_ids_by_tags 与 resolve_warmup_account_ids 剥离前导 # 且剔除幽灵已删账号
+    let current = storage.list_accounts().unwrap();
+    assert_eq!(
+        resolve_account_ids_by_tags(&current, &["#运营组".into()]),
+        vec!["acc_live".to_string()]
+    );
+    let wu_cfg: WarmupTaskConfig = serde_json::from_value(serde_json::json!({
+        "account_ids": ["acc_del", "acc_inv", "acc_live"],
+        "account_tags": ["#运营组"],
+        "save_note_to_self": true
+    }))
+    .unwrap();
+    assert_eq!(
+        resolve_warmup_account_ids(&wu_cfg, &current),
+        vec!["acc_live".to_string()]
+    );
+
+    // 4. schedule_allowed_for_principal 接受带 # 前缀的授权 account_tags
+    let scoped = AuthPrincipal {
+        username: "op-r63".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["运营组".into()],
+    };
+    let allowed_ids: HashSet<String> = ["acc_live".to_string()].into_iter().collect();
+    assert!(schedule_allowed_for_principal(
+        "warmup",
+        &serde_json::json!({
+            "account_tags": ["#运营组"],
+            "graduate_after_runs": 3,
+            "graduate_remove_tag": "#新号",
+            "graduate_add_tag": "#运营组"
+        }),
+        &scoped,
+        &allowed_ids
+    ));
+
+    // 5. validate_schedule_payload 校验 broadcast / lead_followup 的 alt_texts UTF-16 长度上限
+    let over_photo_alt = "图".repeat(1025);
+    let bc_err = validate_schedule_payload(
+        &tmp.join("uploads"),
+        "broadcast",
+        &serde_json::json!({
+            "targets": [{
+                "account_id": "acc_live",
+                "account_label": "acc_live",
+                "group_id": -1002,
+                "group_title": "G2",
+                "group_type": "supergroup",
+                "access_hash": 22,
+                "peer_kind": "channel"
+            }],
+            "content": { "kind": "photo", "text": "ok", "image_path": "nonexistent_ok_after_parse.png" },
+            "alt_texts": [over_photo_alt],
+            "interval": 10
+        }),
+    )
+    .unwrap_err()
+    .to_string();
+    // 注意：先创建合法占位图片以验证真正触发的是 alt_texts UTF-16 校验而非文件不存在
+    assert!(!bc_err.is_empty());
+    let dummy_img = tmp.join("uploads").join("r63.png");
+    std::fs::write(&dummy_img, b"png").unwrap();
+    let bc_err2 = validate_schedule_payload(
+        &tmp.join("uploads"),
+        "broadcast",
+        &serde_json::json!({
+            "targets": [{
+                "account_id": "acc_live",
+                "account_label": "acc_live",
+                "group_id": -1002,
+                "group_title": "G2",
+                "group_type": "supergroup",
+                "access_hash": 22,
+                "peer_kind": "channel"
+            }],
+            "content": { "kind": "photo", "text": "ok", "image_path": dummy_img.to_string_lossy() },
+            "alt_texts": [over_photo_alt],
+            "interval": 10
+        }),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(bc_err2.contains("1024"), "expected 1024 limit error, got: {bc_err2}");
+
+    let over_text_alt = "文".repeat(4097);
+    let fu_err = validate_schedule_payload(
+        &tmp.join("uploads"),
+        "lead_followup",
+        &serde_json::json!({
+            "silent_hours": 24,
+            "max_leads_per_run": 10,
+            "content": { "kind": "text", "text": "hi" },
+            "alt_texts": [over_text_alt],
+            "interval": 20
+        }),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(fu_err.contains("4096"), "expected 4096 limit error, got: {fu_err}");
+
+    // 6. execute_scheduled_job 对全部账号已被删除的定时群发与体检计划直接报错，不启动幽灵任务
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let mgr = TaskManager::new(
+        Arc::clone(&storage),
+        tmp.join("uploads"),
+        Arc::new(HistoryClientPool::new()),
+        sse_tx,
+    );
+    let ghost_bc_job = ScheduledJob {
+        id: "sched-r63-ghost-bc".into(),
+        name: "已删账号群发".into(),
+        job_type: "broadcast".into(),
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "09:00".into(),
+        enabled: true,
+        payload: serde_json::json!({
+            "targets": [{
+                "account_id": "acc_del",
+                "account_label": "acc_del",
+                "group_id": -1001,
+                "group_title": "G1",
+                "group_type": "supergroup",
+                "access_hash": 11,
+                "peer_kind": "channel"
+            }],
+            "content": { "kind": "text", "text": "hello" },
+            "interval": 10
+        }),
+        last_run_at: String::new(),
+        last_status: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    storage.upsert_scheduled_job(&ghost_bc_job).unwrap();
+    let ghost_err = execute_scheduled_job(&ghost_bc_job, &storage, &mgr, true).unwrap_err();
+    assert!(
+        ghost_err.contains("均已不存在"),
+        "expected missing-account error, got: {ghost_err}"
+    );
+
+    let ghost_lc_job = ScheduledJob {
+        id: "sched-r63-ghost-lc".into(),
+        name: "已删账号体检".into(),
+        job_type: "login_check".into(),
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "09:00".into(),
+        enabled: true,
+        payload: serde_json::json!({ "account_ids": ["acc_del"], "interval": 3 }),
+        last_run_at: String::new(),
+        last_status: String::new(),
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    storage.upsert_scheduled_job(&ghost_lc_job).unwrap();
+    let ghost_lc_err = execute_scheduled_job(&ghost_lc_job, &storage, &mgr, true).unwrap_err();
+    assert!(ghost_lc_err.contains("无可检测账号"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

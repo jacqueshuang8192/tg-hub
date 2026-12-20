@@ -178,12 +178,15 @@ pub fn auto_delete_retry_backoff_secs(err_msg: &str, current_retries: u8) -> Opt
     let is_permanent = upper.contains("AUTH_KEY")
         || upper.contains("USER_DEACTIVATED")
         || upper.contains("SESSION_REVOKED")
+        || upper.contains("SESSION_EXPIRED")
+        || upper.contains("FROZEN")
         || upper.contains("CHANNEL_PRIVATE")
         || upper.contains("MESSAGE_DELETE_FORBIDDEN")
         || upper.contains("MESSAGE_ID_INVALID")
         || upper.contains("MSG_ID_INVALID")
         || upper.contains("CHAT_ADMIN_REQUIRED")
         || err_msg.contains("登录失效")
+        || err_msg.contains("已冻结")
         || err_msg.contains("封禁");
     if is_permanent {
         return None;
@@ -197,7 +200,7 @@ const PENDING_AUTO_DELETES_META_KEY: &str = "pending_auto_deletes_json";
 /// 将一条群发定时自毁撤回记录原子写入持久化队列（按 `(account_id, group_id, msg_id)` 去重，上限 5000 条）。
 pub fn enqueue_pending_auto_delete(storage: &Storage, entry: PendingAutoDelete) {
     let lock = PENDING_AUTO_DELETE_LOCK.get_or_init(|| Mutex::new(()));
-    let _guard = lock.lock().unwrap();
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut list: Vec<PendingAutoDelete> = storage
         .get_meta_value(PENDING_AUTO_DELETES_META_KEY)
         .ok()
@@ -227,7 +230,7 @@ pub fn pop_due_auto_deletes(
     max_batch: usize,
 ) -> Vec<PendingAutoDelete> {
     let lock = PENDING_AUTO_DELETE_LOCK.get_or_init(|| Mutex::new(()));
-    let _guard = lock.lock().unwrap();
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let list: Vec<PendingAutoDelete> = storage
         .get_meta_value(PENDING_AUTO_DELETES_META_KEY)
         .ok()
@@ -252,6 +255,31 @@ pub fn pop_due_auto_deletes(
         }
     }
     due
+}
+
+/// 账号被删除时级联清理其残留在持久化待自毁队列中的撤回条目，避免孤儿记录长期虚高监控水位。
+pub fn prune_pending_auto_deletes_for_accounts(storage: &Storage, account_ids: &[String]) -> usize {
+    if account_ids.is_empty() {
+        return 0;
+    }
+    let id_set: HashSet<&str> = account_ids.iter().map(String::as_str).collect();
+    let lock = PENDING_AUTO_DELETE_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list: Vec<PendingAutoDelete> = storage
+        .get_meta_value(PENDING_AUTO_DELETES_META_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let orig = list.len();
+    list.retain(|x| !id_set.contains(x.account_id.as_str()));
+    let removed = orig.saturating_sub(list.len());
+    if removed > 0 {
+        if let Ok(raw) = serde_json::to_string(&list) {
+            let _ = storage.set_meta_value(PENDING_AUTO_DELETES_META_KEY, &raw);
+        }
+    }
+    removed
 }
 
 /// 零副作用查询当前持久化待撤回队列长度（供 Prometheus / 监控指标采集）。
@@ -303,14 +331,23 @@ pub fn spawn_scheduler(
             }
             phone_logins.cleanup_expired().await;
 
-            // 1.5 消费持久化队列中已到期的群发定时自毁撤回（跨容器重启不丢失）
+            // 1.5 消费持久化队列中已到期的群发定时自毁撤回（跨容器重启不丢失；停机时未处理条目自动回队）
             let due_deletes = pop_due_auto_deletes(&storage, chrono::Utc::now().timestamp(), 24);
             if !due_deletes.is_empty() {
                 let st_del = Arc::clone(&storage);
                 let tasks_del = Arc::clone(&tasks);
+                let cancel_del = cancel.clone();
                 tokio::spawn(async move {
                     let settings = st_del.get_settings().unwrap_or_default();
-                    for item in due_deletes {
+                    let mut iter = due_deletes.into_iter();
+                    while let Some(item) = iter.next() {
+                        if cancel_del.is_cancelled() {
+                            enqueue_pending_auto_delete(&st_del, item);
+                            for rest in iter {
+                                enqueue_pending_auto_delete(&st_del, rest);
+                            }
+                            break;
+                        }
                         let Ok(Some(acc)) = st_del.get_account(&item.account_id) else {
                             continue;
                         };
@@ -341,6 +378,13 @@ pub fn spawn_scheduler(
                                     }
                                     Ok(Err(e)) => {
                                         let err_s = e.to_string();
+                                        if crate::error::is_auth_invalid_error(&e)
+                                            || crate::error::is_account_frozen_error(&e)
+                                        {
+                                            lease.invalidate().await;
+                                        }
+                                        tasks_del
+                                            .record_account_runtime_issue_from_note(&acc.id, &err_s);
                                         if let Some(backoff) =
                                             auto_delete_retry_backoff_secs(&err_s, item.retries)
                                         {
@@ -402,6 +446,7 @@ pub fn spawn_scheduler(
                             }
                             Err(e) => {
                                 let err_s = e.to_string();
+                                tasks_del.record_account_runtime_issue_from_note(&acc.id, &err_s);
                                 if let Some(backoff) =
                                     auto_delete_retry_backoff_secs(&err_s, item.retries)
                                 {
@@ -475,12 +520,9 @@ pub fn spawn_scheduler(
                                 .unwrap_or(false)
                         });
                         if !has_running_check {
-                            for id in &due_ids {
-                                expiry_recheck_cooldown.insert(id.clone(), now_inst);
-                            }
                             let total = due_ids.len();
                             let cfg = AccountIdsTaskConfig {
-                                account_ids: due_ids,
+                                account_ids: due_ids.clone(),
                                 interval: 5,
                                 concurrency: 2,
                             };
@@ -490,6 +532,9 @@ pub fn spawn_scheduler(
                                 serde_json::to_value(cfg).unwrap_or_default(),
                                 total,
                             ) {
+                                for id in due_ids {
+                                    expiry_recheck_cooldown.insert(id, now_inst);
+                                }
                                 info!("auto-triggered restriction expiry recheck task {} for {} account(s)", t.id, total);
                             }
                         }
@@ -563,7 +608,10 @@ pub fn spawn_scheduler(
                         .flatten()
                         .map(|d| d == today_str)
                         .unwrap_or(false);
-                    if !already_ran && target_hm.len() == 5 && now_hm.as_str() >= target_hm {
+                    if !already_ran
+                        && NaiveTime::parse_from_str(target_hm, "%H:%M").is_ok()
+                        && now_hm.as_str() >= target_hm
+                    {
                         // 立即标记当日已执行，避免异常循环重试
                         let _ = storage.set_meta_value("last_auto_backup_day", &today_str);
                         let st_bak = Arc::clone(&storage);
@@ -633,7 +681,10 @@ pub fn spawn_scheduler(
                         .flatten()
                         .map(|d| d == today_str)
                         .unwrap_or(false);
-                    if !already_sent && target_hm.len() == 5 && now_hm.as_str() >= target_hm {
+                    if !already_sent
+                        && NaiveTime::parse_from_str(target_hm, "%H:%M").is_ok()
+                        && now_hm.as_str() >= target_hm
+                    {
                         let _ = storage.set_meta_value("last_daily_digest_day", &today_str);
                         let st_dig = Arc::clone(&storage);
                         let tasks_dig = Arc::clone(&tasks);
@@ -837,7 +888,7 @@ pub fn resolve_account_ids_by_tags(
 ) -> Vec<String> {
     let wanted: std::collections::HashSet<String> = tags
         .iter()
-        .map(|t| t.trim().to_ascii_lowercase())
+        .map(|t| t.trim().trim_start_matches('#').trim().to_ascii_lowercase())
         .filter(|t| !t.is_empty())
         .collect();
     if wanted.is_empty() {
@@ -847,9 +898,9 @@ pub fn resolve_account_ids_by_tags(
         .iter()
         .filter(|a| {
             a.status != "登录失效"
-                && a.tags
-                    .iter()
-                    .any(|t| wanted.contains(&t.trim().to_ascii_lowercase()))
+                && a.tags.iter().any(|t| {
+                    wanted.contains(&t.trim().trim_start_matches('#').trim().to_ascii_lowercase())
+                })
         })
         .map(|a| a.id.clone())
         .collect()
@@ -1074,10 +1125,11 @@ pub fn select_due_silent_lead_targets(
     max_leads: usize,
     now_dt: NaiveDateTime,
 ) -> Vec<String> {
-    let tag_opt = if tag_filter.trim().is_empty() {
+    let clean_tag = tag_filter.trim().trim_start_matches('#').trim();
+    let tag_opt = if clean_tag.is_empty() {
         None
     } else {
-        Some(tag_filter.trim())
+        Some(clean_tag)
     };
     let entries = storage
         .list_leads(tag_opt, Some("contacted"), None, 5000)
@@ -1140,17 +1192,41 @@ pub(crate) fn execute_scheduled_job(
     let res = match job.job_type.as_str() {
         "broadcast" => {
             match serde_json::from_value::<BroadcastTaskConfig>(job.payload.clone()) {
-                Ok(cfg) => {
-                    let total = if cfg.rounds == 0 {
-                        cfg.targets.len()
+                Ok(mut cfg) => {
+                    let existing_ids: HashSet<String> = storage
+                        .list_accounts()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|a| a.id)
+                        .collect();
+                    cfg.targets.retain(|t| existing_ids.contains(&t.account_id));
+                    cfg.standby_tag = cfg
+                        .standby_tag
+                        .trim()
+                        .trim_start_matches('#')
+                        .trim()
+                        .chars()
+                        .take(40)
+                        .collect();
+                    if cfg.targets.is_empty() {
+                        Err(crate::error::AppError::bad_request(
+                            "定时群发目标对应的账号均已不存在",
+                        ))
                     } else {
-                        cfg.targets.len().saturating_mul(cfg.rounds as usize)
-                    };
-                    let name = format!("[定时] {}", job.name);
-                    let tagged = tag_scheduled_payload(job.payload.clone(), &job.id);
-                    tasks
-                        .start_task(name, TaskKind::Broadcast, tagged, total)
-                        .map(|t| format!("已启动群发任务 ({})", &t.id[..8]))
+                        let total = if cfg.rounds == 0 {
+                            cfg.targets.len()
+                        } else {
+                            cfg.targets.len().saturating_mul(cfg.rounds as usize)
+                        };
+                        let name = format!("[定时] {}", job.name);
+                        let tagged = tag_scheduled_payload(
+                            serde_json::to_value(cfg).unwrap_or_default(),
+                            &job.id,
+                        );
+                        tasks
+                            .start_task(name, TaskKind::Broadcast, tagged, total)
+                            .map(|t| format!("已启动群发任务 ({})", &t.id[..8]))
+                    }
                 }
                 Err(e) => Err(crate::error::AppError::bad_request(format!(
                     "群发计划配置无效: {e}"
@@ -1168,18 +1244,25 @@ pub(crate) fn execute_scheduled_job(
                 .get("account_tags")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
+            let all_accounts = storage.list_accounts().unwrap_or_default();
             if !account_tags.is_empty() {
-                let all_accounts = storage.list_accounts().unwrap_or_default();
                 ids = resolve_account_ids_by_tags(&all_accounts, &account_tags);
             } else if ids.is_empty() {
                 // Empty account_ids & account_tags means "all current accounts" (sync_groups skips 登录失效)
-                ids = storage
-                    .list_accounts()
-                    .unwrap_or_default()
+                ids = all_accounts
                     .into_iter()
                     .filter(|a| job.job_type != "sync_groups" || a.status != "登录失效")
                     .map(|a| a.id)
                     .collect();
+            } else {
+                // 过滤已被删除的幽灵账号 ID（sync_groups 同时跳过登录失效账号）
+                let eligible_ids: HashSet<String> = all_accounts
+                    .into_iter()
+                    .filter(|a| job.job_type != "sync_groups" || a.status != "登录失效")
+                    .map(|a| a.id)
+                    .collect();
+                let mut seen = HashSet::new();
+                ids.retain(|id| eligible_ids.contains(id) && seen.insert(id.clone()));
             }
             if ids.is_empty() {
                 Err(crate::error::AppError::bad_request(if job.job_type == "sync_groups" {
@@ -1225,9 +1308,9 @@ pub(crate) fn execute_scheduled_job(
                     cfg.account_ids =
                         crate::tasks::workers::resolve_warmup_account_ids(&cfg, &all_accounts);
                 } else {
-                    let invalid_ids: std::collections::HashSet<String> = all_accounts
+                    let healthy_ids: HashSet<String> = all_accounts
                         .iter()
-                        .filter(|a| a.status == "登录失效")
+                        .filter(|a| a.status != "登录失效")
                         .map(|a| a.id.clone())
                         .collect();
                     if cfg.account_ids.is_empty() {
@@ -1237,7 +1320,9 @@ pub(crate) fn execute_scheduled_job(
                             .map(|a| a.id)
                             .collect();
                     } else {
-                        cfg.account_ids.retain(|id| !invalid_ids.contains(id));
+                        let mut seen = HashSet::new();
+                        cfg.account_ids
+                            .retain(|id| healthy_ids.contains(id) && seen.insert(id.clone()));
                     }
                 }
                 if cfg.account_ids.is_empty() {
@@ -1271,9 +1356,9 @@ pub(crate) fn execute_scheduled_job(
                 if !cfg.account_tags.is_empty() {
                     cfg.account_ids = resolve_account_ids_by_tags(&all_accounts, &cfg.account_tags);
                 } else {
-                    let invalid_ids: std::collections::HashSet<String> = all_accounts
+                    let healthy_ids: HashSet<String> = all_accounts
                         .iter()
-                        .filter(|a| a.status == "登录失效")
+                        .filter(|a| a.status != "登录失效")
                         .map(|a| a.id.clone())
                         .collect();
                     if cfg.account_ids.is_empty() {
@@ -1283,7 +1368,9 @@ pub(crate) fn execute_scheduled_job(
                             .map(|a| a.id)
                             .collect();
                     } else {
-                        cfg.account_ids.retain(|id| !invalid_ids.contains(id));
+                        let mut seen = HashSet::new();
+                        cfg.account_ids
+                            .retain(|id| healthy_ids.contains(id) && seen.insert(id.clone()));
                     }
                 }
                 if cfg.account_ids.is_empty() {
@@ -1333,14 +1420,15 @@ pub(crate) fn execute_scheduled_job(
                     let sender_ids: Vec<String> = if !pl.account_tags.is_empty() {
                         resolve_account_ids_by_tags(&all_accounts, &pl.account_tags)
                     } else if !pl.sender_account_ids.is_empty() {
-                        let invalid: std::collections::HashSet<&str> = all_accounts
+                        let healthy: HashSet<&str> = all_accounts
                             .iter()
-                            .filter(|a| a.status == "登录失效")
+                            .filter(|a| a.status != "登录失效")
                             .map(|a| a.id.as_str())
                             .collect();
+                        let mut seen = HashSet::new();
                         pl.sender_account_ids
                             .into_iter()
-                            .filter(|id| !invalid.contains(id.as_str()))
+                            .filter(|id| healthy.contains(id.as_str()) && seen.insert(id.clone()))
                             .collect()
                     } else {
                         all_accounts
@@ -1354,11 +1442,19 @@ pub(crate) fn execute_scheduled_job(
                             "定时追单无可用健康发送账号",
                         ))
                     } else {
+                        let clean_tag_filter: String = pl
+                            .tag_filter
+                            .trim()
+                            .trim_start_matches('#')
+                            .trim()
+                            .chars()
+                            .take(40)
+                            .collect();
                         let targets = select_due_silent_lead_targets(
                             storage,
                             pl.silent_hours,
                             pl.max_followups,
-                            &pl.tag_filter,
+                            &clean_tag_filter,
                             pl.max_leads_per_run,
                             Local::now().naive_local(),
                         );
@@ -1367,25 +1463,28 @@ pub(crate) fn execute_scheduled_job(
                         } else {
                             let total = targets.len();
                             let primary_sender = sender_ids[0].clone();
+                            let clamped_interval = pl.interval.clamp(1, 3600);
                             let dcfg = DirectTaskConfig {
                                 reader_account_id: primary_sender.clone(),
                                 sender_account_id: primary_sender,
                                 sender_account_ids: sender_ids,
-                                daily_limit_per_account: pl.daily_limit_per_account,
+                                daily_limit_per_account: pl.daily_limit_per_account.min(100_000),
                                 group_id: 0,
                                 group_title: format!("定时沉默追单 ({total}人)"),
                                 extra_groups: Vec::new(),
                                 custom_targets: targets,
                                 content: pl.content,
-                                interval: pl.interval.clamp(1, 3600),
-                                interval_max: pl.interval_max,
+                                interval: clamped_interval,
+                                interval_max: pl
+                                    .interval_max
+                                    .map(|m| m.clamp(clamped_interval, 3600)),
                                 watch_options: None,
                                 use_dedup_ledger: true,
                                 active_start: pl.active_start,
                                 active_end: pl.active_end,
                                 alt_texts: pl.alt_texts,
                                 save_to_lead_pool: true,
-                                lead_tag: pl.tag_filter,
+                                lead_tag: clean_tag_filter,
                                 capture_only: false,
                                 simulate_typing: pl.simulate_typing,
                                 followup_mode: true,

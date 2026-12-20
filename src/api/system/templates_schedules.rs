@@ -237,7 +237,7 @@ pub(crate) fn schedule_allowed_for_principal(
         .map(|arr| {
             arr.iter()
                 .filter_map(|v| v.as_str())
-                .map(str::trim)
+                .map(|s| s.trim().trim_start_matches('#').trim())
                 .filter(|s| !s.is_empty())
                 .map(String::from)
                 .collect()
@@ -281,7 +281,7 @@ pub(crate) fn schedule_allowed_for_principal(
         let rm_tag = payload
             .get("graduate_remove_tag")
             .and_then(|v| v.as_str())
-            .map(str::trim)
+            .map(|s| s.trim().trim_start_matches('#').trim())
             .unwrap_or("");
         let add_ok = add_tag.is_empty()
             || principal
@@ -711,6 +711,19 @@ pub(crate) fn validate_schedule_payload(
             }
             crate::telegram::parser::validate_broadcast_content(&cfg.content, true)?;
             crate::config::validate_content_upload_paths(uploads_dir, &cfg.content)?;
+            let max_alt_units = if cfg.content.kind == "photo" || cfg.content.kind == "document" {
+                1024
+            } else {
+                4096
+            };
+            for (idx, txt) in cfg.alt_texts.iter().take(20).enumerate() {
+                if txt.trim().encode_utf16().count() > max_alt_units {
+                    return Err(AppError::bad_request(format!(
+                        "定时群发第 {} 条轮播候选文案超过 {max_alt_units} 字符单位上限",
+                        idx + 1
+                    )));
+                }
+            }
             if !(1..=86_400).contains(&cfg.interval) {
                 return Err(AppError::bad_request("定时群发间隔必须为 1–86400 秒"));
             }
@@ -810,6 +823,19 @@ pub(crate) fn validate_schedule_payload(
             }
             crate::telegram::parser::validate_broadcast_content(&pl.content, true)?;
             crate::config::validate_content_upload_paths(uploads_dir, &pl.content)?;
+            let max_alt_units = if pl.content.kind == "photo" || pl.content.kind == "document" {
+                1024
+            } else {
+                4096
+            };
+            for (idx, txt) in pl.alt_texts.iter().take(20).enumerate() {
+                if txt.trim().encode_utf16().count() > max_alt_units {
+                    return Err(AppError::bad_request(format!(
+                        "定时追单第 {} 条候选变体文案超过 {max_alt_units} 字符单位上限",
+                        idx + 1
+                    )));
+                }
+            }
             if !(1..=3600).contains(&pl.interval) {
                 return Err(AppError::bad_request("追单发送间隔需在 1–3600 秒之间"));
             }

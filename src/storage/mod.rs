@@ -769,6 +769,7 @@ impl Storage {
         };
         if !ids.is_empty() {
             let _ = crate::tasks::workers::prune_warmup_runs_for_accounts(self, ids);
+            let _ = crate::scheduler::prune_pending_auto_deletes_for_accounts(self, ids);
         }
         Ok(count)
     }
