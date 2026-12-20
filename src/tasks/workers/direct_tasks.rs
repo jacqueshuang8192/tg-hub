@@ -3,7 +3,7 @@
 //! 采用生产者（读取号采集成员/监听群消息）与消费者（多发送号轮询池发信）异步解耦架构，
 //! 通过共享 `Arc<Mutex<TaskRecord>>` 节流持久化任务统计，并依托全局防重账本避免重复触达。
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -35,41 +35,7 @@ fn lock_or_recover<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 有界 FIFO 去重集合（供 7×24 发言监控/关键词私发任务去重，防止长跑数周导致内存无限增长）。
-pub(crate) struct BoundedSeenSet {
-    set: HashSet<i64>,
-    order: VecDeque<i64>,
-    cap: usize,
-}
-
-impl BoundedSeenSet {
-    pub(crate) fn new(cap: usize) -> Self {
-        let cap = cap.max(1);
-        Self {
-            set: HashSet::with_capacity(cap.min(4096)),
-            order: VecDeque::with_capacity(cap.min(4096)),
-            cap,
-        }
-    }
-
-    pub(crate) fn insert(&mut self, id: i64) -> bool {
-        if !self.set.insert(id) {
-            return false;
-        }
-        self.order.push_back(id);
-        while self.order.len() > self.cap {
-            if let Some(old) = self.order.pop_front() {
-                self.set.remove(&old);
-            }
-        }
-        true
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.set.len()
-    }
-}
+pub(crate) use crate::telegram::direct_ops::BoundedSeenSet;
 
 /// 当发送池中某账号发生永久故障/掉线/受限时，若配置了热备标签池，自动拉起一个健康备用号加入 `sender_pool`。
 #[allow(clippy::too_many_arguments)]

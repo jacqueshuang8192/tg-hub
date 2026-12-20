@@ -182,6 +182,15 @@ pub async fn preload_content_images(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| AppError::bad_request("未配置待发送视频或文档附件"))?;
         let safe_path = crate::config::resolve_safe_upload_path(uploads_dir, raw_path)?;
+        let meta = tokio::fs::metadata(&safe_path)
+            .await
+            .map_err(|e| AppError::bad_request(format!("无法读取待发送附件信息: {e}")))?;
+        if meta.len() == 0 {
+            return Err(AppError::bad_request("待发送附件为空文件，请重新上传"));
+        }
+        if meta.len() > 25 * 1024 * 1024 {
+            return Err(AppError::bad_request("待发送附件超过 25 MB 上限，请压缩后重新上传"));
+        }
         let bytes = tokio::fs::read(&safe_path)
             .await
             .map_err(|e| AppError::bad_request(format!("无法读取待发送附件: {e}")))?;
@@ -222,6 +231,15 @@ pub async fn preload_content_images(
     let mut out = Vec::with_capacity(paths.len());
     for (idx, p) in paths.iter().enumerate() {
         let safe_path = crate::config::resolve_safe_upload_path(uploads_dir, p)?;
+        let meta = tokio::fs::metadata(&safe_path)
+            .await
+            .map_err(|e| AppError::bad_request(format!("无法读取待发送图片信息: {e}")))?;
+        if meta.len() == 0 {
+            return Err(AppError::bad_request("待发送图片为空文件，请重新上传"));
+        }
+        if meta.len() > 25 * 1024 * 1024 {
+            return Err(AppError::bad_request("待发送图片超过 25 MB 上限，请重新上传"));
+        }
         let bytes = tokio::fs::read(&safe_path)
             .await
             .map_err(|e| AppError::bad_request(format!("无法读取待发送图片文件: {e}")))?;
@@ -259,9 +277,9 @@ pub async fn resolve_forward_source(
                     return Err(AppError::bad_request("该来源频道已开启内容保护，禁止转发"));
                 }
             }
-            let pref = peer
-                .to_ref()
+            let pref = tokio::time::timeout(Duration::from_secs(10), peer.to_ref())
                 .await
+                .map_err(|_| AppError::bad_request("解析来源频道标识超时"))?
                 .ok()
                 .flatten()
                 .ok_or_else(|| AppError::bad_request("无法解析来源频道标识"))?;

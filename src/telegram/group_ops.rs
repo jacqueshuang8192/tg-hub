@@ -679,7 +679,11 @@ where
             let (kind_label, already_in, peer_ref) = match &resolved {
                 Peer::Channel(c) => {
                     let left = c.raw.left;
-                    let r = c.to_ref().await.ok().flatten();
+                    let r = tokio::time::timeout(Duration::from_secs(10), c.to_ref())
+                        .await
+                        .ok()
+                        .and_then(|res| res.ok())
+                        .flatten();
                     ("频道", !left, r)
                 }
                 Peer::Group(g) => {
@@ -688,7 +692,11 @@ where
                         tl::enums::Chat::Chat(ch) => ch.left,
                         _ => true,
                     };
-                    let r = g.to_ref().await.ok().flatten();
+                    let r = tokio::time::timeout(Duration::from_secs(10), g.to_ref())
+                        .await
+                        .ok()
+                        .and_then(|res| res.ok())
+                        .flatten();
                     ("群组", !left, r)
                 }
                 _ => return ("失败".into(), "目标不是群组或频道".into(), Vec::new()),
@@ -998,6 +1006,10 @@ pub async fn leave_one_group(
         {
             ("跳过".into(), "当前账号已不在该群组内".into())
         }
+        Ok(Err(e)) if crate::error::is_uncertain_network_error(&e) => (
+            "结果未知".into(),
+            format!("{}；请核实群组状态，未自动重试", safe_invocation_error(&e)),
+        ),
         Ok(Err(e)) => ("失败".into(), safe_invocation_error(&e)),
         Err(_) => (
             "结果未知".into(),

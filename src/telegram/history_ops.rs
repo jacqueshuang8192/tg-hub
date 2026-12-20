@@ -32,6 +32,46 @@ use crate::telegram::group_ops::{channel_can_post, chat_can_post};
 
 /// 历史消息连接池允许同时驻留的最大账号长连接数（超出时按 LRU 淘汰最久未用连接）。
 const MAX_CACHED_HISTORY_CLIENTS: usize = 24;
+/// 单账号内存 `PeerRef` 缓存上限，超出时增量淘汰最旧冗余键而非整表清空。
+const MAX_CACHED_PEER_REFS: usize = 2000;
+
+/// 增量合并 `PeerRef` 缓存并严格控制上限在 `max_entries` 以内，避免整表清空导致当前打开会话失配。
+pub(crate) fn merge_bounded_peer_refs(
+    cache: &mut HashMap<i64, PeerRef>,
+    incoming: HashMap<i64, PeerRef>,
+    max_entries: usize,
+) {
+    let cap = max_entries.max(1);
+    if incoming.len() >= cap {
+        cache.clear();
+        for (k, v) in incoming.into_iter().take(cap) {
+            cache.insert(k, v);
+        }
+        return;
+    }
+    let new_keys = incoming
+        .keys()
+        .filter(|k| !cache.contains_key(*k))
+        .count();
+    let total = cache.len().saturating_add(new_keys);
+    if total > cap {
+        let mut to_evict = total - cap;
+        let evict_keys: Vec<i64> = cache
+            .keys()
+            .filter(|k| !incoming.contains_key(*k))
+            .take(to_evict)
+            .copied()
+            .collect();
+        for k in evict_keys {
+            cache.remove(&k);
+            to_evict = to_evict.saturating_sub(1);
+            if to_evict == 0 {
+                break;
+            }
+        }
+    }
+    cache.extend(incoming);
+}
 
 /// 进程级单号长连接托管条目：统一由聊天收件箱与所有后台任务共享复用同一条 MTProto TCP 连接，
 /// 彻底杜绝跨任务 / 聚合收件箱并发打开第二条同 `auth_key` 连接引发的 `AUTH_KEY_DUPLICATED` 杀号风险。
@@ -183,13 +223,15 @@ impl HistoryClientPool {
         let sig = history_connection_signature(account, settings);
         const IDLE_TTL_MS: u64 = 180_000;
 
-        // 快速路径：命中活跃租约或未过期缓存直接复用同一条 MTProto 连接
+        // 快速路径：命中存活且未过期缓存直接复用同一条 MTProto 连接（若底层 runner 已退出则自动驱逐重连）
         {
             let mut map = self.inner.lock().await;
             let now_ms = self.now_ms();
             map.retain(|_, v| {
-                Self::is_entry_busy(v)
-                    || now_ms.saturating_sub(v.last_used_ms.load(Ordering::Acquire)) < IDLE_TTL_MS
+                v.managed.is_alive()
+                    && (Self::is_entry_busy(v)
+                        || now_ms.saturating_sub(v.last_used_ms.load(Ordering::Acquire))
+                            < IDLE_TTL_MS)
             });
             if let Some(entry) = map.get(&account.id) {
                 if entry.signature == sig {
@@ -218,8 +260,10 @@ impl HistoryClientPool {
             let map = self.inner.lock().await;
             let now_ms = self.now_ms();
             if let Some(entry) = map.get(&account.id) {
-                let fresh = Self::is_entry_busy(entry)
-                    || now_ms.saturating_sub(entry.last_used_ms.load(Ordering::Acquire)) < IDLE_TTL_MS;
+                let fresh = entry.managed.is_alive()
+                    && (Self::is_entry_busy(entry)
+                        || now_ms.saturating_sub(entry.last_used_ms.load(Ordering::Acquire))
+                            < IDLE_TTL_MS);
                 if fresh && entry.signature == sig {
                     entry.last_used_ms.store(now_ms, Ordering::Release);
                     if take_lease {
@@ -230,7 +274,7 @@ impl HistoryClientPool {
                         Arc::clone(&entry.active_leases),
                         Arc::clone(&entry.last_used_ms),
                     ));
-                } else if Self::is_entry_busy(entry) {
+                } else if entry.managed.is_alive() && Self::is_entry_busy(entry) {
                     return Err(AppError::bad_request(
                         "该账号正由运行中的后台任务持有连接（代理/配置已变更），请先停止相关任务后再试",
                     ));
@@ -238,11 +282,11 @@ impl HistoryClientPool {
             }
         }
 
-        // 若存在同号但签名已变更的空闲旧连接，先移除释放旧套接字再建立新连接
+        // 若存在同号但签名已变更的空闲旧连接或底层已死亡的僵尸连接，先移除释放旧套接字再建立新连接
         {
             let mut map = self.inner.lock().await;
             if let Some(existing) = map.get(&account.id) {
-                if !Self::is_entry_busy(existing) {
+                if !existing.managed.is_alive() || !Self::is_entry_busy(existing) {
                     map.remove(&account.id);
                 }
             }
@@ -318,11 +362,7 @@ impl HistoryClientPool {
     pub async fn save_peer_refs(&self, account_id: &str, refs: HashMap<i64, PeerRef>) {
         let mut map = self.inner.lock().await;
         if let Some(entry) = map.get_mut(account_id) {
-            // 限制单账号内存 peer_refs 上限为 2000 条，防止 7×24 长期检索/收件箱巡检导致哈希表无界增长
-            if entry.peer_refs.len().saturating_add(refs.len()) > 2000 {
-                entry.peer_refs.clear();
-            }
-            entry.peer_refs.extend(refs);
+            merge_bounded_peer_refs(&mut entry.peer_refs, refs, MAX_CACHED_PEER_REFS);
             entry.last_used_ms.store(self.now_ms(), Ordering::Release);
         }
     }
@@ -375,12 +415,14 @@ impl HistoryClientPool {
         }
     }
 
-    /// 主动回收超时未使用的空闲连接及无人持有的锁键，防止 MTProto 套接字与 HTTP 代理桥接滞留（受租约保护的活跃连接不会被淘汰）。
+    /// 主动回收超时未使用的空闲连接、底层已退出僵尸连接及无人持有的锁键，防止 MTProto 套接字与 HTTP 代理桥接滞留（存活且受租约保护的活跃连接不会被淘汰）。
     pub async fn evict_idle(&self, max_idle: Duration) -> usize {
         let max_ms = max_idle.as_millis() as u64;
         let mut map = self.inner.lock().await;
         let before = map.len();
-        map.retain(|_, v| Self::is_entry_busy(v) || self.entry_idle_ms(v) < max_ms);
+        map.retain(|_, v| {
+            v.managed.is_alive() && (Self::is_entry_busy(v) || self.entry_idle_ms(v) < max_ms)
+        });
         let removed = before.saturating_sub(map.len());
         drop(map);
         let mut locks = self.connect_locks.lock().unwrap_or_else(|e| e.into_inner());
@@ -1438,9 +1480,9 @@ pub async fn resolve_peer_to_dialog(
         .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?
         .ok_or_else(|| AppError::not_found(format!("未找到用户或群组 @{cleaned}")))?;
 
-    let pref = peer
-        .to_ref()
+    let pref = tokio::time::timeout(Duration::from_secs(10), peer.to_ref())
         .await
+        .map_err(|_| AppError::bad_request("获取目标访问凭据超时"))?
         .map_err(|e| AppError::bad_request(format!("获取目标访问凭据失败: {e}")))?
         .ok_or_else(|| AppError::bad_request("无法获取该目标的访问凭据"))?;
     let dialog_id = pref
@@ -1611,6 +1653,9 @@ pub async fn lookup_cached_media_file(
 
 /// 按闭区间 `[start, end]` 从磁盘缓存文件精准读取分段字节，避免大视频每次 Range 请求全量加载至内存。
 pub async fn read_file_byte_range(path: &Path, start: usize, end: usize) -> AppResult<Vec<u8>> {
+    if end < start {
+        return Err(AppError::bad_request("无效的字节范围"));
+    }
     let len = end.saturating_sub(start).saturating_add(1);
     let mut file = tokio::fs::File::open(path).await?;
     file.seek(std::io::SeekFrom::Start(start as u64)).await?;
@@ -1634,6 +1679,10 @@ async fn acquire_media_download_lock(cache_key: &str) -> Arc<Mutex<()>> {
 
 async fn try_read_media_cache(bin_path: &Path, meta_path: &Path) -> Option<DownloadedMedia> {
     if !bin_path.is_file() || !meta_path.is_file() {
+        return None;
+    }
+    let bin_len = tokio::fs::metadata(bin_path).await.ok()?.len();
+    if bin_len == 0 || bin_len > (MAX_MEDIA_DOWNLOAD_BYTES as u64) {
         return None;
     }
     let (Ok(bytes), Ok(meta_str)) = (
@@ -1743,7 +1792,7 @@ pub async fn fetch_message_media(
             .await
             .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?
         {
-            if bytes.len() + chunk.len() > MAX_MEDIA_DOWNLOAD_BYTES {
+            if bytes.len().saturating_add(chunk.len()) > MAX_MEDIA_DOWNLOAD_BYTES {
                 return Err(AppError::bad_request("附件超过 25 MB 限制"));
             }
             bytes.extend_from_slice(&chunk);

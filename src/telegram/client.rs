@@ -134,6 +134,11 @@ impl ManagedClient {
         Ok(())
     }
 
+    /// 判断底层 `SenderPool` 后台网络驱动任务是否仍在运行（若已退出说明连接已彻底死亡，不可继续复用）。
+    pub fn is_alive(&self) -> bool {
+        !self.runner_handle.is_finished()
+    }
+
     #[allow(dead_code)]
     pub fn disconnect(self) {
         self.client.disconnect();

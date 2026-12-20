@@ -16239,3 +16239,113 @@ async fn test_round89_config_db_url_boot_resume_preservation_and_health_draining
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round90_telegram_peer_refs_cap_proxy_validation_range_and_preload_limits() {
+    use std::collections::HashMap;
+
+    use grammers_session::types::{PeerAuth, PeerId, PeerRef};
+
+    use crate::models::{BroadcastContent, ProxyConfig, ProxyType};
+    use crate::telegram::broadcast_ops::preload_content_images;
+    use crate::telegram::history_ops::{merge_bounded_peer_refs, read_file_byte_range};
+    use crate::telegram::proxy::validate_proxy;
+
+    // 1. merge_bounded_peer_refs 增量裁剪而非清空全表，且严格约束总容量上限
+    let mk_pref = |id: i64| PeerRef {
+        id: PeerId::user(id).unwrap(),
+        auth: PeerAuth::from_hash(id * 7),
+    };
+    let mut cache: HashMap<i64, PeerRef> = HashMap::new();
+    for i in 1..=5i64 {
+        cache.insert(i, mk_pref(i));
+    }
+    let mut incoming = HashMap::new();
+    incoming.insert(6, mk_pref(6));
+    incoming.insert(7, mk_pref(7));
+    merge_bounded_peer_refs(&mut cache, incoming, 6);
+    assert_eq!(cache.len(), 6, "should only evict 1 key instead of wiping all 5");
+    assert!(cache.contains_key(&6) && cache.contains_key(&7));
+    // 超出容量的单次批量导入也必须严格截断至 cap
+    let mut huge = HashMap::new();
+    for i in 100..=120i64 {
+        huge.insert(i, mk_pref(i));
+    }
+    merge_bounded_peer_refs(&mut cache, huge, 6);
+    assert_eq!(cache.len(), 6);
+
+    // 2. validate_proxy 拒绝控制字符与 SOCKS5 超过 255 字节的用户名/密码
+    let ctrl_proxy = ProxyConfig {
+        proxy_type: ProxyType::Http,
+        addr: "127.0.0.1".into(),
+        port: 7890,
+        username: "user\r\nInjected: 1".into(),
+        password: "ok".into(),
+    };
+    assert!(validate_proxy(&ctrl_proxy).is_err());
+
+    let long_socks5 = ProxyConfig {
+        proxy_type: ProxyType::Socks5,
+        addr: "127.0.0.1".into(),
+        port: 1080,
+        username: "u".repeat(256),
+        password: "ok".into(),
+    };
+    assert!(validate_proxy(&long_socks5).is_err());
+
+    let ok_socks5 = ProxyConfig {
+        proxy_type: ProxyType::Socks5,
+        addr: "127.0.0.1".into(),
+        port: 1080,
+        username: "u".repeat(255),
+        password: "p".repeat(255),
+    };
+    assert!(validate_proxy(&ok_socks5).is_ok());
+
+    // 3. read_file_byte_range 拒绝反转区间 end < start，正常区间精准切片
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r90_{}", uuid::Uuid::new_v4()));
+    let uploads = tmp.join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let sample_file = uploads.join("sample.bin");
+    std::fs::write(&sample_file, b"0123456789").unwrap();
+    assert!(read_file_byte_range(&sample_file, 5, 2).await.is_err());
+    assert_eq!(
+        read_file_byte_range(&sample_file, 2, 5).await.unwrap(),
+        b"2345"
+    );
+
+    // 4. preload_content_images 拒绝 0 字节空附件/空图片
+    let empty_file = uploads.join("empty.jpg");
+    std::fs::write(&empty_file, b"").unwrap();
+    let empty_photo_content = BroadcastContent {
+        kind: "photo".into(),
+        text: String::new(),
+        parse_mode: "plain".into(),
+        image_path: Some(empty_file.to_string_lossy().into_owned()),
+        image_paths: vec![],
+        file_path: None,
+        file_name: String::new(),
+        link: String::new(),
+        drop_author: false,
+        no_webpage: false,
+        silent: false,
+    };
+    assert!(preload_content_images(&uploads, &empty_photo_content).await.is_err());
+
+    let empty_doc_content = BroadcastContent {
+        kind: "document".into(),
+        text: String::new(),
+        parse_mode: "plain".into(),
+        image_path: None,
+        image_paths: vec![],
+        file_path: Some(empty_file.to_string_lossy().into_owned()),
+        file_name: "empty.pdf".into(),
+        link: String::new(),
+        drop_author: false,
+        no_webpage: false,
+        silent: false,
+    };
+    assert!(preload_content_images(&uploads, &empty_doc_content).await.is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -3,7 +3,7 @@
 //! - 支持 `contains` 与正则 (`regex`) 双模式关键词匹配及负面排除词过滤；
 //! - 监听循环内置连续 8 次拉取失败/超时自动断线熔断，并将内存去重集合 `seen_users` 上限约束在 20,000 条。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -32,6 +32,46 @@ use crate::telegram::broadcast_ops::{
 use crate::telegram::group_ops::load_dialog_map;
 use crate::telegram::limiter::{BroadcastLimiter, PolicyWaitOutcome, request_with_wait_policy};
 use crate::telegram::parser::{TemplateContext, render_message_template};
+
+/// 有界 FIFO 去重集合（供 7×24 发言监控/关键词私发及群监听任务去重，按最老顺序增量淘汰而不整表清空）。
+pub(crate) struct BoundedSeenSet {
+    set: HashSet<i64>,
+    order: VecDeque<i64>,
+    cap: usize,
+}
+
+impl BoundedSeenSet {
+    pub(crate) fn new(cap: usize) -> Self {
+        let cap = cap.max(1);
+        Self {
+            set: HashSet::with_capacity(cap.min(4096)),
+            order: VecDeque::with_capacity(cap.min(4096)),
+            cap,
+        }
+    }
+
+    pub(crate) fn contains(&self, id: i64) -> bool {
+        self.set.contains(&id)
+    }
+
+    pub(crate) fn insert(&mut self, id: i64) -> bool {
+        if !self.set.insert(id) {
+            return false;
+        }
+        self.order.push_back(id);
+        while self.order.len() > self.cap {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.set.len()
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReadProgress {
@@ -352,7 +392,7 @@ where
     };
     on_progress(&prog);
 
-    let mut seen_users = HashSet::new();
+    let mut seen_users = BoundedSeenSet::new(20_000);
 
     // 1. Establish latest message ID boundary (never default watermark to 0 on transient RPC/timeout error)
     let mut boundary_id: i32 = 0;
@@ -641,7 +681,7 @@ async fn process_message_author(
     matcher: &KeywordMatcher,
     keyword_mode: bool,
     storage: &Storage,
-    seen_users: &mut HashSet<i64>,
+    seen_users: &mut BoundedSeenSet,
     prog: &mut ReadProgress,
     tx: &mpsc::Sender<DirectRecipient>,
 ) -> bool {
@@ -699,7 +739,7 @@ async fn process_message_author(
     }
 
     // Deduplicate in-memory and against persistent SQLite ledger
-    if seen_users.contains(&uid) || storage.dedup_contains(uid).unwrap_or(false) {
+    if seen_users.contains(uid) || storage.dedup_contains(uid).unwrap_or(false) {
         prog.duplicate += 1;
         return true;
     }
@@ -723,10 +763,7 @@ async fn process_message_author(
     };
     let username = sender.username().unwrap_or_default().to_string();
 
-    // Bound in-memory seen_users cache in 7x24 runs (persistent dedup ledger remains authoritative)
-    if seen_users.len() > 20_000 {
-        seen_users.clear();
-    }
+    // Bound in-memory seen_users cache via FIFO eviction in 7x24 runs (persistent dedup ledger remains authoritative)
     seen_users.insert(uid);
     tx.send(DirectRecipient {
         user_id: uid,
@@ -767,7 +804,9 @@ pub async fn resolve_recipient_peer(
             {
                 Ok(Ok(Some(Peer::User(u)))) => {
                     if u.id().bare_id() == Some(recipient.user_id) {
-                        if let Ok(Some(r)) = u.to_ref().await {
+                        if let Ok(Ok(Some(r))) =
+                            tokio::time::timeout(Duration::from_secs(10), u.to_ref()).await
+                        {
                             return Ok(r);
                         }
                     }
@@ -795,8 +834,9 @@ pub async fn resolve_recipient_peer(
             if u.id().bare_id() != Some(recipient.user_id) {
                 return Err("发送账号解析到的成员身份不匹配或不可用".into());
             }
-            u.to_ref()
+            tokio::time::timeout(Duration::from_secs(10), u.to_ref())
                 .await
+                .map_err(|_| "获取目标访问凭据超时".to_string())?
                 .ok()
                 .flatten()
                 .ok_or_else(|| "发送账号无法独立识别该成员".into())

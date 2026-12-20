@@ -4,12 +4,14 @@
 //! - 桥接器对上游握手与双向拷贝设置 15 秒超时，并绑定子 `CancellationToken` 确保随客户端销毁立即释放端口。
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
@@ -40,6 +42,18 @@ pub fn validate_proxy(cfg: &ProxyConfig) -> AppResult<()> {
     }
     if cfg.port == 0 {
         return Err(AppError::bad_request("代理端口范围为 1–65535"));
+    }
+    if cfg.username.chars().any(|c| c.is_control())
+        || cfg.password.chars().any(|c| c.is_control())
+    {
+        return Err(AppError::bad_request("代理用户名或密码不能包含换行或控制字符"));
+    }
+    if cfg.proxy_type == ProxyType::Socks5
+        && (cfg.username.len() > 255 || cfg.password.len() > 255)
+    {
+        return Err(AppError::bad_request(
+            "SOCKS5 代理用户名或密码长度不能超过 255 字节",
+        ));
     }
     Ok(())
 }
@@ -129,6 +143,8 @@ pub async fn prepare_proxy_url(cfg: &ProxyConfig) -> AppResult<ProxyGuard> {
             let upstream = cfg.clone();
             let cancel = CancellationToken::new();
             let loop_cancel = cancel.clone();
+            // 限制单条 HTTP 代理桥接器的最大并发隧道数，避免异常重连风暴派生无限协程
+            let bridge_sem = Arc::new(Semaphore::new(64));
 
             let task = tokio::spawn(async move {
                 loop {
@@ -137,9 +153,14 @@ pub async fn prepare_proxy_url(cfg: &ProxyConfig) -> AppResult<ProxyGuard> {
                         accepted = listener.accept() => {
                             match accepted {
                                 Ok((stream, _)) => {
+                                    let Ok(permit) = Arc::clone(&bridge_sem).try_acquire_owned() else {
+                                        debug!("HTTP proxy bridge reached concurrent tunnel limit (64), dropping connection");
+                                        continue;
+                                    };
                                     let up = upstream.clone();
                                     let child_cancel = loop_cancel.child_token();
                                     tokio::spawn(async move {
+                                        let _permit = permit;
                                         tokio::select! {
                                             _ = child_cancel.cancelled() => {},
                                             res = handle_socks5_to_http(stream, up) => {
@@ -316,6 +337,7 @@ async fn handle_socks5_to_http(
         up_stream.write_all(connect_req.as_bytes()).await?;
         let mut resp_buf = Vec::with_capacity(512);
         let mut byte = [0u8; 1];
+        let mut header_complete = false;
         while resp_buf.len() < 8192 {
             let n = up_stream.read(&mut byte).await?;
             if n == 0 {
@@ -323,8 +345,15 @@ async fn handle_socks5_to_http(
             }
             resp_buf.push(byte[0]);
             if resp_buf.ends_with(b"\r\n\r\n") {
+                header_complete = true;
                 break;
             }
+        }
+        if !header_complete {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP proxy CONNECT response header truncated or exceeded 8 KiB",
+            ));
         }
         Ok::<String, std::io::Error>(String::from_utf8_lossy(&resp_buf).into_owned())
     })
@@ -601,6 +630,7 @@ async fn probe_http_connect(cfg: &ProxyConfig) -> Result<(), String> {
 
     let mut resp_buf = Vec::with_capacity(512);
     let mut byte = [0u8; 1];
+    let mut header_complete = false;
     while resp_buf.len() < 4096 {
         let n = stream
             .read(&mut byte)
@@ -611,12 +641,13 @@ async fn probe_http_connect(cfg: &ProxyConfig) -> Result<(), String> {
         }
         resp_buf.push(byte[0]);
         if resp_buf.ends_with(b"\r\n\r\n") {
+            header_complete = true;
             break;
         }
     }
     let header_str = String::from_utf8_lossy(&resp_buf);
     let status_line = header_str.lines().next().unwrap_or("").trim();
-    if is_http_connect_ok_status(status_line) {
+    if header_complete && is_http_connect_ok_status(status_line) {
         return Ok(());
     }
     if status_line.split_whitespace().nth(1) == Some("407") {
@@ -624,6 +655,9 @@ async fn probe_http_connect(cfg: &ProxyConfig) -> Result<(), String> {
     }
     if status_line.is_empty() {
         return Err("HTTP 代理未返回有效状态行（请确认该端口是否为 SOCKS5 协议）".into());
+    }
+    if !header_complete {
+        return Err(format!("HTTP 代理响应头未完整结束或超过 4 KiB：{status_line}"));
     }
     Err(format!("HTTP 代理 CONNECT 被拒绝：{status_line}"))
 }
