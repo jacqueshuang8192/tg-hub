@@ -802,10 +802,41 @@ pub(crate) fn validate_schedule_payload(
             if pl.silent_hours == 0 || pl.silent_hours > 24 * 90 {
                 return Err(AppError::bad_request("沉默时长阈值需在 1–2160 小时之间"));
             }
+            if pl.max_leads_per_run == 0 || pl.max_leads_per_run > 1000 {
+                return Err(AppError::bad_request("单次追单人数上限需在 1–1000 人之间"));
+            }
+            if pl.daily_limit_per_account > 5000 {
+                return Err(AppError::bad_request("追单单号日上限不能超过 5000 条"));
+            }
             crate::telegram::parser::validate_broadcast_content(&pl.content, true)?;
             crate::config::validate_content_upload_paths(uploads_dir, &pl.content)?;
             if !(1..=3600).contains(&pl.interval) {
                 return Err(AppError::bad_request("追单发送间隔需在 1–3600 秒之间"));
+            }
+            if let Some(mx) = pl.interval_max {
+                if mx < pl.interval || mx > 3600 {
+                    return Err(AppError::bad_request(
+                        "追单随机间隔上限必须不小于下限且不超过 3600 秒",
+                    ));
+                }
+            }
+            let st = pl
+                .active_start
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let ed = pl
+                .active_end
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if st.is_some() != ed.is_some() {
+                return Err(AppError::bad_request("定时追单活跃时段需同时填写开始和结束时间"));
+            }
+            if let (Some(a), Some(b)) = (st, ed) {
+                if !parse_hhmm(a) || !parse_hhmm(b) {
+                    return Err(AppError::bad_request("定时追单活跃时段格式无效，需为 HH:MM"));
+                }
             }
         }
         _ => return Err(AppError::bad_request("不支持的定时任务类型")),

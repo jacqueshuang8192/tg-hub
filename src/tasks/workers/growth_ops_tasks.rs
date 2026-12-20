@@ -96,7 +96,7 @@ pub(super) async fn run_invite_group(
 
     let settings = mgr.storage.get_settings().unwrap_or_default();
     let acc_map = super::load_account_map(mgr);
-    let today_str = Local::now().format("%Y-%m-%d").to_string();
+    let mut today_str = Local::now().format("%Y-%m-%d").to_string();
     let now_dt = Local::now().naive_local();
     let mut today_counts: HashMap<String, usize> = mgr
         .storage
@@ -192,7 +192,7 @@ pub(super) async fn run_invite_group(
     }
 
     let mut rr_cursor = 0usize;
-    let mut seq = task.processed as i64;
+    let mut seq = super::next_task_item_seq_base(mgr, &task.id, skip_keys.len());
 
     for (idx, raw_target) in cfg.targets.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -201,6 +201,31 @@ pub(super) async fn run_invite_group(
         let item_key = format!("inv:{idx}:{}", raw_target.trim().to_ascii_lowercase());
         if skip_keys.contains(&item_key) {
             continue;
+        }
+
+        // 跨午夜自动重置当日拉人配额并按新日期重算新号保护档位
+        let cur_now = Local::now().naive_local();
+        let cur_day = cur_now.format("%Y-%m-%d").to_string();
+        if cur_day != today_str {
+            today_str = cur_day;
+            today_counts = mgr
+                .storage
+                .get_daily_quotas_for_day(&today_str)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(k, v)| (k, v.group_invites))
+                .collect();
+            for slot in &mut pool {
+                if let Some(acc) = acc_map.get(&slot.account_id) {
+                    slot.effective_limit = effective_account_daily_limit(
+                        cfg.daily_limit_per_account,
+                        settings.global_daily_invite_limit,
+                        acc,
+                        &settings,
+                        cur_now,
+                    );
+                }
+            }
         }
 
         // 选取下一个健康且未达今日配额的邀请号
@@ -266,6 +291,9 @@ pub(super) async fn run_invite_group(
                 let note = safe_invocation_error(&e);
                 mgr.record_item(&task.id, &item_key, seq, &slot.label, raw_target, "失败", &note);
                 mgr.record_account_runtime_issue_from_note(&slot.account_id, &note);
+                if is_auth_invalid_error(&e) {
+                    slot.lease.invalidate().await;
+                }
                 if is_auth_invalid_error(&e) || is_account_frozen_error(&e) || is_peer_flood_error(&e) {
                     slot.retired = Some(note);
                 }
@@ -349,10 +377,10 @@ pub(super) async fn run_invite_group(
         .await;
         task.countdown.clear();
 
-        seq += 1;
-        task.processed += 1;
         match inv_res {
             Ok(()) => {
+                seq += 1;
+                task.processed += 1;
                 task.succeeded += 1;
                 let cur = mgr
                     .storage
@@ -377,6 +405,8 @@ pub(super) async fn run_invite_group(
             }
             Err(WaitOutcome::Stopped) => break,
             Err(WaitOutcome::Error(e)) => {
+                seq += 1;
+                task.processed += 1;
                 let rpc_name = match &e {
                     grammers_mtsender::InvocationError::Rpc(r) => r.name.as_str(),
                     _ => "",
@@ -421,6 +451,9 @@ pub(super) async fn run_invite_group(
                         &note,
                     );
                     mgr.append_log(&slot.phone, "批量拉人进群", "失败", &note);
+                    if is_auth_invalid_error(&e) {
+                        slot.lease.invalidate().await;
+                    }
                     if is_peer_flood_error(&e)
                         || is_auth_invalid_error(&e)
                         || is_account_frozen_error(&e)
@@ -455,7 +488,14 @@ pub(super) async fn run_invite_group(
         }
     }
 
-    let final_status = if cancel.is_cancelled() { "已停止" } else { "已完成" };
+    mgr.recount_task_from_items(task);
+    let final_status = if cancel.is_cancelled() {
+        "已停止"
+    } else if task.failed > 0 {
+        "完成（有失败）"
+    } else {
+        "已完成"
+    };
     mgr.finish_worker(
         task,
         final_status,
@@ -555,7 +595,7 @@ pub(super) async fn run_post_engage(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    let mut seq = task.processed as i64;
+    let mut seq = super::next_task_item_seq_base(mgr, &task.id, skip_keys.len());
 
     for (idx, aid) in cfg.account_ids.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -782,8 +822,17 @@ pub(super) async fn run_post_engage(
         } else {
             task.failed += 1;
         }
+        let mut any_auth_invalid = false;
         for err in &errors {
             mgr.record_account_runtime_issue_from_note(&acc.id, err);
+            if crate::tasks::classify_runtime_issue_from_note(err)
+                == Some(crate::tasks::AccountRuntimeIssue::AuthInvalid)
+            {
+                any_auth_invalid = true;
+            }
+        }
+        if any_auth_invalid {
+            lease.invalidate().await;
         }
         mgr.record_item(
             &task.id,
@@ -821,7 +870,14 @@ pub(super) async fn run_post_engage(
         }
     }
 
-    let final_status = if cancel.is_cancelled() { "已停止" } else { "已完成" };
+    mgr.recount_task_from_items(task);
+    let final_status = if cancel.is_cancelled() {
+        "已停止"
+    } else if task.failed > 0 {
+        "完成（有失败）"
+    } else {
+        "已完成"
+    };
     mgr.finish_worker(
         task,
         final_status,
@@ -872,7 +928,7 @@ pub(super) async fn run_spam_appeal(
 
     let settings = mgr.storage.get_settings().unwrap_or_default();
     let acc_map = super::load_account_map(mgr);
-    let mut seq = task.processed as i64;
+    let mut seq = super::next_task_item_seq_base(mgr, &task.id, skip_keys.len());
 
     for (idx, aid) in cfg.account_ids.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -912,6 +968,9 @@ pub(super) async fn run_spam_appeal(
             Ok(Err(e)) => {
                 let err_str = safe_invocation_error(&e);
                 mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
+                if is_auth_invalid_error(&e) {
+                    lease.invalidate().await;
+                }
                 resolve_err_note = Some(err_str);
                 None
             }
@@ -928,6 +987,9 @@ pub(super) async fn run_spam_appeal(
         };
 
         let send_and_wait = |text: String| async move {
+            if cancel.is_cancelled() {
+                return None;
+            }
             let sent = tokio::time::timeout(
                 Duration::from_secs(12),
                 client.send_message(bot_ref, text),
@@ -936,7 +998,10 @@ pub(super) async fn run_spam_appeal(
             .ok()?
             .ok()?;
             let sent_id = sent.id();
-            tokio::time::sleep(Duration::from_millis(2200)).await;
+            tokio::select! {
+                _ = cancel.cancelled() => return None,
+                _ = tokio::time::sleep(Duration::from_millis(2200)) => {}
+            }
             let mut iter = client.iter_messages(bot_ref).limit(3);
             while let Ok(Ok(Some(m))) =
                 tokio::time::timeout(Duration::from_secs(8), iter.next()).await
@@ -1018,7 +1083,14 @@ pub(super) async fn run_spam_appeal(
         }
     }
 
-    let final_status = if cancel.is_cancelled() { "已停止" } else { "已完成" };
+    mgr.recount_task_from_items(task);
+    let final_status = if cancel.is_cancelled() {
+        "已停止"
+    } else if task.failed > 0 {
+        "完成（有失败）"
+    } else {
+        "已完成"
+    };
     mgr.finish_worker(
         task,
         final_status,
@@ -1070,7 +1142,7 @@ pub(super) async fn run_clean_dialogs(
     let settings = mgr.storage.get_settings().unwrap_or_default();
     let acc_map = super::load_account_map(mgr);
     let max_per_acc = cfg.max_per_account.clamp(1, 1000);
-    let mut seq = task.processed as i64;
+    let mut seq = super::next_task_item_seq_base(mgr, &task.id, skip_keys.len());
 
     for aid in &cfg.account_ids {
         if cancel.is_cancelled() {
@@ -1153,6 +1225,9 @@ pub(super) async fn run_clean_dialogs(
                     clean_errs += 1;
                     let err_str = safe_invocation_error(&e);
                     mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
+                    if is_auth_invalid_error(&e) {
+                        lease.invalidate().await;
+                    }
                     if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                         fatal_clean_err = Some(err_str);
                         break;
@@ -1160,7 +1235,10 @@ pub(super) async fn run_clean_dialogs(
                 }
                 Err(_) => clean_errs += 1,
             }
-            tokio::time::sleep(Duration::from_millis(350)).await;
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_millis(350)) => {}
+            }
         }
 
         seq += 1;
@@ -1186,7 +1264,14 @@ pub(super) async fn run_clean_dialogs(
         mgr.save_task_snapshot(task);
     }
 
-    let final_status = if cancel.is_cancelled() { "已停止" } else { "已完成" };
+    mgr.recount_task_from_items(task);
+    let final_status = if cancel.is_cancelled() {
+        "已停止"
+    } else if task.failed > 0 {
+        "完成（有失败）"
+    } else {
+        "已完成"
+    };
     mgr.finish_worker(
         task,
         final_status,

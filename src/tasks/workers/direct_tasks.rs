@@ -897,13 +897,10 @@ pub(super) async fn run_direct(
                     .iter()
                     .any(|e| matches!(e.retire_state, SenderRetireState::DailyCapReached(_)));
                 if any_daily_capped {
-                    let cap_hint = if cfg.daily_limit_per_account > 0 {
-                        format!("{} 条/号", cfg.daily_limit_per_account)
-                    } else if settings.global_daily_direct_limit > 0 {
-                        format!("全局护栏 {} 条/号", settings.global_daily_direct_limit)
-                    } else {
-                        "已达上限".to_string()
-                    };
+                    let cap_hint = super::format_daily_cap_hint(
+                        cfg.daily_limit_per_account,
+                        settings.global_daily_direct_limit,
+                    );
                     if is_watch {
                         if logged_daily_sleep_day != cur_day {
                             logged_daily_sleep_day = cur_day.clone();

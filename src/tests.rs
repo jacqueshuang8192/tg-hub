@@ -10815,3 +10815,65 @@ fn test_round53_cloud_metadata_ssrf_and_webhook_retry_classifier() {
         assert!(!should_retry_webhook_status(Some(code)), "must NOT retry HTTP {code}");
     }
 }
+
+#[test]
+fn test_round54_daily_cap_hint_and_lead_followup_validation() {
+    use serde_json::json;
+
+    use crate::api::system::templates_schedules::validate_schedule_payload;
+    use crate::tasks::workers::format_daily_cap_hint;
+
+    // 1. 每日配额触顶文案准确反映更严格上限，绝不回落为「每号 0 条」
+    assert_eq!(format_daily_cap_hint(0, 0), "已达上限");
+    assert_eq!(format_daily_cap_hint(40, 0), "40 条/号");
+    assert_eq!(format_daily_cap_hint(0, 25), "全局护栏 25 条/号");
+    assert_eq!(format_daily_cap_hint(100, 30), "全局护栏 30 条/号");
+    assert_eq!(format_daily_cap_hint(20, 50), "20 条/号");
+
+    // 2. lead_followup 定时计划载荷严格校验 interval_max、人数上限、单号日上限及活跃窗口成对格式
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r54_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let base_ok = json!({
+        "silent_hours": 48,
+        "max_followups": 1,
+        "max_leads_per_run": 80,
+        "daily_limit_per_account": 20,
+        "interval": 20,
+        "interval_max": 40,
+        "active_start": "09:00",
+        "active_end": "22:30",
+        "content": { "kind": "text", "text": "您好，上次方案有需要随时沟通" }
+    });
+    assert!(validate_schedule_payload(&tmp, "lead_followup", &base_ok).is_ok());
+
+    // interval_max < interval 拦截
+    let mut bad_max = base_ok.clone();
+    bad_max["interval_max"] = json!(10);
+    assert!(validate_schedule_payload(&tmp, "lead_followup", &bad_max).is_err());
+
+    // 活跃窗口仅填开始未填结束拦截
+    let mut half_window = base_ok.clone();
+    half_window["active_end"] = json!("");
+    assert!(validate_schedule_payload(&tmp, "lead_followup", &half_window).is_err());
+
+    // 活跃窗口非法 HH:MM 拦截
+    let mut bad_hhmm = base_ok.clone();
+    bad_hhmm["active_start"] = json!("25:99");
+    assert!(validate_schedule_payload(&tmp, "lead_followup", &bad_hhmm).is_err());
+
+    // 单次人数上限越界拦截
+    let mut bad_leads_zero = base_ok.clone();
+    bad_leads_zero["max_leads_per_run"] = json!(0);
+    assert!(validate_schedule_payload(&tmp, "lead_followup", &bad_leads_zero).is_err());
+    let mut bad_leads_huge = base_ok.clone();
+    bad_leads_huge["max_leads_per_run"] = json!(1500);
+    assert!(validate_schedule_payload(&tmp, "lead_followup", &bad_leads_huge).is_err());
+
+    // 单号日上限越界拦截
+    let mut bad_daily = base_ok.clone();
+    bad_daily["daily_limit_per_account"] = json!(9999);
+    assert!(validate_schedule_payload(&tmp, "lead_followup", &bad_daily).is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

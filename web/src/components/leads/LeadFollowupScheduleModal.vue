@@ -35,6 +35,8 @@ const fuAccountTags = ref<Set<string>>(new Set())
 const fuDailyLimit = ref(20)
 const fuInterval = ref(20)
 const fuIntervalMax = ref<number | string>(40)
+const fuActiveStart = ref('')
+const fuActiveEnd = ref('')
 const fuParseMode = ref<'plain' | 'markdown' | 'html'>('plain')
 const fuText = ref('')
 const fuSimulateTyping = ref(true)
@@ -101,12 +103,24 @@ function toggleFuAccountTag(tag: string) {
 async function submitFollowupSchedule() {
   if (!fuName.value.trim()) return toast('请填写追单计划名称', 'error')
   if (!fuText.value.trim()) return toast('请填写沉默追单唤醒话术', 'error')
+  if (isAccountScoped.value && fuAccountTags.value.size === 0) {
+    return toast('标签隔离模式下请至少选择 1 个授权发送号标签', 'error')
+  }
+  const intervalVal = Math.max(1, Number(fuInterval.value) || 20)
+  const maxIntervalVal =
+    fuIntervalMax.value === '' || fuIntervalMax.value === null
+      ? null
+      : Number(fuIntervalMax.value)
+  if (maxIntervalVal !== null && maxIntervalVal > 0 && maxIntervalVal < intervalVal) {
+    return toast('随机间隔上限不能小于间隔下限', 'error')
+  }
+  const activeStart = fuActiveStart.value.trim()
+  const activeEnd = fuActiveEnd.value.trim()
+  if ((activeStart && !activeEnd) || (!activeStart && activeEnd)) {
+    return toast('活跃发送时段需同时填写开始和结束时间（或同时留空）', 'error')
+  }
   fuSaving.value = true
   try {
-    const maxIntervalVal =
-      fuIntervalMax.value === '' || fuIntervalMax.value === null
-        ? null
-        : Number(fuIntervalMax.value)
     await api.saveSchedule({
       name: fuName.value.trim(),
       job_type: 'lead_followup',
@@ -131,8 +145,10 @@ async function submitFollowupSchedule() {
           silent: false,
         },
         alt_texts: [],
-        interval: Math.max(1, Number(fuInterval.value) || 20),
+        interval: intervalVal,
         interval_max: maxIntervalVal && maxIntervalVal > 0 ? maxIntervalVal : null,
+        active_start: activeStart || null,
+        active_end: activeEnd || null,
         simulate_typing: fuSimulateTyping.value,
         standby_tag: fuStandbyTag.value,
         jitter_minutes: fuKind.value === 'daily' ? Math.max(0, Math.min(180, Number(fuJitter.value) || 0)) : 0,
@@ -266,9 +282,24 @@ async function submitFollowupSchedule() {
         </div>
       </div>
 
+      <div class="grid grid-cols-2 gap-2.5">
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">活跃窗口开始（可选）</label>
+          <input v-model="fuActiveStart" type="time" class="input tabular-nums text-xs" />
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">活跃窗口结束（可选）</label>
+          <input v-model="fuActiveEnd" type="time" class="input tabular-nums text-xs" />
+        </div>
+      </div>
+
       <div v-if="availableAccountTags.length > 0" class="space-y-1">
         <label class="block text-xs font-medium text-[var(--ink-secondary)]">
-          按账号标签动态匹配发送号池（不选=自动轮询全部健康账号）
+          {{
+            isAccountScoped
+              ? '按授权标签动态匹配发送号池（隔离模式下请至少选 1 个授权标签）'
+              : '按账号标签动态匹配发送号池（不选=自动轮询全部健康账号）'
+          }}
         </label>
         <div class="flex flex-wrap gap-1.5">
           <button

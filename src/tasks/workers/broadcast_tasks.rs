@@ -1000,20 +1000,35 @@ pub(super) async fn run_broadcast(
                     if cancel.is_cancelled() {
                         return;
                     }
-                    if eff_broadcast_limit > 0 && sent_today_for_acc >= eff_broadcast_limit {
-                        round_capped_accounts.lock().unwrap().insert(aid.clone());
-                        mgr.record_item(
-                            &task_id,
-                            &key,
-                            seq,
-                            &target.account_label,
-                            &target_display,
-                            "跳过",
-                            &format!(
-                                "已达单号今日群发上限（{eff_broadcast_limit} 条），慢速延后目标跳过"
-                            ),
-                        );
-                        continue;
+                    if eff_broadcast_limit > 0 {
+                        let cur_day = Local::now().format("%Y-%m-%d").to_string();
+                        if cur_day != quota_day {
+                            quota_day = cur_day;
+                            sent_today_for_acc = mgr
+                                .storage
+                                .get_daily_quotas_for_day(&quota_day)
+                                .ok()
+                                .and_then(|m| m.get(&aid).map(|q| q.broadcast_sent))
+                                .unwrap_or(0);
+                        }
+                        if sent_today_for_acc >= eff_broadcast_limit {
+                            round_capped_accounts.lock().unwrap().insert(aid.clone());
+                            mgr.record_item(
+                                &task_id,
+                                &key,
+                                seq,
+                                &target.account_label,
+                                &target_display,
+                                "跳过",
+                                &format!(
+                                    "已达单号今日群发上限（{eff_broadcast_limit} 条），慢速延后目标跳过"
+                                ),
+                            );
+                            let mut t = task_lock.lock().unwrap();
+                            mgr.recount_task_from_items(&mut t);
+                            mgr.save_task_snapshot(&mut t);
+                            continue;
+                        }
                     }
                     let slow_tkey = match target.topic_id {
                         Some(tid) => format!("{}:{tid}", target.group_id),
@@ -1263,6 +1278,12 @@ pub(super) async fn run_broadcast(
                                 "结果未知",
                                 &note,
                             );
+                            mgr.append_log(
+                                &phone_str,
+                                &format!("群发 · {}", target.group_title),
+                                "结果未知",
+                                &note,
+                            );
                             sessions.lock().await.remove(&aid);
                             fail_account(&note, "account_error", pending_items.len());
                             return;
@@ -1280,6 +1301,12 @@ pub(super) async fn run_broadcast(
                                 seq,
                                 &target.account_label,
                                 &target_display,
+                                "失败",
+                                &note,
+                            );
+                            mgr.append_log(
+                                &phone_str,
+                                &format!("群发 · {}", target.group_title),
                                 "失败",
                                 &note,
                             );
@@ -1428,14 +1455,11 @@ pub(super) async fn run_broadcast(
         // - 有限轮次群发：优雅停止并保留断点（次日可点击继续）
         let capped_cnt = round_capped_accounts.lock().unwrap().len();
         let live_cnt = total_accounts.saturating_sub(dead_cnt);
-        let any_broadcast_cap =
-            cfg.daily_limit_per_account > 0 || settings.global_daily_broadcast_limit > 0;
-        if any_broadcast_cap && capped_cnt >= live_cnt && live_cnt > 0 {
-            let cap_hint = if cfg.daily_limit_per_account > 0 {
-                format!("{} 条/号", cfg.daily_limit_per_account)
-            } else {
-                format!("全局护栏 {} 条/号", settings.global_daily_broadcast_limit)
-            };
+        if capped_cnt >= live_cnt && live_cnt > 0 {
+            let cap_hint = super::format_daily_cap_hint(
+                cfg.daily_limit_per_account,
+                settings.global_daily_broadcast_limit,
+            );
             if cfg.rounds == 0 {
                 let cap_day = Local::now().format("%Y-%m-%d").to_string();
                 {
@@ -1487,8 +1511,7 @@ pub(super) async fn run_broadcast(
                     &mut t,
                     "已停止",
                     &format!(
-                        "所有活跃账号已达今日群发上限（每号 {} 条），任务已暂停；次日点击「继续」自动续跑",
-                        cfg.daily_limit_per_account
+                        "所有活跃账号已达今日群发上限（{cap_hint}），任务已暂停；次日点击「继续」自动续跑"
                     ),
                 );
                 *task = t;

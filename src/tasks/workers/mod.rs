@@ -425,3 +425,23 @@ pub(crate) fn pick_standby_account(
     candidates.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
     candidates.into_iter().next()
 }
+
+/// 格式化群发/私信每日配额触顶提示文案，准确反映实际生效的更严格上限（任务上限 vs 全局护栏），避免出现「每号 0 条」。
+pub(crate) fn format_daily_cap_hint(task_limit: usize, global_limit: usize) -> String {
+    match (task_limit, global_limit) {
+        (0, 0) => "已达上限".to_string(),
+        (t, 0) => format!("{t} 条/号"),
+        (0, g) => format!("全局护栏 {g} 条/号"),
+        (t, g) if g < t => format!("全局护栏 {g} 条/号"),
+        (t, _) => format!("{t} 条/号"),
+    }
+}
+
+/// 读取指定任务已有明细中的最大 `seq`（用于断点续跑时安全接续递增，避免序号碰撞或进度回退）。
+pub(super) fn next_task_item_seq_base(mgr: &TaskManager, task_id: &str, fallback: usize) -> i64 {
+    mgr.storage
+        .list_task_items(task_id)
+        .ok()
+        .and_then(|v| v.iter().map(|i| i.seq).max())
+        .unwrap_or(fallback as i64)
+}
