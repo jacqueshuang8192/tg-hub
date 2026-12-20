@@ -9223,3 +9223,145 @@ async fn test_round43_ai_draft_rbac_and_rule_schedule_audit() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round44_task_lifecycle_audit_trails() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::system::{
+        RenameTaskReq, delete_task, purge_finished_tasks, rename_task, stop_all_tasks,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{SseEvent, TaskKind, TaskRecord};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r44_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("tg_panel.sqlite3"),
+            tmp.join("detection_sent.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = now_str();
+    let mk_task = |id: &str, name: &str, status: &str| TaskRecord {
+        id: id.into(),
+        name: name.into(),
+        kind: TaskKind::Broadcast,
+        status: status.into(),
+        total: 10,
+        processed: 10,
+        succeeded: 8,
+        skipped: 0,
+        failed: 2,
+        summary: "done".into(),
+        countdown: String::new(),
+        hold_until: 0.0,
+        config: serde_json::json!({ "targets": [] }),
+        stats: serde_json::json!({}),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.create_task(&mk_task("t_r44_1", "春季群发A", "已完成")).unwrap();
+    st.create_task(&mk_task("t_r44_2", "春季群发B", "已完成")).unwrap();
+
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    let renamed = rename_task(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path("t_r44_1".into()),
+        Json(RenameTaskReq {
+            name: "春季群发A-归档".into(),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(renamed.name, "春季群发A-归档");
+
+    let del = delete_task(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path("t_r44_1".into()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(del["ok"], true);
+
+    let stop_all = stop_all_tasks(State(state.clone()), Extension(admin.clone()))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(stop_all["stopping"], 0);
+
+    let purged = purge_finished_tasks(State(state.clone()), Extension(admin))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(purged["deleted"], 1);
+
+    let logs = st.read_logs(50).unwrap();
+    assert!(logs.iter().any(|l| l.op == "重命名任务" && l.operator == "admin" && l.note.contains("春季群发A-归档")));
+    assert!(logs.iter().any(|l| l.op == "删除任务记录" && l.operator == "admin" && l.note.contains("春季群发A-归档")));
+    assert!(logs.iter().any(|l| l.op == "一键停止全部任务" && l.operator == "admin"));
+    assert!(logs.iter().any(|l| l.op == "清理已结束任务" && l.operator == "admin" && l.note.contains("1 条")));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

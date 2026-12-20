@@ -118,13 +118,40 @@ async function saveEditedSchedule() {
 }
 
 const WEEKDAY_LABELS: Record<number, string> = { 1: '一', 2: '二', 3: '三', 4: '四', 5: '五', 6: '六', 7: '日' }
+const isAccountScoped = computed(
+  () => store.role !== 'admin' && store.allowedTags.length > 0,
+)
+const newSchedTypeOptions = computed(() => {
+  const base: { value: 'login_check' | 'restriction_check' | 'proxy_check' | 'sync_groups'; label: string }[] = [
+    { value: 'login_check', label: '全号登录检测' },
+    { value: 'restriction_check', label: '全号 @SpamBot 双向检测' },
+    { value: 'sync_groups', label: '全号同步已加群缓存' },
+  ]
+  if (!isAccountScoped.value) {
+    base.push({ value: 'proxy_check', label: '代理池巡检 + 自动切坏代理' })
+  }
+  return base
+})
 const availableSchedTags = computed(() => {
+  if (isAccountScoped.value) {
+    return [...store.allowedTags].sort()
+  }
   const s = new Set<string>()
   for (const a of store.accounts) {
     for (const t of a.tags || []) s.add(t)
   }
   return Array.from(s).sort()
 })
+
+function openNewSchedModal() {
+  if (isAccountScoped.value) {
+    if (newSchedJobType.value === 'proxy_check') newSchedJobType.value = 'login_check'
+    if (newSchedTags.value.size === 0 && store.allowedTags.length > 0) {
+      newSchedTags.value = new Set(store.allowedTags)
+    }
+  }
+  showNewSched.value = true
+}
 
 function toggleNewSchedWeekday(d: number) {
   const idx = newSchedWeekdays.value.indexOf(d)
@@ -406,7 +433,7 @@ async function stopAll() {
             </p>
           </div>
         </div>
-        <button class="btn btn-primary btn-xs" @click="showNewSched = true">
+        <button v-if="store.role !== 'support'" class="btn btn-primary btn-xs" @click="openNewSchedModal">
           <Plus class="h-3.5 w-3.5" />
           新建定时体检
         </button>
@@ -505,6 +532,7 @@ async function stopAll() {
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <button
+            v-if="!isAccountScoped && store.role !== 'support'"
             class="btn btn-sm"
             :disabled="finishedCount === 0 || purgingFinished"
             title="清理已完成或已停止的历史任务，保留运行中与待恢复任务"
@@ -514,6 +542,7 @@ async function stopAll() {
             清理已结束（<span class="tabular-nums">{{ finishedCount }}</span>）
           </button>
           <button
+            v-if="!isAccountScoped && store.role !== 'support'"
             class="btn btn-danger btn-sm"
             :disabled="runningCount === 0"
             @click="stopAll"
@@ -694,12 +723,7 @@ async function stopAll() {
             <label class="mb-1 block text-xs font-medium text-slate-600">巡检类型</label>
             <AppSelect
               v-model="newSchedJobType"
-              :options="[
-                { value: 'login_check', label: '全号登录检测' },
-                { value: 'restriction_check', label: '全号 @SpamBot 双向检测' },
-                { value: 'sync_groups', label: '全号同步已加群缓存' },
-                { value: 'proxy_check', label: '代理池巡检 + 自动切坏代理' },
-              ]"
+              :options="newSchedTypeOptions"
             />
           </div>
           <div>
@@ -762,8 +786,8 @@ async function stopAll() {
           </label>
         </div>
         <div v-else-if="availableSchedTags.length > 0" class="space-y-1">
-          <label class="block text-xs font-medium text-slate-600">
-            按分组标签动态筛选账号（不选=全部账号）
+          <label class="block text-xs font-medium text-[var(--ink-secondary)]">
+            {{ isAccountScoped ? '按授权分组标签动态筛选账号（至少选 1 个）' : '按分组标签动态筛选账号（不选=全部账号）' }}
           </label>
           <div class="flex flex-wrap gap-1.5">
             <button

@@ -522,7 +522,15 @@ pub async fn rename_task(
     Json(req): Json<RenameTaskReq>,
 ) -> AppResult<Json<TaskRecord>> {
     ensure_task_id_allowed(&state, &principal, &id)?;
-    Ok(Json(state.tasks.rename_task(&id, &req.name)?))
+    let updated = state.tasks.rename_task(&id, &req.name)?;
+    state.tasks.append_audit_log(
+        "-",
+        "重命名任务",
+        "成功",
+        &format!("任务 {id} -> 「{}」", updated.name),
+        &principal.username,
+    );
+    Ok(Json(updated))
 }
 
 pub async fn stop_task(
@@ -531,7 +539,23 @@ pub async fn stop_task(
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
     ensure_task_id_allowed(&state, &principal, &id)?;
+    let task_name = state
+        .storage
+        .get_task(&id)
+        .ok()
+        .flatten()
+        .map(|t| t.name)
+        .unwrap_or_else(|| id.clone());
     let stopped = state.tasks.stop_task(&id)?;
+    if stopped {
+        state.tasks.append_audit_log(
+            "-",
+            "停止后台任务",
+            "成功",
+            &format!("已向任务「{task_name}」发送停止指令"),
+            &principal.username,
+        );
+    }
     Ok(Json(json!({ "stopped": stopped })))
 }
 
@@ -541,7 +565,15 @@ pub async fn resume_task(
     Path(id): Path<String>,
 ) -> AppResult<Json<TaskRecord>> {
     ensure_task_id_allowed(&state, &principal, &id)?;
-    Ok(Json(state.tasks.resume_task(&id)?))
+    let resumed = state.tasks.resume_task(&id)?;
+    state.tasks.append_audit_log(
+        "-",
+        "恢复后台任务",
+        "成功",
+        &format!("断点恢复任务「{}」", resumed.name),
+        &principal.username,
+    );
+    Ok(Json(resumed))
 }
 
 pub async fn clone_task(
@@ -550,7 +582,15 @@ pub async fn clone_task(
     Path(id): Path<String>,
 ) -> AppResult<Json<TaskRecord>> {
     ensure_task_id_allowed(&state, &principal, &id)?;
-    Ok(Json(state.tasks.clone_task(&id)?))
+    let cloned = state.tasks.clone_task(&id)?;
+    state.tasks.append_audit_log(
+        "-",
+        "克隆后台任务",
+        "成功",
+        &format!("基于 {id} 复刻并启动「{}」", cloned.name),
+        &principal.username,
+    );
+    Ok(Json(cloned))
 }
 
 pub async fn retry_failed_task(
@@ -559,7 +599,15 @@ pub async fn retry_failed_task(
     Path(id): Path<String>,
 ) -> AppResult<Json<TaskRecord>> {
     ensure_task_id_allowed(&state, &principal, &id)?;
-    Ok(Json(state.tasks.retry_failed_task(&id)?))
+    let retried = state.tasks.retry_failed_task(&id)?;
+    state.tasks.append_audit_log(
+        "-",
+        "重跑任务失败项",
+        "成功",
+        &format!("基于 {id} 启动仅重跑失败任务「{}」（{} 项）", retried.name, retried.total),
+        &principal.username,
+    );
+    Ok(Json(retried))
 }
 
 pub async fn delete_task(
@@ -568,7 +616,21 @@ pub async fn delete_task(
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
     ensure_task_id_allowed(&state, &principal, &id)?;
+    let task_name = state
+        .storage
+        .get_task(&id)
+        .ok()
+        .flatten()
+        .map(|t| t.name)
+        .unwrap_or_else(|| id.clone());
     state.tasks.delete_task(&id)?;
+    state.tasks.append_audit_log(
+        "-",
+        "删除任务记录",
+        "成功",
+        &format!("已删除任务「{task_name}」及断点明细"),
+        &principal.username,
+    );
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -582,6 +644,13 @@ pub async fn stop_all_tasks(
         ));
     }
     let count = state.tasks.stop_all();
+    state.tasks.append_audit_log(
+        "-",
+        "一键停止全部任务",
+        "成功",
+        &format!("向 {count} 个运行中任务广播安全停止信号"),
+        &principal.username,
+    );
     Ok(Json(json!({ "stopping": count })))
 }
 
@@ -595,6 +664,15 @@ pub async fn purge_finished_tasks(
         ));
     }
     let deleted = state.tasks.purge_finished_tasks()?;
+    if deleted > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "清理已结束任务",
+            "成功",
+            &format!("已清理 {deleted} 条已结束任务记录及明细"),
+            &principal.username,
+        );
+    }
     Ok(Json(json!({ "deleted": deleted })))
 }
 

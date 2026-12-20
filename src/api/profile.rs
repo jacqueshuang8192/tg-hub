@@ -136,11 +136,18 @@ pub async fn check_usernames(
     };
     let name = format!("用户名检测 {}", chrono::Local::now().format("%H:%M:%S"));
     let task = state.tasks.start_task(
-        name,
+        name.clone(),
         TaskKind::UsernameCheck,
         serde_json::to_value(cfg).unwrap(),
         count,
     )?;
+    state.tasks.append_audit_log(
+        "-",
+        "创建用户名检测",
+        "成功",
+        &format!("{name}（共 {count} 个账号）"),
+        &principal.username,
+    );
     Ok(Json(task))
 }
 
