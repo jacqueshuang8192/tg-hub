@@ -14749,3 +14749,314 @@ async fn test_round80_dashboard_schedule_rbac_metrics_frozen_and_preset_cleanup(
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round81_webhook_fqdn_ssrf_frozen_parity_and_scoped_inbox_agents() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::accounts::import_export::{
+        ImportStringSessionReq, import_string_sessions, sanitize_import_tags,
+    };
+    use crate::api::history::{
+        AutoAssignInboxReq, AutoAssignItem, HandoverInboxReq, auto_assign_inbox_dialogs,
+        handover_inbox_dialogs, list_inbox_agents,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, AppSettings, PanelUser, SseEvent};
+    use crate::notify::{
+        build_daily_digest_report, parse_ai_summary_response, summarize_inbox_conversation,
+        validate_webhook_url,
+    };
+    use crate::scheduler::{find_expired_restricted_accounts, resolve_account_ids_by_tags};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::{WarmupTaskConfig, resolve_warmup_account_ids};
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. SSRF 校验必须拦截带尾随根域名点号的回环 / 云元数据 FQDN 绕过
+    for blocked in [
+        "http://localhost./hook",
+        "https://sub.localhost./hook",
+        "http://metadata.google.internal./computeMetadata/v1/",
+        "http://metadata.aliyun.com./latest/",
+    ] {
+        assert!(
+            validate_webhook_url(blocked).is_err(),
+            "FQDN trailing-dot SSRF URL must be rejected: {blocked}"
+        );
+    }
+    assert!(validate_webhook_url("https://hooks.example.com/tg-hub").is_ok());
+
+    // 2. AI 摘要标签清洗：剥离 `#` 后多余空格并大小写不敏感去重
+    let parsed_summary = parse_ai_summary_response(
+        r##"{"summary":"询价中","intent_level":"high","suggested_status":"replied","suggested_tags":["# 询价","询价","#High","high","  "],"next_action":"发送报价"}"##,
+        "gpt-4o-mini",
+    );
+    assert_eq!(parsed_summary.suggested_tags, vec!["询价", "High"]);
+
+    // 3. 纯空白消息列表在调用大模型前即直接 400 拒绝
+    let mut ai_settings = AppSettings::default();
+    ai_settings.translate_enabled = true;
+    ai_settings.translate_provider = "openai".into();
+    ai_settings.translate_api_url = "https://api.example.com/v1/chat/completions".into();
+    let blank_err = summarize_inbox_conversation(
+        &ai_settings,
+        "Client",
+        &[(false, "   \n\t  ".to_string())],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(blank_err.into_response().status(), StatusCode::BAD_REQUEST);
+
+    // 4. 导入标签剥离 `#` 后多余空格
+    assert_eq!(
+        sanitize_import_tags(&["# VIP".into(), "vip".into(), "  # TeamA ".into()]),
+        vec!["VIP", "TeamA"]
+    );
+
+    // 5. 搭建测试存储与状态，校验疑似冻结一致性、StringSession 上限与跨租户收件箱坐席隔离
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r81_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _sse_rx) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    let now = now_str();
+    let mk_acc = |id: &str, phone: &str, status: &str, tag: &str, restr: &str, until: &str| {
+        AccountRecord {
+            id: id.into(),
+            session_path: tmp.join(format!("{id}.session")).to_string_lossy().to_string(),
+            json_path: tmp.join(format!("{id}.json")).to_string_lossy().to_string(),
+            phone: phone.into(),
+            fingerprint: format!("fp-{id}"),
+            name: id.into(),
+            username: id.into(),
+            status: status.into(),
+            about: None,
+            restriction_status: restr.into(),
+            restriction_checked_at: now.clone(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: until.into(),
+            connection: AccountConnection::default(),
+            remark: String::new(),
+            tags: vec![tag.into()],
+            is_master: false,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        }
+    };
+    let acc_ok = mk_acc(
+        "acc_r81_ok",
+        "+8613800008101",
+        "可用",
+        "team_a",
+        "双向受限",
+        "2020-01-01 00:00",
+    );
+    let acc_frozen = mk_acc(
+        "acc_r81_frozen",
+        "+8613800008102",
+        "疑似冻结",
+        "team_a",
+        "双向受限",
+        "2020-01-01 00:00",
+    );
+    storage.upsert_account(&acc_ok).unwrap();
+    storage.upsert_account(&acc_frozen).unwrap();
+
+    let all_accs = vec![acc_ok.clone(), acc_frozen.clone()];
+    let check_now =
+        chrono::NaiveDateTime::parse_from_str("2026-01-01 12:00", "%Y-%m-%d %H:%M").unwrap();
+    assert_eq!(find_expired_restricted_accounts(&all_accs, check_now), vec!["acc_r81_ok"]);
+    assert_eq!(
+        resolve_account_ids_by_tags(&all_accs, &["# team_a".into()]),
+        vec!["acc_r81_ok"]
+    );
+    let wu_cfg: WarmupTaskConfig = serde_json::from_value(serde_json::json!({
+        "account_ids": ["acc_r81_ok", "acc_r81_frozen"],
+        "account_tags": ["team_a"],
+        "save_note_to_self": true
+    }))
+    .unwrap();
+    assert_eq!(resolve_warmup_account_ids(&wu_cfg, &all_accs), vec!["acc_r81_ok"]);
+
+    // 每日运营战报必须统计疑似冻结账号并在「需关注账号」中明确标出
+    let (_title, digest_body) = build_daily_digest_report(&storage).unwrap();
+    assert!(
+        digest_body.contains("失效 1"),
+        "digest should count frozen in invalid: {digest_body}"
+    );
+    assert!(
+        digest_body.contains("[疑似冻结]"),
+        "digest should flag frozen account: {digest_body}"
+    );
+
+    // 6. 收件箱坐席列表、自动均衡派单与换班交接按租户标签隔离
+    let mk_user = |id: &str, uname: &str, role: &str, tags: Vec<&str>| PanelUser {
+        id: id.into(),
+        username: uname.into(),
+        password_hash: "v3:dummy".into(),
+        role: role.into(),
+        enabled: true,
+        remark: String::new(),
+        token_version: 1,
+        allowed_tags: tags.into_iter().map(String::from).collect(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    storage
+        .upsert_panel_user(&mk_user("u81_a", "agent_a", "support", vec!["team_a"]))
+        .unwrap();
+    storage
+        .upsert_panel_user(&mk_user("u81_b", "agent_b", "support", vec!["team_b"]))
+        .unwrap();
+
+    let scoped_a = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["team_a".into()],
+    };
+    let agents_json = list_inbox_agents(State(state.clone()), Extension(scoped_a.clone()))
+        .await
+        .unwrap()
+        .0;
+    let names: Vec<String> = agents_json["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["username"].as_str().map(String::from))
+        .collect();
+    assert!(names.contains(&"admin".to_string()));
+    assert!(names.contains(&"agent_a".to_string()));
+    assert!(
+        !names.contains(&"agent_b".to_string()),
+        "scoped team_a must not see team_b-only agent in list_inbox_agents: {names:?}"
+    );
+
+    // 未显式指定坐席时，自动均衡派单只能分配给本组可见坐席（绝不落到 team_b）
+    let assign_res = auto_assign_inbox_dialogs(
+        State(state.clone()),
+        Extension(scoped_a.clone()),
+        Json(AutoAssignInboxReq {
+            items: vec![
+                AutoAssignItem {
+                    account_id: acc_ok.id.clone(),
+                    dialog_id: 9001,
+                },
+                AutoAssignItem {
+                    account_id: acc_ok.id.clone(),
+                    dialog_id: 9002,
+                },
+            ],
+            agent_usernames: vec![],
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(assign_res["assigned"], 2);
+    assert_eq!(
+        storage
+            .get_dialog_note(&acc_ok.id, 9001)
+            .unwrap()
+            .unwrap()
+            .assignee,
+        "agent_a"
+    );
+    assert_eq!(
+        storage
+            .get_dialog_note(&acc_ok.id, 9002)
+            .unwrap()
+            .unwrap()
+            .assignee,
+        "agent_a"
+    );
+
+    // 显式尝试交接给跨组坐席 agent_b => 400 拒绝
+    let ho_err = handover_inbox_dialogs(
+        State(state.clone()),
+        Extension(scoped_a.clone()),
+        Json(HandoverInboxReq {
+            from_assignee: "agent_a".into(),
+            mode: "transfer".into(),
+            to_assignee: "agent_b".into(),
+            include_resolved: false,
+            account_ids: vec![],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(ho_err.into_response().status(), StatusCode::BAD_REQUEST);
+
+    // 7. import_string_sessions 超过 2000 行直接 400 拒绝
+    let huge_sessions = std::iter::repeat_n("1BVtsOH0Bu...", 2001)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let imp_err = import_string_sessions(
+        State(state),
+        Extension(scoped_a),
+        Json(ImportStringSessionReq {
+            sessions_text: huge_sessions,
+            api_id: None,
+            api_hash: None,
+            remark: String::new(),
+            tags: vec![],
+            connection: None,
+            auto_assign_proxy: false,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(imp_err.into_response().status(), StatusCode::BAD_REQUEST);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

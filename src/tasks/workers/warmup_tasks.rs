@@ -250,7 +250,7 @@ pub(crate) fn build_p2p_pairs(mut ids_with_username: Vec<(String, String)>) -> V
     pairs
 }
 
-/// 根据 `account_ids` 与 `account_tags` 联合解析最终待养号的健康账号 ID 列表（保序去重，自动剔除已删除与登录失效账号）。
+/// 根据 `account_ids` 与 `account_tags` 联合解析最终待养号的健康账号 ID 列表（保序去重，自动剔除已删除、登录失效与疑似冻结账号）。
 pub(crate) fn resolve_warmup_account_ids(
     cfg: &WarmupTaskConfig,
     all_accounts: &[AccountRecord],
@@ -259,7 +259,7 @@ pub(crate) fn resolve_warmup_account_ids(
     let mut out = Vec::new();
     let healthy: HashSet<&str> = all_accounts
         .iter()
-        .filter(|a| a.status != "登录失效")
+        .filter(|a| a.status != "登录失效" && a.status != "疑似冻结")
         .map(|a| a.id.as_str())
         .collect();
 
@@ -271,7 +271,7 @@ pub(crate) fn resolve_warmup_account_ids(
             .filter(|t| !t.is_empty())
             .collect();
         for a in all_accounts {
-            if a.status == "登录失效" {
+            if a.status == "登录失效" || a.status == "疑似冻结" {
                 continue;
             }
             if a.tags.iter().any(|t| {

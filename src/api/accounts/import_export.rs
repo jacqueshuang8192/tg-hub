@@ -50,11 +50,17 @@ pub(crate) fn enforce_scoped_import_tags(
 }
 
 /// 清洗并保序去重导入时附带的初始账号标签（最多 10 个，单个最长 24 字符）。
-fn sanitize_import_tags(raw: &[String]) -> Vec<String> {
+pub(crate) fn sanitize_import_tags(raw: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for t in raw {
-        let clean: String = t.trim().trim_start_matches('#').chars().take(24).collect();
+        let clean: String = t
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .take(24)
+            .collect();
         let norm = clean.to_ascii_lowercase();
         if !clean.is_empty() && seen.insert(norm) {
             out.push(clean);
@@ -595,12 +601,15 @@ pub async fn import_string_sessions(
     let lines: Vec<String> = req
         .sessions_text
         .lines()
-        .map(str::trim)
+        .map(|s| s.trim_start_matches('\u{feff}').trim())
         .filter(|s| !s.is_empty())
         .map(String::from)
         .collect();
     if lines.is_empty() {
         return Err(AppError::bad_request("请粘贴至少一条 Telethon StringSession"));
+    }
+    if lines.len() > 2000 {
+        return Err(AppError::bad_request("单次最多批量导入 2000 条 StringSession"));
     }
 
     let conn = req.connection.unwrap_or_default();

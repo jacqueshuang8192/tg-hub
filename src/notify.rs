@@ -76,6 +76,7 @@ pub fn validate_webhook_url(raw: &str) -> AppResult<()> {
     let host_clean = host_raw
         .trim_start_matches('[')
         .trim_end_matches(']')
+        .trim_end_matches('.')
         .to_ascii_lowercase();
     if host_clean == "localhost"
         || host_clean.ends_with(".localhost")
@@ -940,7 +941,10 @@ pub fn build_daily_digest_report(storage: &Storage) -> AppResult<(String, String
         .iter()
         .filter(|a| a.restriction_status == "双向受限" || a.restriction_status == "永久受限")
         .count();
-    let invalid_acc = accounts.iter().filter(|a| a.status == "登录失效").count();
+    let invalid_acc = accounts
+        .iter()
+        .filter(|a| a.status == "登录失效" || a.status == "疑似冻结")
+        .count();
 
     let (day_total, day_ok, day_fail) = analytics
         .daily_stats
@@ -988,6 +992,7 @@ pub fn build_daily_digest_report(storage: &Storage) -> AppResult<(String, String
         .iter()
         .filter(|a| {
             a.status == "登录失效"
+                || a.status == "疑似冻结"
                 || a.restriction_status == "双向受限"
                 || a.restriction_status == "永久受限"
         })
@@ -995,6 +1000,8 @@ pub fn build_daily_digest_report(storage: &Storage) -> AppResult<(String, String
         .map(|a| {
             let tag = if a.status == "登录失效" {
                 "失效"
+            } else if a.status == "疑似冻结" {
+                "疑似冻结"
             } else {
                 a.restriction_status.as_str()
             };
@@ -1481,12 +1488,27 @@ pub fn parse_ai_summary_response(raw: &str, model: &str) -> InboxSummaryResult {
             .get("suggested_tags")
             .and_then(|a| a.as_array())
             .map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_str())
-                    .map(|s| s.trim().trim_start_matches('#').chars().take(24).collect::<String>())
-                    .filter(|s| !s.is_empty())
-                    .take(5)
-                    .collect()
+                let mut seen = std::collections::HashSet::new();
+                let mut tags = Vec::new();
+                for x in arr {
+                    let Some(raw_tag) = x.as_str() else {
+                        continue;
+                    };
+                    let clean: String = raw_tag
+                        .trim()
+                        .trim_start_matches('#')
+                        .trim()
+                        .chars()
+                        .take(24)
+                        .collect();
+                    if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
+                        tags.push(clean);
+                        if tags.len() >= 5 {
+                            break;
+                        }
+                    }
+                }
+                tags
             })
             .unwrap_or_default();
         let next_action = v
@@ -1557,6 +1579,9 @@ pub async fn summarize_inbox_conversation(
         if !clipped.is_empty() {
             transcript.push_str(&format!("{speaker}: {clipped}\n"));
         }
+    }
+    if transcript.trim().is_empty() {
+        return Err(AppError::bad_request("当前对话暂无可总结的文本消息"));
     }
 
     let sys_prompt = "你是资深海外私域销售与客服主管。请阅读客户与客服的 Telegram 聊天记录（可能是外语），输出精炼的中文客户洞察 JSON，便于换班客服或 CRM 一键建档。\n\

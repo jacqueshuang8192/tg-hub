@@ -97,6 +97,7 @@ pub fn find_expired_restricted_accounts(
         .iter()
         .filter(|a| {
             a.status != "登录失效"
+                && a.status != "疑似冻结"
                 && a.restriction_status == "双向受限"
                 && parse_restriction_until(&a.restriction_until)
                     .map(|until| now_dt >= until)
@@ -600,7 +601,6 @@ pub fn spawn_scheduler(
                 if settings.auto_backup_enabled {
                     let now_dt = Local::now().naive_local();
                     let today_str = now_dt.format("%Y-%m-%d").to_string();
-                    let now_hm = now_dt.format("%H:%M").to_string();
                     let target_hm = settings.auto_backup_time.trim();
                     let already_ran = storage
                         .get_meta_value("last_auto_backup_day")
@@ -609,8 +609,9 @@ pub fn spawn_scheduler(
                         .map(|d| d == today_str)
                         .unwrap_or(false);
                     if !already_ran
-                        && NaiveTime::parse_from_str(target_hm, "%H:%M").is_ok()
-                        && now_hm.as_str() >= target_hm
+                        && NaiveTime::parse_from_str(target_hm, "%H:%M")
+                            .map(|target| now_dt.time() >= target)
+                            .unwrap_or(false)
                     {
                         // 立即标记当日已执行，避免异常循环重试
                         let _ = storage.set_meta_value("last_auto_backup_day", &today_str);
@@ -673,7 +674,6 @@ pub fn spawn_scheduler(
                 {
                     let now_dt = Local::now().naive_local();
                     let today_str = now_dt.format("%Y-%m-%d").to_string();
-                    let now_hm = now_dt.format("%H:%M").to_string();
                     let target_hm = settings.daily_digest_time.trim();
                     let already_sent = storage
                         .get_meta_value("last_daily_digest_day")
@@ -682,8 +682,9 @@ pub fn spawn_scheduler(
                         .map(|d| d == today_str)
                         .unwrap_or(false);
                     if !already_sent
-                        && NaiveTime::parse_from_str(target_hm, "%H:%M").is_ok()
-                        && now_hm.as_str() >= target_hm
+                        && NaiveTime::parse_from_str(target_hm, "%H:%M")
+                            .map(|target| now_dt.time() >= target)
+                            .unwrap_or(false)
                     {
                         let _ = storage.set_meta_value("last_daily_digest_day", &today_str);
                         let st_dig = Arc::clone(&storage);
@@ -898,6 +899,7 @@ pub fn resolve_account_ids_by_tags(
         .iter()
         .filter(|a| {
             a.status != "登录失效"
+                && a.status != "疑似冻结"
                 && a.tags.iter().any(|t| {
                     wanted.contains(&t.trim().trim_start_matches('#').trim().to_ascii_lowercase())
                 })
@@ -1248,17 +1250,23 @@ pub(crate) fn execute_scheduled_job(
             if !account_tags.is_empty() {
                 ids = resolve_account_ids_by_tags(&all_accounts, &account_tags);
             } else if ids.is_empty() {
-                // Empty account_ids & account_tags means "all current accounts" (sync_groups skips 登录失效)
+                // Empty account_ids & account_tags means "all current accounts" (sync_groups skips 登录失效 / 疑似冻结)
                 ids = all_accounts
                     .into_iter()
-                    .filter(|a| job.job_type != "sync_groups" || a.status != "登录失效")
+                    .filter(|a| {
+                        job.job_type != "sync_groups"
+                            || (a.status != "登录失效" && a.status != "疑似冻结")
+                    })
                     .map(|a| a.id)
                     .collect();
             } else {
-                // 过滤已被删除的幽灵账号 ID（sync_groups 同时跳过登录失效账号）
+                // 过滤已被删除的幽灵账号 ID（sync_groups 同时跳过登录失效与疑似冻结账号）
                 let eligible_ids: HashSet<String> = all_accounts
                     .into_iter()
-                    .filter(|a| job.job_type != "sync_groups" || a.status != "登录失效")
+                    .filter(|a| {
+                        job.job_type != "sync_groups"
+                            || (a.status != "登录失效" && a.status != "疑似冻结")
+                    })
                     .map(|a| a.id)
                     .collect();
                 let mut seen = HashSet::new();
@@ -1310,13 +1318,13 @@ pub(crate) fn execute_scheduled_job(
                 } else {
                     let healthy_ids: HashSet<String> = all_accounts
                         .iter()
-                        .filter(|a| a.status != "登录失效")
+                        .filter(|a| a.status != "登录失效" && a.status != "疑似冻结")
                         .map(|a| a.id.clone())
                         .collect();
                     if cfg.account_ids.is_empty() {
                         cfg.account_ids = all_accounts
                             .into_iter()
-                            .filter(|a| a.status != "登录失效")
+                            .filter(|a| a.status != "登录失效" && a.status != "疑似冻结")
                             .map(|a| a.id)
                             .collect();
                     } else {
@@ -1326,7 +1334,7 @@ pub(crate) fn execute_scheduled_job(
                     }
                 }
                 if cfg.account_ids.is_empty() {
-                    Err(crate::error::AppError::bad_request("当前无可养号的健康账号（已自动跳过登录失效账号）"))
+                    Err(crate::error::AppError::bad_request("当前无可养号的健康账号（已自动跳过登录失效与疑似冻结账号）"))
                 } else {
                     let total = cfg.account_ids.len();
                     let name = format!("[定时] {}", job.name);
@@ -1358,13 +1366,13 @@ pub(crate) fn execute_scheduled_job(
                 } else {
                     let healthy_ids: HashSet<String> = all_accounts
                         .iter()
-                        .filter(|a| a.status != "登录失效")
+                        .filter(|a| a.status != "登录失效" && a.status != "疑似冻结")
                         .map(|a| a.id.clone())
                         .collect();
                     if cfg.account_ids.is_empty() {
                         cfg.account_ids = all_accounts
                             .into_iter()
-                            .filter(|a| a.status != "登录失效")
+                            .filter(|a| a.status != "登录失效" && a.status != "疑似冻结")
                             .map(|a| a.id)
                             .collect();
                     } else {
@@ -1375,7 +1383,7 @@ pub(crate) fn execute_scheduled_job(
                 }
                 if cfg.account_ids.is_empty() {
                     Err(crate::error::AppError::bad_request(
-                        "当前无可加群的健康账号（已自动跳过登录失效账号）",
+                        "当前无可加群的健康账号（已自动跳过登录失效与疑似冻结账号）",
                     ))
                 } else if cfg.targets.is_empty() {
                     Err(crate::error::AppError::bad_request("定时加群目标链接为空"))
@@ -1422,7 +1430,7 @@ pub(crate) fn execute_scheduled_job(
                     } else if !pl.sender_account_ids.is_empty() {
                         let healthy: HashSet<&str> = all_accounts
                             .iter()
-                            .filter(|a| a.status != "登录失效")
+                            .filter(|a| a.status != "登录失效" && a.status != "疑似冻结")
                             .map(|a| a.id.as_str())
                             .collect();
                         let mut seen = HashSet::new();
@@ -1433,7 +1441,7 @@ pub(crate) fn execute_scheduled_job(
                     } else {
                         all_accounts
                             .iter()
-                            .filter(|a| a.status != "登录失效")
+                            .filter(|a| a.status != "登录失效" && a.status != "疑似冻结")
                             .map(|a| a.id.clone())
                             .collect()
                     };

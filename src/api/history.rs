@@ -42,6 +42,30 @@ async fn handle_history_rpc_err(state: &AppState, account_id: &str, err_msg: &st
     }
 }
 
+/// 判断某启用子账号是否对当前主体可见/可作为客服派单与交接目标（防止标签隔离租户间泄露坐席名单或跨组派单）。
+pub(crate) fn agent_visible_to_principal(
+    principal: &AuthPrincipal,
+    user: &crate::models::PanelUser,
+) -> bool {
+    if !principal.is_account_scoped() {
+        return true;
+    }
+    if user.role == "admin"
+        || user.allowed_tags.is_empty()
+        || user.username.eq_ignore_ascii_case(&principal.username)
+    {
+        return true;
+    }
+    user.allowed_tags.iter().any(|t| {
+        let tl = t.trim().trim_start_matches('#').trim();
+        !tl.is_empty()
+            && principal.allowed_tags.iter().any(|allowed| {
+                let al = allowed.trim().trim_start_matches('#').trim();
+                !al.is_empty() && al.eq_ignore_ascii_case(tl)
+            })
+    })
+}
+
 /// 校验并标准化收件箱回访提醒时间（空串清空；支持 `YYYY-MM-DD HH:MM[:SS]`、`YYYY-MM-DDTHH:MM[:SS]` 或 `YYYY-MM-DD`）。
 pub(crate) fn normalize_follow_up_at(raw: &str) -> AppResult<String> {
     let cleaned = raw.trim().replace('T', " ");
@@ -155,8 +179,7 @@ pub async fn list_dialogs(
     let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
         Ok(m) => m,
         Err(e) => {
-            let msg = e.to_string();
-            state.tasks.record_account_runtime_issue_from_note(&acc.id, &msg);
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
             return Err(e);
         }
     };
@@ -166,11 +189,7 @@ pub async fn list_dialogs(
     {
         Ok(v) => v,
         Err(e) => {
-            let msg = e.to_string();
-            if crate::tasks::classify_runtime_issue_from_note(&msg).is_some() {
-                state.history_pool.force_evict(&acc.id).await;
-                state.tasks.record_account_runtime_issue_from_note(&acc.id, &msg);
-            }
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
             return Err(e);
         }
     };
@@ -991,8 +1010,7 @@ pub async fn forward_message(
     let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
         Ok(m) => m,
         Err(e) => {
-            let msg = e.to_string();
-            state.tasks.record_account_runtime_issue_from_note(&acc.id, &msg);
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
             return Err(e);
         }
     };
@@ -1092,8 +1110,7 @@ pub async fn react_message(
     let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
         Ok(m) => m,
         Err(e) => {
-            let msg = e.to_string();
-            state.tasks.record_account_runtime_issue_from_note(&acc.id, &msg);
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
             return Err(e);
         }
     };
@@ -1167,8 +1184,7 @@ pub async fn pin_message(
     let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
         Ok(m) => m,
         Err(e) => {
-            let msg = e.to_string();
-            state.tasks.record_account_runtime_issue_from_note(&acc.id, &msg);
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
             return Err(e);
         }
     };
@@ -1411,7 +1427,7 @@ pub async fn unified_inbox(
     let tag_filter = q
         .tag
         .as_deref()
-        .map(str::trim)
+        .map(|s| s.trim().trim_start_matches('#').trim())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_lowercase());
 
@@ -1422,7 +1438,7 @@ pub async fn unified_inbox(
                 if !set.contains(&a.id) {
                     return false;
                 }
-            } else if a.status == "登录失效" {
+            } else if a.status == "登录失效" || a.status == "疑似冻结" {
                 return false;
             }
             if let Some(ref tg) = tag_filter {
@@ -1503,10 +1519,7 @@ pub async fn unified_inbox(
                 }
                 Ok(Err(e)) => {
                     let msg = e.to_string();
-                    if crate::tasks::classify_runtime_issue_from_note(&msg).is_some() {
-                        st.history_pool.force_evict(&acc.id).await;
-                        st.tasks.record_account_runtime_issue_from_note(&acc.id, &msg);
-                    }
+                    handle_history_rpc_err(&st, &acc.id, &msg).await;
                     Some(Err((acc.phone, msg)))
                 }
                 Err(_) => Some(Err((acc.phone, "拉取对话超时（18s）".to_string()))),
@@ -1677,27 +1690,49 @@ pub async fn auto_assign_inbox_dialogs(
     let explicit_agents: Vec<String> = req
         .agent_usernames
         .iter()
-        .map(|s| s.trim().to_string())
+        .map(|s| s.trim().trim_start_matches('@').trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    let enabled_users = state.storage.list_panel_users()?;
     if !explicit_agents.is_empty() {
-        let enabled_users = state.storage.list_panel_users()?;
         for candidate in &explicit_agents {
             let valid = candidate.eq_ignore_ascii_case(&state.config.admin_username)
-                || enabled_users
-                    .iter()
-                    .any(|u| u.enabled && u.username.eq_ignore_ascii_case(candidate));
+                || enabled_users.iter().any(|u| {
+                    u.enabled
+                        && u.username.eq_ignore_ascii_case(candidate)
+                        && agent_visible_to_principal(&principal, u)
+                });
             if !valid {
                 return Err(AppError::bad_request(format!(
-                    "指定派单坐席「{candidate}」不存在或已禁用"
+                    "指定派单坐席「{candidate}」不存在、已禁用或不在当前分组授权范围内"
                 )));
             }
         }
     }
-    let explicit_slice = if explicit_agents.is_empty() {
-        None
-    } else {
+    let scoped_default_agents: Vec<String> =
+        if explicit_agents.is_empty() && principal.is_account_scoped() {
+            let mut list: Vec<String> = enabled_users
+                .iter()
+                .filter(|u| {
+                    u.enabled
+                        && matches!(u.role.as_str(), "support" | "operator")
+                        && agent_visible_to_principal(&principal, u)
+                })
+                .map(|u| u.username.clone())
+                .collect();
+            if list.is_empty() {
+                list.push(state.config.admin_username.clone());
+            }
+            list
+        } else {
+            Vec::new()
+        };
+    let explicit_slice = if !explicit_agents.is_empty() {
         Some(explicit_agents.as_slice())
+    } else if !scoped_default_agents.is_empty() {
+        Some(scoped_default_agents.as_slice())
+    } else {
+        None
     };
 
     // 先原子校验全部待派单对话对应的账号存在且当前角色有权访问，避免前半批落库后半批 403 导致半完成状态
@@ -1817,7 +1852,7 @@ pub async fn handover_inbox_dialogs(
         "resolve" => "resolve",
         _ => "transfer",
     };
-    let to_agent = req.to_assignee.trim().to_string();
+    let to_agent = req.to_assignee.trim().trim_start_matches('@').trim().to_string();
     if mode == "transfer" && !to_agent.is_empty() {
         if to_agent.eq_ignore_ascii_case(from_agent) {
             return Err(AppError::bad_request("接收坐席不能与源坐席相同"));
@@ -1827,10 +1862,14 @@ pub async fn handover_inbox_dialogs(
                 .storage
                 .list_panel_users()?
                 .into_iter()
-                .any(|u| u.enabled && u.username.eq_ignore_ascii_case(&to_agent));
+                .any(|u| {
+                    u.enabled
+                        && u.username.eq_ignore_ascii_case(&to_agent)
+                        && agent_visible_to_principal(&principal, &u)
+                });
         if !valid_target {
             return Err(AppError::bad_request(format!(
-                "目标坐席「{to_agent}」不存在或已禁用"
+                "目标坐席「{to_agent}」不存在、已禁用或不在当前分组授权范围内"
             )));
         }
     }
@@ -1953,9 +1992,10 @@ pub async fn get_inbox_lead(
     Ok(Json(json!({ "lead": lead })))
 }
 
-/// 返回可用于对话转派的活跃团队成员清单（仅公开用户名与角色标签，绝不暴露密码哈希或敏感信息）。
+/// 返回可用于对话转派的活跃团队成员清单（仅公开用户名与角色标签，且按标签隔离租户过滤，绝不暴露跨组名单或敏感信息）。
 pub async fn list_inbox_agents(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
 ) -> AppResult<Json<serde_json::Value>> {
     let mut agents = vec![json!({
         "username": state.config.admin_username,
@@ -1968,6 +2008,9 @@ pub async fn list_inbox_agents(
                 continue;
             }
             if u.username.eq_ignore_ascii_case(&state.config.admin_username) {
+                continue;
+            }
+            if !agent_visible_to_principal(&principal, &u) {
                 continue;
             }
             agents.push(json!({
@@ -2022,10 +2065,12 @@ pub async fn quick_save_inbox_lead(
         .take(40)
         .collect();
     let clean_note: String = req.note.trim().chars().take(400).collect();
+    let clean_username = req.username.trim().trim_start_matches('@').to_string();
+    let clean_name: String = req.name.trim().chars().take(120).collect();
     let entry = crate::models::LeadPoolEntry {
         user_id: req.user_id,
-        username: req.username.trim().trim_start_matches('@').to_string(),
-        name: req.name.trim().chars().take(120).collect(),
+        username: clean_username.clone(),
+        name: clean_name.clone(),
         phone: req.phone.trim().chars().take(40).collect(),
         source_group: "收件箱建档".to_string(),
         source: "inbox".to_string(),
@@ -2056,10 +2101,10 @@ pub async fn quick_save_inbox_lead(
             json!({
                 "source": "inbox_quick_save",
                 "user_id": req.user_id,
-                "username": req.username.trim().trim_start_matches('@'),
-                "name": req.name.trim(),
+                "username": clean_username,
+                "name": clean_name,
                 "status": status,
-                "tag": req.tag.trim(),
+                "tag": clean_tag,
                 "operator": principal.username,
             }),
         );
@@ -2072,7 +2117,7 @@ pub async fn quick_save_inbox_lead(
                 "user_id": req.user_id,
                 "previous_status": prev_lead.as_ref().map(|l| l.status.as_str()).unwrap_or(""),
                 "status": status,
-                "tag": req.tag.trim(),
+                "tag": clean_tag,
                 "operator": principal.username,
             }),
         );
@@ -2190,21 +2235,26 @@ pub async fn ai_draft_inbox_reply(
         ));
     }
 
-    // 解析业务知识库 Prompt：优先自定义提示词，其次指定自动回复规则的 ai_prompt
-    let mut prompt = req
+    // 解析业务知识库 Prompt：优先自定义提示词（上限 4000 字符），其次指定自动回复规则的 ai_prompt
+    let mut prompt: String = req
         .custom_prompt
         .as_deref()
         .map(str::trim)
         .unwrap_or("")
-        .to_string();
+        .chars()
+        .take(4000)
+        .collect();
     if prompt.is_empty() {
         if let Some(rid) = req.rule_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if let Ok(rules) = state.storage.list_auto_reply_rules() {
                 if let Some(r) = rules.into_iter().find(|x| x.id == rid) {
                     if !r.ai_prompt.trim().is_empty() {
-                        prompt = r.ai_prompt;
+                        prompt = r.ai_prompt.chars().take(4000).collect();
                     } else if !r.reply_text.trim().is_empty() {
-                        prompt = format!("参考标准回复口径：{}", r.reply_text);
+                        prompt = format!("参考标准回复口径：{}", r.reply_text)
+                            .chars()
+                            .take(4000)
+                            .collect();
                     }
                 }
             }
@@ -2215,7 +2265,7 @@ pub async fn ai_draft_inbox_reply(
         .recent_messages
         .into_iter()
         .filter(|m| !m.text.trim().is_empty())
-        .map(|m| (m.outgoing, m.text))
+        .map(|m| (m.outgoing, m.text.trim().chars().take(2000).collect()))
         .collect();
     if history.len() > 8 {
         history = history.split_off(history.len() - 8);
@@ -2224,28 +2274,38 @@ pub async fn ai_draft_inbox_reply(
     // 若前端未传入上下文且指定了有效账号与对话，回退直连 Telegram 拉取最近 8 条消息
     if history.is_empty() && !req.account_id.trim().is_empty() && req.dialog_id != 0 {
         if let Ok(Some(acc)) = state.storage.get_account(req.account_id.trim()) {
-            if let Ok(managed) = state.history_pool.get_or_connect(&acc, &settings).await {
-                let ah = parse_access_hash_str(&req.access_hash);
-                if let Ok(pref) = state
-                    .history_pool
-                    .resolve_peer_ref(&acc.id, req.dialog_id, ah)
-                    .await
-                {
-                    let hq = HistoryQuery {
-                        limit: 8,
-                        offset_id: 0,
-                        min_id: 0,
-                        query: None,
-                        date_from: None,
-                        date_to: None,
-                    };
-                    if let Ok(page) = fetch_dialog_messages(&managed.client, pref, &hq).await {
-                        for m in page.messages {
-                            if !m.text.trim().is_empty() {
-                                history.push((m.outgoing, m.text));
+            match state.history_pool.get_or_connect(&acc, &settings).await {
+                Ok(managed) => {
+                    let ah = parse_access_hash_str(&req.access_hash);
+                    if let Ok(pref) = state
+                        .history_pool
+                        .resolve_peer_ref(&acc.id, req.dialog_id, ah)
+                        .await
+                    {
+                        let hq = HistoryQuery {
+                            limit: 8,
+                            offset_id: 0,
+                            min_id: 0,
+                            query: None,
+                            date_from: None,
+                            date_to: None,
+                        };
+                        match fetch_dialog_messages(&managed.client, pref, &hq).await {
+                            Ok(page) => {
+                                for m in page.messages {
+                                    if !m.text.trim().is_empty() {
+                                        history.push((m.outgoing, m.text));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
                             }
                         }
                     }
+                }
+                Err(e) => {
+                    handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
                 }
             }
         }
@@ -2303,18 +2363,23 @@ pub async fn summarize_inbox_dialog(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<SummarizeInboxReq>,
 ) -> AppResult<Json<crate::notify::InboxSummaryResult>> {
-    let settings = state.storage.get_settings()?;
     if !req.account_id.trim().is_empty() {
         if let Some(acc) = state.storage.get_account(req.account_id.trim())? {
             principal.ensure_account_access(&acc)?;
         }
+    }
+    let settings = state.storage.get_settings()?;
+    if !settings.translate_enabled {
+        return Err(AppError::bad_request(
+            "尚未开启 AI / 翻译引擎，请管理员前往「系统设置」配置 OpenAI 兼容模型接口",
+        ));
     }
 
     let mut history: Vec<(bool, String)> = req
         .recent_messages
         .into_iter()
         .filter(|m| !m.text.trim().is_empty())
-        .map(|m| (m.outgoing, m.text))
+        .map(|m| (m.outgoing, m.text.trim().chars().take(2000).collect()))
         .collect();
     if history.len() > 20 {
         history = history.split_off(history.len() - 20);
@@ -2322,28 +2387,38 @@ pub async fn summarize_inbox_dialog(
 
     if history.is_empty() && !req.account_id.trim().is_empty() && req.dialog_id != 0 {
         if let Ok(Some(acc)) = state.storage.get_account(req.account_id.trim()) {
-            if let Ok(managed) = state.history_pool.get_or_connect(&acc, &settings).await {
-                let ah = parse_access_hash_str(&req.access_hash);
-                if let Ok(pref) = state
-                    .history_pool
-                    .resolve_peer_ref(&acc.id, req.dialog_id, ah)
-                    .await
-                {
-                    let hq = HistoryQuery {
-                        limit: 20,
-                        offset_id: 0,
-                        min_id: 0,
-                        query: None,
-                        date_from: None,
-                        date_to: None,
-                    };
-                    if let Ok(page) = fetch_dialog_messages(&managed.client, pref, &hq).await {
-                        for m in page.messages {
-                            if !m.text.trim().is_empty() {
-                                history.push((m.outgoing, m.text));
+            match state.history_pool.get_or_connect(&acc, &settings).await {
+                Ok(managed) => {
+                    let ah = parse_access_hash_str(&req.access_hash);
+                    if let Ok(pref) = state
+                        .history_pool
+                        .resolve_peer_ref(&acc.id, req.dialog_id, ah)
+                        .await
+                    {
+                        let hq = HistoryQuery {
+                            limit: 20,
+                            offset_id: 0,
+                            min_id: 0,
+                            query: None,
+                            date_from: None,
+                            date_to: None,
+                        };
+                        match fetch_dialog_messages(&managed.client, pref, &hq).await {
+                            Ok(page) => {
+                                for m in page.messages {
+                                    if !m.text.trim().is_empty() {
+                                        history.push((m.outgoing, m.text));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
                             }
                         }
                     }
+                }
+                Err(e) => {
+                    handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
                 }
             }
         }
