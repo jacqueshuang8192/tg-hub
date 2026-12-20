@@ -155,6 +155,75 @@ pub async fn dashboard_handler(
                 "untested": untested,
             }))
         };
+        let top_auto_reply_rules: Vec<serde_json::Value> = {
+            let stats_map = crate::tasks::workers::load_auto_reply_rule_stats(&storage);
+            let mut rows: Vec<_> = auto_reply_rules
+                .iter()
+                .filter_map(|r| {
+                    let s = stats_map.get(&r.id)?;
+                    if s.hit_count == 0 {
+                        return None;
+                    }
+                    Some((r, s))
+                })
+                .collect();
+            rows.sort_by(|(ra, sa), (rb, sb)| {
+                sb.hit_count
+                    .cmp(&sa.hit_count)
+                    .then_with(|| sb.last_hit_at.cmp(&sa.last_hit_at))
+                    .then_with(|| ra.name.cmp(&rb.name))
+            });
+            rows.into_iter()
+                .take(6)
+                .map(|(r, s)| {
+                    json!({
+                        "id": r.id,
+                        "name": r.name,
+                        "enabled": r.enabled,
+                        "hit_count": s.hit_count,
+                        "ai_hit_count": s.ai_hit_count,
+                        "group_hit_count": s.group_hit_count,
+                        "last_hit_at": s.last_hit_at,
+                    })
+                })
+                .collect()
+        };
+        let warmup_summary = if is_support {
+            None
+        } else {
+            let wu_map = storage.list_warmup_runs();
+            let mut warmed_accounts = 0usize;
+            let mut total_runs = 0u64;
+            let mut top_accounts: Vec<(&crate::models::AccountRecord, u32)> = Vec::new();
+            for acc in &accounts {
+                let runs = wu_map.get(&acc.id).copied().unwrap_or(0);
+                if runs > 0 {
+                    warmed_accounts += 1;
+                    total_runs += runs as u64;
+                    top_accounts.push((acc, runs));
+                }
+            }
+            top_accounts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.phone.cmp(&b.0.phone)));
+            let top_json: Vec<serde_json::Value> = top_accounts
+                .into_iter()
+                .take(5)
+                .map(|(acc, runs)| {
+                    json!({
+                        "id": acc.id,
+                        "label": acc.display_label(),
+                        "phone": acc.phone,
+                        "runs": runs,
+                        "tags": acc.tags,
+                    })
+                })
+                .collect();
+            Some(json!({
+                "warmed_accounts": warmed_accounts,
+                "total_accounts": accounts.len(),
+                "total_runs": total_runs,
+                "top_accounts": top_json,
+            }))
+        };
 
         Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
@@ -184,6 +253,8 @@ pub async fn dashboard_handler(
             "lead_funnel": lead_funnel,
             "due_follow_ups": due_follow_ups,
             "proxy_pool_summary": proxy_pool_summary,
+            "top_auto_reply_rules": top_auto_reply_rules,
+            "warmup_summary": warmup_summary,
             "data_dir": if is_support { String::new() } else { cfg.data_dir.to_string_lossy().to_string() },
             "db_backend": if storage.is_mysql() { "mysql" } else { "sqlite" },
             "db_label": if is_support { String::new() } else { cfg.db_backend_label() },
@@ -256,7 +327,7 @@ pub struct RenameTaskReq {
     pub name: String,
 }
 
-/// 从任意任务配置 JSON 中提取其引用的全部 Telegram 账号 ID（覆盖群发/私发/监听/养号/加群/退群/拉人/搬运/体检/资料等全部任务形态）。
+/// 从任意任务配置 JSON 中提取其引用的全部 Telegram 账号 ID（覆盖群发/私发/监听/养号/加群/退群/拉人/搬运/体检/资料/群自动回复等全部任务形态）。
 pub(crate) fn extract_task_account_ids(config: &serde_json::Value) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
@@ -274,6 +345,7 @@ pub(crate) fn extract_task_account_ids(config: &serde_json::Value) -> Vec<String
         "source_account_id",
         "publisher_account_id",
         "reader_account_id",
+        "sender_account_id",
     ] {
         if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
             push_id(s);
@@ -293,7 +365,7 @@ pub(crate) fn extract_task_account_ids(config: &serde_json::Value) -> Vec<String
             }
         }
     }
-    for key in ["targets", "watch_targets"] {
+    for key in ["targets", "watch_targets", "sources", "group_targets"] {
         if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
             for item in arr {
                 if let Some(s) = item.get("account_id").and_then(|v| v.as_str()) {
@@ -305,7 +377,7 @@ pub(crate) fn extract_task_account_ids(config: &serde_json::Value) -> Vec<String
     out
 }
 
-/// 判断给定任务是否在当前主体的角色及标签白名单权限范围内。
+/// 判断给定任务是否在当前主体的角色及标签白名单权限范围内（同时约束显式账号引用、动态标签池、热备标签与养号毕业标签）。
 pub(crate) fn task_allowed_for_principal(
     task: &TaskRecord,
     principal: &AuthPrincipal,
@@ -317,8 +389,75 @@ pub(crate) fn task_allowed_for_principal(
     if !principal.is_account_scoped() {
         return true;
     }
+    let tag_allowed = |raw: &str| {
+        let t = raw.trim();
+        !t.is_empty()
+            && principal
+                .allowed_tags
+                .iter()
+                .any(|a| a.trim().eq_ignore_ascii_case(t))
+    };
+
+    // 1. 动态标签池（养号 / 定时加群）与热备替补池标签必须在当前主体授权范围内
+    let account_tags: Vec<&str> = task
+        .config
+        .get("account_tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if account_tags.iter().any(|t| !tag_allowed(t)) {
+        return false;
+    }
+    if let Some(standby) = task
+        .config
+        .get("standby_tag")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !tag_allowed(standby) {
+            return false;
+        }
+    }
+    if task.kind == TaskKind::Warmup
+        && task
+            .config
+            .get("graduate_after_runs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            > 0
+    {
+        let add_tag = task
+            .config
+            .get("graduate_add_tag")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let rem_tag = task
+            .config
+            .get("graduate_remove_tag")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if !add_tag.is_empty() && !tag_allowed(add_tag) {
+            return false;
+        }
+        if !rem_tag.is_empty() && (!tag_allowed(rem_tag) || add_tag.is_empty()) {
+            return false;
+        }
+    }
+
+    // 2. 显式引用的全部账号 ID 均须在授权集合内；若为纯动态标签池任务则放行已通过标签校验的任务
     let refs = extract_task_account_ids(&task.config);
-    !refs.is_empty() && refs.iter().all(|id| allowed_account_ids.contains(id))
+    if refs.is_empty() && account_tags.is_empty() {
+        return false;
+    }
+    refs.iter().all(|id| allowed_account_ids.contains(id))
 }
 
 fn allowed_account_id_set(

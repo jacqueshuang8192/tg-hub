@@ -81,11 +81,21 @@ curl -s -X POST "${base}/api/kb/test" \\
 curl -s "${base}/api/groups/directory" \\
   -H "X-API-Key: tghub_YOUR_API_KEY"
 
-# 5. Prometheus / Grafana / Uptime Kuma 监控指标抓取
+# 5. 按操作人筛选系统审计日志（支持 CSV 导出 /api/logs/export-csv）
+curl -s "${base}/api/logs?limit=200&operator=alice" \\
+  -H "X-API-Key: tghub_YOUR_API_KEY"
+
+# 6. 客服排班一键交接 / 释放 / 批量结单（支持标签范围隔离）
+curl -s -X POST "${base}/api/inbox/handover" \\
+  -H "Content-Type: application/json" \\
+  -H "X-API-Key: tghub_YOUR_API_KEY" \\
+  -d '{"from_assignee":"alice","mode":"transfer","to_assignee":"bob","include_resolved":false}'
+
+# 7. Prometheus / Grafana / Uptime Kuma 监控指标抓取
 curl -s "${base}/api/system/metrics?format=prometheus" \\
   -H "X-API-Key: tghub_YOUR_API_KEY"
 
-# 6. 通过 Bearer 令牌订阅 SSE 实时事件流
+# 8. 通过 Bearer 令牌订阅 SSE 实时事件流
 curl -N "${base}/api/events" \\
   -H "Authorization: Bearer tghub_YOUR_API_KEY"`
 })

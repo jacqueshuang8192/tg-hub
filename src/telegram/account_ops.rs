@@ -1022,6 +1022,102 @@ where
         }
     }
 
+    // 3.5. Optional: clear all historical profile avatars before uploading new ones (prevents recycled account avatar leaks)
+    if plan.clear_old_avatars {
+        if cancel.is_cancelled() {
+            emit("清理旧头像", "已停止", "已停止；已完成的修改仍然生效");
+            return (None, any_failed);
+        }
+        emit("清理旧头像", "执行中", "正在拉取历史头像列表");
+        let list_res = request_with_wait(
+            limiter,
+            &account.id,
+            "profile_get_photos",
+            cancel,
+            |_, _| {},
+            || {
+                let c = client.clone();
+                async move {
+                    c.invoke(&tl::functions::photos::GetUserPhotos {
+                        user_id: tl::enums::InputUser::UserSelf,
+                        offset: 0,
+                        max_id: 0,
+                        limit: 100,
+                    })
+                    .await
+                }
+            },
+        )
+        .await;
+        match list_res {
+            Ok(photos_enum) => {
+                let raw_photos = match photos_enum {
+                    tl::enums::photos::Photos::Photos(p) => p.photos,
+                    tl::enums::photos::Photos::Slice(p) => p.photos,
+                };
+                let input_photos: Vec<tl::enums::InputPhoto> = raw_photos
+                    .into_iter()
+                    .filter_map(|p| match p {
+                        tl::enums::Photo::Photo(photo) => {
+                            Some(tl::enums::InputPhoto::Photo(tl::types::InputPhoto {
+                                id: photo.id,
+                                access_hash: photo.access_hash,
+                                file_reference: photo.file_reference,
+                            }))
+                        }
+                        tl::enums::Photo::Empty(_) => None,
+                    })
+                    .collect();
+                if input_photos.is_empty() {
+                    emit("清理旧头像", "成功", "当前无历史头像");
+                } else {
+                    let count = input_photos.len();
+                    let del_res = request_with_wait(
+                        limiter,
+                        &account.id,
+                        "profile_del_photos",
+                        cancel,
+                        |_, _| {},
+                        || {
+                            let c = client.clone();
+                            let ids = input_photos.clone();
+                            async move {
+                                c.invoke(&tl::functions::photos::DeletePhotos { id: ids })
+                                    .await
+                            }
+                        },
+                    )
+                    .await;
+                    match del_res {
+                        Ok(_) => emit("清理旧头像", "成功", &format!("已清理 {count} 张历史头像")),
+                        Err(WaitOutcome::Stopped) => {
+                            emit("清理旧头像", "已停止", "已停止；已完成的修改仍然生效");
+                            return (None, any_failed);
+                        }
+                        Err(WaitOutcome::Error(e)) => {
+                            any_failed = true;
+                            if is_auth_invalid_error(&e) {
+                                lease.invalidate().await;
+                            }
+                            emit("清理旧头像", "失败", &safe_invocation_error(&e));
+                        }
+                    }
+                }
+            }
+            Err(WaitOutcome::Stopped) => {
+                emit("清理旧头像", "已停止", "已停止；已完成的修改仍然生效");
+                return (None, any_failed);
+            }
+            Err(WaitOutcome::Error(e)) => {
+                any_failed = true;
+                if is_auth_invalid_error(&e) {
+                    lease.invalidate().await;
+                }
+                emit("清理旧头像", "失败", &safe_invocation_error(&e));
+            }
+        }
+    }
+
     // 4. Update avatar
     if let Some(jpeg) = avatar_jpeg {
         if cancel.is_cancelled() {

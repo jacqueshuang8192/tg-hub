@@ -62,6 +62,11 @@ const sourceRoi = computed(() => store.dashboard?.source_roi || [])
 const variantRoi = computed(() => store.dashboard?.variant_roi || [])
 const operatorWorkload = computed(() => store.dashboard?.operator_workload || [])
 const failureReasons = computed(() => store.dashboard?.failure_reasons || [])
+const topAutoReplyRules = computed(() => store.dashboard?.top_auto_reply_rules || [])
+const warmupSummary = computed(() => store.dashboard?.warmup_summary || null)
+const maxRuleHits = computed(() =>
+  Math.max(1, ...topAutoReplyRules.value.map((r) => r.hit_count || 0)),
+)
 const todayQuotaTotals = computed(() => {
   let direct = 0
   let broadcast = 0
@@ -1192,6 +1197,119 @@ const isSupportRole = computed(() => store.role === 'support')
             <div class="mt-1 flex items-center justify-between tabular-nums text-[11px] text-[var(--muted)]">
               <span>客服回复 <strong class="text-[var(--ink)]">{{ op.replies }}</strong></span>
               <span>总操作 <strong class="text-[var(--ink)]">{{ op.total_ops }}</strong></span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Band 7: 自动回复规则命中榜 + 号池养号孵化进度 -->
+    <section class="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
+      <!-- 自动回复命中 Top 榜（客服与运营均可见） -->
+      <div
+        class="card flex flex-col p-5"
+        :class="isSupportRole ? 'lg:col-span-12' : 'lg:col-span-6'"
+      >
+        <div class="mb-3.5 flex items-center justify-between gap-2">
+          <div class="flex items-center gap-1.5">
+            <Bot class="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+            <h3 class="text-[14.5px] font-bold tracking-[-0.02em] text-[var(--ink)]">自动回复规则命中榜</h3>
+          </div>
+          <button type="button" class="btn btn-xs" @click="emit('navigate', 'auto_reply')">管理规则</button>
+        </div>
+
+        <div
+          v-if="topAutoReplyRules.length === 0"
+          class="flex flex-1 flex-col items-center justify-center rounded-[11px] border border-dashed border-[var(--line)] bg-[var(--surface-alt)] p-5 text-center text-xs text-[var(--muted)]"
+        >
+          <p class="font-semibold text-[var(--ink)]">暂无规则命中记录</p>
+          <p class="mt-1 text-[11px]">启动私聊或群聊自动回复后，各规则累计命中、AI 接管与群聊触发次数将在此排行</p>
+        </div>
+        <div v-else class="space-y-1.5">
+          <div
+            v-for="r in topAutoReplyRules"
+            :key="r.id"
+            class="rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2 text-xs"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex min-w-0 items-center gap-1.5">
+                <span class="truncate font-semibold text-[var(--ink)]" :title="r.name">{{ r.name }}</span>
+                <span v-if="!r.enabled" class="badge badge-gray !px-1.5 !py-0 !text-[10px]">停用</span>
+              </div>
+              <div class="flex shrink-0 items-center gap-1.5 tabular-nums text-[11px]">
+                <span v-if="r.ai_hit_count > 0" class="badge badge-blue !px-1.5 !py-0">AI {{ r.ai_hit_count }}</span>
+                <span v-if="r.group_hit_count > 0" class="badge badge-amber !px-1.5 !py-0">群 {{ r.group_hit_count }}</span>
+                <span class="font-bold text-emerald-700 dark:text-emerald-400">命中 {{ r.hit_count }}</span>
+              </div>
+            </div>
+            <div class="mt-1.5 flex items-center gap-2">
+              <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--surface)]">
+                <div
+                  class="h-full rounded-full bg-emerald-500/80 transition-all duration-300"
+                  :style="{ width: `${Math.max(6, Math.round((r.hit_count / maxRuleHits) * 100))}%` }"
+                ></div>
+              </div>
+              <span v-if="r.last_hit_at" class="shrink-0 tabular-nums text-[10.5px] text-[var(--muted)]">
+                最近 {{ r.last_hit_at.slice(5, 16) }}
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 号池养号孵化与自动毕业进度 -->
+      <div v-if="!isSupportRole" class="card flex flex-col p-5 lg:col-span-6">
+        <div class="mb-3.5 flex items-center justify-between gap-2">
+          <div class="flex items-center gap-1.5">
+            <Flame class="h-4 w-4 text-amber-600 dark:text-amber-400" />
+            <h3 class="text-[14.5px] font-bold tracking-[-0.02em] text-[var(--ink)]">号池养号孵化进度</h3>
+          </div>
+          <button type="button" class="btn btn-xs" @click="emit('navigate', 'warmup')">去配置养号</button>
+        </div>
+
+        <div
+          v-if="!warmupSummary || warmupSummary.total_runs === 0"
+          class="flex flex-1 flex-col items-center justify-center rounded-[11px] border border-dashed border-[var(--line)] bg-[var(--surface-alt)] p-5 text-center text-xs text-[var(--muted)]"
+        >
+          <p class="font-semibold text-[var(--ink)]">暂无累计养号记录</p>
+          <p class="mt-1 text-[11px]">在「自动养号」开启定时养号与新号自动毕业后，将自动汇总每个账号的孵化次数</p>
+        </div>
+        <div v-else class="space-y-2.5">
+          <div class="grid grid-cols-3 gap-2 text-center">
+            <div class="rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-2.5 py-2">
+              <div class="tabular-nums text-[16px] font-bold text-[var(--ink)]">
+                {{ warmupSummary.warmed_accounts }}<span class="text-[11px] font-normal text-[var(--muted)]">/{{ warmupSummary.total_accounts }}</span>
+              </div>
+              <div class="mt-0.5 text-[10.5px] text-[var(--muted)]">已养号覆盖</div>
+            </div>
+            <div class="rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-2.5 py-2">
+              <div class="tabular-nums text-[16px] font-bold text-amber-600 dark:text-amber-400">
+                {{ warmupSummary.total_runs }}
+              </div>
+              <div class="mt-0.5 text-[10.5px] text-[var(--muted)]">累计成功次数</div>
+            </div>
+            <div class="rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-2.5 py-2">
+              <div class="tabular-nums text-[16px] font-bold text-emerald-600 dark:text-emerald-400">
+                {{ warmupSummary.total_accounts > 0 ? Math.round((warmupSummary.warmed_accounts / warmupSummary.total_accounts) * 100) : 0 }}%
+              </div>
+              <div class="mt-0.5 text-[10.5px] text-[var(--muted)]">号池孵化率</div>
+            </div>
+          </div>
+          <div class="space-y-1.5">
+            <div
+              v-for="acc in warmupSummary.top_accounts"
+              :key="acc.id"
+              class="flex items-center justify-between gap-2 rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-1.5 text-xs"
+            >
+              <div class="flex min-w-0 items-center gap-1.5">
+                <span class="truncate font-semibold text-[var(--ink)]">{{ acc.label }}</span>
+                <span
+                  v-for="t in (acc.tags || []).slice(0, 2)"
+                  :key="t"
+                  class="badge badge-gray !px-1.5 !py-0 !text-[10px]"
+                >#{{ t }}</span>
+              </div>
+              <span class="badge badge-amber shrink-0 tabular-nums">养号 {{ acc.runs }} 次</span>
             </div>
           </div>
         </div>

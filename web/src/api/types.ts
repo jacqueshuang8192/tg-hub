@@ -825,6 +825,27 @@ export interface DashboardData {
     failed: number
     untested: number
   } | null
+  top_auto_reply_rules?: {
+    id: string
+    name: string
+    enabled: boolean
+    hit_count: number
+    ai_hit_count: number
+    group_hit_count: number
+    last_hit_at: string
+  }[]
+  warmup_summary?: {
+    warmed_accounts: number
+    total_accounts: number
+    total_runs: number
+    top_accounts: {
+      id: string
+      label: string
+      phone: string
+      runs: number
+      tags: string[]
+    }[]
+  } | null
   data_dir: string
   db_backend?: 'sqlite' | 'mysql'
   db_label?: string

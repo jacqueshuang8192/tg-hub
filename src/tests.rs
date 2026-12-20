@@ -1349,6 +1349,7 @@ fn test_upload_path_sandbox_and_validation() {
         abouts: vec![],
         avatar_paths: vec![inside.to_string_lossy().to_string()],
         randomize_order: false,
+        clear_old_avatars: false,
     };
     assert!(validate_profile_upload_paths(&uploads, &plan).is_ok());
     plan.avatar_path = Some(outside.to_string_lossy().to_string());
@@ -7430,6 +7431,289 @@ async fn test_round35_backup_meta_log_operator_and_broadcast_pin() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].account.id, "r35_acc_1");
     assert_eq!(items[0].warmup_runs, 2);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round36_task_rbac_closure_profile_clear_and_dashboard() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, Query, State};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::system::{
+        DashboardQuery, dashboard_handler, extract_task_account_ids, task_allowed_for_principal,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, AutoReplyRule, ProfilePlan, SseEvent, TaskKind,
+        TaskRecord,
+    };
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::{
+        record_auto_reply_rule_hit, record_warmup_success_and_maybe_graduate,
+    };
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. extract_task_account_ids 与 task_allowed_for_principal 全链路标签隔离闭环
+    let scoped = AuthPrincipal {
+        username: "op_eu".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["欧洲".into(), "欧洲主力".into()],
+    };
+    let allowed_ids = HashSet::from(["acc_eu".to_string()]);
+    let mk_task = |kind: TaskKind, config: serde_json::Value| TaskRecord {
+        id: "t-r36".into(),
+        name: "test".into(),
+        kind,
+        status: "执行中".into(),
+        created_at: String::new(),
+        updated_at: String::new(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 1,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config,
+        stats: serde_json::json!({}),
+    };
+
+    // 1a. DirectTaskConfig 单发 sender_account_id 跨组必须拦截
+    let direct_leak = mk_task(
+        TaskKind::DirectBatch,
+        serde_json::json!({
+            "reader_account_id": "acc_eu",
+            "sender_account_id": "acc_us"
+        }),
+    );
+    assert_eq!(
+        extract_task_account_ids(&direct_leak.config),
+        vec!["acc_eu".to_string(), "acc_us".to_string()]
+    );
+    assert!(!task_allowed_for_principal(&direct_leak, &scoped, &allowed_ids));
+
+    // 1b. ChannelRelayTaskConfig sources[].account_id 跨组必须拦截
+    let relay_leak = mk_task(
+        TaskKind::ChannelRelay,
+        serde_json::json!({
+            "sources": [{ "account_id": "acc_us", "group_id": -1001 }],
+            "targets": [{ "account_id": "acc_eu", "group_id": -1002 }]
+        }),
+    );
+    assert!(!task_allowed_for_principal(&relay_leak, &scoped, &allowed_ids));
+
+    // 1c. AutoReplyTaskConfig group_targets[].account_id 跨组必须拦截
+    let ar_group_leak = mk_task(
+        TaskKind::AutoReply,
+        serde_json::json!({
+            "account_ids": ["acc_eu"],
+            "group_targets": [{ "account_id": "acc_us", "group_id": -1003 }]
+        }),
+    );
+    assert!(!task_allowed_for_principal(&ar_group_leak, &scoped, &allowed_ids));
+
+    // 1d. 跨组 standby_tag 必须拦截
+    let standby_leak = mk_task(
+        TaskKind::Broadcast,
+        serde_json::json!({
+            "targets": [{ "account_id": "acc_eu", "group_id": -1004 }],
+            "standby_tag": "北美热备"
+        }),
+    );
+    assert!(!task_allowed_for_principal(&standby_leak, &scoped, &allowed_ids));
+
+    // 1e. 纯动态标签池养号任务（account_ids 为空但 account_tags 全在白名单内）允许本组运营查看/停止；越权毕业标签拒绝
+    let dyn_wu_ok = mk_task(
+        TaskKind::Warmup,
+        serde_json::json!({
+            "account_ids": [],
+            "account_tags": ["欧洲"],
+            "graduate_after_runs": 5,
+            "graduate_remove_tag": "欧洲",
+            "graduate_add_tag": "欧洲主力"
+        }),
+    );
+    assert!(task_allowed_for_principal(&dyn_wu_ok, &scoped, &allowed_ids));
+
+    let dyn_wu_bad_grad = mk_task(
+        TaskKind::Warmup,
+        serde_json::json!({
+            "account_ids": ["acc_eu"],
+            "graduate_after_runs": 5,
+            "graduate_remove_tag": "欧洲",
+            "graduate_add_tag": "北美主力"
+        }),
+    );
+    assert!(!task_allowed_for_principal(&dyn_wu_bad_grad, &scoped, &allowed_ids));
+
+    // 2. ProfilePlan.clear_old_avatars 向后兼容反序列化
+    let legacy_plan: ProfilePlan = serde_json::from_value(serde_json::json!({
+        "first_name": "Alex",
+        "last_name": "",
+        "about": null,
+        "avatar_path": null
+    }))
+    .unwrap();
+    assert!(!legacy_plan.clear_old_avatars);
+    let wipe_plan: ProfilePlan = serde_json::from_value(serde_json::json!({
+        "first_name": null,
+        "last_name": "",
+        "about": null,
+        "avatar_path": null,
+        "clear_old_avatars": true
+    }))
+    .unwrap();
+    assert!(wipe_plan.clear_old_avatars);
+
+    // 3. GET /api/dashboard 透出 top_auto_reply_rules 排行与标签隔离的 warmup_summary
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r36_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_jwt_secret_key".into(),
+        cookie_secure: false,
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let now = now_str();
+    let mk_acc = |id: &str, tag: &str| AccountRecord {
+        id: id.into(),
+        phone: format!("+10000{id}"),
+        session_path: format!("{id}.session"),
+        json_path: format!("{id}.json"),
+        fingerprint: id.into(),
+        name: id.into(),
+        username: id.into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_note: String::new(),
+        restriction_checked_at: now.clone(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        is_master: false,
+        tags: vec![tag.into()],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_account(&mk_acc("acc_eu", "欧洲")).unwrap();
+    st.upsert_account(&mk_acc("acc_us", "北美")).unwrap();
+    record_warmup_success_and_maybe_graduate(&st, "acc_eu", 0, "", "");
+    record_warmup_success_and_maybe_graduate(&st, "acc_eu", 0, "", "");
+    record_warmup_success_and_maybe_graduate(&st, "acc_us", 0, "", "");
+
+    for (rid, rname) in [("r_low", "规则低"), ("r_high", "规则高")] {
+        st.upsert_auto_reply_rule(&AutoReplyRule {
+            id: rid.into(),
+            name: rname.into(),
+            enabled: true,
+            priority: 10,
+            match_mode: "contains".into(),
+            keywords: vec!["hi".into()],
+            exclude_keywords: vec![],
+            reply_text: "hello".into(),
+            parse_mode: "plain".into(),
+            image_path: None,
+            file_path: None,
+            no_webpage: false,
+            notify_on_hit: false,
+            cooldown_minutes: 0,
+            ai_enabled: false,
+            ai_prompt: String::new(),
+            auto_lead_tag: String::new(),
+            auto_lead_status: String::new(),
+            auto_assign_to: String::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    }
+    record_auto_reply_rule_hit(&st, "r_low", false, false);
+    record_auto_reply_rule_hit(&st, "r_high", true, true);
+    record_auto_reply_rule_hit(&st, "r_high", false, false);
+
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    // 欧洲运营员视角：仅统计 acc_eu（2 次），不泄露 acc_us；同时可见规则命中榜（r_high 排第一）
+    let Json(eu_dash) = dashboard_handler(
+        State(state.clone()),
+        Extension(scoped),
+        Query(DashboardQuery { days: Some(7) }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(eu_dash["warmup_summary"]["warmed_accounts"], 1);
+    assert_eq!(eu_dash["warmup_summary"]["total_runs"], 2);
+    assert_eq!(eu_dash["top_auto_reply_rules"][0]["id"], "r_high");
+    assert_eq!(eu_dash["top_auto_reply_rules"][0]["hit_count"], 2);
+    assert_eq!(eu_dash["top_auto_reply_rules"][0]["ai_hit_count"], 1);
+    assert_eq!(eu_dash["top_auto_reply_rules"][0]["group_hit_count"], 1);
+
+    // 客服视角：可见规则命中榜，隐藏 warmup_summary
+    let support = AuthPrincipal {
+        username: "kefu".into(),
+        role: "support".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let Json(sup_dash) = dashboard_handler(
+        State(state),
+        Extension(support),
+        Query(DashboardQuery { days: Some(7) }),
+    )
+    .await
+    .unwrap();
+    assert!(sup_dash["warmup_summary"].is_null());
+    assert_eq!(sup_dash["top_auto_reply_rules"][0]["id"], "r_high");
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

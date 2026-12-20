@@ -176,6 +176,7 @@ pub async fn apply_profile(
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false)
         || has_avatar_pool
+        || req.plan.clear_old_avatars
         || !req.plan.usernames.is_empty();
     if !has_any {
         return Err(AppError::bad_request("请至少勾选一个修改项目。"));

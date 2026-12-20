@@ -24,6 +24,7 @@ const about = ref('')
 const aboutPoolText = ref('')
 
 const enableAvatar = ref(false)
+const clearOldAvatars = ref(false)
 const uploadedAvatars = ref<{ path: string; preview: string }[]>([])
 const uploadingAvatar = ref(false)
 const randomizeOrder = ref(true)
@@ -183,8 +184,12 @@ async function startApply() {
     abouts: enableAbout.value && aboutPoolMode.value ? aboutLines : [],
     avatar_path: enableAvatar.value ? uploadedAvatars.value[0]?.path || null : null,
     avatar_paths: enableAvatar.value ? uploadedAvatars.value.map((a) => a.path) : [],
+    clear_old_avatars: enableAvatar.value && clearOldAvatars.value,
     randomize_order: randomizeOrder.value,
     usernames: {},
+  }
+  if (enableAvatar.value && uploadedAvatars.value.length === 0 && !clearOldAvatars.value) {
+    return toast('已勾选头像模块，请上传新头像或勾选「清理历史旧头像」', 'error')
   }
   if (enableUsername.value) {
     for (const id of ids) {
@@ -195,9 +200,13 @@ async function startApply() {
     }
   }
 
+  const clearHint =
+    enableAvatar.value && clearOldAvatars.value
+      ? '\n• 已开启「清理历史旧头像」：将先删除账号相册内所有旧头像后再上传新头像（若未传新图则仅清空头像）'
+      : ''
   const ok = await askConfirm({
     title: '确认批量修改资料',
-    message: `即将修改所选的 ${ids.length} 个 Telegram 账号资料。\n\n已启用的多行资料库/多头像池将按「${randomizeOrder.value ? '随机抽样' : '顺序轮换'}」分配给各账号防同质化，未勾选项目保持原样。`,
+    message: `即将修改所选的 ${ids.length} 个 Telegram 账号资料。\n\n已启用的多行资料库/多头像池将按「${randomizeOrder.value ? '随机抽样' : '顺序轮换'}」分配给各账号防同质化，未勾选项目保持原样。${clearHint}`,
     confirmText: '确认执行修改',
   })
   if (!ok) return
@@ -393,6 +402,17 @@ const profileTasks = computed(() =>
             修改头像（支持上传多张头像图库随机分发）
           </label>
           <div v-if="enableAvatar" class="mt-3 space-y-2.5">
+            <label
+              class="flex cursor-pointer items-start gap-2 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface)] px-3 py-2 text-xs text-slate-700"
+            >
+              <input type="checkbox" v-model="clearOldAvatars" class="mt-0.5" />
+              <div>
+                <div class="font-medium text-slate-900">先清理账号全部历史旧头像（防回收号/二手号头像历史穿帮）</div>
+                <div class="mt-0.5 text-[11px] text-slate-500">
+                  自动删除当前账号头像相册中的全部旧图后再上传新头像；不上传新图时也可单独用于清空账号头像。
+                </div>
+              </div>
+            </label>
             <div class="flex flex-wrap items-center gap-2.5">
               <div
                 v-for="(av, idx) in uploadedAvatars"

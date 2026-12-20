@@ -252,6 +252,9 @@ pub struct ProfilePlan {
     /// Pick randomly from pools instead of round-robin
     #[serde(default)]
     pub randomize_order: bool,
+    /// 上传新头像前（或单独执行）清理账号历史旧头像，防止二手号/回收号历史头像穿帮
+    #[serde(default)]
+    pub clear_old_avatars: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
