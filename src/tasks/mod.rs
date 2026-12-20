@@ -813,6 +813,9 @@ impl TaskManager {
                 if task.kind == TaskKind::ProfileEdit && !it.item_key.starts_with("acc:") {
                     continue;
                 }
+                if it.item_key.contains(":failover:") || it.item_key.contains(":reader-failover:") {
+                    continue;
+                }
                 match it.state.as_str() {
                     "成功" | "可用" | "正常" | "已静音并归档" => {
                         processed += 1;
@@ -833,7 +836,11 @@ impl TaskManager {
             task.processed = processed;
             task.succeeded = succeeded;
             task.failed = failed;
-            task.skipped = skipped;
+            if matches!(task.kind, TaskKind::AutoReply | TaskKind::ChannelRelay) {
+                task.skipped = task.skipped.max(skipped);
+            } else {
+                task.skipped = skipped;
+            }
         }
     }
 

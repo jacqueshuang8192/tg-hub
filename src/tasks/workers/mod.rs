@@ -27,7 +27,9 @@ pub(crate) use auto_reply_tasks::{
     record_auto_reply_rule_hit,
 };
 #[cfg(test)]
-pub(crate) use broadcast_tasks::{is_broadcast_round_fully_skipped, is_target_assigned_in_round};
+pub(crate) use broadcast_tasks::{
+    classify_broadcast_stop_status, is_broadcast_round_fully_skipped, is_target_assigned_in_round,
+};
 pub use growth_ops_tasks::{
     CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig, SpamAppealTaskConfig,
 };

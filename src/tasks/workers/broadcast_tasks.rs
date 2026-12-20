@@ -24,6 +24,32 @@ use crate::telegram::limiter::{pick_interval, seconds_until_next_midnight, sleep
 
 use super::{BroadcastTaskConfig, load_account_map};
 
+fn lock_or_recover<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 根据全部账号熔断原因归类最终任务终止状态（统一覆盖限流、登录失效、冻结/封禁与连接异常）。
+pub(crate) fn classify_broadcast_stop_status(reason: &str) -> &'static str {
+    if let Some(issue) = crate::tasks::classify_runtime_issue_from_note(reason) {
+        return match issue {
+            crate::tasks::AccountRuntimeIssue::PeerFlood => "限流停止",
+            crate::tasks::AccountRuntimeIssue::AuthInvalid
+            | crate::tasks::AccountRuntimeIssue::Frozen => "账号异常停止",
+        };
+    }
+    if reason.contains("反垃圾") || reason.contains("限流") {
+        "限流停止"
+    } else if reason.contains("登录")
+        || reason.contains("封禁")
+        || reason.contains("停用")
+        || reason.contains("冻结")
+    {
+        "账号异常停止"
+    } else {
+        "连接异常停止"
+    }
+}
+
 // ---------- 8. Bulk Broadcast (Multi-round / Quiet Hours / Per-Account Isolation & Concurrency) ----------
 
 /// 单个账号在群发任务期间持有的共享长连接租约、对话缓存、转发源及图片媒体复用缓存。
@@ -181,7 +207,7 @@ async fn wait_for_active_window(
         let rem_secs = seconds_until_window_start(start_label, now_time);
         let mins = (rem_secs + 59) / 60;
         {
-            let mut t = task_lock.lock().unwrap();
+            let mut t = lock_or_recover(task_lock);
             t.countdown = format!("静默休眠 · 等待 {start_label} 恢复（约 {mins} 分钟）");
             mgr.emit_task_countdown(&t);
         }
@@ -215,7 +241,6 @@ pub(super) async fn run_broadcast(
         }
     };
 
-    let settings = Arc::new(mgr.storage.get_settings().unwrap_or_default());
     let mut acc_map_mut = load_account_map(mgr);
     let mut acc_map = Arc::new(acc_map_mut.clone());
     let per_round = cfg.targets.len();
@@ -259,7 +284,7 @@ pub(super) async fn run_broadcast(
     let mut round: u32 = 1;
     loop {
         if cancel.is_cancelled() {
-            let mut t = task_lock.lock().unwrap().clone();
+            let mut t = lock_or_recover(&task_lock).clone();
             mgr.finish_worker(&mut t, "已停止", "群发任务已手动停止");
             *task = t;
             return;
@@ -267,10 +292,12 @@ pub(super) async fn run_broadcast(
         if cfg.rounds > 0 && round > cfg.rounds {
             break;
         }
+        // 每轮动态刷新系统设置，确保无限循环群发实时生效最新全局日配额与新号护栏
+        let settings = Arc::new(mgr.storage.get_settings().unwrap_or_default());
         // 断点恢复/容器重启自动续跑快进：若整轮所有目标已处理，零等待跳过本轮并保持 total 单调不回退
         if is_broadcast_round_fully_skipped(round, per_round, skip_keys) {
             if cfg.rounds == 0 {
-                let mut t = task_lock.lock().unwrap();
+                let mut t = lock_or_recover(&task_lock);
                 t.total = t.total.max(per_round * round as usize);
             }
             if cfg.rounds > 0 && round >= cfg.rounds {
@@ -280,7 +307,7 @@ pub(super) async fn run_broadcast(
             continue;
         }
         if cfg.rounds == 0 {
-            let mut t = task_lock.lock().unwrap();
+            let mut t = lock_or_recover(&task_lock);
             t.total = t.total.max(per_round * round as usize);
             mgr.save_task_snapshot(&mut t);
         }
@@ -295,7 +322,7 @@ pub(super) async fn run_broadcast(
         )
         .await
         {
-            let mut t = task_lock.lock().unwrap().clone();
+            let mut t = lock_or_recover(&task_lock).clone();
             mgr.finish_worker(&mut t, "已停止", "群发任务已手动停止");
             *task = t;
             return;
@@ -332,10 +359,10 @@ pub(super) async fn run_broadcast(
                 if cancel.is_cancelled() {
                     return;
                 }
-                let task_id = task_lock.lock().unwrap().id.clone();
+                let task_id = lock_or_recover(&task_lock).id.clone();
 
                 // Check if this account was already isolated/disabled in a previous round
-                if let Some(reason) = dead_accounts.lock().unwrap().get(&aid).cloned() {
+                if let Some(reason) = lock_or_recover(&dead_accounts).get(&aid).cloned() {
                     for (t_idx, target) in &acc_targets {
                         let seq = ((round - 1) as usize * per_round + *t_idx) as i64;
                         let key = format!("r{round}:t{t_idx}");
@@ -353,7 +380,7 @@ pub(super) async fn run_broadcast(
                             &format!("账号已熔断跳过：{reason}"),
                         );
                     }
-                    let mut t = task_lock.lock().unwrap();
+                    let mut t = lock_or_recover(&task_lock);
                     mgr.recount_task_from_items(&mut t);
                     mgr.save_task_snapshot(&mut t);
                     return;
@@ -373,10 +400,7 @@ pub(super) async fn run_broadcast(
                 }
 
                 let fail_account = |reason: &str, alert_event: &'static str, from_pos: usize| {
-                    dead_accounts
-                        .lock()
-                        .unwrap()
-                        .insert(aid.clone(), reason.to_string());
+                    lock_or_recover(&dead_accounts).insert(aid.clone(), reason.to_string());
                     let phone_str = acc_map
                         .get(&aid)
                         .map(|a| a.display_label())
@@ -408,7 +432,7 @@ pub(super) async fn run_broadcast(
                             format!("原因：{reason}\n其他健康账号将继续执行本群发任务。"),
                         );
                     }
-                    let mut t = task_lock.lock().unwrap();
+                    let mut t = lock_or_recover(&task_lock);
                     mgr.recount_task_from_items(&mut t);
                     mgr.save_task_snapshot(&mut t);
                 };
@@ -438,7 +462,7 @@ pub(super) async fn run_broadcast(
                     0
                 };
                 if eff_broadcast_limit > 0 && sent_today_for_acc >= eff_broadcast_limit {
-                    round_capped_accounts.lock().unwrap().insert(aid.clone());
+                    lock_or_recover(&round_capped_accounts).insert(aid.clone());
                     let cap_note = format!(
                         "已达单号今日群发上限（{eff_broadcast_limit} 条），本轮自动跳过"
                     );
@@ -456,7 +480,7 @@ pub(super) async fn run_broadcast(
                             &cap_note,
                         );
                     }
-                    let mut t = task_lock.lock().unwrap();
+                    let mut t = lock_or_recover(&task_lock);
                     mgr.recount_task_from_items(&mut t);
                     mgr.save_task_snapshot(&mut t);
                     return;
@@ -499,11 +523,15 @@ pub(super) async fn run_broadcast(
                             Ok(d) => d,
                             Err(e) => {
                                 let err_str = e.to_string();
-                                if crate::tasks::classify_runtime_issue_from_note(&err_str)
-                                    == Some(crate::tasks::AccountRuntimeIssue::AuthInvalid)
-                                {
+                                mgr.record_account_runtime_issue_from_note(&aid, &err_str);
+                                if matches!(
+                                    crate::tasks::classify_runtime_issue_from_note(&err_str),
+                                    Some(
+                                        crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                            | crate::tasks::AccountRuntimeIssue::Frozen
+                                    )
+                                ) {
                                     lease.invalidate().await;
-                                    mgr.record_account_runtime_issue_from_note(&aid, &err_str);
                                 }
                                 fail_account(&err_str, "account_error", 0);
                                 return;
@@ -519,7 +547,18 @@ pub(super) async fn run_broadcast(
                             {
                                 Ok(f) => Some(f),
                                 Err(e) => {
-                                    fail_account(&e.to_string(), "account_error", 0);
+                                    let err_str = e.to_string();
+                                    mgr.record_account_runtime_issue_from_note(&aid, &err_str);
+                                    if matches!(
+                                        crate::tasks::classify_runtime_issue_from_note(&err_str),
+                                        Some(
+                                            crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                                | crate::tasks::AccountRuntimeIssue::Frozen
+                                        )
+                                    ) {
+                                        lease.invalidate().await;
+                                    }
+                                    fail_account(&err_str, "account_error", 0);
                                     return;
                                 }
                             }
@@ -575,7 +614,7 @@ pub(super) async fn run_broadcast(
                                 .unwrap_or(0);
                         }
                         if sent_today_for_acc >= eff_broadcast_limit {
-                            round_capped_accounts.lock().unwrap().insert(aid.clone());
+                            lock_or_recover(&round_capped_accounts).insert(aid.clone());
                             let cap_note = format!(
                                 "已达单号今日群发上限（{eff_broadcast_limit} 条），本轮剩余目标跳过"
                             );
@@ -593,18 +632,18 @@ pub(super) async fn run_broadcast(
                                     &cap_note,
                                 );
                             }
-                            let mut t = task_lock.lock().unwrap();
+                            let mut t = lock_or_recover(&task_lock);
                             mgr.recount_task_from_items(&mut t);
                             mgr.save_task_snapshot(&mut t);
                             break;
                         }
                     }
 
-                    if excluded_targets
-                        .lock()
-                        .unwrap()
-                        .contains(&(aid.clone(), target.group_id, target.topic_id))
-                    {
+                    if lock_or_recover(&excluded_targets).contains(&(
+                        aid.clone(),
+                        target.group_id,
+                        target.topic_id,
+                    )) {
                         mgr.record_item(
                             &task_id,
                             &key,
@@ -614,6 +653,9 @@ pub(super) async fn run_broadcast(
                             "跳过",
                             "此前发送失败，已从本任务后续轮次移除",
                         );
+                        let mut t = lock_or_recover(&task_lock);
+                        mgr.recount_task_from_items(&mut t);
+                        mgr.save_task_snapshot(&mut t);
                         continue;
                     }
                     if !seen_this_round.insert((target.group_id, target.topic_id)) {
@@ -626,11 +668,14 @@ pub(super) async fn run_broadcast(
                             "跳过",
                             "重复的账号与群组/话题",
                         );
+                        let mut t = lock_or_recover(&task_lock);
+                        mgr.recount_task_from_items(&mut t);
+                        mgr.save_task_snapshot(&mut t);
                         continue;
                     }
                     if cfg_arc.dedup_group_across_accounts {
                         let assigned = {
-                            let dead_guard = dead_accounts.lock().unwrap();
+                            let dead_guard = lock_or_recover(&dead_accounts);
                             is_target_assigned_in_round(&cfg_arc.targets, *t_idx, round, &dead_guard)
                         };
                         if !assigned {
@@ -643,7 +688,7 @@ pub(super) async fn run_broadcast(
                                 "跳过",
                                 "跨号同群防撞车：本轮已由其他覆盖账号轮值发送",
                             );
-                            let mut t = task_lock.lock().unwrap();
+                            let mut t = lock_or_recover(&task_lock);
                             mgr.recount_task_from_items(&mut t);
                             mgr.save_task_snapshot(&mut t);
                             continue;
@@ -668,10 +713,11 @@ pub(super) async fn run_broadcast(
                         sess.dialogs.get(&target.group_id).cloned()
                     };
                     let Some((info, peer_ref)) = target_info else {
-                        excluded_targets
-                            .lock()
-                            .unwrap()
-                            .insert((aid.clone(), target.group_id, target.topic_id));
+                        lock_or_recover(&excluded_targets).insert((
+                            aid.clone(),
+                            target.group_id,
+                            target.topic_id,
+                        ));
                         mgr.record_item(
                             &task_id,
                             &key,
@@ -681,6 +727,9 @@ pub(super) async fn run_broadcast(
                             "失败",
                             "当前账号已加入的群组中未找到该目标",
                         );
+                        let mut t = lock_or_recover(&task_lock);
+                        mgr.recount_task_from_items(&mut t);
+                        mgr.save_task_snapshot(&mut t);
                         continue;
                     };
 
@@ -688,7 +737,7 @@ pub(super) async fn run_broadcast(
                         let wait_secs = pick_interval(cfg_arc.interval, cfg_arc.interval_max);
                         if wait_secs > 0 {
                             if !sleep_with_countdown(wait_secs, &cancel, |rem| {
-                                let mut t = task_lock.lock().unwrap();
+                                let mut t = lock_or_recover(&task_lock);
                                 t.countdown = if rem > 0 {
                                     format!("{rem} 秒")
                                 } else {
@@ -742,7 +791,7 @@ pub(super) async fn run_broadcast(
                             &cancel,
                             |wstate, rem| {
                                 if rem > 0 {
-                                    let mut t = task_lock.lock().unwrap();
+                                    let mut t = lock_or_recover(&task_lock);
                                     t.countdown = format!("{wstate} {rem} 秒");
                                     t.hold_until = Utc::now().timestamp() as f64 + rem as f64;
                                     let msg = format!("{wstate}，还需等待 {rem} 秒，到时自动继续");
@@ -778,7 +827,7 @@ pub(super) async fn run_broadcast(
                     };
 
                     {
-                        let mut t = task_lock.lock().unwrap();
+                        let mut t = lock_or_recover(&task_lock);
                         t.hold_until = 0.0;
                     }
 
@@ -796,10 +845,10 @@ pub(super) async fn run_broadcast(
                             // 覆盖式群发（发新删旧）：新消息发出成功后自动撤回本任务上一轮在该群/话题的旧消息
                             if cfg_arc.delete_previous {
                                 if let Some(new_mid) = msg_id {
-                                    let prev_mid = last_sent_msg_ids
-                                        .lock()
-                                        .unwrap()
-                                        .insert((aid.clone(), target.group_id, target.topic_id), new_mid);
+                                    let prev_mid = lock_or_recover(&last_sent_msg_ids).insert(
+                                        (aid.clone(), target.group_id, target.topic_id),
+                                        new_mid,
+                                    );
                                     if let Some(old_mid) = prev_mid.filter(|&old| old != new_mid) {
                                         if let Ok(Ok(_)) = tokio::time::timeout(
                                             Duration::from_secs(10),
@@ -832,7 +881,7 @@ pub(super) async fn run_broadcast(
                                         &mgr,
                                         &aid,
                                         target.group_id,
-                                        target.access_hash,
+                                        info.access_hash.or(target.access_hash),
                                         new_mid,
                                         &target.group_title,
                                         secs,
@@ -880,10 +929,11 @@ pub(super) async fn run_broadcast(
                         }
                         SendOutcome::DefinitiveFailure { note, auto_left } => {
                             sent_in_round = true;
-                            excluded_targets
-                                .lock()
-                                .unwrap()
-                                .insert((aid.clone(), target.group_id, target.topic_id));
+                            lock_or_recover(&excluded_targets).insert((
+                                aid.clone(),
+                                target.group_id,
+                                target.topic_id,
+                            ));
                             if auto_left {
                                 let mut sess = session_arc.lock().await;
                                 sess.dialogs.remove(&target.group_id);
@@ -943,9 +993,13 @@ pub(super) async fn run_broadcast(
                         }
                         SendOutcome::FatalStop(note) => {
                             mgr.record_account_runtime_issue_from_note(&aid, &note);
-                            if crate::tasks::classify_runtime_issue_from_note(&note)
-                                == Some(crate::tasks::AccountRuntimeIssue::AuthInvalid)
-                            {
+                            if matches!(
+                                crate::tasks::classify_runtime_issue_from_note(&note),
+                                Some(
+                                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                        | crate::tasks::AccountRuntimeIssue::Frozen
+                                )
+                            ) {
                                 mgr.invalidate_account_session(&aid).await;
                             }
                             mgr.record_item(
@@ -975,14 +1029,14 @@ pub(super) async fn run_broadcast(
                         }
                     }
 
-                    let mut t = task_lock.lock().unwrap();
+                    let mut t = lock_or_recover(&task_lock);
                     mgr.recount_task_from_items(&mut t);
                     let round_label = if cfg_arc.rounds == 0 {
                         format!("第 {round} 轮（无限）")
                     } else {
                         format!("第 {round} / {} 轮", cfg_arc.rounds)
                     };
-                    let dead_n = dead_accounts.lock().unwrap().len();
+                    let dead_n = lock_or_recover(&dead_accounts).len();
                     let iso_part = if dead_n > 0 {
                         format!(" · 已隔离 {dead_n} 号")
                     } else {
@@ -996,7 +1050,11 @@ pub(super) async fn run_broadcast(
                 }
 
                 // 本轮末尾复查因慢速模式延后的群：若冷却已结束则补发，仍处于长冷却则标记跳过不阻塞下轮
-                for (pos, _t_idx, target, seq, key, target_display) in deferred_slowmode {
+                for (d_idx, (pos, _t_idx, target, seq, key, target_display)) in
+                    deferred_slowmode.iter().enumerate()
+                {
+                    let pos = *pos;
+                    let seq = *seq;
                     if cancel.is_cancelled() {
                         return;
                     }
@@ -1012,19 +1070,19 @@ pub(super) async fn run_broadcast(
                                 .unwrap_or(0);
                         }
                         if sent_today_for_acc >= eff_broadcast_limit {
-                            round_capped_accounts.lock().unwrap().insert(aid.clone());
+                            lock_or_recover(&round_capped_accounts).insert(aid.clone());
                             mgr.record_item(
                                 &task_id,
-                                &key,
+                                key,
                                 seq,
                                 &target.account_label,
-                                &target_display,
+                                target_display,
                                 "跳过",
                                 &format!(
                                     "已达单号今日群发上限（{eff_broadcast_limit} 条），慢速延后目标跳过"
                                 ),
                             );
-                            let mut t = task_lock.lock().unwrap();
+                            let mut t = lock_or_recover(&task_lock);
                             mgr.recount_task_from_items(&mut t);
                             mgr.save_task_snapshot(&mut t);
                             continue;
@@ -1042,10 +1100,10 @@ pub(super) async fn run_broadcast(
                         );
                         mgr.record_item(
                             &task_id,
-                            &key,
+                            key,
                             seq,
                             &target.account_label,
-                            &target_display,
+                            target_display,
                             "跳过",
                             &skip_note,
                         );
@@ -1055,7 +1113,7 @@ pub(super) async fn run_broadcast(
                             "跳过",
                             &skip_note,
                         );
-                        let mut t = task_lock.lock().unwrap();
+                        let mut t = lock_or_recover(&task_lock);
                         mgr.recount_task_from_items(&mut t);
                         mgr.save_task_snapshot(&mut t);
                         continue;
@@ -1083,7 +1141,7 @@ pub(super) async fn run_broadcast(
                         let wait_secs = pick_interval(cfg_arc.interval, cfg_arc.interval_max);
                         if wait_secs > 0
                             && !sleep_with_countdown(wait_secs, &cancel, |rem_s| {
-                                let mut t = task_lock.lock().unwrap();
+                                let mut t = lock_or_recover(&task_lock);
                                 t.countdown = if rem_s > 0 {
                                     format!("{rem_s} 秒")
                                 } else {
@@ -1125,7 +1183,7 @@ pub(super) async fn run_broadcast(
                             &cancel,
                             |wstate, rem_s| {
                                 if rem_s > 0 {
-                                    let mut t = task_lock.lock().unwrap();
+                                    let mut t = lock_or_recover(&task_lock);
                                     t.countdown = format!("{wstate} {rem_s} 秒");
                                     mgr.emit_task_countdown(&t);
                                 }
@@ -1148,10 +1206,10 @@ pub(super) async fn run_broadcast(
                             );
                             if cfg_arc.delete_previous {
                                 if let Some(new_mid) = msg_id {
-                                    let prev_mid = last_sent_msg_ids
-                                        .lock()
-                                        .unwrap()
-                                        .insert((aid.clone(), target.group_id, target.topic_id), new_mid);
+                                    let prev_mid = lock_or_recover(&last_sent_msg_ids).insert(
+                                        (aid.clone(), target.group_id, target.topic_id),
+                                        new_mid,
+                                    );
                                     if let Some(old_mid) = prev_mid.filter(|&old| old != new_mid) {
                                         if let Ok(Ok(_)) = tokio::time::timeout(
                                             Duration::from_secs(10),
@@ -1184,7 +1242,7 @@ pub(super) async fn run_broadcast(
                                         &mgr,
                                         &aid,
                                         target.group_id,
-                                        target.access_hash,
+                                        info.access_hash.or(target.access_hash),
                                         new_mid,
                                         &target.group_title,
                                         secs,
@@ -1193,10 +1251,10 @@ pub(super) async fn run_broadcast(
                             }
                             mgr.record_item(
                                 &task_id,
-                                &key,
+                                key,
                                 seq,
                                 &target.account_label,
-                                &target_display,
+                                target_display,
                                 "成功",
                                 &format!("慢速冷却后补发成功 · {note}"),
                             );
@@ -1213,10 +1271,10 @@ pub(super) async fn run_broadcast(
                             );
                             mgr.record_item(
                                 &task_id,
-                                &key,
+                                key,
                                 seq,
                                 &target.account_label,
-                                &target_display,
+                                target_display,
                                 "跳过",
                                 &skip_note,
                             );
@@ -1229,10 +1287,11 @@ pub(super) async fn run_broadcast(
                         }
                         SendOutcome::Stopped => return,
                         SendOutcome::DefinitiveFailure { note, auto_left } => {
-                            excluded_targets
-                                .lock()
-                                .unwrap()
-                                .insert((aid.clone(), target.group_id, target.topic_id));
+                            lock_or_recover(&excluded_targets).insert((
+                                aid.clone(),
+                                target.group_id,
+                                target.topic_id,
+                            ));
                             if auto_left {
                                 let mut sess = session_arc.lock().await;
                                 sess.dialogs.remove(&target.group_id);
@@ -1254,10 +1313,10 @@ pub(super) async fn run_broadcast(
                             }
                             mgr.record_item(
                                 &task_id,
-                                &key,
+                                key,
                                 seq,
                                 &target.account_label,
-                                &target_display,
+                                target_display,
                                 "失败",
                                 &note,
                             );
@@ -1271,10 +1330,10 @@ pub(super) async fn run_broadcast(
                         SendOutcome::UncertainStop(note) => {
                             mgr.record_item(
                                 &task_id,
-                                &key,
+                                key,
                                 seq,
                                 &target.account_label,
-                                &target_display,
+                                target_display,
                                 "结果未知",
                                 &note,
                             );
@@ -1284,23 +1343,40 @@ pub(super) async fn run_broadcast(
                                 "结果未知",
                                 &note,
                             );
+                            for (_, _, rtgt, rseq, rkey, rdisp) in
+                                deferred_slowmode.iter().skip(d_idx + 1)
+                            {
+                                mgr.record_item(
+                                    &task_id,
+                                    rkey,
+                                    *rseq,
+                                    &rtgt.account_label,
+                                    rdisp,
+                                    "失败",
+                                    &format!("账号隔离停止：{note}"),
+                                );
+                            }
                             sessions.lock().await.remove(&aid);
                             fail_account(&note, "account_error", pending_items.len());
                             return;
                         }
                         SendOutcome::FatalStop(note) => {
                             mgr.record_account_runtime_issue_from_note(&aid, &note);
-                            if crate::tasks::classify_runtime_issue_from_note(&note)
-                                == Some(crate::tasks::AccountRuntimeIssue::AuthInvalid)
-                            {
+                            if matches!(
+                                crate::tasks::classify_runtime_issue_from_note(&note),
+                                Some(
+                                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                        | crate::tasks::AccountRuntimeIssue::Frozen
+                                )
+                            ) {
                                 mgr.invalidate_account_session(&aid).await;
                             }
                             mgr.record_item(
                                 &task_id,
-                                &key,
+                                key,
                                 seq,
                                 &target.account_label,
-                                &target_display,
+                                target_display,
                                 "失败",
                                 &note,
                             );
@@ -1310,6 +1386,19 @@ pub(super) async fn run_broadcast(
                                 "失败",
                                 &note,
                             );
+                            for (_, _, rtgt, rseq, rkey, rdisp) in
+                                deferred_slowmode.iter().skip(d_idx + 1)
+                            {
+                                mgr.record_item(
+                                    &task_id,
+                                    rkey,
+                                    *rseq,
+                                    &rtgt.account_label,
+                                    rdisp,
+                                    "失败",
+                                    &format!("账号隔离停止：{note}"),
+                                );
+                            }
                             let ev = if note.contains("反垃圾") || note.contains("限流") {
                                 "rate_limit"
                             } else {
@@ -1321,7 +1410,7 @@ pub(super) async fn run_broadcast(
                         }
                     }
 
-                    let mut t = task_lock.lock().unwrap();
+                    let mut t = lock_or_recover(&task_lock);
                     mgr.recount_task_from_items(&mut t);
                     mgr.save_task_snapshot(&mut t);
                 }
@@ -1333,7 +1422,7 @@ pub(super) async fn run_broadcast(
         }
 
         if cancel.is_cancelled() {
-            let mut t = task_lock.lock().unwrap().clone();
+            let mut t = lock_or_recover(&task_lock).clone();
             mgr.finish_worker(&mut t, "已停止", "群发任务已手动停止");
             *task = t;
             return;
@@ -1342,9 +1431,7 @@ pub(super) async fn run_broadcast(
         // 7×24 热备池自动接管：多轮/循环群发中若本轮有账号熔断隔离，自动拉起健康热备号接管其后续轮次目标
         let has_future_rounds = cfg.rounds == 0 || round < cfg.rounds;
         if has_future_rounds && !cfg.standby_tag.trim().is_empty() {
-            let dead_snapshot: Vec<(String, String)> = dead_accounts
-                .lock()
-                .unwrap()
+            let dead_snapshot: Vec<(String, String)> = lock_or_recover(&dead_accounts)
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
@@ -1382,7 +1469,7 @@ pub(super) async fn run_broadcast(
                         cfg_tgt.access_hash = None;
                     }
                 }
-                dead_accounts.lock().unwrap().remove(&dead_aid);
+                lock_or_recover(&dead_accounts).remove(&dead_aid);
                 sessions.lock().await.remove(&dead_aid);
                 rebound_any = true;
 
@@ -1390,7 +1477,7 @@ pub(super) async fn run_broadcast(
                     "原号 {dead_label} 熔断（{dead_reason}），热备池「#{}」已自动拉起 {standby_label} 接管其 {target_cnt} 个群组的后续轮次",
                     cfg.standby_tag.trim()
                 );
-                let tid = task_lock.lock().unwrap().id.clone();
+                let tid = lock_or_recover(&task_lock).id.clone();
                 let failover_seq = ((round as usize) * per_round + slot_pos + 1) as i64;
                 mgr.record_item(
                     &tid,
@@ -1415,36 +1502,28 @@ pub(super) async fn run_broadcast(
         }
 
         // Check if ALL accounts failed/isolated or ALL targets permanently excluded
-        let dead_cnt = dead_accounts.lock().unwrap().len();
+        let dead_cnt = lock_or_recover(&dead_accounts).len();
         if dead_cnt >= total_accounts {
-            let reason = dead_accounts
-                .lock()
-                .unwrap()
+            let reason = lock_or_recover(&dead_accounts)
                 .values()
                 .next()
                 .cloned()
                 .unwrap_or_else(|| "全部账号异常已停止".into());
-            let final_st = if reason.contains("反垃圾") || reason.contains("限流") {
-                "限流停止"
-            } else if reason.contains("登录") || reason.contains("封禁") || reason.contains("停用") {
-                "账号异常停止"
-            } else {
-                "连接异常停止"
-            };
-            let mut t = task_lock.lock().unwrap().clone();
+            let final_st = classify_broadcast_stop_status(&reason);
+            let mut t = lock_or_recover(&task_lock).clone();
             mgr.finish_worker(&mut t, final_st, &reason);
             *task = t;
             return;
         }
 
         let all_targets_excluded = {
-            let excluded = excluded_targets.lock().unwrap();
+            let excluded = lock_or_recover(&excluded_targets);
             cfg.targets
                 .iter()
                 .all(|t| excluded.contains(&(t.account_id.clone(), t.group_id, t.topic_id)))
         };
         if all_targets_excluded {
-            let mut t = task_lock.lock().unwrap().clone();
+            let mut t = lock_or_recover(&task_lock).clone();
             mgr.finish_worker(&mut t, "完成（有失败）", "所有目标均已发送失败并移除，任务结束");
             *task = t;
             return;
@@ -1453,7 +1532,7 @@ pub(super) async fn run_broadcast(
         // 若全部存活账号均已达今日群发上限：
         // - 无限循环群发（rounds == 0）：跨日休眠至次日 00:00 自动重置配额继续；
         // - 有限轮次群发：优雅停止并保留断点（次日可点击继续）
-        let capped_cnt = round_capped_accounts.lock().unwrap().len();
+        let capped_cnt = lock_or_recover(&round_capped_accounts).len();
         let live_cnt = total_accounts.saturating_sub(dead_cnt);
         if capped_cnt >= live_cnt && live_cnt > 0 {
             let cap_hint = super::format_daily_cap_hint(
@@ -1463,7 +1542,7 @@ pub(super) async fn run_broadcast(
             if cfg.rounds == 0 {
                 let cap_day = Local::now().format("%Y-%m-%d").to_string();
                 {
-                    let mut t = task_lock.lock().unwrap();
+                    let mut t = lock_or_recover(&task_lock);
                     t.summary = format!(
                         "今日群发配额已满（{cap_hint}）· 休眠等待次日 00:00 自动恢复 · 已成功 {}",
                         t.succeeded
@@ -1472,7 +1551,7 @@ pub(super) async fn run_broadcast(
                 }
                 loop {
                     if cancel.is_cancelled() {
-                        let mut t = task_lock.lock().unwrap().clone();
+                        let mut t = lock_or_recover(&task_lock).clone();
                         mgr.finish_worker(&mut t, "已停止", "群发任务已手动停止");
                         *task = t;
                         return;
@@ -1485,7 +1564,7 @@ pub(super) async fn run_broadcast(
                     let hrs = rem_secs / 3600;
                     let mins = (rem_secs % 3600 + 59) / 60;
                     {
-                        let mut t = task_lock.lock().unwrap();
+                        let mut t = lock_or_recover(&task_lock);
                         t.countdown = format!(
                             "今日群发上限已满 · 距次日 00:00 恢复约 {hrs} 小时 {mins} 分"
                         );
@@ -1494,7 +1573,7 @@ pub(super) async fn run_broadcast(
                     let step = Duration::from_secs(rem_secs.min(15));
                     tokio::select! {
                         _ = cancel.cancelled() => {
-                            let mut t = task_lock.lock().unwrap().clone();
+                            let mut t = lock_or_recover(&task_lock).clone();
                             mgr.finish_worker(&mut t, "已停止", "群发任务已手动停止");
                             *task = t;
                             return;
@@ -1505,7 +1584,7 @@ pub(super) async fn run_broadcast(
                 round += 1;
                 continue;
             } else {
-                let mut t = task_lock.lock().unwrap().clone();
+                let mut t = lock_or_recover(&task_lock).clone();
                 mgr.recount_task_from_items(&mut t);
                 mgr.finish_worker(
                     &mut t,
@@ -1526,7 +1605,7 @@ pub(super) async fn run_broadcast(
 
         if cfg.round_interval > 0 {
             if !sleep_with_countdown(cfg.round_interval, cancel, |rem| {
-                let mut t = task_lock.lock().unwrap();
+                let mut t = lock_or_recover(&task_lock);
                 t.countdown = if rem > 0 {
                     format!("下一轮 {rem} 秒")
                 } else {
@@ -1536,7 +1615,7 @@ pub(super) async fn run_broadcast(
             })
             .await
             {
-                let mut t = task_lock.lock().unwrap().clone();
+                let mut t = lock_or_recover(&task_lock).clone();
                 mgr.finish_worker(&mut t, "已停止", "群发任务已手动停止");
                 *task = t;
                 return;
@@ -1545,9 +1624,9 @@ pub(super) async fn run_broadcast(
         round += 1;
     }
 
-    let mut t = task_lock.lock().unwrap().clone();
+    let mut t = lock_or_recover(&task_lock).clone();
     mgr.recount_task_from_items(&mut t);
-    let dead_cnt = dead_accounts.lock().unwrap().len();
+    let dead_cnt = lock_or_recover(&dead_accounts).len();
     let status = if t.failed > 0 || dead_cnt > 0 {
         "完成（有失败）"
     } else {

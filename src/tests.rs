@@ -13349,3 +13349,126 @@ fn test_round71_auto_reply_crm_tag_normalization_and_group_loss_classifier() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round72_recount_excludes_failover_and_broadcast_stop_status() {
+    use std::sync::Arc;
+
+    use crate::models::{TaskKind, TaskRecord};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::classify_broadcast_stop_status;
+
+    // 1. classify_broadcast_stop_status 准确识别冻结/失效/PEER_FLOOD/连接异常
+    assert_eq!(
+        classify_broadcast_stop_status("账号已被 Telegram 官方冻结 (FROZEN_METHOD_INVALID)"),
+        "账号异常停止"
+    );
+    assert_eq!(
+        classify_broadcast_stop_status("AUTH_KEY_UNREGISTERED"),
+        "账号异常停止"
+    );
+    assert_eq!(
+        classify_broadcast_stop_status("PEER_FLOOD"),
+        "限流停止"
+    );
+    assert_eq!(
+        classify_broadcast_stop_status("触发反垃圾限制"),
+        "限流停止"
+    );
+    assert_eq!(
+        classify_broadcast_stop_status("TCP connection reset"),
+        "连接异常停止"
+    );
+
+    // 2. recount_task_from_items 排除 :failover: / :reader-failover: 审计项，防止进度条超 100%，
+    //    并在 AutoReply / ChannelRelay 中保留内存级过滤跳过计数
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r72_{}", uuid::Uuid::new_v4()));
+    let uploads = tmp.join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("logs.jsonl"),
+        )
+        .unwrap(),
+    );
+    let (sse_tx, _sse_rx) = tokio::sync::broadcast::channel(16);
+    let mgr = TaskManager::new(
+        Arc::clone(&storage),
+        uploads,
+        Arc::new(crate::HistoryClientPool::new()),
+        sse_tx,
+    );
+
+    let now = "2026-12-21 14:20:00".to_string();
+    let mut bc_task = TaskRecord {
+        id: "t_r72_bc".into(),
+        name: "R72 群发".into(),
+        kind: TaskKind::Broadcast,
+        status: "运行中".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 2,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::json!({}),
+        stats: serde_json::json!({}),
+    };
+    storage.create_task(&bc_task).unwrap();
+    mgr.record_item(&bc_task.id, "r1:t0", 1, "号A", "群1", "成功", "已发送");
+    mgr.record_item(&bc_task.id, "r1:t1", 2, "号B", "群2", "失败", "账号隔离");
+    mgr.record_item(
+        &bc_task.id,
+        "bc:failover:r1:acc_standby",
+        3,
+        "热备号",
+        "热备自动接管",
+        "成功",
+        "热备接管",
+    );
+    mgr.recount_task_from_items(&mut bc_task);
+    assert_eq!(bc_task.processed, 2);
+    assert_eq!(bc_task.succeeded, 1);
+    assert_eq!(bc_task.failed, 1);
+
+    let mut relay_task = TaskRecord {
+        id: "t_r72_relay".into(),
+        name: "R72 搬运".into(),
+        kind: TaskKind::ChannelRelay,
+        status: "运行中".into(),
+        created_at: now.clone(),
+        updated_at: now,
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 1,
+        processed: 1,
+        succeeded: 1,
+        failed: 0,
+        skipped: 7,
+        config: serde_json::json!({}),
+        stats: serde_json::json!({}),
+    };
+    storage.create_task(&relay_task).unwrap();
+    mgr.record_item(&relay_task.id, "relay:1:10:2", 1, "号A", "源→目标", "成功", "已搬运");
+    mgr.record_item(
+        &relay_task.id,
+        "relay:reader-failover:acc_s:2",
+        2,
+        "热备读取号",
+        "读取号热备接管",
+        "成功",
+        "接管监听",
+    );
+    mgr.recount_task_from_items(&mut relay_task);
+    assert_eq!(relay_task.succeeded, 1);
+    assert_eq!(relay_task.skipped, 7);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
