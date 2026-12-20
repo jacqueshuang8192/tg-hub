@@ -147,11 +147,14 @@ pub async fn delete_accounts(
     if req.remove_files && !files_to_remove.is_empty() {
         let sessions_dir = state.config.sessions_dir();
         let masters_dir = state.config.manual_masters_dir();
-        let allowed = [sessions_dir.as_path(), masters_dir.as_path()];
-        for (sess, json_p) in files_to_remove {
-            remove_session_file_safely(&allowed, &sess);
-            remove_session_file_safely(&allowed, &json_p);
-        }
+        let _ = tokio::task::spawn_blocking(move || {
+            let allowed = [sessions_dir.as_path(), masters_dir.as_path()];
+            for (sess, json_p) in files_to_remove {
+                remove_session_file_safely(&allowed, &sess);
+                remove_session_file_safely(&allowed, &json_p);
+            }
+        })
+        .await;
     }
     state.tasks.append_audit_log(
         "-",

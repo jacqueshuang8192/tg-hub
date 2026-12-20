@@ -249,7 +249,8 @@ pub async fn start_join_task(
     let task = state.tasks.start_task(
         name.clone(),
         TaskKind::JoinGroups,
-        serde_json::to_value(cfg).unwrap(),
+        serde_json::to_value(cfg)
+            .map_err(|e| AppError::internal(format!("序列化任务配置失败: {e}")))?,
         total,
     )?;
     state.tasks.append_audit_log(
@@ -316,7 +317,8 @@ pub async fn start_leave_task(
     let task = state.tasks.start_task(
         name.clone(),
         TaskKind::LeaveGroups,
-        serde_json::to_value(cfg).unwrap(),
+        serde_json::to_value(cfg)
+            .map_err(|e| AppError::internal(format!("序列化任务配置失败: {e}")))?,
         total,
     )?;
     state.tasks.append_audit_log(

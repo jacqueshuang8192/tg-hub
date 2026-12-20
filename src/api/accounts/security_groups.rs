@@ -75,7 +75,8 @@ pub async fn start_login_check(
     let task = state.tasks.start_task(
         name.clone(),
         TaskKind::LoginCheck,
-        serde_json::to_value(cfg).unwrap(),
+        serde_json::to_value(cfg)
+            .map_err(|e| AppError::internal(format!("序列化任务配置失败: {e}")))?,
         total,
     )?;
     state.tasks.append_audit_log(
@@ -116,7 +117,8 @@ pub async fn start_restriction_check(
     let task = state.tasks.start_task(
         name.clone(),
         TaskKind::RestrictionCheck,
-        serde_json::to_value(cfg).unwrap(),
+        serde_json::to_value(cfg)
+            .map_err(|e| AppError::internal(format!("序列化任务配置失败: {e}")))?,
         total,
     )?;
     state.tasks.append_audit_log(
@@ -236,7 +238,8 @@ pub async fn start_mute_archive(
     let task = state.tasks.start_task(
         name.clone(),
         TaskKind::MuteArchive,
-        serde_json::to_value(cfg).unwrap(),
+        serde_json::to_value(cfg)
+            .map_err(|e| AppError::internal(format!("序列化任务配置失败: {e}")))?,
         0,
     )?;
     state.tasks.append_audit_log(
@@ -644,7 +647,8 @@ pub async fn start_warmup_task(
     let task = state.tasks.start_task(
         name.clone(),
         TaskKind::Warmup,
-        serde_json::to_value(cfg).unwrap(),
+        serde_json::to_value(cfg)
+            .map_err(|e| AppError::internal(format!("序列化任务配置失败: {e}")))?,
         total,
     )?;
     state.tasks.append_audit_log(
@@ -766,7 +770,8 @@ pub async fn start_batch_security_harden(
     let task = state.tasks.start_task(
         name.clone(),
         TaskKind::SecurityHarden,
-        serde_json::to_value(cfg).unwrap(),
+        serde_json::to_value(cfg)
+            .map_err(|e| AppError::internal(format!("序列化任务配置失败: {e}")))?,
         total,
     )?;
     state.tasks.append_audit_log(

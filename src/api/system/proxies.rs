@@ -98,10 +98,18 @@ pub fn assign_least_loaded_proxies_sync(
     assigned
 }
 
-/// 列出持久化代理资产库（附带每个节点当前绑定的账号数，且屏蔽明文密码防前端/日志泄露）。
-pub async fn list_proxies(State(state): State<AppState>) -> AppResult<Json<serde_json::Value>> {
+/// 列出持久化代理资产库（附带每个节点当前绑定的受权账号数，且屏蔽明文密码防前端/日志泄露；标签隔离模式下仅统计受权分组账号密度）。
+pub async fn list_proxies(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> AppResult<Json<serde_json::Value>> {
     let proxies = state.storage.list_proxy_pool()?;
-    let accounts = state.storage.list_accounts()?;
+    let accounts: Vec<crate::models::AccountRecord> = state
+        .storage
+        .list_accounts()?
+        .into_iter()
+        .filter(|a| principal.allows_account(a))
+        .collect();
     let bound_counts = compute_proxy_bound_counts(&accounts);
 
     let mut ok_count = 0usize;

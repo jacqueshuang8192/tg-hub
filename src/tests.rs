@@ -16536,3 +16536,193 @@ fn test_round93_discussion_target_matching_and_no_zero_access_hash() {
     };
     assert!(resolve_discussion_target(&dm_no_hash).is_none());
 }
+
+#[tokio::test]
+async fn test_round95_backup_symlink_and_mode_import_stem_and_scoped_dedup_remove() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::extract::{Extension, Path, State};
+
+    use crate::api::AppState;
+    use crate::api::accounts::import_export::sanitize_import_stem;
+    use crate::api::direct::dedup_remove;
+    use crate::api::system::logs_backup::{
+        create_and_prune_local_backup, ensure_regular_backup_file,
+    };
+    use crate::api::system::proxies::list_proxies;
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, ConnectionMode, ProxyPoolEntry, ProxyType,
+    };
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. 导入文件名主干长度限制与兜底（防止 ENAMETOOLONG 与空主干）
+    let long_stem = "a".repeat(300);
+    let safe_long = sanitize_import_stem(&long_stem);
+    assert_eq!(safe_long.len(), 64);
+    assert_eq!(sanitize_import_stem("   ///???   "), "account");
+    assert_eq!(sanitize_import_stem("+8613800138000"), "+8613800138000");
+
+    // 2. 本地备份快照 0600 权限与软链防护
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r95_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("tg_panel.sqlite3"),
+            tmp.join("detection_sent.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18095,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "round95_test_secret_1234567890123456".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let created = create_and_prune_local_backup(&st, &cfg, "r95-test", 5).unwrap();
+    let backup_path = cfg.backups_dir().join(&created.filename);
+    assert!(ensure_regular_backup_file(&backup_path).await.is_ok());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "local backup ZIP must be mode 0600");
+
+        let outside = tmp.join("secret_outside.txt");
+        std::fs::write(&outside, b"top-secret").unwrap();
+        let link_path = cfg.backups_dir().join("evil-link.zip");
+        std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+        assert!(
+            ensure_regular_backup_file(&link_path).await.is_err(),
+            "symlink inside backups dir must be rejected"
+        );
+    }
+
+    // 3. 代理池列表按标签隔离统计绑号密度 + 防重账本单条删除禁止标签隔离越权
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg.clone(),
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+
+    let now = now_str();
+    st.upsert_proxy_pool_entries(&[ProxyPoolEntry {
+        id: "px1".into(),
+        name: "shared".into(),
+        proxy_type: ProxyType::Socks5,
+        addr: "198.51.100.10".into(),
+        port: 1080,
+        username: String::new(),
+        password: String::new(),
+        status: "ok".into(),
+        latency_ms: 42,
+        last_checked_at: now.clone(),
+        last_error: String::new(),
+        note: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    }])
+    .unwrap();
+    let shared_conn = AccountConnection {
+        mode: ConnectionMode::Proxy,
+        proxy_type: ProxyType::Socks5,
+        addr: "198.51.100.10".into(),
+        port: 1080,
+        username: String::new(),
+        password: String::new(),
+        password_required: false,
+    };
+    for (id, tag) in [("acc_a", "team_a"), ("acc_b", "team_b")] {
+        st.upsert_account(&AccountRecord {
+            id: id.into(),
+            session_path: tmp.join(format!("{id}.session")).to_string_lossy().into(),
+            json_path: tmp.join(format!("{id}.json")).to_string_lossy().into(),
+            phone: format!("+100000{id}"),
+            fingerprint: format!("fp_{id}"),
+            name: id.into(),
+            username: String::new(),
+            status: "可用".into(),
+            about: None,
+            restriction_status: String::new(),
+            restriction_checked_at: String::new(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            connection: shared_conn.clone(),
+            remark: String::new(),
+            tags: vec![tag.into()],
+            is_master: false,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    }
+
+    let scoped = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        allowed_tags: vec!["team_a".into()],
+        api_key_id: None,
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        allowed_tags: vec![],
+        api_key_id: None,
+    };
+
+    let scoped_px = list_proxies(State(state.clone()), Extension(scoped.clone()))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(scoped_px["proxies"][0]["bound_accounts"], 1);
+    let admin_px = list_proxies(State(state.clone()), Extension(admin.clone()))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(admin_px["proxies"][0]["bound_accounts"], 2);
+
+    st.dedup_add_blacklist(&[99001]).unwrap();
+    let scoped_rm = dedup_remove(State(state.clone()), Extension(scoped), Path(99001)).await;
+    assert!(scoped_rm.is_err(), "scoped operator must not delete global dedup records");
+    let admin_rm = dedup_remove(State(state), Extension(admin), Path(99001))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(admin_rm["removed"], true);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

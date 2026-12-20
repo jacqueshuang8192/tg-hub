@@ -430,9 +430,7 @@ pub async fn create_relay_task(
     if req.targets.is_empty() {
         return Err(AppError::bad_request("请至少选择一个搬运发布的目标频道 / 群组"));
     }
-    let primary_reader = req.sources[0].account_id.trim().to_string();
-    let mut seen_src = HashSet::new();
-    let sources: Vec<BroadcastTarget> = req
+    let normalized_sources: Vec<BroadcastTarget> = req
         .sources
         .into_iter()
         .map(|mut s| {
@@ -442,6 +440,14 @@ pub async fn create_relay_task(
             }
             s
         })
+        .filter(|s| !s.account_id.is_empty())
+        .collect();
+    let Some(primary_reader) = normalized_sources.first().map(|s| s.account_id.clone()) else {
+        return Err(AppError::bad_request("请至少选择一个监听源频道 / 群组"));
+    };
+    let mut seen_src = HashSet::new();
+    let sources: Vec<BroadcastTarget> = normalized_sources
+        .into_iter()
         .filter(|s| {
             s.account_id == primary_reader && seen_src.insert((s.account_id.clone(), s.group_id))
         })

@@ -90,6 +90,27 @@ fn parse_import_tags_field(raw: &str) -> Vec<String> {
     sanitize_import_tags(&parts)
 }
 
+/// 将导入协议号的主干名规范化为安全文件名片段（仅保留 `[A-Za-z0-9_+-]` 并限制最长 64 字符，防止超长文件名触发 `ENAMETOOLONG`）。
+pub(crate) fn sanitize_import_stem(stem: &str) -> String {
+    let cleaned: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        "account".to_string()
+    } else {
+        cleaned
+    }
+}
+
 /// 账号导入汇总结果（新增数、跳过数、错误明细及新增账号列表）。
 #[derive(Debug, Serialize)]
 pub struct ImportSummary {
@@ -313,16 +334,7 @@ pub async fn import_accounts(
                 continue;
             };
 
-            let safe_stem: String = stem
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+') {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
+            let safe_stem = sanitize_import_stem(&stem);
             let uid_short = &uuid::Uuid::new_v4().to_string()[..8];
             let tmp_sess = sessions_dir.join(format!("tmp_{uid_short}_{safe_stem}.session"));
             let tmp_json = sessions_dir.join(format!("tmp_{uid_short}_{safe_stem}.json"));

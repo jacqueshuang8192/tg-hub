@@ -474,11 +474,16 @@ pub fn create_and_prune_local_backup(
             }
         }
     }
-    // 原子落盘：先写同目录隐藏临时文件再 rename，避免并发下载或中途宕机暴露半截损坏 ZIP
+    // 原子落盘：先写同目录隐藏临时文件并收紧权限至 0600 再 rename，避免并发下载、中途宕机或同机其他用户读取备份内凭据
     let tmp_path = dir.join(format!(".{filename}.{}.tmp", uuid::Uuid::new_v4().simple()));
     if let Err(e) = std::fs::write(&tmp_path, &bytes) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
     }
     if let Err(e) = std::fs::rename(&tmp_path, &dest) {
         let _ = std::fs::remove_file(&tmp_path);
@@ -486,13 +491,14 @@ pub fn create_and_prune_local_backup(
     }
     let size_bytes = bytes.len() as u64;
 
-    // 滚动裁剪：仅保留最新的 keep_latest 份 .zip 快照
+    // 滚动裁剪：仅保留最新的 keep_latest 份常规 .zip 快照（不跟随符号链接）
     let keep = keep_latest.clamp(1, 30);
     let mut entries: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for ent in rd.flatten() {
+            let is_reg = ent.file_type().map(|ft| ft.is_file()).unwrap_or(false);
             let p = ent.path();
-            if p.is_file()
+            if is_reg
                 && p.extension()
                     .and_then(|s| s.to_str())
                     .map(|e| e.eq_ignore_ascii_case("zip"))
@@ -521,7 +527,18 @@ pub fn create_and_prune_local_backup(
     })
 }
 
-/// 列出服务器 `DATA_DIR/backups/` 下全部已保存的本地整库快照（按修改时间倒序）。
+/// 异步校验本地备份目标路径为常规文件（使用 `symlink_metadata` 拒绝符号链接，防止目录内恶意软链越界读取或删除）。
+pub(crate) async fn ensure_regular_backup_file(path: &std::path::Path) -> AppResult<()> {
+    let meta = tokio::fs::symlink_metadata(path)
+        .await
+        .map_err(|_| AppError::not_found("指定的本地备份快照不存在"))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(AppError::not_found("指定的本地备份快照不存在"));
+    }
+    Ok(())
+}
+
+/// 列出服务器 `DATA_DIR/backups/` 下全部已保存的本地整库快照（按修改时间倒序，跳过符号链接）。
 pub async fn list_local_backups(
     State(state): State<AppState>,
 ) -> AppResult<Json<Vec<LocalBackupInfo>>> {
@@ -532,10 +549,10 @@ pub async fn list_local_backups(
         }
         let mut rows: Vec<(std::time::SystemTime, LocalBackupInfo)> = Vec::new();
         for ent in std::fs::read_dir(&dir)?.flatten() {
-            let p = ent.path();
-            if !p.is_file() {
+            if !ent.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
                 continue;
             }
+            let p = ent.path();
             let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
@@ -609,9 +626,7 @@ pub async fn download_local_backup(
 ) -> AppResult<impl IntoResponse> {
     let safe_name = validate_backup_filename(&name)?;
     let full = state.config.backups_dir().join(&safe_name);
-    if !full.is_file() {
-        return Err(AppError::not_found("指定的本地备份快照不存在"));
-    }
+    ensure_regular_backup_file(&full).await?;
     let bytes = tokio::fs::read(&full).await?;
     state.tasks.append_audit_log(
         "-",
@@ -640,9 +655,7 @@ pub async fn delete_local_backup(
 ) -> AppResult<Json<serde_json::Value>> {
     let safe_name = validate_backup_filename(&name)?;
     let full = state.config.backups_dir().join(&safe_name);
-    if !full.is_file() {
-        return Err(AppError::not_found("指定的本地备份快照不存在"));
-    }
+    ensure_regular_backup_file(&full).await?;
     tokio::fs::remove_file(&full).await?;
     state.tasks.append_audit_log(
         "-",
@@ -662,9 +675,7 @@ pub async fn restore_local_backup(
 ) -> AppResult<Json<serde_json::Value>> {
     let safe_name = validate_backup_filename(&name)?;
     let full = state.config.backups_dir().join(&safe_name);
-    if !full.is_file() {
-        return Err(AppError::not_found("指定的本地备份快照不存在"));
-    }
+    ensure_regular_backup_file(&full).await?;
     let bytes = tokio::fs::read(&full).await?;
     let storage = state.storage.clone();
     let uploads_dir = state.config.uploads_dir();

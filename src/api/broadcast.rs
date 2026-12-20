@@ -343,7 +343,8 @@ pub async fn create_task(
     let task = state.tasks.start_task(
         name.clone(),
         TaskKind::Broadcast,
-        serde_json::to_value(cfg).unwrap(),
+        serde_json::to_value(cfg)
+            .map_err(|e| AppError::internal(format!("序列化任务配置失败: {e}")))?,
         total,
     )?;
     state.tasks.append_audit_log(
@@ -413,9 +414,9 @@ pub async fn test_send_to_saved_messages(
         }
         Err(_) => return Err(AppError::bad_request("读取账号自身会话超时")),
     };
-    let me_peer = me
-        .to_ref()
+    let me_peer = tokio::time::timeout(std::time::Duration::from_secs(10), me.to_ref())
         .await
+        .map_err(|_| AppError::bad_request("定位收藏夹 (Saved Messages) 超时"))?
         .ok()
         .flatten()
         .ok_or_else(|| AppError::bad_request("无法定位该账号的收藏夹 (Saved Messages)"))?;

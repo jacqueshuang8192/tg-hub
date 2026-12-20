@@ -145,7 +145,8 @@ pub async fn check_usernames(
     let task = state.tasks.start_task(
         name.clone(),
         TaskKind::UsernameCheck,
-        serde_json::to_value(cfg).unwrap(),
+        serde_json::to_value(cfg)
+            .map_err(|e| AppError::internal(format!("序列化任务配置失败: {e}")))?,
         count,
     )?;
     state.tasks.append_audit_log(
@@ -246,7 +247,8 @@ pub async fn apply_profile(
     let task = state.tasks.start_task(
         name.clone(),
         TaskKind::ProfileEdit,
-        serde_json::to_value(cfg).unwrap(),
+        serde_json::to_value(cfg)
+            .map_err(|e| AppError::internal(format!("序列化任务配置失败: {e}")))?,
         count,
     )?;
     state.tasks.append_audit_log(

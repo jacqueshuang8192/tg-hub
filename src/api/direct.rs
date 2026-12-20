@@ -399,7 +399,8 @@ pub async fn create_task(
     let task = state.tasks.start_task(
         name.to_string(),
         kind,
-        serde_json::to_value(cfg).unwrap(),
+        serde_json::to_value(cfg)
+            .map_err(|e| AppError::internal(format!("序列化任务配置失败: {e}")))?,
         total_est,
     )?;
     state.tasks.append_audit_log(
@@ -2199,7 +2200,8 @@ pub async fn start_auto_reply_task(
     let task = state.tasks.start_task(
         name.clone(),
         TaskKind::AutoReply,
-        serde_json::to_value(cfg).unwrap(),
+        serde_json::to_value(cfg)
+            .map_err(|e| AppError::internal(format!("序列化任务配置失败: {e}")))?,
         0,
     )?;
     state.tasks.append_audit_log(
@@ -2251,10 +2253,16 @@ pub async fn dedup_list(
     State(state): State<AppState>,
     Query(q): Query<DedupListQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let entries = state
-        .storage
-        .dedup_list(q.q.as_deref(), q.limit.unwrap_or(200))?;
-    let (sent, pending) = state.storage.dedup_stats()?;
+    let storage = state.storage.clone();
+    let query_text = q.q;
+    let limit = q.limit.unwrap_or(200).clamp(1, 2000);
+    let (entries, sent, pending) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+        let entries = storage.dedup_list(query_text.as_deref(), limit)?;
+        let (sent, pending) = storage.dedup_stats()?;
+        Ok((entries, sent, pending))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("查询防重账本线程异常: {e}")))??;
     Ok(Json(json!({
         "entries": entries,
         "sent": sent,
@@ -2502,6 +2510,11 @@ pub async fn dedup_remove(
     Extension(principal): Extension<AuthPrincipal>,
     Path(user_id): Path<i64>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "账号标签隔离模式下的子账号不可删除全局私信防重与黑名单记录",
+        ));
+    }
     let ok = state.storage.dedup_remove(user_id)?;
     if ok {
         state.tasks.append_audit_log(
