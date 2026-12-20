@@ -7977,3 +7977,221 @@ async fn test_round37_reactions_pin_and_rbac_routes() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round38_scoped_import_export_and_phone_login_rbac() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::accounts::import_export::{
+        ExportAccountsReq, enforce_scoped_import_tags, export_accounts, export_string_sessions,
+    };
+    use crate::api::accounts::phone_login::persist_logged_in_account;
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, SseEvent};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let op_eu = AuthPrincipal {
+        username: "op_eu".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["欧洲".into(), "欧洲新号".into()],
+    };
+
+    // 1. enforce_scoped_import_tags 行为校验
+    assert_eq!(enforce_scoped_import_tags(&admin, vec![]).unwrap(), Vec::<String>::new());
+    // 标签隔离运营员未填初始标签时自动归入首个授权标签
+    assert_eq!(
+        enforce_scoped_import_tags(&op_eu, vec![]).unwrap(),
+        vec!["欧洲".to_string()]
+    );
+    // 含授权标签时允许携带辅助标签
+    assert_eq!(
+        enforce_scoped_import_tags(&op_eu, vec!["欧洲".into(), "批次A".into()]).unwrap(),
+        vec!["欧洲".to_string(), "批次A".to_string()]
+    );
+    // 仅含未授权标签时拒绝导入
+    assert!(enforce_scoped_import_tags(&op_eu, vec!["北美".into()]).is_err());
+
+    // 2. persist_logged_in_account 跨组覆盖防护 + 新登录号自动打首个授权标签
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r38_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_jwt_secret_key".into(),
+        cookie_secure: false,
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let now = now_str();
+    let us_sess = tmp.join("us_orig.session");
+    let us_json = tmp.join("us_orig.json");
+    std::fs::write(&us_sess, b"orig").unwrap();
+    std::fs::write(&us_json, b"{}").unwrap();
+    st.upsert_account(&AccountRecord {
+        id: "acc_us_orig".into(),
+        phone: "+15551234567".into(),
+        session_path: us_sess.to_string_lossy().to_string(),
+        json_path: us_json.to_string_lossy().to_string(),
+        fingerprint: "fp_us".into(),
+        name: "US Original".into(),
+        username: "us_orig".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_note: String::new(),
+        restriction_checked_at: now.clone(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: "北美原备注".into(),
+        is_master: false,
+        tags: vec!["北美".into()],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    // 2a. 欧洲运营员尝试用同手机号覆盖北美分组账号：必须拒绝且自动清理临时会话文件
+    let hijack_sess = tmp.join("hijack.session");
+    let hijack_json = tmp.join("hijack.json");
+    std::fs::write(&hijack_sess, b"tmp").unwrap();
+    std::fs::write(&hijack_json, b"{}").unwrap();
+    let hijack_acc = AccountRecord {
+        id: "acc_hijack".into(),
+        phone: "+15551234567".into(),
+        session_path: hijack_sess.to_string_lossy().to_string(),
+        json_path: hijack_json.to_string_lossy().to_string(),
+        fingerprint: "fp_new".into(),
+        name: "Hijack".into(),
+        username: String::new(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_note: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: "覆盖".into(),
+        is_master: true,
+        tags: vec![],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    assert!(
+        persist_logged_in_account(&state, &op_eu, hijack_acc, "覆盖", "扫码登录")
+            .await
+            .is_err()
+    );
+    assert!(!hijack_sess.exists());
+    assert!(!hijack_json.exists());
+    assert_eq!(st.get_account("acc_us_orig").unwrap().unwrap().remark, "北美原备注");
+
+    // 2b. 欧洲运营员登录全新手机号：自动附带首个授权标签「欧洲」，确保立即可见
+    let fresh_acc = AccountRecord {
+        id: "acc_eu_new".into(),
+        phone: "+4915111112222".into(),
+        session_path: tmp.join("eu_new.session").to_string_lossy().to_string(),
+        json_path: tmp.join("eu_new.json").to_string_lossy().to_string(),
+        fingerprint: "fp_eu_new".into(),
+        name: "EU Fresh".into(),
+        username: "eu_fresh".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_note: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        is_master: true,
+        tags: vec![],
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    let saved_eu = persist_logged_in_account(&state, &op_eu, fresh_acc, "", "手机号登录")
+        .await
+        .unwrap();
+    assert_eq!(saved_eu.tags, vec!["欧洲".to_string()]);
+    assert!(op_eu.allows_account(&saved_eu));
+
+    // 3. 纵深防御：即使绕过路由层直接调用导出 Handler，标签隔离主体仍被禁止导出跨组账号
+    assert!(
+        export_accounts(
+            State(state.clone()),
+            Extension(op_eu.clone()),
+            Json(ExportAccountsReq {
+                ids: vec!["acc_us_orig".into()],
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        export_string_sessions(
+            State(state),
+            Extension(op_eu),
+            Json(ExportAccountsReq {
+                ids: vec!["acc_us_orig".into()],
+            }),
+        )
+        .await
+        .is_err()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

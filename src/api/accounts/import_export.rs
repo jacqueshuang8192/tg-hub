@@ -22,7 +22,32 @@ use crate::telegram::session::{
     read_telethon_session, save_raw_telethon_files, session_fingerprint,
 };
 
-use super::{TDESKTOP_FALLBACK_API_HASH, TDESKTOP_FALLBACK_API_ID};
+use super::{
+    TDESKTOP_FALLBACK_API_HASH, TDESKTOP_FALLBACK_API_ID, ensure_scoped_tags_retained,
+};
+
+/// 账号标签隔离导入保护：
+/// - 未启用标签隔离的主体原样保留初始标签；
+/// - 标签隔离主体未填初始标签时，自动归入其首个授权标签，避免刚导入的账号立即从视野消失；
+/// - 标签隔离主体显式填写标签时，须至少包含一个授权标签，禁止向未授权分组注入孤立账号。
+pub(crate) fn enforce_scoped_import_tags(
+    principal: &AuthPrincipal,
+    raw_tags: Vec<String>,
+) -> AppResult<Vec<String>> {
+    if !principal.is_account_scoped() {
+        return Ok(raw_tags);
+    }
+    if raw_tags.is_empty() {
+        return Ok(principal
+            .allowed_tags
+            .first()
+            .cloned()
+            .into_iter()
+            .collect());
+    }
+    ensure_scoped_tags_retained(principal, &raw_tags)?;
+    Ok(raw_tags)
+}
 
 /// 清洗并保序去重导入时附带的初始账号标签（最多 10 个，单个最长 24 字符）。
 fn sanitize_import_tags(raw: &[String]) -> Vec<String> {
@@ -152,6 +177,7 @@ pub async fn import_accounts(
             password: connection.password.clone(),
         })?;
     }
+    let import_tags = enforce_scoped_import_tags(&principal, import_tags)?;
 
     let sessions_dir = state.config.sessions_dir();
     let storage = state.storage.clone();
@@ -583,7 +609,7 @@ pub async fn import_string_sessions(
     let req_api_id = req.api_id.unwrap_or(0);
     let req_api_hash = req.api_hash.unwrap_or_default().trim().to_string();
     let remark_clean: String = req.remark.trim().chars().take(100).collect();
-    let import_tags = sanitize_import_tags(&req.tags);
+    let import_tags = enforce_scoped_import_tags(&principal, sanitize_import_tags(&req.tags))?;
     let auto_assign_proxy = req.auto_assign_proxy;
     let sessions_dir = state.config.sessions_dir();
     let storage = state.storage.clone();
@@ -743,11 +769,19 @@ pub async fn export_accounts(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<ExportAccountsReq>,
 ) -> AppResult<impl IntoResponse> {
+    if !req.ids.is_empty() {
+        principal.ensure_account_ids_access(&state.storage, &req.ids)?;
+    }
     let storage = state.storage.clone();
     let ids = req.ids;
+    let principal_for_scope = principal.clone();
 
     let (bytes, exported_count) = tokio::task::spawn_blocking(move || -> AppResult<(Vec<u8>, usize)> {
-        let all = storage.list_accounts()?;
+        let all: Vec<AccountRecord> = storage
+            .list_accounts()?
+            .into_iter()
+            .filter(|a| principal_for_scope.allows_account(a))
+            .collect();
         let target_accounts: Vec<AccountRecord> = if ids.is_empty() {
             all
         } else {
@@ -849,10 +883,18 @@ pub async fn export_string_sessions(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<ExportAccountsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if !req.ids.is_empty() {
+        principal.ensure_account_ids_access(&state.storage, &req.ids)?;
+    }
     let storage = state.storage.clone();
     let ids = req.ids;
+    let principal_for_scope = principal.clone();
     let items = tokio::task::spawn_blocking(move || -> AppResult<Vec<serde_json::Value>> {
-        let all = storage.list_accounts()?;
+        let all: Vec<AccountRecord> = storage
+            .list_accounts()?
+            .into_iter()
+            .filter(|a| principal_for_scope.allows_account(a))
+            .collect();
         let targets: Vec<AccountRecord> = if ids.is_empty() {
             all
         } else {

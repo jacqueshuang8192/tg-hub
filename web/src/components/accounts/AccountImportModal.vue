@@ -4,10 +4,10 @@
  *
  * 内置初始标签赋值、独立代理配置与「导入后自动从代理资产池均衡分配健康节点」开关。
  */
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { Upload } from 'lucide-vue-next'
 import { api, type AccountConnection, type AccountRecord } from '../../api/client'
-import { toast } from '../../stores/app'
+import { store, toast } from '../../stores/app'
 import AppSelect from '../AppSelect.vue'
 
 const props = defineProps<{
@@ -34,7 +34,41 @@ const importConn = ref<AccountConnection>({
   password_required: false,
 })
 const importAutoAssignProxy = ref(false)
+const importAutoCheckLogin = ref(true)
 const importing = ref(false)
+
+/** 汇总所有已知账号标签（含受限子账号授权标签）供一键点选，避免手输拼写漂移。 */
+const quickImportTags = computed(() => {
+  const set = new Set<string>()
+  for (const t of store.allowedTags || []) {
+    if (t.trim()) set.add(t.trim())
+  }
+  for (const a of store.accounts) {
+    for (const t of a.tags || []) {
+      if (t.trim()) set.add(t.trim())
+    }
+  }
+  return Array.from(set).sort().slice(0, 12)
+})
+
+function parsedImportTagList(): string[] {
+  return importTagsText.value
+    .split(/[,，\n;]+/)
+    .map((s) => s.trim().replace(/^#/, ''))
+    .filter(Boolean)
+}
+
+function isQuickTagActive(tag: string): boolean {
+  return parsedImportTagList().some((t) => t.toLowerCase() === tag.toLowerCase())
+}
+
+function toggleQuickImportTag(tag: string) {
+  const list = parsedImportTagList()
+  const idx = list.findIndex((t) => t.toLowerCase() === tag.toLowerCase())
+  if (idx >= 0) list.splice(idx, 1)
+  else list.push(tag)
+  importTagsText.value = list.join(', ')
+}
 
 watch(
   () => props.open,
@@ -43,7 +77,8 @@ watch(
     importErrors.value = []
     importFiles.value = []
     importStringText.value = ''
-    importTagsText.value = ''
+    // 标签隔离运营员打开导入弹窗时自动预填首个授权标签，防止导入后账号脱离视野
+    importTagsText.value = store.allowedTags.length > 0 ? store.allowedTags[0] : ''
     importPasscode.value = ''
     importTab.value = 'files'
   },
@@ -114,6 +149,18 @@ async function doImport() {
         : ''
     const msg = `新增 ${res.added} 个账号，跳过重复 ${res.skipped} 个${proxyHint}${res.errors.length ? `，异常 ${res.errors.length} 个` : ''}`
     toast(msg, res.errors.length > 0 ? 'info' : 'success')
+    const addedIds = (res.accounts || []).map((a) => a.id).filter(Boolean)
+    if (importAutoCheckLogin.value && addedIds.length > 0) {
+      api
+        .checkLogin(addedIds, undefined, Math.min(3, addedIds.length))
+        .then((task) => {
+          toast(`已自动启动新导入 ${addedIds.length} 个账号的登录状态检测`, 'info')
+          if (res.errors.length === 0) {
+            store.detailTaskId = task.id
+          }
+        })
+        .catch(() => {})
+    }
     if (res.errors.length > 0) {
       importErrors.value = res.errors
     } else {
@@ -215,6 +262,22 @@ async function doImport() {
           <div>
             <label class="mb-1 block text-xs font-medium text-slate-600">初始分组标签（可选，逗号分隔）</label>
             <input v-model="importTagsText" class="input" placeholder="如：新号池, 欧美, 客服号" />
+            <div v-if="quickImportTags.length > 0" class="mt-1.5 flex flex-wrap gap-1">
+              <button
+                v-for="tg in quickImportTags"
+                :key="tg"
+                type="button"
+                class="rounded-[4px] border px-1.5 py-0.5 text-[10.5px] transition"
+                :class="
+                  isQuickTagActive(tg)
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
+                    : 'border-[var(--line-subtle)] bg-[var(--surface-alt)] text-[var(--muted)] hover:text-[var(--ink)]'
+                "
+                @click="toggleQuickImportTag(tg)"
+              >
+                #{{ tg }}
+              </button>
+            </div>
           </div>
           <div class="sm:col-span-2">
             <label class="mb-1 block text-xs font-medium text-slate-600">默认连接方式</label>
@@ -248,6 +311,12 @@ async function doImport() {
         >
           <input v-model="importAutoAssignProxy" type="checkbox" />
           <span>导入后自动从代理资产池均衡分配健康节点（优先最少绑号 + 低延迟，池空时自动跳过）</span>
+        </label>
+        <label
+          class="flex cursor-pointer items-center gap-2 rounded-[6px] bg-[var(--surface-alt)] px-3 py-2 text-xs text-[var(--ink-secondary)]"
+        >
+          <input v-model="importAutoCheckLogin" type="checkbox" />
+          <span>导入后自动检测新账号登录态（并发 3 · 同步真实手机号、昵称与用户名，即刻排查死号）</span>
         </label>
       </div>
 

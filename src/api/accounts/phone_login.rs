@@ -15,10 +15,16 @@ use crate::storage::now_str;
 use crate::telegram::proxy::{global_proxy_from_settings, resolve_account_proxy};
 use crate::telegram::session::read_account_metadata;
 
-/// 获取默认 API 凭据（优先读取已有主号/账号配置，回退至 Telegram Desktop 默认值）。
-pub async fn get_api_defaults(State(state): State<AppState>) -> AppResult<Json<serde_json::Value>> {
+/// 获取默认 API 凭据（仅从当前主体有权访问的账号配置中读取，回退至 Telegram Desktop 默认值）。
+pub async fn get_api_defaults(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> AppResult<Json<serde_json::Value>> {
     let accounts = state.storage.list_accounts()?;
     for acc in accounts {
+        if !principal.allows_account(&acc) {
+            continue;
+        }
         if let Ok(meta) = read_account_metadata(std::path::Path::new(&acc.json_path)) {
             return Ok(Json(json!({
                 "api_id": meta.api_id,
@@ -63,10 +69,14 @@ pub struct PhoneLoginSubmitReq {
 }
 
 /// 将手机号或二维码在线登录成功后的账号持久化入库（同手机号原位刷新会话，保留原备注/代理/主号标记）。
-async fn persist_logged_in_account(
+///
+/// 严格执行账号标签隔离保护：
+/// - 若目标手机号已归属其他未授权分组，拒绝覆盖并清理临时会话文件；
+/// - 若为标签隔离主体新登录的账号且未带标签，自动附带其首个授权标签以确保入库后立即可见。
+pub(crate) async fn persist_logged_in_account(
     state: &AppState,
     principal: &AuthPrincipal,
-    new_acc: crate::models::AccountRecord,
+    mut new_acc: crate::models::AccountRecord,
     remark: &str,
     action_label: &str,
 ) -> AppResult<crate::models::AccountRecord> {
@@ -74,6 +84,15 @@ async fn persist_logged_in_account(
         .storage
         .find_account_by_phone_or_path(&new_acc.phone, &new_acc.session_path)
     {
+        if let Err(err) = principal.ensure_account_access(&existing) {
+            if new_acc.session_path != existing.session_path {
+                let _ = std::fs::remove_file(PathBuf::from(&new_acc.session_path));
+            }
+            if new_acc.json_path != existing.json_path {
+                let _ = std::fs::remove_file(PathBuf::from(&new_acc.json_path));
+            }
+            return Err(err);
+        }
         let old_sess = existing.session_path.clone();
         let old_json = existing.json_path.clone();
         existing.session_path = new_acc.session_path;
@@ -113,6 +132,11 @@ async fn persist_logged_in_account(
         );
         Ok(existing)
     } else {
+        if principal.is_account_scoped() && new_acc.tags.is_empty() {
+            if let Some(first_tag) = principal.allowed_tags.first() {
+                new_acc.tags = vec![first_tag.clone()];
+            }
+        }
         state.storage.upsert_account(&new_acc)?;
         state.tasks.emit_account(&new_acc);
         state.tasks.append_audit_log(
