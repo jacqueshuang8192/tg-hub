@@ -126,10 +126,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
             <ShieldCheck class="h-4 w-4" />
           </div>
           <div>
-            <h3 class="text-[15.5px] font-semibold text-slate-900">
+            <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">
               批量账号安全加固（已选 {{ accountIds.length }} 个账号）
             </h3>
-            <p class="mt-0.5 text-xs text-slate-500">
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
               新号入库防反查、防拉垃圾群、防原卖家残留会话及批量统一云密码一条龙加固
             </p>
           </div>
@@ -139,12 +139,12 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 
       <div class="flex-1 space-y-4 overflow-y-auto px-6 py-4 text-xs">
         <div class="space-y-2">
-          <div class="font-semibold text-slate-700">1. Telegram 隐私防关联策略</div>
+          <div class="font-semibold text-[var(--ink-secondary)]">1. Telegram 隐私防关联策略</div>
           <label class="surface-muted flex cursor-pointer items-start gap-2.5 rounded-[6px] p-3">
             <input v-model="hidePhone" type="checkbox" class="mt-0.5 rounded" />
             <div>
-              <div class="font-medium text-slate-800">隐藏手机号（设为无人可见）</div>
-              <div class="text-[11px] text-slate-500">
+              <div class="font-medium text-[var(--ink)]">隐藏手机号（设为无人可见）</div>
+              <div class="text-[11px] text-[var(--muted)]">
                 隐藏手机号展示并限制仅联系人可通过号码找到我，避免被同行反查关联
               </div>
             </div>
@@ -152,8 +152,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
           <label class="surface-muted flex cursor-pointer items-start gap-2.5 rounded-[6px] p-3">
             <input v-model="restrictGroupInvite" type="checkbox" class="mt-0.5 rounded" />
             <div>
-              <div class="font-medium text-slate-800">禁止陌生人拉进群组 / 频道</div>
-              <div class="text-[11px] text-slate-500">
+              <div class="font-medium text-[var(--ink)]">禁止陌生人拉进群组 / 频道</div>
+              <div class="text-[11px] text-[var(--muted)]">
                 设为仅联系人可邀请入群，防止被恶意拉入涉黄/灰产垃圾群导致连带封号
               </div>
             </div>
@@ -161,15 +161,15 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
           <label class="surface-muted flex cursor-pointer items-start gap-2.5 rounded-[6px] p-3">
             <input v-model="hideLastSeen" type="checkbox" class="mt-0.5 rounded" />
             <div>
-              <div class="font-medium text-slate-800">隐藏最后上线时间（设为无人可见）</div>
-              <div class="text-[11px] text-slate-500">隐藏精确在线时间戳，降低批量运营号同步上线特征暴露</div>
+              <div class="font-medium text-[var(--ink)]">隐藏最后上线时间（设为无人可见）</div>
+              <div class="text-[11px] text-[var(--muted)]">隐藏精确在线时间戳，降低批量运营号同步上线特征暴露</div>
             </div>
           </label>
           <label class="surface-muted flex cursor-pointer items-start gap-2.5 rounded-[6px] p-3">
             <input v-model="hideForwards" type="checkbox" class="mt-0.5 rounded" />
             <div>
-              <div class="font-medium text-slate-800">隐藏转发消息来源链接（设为无人可见）</div>
-              <div class="text-[11px] text-slate-500">
+              <div class="font-medium text-[var(--ink)]">隐藏转发消息来源链接（设为无人可见）</div>
+              <div class="text-[11px] text-[var(--muted)]">
                 阻止他人转发该账号消息时附带主页直达链接，显著降低推广号被跨群溯源恶意举报风险
               </div>
             </div>
@@ -177,15 +177,15 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
         </div>
 
         <div class="space-y-2 border-t border-[var(--line-subtle)] pt-3.5">
-          <div class="font-semibold text-slate-700">2. 设备会话清理与两步验证（2FA）</div>
+          <div class="font-semibold text-[var(--ink-secondary)]">2. 设备会话清理与两步验证（2FA）</div>
           <label class="surface-muted flex cursor-pointer items-start gap-2.5 rounded-[6px] p-3">
             <input v-model="kickOtherDevices" type="checkbox" class="mt-0.5 rounded" />
             <div class="min-w-0 flex-1">
-              <div class="flex items-center gap-1.5 font-medium text-slate-800">
-                <Laptop class="h-3.5 w-3.5 text-amber-600" />
+              <div class="flex items-center gap-1.5 font-medium text-[var(--ink)]">
+                <Laptop class="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
                 一键踢出全部其他在线设备
               </div>
-              <div class="text-[11px] text-slate-500">
+              <div class="text-[11px] text-[var(--muted)]">
                 撤销除当前协议号会话外的所有历史登录终端（注：Telegram 限制新登会话 24 小时后才可踢出旧设备）
               </div>
             </div>
@@ -195,18 +195,18 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
             <label class="flex cursor-pointer items-start gap-2.5">
               <input v-model="setTwofa" type="checkbox" class="mt-0.5 rounded" />
               <div class="min-w-0 flex-1">
-                <div class="flex items-center gap-1.5 font-medium text-slate-800">
+                <div class="flex items-center gap-1.5 font-medium text-[var(--ink)]">
                   <KeyRound class="h-3.5 w-3.5 text-[var(--accent)]" />
                   批量统一设置 / 更新两步验证（2FA）云密码
                 </div>
-                <div class="text-[11px] text-slate-500">
+                <div class="text-[11px] text-[var(--muted)]">
                   密码仅驻留进程短期内存令牌并于任务结束即刻擦除，绝不写入数据库或日志
                 </div>
               </div>
             </label>
             <div v-if="setTwofa" class="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-2">
               <div>
-                <label class="mb-1 block text-[11px] text-slate-500">原 2FA 密码（未开启过可留空）</label>
+                <label class="mb-1 block text-[11px] text-[var(--muted)]">原 2FA 密码（未开启过可留空）</label>
                 <input
                   v-model="currentTwofaPass"
                   type="password"
@@ -216,7 +216,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
                 />
               </div>
               <div>
-                <label class="mb-1 block text-[11px] text-slate-500">目标新 2FA 密码（≥ 4 位）</label>
+                <label class="mb-1 block text-[11px] text-[var(--muted)]">目标新 2FA 密码（≥ 4 位）</label>
                 <input
                   v-model="newTwofaPass"
                   type="password"
@@ -226,7 +226,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
                 />
               </div>
               <div class="sm:col-span-2">
-                <label class="mb-1 block text-[11px] text-slate-500">密码提示语（可选）</label>
+                <label class="mb-1 block text-[11px] text-[var(--muted)]">密码提示语（可选）</label>
                 <input
                   v-model="twofaHint"
                   class="input !bg-[var(--surface)] text-xs"

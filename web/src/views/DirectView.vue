@@ -708,8 +708,8 @@ async function del(id: string) {
     <div class="card space-y-4 p-5">
       <div class="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h3 class="text-[14.5px] font-semibold text-slate-900">{{ modeMeta.title }}</h3>
-          <p class="mt-0.5 text-xs text-slate-500">{{ modeMeta.desc }}</p>
+          <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">{{ modeMeta.title }}</h3>
+          <p class="mt-0.5 text-xs text-[var(--muted)]">{{ modeMeta.desc }}</p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <span class="badge badge-green tabular-nums">
@@ -729,11 +729,11 @@ async function del(id: string) {
 
       <div class="grid grid-cols-1 gap-3 md:grid-cols-3">
         <div>
-          <label class="mb-1.5 block text-xs font-medium text-slate-600">任务名称（必填）</label>
+          <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">任务名称（必填）</label>
           <input v-model="taskName" class="input" placeholder="例如：A群新成员通知" />
         </div>
         <div v-if="mode === 'list'">
-          <label class="mb-1.5 block text-xs font-medium text-slate-600">
+          <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">
             解析账号（用于解析 @用户名 或数字 ID）
           </label>
           <AppSelect
@@ -744,13 +744,13 @@ async function del(id: string) {
           />
         </div>
         <div v-else>
-          <label class="mb-1.5 block text-xs font-medium text-slate-600">
+          <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">
             {{ mode === 'batch' ? '读取账号与目标群组' : '读取账号与监控群组（支持多群同监）' }}
           </label>
           <button class="btn w-full justify-between" @click="pickerOpen = true">
             <span class="flex min-w-0 items-center gap-1.5 truncate">
-              <FolderOpen class="h-3.5 w-3.5 shrink-0 text-slate-400" />
-              <span class="truncate" :class="pickedGroups.length ? 'text-slate-900' : 'text-slate-400'">
+              <FolderOpen class="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
+              <span class="truncate" :class="pickedGroups.length ? 'text-[var(--ink)]' : 'text-[var(--muted)]'">
                 {{
                   pickedGroups.length === 0
                     ? '点击选择账号与群组…'
@@ -760,7 +760,7 @@ async function del(id: string) {
                 }}
               </span>
             </span>
-            <span class="shrink-0 text-xs font-medium text-[#1e56d9]">选择</span>
+            <span class="shrink-0 text-xs font-medium text-[var(--accent)]">选择</span>
           </button>
         </div>
         <div>
@@ -981,7 +981,7 @@ async function del(id: string) {
       <div class="surface-muted space-y-2.5 rounded-[6px] p-3.5 text-xs">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div class="flex flex-wrap items-center gap-4">
-            <label class="flex cursor-pointer items-center gap-2 font-medium text-slate-800">
+            <label class="flex cursor-pointer items-center gap-2 font-medium text-[var(--ink)]">
               <input v-model="saveToLeadPool" type="checkbox" :disabled="captureOnly" />
               <span>命中/采集用户自动沉淀至本地线索池</span>
             </label>
@@ -1277,8 +1277,8 @@ async function del(id: string) {
     <!-- Task List -->
     <div class="card overflow-hidden">
       <div class="flex items-center justify-between border-b border-[var(--line-subtle)] px-5 py-3.5">
-        <h3 class="text-[14px] font-semibold text-slate-900">
-          任务列表 <span class="tabular-nums text-xs font-normal text-slate-400">({{ modeTasks.length }})</span>
+        <h3 class="text-[14px] font-semibold text-[var(--ink)]">
+          任务列表 <span class="tabular-nums text-xs font-normal text-[var(--muted)]">({{ modeTasks.length }})</span>
         </h3>
       </div>
       <div class="table-wrap">
@@ -1295,17 +1295,17 @@ async function del(id: string) {
           </thead>
           <tbody>
             <tr v-if="modeTasks.length === 0">
-              <td colspan="6" class="py-10 text-center text-xs text-slate-400">暂无该模式下的任务记录</td>
+              <td colspan="6" class="py-10 text-center text-xs text-[var(--muted)]">暂无该模式下的任务记录</td>
             </tr>
             <tr v-for="t in modeTasks" :key="t.id">
-              <td class="font-medium text-slate-900">{{ t.name }}</td>
+              <td class="font-medium text-[var(--ink)]">{{ t.name }}</td>
               <td><span class="badge" :class="statusBadgeClass(t.status)">{{ t.status }}</span></td>
               <td class="tabular-nums text-xs">
-                <span class="font-semibold text-emerald-700">{{ t.succeeded }}</span> /
-                <span class="font-semibold text-rose-700">{{ t.failed }}</span> /
-                <span class="text-amber-700">{{ t.skipped }}</span>
+                <span class="font-semibold text-emerald-700 dark:text-emerald-400">{{ t.succeeded }}</span> /
+                <span class="font-semibold text-rose-700 dark:text-rose-400">{{ t.failed }}</span> /
+                <span class="text-amber-700 dark:text-amber-400">{{ t.skipped }}</span>
               </td>
-              <td class="tabular-nums text-xs text-slate-500">
+              <td class="tabular-nums text-xs text-[var(--muted)]">
                 <span v-if="t.stats?.phase">
                   {{ t.stats.phase }} · 扫描 {{ t.stats.scanned || 0 }}
                   <template v-if="mode === 'keyword'"> · 命中 {{ t.stats.matched || 0 }}</template>

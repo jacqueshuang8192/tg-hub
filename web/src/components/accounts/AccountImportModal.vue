@@ -181,7 +181,7 @@ async function doImport() {
 <template>
   <div v-if="open" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="emit('close')">
     <div class="modal-panel w-full max-w-lg p-6">
-      <h3 class="text-[16px] font-semibold text-slate-900">导入账号（协议号 / tdata / StringSession）</h3>
+      <h3 class="text-[16px] font-semibold text-[var(--ink)]">导入账号（协议号 / tdata / StringSession）</h3>
       <div class="segmented mt-3 w-full">
         <button
           type="button"

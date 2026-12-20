@@ -516,8 +516,8 @@ async function del(id: string) {
     <div class="card space-y-4 p-5">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h3 class="text-[14.5px] font-semibold text-slate-900">新建批量群发任务</h3>
-          <p class="mt-0.5 text-xs text-slate-500">
+          <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">新建批量群发任务</h3>
+          <p class="mt-0.5 text-xs text-[var(--muted)]">
             单账号异常自动熔断隔离（其余健康账号继续发），支持多号并发、静默时段、富文本、无来源复制转发与多图轮播。
           </p>
         </div>
@@ -992,8 +992,8 @@ async function del(id: string) {
     <!-- Broadcast Tasks Table -->
     <div class="card overflow-hidden">
       <div class="border-b border-[var(--line-subtle)] px-5 py-3.5">
-        <h3 class="text-[14px] font-semibold text-slate-900">
-          群发任务列表 <span class="tabular-nums text-xs font-normal text-slate-400">({{ broadcastTasks.length }})</span>
+        <h3 class="text-[14px] font-semibold text-[var(--ink)]">
+          群发任务列表 <span class="tabular-nums text-xs font-normal text-[var(--muted)]">({{ broadcastTasks.length }})</span>
         </h3>
       </div>
       <div class="table-wrap">
@@ -1010,21 +1010,21 @@ async function del(id: string) {
           </thead>
           <tbody>
             <tr v-if="broadcastTasks.length === 0">
-              <td colspan="6" class="py-10 text-center text-xs text-slate-400">暂无群发任务</td>
+              <td colspan="6" class="py-10 text-center text-xs text-[var(--muted)]">暂无群发任务</td>
             </tr>
             <tr v-for="t in broadcastTasks" :key="t.id">
-              <td class="font-medium text-slate-900">{{ t.name }}</td>
+              <td class="font-medium text-[var(--ink)]">{{ t.name }}</td>
               <td><span class="badge" :class="statusBadgeClass(t.status)">{{ t.status }}</span></td>
               <td class="tabular-nums text-xs">
-                <span class="font-semibold text-emerald-700">{{ t.succeeded }}</span> /
-                <span class="font-semibold text-rose-700">{{ t.failed }}</span> /
-                <span class="text-amber-700">{{ t.skipped }}</span>
+                <span class="font-semibold text-emerald-700 dark:text-emerald-400">{{ t.succeeded }}</span> /
+                <span class="font-semibold text-rose-700 dark:text-rose-400">{{ t.failed }}</span> /
+                <span class="text-amber-700 dark:text-amber-400">{{ t.skipped }}</span>
               </td>
-              <td class="text-xs text-slate-600">
+              <td class="text-xs text-[var(--ink-secondary)]">
                 {{ t.summary }}
-                <span v-if="t.countdown" class="tabular-nums ml-1 font-medium text-[#1e56d9]">· {{ t.countdown }}</span>
+                <span v-if="t.countdown" class="tabular-nums ml-1 font-medium text-[var(--accent)]">· {{ t.countdown }}</span>
               </td>
-              <td class="tabular-nums text-xs text-slate-400">{{ t.created_at }}</td>
+              <td class="tabular-nums text-xs text-[var(--muted)]">{{ t.created_at }}</td>
               <td class="text-right">
                 <div class="inline-flex flex-wrap justify-end gap-1.5">
                   <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
@@ -1057,11 +1057,11 @@ async function del(id: string) {
     <div v-if="showSchedule" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="showSchedule = false">
       <div class="modal-panel w-full max-w-md space-y-4 p-6">
         <div>
-          <h3 class="text-[15.5px] font-semibold text-slate-900">保存为定时群发计划</h3>
-          <p class="mt-0.5 text-xs text-slate-500">服务端后台守护进程到点自动拉起任务，无需保持浏览器打开。</p>
+          <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">保存为定时群发计划</h3>
+          <p class="mt-0.5 text-xs text-[var(--muted)]">服务端后台守护进程到点自动拉起任务，无需保持浏览器打开。</p>
         </div>
         <div>
-          <label class="mb-1 block text-xs font-medium text-slate-600">计划名称</label>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">计划名称</label>
           <input v-model="schedName" class="input" placeholder="例如：每日早间社群公告" />
         </div>
         <div class="segmented w-full">
@@ -1160,7 +1160,7 @@ async function del(id: string) {
     <!-- Rename Modal -->
     <div v-if="renameTarget" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="renameTarget = null">
       <div class="modal-panel w-full max-w-md p-6">
-        <h3 class="text-[15px] font-semibold text-slate-900">修改任务名称</h3>
+        <h3 class="text-[15px] font-semibold text-[var(--ink)]">修改任务名称</h3>
         <input v-model="renameTarget.name" class="input mt-3.5" @keyup.enter="submitRename" />
         <div class="mt-5 flex justify-end gap-2">
           <button class="btn" @click="renameTarget = null">取消</button>

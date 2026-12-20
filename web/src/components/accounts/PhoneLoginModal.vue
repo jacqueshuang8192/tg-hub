@@ -331,7 +331,7 @@ onBeforeUnmount(() => {
   <div v-if="open" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="closeModal">
     <div class="modal-panel max-h-[90dvh] w-full max-w-lg overflow-y-auto p-6">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <h3 class="text-[16px] font-semibold text-slate-900">在线登录主号</h3>
+        <h3 class="text-[16px] font-semibold text-[var(--ink)]">在线登录主号</h3>
         <button
           v-if="stage === 'init' && (!apiId || !apiHash)"
           type="button"

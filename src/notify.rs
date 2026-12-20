@@ -21,15 +21,28 @@ use crate::telegram::proxy::global_proxy_from_settings;
 /// 同类告警冷却时间（秒）：防止异常高峰期重复轰炸通知渠道。
 const ALERT_COOLDOWN_SECS: u64 = 30;
 
-/// 判断给定 IP 地址是否属于 Webhook 禁止访问的高危地址（回环、链路本地/云元数据、未指定地址）。
+/// 判断给定 IP 地址是否属于 Webhook 禁止访问的高危地址（回环、链路本地/云元数据、阿里云/AWS IMDSv2 元数据、未指定地址）。
 pub fn is_forbidden_webhook_ip(ip: IpAddr) -> bool {
+    const ALIYUN_METADATA_V4: std::net::Ipv4Addr = std::net::Ipv4Addr::new(100, 100, 100, 200);
+    const AWS_IMDS_V6: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
     match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4 == ALIYUN_METADATA_V4
+        }
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
-                mapped.is_loopback() || mapped.is_link_local() || mapped.is_unspecified()
+                mapped.is_loopback()
+                    || mapped.is_link_local()
+                    || mapped.is_unspecified()
+                    || mapped == ALIYUN_METADATA_V4
             } else {
-                v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || v6 == AWS_IMDS_V6
             }
         }
     }
@@ -68,6 +81,8 @@ pub fn validate_webhook_url(raw: &str) -> AppResult<()> {
         || host_clean.ends_with(".localhost")
         || host_clean == "metadata.google.internal"
         || host_clean == "metadata.goog"
+        || host_clean == "metadata.tencentyun.com"
+        || host_clean == "metadata.aliyun.com"
         || host_clean == "instance-data"
     {
         return Err(AppError::bad_request(
@@ -1182,18 +1197,30 @@ pub fn sign_webhook_payload(secret: &str, body: &[u8]) -> String {
     format!("sha256={}", hex::encode(result))
 }
 
-/// 同步投递一条结构化 JSON 业务事件至 `settings.event_webhook_url`（内置 SSRF 校验、HMAC-SHA256 签名头与投递审计流水）。
-pub async fn send_business_event_webhook(
+/// 判断出站业务事件 Webhook 失败是否属于瞬态错误（网络/超时、`408`/`429`/`5xx`），适合短退避自动重试一次。
+pub fn should_retry_webhook_status(http_status: Option<u16>) -> bool {
+    match http_status {
+        None => true,
+        Some(408 | 429) => true,
+        Some(code) if (500..=599).contains(&code) => true,
+        _ => false,
+    }
+}
+
+/// 内部单次投递实现：返回 `Ok(摘要)` 或 `Err((AppError, 可选 HTTP 状态码用于判断是否重试))`。
+async fn send_business_event_webhook_once(
     settings: &AppSettings,
     event: &str,
     data: serde_json::Value,
-) -> AppResult<String> {
+) -> Result<String, (AppError, Option<u16>)> {
     let url = settings.event_webhook_url.trim();
     if url.is_empty() {
-        return Err(AppError::bad_request("请先填写外部业务事件 Webhook URL"));
+        return Err((AppError::bad_request("请先填写外部业务事件 Webhook URL"), Some(400)));
     }
-    validate_webhook_url(url)?;
-    validate_webhook_resolved_ips(url).await?;
+    validate_webhook_url(url).map_err(|e| (e, Some(400)))?;
+    validate_webhook_resolved_ips(url)
+        .await
+        .map_err(|e| (e, Some(400)))?;
 
     let started = Instant::now();
     let safe_url = redact_webhook_url_for_log(url);
@@ -1205,9 +1232,9 @@ pub async fn send_business_event_webhook(
         "data": data,
     });
     let body_bytes = serde_json::to_vec(&envelope)
-        .map_err(|e| AppError::internal(format!("序列化业务事件失败: {e}")))?;
+        .map_err(|e| (AppError::internal(format!("序列化业务事件失败: {e}")), Some(400)))?;
 
-    let client = build_telegram_bot_client(settings)?;
+    let client = build_telegram_bot_client(settings).map_err(|e| (e, Some(400)))?;
     let mut req = client
         .post(url)
         .header("Content-Type", "application/json")
@@ -1235,7 +1262,7 @@ pub async fn send_business_event_webhook(
                 error: msg.clone(),
                 data,
             });
-            return Err(AppError::bad_request(msg));
+            return Err((AppError::bad_request(msg), None));
         }
         Err(_) => {
             let msg = "业务事件 Webhook 投递超时 (12s)".to_string();
@@ -1250,7 +1277,7 @@ pub async fn send_business_event_webhook(
                 error: msg.clone(),
                 data,
             });
-            return Err(AppError::bad_request(msg));
+            return Err((AppError::bad_request(msg), None));
         }
     };
     let status = resp.status();
@@ -1269,7 +1296,7 @@ pub async fn send_business_event_webhook(
             error: msg.clone(),
             data,
         });
-        return Err(AppError::bad_request(msg));
+        return Err((AppError::bad_request(msg), Some(code)));
     }
     record_webhook_delivery(WebhookDeliveryRecord {
         id: uuid::Uuid::new_v4().to_string(),
@@ -1285,7 +1312,18 @@ pub async fn send_business_event_webhook(
     Ok(format!("业务事件 [{event}] 已投递成功 (HTTP {code} · {latency_ms}ms)"))
 }
 
-/// 非阻塞异步投递结构化 JSON 业务事件（若未配置 URL 或未订阅该事件则静默忽略）。
+/// 同步投递一条结构化 JSON 业务事件至 `settings.event_webhook_url`（内置 SSRF 校验、HMAC-SHA256 签名头与投递审计流水）。
+pub async fn send_business_event_webhook(
+    settings: &AppSettings,
+    event: &str,
+    data: serde_json::Value,
+) -> AppResult<String> {
+    send_business_event_webhook_once(settings, event, data)
+        .await
+        .map_err(|(err, _)| err)
+}
+
+/// 非阻塞异步投递结构化 JSON 业务事件（若未配置 URL 或未订阅该事件则静默忽略；遇到瞬态网络/5xx/429 错误 2 秒后自动重试一次）。
 pub fn emit_business_event_async(
     storage: std::sync::Arc<Storage>,
     event: impl Into<String>,
@@ -1304,8 +1342,18 @@ pub fn emit_business_event_async(
         {
             return;
         }
-        if let Err(e) = send_business_event_webhook(&settings, &event, data).await {
-            tracing::warn!("business event webhook [{event}] failed: {e}");
+        match send_business_event_webhook_once(&settings, &event, data.clone()).await {
+            Ok(_) => {}
+            Err((e, code)) if should_retry_webhook_status(code) => {
+                tracing::warn!("business event webhook [{event}] transient failure ({e}), retrying once in 2s");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if let Err((e2, _)) = send_business_event_webhook_once(&settings, &event, data).await {
+                    tracing::warn!("business event webhook [{event}] retry failed: {e2}");
+                }
+            }
+            Err((e, _)) => {
+                tracing::warn!("business event webhook [{event}] failed: {e}");
+            }
         }
     });
 }

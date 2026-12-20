@@ -10772,3 +10772,46 @@ async fn test_round52_template_and_preset_crud_audit() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round53_cloud_metadata_ssrf_and_webhook_retry_classifier() {
+    use std::net::IpAddr;
+
+    use crate::notify::{
+        is_forbidden_webhook_ip, should_retry_webhook_status, validate_webhook_url,
+    };
+
+    // 1. 阿里云 ECS 元数据 (100.100.100.200) 与 AWS IPv6 IMDSv2 (fd00:ec2::254) 必须被阻断
+    for blocked_ip in [
+        "100.100.100.200",
+        "::ffff:100.100.100.200",
+        "fd00:ec2::254",
+    ] {
+        let ip: IpAddr = blocked_ip.parse().unwrap();
+        assert!(is_forbidden_webhook_ip(ip), "expected SSRF block for {blocked_ip}");
+    }
+    // 常规企业内网与公网地址仍放行
+    for allowed_ip in ["10.0.0.5", "192.168.1.10", "1.1.1.1", "100.64.0.1"] {
+        let ip: IpAddr = allowed_ip.parse().unwrap();
+        assert!(!is_forbidden_webhook_ip(ip), "must allow {allowed_ip}");
+    }
+
+    // 2. 主流云厂商元数据域名与 IP URL 校验拦截
+    for bad_url in [
+        "http://100.100.100.200/latest/meta-data/",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://metadata.tencentyun.com/latest/meta-data/",
+        "http://metadata.aliyun.com/latest/meta-data/",
+    ] {
+        assert!(validate_webhook_url(bad_url).is_err(), "expected URL rejection for {bad_url}");
+    }
+
+    // 3. 出站 Webhook 自动重试分类器：瞬态网络/超时/408/429/5xx 重试，客户端 4xx 与 2xx 不重试
+    assert!(should_retry_webhook_status(None));
+    for code in [408, 429, 500, 502, 503, 504] {
+        assert!(should_retry_webhook_status(Some(code)), "must retry HTTP {code}");
+    }
+    for code in [200, 204, 400, 401, 403, 404, 422] {
+        assert!(!should_retry_webhook_status(Some(code)), "must NOT retry HTTP {code}");
+    }
+}

@@ -170,10 +170,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
     <div class="modal-panel flex max-h-[88dvh] w-full max-w-3xl flex-col overflow-hidden">
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-6 py-4">
         <div>
-          <h3 class="text-[15.5px] font-semibold text-slate-900">
+          <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">
             账号安全管理 · {{ accountLabel(account) }}
           </h3>
-          <p class="mt-0.5 text-xs text-slate-500">管理当前 Telegram 账号的活跃登录设备与两步验证（2FA）云密码</p>
+          <p class="mt-0.5 text-xs text-[var(--muted)]">管理当前 Telegram 账号的活跃登录设备与两步验证（2FA）云密码</p>
         </div>
         <button class="btn btn-xs" @click="emit('close')">关闭</button>
       </div>
@@ -222,7 +222,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
       </div>
 
       <div v-if="activeTab === 'devices'" class="table-wrap flex-1 overflow-y-auto px-2 py-2">
-        <div v-if="devicesLoading" class="py-12 text-center text-xs text-slate-500">正在读取 Telegram 活跃会话…</div>
+        <div v-if="devicesLoading" class="py-12 text-center text-xs text-[var(--muted)]">正在读取 Telegram 活跃会话…</div>
         <table v-else class="data-table">
           <thead>
             <tr>
@@ -234,25 +234,25 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
           </thead>
           <tbody>
             <tr v-if="devicesList.length === 0">
-              <td colspan="4" class="py-10 text-center text-xs text-slate-400">未读取到设备列表</td>
+              <td colspan="4" class="py-10 text-center text-xs text-[var(--muted)]">未读取到设备列表</td>
             </tr>
             <tr v-for="d in devicesList" :key="d.hash">
               <td>
-                <div class="flex items-center gap-1.5 font-medium text-slate-900">
+                <div class="flex items-center gap-1.5 font-medium text-[var(--ink)]">
                   <span>{{ d.device_model || '未知设备' }}</span>
                   <span v-if="d.current" class="badge badge-green">当前会话</span>
                 </div>
-                <div class="text-[11.5px] text-slate-500">
+                <div class="text-[11.5px] text-[var(--muted)]">
                   {{ d.app_name }} {{ d.app_version }} · {{ d.platform }} {{ d.system_version }}
                 </div>
               </td>
-              <td class="text-xs text-slate-600">
+              <td class="text-xs text-[var(--ink-secondary)]">
                 <div class="mono">{{ d.ip }}</div>
-                <div class="text-[11px] text-slate-400">{{ d.country }} {{ d.region }}</div>
+                <div class="text-[11px] text-[var(--muted)]">{{ d.country }} {{ d.region }}</div>
               </td>
-              <td class="tabular-nums text-xs text-slate-500">
+              <td class="tabular-nums text-xs text-[var(--muted)]">
                 <div>{{ d.date_active }}</div>
-                <div class="text-[11px] text-slate-400">登录：{{ d.date_created }}</div>
+                <div class="text-[11px] opacity-80">登录：{{ d.date_created }}</div>
               </td>
               <td class="text-right">
                 <button
@@ -263,7 +263,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
                 >
                   踢出
                 </button>
-                <span v-else class="text-[11px] text-slate-400">本机</span>
+                <span v-else class="text-[11px] text-[var(--muted)]">本机</span>
               </td>
             </tr>
           </tbody>
@@ -271,26 +271,26 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
       </div>
 
       <div v-else class="space-y-4 overflow-y-auto p-6">
-        <div v-if="twoFaLoading" class="py-8 text-center text-xs text-slate-500">正在查询两步验证状态…</div>
+        <div v-if="twoFaLoading" class="py-8 text-center text-xs text-[var(--muted)]">正在查询两步验证状态…</div>
         <template v-else-if="twoFaStatus">
           <div class="surface-muted flex flex-wrap items-center justify-between gap-2 p-3.5 text-xs">
             <div>
-              <span class="font-semibold text-slate-800">当前状态：</span>
+              <span class="font-semibold text-[var(--ink)]">当前状态：</span>
               <span class="badge ml-1" :class="twoFaStatus.has_password ? 'badge-green' : 'badge-amber'">
                 {{ twoFaStatus.has_password ? '已开启两步验证' : '未设置两步验证' }}
               </span>
-              <span v-if="twoFaStatus.hint" class="ml-3 text-slate-500">密码提示：{{ twoFaStatus.hint }}</span>
+              <span v-if="twoFaStatus.hint" class="ml-3 text-[var(--muted)]">密码提示：{{ twoFaStatus.hint }}</span>
             </div>
             <button class="btn btn-xs" @click="loadTwoFa">刷新状态</button>
           </div>
 
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div v-if="twoFaStatus.has_password" class="sm:col-span-2">
-              <label class="mb-1 block text-xs font-medium text-slate-600">当前两步验证密码（必填）</label>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">当前两步验证密码（必填）</label>
               <input v-model="twoFaCurPass" type="password" class="input" placeholder="输入原 2FA 密码" />
             </div>
             <div>
-              <label class="mb-1 block text-xs font-medium text-slate-600">新两步验证密码</label>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">新两步验证密码</label>
               <input v-model="twoFaNewPass" type="password" class="input" placeholder="输入新密码（至少 4 位）" />
             </div>
             <div>

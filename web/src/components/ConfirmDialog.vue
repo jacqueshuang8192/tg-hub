@@ -37,10 +37,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
           <HelpCircle v-else class="h-5 w-5" />
         </div>
         <div class="min-w-0 flex-1">
-          <h3 class="text-[15px] font-semibold text-slate-900">
+          <h3 class="text-[15px] font-semibold text-[var(--ink)]">
             {{ store.confirmDialog.title }}
           </h3>
-          <p class="mt-1.5 whitespace-pre-line text-[13px] leading-relaxed text-slate-600">
+          <p class="mt-1.5 whitespace-pre-line text-[13px] leading-relaxed text-[var(--ink-secondary)]">
             {{ store.confirmDialog.message }}
           </p>
         </div>

@@ -96,10 +96,10 @@ async function submitTagsModal() {
   <div v-if="open" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="emit('close')">
     <div class="modal-panel w-full max-w-md space-y-4 p-6">
       <div>
-        <h3 class="text-[16px] font-semibold text-slate-900">
+        <h3 class="text-[16px] font-semibold text-[var(--ink)]">
           {{ targetAccount ? `编辑账号标签 · ${targetAccount.phone}` : `批量设置账号标签（已选 ${selectedAccountIds.length} 个）` }}
         </h3>
-        <p class="mt-1 text-xs text-slate-500">
+        <p class="mt-1 text-xs text-[var(--muted)]">
           使用逗号或换行分隔多个标签（例如：美国号, 养号池, 群发主力）。单号最多 12 个标签。
         </p>
       </div>

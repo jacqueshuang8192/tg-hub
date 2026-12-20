@@ -108,8 +108,8 @@ function exportDedupCsv() {
     <div class="modal-panel flex max-h-[88dvh] w-full max-w-3xl flex-col overflow-hidden">
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-6 py-4">
         <div>
-          <h3 class="text-[15.5px] font-semibold text-slate-900">私信去重账本与黑名单管理</h3>
-          <p class="tabular-nums mt-0.5 text-xs text-slate-500">
+          <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">私信去重账本与黑名单管理</h3>
+          <p class="tabular-nums mt-0.5 text-xs text-[var(--muted)]">
             总记录 {{ store.dedup.total }} 条（已发送 {{ store.dedup.sent }} / 黑名单或待确认 {{ store.dedup.pending }}）
           </p>
         </div>
@@ -125,7 +125,7 @@ function exportDedupCsv() {
       <div class="space-y-3 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-6 py-3">
         <div class="flex flex-wrap items-center gap-2">
           <div class="relative flex-1 min-w-[200px]">
-            <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
             <input
               v-model="dedupSearch"
               class="input !bg-[var(--surface)] !pl-8 !text-xs"
@@ -155,7 +155,7 @@ function exportDedupCsv() {
       </div>
 
       <div class="table-wrap flex-1 overflow-y-auto px-2 py-2">
-        <div v-if="dedupLoading" class="py-10 text-center text-xs text-slate-500">加载去重记录中…</div>
+        <div v-if="dedupLoading" class="py-10 text-center text-xs text-[var(--muted)]">加载去重记录中…</div>
         <table v-else class="data-table">
           <thead>
             <tr>
@@ -168,10 +168,10 @@ function exportDedupCsv() {
           </thead>
           <tbody>
             <tr v-if="dedupEntries.length === 0">
-              <td colspan="5" class="py-10 text-center text-xs text-slate-400">暂无匹配记录</td>
+              <td colspan="5" class="py-10 text-center text-xs text-[var(--muted)]">暂无匹配记录</td>
             </tr>
             <tr v-for="e in dedupEntries" :key="e.user_id">
-              <td class="mono text-xs font-semibold text-slate-800">{{ e.user_id }}</td>
+              <td class="mono text-xs font-semibold text-[var(--ink)]">{{ e.user_id }}</td>
               <td>
                 <span
                   class="badge"
@@ -186,8 +186,8 @@ function exportDedupCsv() {
                   {{ e.status === 'sent' ? '已发送' : e.status === 'blacklist' ? '黑名单' : e.status }}
                 </span>
               </td>
-              <td class="mono text-xs text-slate-500">{{ e.sender_id || '—' }}</td>
-              <td class="tabular-nums text-xs text-slate-400">{{ e.updated }}</td>
+              <td class="mono text-xs text-[var(--muted)]">{{ e.sender_id || '—' }}</td>
+              <td class="tabular-nums text-xs text-[var(--muted)]">{{ e.updated }}</td>
               <td class="text-right">
                 <button class="btn btn-ghost btn-xs" @click="removeDedupItem(e.user_id)">移除</button>
               </td>

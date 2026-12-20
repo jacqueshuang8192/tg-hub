@@ -366,10 +366,10 @@ function confirm() {
     <div class="modal-panel flex max-h-[90dvh] w-full max-w-5xl flex-col overflow-hidden">
       <div class="flex items-center justify-between border-b border-[var(--line-subtle)] px-6 py-4">
         <div>
-          <h3 class="text-[15.5px] font-semibold text-slate-900">
+          <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">
             {{ title || '选择账号与已加入群组 / 频道' }}
           </h3>
-          <p class="tabular-nums mt-0.5 text-xs text-slate-500">
+          <p class="tabular-nums mt-0.5 text-xs text-[var(--muted)]">
             {{
               single
                 ? '单选模式：请选择一个账号下的一个目标群组'
@@ -413,7 +413,7 @@ function confirm() {
             保存当前 {{ selectedList.length }} 个目标为方案
           </button>
         </div>
-        <div v-if="store.presets.length === 0" class="text-xs text-slate-500">
+        <div v-if="store.presets.length === 0" class="text-xs text-[var(--muted)]">
           暂无已保存的常用目标组方案。勾选好群组后可一键保存，下次直接套用。
         </div>
         <div v-else class="flex flex-wrap gap-1.5">
@@ -424,14 +424,14 @@ function confirm() {
           >
             <button
               type="button"
-              class="font-medium text-slate-800 hover:text-[var(--accent)]"
+              class="font-medium text-[var(--ink)] hover:text-[var(--accent)]"
               @click="applyPreset(p)"
             >
-              {{ p.name }} <span class="tabular-nums text-[11px] text-slate-400">({{ p.targets.length }})</span>
+              {{ p.name }} <span class="tabular-nums text-[11px] text-[var(--muted)]">({{ p.targets.length }})</span>
             </button>
             <button
               type="button"
-              class="ml-1 text-slate-400 hover:text-rose-600"
+              class="ml-1 text-[var(--muted)] hover:text-rose-600"
               title="删除方案"
               @click="removePreset(p.id)"
             >
@@ -550,7 +550,7 @@ function confirm() {
                   @click.stop="toggleGroup(g)"
                 />
               </td>
-              <td class="font-medium text-slate-900">
+              <td class="font-medium text-[var(--ink)]">
                 {{ g.title }}
                 <span v-if="!g.can_post" class="badge badge-amber ml-1.5">只读</span>
               </td>
@@ -562,9 +562,9 @@ function confirm() {
               <td>{{ g.role }}</td>
               <td class="tabular-nums">{{ g.participants_count ?? '—' }}</td>
               <td>{{ g.archived ? '是' : '否' }}</td>
-              <td class="text-xs text-slate-500">
+              <td class="text-xs text-[var(--muted)]">
                 <div>{{ g.link || '私有（无公开链接）' }}</div>
-                <div class="mono text-[11px] text-slate-400">{{ g.id }}</div>
+                <div class="mono text-[11px] opacity-80">{{ g.id }}</div>
               </td>
             </tr>
           </tbody>

@@ -76,7 +76,7 @@ async function submit() {
 <template>
   <div v-if="open" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="emit('close')">
     <div class="modal-panel w-full max-w-lg p-6">
-      <h3 class="text-[15.5px] font-semibold text-slate-900">
+      <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">
         批量配置代理（已选 {{ accountIds.length }} 个账号）
       </h3>
       <div class="mt-4 space-y-3.5">
@@ -100,7 +100,7 @@ async function submit() {
         </div>
 
         <template v-if="mode === 'pool'">
-          <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted)]">
             <span>每行一条代理，支持多种常见格式：</span>
             <AppSelect
               v-model="defaultType"
