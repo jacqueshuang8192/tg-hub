@@ -1050,7 +1050,7 @@ impl Storage {
         Some(job)
     }
 
-    /// 清理待恢复的自动回复规则：若配图或附件路径逃逸 `uploads_dir` 沙箱则自动置空。
+    /// 清理待恢复的自动回复规则：若配图或附件路径逃逸 `uploads_dir` 沙箱则自动置空，并规范化匹配/富文本模式与自动标签。
     fn sanitize_restored_rule(mut rule: AutoReplyRule, uploads_dir: Option<&Path>) -> AutoReplyRule {
         if let Some(dir) = uploads_dir {
             if let Some(img) = &rule.image_path {
@@ -1066,6 +1066,20 @@ impl Storage {
                 }
             }
         }
+        if !matches!(rule.match_mode.as_str(), "contains" | "regex" | "any") {
+            rule.match_mode = "contains".to_string();
+        }
+        if !matches!(rule.parse_mode.as_str(), "plain" | "markdown" | "html") {
+            rule.parse_mode = "plain".to_string();
+        }
+        rule.auto_lead_tag = rule
+            .auto_lead_tag
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .take(40)
+            .collect();
         if !matches!(
             rule.auto_lead_status.as_str(),
             "" | "contacted" | "replied" | "converted"
@@ -1073,6 +1087,53 @@ impl Storage {
             rule.auto_lead_status.clear();
         }
         rule
+    }
+
+    /// 规范化恢复出的标签列表（去前导 `#`、去重、单条截断 32 字符，上限 20 条）。
+    fn normalize_restored_tags(tags: Vec<String>) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for raw in tags {
+            let clean: String = raw
+                .trim()
+                .trim_start_matches('#')
+                .trim()
+                .chars()
+                .take(32)
+                .collect();
+            if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
+                out.push(clean);
+                if out.len() >= 20 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// 校验待恢复 API Key 合法性（必须为 64 位十六进制 SHA-256 哈希且角色合法）。
+    fn is_restored_api_key_valid(key: &ApiKeyRecord) -> bool {
+        let h = key.key_hash.trim();
+        h.len() == 64
+            && h.bytes().all(|b| b.is_ascii_hexdigit())
+            && matches!(key.role.as_str(), "admin" | "operator" | "support")
+    }
+
+    /// 过滤备份中的非法代理池节点（防止篡改备份注入非法端口或含控制字符的主机地址）。
+    fn filter_valid_restored_proxies(entries: Vec<ProxyPoolEntry>) -> Vec<ProxyPoolEntry> {
+        entries
+            .into_iter()
+            .filter(|p| {
+                let cfg = crate::models::ProxyConfig {
+                    proxy_type: p.proxy_type,
+                    addr: p.addr.trim().to_string(),
+                    port: p.port,
+                    username: p.username.clone(),
+                    password: p.password.clone(),
+                };
+                crate::telegram::proxy::validate_proxy(&cfg).is_ok()
+            })
+            .collect()
     }
 
     /// 校验待恢复子账号合法性（禁止非法角色、伪造哈希或与主管理员重名）。
@@ -1191,11 +1252,12 @@ impl Storage {
             if let Some(bytes) = read_entry(&mut archive, "panel_users.json")? {
                 if let Ok(list) = serde_json::from_slice::<Vec<PanelUserBackupRecord>>(&bytes) {
                     for rec in list {
-                        let user: PanelUser = rec.into();
+                        let mut user: PanelUser = rec.into();
                         // 仅恢复角色合法、密码哈希有效、不与主管理员重名且无唯一键冲突的子账号
                         if !Self::is_restored_panel_user_valid(&user, admin_username) {
                             continue;
                         }
+                        user.allowed_tags = Self::normalize_restored_tags(user.allowed_tags);
                         if let Ok(Some(existing)) = self.get_panel_user_by_username(&user.username) {
                             if existing.id != user.id {
                                 continue;
@@ -1232,7 +1294,10 @@ impl Storage {
             }
             if let Some(bytes) = read_entry(&mut archive, "proxy_pool.json")? {
                 if let Ok(list) = serde_json::from_slice::<Vec<ProxyPoolEntry>>(&bytes) {
-                    report.proxy_pool += self.upsert_proxy_pool_entries(&list).unwrap_or(0);
+                    let valid = Self::filter_valid_restored_proxies(list);
+                    if !valid.is_empty() {
+                        report.proxy_pool += self.upsert_proxy_pool_entries(&valid).unwrap_or(0);
+                    }
                 }
             }
             if let Some(bytes) = read_entry(&mut archive, "knowledge_base.json")? {
@@ -1247,9 +1312,9 @@ impl Storage {
             if let Some(bytes) = read_entry(&mut archive, "api_keys.json")? {
                 if let Ok(list) = serde_json::from_slice::<Vec<ApiKeyBackupRecord>>(&bytes) {
                     for rec in list {
-                        let key: ApiKeyRecord = rec.into();
-                        if !key.key_hash.trim().is_empty()
-                            && matches!(key.role.as_str(), "admin" | "operator" | "support")
+                        let mut key: ApiKeyRecord = rec.into();
+                        key.allowed_tags = Self::normalize_restored_tags(key.allowed_tags);
+                        if Self::is_restored_api_key_valid(&key)
                             && self.upsert_api_key(&key).is_ok()
                         {
                             report.api_keys += 1;
@@ -1304,8 +1369,15 @@ impl Storage {
         }
 
         report.source_format = "sqlite_backup".to_string();
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let tmp = std::env::temp_dir().join(format!("tg_panel_restore_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp)?;
+        let _tmp_guard = TempDirGuard(tmp.clone());
         let db_path = tmp.join("panel.sqlite3");
         let dedup_path = tmp.join("detection_sent.sqlite3");
         let logs_path = tmp.join("tasks.jsonl");
@@ -1316,9 +1388,8 @@ impl Storage {
             std::fs::write(&dedup_path, b)?;
         }
 
-        let snap_res = SqliteStore::read_snapshot(&db_path, &dedup_path, &logs_path);
-        let _ = std::fs::remove_dir_all(&tmp);
-        let snap = snap_res?;
+        let snap = SqliteStore::read_snapshot(&db_path, &dedup_path, &logs_path)?;
+        drop(_tmp_guard);
 
         if let Some(s) = snap.app_settings {
             let safe_settings = Self::sanitize_restored_settings(s);
@@ -1346,16 +1417,17 @@ impl Storage {
                 report.auto_reply_rules += 1;
             }
         }
-        for user in &snap.panel_users {
-            if !Self::is_restored_panel_user_valid(user, admin_username) {
+        for mut user in snap.panel_users {
+            if !Self::is_restored_panel_user_valid(&user, admin_username) {
                 continue;
             }
+            user.allowed_tags = Self::normalize_restored_tags(user.allowed_tags);
             if let Ok(Some(existing)) = self.get_panel_user_by_username(&user.username) {
                 if existing.id != user.id {
                     continue;
                 }
             }
-            if self.upsert_panel_user(user).is_ok() {
+            if self.upsert_panel_user(&user).is_ok() {
                 report.panel_users += 1;
             }
         }
@@ -1372,19 +1444,18 @@ impl Storage {
                 report.dialog_notes += 1;
             }
         }
-        if !snap.proxy_pool.is_empty() {
-            report.proxy_pool += self.upsert_proxy_pool_entries(&snap.proxy_pool).unwrap_or(0);
+        let valid_proxies = Self::filter_valid_restored_proxies(snap.proxy_pool);
+        if !valid_proxies.is_empty() {
+            report.proxy_pool += self.upsert_proxy_pool_entries(&valid_proxies).unwrap_or(0);
         }
         for kb in &snap.knowledge_base {
             if self.upsert_kb_entry(kb).is_ok() {
                 report.knowledge_base += 1;
             }
         }
-        for key in &snap.api_keys {
-            if !key.key_hash.trim().is_empty()
-                && matches!(key.role.as_str(), "admin" | "operator" | "support")
-                && self.upsert_api_key(key).is_ok()
-            {
+        for mut key in snap.api_keys {
+            key.allowed_tags = Self::normalize_restored_tags(key.allowed_tags);
+            if Self::is_restored_api_key_valid(&key) && self.upsert_api_key(&key).is_ok() {
                 report.api_keys += 1;
             }
         }
@@ -1475,7 +1546,16 @@ impl Storage {
         Ok(list)
     }
 
+    fn relay_presets_lock() -> &'static std::sync::Mutex<()> {
+        static RELAY_PRESETS_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        RELAY_PRESETS_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
     pub fn upsert_relay_preset(&self, preset: &crate::models::RelayPreset) -> AppResult<()> {
+        let _guard = Self::relay_presets_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut list = self.list_relay_presets()?;
         if let Some(pos) = list.iter().position(|x| x.id == preset.id) {
             list[pos] = preset.clone();
@@ -1492,6 +1572,9 @@ impl Storage {
     }
 
     pub fn delete_relay_preset(&self, id: &str) -> AppResult<bool> {
+        let _guard = Self::relay_presets_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut list = self.list_relay_presets()?;
         let before = list.len();
         list.retain(|x| x.id != id);
@@ -1514,6 +1597,12 @@ impl Storage {
     }
 
     pub fn upsert_group_annotation(&self, ann: &crate::models::GroupAnnotation) -> AppResult<()> {
+        static GROUP_ANNOTATIONS_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        let _guard = GROUP_ANNOTATIONS_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut list = self.list_group_annotations()?;
         if ann.tags.is_empty() && ann.note.trim().is_empty() {
             list.retain(|x| x.group_id != ann.group_id);
@@ -2023,13 +2112,10 @@ impl Storage {
                 visit_json_paths(&job.payload, &mut push_path);
             }
         }
-        // 3. 保护仍在运行或可断点续跑任务中的配图/头像
+        // 3. 保护所有尚未完全「已完成」的运行中、已停止、因限流/异常中断或可重跑失败项任务的配图/附件/头像
         if let Ok(tasks) = self.list_tasks(None) {
             for t in tasks {
-                if matches!(
-                    t.status.as_str(),
-                    "执行中" | "正在停止" | "已中断，待继续" | "已停止"
-                ) {
+                if t.status != "已完成" {
                     visit_json_paths(&t.config, &mut push_path);
                 }
             }
@@ -2773,12 +2859,19 @@ pub fn classify_failure_reason(state: &str, note: &str) -> &'static str {
         || combined.contains("无发言权限")
         || combined.contains("channel_private")
         || combined.contains("chat_admin_required")
+        || combined.contains("user_not_participant")
+        || combined.contains("chat_guest_send_forbidden")
+        || combined.contains("chat_send_media_forbidden")
+        || combined.contains("chat_send_plain_forbidden")
     {
         "群禁言 / 无权限"
     } else if combined.contains("登录失效")
         || combined.contains("auth_key")
         || combined.contains("session_revoked")
+        || combined.contains("session_expired")
         || combined.contains("user_deactivated")
+        || combined.contains("frozen")
+        || combined.contains("冻结")
         || combined.contains("封号")
         || combined.contains("掉线")
     {
@@ -2951,8 +3044,21 @@ pub fn compute_storage_usage(
     let (media_cache_files, media_cache_bytes) = dir_size_and_count(media_cache_dir);
     let (uploads_files, uploads_bytes) = dir_size_and_count(uploads_dir);
     let file_sz = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-    let db_bytes = override_db_bytes
-        .unwrap_or_else(|| file_sz(db_path) + file_sz(dedup_db_path) + file_sz(logs_path));
+    let sqlite_with_wal = |p: &Path| {
+        let base = p.as_os_str().to_os_string();
+        let mut wal = base.clone();
+        wal.push("-wal");
+        let mut shm = base;
+        shm.push("-shm");
+        file_sz(p)
+            .saturating_add(file_sz(Path::new(&wal)))
+            .saturating_add(file_sz(Path::new(&shm)))
+    };
+    let db_bytes = override_db_bytes.unwrap_or_else(|| {
+        sqlite_with_wal(db_path)
+            .saturating_add(sqlite_with_wal(dedup_db_path))
+            .saturating_add(file_sz(logs_path))
+    });
     StorageUsageStats {
         media_cache_files,
         media_cache_bytes,

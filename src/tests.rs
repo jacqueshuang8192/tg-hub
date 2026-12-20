@@ -13026,3 +13026,207 @@ async fn test_round68_cached_regex_matcher_image_pool_dedup_and_case_parse_mode(
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round69_backup_restore_validation_wal_accounting_and_retryable_asset_guard() {
+    use std::io::Write;
+
+    use crate::models::{TaskKind, TaskRecord};
+    use crate::storage::{Storage, classify_failure_reason, compute_storage_usage};
+
+    let tmp = std::env::temp_dir().join(format!("tg-hub-r69-{}", uuid::Uuid::new_v4().simple()));
+    let uploads = tmp.join("uploads");
+    let media = tmp.join("media");
+    std::fs::create_dir_all(&uploads).unwrap();
+    std::fs::create_dir_all(&media).unwrap();
+    let db_path = tmp.join("panel.sqlite3");
+    let dedup_path = tmp.join("dedup.sqlite3");
+    let logs_path = tmp.join("tasks.jsonl");
+    let storage = Storage::open(db_path.clone(), dedup_path.clone(), logs_path.clone()).unwrap();
+
+    // 1. 构造含篡改数据的 JSON 快照 ZIP，验证恢复阶段的严格校验与归一化
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut cursor);
+        let opts = zip::write::SimpleFileOptions::default();
+
+        zw.start_file("backup_meta.json", opts).unwrap();
+        zw.write_all(br#"{"version":"0.5.0"}"#).unwrap();
+
+        let valid_hash = "a".repeat(64);
+        let api_keys_json = serde_json::json!([
+            {
+                "id": "k_bad",
+                "name": "bad",
+                "key_prefix": "tghub_bad",
+                "key_hash": "not-a-sha256",
+                "role": "operator",
+                "allowed_tags": [],
+                "enabled": true,
+                "last_used_at": "",
+                "created_at": "2026-12-21 00:00:00"
+            },
+            {
+                "id": "k_good",
+                "name": "good",
+                "key_prefix": "tghub_good",
+                "key_hash": valid_hash,
+                "role": "operator",
+                "allowed_tags": ["#组A", "组A"],
+                "enabled": true,
+                "last_used_at": "",
+                "created_at": "2026-12-21 00:00:00"
+            }
+        ]);
+        zw.start_file("api_keys.json", opts).unwrap();
+        zw.write_all(serde_json::to_string(&api_keys_json).unwrap().as_bytes())
+            .unwrap();
+
+        let proxies_json = serde_json::json!([
+            {
+                "id": "p_bad_port",
+                "proxy_type": "socks5",
+                "addr": "1.2.3.4",
+                "port": 0,
+                "username": "",
+                "password": "",
+                "note": "",
+                "status": "untested",
+                "latency_ms": 0,
+                "last_error": "",
+                "last_checked_at": "",
+                "created_at": "2026-12-21 00:00:00",
+                "updated_at": "2026-12-21 00:00:00"
+            },
+            {
+                "id": "p_good",
+                "proxy_type": "socks5",
+                "addr": "8.8.4.4",
+                "port": 1080,
+                "username": "",
+                "password": "",
+                "note": "US",
+                "status": "ok",
+                "latency_ms": 50,
+                "last_error": "",
+                "last_checked_at": "",
+                "created_at": "2026-12-21 00:00:00",
+                "updated_at": "2026-12-21 00:00:00"
+            }
+        ]);
+        zw.start_file("proxy_pool.json", opts).unwrap();
+        zw.write_all(serde_json::to_string(&proxies_json).unwrap().as_bytes())
+            .unwrap();
+
+        let rules_json = serde_json::json!([
+            {
+                "id": "r69_rule",
+                "name": "测试规则",
+                "enabled": true,
+                "priority": 1,
+                "match_mode": "bogus_mode",
+                "keywords": ["hi"],
+                "exclude_keywords": [],
+                "reply_text": "hello",
+                "parse_mode": "xml_invalid",
+                "image_path": null,
+                "file_path": null,
+                "no_webpage": false,
+                "notify_on_hit": false,
+                "cooldown_minutes": 0,
+                "ai_enabled": false,
+                "ai_prompt": "",
+                "auto_lead_tag": "#潜在客户",
+                "auto_lead_status": "replied",
+                "auto_assign_to": "",
+                "created_at": "2026-12-21 00:00:00",
+                "updated_at": "2026-12-21 00:00:00"
+            }
+        ]);
+        zw.start_file("auto_reply_rules.json", opts).unwrap();
+        zw.write_all(serde_json::to_string(&rules_json).unwrap().as_bytes())
+            .unwrap();
+
+        zw.finish().unwrap();
+    }
+
+    let report = storage
+        .restore_from_backup_zip_safe(&cursor.into_inner(), Some(&uploads), "admin")
+        .unwrap();
+    assert_eq!(report.api_keys, 1);
+    assert_eq!(report.proxy_pool, 1);
+    assert_eq!(report.auto_reply_rules, 1);
+
+    let keys = storage.list_api_keys().unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].allowed_tags, vec!["组A".to_string()]);
+
+    let rules = storage.list_auto_reply_rules().unwrap();
+    assert_eq!(rules[0].match_mode, "contains");
+    assert_eq!(rules[0].parse_mode, "plain");
+    assert_eq!(rules[0].auto_lead_tag, "潜在客户");
+
+    // 2. collect_referenced_upload_paths 保护「因限流停止」「完成（有失败）」任务素材，同时放行「已完成」任务素材
+    let rate_img = uploads.join("rate_limit.png");
+    let done_img = uploads.join("done_only.png");
+    std::fs::write(&rate_img, b"img1").unwrap();
+    std::fs::write(&done_img, b"img2").unwrap();
+    let now = "2026-12-21 13:30:00".to_string();
+    let mk_task = |id: &str, status: &str, img: &std::path::Path| TaskRecord {
+        id: id.into(),
+        name: id.into(),
+        kind: TaskKind::Broadcast,
+        status: status.into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 1,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::json!({ "content": { "image_path": img.to_string_lossy() } }),
+        stats: serde_json::json!({}),
+    };
+    storage
+        .create_task(&mk_task("t_rl", "因限流停止", &rate_img))
+        .unwrap();
+    storage
+        .create_task(&mk_task("t_ok", "已完成", &done_img))
+        .unwrap();
+    let protected = storage.collect_referenced_upload_paths();
+    assert!(protected.contains(&rate_img));
+    assert!(!protected.contains(&done_img));
+
+    // 3. compute_storage_usage 精确计入 SQLite -wal 伴生文件体积
+    let dummy_db = tmp.join("metric_probe.sqlite3");
+    let dummy_dedup = tmp.join("metric_probe_dedup.sqlite3");
+    let dummy_logs = tmp.join("metric_probe.jsonl");
+    std::fs::write(&dummy_db, vec![0u8; 1024]).unwrap();
+    std::fs::write(&dummy_dedup, vec![0u8; 512]).unwrap();
+    std::fs::write(&dummy_logs, vec![0u8; 128]).unwrap();
+    let base_usage = compute_storage_usage(&media, &uploads, &dummy_db, &dummy_dedup, &dummy_logs, None);
+    let mut wal_os = dummy_db.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    std::fs::write(std::path::PathBuf::from(wal_os), vec![0u8; 4096]).unwrap();
+    let wal_usage = compute_storage_usage(&media, &uploads, &dummy_db, &dummy_dedup, &dummy_logs, None);
+    assert_eq!(wal_usage.db_bytes, base_usage.db_bytes + 4096);
+
+    // 4. classify_failure_reason 正确归类冻结、过期与非群成员错误
+    assert_eq!(
+        classify_failure_reason("失败", "FROZEN_METHOD_INVALID"),
+        "账号失效 / 掉线"
+    );
+    assert_eq!(
+        classify_failure_reason("失败", "SESSION_EXPIRED"),
+        "账号失效 / 掉线"
+    );
+    assert_eq!(
+        classify_failure_reason("失败", "USER_NOT_PARTICIPANT"),
+        "群禁言 / 无权限"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
