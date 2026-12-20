@@ -209,17 +209,19 @@ pub(super) async fn run_restriction_check(
             mgr.record_item(&task_id, &key, idx as i64, &label, "@SpamBot", "执行中", "正在向 @SpamBot 查询状态");
             let res = check_account_restriction(&acc, &settings, &mgr.history_pool, &cancel).await;
 
-            acc.restriction_status = res.status.clone();
-            acc.restriction_checked_at = res.checked_at;
-            acc.restriction_note = res.note.clone();
-            acc.restriction_raw = res.raw;
-            acc.restriction_until = res.until;
-            if res.status == "登录失效" {
-                acc.status = "登录失效".into();
+            if res.status != "已停止" {
+                acc.restriction_status = res.status.clone();
+                acc.restriction_checked_at = res.checked_at;
+                acc.restriction_note = res.note.clone();
+                acc.restriction_raw = res.raw;
+                acc.restriction_until = res.until;
+                if res.status == "登录失效" {
+                    acc.status = "登录失效".into();
+                }
+                acc.updated_at = now_str();
+                let _ = mgr.storage.upsert_account(&acc);
+                mgr.emit_account(&acc);
             }
-            acc.updated_at = now_str();
-            let _ = mgr.storage.upsert_account(&acc);
-            mgr.emit_account(&acc);
 
             mgr.record_item(&task_id, &key, idx as i64, &label, "@SpamBot", &res.status, &res.note);
             mgr.append_log(&acc.phone, "双向检测", &res.status, &res.note);

@@ -119,8 +119,8 @@ pub fn record_warmup_success_and_maybe_graduate(
         let _ = storage.set_meta_value("account_warmup_runs_json", &serialized);
     }
 
-    let rm = remove_tag.trim();
-    let ad = add_tag.trim();
+    let rm = remove_tag.trim().trim_start_matches('#').trim();
+    let ad = add_tag.trim().trim_start_matches('#').trim();
     if graduate_after_runs == 0 || next_count < graduate_after_runs || (rm.is_empty() && ad.is_empty()) {
         return (next_count, None);
     }
@@ -146,6 +146,35 @@ pub fn record_warmup_success_and_maybe_graduate(
     } else {
         (next_count, None)
     }
+}
+
+/// 删除账号时同步清理养号累计次数台账中的孤儿条目（与 `WARMUP_RUNS_LOCK` 互斥，避免幽灵账号虚增指标）。
+pub fn prune_warmup_runs_for_accounts(
+    storage: &crate::storage::Storage,
+    account_ids: &[String],
+) -> usize {
+    if account_ids.is_empty() {
+        return 0;
+    }
+    let _guard = WARMUP_RUNS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut counts: HashMap<String, u32> = storage
+        .get_meta_value("account_warmup_runs_json")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let mut removed = 0usize;
+    for id in account_ids {
+        if counts.remove(id).is_some() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        if let Ok(serialized) = serde_json::to_string(&counts) {
+            let _ = storage.set_meta_value("account_warmup_runs_json", &serialized);
+        }
+    }
+    removed
 }
 
 fn default_true_wu() -> bool {

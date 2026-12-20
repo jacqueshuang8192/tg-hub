@@ -11373,3 +11373,256 @@ async fn test_round58_proxy_import_rbac_apikey_tag_norm_and_readable_audit() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round59_scoped_login_tags_api_fallback_isolation_owner_check_and_stats_prune() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::accounts::import_export::{ImportStringSessionReq, import_string_sessions};
+    use crate::api::accounts::normalize_tags;
+    use crate::api::accounts::phone_login::persist_logged_in_account;
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, AutoReplyRule, SseEvent};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::{
+        load_auto_reply_rule_stats, record_auto_reply_rule_hit,
+        record_warmup_success_and_maybe_graduate,
+    };
+    use crate::telegram::account_ops::{PhoneLoginManager, ensure_pending_login_owner};
+    use crate::telegram::history_ops::HistoryClientPool;
+    use crate::telegram::session::{
+        TelethonSessionData, build_account_metadata_json, encode_telethon_string_session,
+        pick_deterministic_device_profile, read_account_metadata,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r59_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(tmp.join("sessions")).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _sse_rx) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    // 1. normalize_tags 剥离前导 '#' 并忽略大小写去重
+    let tags = normalize_tags(&[
+        "#VIP".into(),
+        "vip".into(),
+        "  ##华东区 ".into(),
+        "#".into(),
+    ]);
+    assert_eq!(tags, vec!["VIP".to_string(), "华东区".to_string()]);
+
+    // 2. 标签隔离运营登录新主号（默认携带 ["主号"] 标签）时，自动追加首个授权标签而非让新号立即不可见
+    let scoped_east = AuthPrincipal {
+        username: "op_east".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["华东区".into()],
+    };
+    let new_master = AccountRecord {
+        id: "acc-r59-master".into(),
+        session_path: tmp.join("sessions/master_east.session").to_string_lossy().to_string(),
+        json_path: tmp.join("sessions/master_east.json").to_string_lossy().to_string(),
+        phone: "+8613900001111".into(),
+        fingerprint: "fp-r59-master".into(),
+        name: "East Master".into(),
+        username: "east_master".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: "x".repeat(150),
+        tags: vec!["主号".into()],
+        is_master: true,
+        created_at: now_str(),
+        updated_at: now_str(),
+    };
+    let saved = persist_logged_in_account(&state, &scoped_east, new_master, "", "手机号登录")
+        .await
+        .unwrap();
+    assert!(scoped_east.allows_account(&saved));
+    assert!(saved.tags.iter().any(|t| t == "主号"));
+    assert!(saved.tags.iter().any(|t| t == "华东区"));
+    assert_eq!(saved.remark.chars().count(), 100);
+
+    // 3. 跨租户 API 凭据隔离：team_b 账号持有私有 api_id/api_hash，team_a 运营导入 StringSession 时不得继承 team_b 凭据
+    let team_b_json_path = tmp.join("sessions/team_b.json");
+    let team_b_meta = build_account_metadata_json(
+        99887766,
+        "0123456789abcdef0123456789abcdef",
+        "+8613800002222",
+        "TeamB",
+        "",
+        "teamb",
+        &pick_deterministic_device_profile(&[7u8; 256]),
+    );
+    std::fs::write(
+        &team_b_json_path,
+        serde_json::to_vec_pretty(&team_b_meta).unwrap(),
+    )
+    .unwrap();
+    let team_b_acc = AccountRecord {
+        id: "acc-r59-teamb".into(),
+        session_path: tmp.join("sessions/team_b.session").to_string_lossy().to_string(),
+        json_path: team_b_json_path.to_string_lossy().to_string(),
+        phone: "+8613800002222".into(),
+        fingerprint: "fp-r59-teamb".into(),
+        name: "TeamB".into(),
+        username: "teamb".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec!["team_b".into()],
+        is_master: false,
+        created_at: now_str(),
+        updated_at: now_str(),
+    };
+    storage.upsert_account(&team_b_acc).unwrap();
+
+    let raw_ss = encode_telethon_string_session(&TelethonSessionData {
+        dc_id: 2,
+        server_address: "149.154.167.51".into(),
+        port: 443,
+        auth_key: [0x42u8; 256],
+    })
+    .unwrap();
+    let scoped_a = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["team_a".into()],
+    };
+    let import_res = import_string_sessions(
+        State(state.clone()),
+        Extension(scoped_a.clone()),
+        Json(ImportStringSessionReq {
+            sessions_text: raw_ss,
+            api_id: None,
+            api_hash: None,
+            remark: "team_a_ss".into(),
+            tags: vec![],
+            connection: None,
+            auto_assign_proxy: false,
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(import_res.added, 1);
+    let imported = &import_res.accounts[0];
+    assert!(scoped_a.allows_account(imported));
+    let imported_meta = read_account_metadata(std::path::Path::new(&imported.json_path)).unwrap();
+    assert_eq!(
+        imported_meta.api_id, 2040,
+        "scoped operator must NOT inherit another tenant's private api_id"
+    );
+    assert_ne!(imported_meta.api_hash, "0123456789abcdef0123456789abcdef");
+
+    // 4. 在线登录会话归属隔离：仅发起者本人或 admin 可推进/取消，其他非管理员成员被 403 拒绝
+    assert!(ensure_pending_login_owner("op_a", "op_a", false).is_ok());
+    assert!(ensure_pending_login_owner("op_a", "OP_A", false).is_ok());
+    assert!(ensure_pending_login_owner("op_a", "admin", true).is_ok());
+    let cross_err = ensure_pending_login_owner("op_a", "op_b", false).unwrap_err();
+    assert_eq!(cross_err.into_response().status(), StatusCode::FORBIDDEN);
+
+    // 5. 级联清理孤儿元数据：删除账号清理养号计数、删除自动回复规则清理规则命中统计
+    let (cnt, _) = record_warmup_success_and_maybe_graduate(&storage, &saved.id, 0, "", "");
+    assert_eq!(cnt, 1);
+    assert_eq!(storage.list_warmup_runs().get(&saved.id).copied(), Some(1));
+    assert_eq!(storage.delete_accounts(&[saved.id.clone()]).unwrap(), 1);
+    assert!(
+        !storage.list_warmup_runs().contains_key(&saved.id),
+        "deleting account must prune orphan warmup_runs entry"
+    );
+
+    let rule = AutoReplyRule {
+        id: "rule-r59-del".into(),
+        name: "R59 测试规则".into(),
+        enabled: true,
+        priority: 10,
+        match_mode: "contains".into(),
+        keywords: vec!["价格".into()],
+        exclude_keywords: vec![],
+        reply_text: "您好".into(),
+        parse_mode: "plain".into(),
+        image_path: None,
+        file_path: None,
+        no_webpage: false,
+        notify_on_hit: false,
+        cooldown_minutes: 60,
+        ai_enabled: false,
+        ai_prompt: String::new(),
+        auto_lead_tag: String::new(),
+        auto_lead_status: String::new(),
+        auto_assign_to: String::new(),
+        created_at: now_str(),
+        updated_at: now_str(),
+    };
+    storage.upsert_auto_reply_rule(&rule).unwrap();
+    record_auto_reply_rule_hit(&storage, &rule.id, false, false);
+    assert!(load_auto_reply_rule_stats(&storage).contains_key(&rule.id));
+    assert!(storage.delete_auto_reply_rule(&rule.id).unwrap());
+    assert!(
+        !load_auto_reply_rule_stats(&storage).contains_key(&rule.id),
+        "deleting auto-reply rule must prune orphan rule_stats entry"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

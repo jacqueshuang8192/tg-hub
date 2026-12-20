@@ -36,7 +36,7 @@ pub use relay_tasks::{
 };
 #[cfg(test)]
 pub use relay_tasks::{compute_backfill_watermark, group_relay_units};
-pub use warmup_tasks::WarmupTaskConfig;
+pub use warmup_tasks::{WarmupTaskConfig, prune_warmup_runs_for_accounts};
 #[cfg(test)]
 pub use warmup_tasks::{
     record_warmup_success_and_maybe_graduate, should_count_warmup_account_success,

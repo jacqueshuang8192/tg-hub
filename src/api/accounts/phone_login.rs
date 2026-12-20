@@ -45,6 +45,7 @@ pub struct PhoneLoginStartReq {
 
 pub async fn phone_login_start(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<PhoneLoginStartReq>,
 ) -> AppResult<Json<crate::telegram::account_ops::PhoneLoginStepResult>> {
     let settings = state.storage.get_settings()?;
@@ -55,7 +56,14 @@ pub async fn phone_login_start(
     };
     let res = state
         .phone_logins
-        .start_login(&req.phone, req.api_id, &req.api_hash, proxy, conn)
+        .start_login(
+            &req.phone,
+            req.api_id,
+            &req.api_hash,
+            proxy,
+            conn,
+            &principal.username,
+        )
         .await?;
     Ok(Json(res))
 }
@@ -107,14 +115,23 @@ pub(crate) async fn persist_logged_in_account(
         existing.restriction_note.clear();
         existing.restriction_raw.clear();
         existing.restriction_until.clear();
-        if !remark.trim().is_empty() {
-            existing.remark = remark.trim().to_string();
+        let clean_remark: String = remark.trim().chars().take(100).collect();
+        if !clean_remark.is_empty() {
+            existing.remark = clean_remark;
         }
         if new_acc.connection.mode != ConnectionMode::Global {
             existing.connection = new_acc.connection;
         }
         existing.updated_at = now_str();
-        state.storage.upsert_account(&existing)?;
+        if let Err(err) = state.storage.upsert_account(&existing) {
+            if existing.session_path != old_sess {
+                let _ = std::fs::remove_file(PathBuf::from(&existing.session_path));
+            }
+            if existing.json_path != old_json {
+                let _ = std::fs::remove_file(PathBuf::from(&existing.json_path));
+            }
+            return Err(err);
+        }
         state.history_pool.force_evict(&existing.id).await;
         if old_sess != existing.session_path {
             let _ = std::fs::remove_file(PathBuf::from(old_sess));
@@ -132,12 +149,25 @@ pub(crate) async fn persist_logged_in_account(
         );
         Ok(existing)
     } else {
-        if principal.is_account_scoped() && new_acc.tags.is_empty() {
+        // 标签隔离主体新登录的主号默认带有「主号」标签，必须按 allows_account 判断并补齐首个授权标签，避免刚登录即不可见
+        if principal.is_account_scoped() && !principal.allows_account(&new_acc) {
             if let Some(first_tag) = principal.allowed_tags.first() {
-                new_acc.tags = vec![first_tag.clone()];
+                if !new_acc
+                    .tags
+                    .iter()
+                    .any(|t| t.trim().eq_ignore_ascii_case(first_tag))
+                {
+                    new_acc.tags.push(first_tag.clone());
+                }
             }
         }
-        state.storage.upsert_account(&new_acc)?;
+        let clean_remark: String = new_acc.remark.trim().chars().take(100).collect();
+        new_acc.remark = clean_remark;
+        if let Err(err) = state.storage.upsert_account(&new_acc) {
+            let _ = std::fs::remove_file(PathBuf::from(&new_acc.session_path));
+            let _ = std::fs::remove_file(PathBuf::from(&new_acc.json_path));
+            return Err(err);
+        }
         state.tasks.emit_account(&new_acc);
         state.tasks.append_audit_log(
             &new_acc.phone,
@@ -159,7 +189,14 @@ pub async fn phone_login_submit(
     let masters_dir = state.config.manual_masters_dir();
     let mut res = state
         .phone_logins
-        .submit_secret(&req.login_id, &req.secret, &masters_dir, &req.remark)
+        .submit_secret(
+            &req.login_id,
+            &req.secret,
+            &masters_dir,
+            &req.remark,
+            &principal.username,
+            principal.role == "admin",
+        )
         .await?;
     if let Some(new_acc) = res.account.clone() {
         let final_acc =
@@ -172,9 +209,13 @@ pub async fn phone_login_submit(
 
 pub async fn phone_login_cancel(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(login_id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
-    state.phone_logins.cancel(&login_id).await;
+    state
+        .phone_logins
+        .cancel(&login_id, &principal.username, principal.role == "admin")
+        .await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -190,6 +231,7 @@ pub struct QrLoginStartReq {
 /// 发起原生 Telegram 二维码扫码登录，返回 `tg://login?token=...` 与有效期。
 pub async fn qr_login_start(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<QrLoginStartReq>,
 ) -> AppResult<Json<crate::telegram::account_ops::QrLoginStepResult>> {
     let settings = state.storage.get_settings()?;
@@ -200,7 +242,13 @@ pub async fn qr_login_start(
     };
     let res = state
         .phone_logins
-        .start_qr_login(req.api_id, &req.api_hash, proxy, conn)
+        .start_qr_login(
+            req.api_id,
+            &req.api_hash,
+            proxy,
+            conn,
+            &principal.username,
+        )
         .await?;
     Ok(Json(res))
 }
@@ -221,7 +269,13 @@ pub async fn qr_login_poll(
     let masters_dir = state.config.manual_masters_dir();
     let mut res = state
         .phone_logins
-        .poll_qr_login(&req.login_id, &masters_dir, &req.remark)
+        .poll_qr_login(
+            &req.login_id,
+            &masters_dir,
+            &req.remark,
+            &principal.username,
+            principal.role == "admin",
+        )
         .await?;
     if let Some(new_acc) = res.account.clone() {
         let final_acc =
@@ -249,7 +303,14 @@ pub async fn qr_login_password(
     let masters_dir = state.config.manual_masters_dir();
     let mut res = state
         .phone_logins
-        .submit_qr_password(&req.login_id, &req.password, &masters_dir, &req.remark)
+        .submit_qr_password(
+            &req.login_id,
+            &req.password,
+            &masters_dir,
+            &req.remark,
+            &principal.username,
+            principal.role == "admin",
+        )
         .await?;
     if let Some(new_acc) = res.account.clone() {
         let final_acc =
@@ -262,8 +323,12 @@ pub async fn qr_login_password(
 
 pub async fn qr_login_cancel(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(login_id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
-    state.phone_logins.cancel(&login_id).await;
+    state
+        .phone_logins
+        .cancel(&login_id, &principal.username, principal.role == "admin")
+        .await?;
     Ok(Json(json!({ "ok": true })))
 }

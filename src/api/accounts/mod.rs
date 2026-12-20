@@ -364,11 +364,17 @@ pub async fn batch_update_remark(
     Ok(Json(json!({ "updated": updated })))
 }
 
-/// 规范化账号标签数组：去空格、去重、单标签最多 24 字符、单号最多 12 个标签。
+/// 规范化账号标签数组：去空格、去前导 `#`、去重、单标签最多 24 字符、单号最多 12 个标签。
 pub fn normalize_tags(raw: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for t in raw {
-        let cleaned: String = t.trim().chars().take(24).collect();
+        let cleaned: String = t
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .take(24)
+            .collect();
         if cleaned.is_empty() {
             continue;
         }

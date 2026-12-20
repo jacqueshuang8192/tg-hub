@@ -251,8 +251,14 @@ pub async fn check_account_restriction(
             };
         }
         Ok(Err(e)) => {
+            let st = if is_auth_invalid_error(&e) {
+                lease.invalidate().await;
+                "登录失效"
+            } else {
+                "检测失败"
+            };
             return RestrictionCheckResult {
-                status: "检测失败".into(),
+                status: st.into(),
                 note: safe_invocation_error(&e),
                 raw: String::new(),
                 until: String::new(),
@@ -288,6 +294,12 @@ pub async fn check_account_restriction(
     {
         Ok(Ok(m)) => m,
         Ok(Err(e)) => {
+            let st = if is_auth_invalid_error(&e) {
+                lease.invalidate().await;
+                "登录失效"
+            } else {
+                "检测失败"
+            };
             let note = match &e {
                 grammers_mtsender::InvocationError::Rpc(rpc)
                     if rpc.name == "YOU_BLOCKED_USER" =>
@@ -297,7 +309,7 @@ pub async fn check_account_restriction(
                 _ => safe_invocation_error(&e),
             };
             return RestrictionCheckResult {
-                status: "检测失败".into(),
+                status: st.into(),
                 note,
                 raw: String::new(),
                 until: String::new(),
@@ -1262,6 +1274,7 @@ where
 
 pub struct PendingLogin {
     pub managed: ManagedClient,
+    pub owner: String,
     pub phone: String,
     pub api_id: i32,
     pub api_hash: String,
@@ -1271,6 +1284,14 @@ pub struct PendingLogin {
     pub password_token: Option<PasswordToken>,
     pub connection: AccountConnection,
     pub created_at: Instant,
+}
+
+/// 校验多用户在线登录会话归属：仅允许发起该会话的操作人或超级管理员推进/取消，防止跨账号劫持。
+pub fn ensure_pending_login_owner(owner: &str, actor: &str, is_admin: bool) -> AppResult<()> {
+    if is_admin || owner.trim().is_empty() || owner.trim().eq_ignore_ascii_case(actor.trim()) {
+        return Ok(());
+    }
+    Err(AppError::forbidden("无权操作其他成员发起的在线登录会话"))
 }
 
 #[derive(Default)]
@@ -1391,10 +1412,13 @@ async fn finalize_logged_in_user(
         restriction_raw: String::new(),
         restriction_until: String::new(),
         connection: guard.connection.clone(),
-        remark: if remark.trim().is_empty() {
-            default_remark.into()
-        } else {
-            remark.trim().to_string()
+        remark: {
+            let clean: String = remark.trim().chars().take(100).collect();
+            if clean.is_empty() {
+                default_remark.into()
+            } else {
+                clean
+            }
         },
         tags: vec!["主号".into()],
         is_master: true,
@@ -1415,6 +1439,7 @@ impl PhoneLoginManager {
         api_hash: &str,
         proxy: Option<ProxyConfig>,
         connection: AccountConnection,
+        owner: &str,
     ) -> AppResult<PhoneLoginStepResult> {
         let phone = normalize_phone(raw_phone)?;
         let trimmed_hash = api_hash.trim();
@@ -1448,6 +1473,7 @@ impl PhoneLoginManager {
         let login_id = uuid::Uuid::new_v4().to_string();
         let pending = Arc::new(Mutex::new(PendingLogin {
             managed,
+            owner: owner.trim().to_string(),
             phone,
             api_id,
             api_hash: trimmed_hash.to_string(),
@@ -1475,6 +1501,8 @@ impl PhoneLoginManager {
         secret: &str,
         masters_dir: &Path,
         remark: &str,
+        actor: &str,
+        is_admin: bool,
     ) -> AppResult<PhoneLoginStepResult> {
         let entry = {
             let map = self.sessions.lock().await;
@@ -1483,6 +1511,7 @@ impl PhoneLoginManager {
         .ok_or_else(|| AppError::bad_request("登录会话不存在或已过期，请重新请求验证码"))?;
 
         let mut guard = entry.lock().await;
+        ensure_pending_login_owner(&guard.owner, actor, is_admin)?;
         let trimmed = secret.trim();
         if trimmed.is_empty() {
             return Err(AppError::bad_request("请输入验证码或两步验证密码"));
@@ -1566,6 +1595,7 @@ impl PhoneLoginManager {
         api_hash: &str,
         proxy: Option<ProxyConfig>,
         connection: AccountConnection,
+        owner: &str,
     ) -> AppResult<QrLoginStepResult> {
         let trimmed_hash = api_hash.trim();
         if api_id <= 0
@@ -1656,6 +1686,7 @@ impl PhoneLoginManager {
         let login_id = uuid::Uuid::new_v4().to_string();
         let pending = Arc::new(Mutex::new(PendingLogin {
             managed,
+            owner: owner.trim().to_string(),
             phone: String::new(),
             api_id,
             api_hash: trimmed_hash.to_string(),
@@ -1685,6 +1716,8 @@ impl PhoneLoginManager {
         login_id: &str,
         masters_dir: &Path,
         remark: &str,
+        actor: &str,
+        is_admin: bool,
     ) -> AppResult<QrLoginStepResult> {
         let entry = {
             let map = self.sessions.lock().await;
@@ -1693,6 +1726,7 @@ impl PhoneLoginManager {
         .ok_or_else(|| AppError::bad_request("扫码登录会话不存在或已过期，请重新生成二维码"))?;
 
         let mut guard = entry.lock().await;
+        ensure_pending_login_owner(&guard.owner, actor, is_admin)?;
         if let Some(ref pw_tok) = guard.password_token {
             return Ok(QrLoginStepResult {
                 login_id: login_id.to_string(),
@@ -1835,9 +1869,11 @@ impl PhoneLoginManager {
         password: &str,
         masters_dir: &Path,
         remark: &str,
+        actor: &str,
+        is_admin: bool,
     ) -> AppResult<QrLoginStepResult> {
         let step = self
-            .submit_secret(login_id, password, masters_dir, remark)
+            .submit_secret(login_id, password, masters_dir, remark, actor, is_admin)
             .await?;
         Ok(QrLoginStepResult {
             login_id: step.login_id,
@@ -1850,8 +1886,18 @@ impl PhoneLoginManager {
         })
     }
 
-    pub async fn cancel(&self, login_id: &str) {
-        self.sessions.lock().await.remove(login_id);
+    pub async fn cancel(&self, login_id: &str, actor: &str, is_admin: bool) -> AppResult<()> {
+        let entry = {
+            let map = self.sessions.lock().await;
+            map.get(login_id).cloned()
+        };
+        if let Some(entry) = entry {
+            let guard = entry.lock().await;
+            ensure_pending_login_owner(&guard.owner, actor, is_admin)?;
+            drop(guard);
+            self.sessions.lock().await.remove(login_id);
+        }
+        Ok(())
     }
 
     /// 优雅停机时清空全部挂起的交互式登录连接，避免残留 MTProto Socket。
@@ -1905,13 +1951,21 @@ pub async fn list_active_devices(
     history_pool: &Arc<HistoryClientPool>,
 ) -> AppResult<Vec<ActiveDeviceInfo>> {
     let lease = history_pool.acquire_task_session(account, settings).await?;
-    let res = tokio::time::timeout(
+    let res = match tokio::time::timeout(
         Duration::from_secs(20),
         lease.client().invoke(&tl::functions::account::GetAuthorizations {}),
     )
     .await
-    .map_err(|_| AppError::bad_request("读取登录设备超时"))?
-    .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            if is_auth_invalid_error(&e) {
+                lease.invalidate().await;
+            }
+            return Err(AppError::bad_request(safe_invocation_error(&e)));
+        }
+        Err(_) => return Err(AppError::bad_request("读取登录设备超时")),
+    };
 
     let tl::enums::account::Authorizations::Authorizations(auths) = res;
     let out = auths
@@ -1952,25 +2006,41 @@ pub async fn kick_account_devices(
         let hash: i64 = raw
             .parse()
             .map_err(|_| AppError::bad_request("无效的设备 Hash"))?;
-        tokio::time::timeout(
+        match tokio::time::timeout(
             Duration::from_secs(20),
             lease
                 .client()
                 .invoke(&tl::functions::account::ResetAuthorization { hash }),
         )
         .await
-        .map_err(|_| AppError::bad_request("踢出设备超时"))?
-        .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                if is_auth_invalid_error(&e) {
+                    lease.invalidate().await;
+                }
+                return Err(AppError::bad_request(safe_invocation_error(&e)));
+            }
+            Err(_) => return Err(AppError::bad_request("踢出设备超时")),
+        }
     } else {
-        tokio::time::timeout(
+        match tokio::time::timeout(
             Duration::from_secs(20),
             lease
                 .client()
                 .invoke(&tl::functions::auth::ResetAuthorizations {}),
         )
         .await
-        .map_err(|_| AppError::bad_request("踢出全部其他设备超时"))?
-        .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                if is_auth_invalid_error(&e) {
+                    lease.invalidate().await;
+                }
+                return Err(AppError::bad_request(safe_invocation_error(&e)));
+            }
+            Err(_) => return Err(AppError::bad_request("踢出全部其他设备超时")),
+        }
     }
     Ok(())
 }
@@ -1981,13 +2051,21 @@ pub async fn get_twofa_status(
     history_pool: &Arc<HistoryClientPool>,
 ) -> AppResult<TwoFaStatus> {
     let lease = history_pool.acquire_task_session(account, settings).await?;
-    let res = tokio::time::timeout(
+    let res = match tokio::time::timeout(
         Duration::from_secs(20),
         lease.client().invoke(&tl::functions::account::GetPassword {}),
     )
     .await
-    .map_err(|_| AppError::bad_request("读取两步验证状态超时"))?
-    .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            if is_auth_invalid_error(&e) {
+                lease.invalidate().await;
+            }
+            return Err(AppError::bad_request(safe_invocation_error(&e)));
+        }
+        Err(_) => return Err(AppError::bad_request("读取两步验证状态超时")),
+    };
 
     let tl::enums::account::Password::Password(pw) = res;
     Ok(TwoFaStatus {
@@ -2032,13 +2110,21 @@ pub async fn update_twofa_password(
     hint: &str,
 ) -> AppResult<()> {
     let lease = history_pool.acquire_task_session(account, settings).await?;
-    let res = tokio::time::timeout(
+    let res = match tokio::time::timeout(
         Duration::from_secs(20),
         lease.client().invoke(&tl::functions::account::GetPassword {}),
     )
     .await
-    .map_err(|_| AppError::bad_request("读取两步验证参数超时"))?
-    .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            if is_auth_invalid_error(&e) {
+                lease.invalidate().await;
+            }
+            return Err(AppError::bad_request(safe_invocation_error(&e)));
+        }
+        Err(_) => return Err(AppError::bad_request("读取两步验证参数超时")),
+    };
 
     let tl::enums::account::Password::Password(pw) = res;
 
@@ -2134,7 +2220,7 @@ pub async fn update_twofa_password(
         )
     };
 
-    tokio::time::timeout(
+    match tokio::time::timeout(
         Duration::from_secs(20),
         lease
             .client()
@@ -2144,8 +2230,16 @@ pub async fn update_twofa_password(
             }),
     )
     .await
-    .map_err(|_| AppError::bad_request("更新两步验证密码超时"))?
-    .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            if is_auth_invalid_error(&e) {
+                lease.invalidate().await;
+            }
+            return Err(AppError::bad_request(safe_invocation_error(&e)));
+        }
+        Err(_) => return Err(AppError::bad_request("更新两步验证密码超时")),
+    }
 
     Ok(())
 }
@@ -2164,7 +2258,7 @@ pub async fn apply_account_privacy(
     let mut applied = Vec::new();
 
     if hide_phone {
-        tokio::time::timeout(
+        match tokio::time::timeout(
             Duration::from_secs(20),
             lease.client().invoke(&tl::functions::account::SetPrivacy {
                 key: tl::enums::InputPrivacyKey::PhoneNumber,
@@ -2172,8 +2266,19 @@ pub async fn apply_account_privacy(
             }),
         )
         .await
-        .map_err(|_| AppError::bad_request("设置隐藏手机号超时"))?
-        .map_err(|e| AppError::bad_request(format!("隐藏手机号失败: {}", safe_invocation_error(&e))))?;
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                if is_auth_invalid_error(&e) {
+                    lease.invalidate().await;
+                }
+                return Err(AppError::bad_request(format!(
+                    "隐藏手机号失败: {}",
+                    safe_invocation_error(&e)
+                )));
+            }
+            Err(_) => return Err(AppError::bad_request("设置隐藏手机号超时")),
+        }
 
         let _ = tokio::time::timeout(
             Duration::from_secs(15),
@@ -2187,7 +2292,7 @@ pub async fn apply_account_privacy(
     }
 
     if restrict_group_invite {
-        tokio::time::timeout(
+        match tokio::time::timeout(
             Duration::from_secs(20),
             lease.client().invoke(&tl::functions::account::SetPrivacy {
                 key: tl::enums::InputPrivacyKey::ChatInvite,
@@ -2195,13 +2300,24 @@ pub async fn apply_account_privacy(
             }),
         )
         .await
-        .map_err(|_| AppError::bad_request("设置禁止陌生人拉群超时"))?
-        .map_err(|e| AppError::bad_request(format!("禁止陌生人拉群失败: {}", safe_invocation_error(&e))))?;
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                if is_auth_invalid_error(&e) {
+                    lease.invalidate().await;
+                }
+                return Err(AppError::bad_request(format!(
+                    "禁止陌生人拉群失败: {}",
+                    safe_invocation_error(&e)
+                )));
+            }
+            Err(_) => return Err(AppError::bad_request("设置禁止陌生人拉群超时")),
+        }
         applied.push("禁止陌生人拉群".to_string());
     }
 
     if hide_last_seen {
-        tokio::time::timeout(
+        match tokio::time::timeout(
             Duration::from_secs(20),
             lease.client().invoke(&tl::functions::account::SetPrivacy {
                 key: tl::enums::InputPrivacyKey::StatusTimestamp,
@@ -2209,13 +2325,24 @@ pub async fn apply_account_privacy(
             }),
         )
         .await
-        .map_err(|_| AppError::bad_request("设置隐藏上线时间超时"))?
-        .map_err(|e| AppError::bad_request(format!("隐藏上线时间失败: {}", safe_invocation_error(&e))))?;
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                if is_auth_invalid_error(&e) {
+                    lease.invalidate().await;
+                }
+                return Err(AppError::bad_request(format!(
+                    "隐藏上线时间失败: {}",
+                    safe_invocation_error(&e)
+                )));
+            }
+            Err(_) => return Err(AppError::bad_request("设置隐藏上线时间超时")),
+        }
         applied.push("隐藏上线时间".to_string());
     }
 
     if hide_forwards {
-        tokio::time::timeout(
+        match tokio::time::timeout(
             Duration::from_secs(20),
             lease.client().invoke(&tl::functions::account::SetPrivacy {
                 key: tl::enums::InputPrivacyKey::Forwards,
@@ -2223,10 +2350,19 @@ pub async fn apply_account_privacy(
             }),
         )
         .await
-        .map_err(|_| AppError::bad_request("设置隐藏转发来源链接超时"))?
-        .map_err(|e| {
-            AppError::bad_request(format!("隐藏转发来源链接失败: {}", safe_invocation_error(&e)))
-        })?;
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                if is_auth_invalid_error(&e) {
+                    lease.invalidate().await;
+                }
+                return Err(AppError::bad_request(format!(
+                    "隐藏转发来源链接失败: {}",
+                    safe_invocation_error(&e)
+                )));
+            }
+            Err(_) => return Err(AppError::bad_request("设置隐藏转发来源链接超时")),
+        }
         applied.push("隐藏转发来源链接".to_string());
     }
 

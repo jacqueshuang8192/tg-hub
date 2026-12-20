@@ -763,10 +763,14 @@ impl Storage {
     }
 
     pub fn delete_accounts(&self, ids: &[String]) -> AppResult<usize> {
-        match &self.backend {
-            DbBackend::Sqlite(s) => s.delete_accounts(ids),
-            DbBackend::Mysql(m) => m.delete_accounts(ids),
+        let count = match &self.backend {
+            DbBackend::Sqlite(s) => s.delete_accounts(ids)?,
+            DbBackend::Mysql(m) => m.delete_accounts(ids)?,
+        };
+        if !ids.is_empty() {
+            let _ = crate::tasks::workers::prune_warmup_runs_for_accounts(self, ids);
         }
+        Ok(count)
     }
 
     // ---------- Joined Groups Cache ----------
@@ -1638,10 +1642,14 @@ impl Storage {
     }
 
     pub fn delete_auto_reply_rule(&self, id: &str) -> AppResult<bool> {
-        match &self.backend {
-            DbBackend::Sqlite(s) => s.delete_auto_reply_rule(id),
-            DbBackend::Mysql(m) => m.delete_auto_reply_rule(id),
+        let deleted = match &self.backend {
+            DbBackend::Sqlite(s) => s.delete_auto_reply_rule(id)?,
+            DbBackend::Mysql(m) => m.delete_auto_reply_rule(id)?,
+        };
+        if deleted {
+            let _ = crate::tasks::workers::reset_auto_reply_rule_stats(self, Some(id));
         }
+        Ok(deleted)
     }
 
     // ---------- Persistent Auto-Reply Cooldowns ----------

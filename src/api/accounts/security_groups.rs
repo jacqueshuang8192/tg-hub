@@ -415,7 +415,15 @@ pub async fn list_devices(
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
-    let devices = list_active_devices(&acc, &settings, &state.history_pool).await?;
+    let devices = match list_active_devices(&acc, &settings, &state.history_pool).await {
+        Ok(d) => d,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
     Ok(Json(json!({ "devices": devices })))
 }
 
@@ -437,7 +445,14 @@ pub async fn kick_devices(
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
-    kick_account_devices(&acc, &settings, &state.history_pool, req.hash.as_deref()).await?;
+    if let Err(e) =
+        kick_account_devices(&acc, &settings, &state.history_pool, req.hash.as_deref()).await
+    {
+        state
+            .tasks
+            .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+        return Err(e);
+    }
     let note = if req.hash.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() {
         "已踢出指定登录设备"
     } else {
@@ -460,7 +475,16 @@ pub async fn get_twofa(
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
-    Ok(Json(get_twofa_status(&acc, &settings, &state.history_pool).await?))
+    let st = match get_twofa_status(&acc, &settings, &state.history_pool).await {
+        Ok(v) => v,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    Ok(Json(st))
 }
 
 #[derive(Debug, Deserialize)]
@@ -486,7 +510,7 @@ pub async fn update_twofa(
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
-    update_twofa_password(
+    if let Err(e) = update_twofa_password(
         &acc,
         &settings,
         &state.history_pool,
@@ -494,7 +518,13 @@ pub async fn update_twofa(
         &req.new_password,
         &req.hint,
     )
-    .await?;
+    .await
+    {
+        state
+            .tasks
+            .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+        return Err(e);
+    }
     let msg = if req.new_password.is_empty() {
         "两步验证密码已关闭"
     } else {
@@ -555,8 +585,22 @@ pub async fn start_warmup_task(
     cfg.concurrency = cfg.concurrency.clamp(1, 5);
     cfg.reaction_probability = cfg.reaction_probability.min(100);
     cfg.graduate_after_runs = cfg.graduate_after_runs.min(365);
-    cfg.graduate_remove_tag = cfg.graduate_remove_tag.trim().chars().take(32).collect();
-    cfg.graduate_add_tag = cfg.graduate_add_tag.trim().chars().take(32).collect();
+    cfg.graduate_remove_tag = cfg
+        .graduate_remove_tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .take(24)
+        .collect();
+    cfg.graduate_add_tag = cfg
+        .graduate_add_tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .take(24)
+        .collect();
     if cfg.graduate_after_runs > 0 && principal.is_account_scoped() {
         let tag_allowed = |t: &str| {
             principal

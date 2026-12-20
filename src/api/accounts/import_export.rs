@@ -182,6 +182,7 @@ pub async fn import_accounts(
     let sessions_dir = state.config.sessions_dir();
     let storage = state.storage.clone();
     let tasks = state.tasks.clone();
+    let principal_for_scope = principal.clone();
 
     let summary = tokio::task::spawn_blocking(move || -> AppResult<ImportSummary> {
         // 按 `(来源/目录前缀小写, 小写主干名)` 配对 `.session` 与 `.json`，彻底避免 ZIP 内多子目录同名文件互相覆盖
@@ -275,9 +276,10 @@ pub async fn import_accounts(
         std::fs::create_dir_all(&sessions_dir)?;
 
         let existing = storage.list_accounts()?;
-        // 预先查一次默认 API 凭据（供纯 `.session` 无伴生 `.json` 时回退合成，同时为每个账号分配独立桌面端指纹）
+        // 预先查一次默认 API 凭据（仅从当前主体有权访问的账号配置中读取，防止标签隔离下跨分组泄漏 api_id/api_hash）
         let (fallback_api_id, fallback_api_hash) = existing
             .iter()
+            .filter(|a| principal_for_scope.allows_account(a))
             .find_map(|a| {
                 read_account_metadata(std::path::Path::new(&a.json_path))
                     .ok()
@@ -444,7 +446,8 @@ pub async fn import_accounts(
             if let Err(e) = storage.upsert_account(&acc) {
                 let _ = std::fs::remove_file(&final_sess);
                 let _ = std::fs::remove_file(&final_json);
-                return Err(e);
+                errors.push(format!("{sess_name}: 写入账号库失败 ({e})"));
+                continue;
             }
             tasks.emit_account(&acc);
             existing_fps.insert(fp, acc.id.clone());
@@ -504,7 +507,12 @@ pub async fn import_accounts(
                                     created_at: now.clone(),
                                     updated_at: now,
                                 };
-                                storage.upsert_account(&acc)?;
+                                if let Err(e) = storage.upsert_account(&acc) {
+                                    let _ = std::fs::remove_file(&sess_p);
+                                    let _ = std::fs::remove_file(&json_p);
+                                    errors.push(format!("{zip_name}: 写入账号库失败 ({e})"));
+                                    continue;
+                                }
                                 tasks.emit_account(&acc);
                                 existing_fps.insert(saved_fp, acc.id.clone());
                                 new_accounts.push(acc);
@@ -614,13 +622,18 @@ pub async fn import_string_sessions(
     let sessions_dir = state.config.sessions_dir();
     let storage = state.storage.clone();
     let tasks = state.tasks.clone();
+    let principal_for_scope = principal.clone();
 
     let summary = tokio::task::spawn_blocking(move || -> AppResult<ImportSummary> {
+        let existing = storage.list_accounts()?;
         let is_valid_hash =
             |h: &str| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit());
         let (mut api_id, mut api_hash) = (req_api_id, req_api_hash);
         if api_id <= 0 || !is_valid_hash(&api_hash) {
-            for acc in storage.list_accounts()? {
+            for acc in existing
+                .iter()
+                .filter(|a| principal_for_scope.allows_account(a))
+            {
                 if let Ok(meta) = read_account_metadata(std::path::Path::new(&acc.json_path)) {
                     api_id = meta.api_id;
                     api_hash = meta.api_hash;
@@ -635,7 +648,6 @@ pub async fn import_string_sessions(
 
         std::fs::create_dir_all(&sessions_dir)?;
 
-        let existing = storage.list_accounts()?;
         let mut existing_fps: HashSet<String> =
             existing.into_iter().map(|a| a.fingerprint).collect();
 
@@ -697,7 +709,8 @@ pub async fn import_string_sessions(
                             if let Err(e) = storage.upsert_account(&acc) {
                                 let _ = std::fs::remove_file(&sess_p);
                                 let _ = std::fs::remove_file(&json_p);
-                                return Err(e);
+                                errors.push(format!("第 {} 行写入账号库失败: {e}", idx + 1));
+                                continue;
                             }
                             tasks.emit_account(&acc);
                             existing_fps.insert(saved_fp);
