@@ -21,7 +21,9 @@ const draftCtrl = createDraftController()
 const initDraft = readSessionDraft(DRAFT_KEY)
 
 // 顶部分段切换：批量加群 vs 批量拉人进群
-const activeTab = ref<'join' | 'invite'>(store.inviteGroupDraftTargets ? 'invite' : 'join')
+const initialJoinTab = store.joinOpenTab || (store.inviteGroupDraftTargets ? 'invite' : 'join')
+if (store.joinOpenTab) store.joinOpenTab = ''
+const activeTab = ref<'join' | 'invite'>(initialJoinTab)
 
 // 批量拉人进群表单状态
 const inviteTaskName = ref('')
@@ -53,6 +55,15 @@ watch(
       store.inviteGroupDraftTargets = ''
       activeTab.value = 'invite'
     }
+  },
+)
+
+watch(
+  () => store.joinOpenTab,
+  (tab) => {
+    if (!tab) return
+    activeTab.value = tab
+    store.joinOpenTab = ''
   },
 )
 
@@ -283,9 +294,10 @@ function toggleAccount(id: string) {
 }
 
 function selectAllAccounts() {
-  selectedIds.value = new Set(
-    store.accounts.filter((a) => a.id !== syncExcludeMasterId.value).map((a) => a.id),
-  )
+  const candidates = store.accounts.filter((a) => a.id !== syncExcludeMasterId.value)
+  const healthy = candidates.filter((a) => !isAccountUnavailable(a.status))
+  const list = healthy.length > 0 ? healthy : candidates
+  selectedIds.value = new Set(list.map((a) => a.id))
 }
 
 function onLoadLinksFile(e: Event) {
@@ -446,6 +458,14 @@ async function saveJoinSchedule() {
   if (tags.length === 0 && ids.length === 0) {
     return toast('请勾选加群账号，或在下方填写动态分组标签', 'error')
   }
+  const baseIv = Number(groupInterval.value) || 0
+  const maxValCheck =
+    groupIntervalMax.value === '' || groupIntervalMax.value === null
+      ? null
+      : Number(groupIntervalMax.value)
+  if (maxValCheck !== null && Number.isFinite(maxValCheck) && maxValCheck > 0 && maxValCheck < baseIv) {
+    return toast('加群随机上限不能小于基础加群间隔', 'error')
+  }
   savingSched.value = true
   try {
     const parsed = await api.parseLinks(linksText.value)
@@ -491,6 +511,7 @@ async function saveJoinSchedule() {
 }
 
 async function refreshAndSyncMaster() {
+  if (syncLoading.value) return
   if (!syncMasterId.value) return toast('请先选择主号', 'error')
   syncLoading.value = true
   try {
@@ -526,6 +547,18 @@ async function createJoinTask() {
   const ids = Array.from(selectedIds.value).filter((id) => id !== syncExcludeMasterId.value)
   if (ids.length === 0) return toast('请先选择加群账号', 'error')
   if (!linksText.value.trim()) return toast('请填写目标群组/频道链接', 'error')
+  const maxValPre =
+    groupIntervalMax.value === '' || groupIntervalMax.value === null
+      ? null
+      : Number(groupIntervalMax.value)
+  if (
+    maxValPre !== null &&
+    Number.isFinite(maxValPre) &&
+    maxValPre > 0 &&
+    maxValPre < Number(groupInterval.value || 0)
+  ) {
+    return toast('加群随机上限不能小于基础加群间隔', 'error')
+  }
   creating.value = true
   try {
     const parsed = await api.parseLinks(linksText.value)
@@ -575,13 +608,31 @@ async function createJoinTask() {
 
 const joinTasks = computed(() => store.tasks.filter((t) => t.kind === 'join_groups'))
 
+const taskActionBusy = ref(false)
 async function stop(id: string) {
-  await api.stopTask(id).catch((e) => toast(e.message, 'error'))
+  if (taskActionBusy.value) return
+  taskActionBusy.value = true
+  try {
+    await api.stopTask(id)
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    taskActionBusy.value = false
+  }
 }
 async function resume(id: string) {
-  await api.resumeTask(id).catch((e) => toast(e.message, 'error'))
+  if (taskActionBusy.value) return
+  taskActionBusy.value = true
+  try {
+    await api.resumeTask(id)
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    taskActionBusy.value = false
+  }
 }
 async function del(id: string) {
+  if (taskActionBusy.value) return
   const ok = await askConfirm({
     title: '删除加群任务',
     message: '删除此加群任务及进度记录？已加入的群组不受影响。',
@@ -589,7 +640,14 @@ async function del(id: string) {
     danger: true,
   })
   if (!ok) return
-  await api.deleteTask(id).catch((e) => toast(e.message, 'error'))
+  taskActionBusy.value = true
+  try {
+    await api.deleteTask(id)
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    taskActionBusy.value = false
+  }
 }
 </script>
 

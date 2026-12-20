@@ -603,7 +603,7 @@ async function submit() {
 
   const isCaptureOnly = (props.mode === 'watch' || props.mode === 'keyword') && captureOnly.value
   const altTexts = altTextsRaw.value
-    .split(/\n---\n/)
+    .split(/^\s*---\s*$/m)
     .map((s) => s.trim())
     .filter(Boolean)
 
@@ -694,7 +694,9 @@ function openDedupLedger() {
   showDedupModal.value = true
 }
 
+const clearingDedup = ref(false)
 async function clearDedup() {
+  if (clearingDedup.value) return
   const ok = await askConfirm({
     title: '清空本地私信去重账本',
     message: `当前去重账本共记录 ${store.dedup.total} 个用户 ID（其中已发送 ${store.dedup.sent} 人）。\n清空后，历史已发送过的人员在后续任务中可能会再次收到私信。`,
@@ -702,40 +704,69 @@ async function clearDedup() {
     danger: true,
   })
   if (!ok) return
+  clearingDedup.value = true
   try {
     const res = await api.dedupClear()
     await refreshDashboard()
     toast(`已清空 ${res.cleared} 条去重记录`, 'success')
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    clearingDedup.value = false
   }
 }
 
+const taskActionBusy = ref(false)
 async function stop(id: string) {
-  await api.stopTask(id).catch((e) => toast(e.message, 'error'))
+  if (taskActionBusy.value) return
+  taskActionBusy.value = true
+  try {
+    await api.stopTask(id)
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    taskActionBusy.value = false
+  }
 }
 async function resume(id: string) {
-  await api.resumeTask(id).catch((e) => toast(e.message, 'error'))
+  if (taskActionBusy.value) return
+  taskActionBusy.value = true
+  try {
+    await api.resumeTask(id)
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    taskActionBusy.value = false
+  }
 }
 async function cloneTask(id: string) {
+  if (taskActionBusy.value) return
+  taskActionBusy.value = true
   try {
     const t = await api.cloneTask(id)
     toast('已复刻该任务并启动', 'success')
     store.detailTaskId = t.id
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    taskActionBusy.value = false
   }
 }
 async function retryFailed(id: string) {
+  if (taskActionBusy.value) return
+  taskActionBusy.value = true
   try {
     const t = await api.retryFailedTask(id)
     toast('已启动仅重试失败项', 'success')
     store.detailTaskId = t.id
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    taskActionBusy.value = false
   }
 }
 async function del(id: string) {
+  if (taskActionBusy.value) return
   const ok = await askConfirm({
     title: '删除任务记录',
     message: '确定删除此任务记录？已发送消息不会撤回，本地去重账本仍会保留。',
@@ -743,7 +774,14 @@ async function del(id: string) {
     danger: true,
   })
   if (!ok) return
-  await api.deleteTask(id).catch((e) => toast(e.message, 'error'))
+  taskActionBusy.value = true
+  try {
+    await api.deleteTask(id)
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    taskActionBusy.value = false
+  }
 }
 </script>
 

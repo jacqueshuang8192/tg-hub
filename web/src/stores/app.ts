@@ -113,6 +113,10 @@ export const store = reactive({
   leadScrapeDraftGroups: [] as import('../api/client').BroadcastTarget[],
   /** 由「群组资产库」一键带入「批量加群」的公开群链接文本（用于新号池镜像扩军） */
   joinGroupsDraftLinks: '' as string,
+  /** ⌘K 命令面板直达子标签页的一次性跳转指令 */
+  joinOpenTab: '' as '' | 'join' | 'invite',
+  warmupOpenTab: '' as '' | 'warmup' | 'engage',
+  autoReplyOpenTab: '' as '' | 'rules' | 'kb',
   confirmDialog: null as ConfirmOptions | null,
 })
 

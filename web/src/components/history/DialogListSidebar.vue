@@ -541,6 +541,38 @@ async function startNewChatByUsername() {
     resolvingChat.value = false
   }
 }
+
+/** 供父级收件箱键盘快捷键（Alt+↑ / Alt+↓）在当前筛选对话列表中快速切换上下条对话。 */
+function stepDialog(delta: -1 | 1): boolean {
+  if (props.sidebarMode === 'inbox') {
+    const list = filteredInbox.value
+    if (list.length === 0) return false
+    const idx = list.findIndex(
+      (it) => it.account_id === props.selectedAccountId && it.dialog_id === props.activeDialogId,
+    )
+    const nextIdx =
+      idx < 0
+        ? delta > 0
+          ? 0
+          : list.length - 1
+        : (idx + delta + list.length) % list.length
+    emit('select-inbox-item', list[nextIdx])
+    return true
+  }
+  const list = filteredDialogs.value
+  if (list.length === 0) return false
+  const idx = list.findIndex((d) => d.dialog_id === props.activeDialogId)
+  const nextIdx =
+    idx < 0
+      ? delta > 0
+        ? 0
+        : list.length - 1
+      : (idx + delta + list.length) % list.length
+  emit('select-dialog', list[nextIdx])
+  return true
+}
+
+defineExpose({ stepDialog })
 </script>
 
 <template>

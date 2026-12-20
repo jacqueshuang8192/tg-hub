@@ -25,7 +25,7 @@ import {
   type DialogSummary,
   type MessageTemplate,
 } from '../../api/client'
-import { refreshTemplates, store, toast } from '../../stores/app'
+import { refreshTemplates, askConfirm, store, toast } from '../../stores/app'
 import { clearChatDraft, getChatDraft, setChatDraft } from '../../composables/useChatDrafts'
 import AppSelect from '../AppSelect.vue'
 
@@ -56,16 +56,27 @@ const pendingAsFile = ref(false)
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const docInputRef = ref<HTMLInputElement | null>(null)
 const showQuickTemplates = ref(false)
+const quickTplSearch = ref('')
 const showAddQuickTpl = ref(false)
 const newQuickTplName = ref('')
 const newQuickTplContent = ref('')
 const savingQuickTpl = ref(false)
+const deletingQuickTplId = ref<string | null>(null)
+
+const filteredQuickTemplates = computed(() => {
+  const q = quickTplSearch.value.trim().toLowerCase()
+  if (!q) return store.templates
+  return store.templates.filter(
+    (t) => t.name.toLowerCase().includes(q) || t.content.toLowerCase().includes(q),
+  )
+})
 
 function canDeleteTemplate(tpl: MessageTemplate): boolean {
   return store.role !== 'support' || tpl.category === 'direct'
 }
 
 async function createQuickTemplate() {
+  if (savingQuickTpl.value) return
   const name = newQuickTplName.value.trim()
   const content = newQuickTplContent.value.trim()
   if (!name || !content) return toast('请填写快捷话术名称与内容', 'error')
@@ -85,12 +96,23 @@ async function createQuickTemplate() {
 }
 
 async function removeQuickTemplate(tpl: MessageTemplate) {
+  if (deletingQuickTplId.value) return
+  const ok = await askConfirm({
+    title: '删除团队快捷话术',
+    message: `确定永久删除快捷话术「/${tpl.name}」？删除后将从全部群发与私信模板列表中移除。`,
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
+  deletingQuickTplId.value = tpl.id
   try {
     await api.deleteTemplate(tpl.id)
     await refreshTemplates()
     toast(`已删除话术「${tpl.name}」`, 'info')
   } catch (e: any) {
     toast(e.message || '删除快捷话术失败', 'error')
+  } finally {
+    deletingQuickTplId.value = null
   }
 }
 const sending = ref(false)
@@ -521,36 +543,48 @@ onBeforeUnmount(() => {
       <div v-if="store.templates.length === 0" class="px-1 py-2 text-xs text-[var(--muted)]">
         暂无已保存模板，可点击右上角「新增快捷话术」立即创建。
       </div>
-      <div v-else class="flex flex-wrap gap-1.5">
-        <div
-          v-for="tpl in store.templates"
-          :key="tpl.id"
-          class="inline-flex items-center overflow-hidden rounded-[5px] border border-[var(--line-subtle)] bg-[var(--surface)]"
-        >
-          <button
-            type="button"
-            class="cursor-pointer px-2 py-1 text-[11.5px] font-medium text-[var(--ink)] hover:bg-[var(--surface-hover)]"
-            :title="tpl.content"
-            @click="
-              () => {
-                replyText = replyText ? `${replyText}\n${tpl.content}` : tpl.content
-                showQuickTemplates = false
-              }
-            "
-          >
-            /{{ tpl.name }}
-          </button>
-          <button
-            v-if="canDeleteTemplate(tpl)"
-            type="button"
-            class="cursor-pointer border-l border-[var(--line-subtle)] px-1.5 py-1 text-[var(--muted)] hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
-            title="删除该快捷话术"
-            @click.stop="removeQuickTemplate(tpl)"
-          >
-            <Trash2 class="h-2.5 w-2.5" />
-          </button>
+      <template v-else>
+        <input
+          v-if="store.templates.length > 4"
+          v-model="quickTplSearch"
+          class="input !h-7 !bg-[var(--surface)] !py-0.5 !text-xs"
+          placeholder="搜索快捷话术名称或正文…"
+        />
+        <div v-if="filteredQuickTemplates.length === 0" class="px-1 py-1.5 text-xs text-[var(--muted)]">
+          未找到匹配的快捷话术
         </div>
-      </div>
+        <div v-else class="flex flex-wrap gap-1.5">
+          <div
+            v-for="tpl in filteredQuickTemplates"
+            :key="tpl.id"
+            class="inline-flex items-center overflow-hidden rounded-[5px] border border-[var(--line-subtle)] bg-[var(--surface)]"
+          >
+            <button
+              type="button"
+              class="cursor-pointer px-2 py-1 text-[11.5px] font-medium text-[var(--ink)] hover:bg-[var(--surface-hover)]"
+              :title="tpl.content"
+              @click="
+                () => {
+                  replyText = replyText ? `${replyText}\n${tpl.content}` : tpl.content
+                  showQuickTemplates = false
+                }
+              "
+            >
+              /{{ tpl.name }}
+            </button>
+            <button
+              v-if="canDeleteTemplate(tpl)"
+              type="button"
+              class="cursor-pointer border-l border-[var(--line-subtle)] px-1.5 py-1 text-[var(--muted)] hover:bg-rose-500/10 hover:text-rose-600 disabled:opacity-40 dark:hover:text-rose-400"
+              :disabled="deletingQuickTplId === tpl.id"
+              title="删除该快捷话术"
+              @click.stop="removeQuickTemplate(tpl)"
+            >
+              <Trash2 class="h-2.5 w-2.5" />
+            </button>
+          </div>
+        </div>
+      </template>
     </div>
 
     <div

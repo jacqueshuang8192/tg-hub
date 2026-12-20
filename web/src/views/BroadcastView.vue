@@ -156,13 +156,25 @@ function clearBroadcastDraft() {
   })
 }
 
-onMounted(() => {
+function consumeBroadcastDraftTargets() {
   if (store.broadcastDraftTargets.length > 0) {
     targets.value = [...store.broadcastDraftTargets]
     store.broadcastDraftTargets = []
     dedupGroupAcrossAccounts.value = true
+    toast(`已带入 ${targets.value.length} 个群发目标`, 'info')
   }
+}
+
+onMounted(() => {
+  consumeBroadcastDraftTargets()
 })
+
+watch(
+  () => store.broadcastDraftTargets.length,
+  (len) => {
+    if (len > 0) consumeBroadcastDraftTargets()
+  },
+)
 
 watch(
   [
@@ -532,31 +544,57 @@ async function submitRename() {
   }
 }
 
+const taskActionBusy = ref(false)
 async function stop(id: string) {
-  await api.stopTask(id).catch((e) => toast(e.message, 'error'))
+  if (taskActionBusy.value) return
+  taskActionBusy.value = true
+  try {
+    await api.stopTask(id)
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    taskActionBusy.value = false
+  }
 }
 async function resume(id: string) {
-  await api.resumeTask(id).catch((e) => toast(e.message, 'error'))
+  if (taskActionBusy.value) return
+  taskActionBusy.value = true
+  try {
+    await api.resumeTask(id)
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    taskActionBusy.value = false
+  }
 }
 async function cloneTask(id: string) {
+  if (taskActionBusy.value) return
+  taskActionBusy.value = true
   try {
     const t = await api.cloneTask(id)
     toast('已克隆原任务参数并重新启动', 'success')
     store.detailTaskId = t.id
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    taskActionBusy.value = false
   }
 }
 async function retryFailed(id: string) {
+  if (taskActionBusy.value) return
+  taskActionBusy.value = true
   try {
     const t = await api.retryFailedTask(id)
     toast('已启动仅重试失败项（成功项自动跳过）', 'success')
     store.detailTaskId = t.id
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    taskActionBusy.value = false
   }
 }
 async function del(id: string) {
+  if (taskActionBusy.value) return
   const ok = await askConfirm({
     title: '删除群发任务',
     message: '删除此群发任务记录？已发送的消息不会撤回。',
@@ -564,7 +602,14 @@ async function del(id: string) {
     danger: true,
   })
   if (!ok) return
-  await api.deleteTask(id).catch((e) => toast(e.message, 'error'))
+  taskActionBusy.value = true
+  try {
+    await api.deleteTask(id)
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    taskActionBusy.value = false
+  }
 }
 </script>
 

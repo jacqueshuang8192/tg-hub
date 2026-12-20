@@ -63,13 +63,31 @@ async function startLeave() {
   }
 }
 
+const taskActionBusy = ref(false)
 async function stop(id: string) {
-  await api.stopTask(id).catch((e) => toast(e.message, 'error'))
+  if (taskActionBusy.value) return
+  taskActionBusy.value = true
+  try {
+    await api.stopTask(id)
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    taskActionBusy.value = false
+  }
 }
 async function resume(id: string) {
-  await api.resumeTask(id).catch((e) => toast(e.message, 'error'))
+  if (taskActionBusy.value) return
+  taskActionBusy.value = true
+  try {
+    await api.resumeTask(id)
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    taskActionBusy.value = false
+  }
 }
 async function del(id: string) {
+  if (taskActionBusy.value) return
   const ok = await askConfirm({
     title: '删除退群任务记录',
     message: '确定删除此退群任务记录？已退出的群组不会恢复。',
@@ -77,7 +95,14 @@ async function del(id: string) {
     danger: true,
   })
   if (!ok) return
-  await api.deleteTask(id).catch((e) => toast(e.message, 'error'))
+  taskActionBusy.value = true
+  try {
+    await api.deleteTask(id)
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    taskActionBusy.value = false
+  }
 }
 </script>
 

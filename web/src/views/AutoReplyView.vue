@@ -47,7 +47,18 @@ import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.
 import AutoReplyKbSection from '../components/autoreply/AutoReplyKbSection.vue'
 import { askConfirm, refreshAutoReplyRules, store, toast } from '../stores/app'
 
-const activeTab = ref<'rules' | 'kb'>('rules')
+const initialArTab = store.autoReplyOpenTab || 'rules'
+if (store.autoReplyOpenTab) store.autoReplyOpenTab = ''
+const activeTab = ref<'rules' | 'kb'>(initialArTab)
+
+watch(
+  () => store.autoReplyOpenTab,
+  (tab) => {
+    if (!tab) return
+    activeTab.value = tab
+    store.autoReplyOpenTab = ''
+  },
+)
 
 // 规则编辑器状态
 const editingId = ref<string | null>(null)

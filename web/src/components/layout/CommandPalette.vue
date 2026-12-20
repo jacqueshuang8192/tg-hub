@@ -105,15 +105,18 @@ const items = computed<PaletteEntry[]>(() => {
     })
   }
 
-  // 群发目标组预设快搜
+  // 群发目标组预设快搜（点击直接带入预设目标并跳转批量群发）
   if (store.role !== 'support') {
     for (const p of store.presets.slice(0, 6)) {
       list.push({
         id: `preset:${p.id}`,
         group: '群发目标预设',
         title: p.name,
-        desc: `包含 ${p.targets.length} 个预设群组/频道目标，点击前往批量群发`,
-        run: () => emit('select-tab', 'broadcast'),
+        desc: `包含 ${p.targets.length} 个预设群组/频道目标，点击一键带入批量群发`,
+        run: () => {
+          store.broadcastDraftTargets = p.targets.map((t) => ({ ...t }))
+          emit('select-tab', 'broadcast')
+        },
       })
     }
   }
@@ -139,15 +142,21 @@ const items = computed<PaletteEntry[]>(() => {
         id: 'sub:invite',
         group: '子模块直达',
         title: '批量拉人进群（多号轮询池）',
-        desc: '在「批量加群 → 批量拉人进群」将采集线索分批拉入营销大群',
-        run: () => emit('select-tab', 'join'),
+        desc: '直达「批量加群 → 批量拉人进群」将采集线索分批拉入营销大群',
+        run: () => {
+          store.joinOpenTab = 'invite'
+          emit('select-tab', 'join')
+        },
       },
       {
         id: 'sub:engage',
         group: '子模块直达',
         title: '定向帖子氛围组（浏览 / 点赞 / 投票 / 评论）',
-        desc: '在「自动养号 → 定向帖子氛围组」对指定频道帖协同增温互动',
-        run: () => emit('select-tab', 'warmup'),
+        desc: '直达「自动养号 → 定向帖子氛围组」对指定频道帖协同增温互动',
+        run: () => {
+          store.warmupOpenTab = 'engage'
+          emit('select-tab', 'warmup')
+        },
       },
     )
   }
@@ -155,8 +164,11 @@ const items = computed<PaletteEntry[]>(() => {
     id: 'sub:kb',
     group: '子模块直达',
     title: 'AI 企业知识库 (FAQ) 与在线模拟器',
-    desc: '配置标准报价/售后口径，自动注入 7×24 自动回复与收件箱 AI 草稿',
-    run: () => emit('select-tab', 'auto_reply'),
+    desc: '直达知识库配置标准报价/售后口径，自动注入 7×24 自动回复与收件箱 AI 草稿',
+    run: () => {
+      store.autoReplyOpenTab = 'kb'
+      emit('select-tab', 'auto_reply')
+    },
   })
   if (store.role === 'admin') {
     list.push({
@@ -249,7 +261,7 @@ function onKeydown(e: KeyboardEvent) {
   } else if (e.key === 'ArrowUp') {
     e.preventDefault()
     if (list.length > 0) activeIdx.value = (activeIdx.value - 1 + list.length) % list.length
-  } else if (e.key === 'Enter') {
+  } else if (e.key === 'Enter' && !e.isComposing) {
     e.preventDefault()
     const target = list[activeIdx.value] || list[0]
     if (target) runEntry(target)

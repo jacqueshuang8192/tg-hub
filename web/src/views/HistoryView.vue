@@ -75,6 +75,8 @@ const sidebarMode = ref<'single' | 'inbox'>(initialOpenInbox ? 'inbox' : 'single
 const inboxTriggerSeq = ref(0)
 let loadedDialogsAccountId = ''
 
+const sidebarRef = ref<{ stepDialog: (delta: -1 | 1) => boolean } | null>(null)
+const deletingMsgId = ref<number | null>(null)
 const selectedAccountId = ref('')
 const dialogs = ref<DialogSummary[]>([])
 const dialogCounts = ref({ all: 0, private: 0, group: 0, channel: 0, bot: 0 })
@@ -374,7 +376,7 @@ async function onDialogResolved(found: DialogSummary) {
 }
 
 async function deleteOwnMessage(m: ChatMessageItem) {
-  if (!selectedAccountId.value || !activeDialog.value) return
+  if (!selectedAccountId.value || !activeDialog.value || deletingMsgId.value !== null) return
   const ok = await askConfirm({
     title: '撤回 / 删除此消息',
     message: `确定从 Telegram 删除消息 #${m.id}？删除后无法恢复。`,
@@ -382,6 +384,7 @@ async function deleteOwnMessage(m: ChatMessageItem) {
     danger: true,
   })
   if (!ok) return
+  deletingMsgId.value = m.id
   try {
     await api.deleteAccountMessage(
       selectedAccountId.value,
@@ -393,6 +396,8 @@ async function deleteOwnMessage(m: ChatMessageItem) {
     toast('消息已删除', 'success')
   } catch (e: any) {
     toast(e.message || '删除消息失败', 'error')
+  } finally {
+    if (deletingMsgId.value === m.id) deletingMsgId.value = null
   }
 }
 
@@ -796,14 +801,21 @@ function findMessageSnippet(id: number): string {
   return `${found.outgoing ? '我' : found.sender_name}: ${body.slice(0, 50)}`
 }
 
-/** 支持按 Escape 关闭当前编辑消息框或表情表态弹层（自动让位于 ConfirmDialog / Lightbox / ForwardModal 等上层弹层）。 */
+/** 支持按 Escape 关闭当前编辑消息框、表情表态弹层或取消引用回复（自动让位于 ConfirmDialog / Lightbox / ForwardModal 等上层弹层）。 */
 useEscapeKey(
-  () => Boolean(!lightbox.value && !forwardingMsg.value && (editingMsg.value || reactPickerMsgId.value !== null)),
+  () =>
+    Boolean(
+      !lightbox.value &&
+        !forwardingMsg.value &&
+        (editingMsg.value || reactPickerMsgId.value !== null || replyTarget.value),
+    ),
   () => {
     if (editingMsg.value) {
       editingMsg.value = null
     } else if (reactPickerMsgId.value !== null) {
       reactPickerMsgId.value = null
+    } else if (replyTarget.value) {
+      replyTarget.value = null
     }
   },
 )
@@ -1042,7 +1054,17 @@ watch(timePreset, (val) => {
   }
 })
 
+function onInboxKeydown(e: KeyboardEvent) {
+  if (e.defaultPrevented || store.confirmDialog || lightbox.value || forwardingMsg.value) return
+  if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+    if (sidebarRef.value?.stepDialog(e.key === 'ArrowDown' ? 1 : -1)) {
+      e.preventDefault()
+    }
+  }
+}
+
 onMounted(() => {
+  window.addEventListener('keydown', onInboxKeydown)
   pollTimer = setInterval(pollNewMessages, 6000)
   loadDialogNotes()
   loadInboxAgents()
@@ -1061,6 +1083,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onInboxKeydown)
   if (pollTimer) {
     clearInterval(pollTimer)
     pollTimer = null
@@ -1079,6 +1102,7 @@ onBeforeUnmount(() => {
   >
     <!-- 左侧对话列表侧边栏（含单号会话 & 全号聚合收件箱） -->
     <DialogListSidebar
+      ref="sidebarRef"
       v-model:selected-account-id="selectedAccountId"
       v-model:sidebar-mode="sidebarMode"
       :inbox-trigger-seq="inboxTriggerSeq"
@@ -1107,7 +1131,7 @@ onBeforeUnmount(() => {
         </div>
         <h3 class="mt-4 text-[15px] font-semibold text-[var(--ink)]">选择一个对话开始阅读与回复</h3>
         <p class="mt-1.5 max-w-md text-xs leading-relaxed text-[var(--muted)]">
-          支持按「私聊 / 群聊 / 频道 / 官方 777000」快速筛选，直接预览聊天图片与贴纸、点击查看大图、下载附件、按关键词和时间检索，以及在线发文字和图片。
+          支持按「私聊 / 群聊 / 频道 / 官方 777000」快速筛选，使用 <kbd class="mono rounded border border-[var(--line-subtle)] bg-[var(--surface)] px-1 py-0.5 text-[10.5px]">Alt+↑/↓</kbd> 快速切换上下条会话，以及剪贴板粘贴发图、AI 拟稿与 <kbd class="mono rounded border border-[var(--line-subtle)] bg-[var(--surface)] px-1 py-0.5 text-[10.5px]">/</kbd> 快捷话术。
         </p>
       </div>
 

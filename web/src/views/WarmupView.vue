@@ -22,7 +22,18 @@ import AppSelect from '../components/AppSelect.vue'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
 import { askConfirm, refreshSchedules, store, toast } from '../stores/app'
 
-const activeTab = ref<'warmup' | 'engage'>('warmup')
+const initialWarmupTab = store.warmupOpenTab || 'warmup'
+if (store.warmupOpenTab) store.warmupOpenTab = ''
+const activeTab = ref<'warmup' | 'engage'>(initialWarmupTab)
+
+watch(
+  () => store.warmupOpenTab,
+  (tab) => {
+    if (!tab) return
+    activeTab.value = tab
+    store.warmupOpenTab = ''
+  },
+)
 
 // 定向帖子氛围组状态 (PostEngage)
 const engageTaskName = ref('')
