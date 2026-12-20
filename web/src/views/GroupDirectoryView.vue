@@ -44,6 +44,7 @@ useEscapeKey(
 )
 
 const loading = ref(false)
+let loadDirSeq = 0
 const refreshingAll = ref(false)
 const entries = ref<GroupDirectoryEntry[]>([])
 const summary = ref({
@@ -136,17 +137,19 @@ async function confirmSavePreset() {
 }
 
 async function loadDirectory(silent = false) {
+  const seq = ++loadDirSeq
   loading.value = true
   try {
     const res = await api.listGroupDirectory()
+    if (seq !== loadDirSeq) return
     entries.value = res.entries
     summary.value = res.summary
     const valid = new Set(res.entries.map((e) => e.group_id))
     selectedIds.value = new Set(Array.from(selectedIds.value).filter((id) => valid.has(id)))
   } catch (e: any) {
-    if (!silent) toast(e.message || '加载群组资产库失败', 'error')
+    if (seq === loadDirSeq && !silent) toast(e.message || '加载群组资产库失败', 'error')
   } finally {
-    loading.value = false
+    if (seq === loadDirSeq) loading.value = false
   }
 }
 
@@ -235,12 +238,18 @@ function toggleRow(gid: number) {
   selectedIds.value = next
 }
 
+const allVisibleSelected = computed(
+  () => filtered.value.length > 0 && filtered.value.every((e) => selectedIds.value.has(e.group_id)),
+)
+
 function toggleAllVisible() {
-  if (filtered.value.length > 0 && selectedIds.value.size === filtered.value.length) {
-    selectedIds.value = new Set()
+  const next = new Set(selectedIds.value)
+  if (allVisibleSelected.value) {
+    for (const e of filtered.value) next.delete(e.group_id)
   } else {
-    selectedIds.value = new Set(filtered.value.map((e) => e.group_id))
+    for (const e of filtered.value) next.add(e.group_id)
   }
+  selectedIds.value = next
 }
 
 function parseTags(raw: string): string[] {
@@ -277,6 +286,7 @@ async function saveMetaEditor() {
 }
 
 async function applyBatchTags() {
+  if (batchBusy.value) return
   const ids = Array.from(selectedIds.value)
   if (ids.length === 0) return toast('请先勾选需要打标的群组', 'error')
   const tags = parseTags(batchTagsText.value)
@@ -928,7 +938,7 @@ function exportDirectoryCsv() {
               <th class="w-9">
                 <input
                   type="checkbox"
-                  :checked="filtered.length > 0 && selectedIds.size === filtered.length"
+                  :checked="allVisibleSelected"
                   @change="toggleAllVisible"
                 />
               </th>

@@ -173,6 +173,9 @@ setUnauthorizedHandler(() => {
 
 export function toast(text: string, type: 'info' | 'success' | 'error' = 'info') {
   const id = ++toastSeq
+  while (store.toasts.length >= 5) {
+    store.toasts.shift()
+  }
   store.toasts.push({ id, type, text })
   setTimeout(() => {
     const idx = store.toasts.findIndex((t) => t.id === id)
@@ -203,8 +206,12 @@ export function onTaskItemEvent(cb: (item: TaskItemRecord) => void): () => void 
   return () => itemSubscribers.delete(cb)
 }
 
+let refreshAllSeq = 0
+let dashboardRefreshSeq = 0
+
 /** 并行拉取控制台核心业务数据，用于登录初始化、手动刷新与 SSE 断线重连校准（按角色自动容忍 403）。 */
 export async function refreshAll() {
+  const seq = ++refreshAllSeq
   const [
     accounts,
     tasks,
@@ -228,6 +235,7 @@ export async function refreshAll() {
     api.dashboard(store.dashboardDays),
     api.dedupStats().catch(() => ({ sent: 0, pending: 0, total: 0 })),
   ])
+  if (seq !== refreshAllSeq || !store.authenticated) return
   store.accounts = accounts
   store.tasks = tasks
   store.logs = logs
@@ -243,7 +251,9 @@ export async function refreshAll() {
     api
       .listUsers()
       .then((u) => {
-        store.panelUsers = u
+        if (seq === refreshAllSeq && store.authenticated) {
+          store.panelUsers = u
+        }
       })
       .catch(() => {})
   } else {
@@ -277,11 +287,13 @@ export async function refreshTemplates() {
 
 export async function refreshDashboard(days?: 7 | 14 | 30) {
   if (days) store.dashboardDays = days
+  const seq = ++dashboardRefreshSeq
   try {
     const [d, dedup] = await Promise.all([
       api.dashboard(store.dashboardDays),
       api.dedupStats().catch(() => store.dedup),
     ])
+    if (seq !== dashboardRefreshSeq || !store.authenticated) return
     store.dashboard = d
     store.dedup = dedup
   } catch {

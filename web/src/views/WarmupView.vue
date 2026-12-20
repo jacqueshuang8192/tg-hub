@@ -496,9 +496,9 @@ async function deleteWarmupTask(id: string) {
               <button
                 type="button"
                 class="text-xs text-[var(--accent)] hover:underline"
-                @click="selectedIds = new Set(store.accounts.map((a) => a.id))"
+                @click="selectedIds = new Set(store.accounts.filter((a) => !isAccountUnavailable(a.status)).map((a) => a.id))"
               >
-                全选
+                全选可用
               </button>
               <button
                 v-if="selectedIds.size > 0"
@@ -512,6 +512,9 @@ async function deleteWarmupTask(id: string) {
           </div>
           <AccountTagQuickSelect @select-ids="(ids) => (selectedIds = new Set(ids))" />
           <div class="flex max-h-36 flex-wrap gap-1.5 overflow-y-auto rounded-[6px] bg-[var(--surface-alt)] p-2.5">
+            <span v-if="store.accounts.length === 0" class="text-xs text-[var(--muted)]">
+              暂无可用账号，请先前往「账号管理」导入协议号
+            </span>
             <button
               v-for="a in store.accounts"
               :key="a.id"
@@ -959,6 +962,9 @@ async function deleteWarmupTask(id: string) {
           </div>
           <AccountTagQuickSelect @select-ids="(ids) => (engageSelectedIds = new Set(ids))" />
           <div class="flex max-h-72 flex-wrap gap-1.5 overflow-y-auto rounded-[6px] bg-[var(--surface-alt)] p-2.5">
+            <span v-if="store.accounts.length === 0" class="text-xs text-[var(--muted)]">
+              暂无可用账号，请先前往「账号管理」导入协议号
+            </span>
             <button
               v-for="a in store.accounts"
               :key="a.id"

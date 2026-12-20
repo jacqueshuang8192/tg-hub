@@ -100,6 +100,7 @@ const activeTab = ref('dashboard')
 const railCollapsed = ref(readInitialRail())
 const mobileDrawerOpen = ref(false)
 const refreshing = ref(false)
+const stoppingAll = ref(false)
 const paletteOpen = ref(false)
 
 /** 重组为 5 个清晰业务域，避免长列表视觉拥挤。 */
@@ -351,6 +352,7 @@ async function doLogout() {
 }
 
 async function handleRefresh() {
+  if (refreshing.value) return
   refreshing.value = true
   try {
     await refreshAll()
@@ -363,6 +365,7 @@ async function handleRefresh() {
 }
 
 async function stopAll() {
+  if (stoppingAll.value) return
   const ok = await askConfirm({
     title: '停止全部运行中任务',
     message: `确定向当前 ${runningCount.value} 个运行中的任务发送停止信号？系统将等待当前请求结束并安全保存断点。`,
@@ -370,11 +373,14 @@ async function stopAll() {
     danger: true,
   })
   if (!ok) return
+  stoppingAll.value = true
   try {
     const res = await api.stopAllTasks()
     toast(`正在停止 ${res.stopping} 个任务`, 'info')
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    stoppingAll.value = false
   }
 }
 
@@ -386,15 +392,13 @@ function onGlobalKeydown(e: KeyboardEvent) {
     return
   }
   if (e.key === 'Escape') {
-    if (paletteOpen.value) {
-      e.preventDefault()
-      paletteOpen.value = false
-    } else if (store.confirmDialog) {
+    if (e.defaultPrevented) return
+    if (store.confirmDialog) {
       e.preventDefault()
       resolveConfirm(false)
-    } else if (store.detailTaskId) {
+    } else if (paletteOpen.value) {
       e.preventDefault()
-      store.detailTaskId = null
+      paletteOpen.value = false
     } else if (mobileDrawerOpen.value) {
       e.preventDefault()
       mobileDrawerOpen.value = false
@@ -709,10 +713,11 @@ onBeforeUnmount(() => {
               v-if="runningCount > 0 && canStopAll"
               type="button"
               class="btn btn-danger btn-sm"
+              :disabled="stoppingAll"
               @click="stopAll"
             >
               <Square class="h-3 w-3 fill-current" />
-              停止全部
+              {{ stoppingAll ? '正在停止…' : '停止全部' }}
             </button>
             <button
               type="button"

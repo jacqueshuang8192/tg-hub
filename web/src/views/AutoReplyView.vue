@@ -6,7 +6,7 @@
  * 配图复用、单用户冷却时间与命中推送告警），右栏启动多账号后台私聊自动回复监听任务；
  * 下半部分实时展示运行中与历史自动回复任务。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import {
   Bell,
   BookOpen,
@@ -34,6 +34,7 @@ import {
   accountLabel,
   api,
   buildStandbyTagOptions,
+  isAccountUnavailable,
   statusBadgeClass,
   type AutoReplyRule,
   type BroadcastTarget,
@@ -153,6 +154,7 @@ function exportRulesJson() {
 }
 
 async function onImportRulesJson(e: Event) {
+  if (importingRules.value) return
   const input = e.target as HTMLInputElement
   const file = input.files?.[0]
   if (!file) return
@@ -222,6 +224,7 @@ async function onImportRulesJson(e: Event) {
 }
 
 async function resetRuleHitStats(rule?: AutoReplyRule) {
+  if (resettingRuleStats.value) return
   const ok = await askConfirm({
     title: rule ? `清零规则「${rule.name}」命中统计` : '清零全部规则命中统计',
     message: rule
@@ -315,6 +318,32 @@ const standbyTagOptions = computed(() =>
 
 const autoReplyTasks = computed(() => store.tasks.filter((t) => t.kind === 'auto_reply'))
 const enabledRuleCount = computed(() => store.autoReplyRules.filter((r) => r.enabled).length)
+
+// 自动剔除已删除账号或规则的陈旧勾选项
+watch(
+  () => store.accounts,
+  (list) => {
+    const valid = new Set(list.map((a) => a.id))
+    if (selectedAccountIds.value.size > 0) {
+      const next = new Set(Array.from(selectedAccountIds.value).filter((id) => valid.has(id)))
+      if (next.size !== selectedAccountIds.value.size) selectedAccountIds.value = next
+    }
+    if (groupTargets.value.length > 0) {
+      const nextGroups = groupTargets.value.filter((g) => valid.has(g.account_id))
+      if (nextGroups.length !== groupTargets.value.length) groupTargets.value = nextGroups
+    }
+  },
+)
+
+watch(
+  () => store.autoReplyRules,
+  (list) => {
+    if (selectedRuleIds.value.size === 0) return
+    const valid = new Set(list.map((r) => r.id))
+    const next = new Set(Array.from(selectedRuleIds.value).filter((id) => valid.has(id)))
+    if (next.size !== selectedRuleIds.value.size) selectedRuleIds.value = next
+  },
+)
 
 onMounted(() => {
   refreshAutoReplyRules()
@@ -434,6 +463,7 @@ async function onUploadRuleImage(e: Event) {
 }
 
 async function submitRule() {
+  if (savingRule.value) return
   if (!ruleName.value.trim()) return toast('请填写规则名称', 'error')
   const keywords = ruleKeywordsText.value
     .split('\n')
@@ -530,6 +560,7 @@ function toggleRuleScope(id: string) {
 }
 
 async function startWatcherTask() {
+  if (startingTask.value) return
   const idSet = new Set(selectedAccountIds.value)
   for (const g of groupTargets.value) {
     if (g.account_id) idSet.add(g.account_id)
@@ -537,6 +568,14 @@ async function startWatcherTask() {
   const ids = Array.from(idSet)
   if (ids.length === 0) return toast('请至少选择一个监听账号或附加答疑群组', 'error')
   if (enabledRuleCount.value === 0) return toast('请先创建并启用至少一条自动回复规则', 'error')
+  if (Boolean(dutyStart.value.trim()) !== Boolean(dutyEnd.value.trim())) {
+    return toast('请同时填写值守时段的开始与结束时间，或两者都留空表示 7×24 全天值守', 'error')
+  }
+  const minDelay = Math.max(0, Number(replyDelayMin.value) || 0)
+  const maxDelayRaw = replyDelayMax.value !== '' ? Number(replyDelayMax.value) : null
+  if (maxDelayRaw !== null && Number.isFinite(maxDelayRaw) && maxDelayRaw > 0 && maxDelayRaw < minDelay) {
+    return toast('回复延迟上限不能小于延迟下限', 'error')
+  }
   const scopedRuleIds = Array.from(selectedRuleIds.value).filter((rid) =>
     store.autoReplyRules.some((r) => r.id === rid),
   )
@@ -1215,17 +1254,29 @@ function crmStatusLabel(st?: string): string {
             <label class="text-xs font-medium text-[var(--ink-secondary)]">
               监听账号（已选 {{ selectedAccountIds.size }} 个）
             </label>
-            <button
-              v-if="selectedAccountIds.size > 0"
-              type="button"
-              class="text-xs text-[var(--accent)] hover:underline"
-              @click="selectedAccountIds = new Set()"
-            >
-              清空
-            </button>
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                class="text-xs text-[var(--accent)] hover:underline"
+                @click="selectedAccountIds = new Set(store.accounts.filter((a) => !isAccountUnavailable(a.status)).map((a) => a.id))"
+              >
+                全选可用
+              </button>
+              <button
+                v-if="selectedAccountIds.size > 0"
+                type="button"
+                class="text-xs text-[var(--muted)] hover:underline"
+                @click="selectedAccountIds = new Set()"
+              >
+                清空
+              </button>
+            </div>
           </div>
           <AccountTagQuickSelect @select-ids="(ids) => (selectedAccountIds = new Set(ids))" />
           <div class="flex max-h-44 flex-wrap gap-1.5 overflow-y-auto rounded-[6px] bg-[var(--surface-alt)] p-2.5">
+            <span v-if="store.accounts.length === 0" class="text-xs text-[var(--muted)]">
+              暂无可用账号，请先前往「账号管理」导入协议号
+            </span>
             <button
               v-for="a in store.accounts"
               :key="a.id"

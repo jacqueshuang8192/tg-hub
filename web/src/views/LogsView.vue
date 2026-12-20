@@ -18,6 +18,8 @@ const dateTo = ref('')
 const page = ref(1)
 const pageSize = ref(20)
 const reloading = ref(false)
+const clearing = ref(false)
+let logLoadSeq = 0
 
 const distinctPhones = computed(() => {
   const s = new Set<string>()
@@ -132,10 +134,15 @@ function buildExportQuery(): string {
 }
 
 async function reload() {
+  if (reloading.value) return
+  if (dateFrom.value && dateTo.value && dateFrom.value > dateTo.value) {
+    return toast('开始日期不能晚于结束日期', 'error')
+  }
+  const seq = ++logLoadSeq
   reloading.value = true
   try {
     const effectiveOp = operatorFilter.value || (quickPreset.value === 'mine' ? store.username || '' : '')
-    store.logs = await api.listLogs(1500, {
+    const rows = await api.listLogs(1500, {
       phone: phoneFilter.value || undefined,
       state: stateFilter.value || undefined,
       operator: effectiveOp || undefined,
@@ -143,12 +150,14 @@ async function reload() {
       date_to: dateTo.value || undefined,
       q: search.value.trim() || undefined,
     })
+    if (seq !== logLoadSeq) return
+    store.logs = rows
     page.value = 1
     toast(`已从服务端查询 ${store.logs.length} 条记录`, 'info')
   } catch (e: any) {
-    toast(e.message || '查询服务端日志失败', 'error')
+    if (seq === logLoadSeq) toast(e.message || '查询服务端日志失败', 'error')
   } finally {
-    reloading.value = false
+    if (seq === logLoadSeq) reloading.value = false
   }
 }
 
@@ -161,17 +170,21 @@ async function resetFilters() {
   dateFrom.value = ''
   dateTo.value = ''
   page.value = 1
+  const seq = ++logLoadSeq
   reloading.value = true
   try {
-    store.logs = await api.listLogs(400)
+    const rows = await api.listLogs(400)
+    if (seq !== logLoadSeq) return
+    store.logs = rows
   } catch (e: any) {
-    toast(e.message || '重置加载日志失败', 'error')
+    if (seq === logLoadSeq) toast(e.message || '重置加载日志失败', 'error')
   } finally {
-    reloading.value = false
+    if (seq === logLoadSeq) reloading.value = false
   }
 }
 
 async function clearLogs() {
+  if (clearing.value) return
   const ok = await askConfirm({
     title: '清除全部历史记录',
     message: '清空全部本地操作日志？清除后无法恢复（不影响私信去重账本与任务断点）。',
@@ -179,6 +192,7 @@ async function clearLogs() {
     danger: true,
   })
   if (!ok) return
+  clearing.value = true
   try {
     await api.clearLogs()
     store.logs = []
@@ -186,14 +200,22 @@ async function clearLogs() {
     toast('历史记录已清除', 'success')
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    clearing.value = false
   }
 }
 
 function exportJson() {
+  if (dateFrom.value && dateTo.value && dateFrom.value > dateTo.value) {
+    return toast('开始日期不能晚于结束日期', 'error')
+  }
   window.open(`/api/logs/export${buildExportQuery()}`, '_blank', 'noopener,noreferrer')
 }
 
 function exportCsv() {
+  if (dateFrom.value && dateTo.value && dateFrom.value > dateTo.value) {
+    return toast('开始日期不能晚于结束日期', 'error')
+  }
   window.open(`/api/logs/export-csv${buildExportQuery()}`, '_blank', 'noopener,noreferrer')
 }
 </script>
@@ -282,11 +304,11 @@ function exportCsv() {
           <button
             v-if="store.role === 'admin'"
             class="btn btn-danger btn-sm"
-            :disabled="store.logs.length === 0"
+            :disabled="clearing || store.logs.length === 0"
             @click="clearLogs"
           >
             <Trash2 class="h-3.5 w-3.5" />
-            清除记录
+            {{ clearing ? '清除中…' : '清除记录' }}
           </button>
         </div>
       </div>

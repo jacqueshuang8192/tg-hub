@@ -87,6 +87,10 @@ const pageSize = ref(10)
 const selectedIds = ref<Set<string>>(new Set())
 const exporting = ref(false)
 const batchRefreshingGroups = ref(false)
+const startingCheck = ref(false)
+const deletingAccounts = ref(false)
+const savingRemark = ref(false)
+const savingConn = ref(false)
 
 /** 统计各独立代理 IP:Port 被多少账号共享（防多号共 IP 连坐风控）。 */
 function proxyEndpointKey(a: AccountRecord): string {
@@ -193,6 +197,7 @@ const cleanMaxPerAccount = ref(100)
 const startingClean = ref(false)
 
 async function submitSpamAppeal() {
+  if (startingAppeal.value) return
   const ids = Array.from(selectedIds.value)
   if (ids.length === 0) return toast('请先勾选需要申诉的账号', 'error')
   startingAppeal.value = true
@@ -213,6 +218,7 @@ async function submitSpamAppeal() {
 }
 
 async function submitCleanDialogs() {
+  if (startingClean.value) return
   const ids = Array.from(selectedIds.value)
   if (ids.length === 0) return toast('请先勾选需要清理会话的账号', 'error')
   const scopeLabel =
@@ -411,6 +417,7 @@ function clearSelection() {
 }
 
 async function exportZip() {
+  if (exporting.value) return
   exporting.value = true
   try {
     const ids = Array.from(selectedIds.value)
@@ -435,6 +442,7 @@ function openBatchRemark() {
 }
 
 async function submitBatchRemark() {
+  if (batchRemarkBusy.value) return
   const ids = Array.from(selectedIds.value)
   if (ids.length === 0) return
   batchRemarkBusy.value = true
@@ -491,6 +499,7 @@ function openImportModal() {
 }
 
 async function runBatchProxyTest() {
+  if (batchTesting.value) return
   const ids = Array.from(selectedIds.value)
   showBatchTest.value = true
   batchTesting.value = true
@@ -546,18 +555,23 @@ function openPhoneLogin() {
 }
 
 async function startLoginCheck() {
+  if (startingCheck.value) return
   const ids = Array.from(selectedIds.value)
   if (ids.length === 0) return toast('请先勾选账号', 'error')
+  startingCheck.value = true
   try {
     const task = await api.checkLogin(ids, undefined, checkConcurrency.value)
     toast(`已启动登录检测（${ids.length} 个账号 · 并发 ${checkConcurrency.value}）`, 'success')
     store.detailTaskId = task.id
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    startingCheck.value = false
   }
 }
 
 async function startRestrictionCheck() {
+  if (startingCheck.value) return
   const ids = Array.from(selectedIds.value)
   if (ids.length === 0) return toast('请先勾选账号', 'error')
   const ok = await askConfirm({
@@ -566,12 +580,15 @@ async function startRestrictionCheck() {
     confirmText: '开始检测',
   })
   if (!ok) return
+  startingCheck.value = true
   try {
     const task = await api.checkRestrictions(ids, undefined, checkConcurrency.value)
     toast(`已启动双向检测（${ids.length} 个账号 · 并发 ${checkConcurrency.value}）`, 'success')
     store.detailTaskId = task.id
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    startingCheck.value = false
   }
 }
 
@@ -580,6 +597,7 @@ const invalidZombieAccounts = computed(() =>
 )
 
 async function cleanupInvalidZombies() {
+  if (deletingAccounts.value) return
   const zombies = invalidZombieAccounts.value
   if (zombies.length === 0) return toast('当前没有登录失效的僵尸号', 'info')
   const ok = await askConfirm({
@@ -589,6 +607,7 @@ async function cleanupInvalidZombies() {
     danger: true,
   })
   if (!ok) return
+  deletingAccounts.value = true
   try {
     const ids = zombies.map((a) => a.id)
     await api.deleteAccounts(ids, true)
@@ -598,10 +617,13 @@ async function cleanupInvalidZombies() {
     toast(`已清理 ${ids.length} 个登录失效僵尸号`, 'success')
   } catch (e: any) {
     toast(e.message || '清理失效号失败', 'error')
+  } finally {
+    deletingAccounts.value = false
   }
 }
 
 async function removeSelected() {
+  if (deletingAccounts.value) return
   const ids = Array.from(selectedIds.value)
   if (ids.length === 0) return toast('请先勾选账号', 'error')
   const ok = await askConfirm({
@@ -611,12 +633,15 @@ async function removeSelected() {
     danger: true,
   })
   if (!ok) return
+  deletingAccounts.value = true
   try {
     await api.deleteAccounts(ids, true)
     selectedIds.value = new Set()
     toast(`已移除 ${ids.length} 个账号`, 'success')
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    deletingAccounts.value = false
   }
 }
 
@@ -626,13 +651,16 @@ function openRemark(a: AccountRecord) {
 }
 
 async function saveRemark() {
-  if (!remarkAccount.value) return
+  if (!remarkAccount.value || savingRemark.value) return
+  savingRemark.value = true
   try {
     await api.updateRemark(remarkAccount.value.id, remarkDraft.value)
     toast('备注已更新', 'success')
     remarkAccount.value = null
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    savingRemark.value = false
   }
 }
 
@@ -643,6 +671,7 @@ function openConnection(a: AccountRecord) {
 }
 
 async function testAccountConn() {
+  if (connTesting.value) return
   connTesting.value = true
   connTestResult.value = null
   try {
@@ -667,13 +696,16 @@ async function testAccountConn() {
 }
 
 async function saveConnection() {
-  if (!connAccount.value) return
+  if (!connAccount.value || savingConn.value) return
+  savingConn.value = true
   try {
     await api.updateConnection(connAccount.value.id, connDraft.value)
     toast('账号连接方式已保存', 'success')
     connAccount.value = null
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    savingConn.value = false
   }
 }
 
