@@ -255,11 +255,12 @@ const showBatchRemark = ref(false)
 const batchRemarkDraft = ref('')
 const batchRemarkBusy = ref(false)
 
-// 分组标签编辑弹窗（支持单号编辑与批量追加/覆盖/移除）
+// 分组标签编辑弹窗（支持单号编辑与批量追加/覆盖/移除/流转）
 const showTagModal = ref(false)
 const tagTargetAccount = ref<AccountRecord | null>(null)
-const tagBatchMode = ref<'add' | 'set' | 'remove'>('add')
+const tagBatchMode = ref<'add' | 'set' | 'remove' | 'replace'>('add')
 const tagDraftText = ref('')
+const tagRemoveDraftText = ref('')
 const tagBusy = ref(false)
 
 const allTagsWithCounts = computed(() => {
@@ -281,18 +282,20 @@ function parseTagInput(raw: string): string[] {
     .filter(Boolean)
 }
 
-function appendTagChipToDraft(tag: string) {
-  const cur = parseTagInput(tagDraftText.value)
+function appendTagChipToDraft(tag: string, target: 'main' | 'remove' = 'main') {
+  const refTarget = target === 'remove' ? tagRemoveDraftText : tagDraftText
+  const cur = parseTagInput(refTarget.value)
   if (!cur.some((t) => t.toLowerCase() === tag.toLowerCase())) {
     cur.push(tag)
   }
-  tagDraftText.value = cur.join(', ')
+  refTarget.value = cur.join(', ')
 }
 
 function openSingleTags(a: AccountRecord) {
   tagTargetAccount.value = a
   tagBatchMode.value = 'set'
   tagDraftText.value = (a.tags || []).join(', ')
+  tagRemoveDraftText.value = ''
   showTagModal.value = true
 }
 
@@ -301,12 +304,18 @@ function openBatchTags() {
   tagTargetAccount.value = null
   tagBatchMode.value = 'add'
   tagDraftText.value = ''
+  tagRemoveDraftText.value = ''
   showTagModal.value = true
 }
 
 async function submitTagsModal() {
   const tags = parseTagInput(tagDraftText.value)
-  if (!tagTargetAccount.value && tagBatchMode.value !== 'set' && tags.length === 0) {
+  const removeTags = parseTagInput(tagRemoveDraftText.value)
+  if (!tagTargetAccount.value && tagBatchMode.value === 'replace') {
+    if (tags.length === 0 && removeTags.length === 0) {
+      return toast('标签流转请至少填写要移除的旧标签或要追加的新标签', 'error')
+    }
+  } else if (!tagTargetAccount.value && tagBatchMode.value !== 'set' && tags.length === 0) {
     return toast('请输入至少一个标签名称', 'error')
   }
   tagBusy.value = true
@@ -316,8 +325,18 @@ async function submitTagsModal() {
       toast(`已更新 ${tagTargetAccount.value.phone} 的分组标签`, 'success')
     } else {
       const ids = Array.from(selectedIds.value)
-      const res = await api.batchUpdateTags(ids, tagBatchMode.value, tags)
-      toast(`已批量更新 ${res.updated} 个账号的分组标签`, 'success')
+      const res = await api.batchUpdateTags(
+        ids,
+        tagBatchMode.value,
+        tags,
+        tagBatchMode.value === 'replace' ? removeTags : [],
+      )
+      toast(
+        tagBatchMode.value === 'replace'
+          ? `已完成 ${res.updated} 个账号的标签流转`
+          : `已批量更新 ${res.updated} 个账号的分组标签`,
+        'success',
+      )
     }
     showTagModal.value = false
   } catch (e: any) {
@@ -690,6 +709,32 @@ async function startRestrictionCheck() {
   }
 }
 
+const invalidZombieAccounts = computed(() =>
+  store.accounts.filter((a) => a.status === '登录失效'),
+)
+
+async function cleanupInvalidZombies() {
+  const zombies = invalidZombieAccounts.value
+  if (zombies.length === 0) return toast('当前没有登录失效的僵尸号', 'info')
+  const ok = await askConfirm({
+    title: `一键清理登录失效账号 (${zombies.length} 个)`,
+    message: `将永久移除全部 ${zombies.length} 个状态为「登录失效」的僵尸号，并清理对应的 .session / .json 文件。此操作无法撤销，确认继续？`,
+    confirmText: '确认清理失效号',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    const ids = zombies.map((a) => a.id)
+    await api.deleteAccounts(ids, true)
+    const next = new Set(selectedIds.value)
+    for (const id of ids) next.delete(id)
+    selectedIds.value = next
+    toast(`已清理 ${ids.length} 个登录失效僵尸号`, 'success')
+  } catch (e: any) {
+    toast(e.message || '清理失效号失败', 'error')
+  }
+}
+
 async function removeSelected() {
   const ids = Array.from(selectedIds.value)
   if (ids.length === 0) return toast('请先勾选账号', 'error')
@@ -996,6 +1041,15 @@ async function runMuteArchive(saveExcl: boolean) {
         </div>
 
         <div class="flex flex-wrap items-center gap-1.5">
+          <button
+            v-if="invalidZombieAccounts.length > 0"
+            class="btn btn-danger btn-xs"
+            title="一键移除全部状态为「登录失效」的僵尸账号及 session 文件"
+            @click="cleanupInvalidZombies"
+          >
+            <Trash2 class="h-3 w-3" />
+            清理失效号 ({{ invalidZombieAccounts.length }})
+          </button>
           <button v-if="filtered.length > 0" class="btn btn-xs" @click="exportFilteredCsv">
             <Download class="h-3 w-3" />
             导出清单 CSV
@@ -1756,9 +1810,45 @@ async function runMuteArchive(saveExcl: boolean) {
           >
             移除指定
           </button>
+          <button
+            type="button"
+            class="segmented-btn flex-1"
+            :class="{ 'segmented-btn-active': tagBatchMode === 'replace' }"
+            @click="tagBatchMode = 'replace'"
+          >
+            标签流转
+          </button>
         </div>
 
-        <div>
+        <div v-if="!tagTargetAccount && tagBatchMode === 'replace'" class="space-y-3">
+          <div>
+            <label class="mb-1.5 block text-xs font-medium text-slate-600">
+              第一步：移除旧标签（逗号分隔，如：新号, 养号期）
+            </label>
+            <input
+              v-model="tagRemoveDraftText"
+              class="input"
+              placeholder="例如：新号, 待养号"
+              @keyup.enter="submitTagsModal"
+            />
+          </div>
+          <div>
+            <label class="mb-1.5 block text-xs font-medium text-slate-600">
+              第二步：追加新标签（逗号分隔，如：群发主力, 客服专号）
+            </label>
+            <input
+              v-model="tagDraftText"
+              class="input"
+              placeholder="例如：群发主力"
+              @keyup.enter="submitTagsModal"
+            />
+          </div>
+          <p class="text-[11px] text-[var(--muted)]">
+            一步完成号池生命周期流转（如「新号毕业 → 主力」），账号的其他既有标签保持不变。
+          </p>
+        </div>
+
+        <div v-else>
           <label class="mb-1.5 block text-xs font-medium text-slate-600">标签列表</label>
           <input
             v-model="tagDraftText"
@@ -1769,17 +1859,47 @@ async function runMuteArchive(saveExcl: boolean) {
         </div>
 
         <div v-if="allTagsWithCounts.length > 0" class="space-y-1.5">
-          <div class="text-[11px] font-medium text-slate-500">点击已有标签快速填入：</div>
+          <div class="text-[11px] font-medium text-slate-500">
+            {{
+              !tagTargetAccount && tagBatchMode === 'replace'
+                ? '点击「- 标签」填入移除框，「+ 标签」填入追加新标签框：'
+                : '点击已有标签快速填入：'
+            }}
+          </div>
           <div class="flex flex-wrap gap-1.5">
-            <button
-              v-for="item in allTagsWithCounts"
-              :key="item.tag"
-              type="button"
-              class="cursor-pointer rounded-[4px] bg-[var(--surface-alt)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
-              @click="appendTagChipToDraft(item.tag)"
-            >
-              + {{ item.tag }}
-            </button>
+            <template v-if="!tagTargetAccount && tagBatchMode === 'replace'">
+              <button
+                v-for="item in allTagsWithCounts"
+                :key="`rm-${item.tag}`"
+                type="button"
+                class="cursor-pointer rounded-[4px] bg-rose-500/10 px-2 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-500/20 dark:text-rose-300"
+                title="填入要移除的旧标签"
+                @click="appendTagChipToDraft(item.tag, 'remove')"
+              >
+                - {{ item.tag }}
+              </button>
+              <button
+                v-for="item in allTagsWithCounts"
+                :key="`add-${item.tag}`"
+                type="button"
+                class="cursor-pointer rounded-[4px] bg-[var(--surface-alt)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                title="填入要追加的新标签"
+                @click="appendTagChipToDraft(item.tag, 'main')"
+              >
+                + {{ item.tag }}
+              </button>
+            </template>
+            <template v-else>
+              <button
+                v-for="item in allTagsWithCounts"
+                :key="item.tag"
+                type="button"
+                class="cursor-pointer rounded-[4px] bg-[var(--surface-alt)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                @click="appendTagChipToDraft(item.tag, 'main')"
+              >
+                + {{ item.tag }}
+              </button>
+            </template>
           </div>
         </div>
 

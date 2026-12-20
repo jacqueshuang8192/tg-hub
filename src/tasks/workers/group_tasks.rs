@@ -17,7 +17,10 @@ use crate::telegram::group_ops::{
 };
 use crate::telegram::limiter::{pick_interval, sleep_with_countdown};
 
-use super::{JoinGroupsTaskConfig, LeaveGroupsTaskConfig, MuteArchiveTaskConfig, load_account_map};
+use super::{
+    AccountIdsTaskConfig, JoinGroupsTaskConfig, LeaveGroupsTaskConfig, MuteArchiveTaskConfig,
+    load_account_map,
+};
 
 // ---------- 5. Bulk Join Groups ----------
 
@@ -711,4 +714,154 @@ pub(super) async fn run_mute_archive(mgr: &TaskManager, task: &mut TaskRecord, c
             mgr.finish_worker(task, "异常结束", &msg);
         }
     }
+}
+
+// ---------- 8. Batch Sync Joined Groups Cache ----------
+
+/// 批量并发同步指定账号的已加群/频道列表至本地缓存（常用于夜间定时刷新跨账号群组资产库）。
+pub(super) async fn run_sync_groups(
+    mgr: &Arc<TaskManager>,
+    task: &mut TaskRecord,
+    skip_keys: &HashSet<String>,
+    cancel: &CancellationToken,
+) {
+    let cfg: AccountIdsTaskConfig = match serde_json::from_value(task.config.clone()) {
+        Ok(c) => c,
+        Err(e) => {
+            mgr.finish_worker(task, "异常结束", &format!("同步群缓存任务配置损坏: {e}"));
+            return;
+        }
+    };
+    let settings = Arc::new(mgr.storage.get_settings().unwrap_or_default());
+    let acc_map = Arc::new(load_account_map(mgr));
+    task.total = cfg.account_ids.len();
+    mgr.save_task_snapshot(task);
+
+    if cfg.account_ids.is_empty() {
+        mgr.finish_worker(task, "已完成", "无待同步账号");
+        return;
+    }
+
+    let concurrency = cfg
+        .concurrency
+        .clamp(1, 5)
+        .min(cfg.account_ids.len().max(1));
+    let task_lock = Arc::new(StdMutex::new(task.clone()));
+    let initial_seq = mgr
+        .storage
+        .list_task_items(&task.id)
+        .ok()
+        .and_then(|v| v.iter().map(|i| i.seq).max())
+        .unwrap_or(skip_keys.len() as i64);
+    let seq_counter = Arc::new(AtomicI64::new(initial_seq));
+    let skip_arc = Arc::new(skip_keys.clone());
+    let sem = Arc::new(Semaphore::new(concurrency));
+    let mut handles = Vec::with_capacity(cfg.account_ids.len());
+
+    for (idx, aid) in cfg.account_ids.iter().enumerate() {
+        let aid = aid.clone();
+        let mgr = Arc::clone(mgr);
+        let task_lock = Arc::clone(&task_lock);
+        let seq_counter = Arc::clone(&seq_counter);
+        let skip_arc = Arc::clone(&skip_arc);
+        let settings = Arc::clone(&settings);
+        let acc_map = Arc::clone(&acc_map);
+        let sem = Arc::clone(&sem);
+        let cancel = cancel.clone();
+        let interval = cfg.interval;
+
+        handles.push(tokio::spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return;
+            };
+            if cancel.is_cancelled() {
+                return;
+            }
+            let item_key = format!("sync:{aid}");
+            if skip_arc.contains(&item_key) {
+                return;
+            }
+            if idx > 0 && interval > 0 {
+                let stagger = if concurrency == 1 { interval } else { interval.min(5) };
+                if stagger > 0
+                    && !sleep_with_countdown(stagger, &cancel, |rem| {
+                        let mut t = task_lock.lock().unwrap();
+                        t.countdown = if rem > 0 {
+                            format!("切换账号 {rem} 秒")
+                        } else {
+                            String::new()
+                        };
+                        mgr.emit_task_countdown(&t);
+                    })
+                    .await
+                {
+                    return;
+                }
+            }
+
+            let task_id = task_lock.lock().unwrap().id.clone();
+            let seq = seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            let Some(acc) = acc_map.get(&aid) else {
+                mgr.record_item(&task_id, &item_key, seq, &aid, "已加群缓存", "失败", "账号已移除");
+                let mut t = task_lock.lock().unwrap();
+                mgr.recount_task_from_items(&mut t);
+                t.summary = format!("已同步 {} / {}", t.processed, t.total);
+                mgr.save_task_snapshot(&mut t);
+                return;
+            };
+            let label = acc.display_label();
+            let res = match mgr.acquire_account_session(acc, &settings).await {
+                Ok(lease) => fetch_joined_groups_with_client(lease.client(), &cancel)
+                    .await
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            match res {
+                Ok((complete, note, groups)) => {
+                    let count = groups.len();
+                    let _ = mgr
+                        .storage
+                        .save_joined_groups(&acc.id, complete, &note, &groups);
+                    let detail = format!("已缓存 {count} 个群组/频道（{note}）");
+                    mgr.record_item(&task_id, &item_key, seq, &label, "已加群缓存", "成功", &detail);
+                    mgr.append_log(&acc.phone, "同步已加群缓存", "成功", &detail);
+                }
+                Err(err_msg) => {
+                    mgr.record_account_runtime_issue_from_note(&acc.id, &err_msg);
+                    mgr.record_item(&task_id, &item_key, seq, &label, "已加群缓存", "失败", &err_msg);
+                    mgr.append_log(&acc.phone, "同步已加群缓存", "失败", &err_msg);
+                }
+            }
+            let mut t = task_lock.lock().unwrap();
+            mgr.recount_task_from_items(&mut t);
+            t.summary = format!(
+                "已同步 {} / {}（成功 {} · 失败 {}）",
+                t.processed, t.total, t.succeeded, t.failed
+            );
+            mgr.save_task_snapshot(&mut t);
+        }));
+    }
+
+    for h in handles {
+        let _ = h.await;
+    }
+
+    *task = task_lock.lock().unwrap().clone();
+    task.countdown.clear();
+    mgr.recount_task_from_items(task);
+    let status = if cancel.is_cancelled() {
+        "已停止"
+    } else if task.failed > 0 {
+        "完成（有失败）"
+    } else {
+        "已完成"
+    };
+    mgr.finish_worker(
+        task,
+        status,
+        &format!(
+            "群缓存同步结束：成功 {} / {}（失败 {}）",
+            task.succeeded, task.total, task.failed
+        ),
+    );
 }

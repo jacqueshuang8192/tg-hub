@@ -962,6 +962,7 @@ impl Storage {
                 | "join_groups"
                 | "login_check"
                 | "restriction_check"
+                | "sync_groups"
                 | "proxy_check"
                 | "lead_followup"
         ) || !matches!(job.schedule_kind.as_str(), "once" | "daily")

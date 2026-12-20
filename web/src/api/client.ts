@@ -372,6 +372,7 @@ export const api = {
       | 'join_groups'
       | 'proxy_check'
       | 'lead_followup'
+      | 'sync_groups'
     schedule_kind: 'once' | 'daily'
     run_at?: string
     daily_time?: string
@@ -556,10 +557,15 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ tags }),
     }),
-  batchUpdateTags: (account_ids: string[], mode: 'set' | 'add' | 'remove', tags: string[]) =>
+  batchUpdateTags: (
+    account_ids: string[],
+    mode: 'set' | 'add' | 'remove' | 'replace',
+    tags: string[],
+    remove_tags?: string[],
+  ) =>
     request<{ updated: number }>('/api/accounts/batch-tags', {
       method: 'POST',
-      body: JSON.stringify({ account_ids, mode, tags }),
+      body: JSON.stringify({ account_ids, mode, tags, remove_tags: remove_tags || [] }),
     }),
   startWarmup: (payload: {
     account_ids: string[]
@@ -1334,6 +1340,7 @@ export const api = {
     active_end?: string | null
     simulate_typing?: boolean
     standby_tag?: string
+    group_targets?: BroadcastTarget[]
   }) =>
     request<TaskRecord>('/api/auto-reply/tasks', {
       method: 'POST',

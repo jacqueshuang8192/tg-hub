@@ -6276,3 +6276,162 @@ fn test_round28_relay_standby_preset_followup_due_and_reports() {
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&tmp2);
 }
+
+#[test]
+fn test_round29_group_autoreply_sync_groups_schedule_and_tag_transition() {
+    use std::collections::HashSet;
+
+    use crate::api::accounts::apply_account_tag_mutation;
+    use crate::api::system::templates_schedules::{
+        schedule_allowed_for_principal, validate_schedule_payload,
+    };
+    use crate::auth::AuthPrincipal;
+    use crate::config::AppConfig;
+    use crate::models::{AutoReplyRule, ScheduledJob, TaskKind};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::workers::match_group_auto_reply_rule;
+
+    // 1. 项 D：群聊自动答疑规则匹配安全护栏（跳过 any 兜底规则防刷屏，精准命中 contains/regex + 排除词）
+    let now = now_str();
+    let mk_rule = |mode: &str, kws: Vec<&str>, excl: Vec<&str>| AutoReplyRule {
+        id: "r1".into(),
+        name: "测试规则".into(),
+        enabled: true,
+        priority: 10,
+        match_mode: mode.into(),
+        keywords: kws.into_iter().map(String::from).collect(),
+        exclude_keywords: excl.into_iter().map(String::from).collect(),
+        reply_text: "欢迎咨询".into(),
+        parse_mode: "plain".into(),
+        image_path: None,
+        file_path: None,
+        no_webpage: false,
+        notify_on_hit: false,
+        cooldown_minutes: 30,
+        ai_enabled: false,
+        ai_prompt: String::new(),
+        auto_lead_tag: String::new(),
+        auto_lead_status: String::new(),
+        auto_assign_to: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let r_any = mk_rule("any", vec![], vec![]);
+    assert!(
+        match_group_auto_reply_rule(&r_any, "大家好").is_none(),
+        "group Q&A must skip match_mode == 'any' to avoid spamming"
+    );
+    let r_kw = mk_rule("contains", vec!["报价", "价格"], vec!["竞品"]);
+    assert_eq!(
+        match_group_auto_reply_rule(&r_kw, "请问专业版报价多少？").as_deref(),
+        Some("报价")
+    );
+    assert!(match_group_auto_reply_rule(&r_kw, "竞品报价更低").is_none());
+    let r_re = mk_rule("regex", vec![r"(?i)usdt|trc20"], vec![]);
+    assert!(match_group_auto_reply_rule(&r_re, "支持 TRC20 吗").is_some());
+
+    // 2. 项 E1：TaskKind::SyncGroups 序列化、定时计划校验、标签隔离 RBAC 与备份恢复闭环
+    assert_eq!(TaskKind::from_str("sync_groups"), Some(TaskKind::SyncGroups));
+    assert_eq!(TaskKind::SyncGroups.as_str(), "sync_groups");
+    assert_eq!(TaskKind::SyncGroups.display_name(), "同步群缓存");
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r29_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let uploads_dir = tmp.join("uploads");
+    std::fs::create_dir_all(&uploads_dir).unwrap();
+
+    let ok_payload = serde_json::json!({
+        "account_ids": [],
+        "account_tags": ["主力"],
+        "interval": 3,
+        "concurrency": 2,
+        "jitter_minutes": 15,
+        "weekdays": [1, 3, 5]
+    });
+    assert!(validate_schedule_payload(&uploads_dir, "sync_groups", &ok_payload).is_ok());
+
+    let scoped_principal = AuthPrincipal {
+        username: "op1".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["主力".into()],
+    };
+    let allowed_ids = HashSet::from(["acc1".to_string()]);
+    assert!(schedule_allowed_for_principal(
+        "sync_groups",
+        &ok_payload,
+        &scoped_principal,
+        &allowed_ids
+    ));
+    let wildcard_payload = serde_json::json!({ "account_ids": [], "account_tags": [] });
+    assert!(!schedule_allowed_for_principal(
+        "sync_groups",
+        &wildcard_payload,
+        &scoped_principal,
+        &allowed_ids
+    ));
+
+    let st = Storage::open(
+        tmp.join("tg_panel.sqlite3"),
+        tmp.join("detection_sent.sqlite3"),
+        tmp.join("tasks.jsonl"),
+    )
+    .unwrap();
+    st.upsert_scheduled_job(&ScheduledJob {
+        id: "sched_sync_1".into(),
+        name: "每日同步群缓存".into(),
+        job_type: "sync_groups".into(),
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "04:00".into(),
+        enabled: true,
+        payload: ok_payload.clone(),
+        last_run_at: String::new(),
+        last_status: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let zip_bytes = st.build_backup_zip_for_config(&cfg).unwrap();
+    let tmp2 = std::env::temp_dir().join(format!("tg_panel_r29_res_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp2).unwrap();
+    let st2 = Storage::open(
+        tmp2.join("tg_panel.sqlite3"),
+        tmp2.join("detection_sent.sqlite3"),
+        tmp2.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let rep = st2.restore_from_backup_zip(&zip_bytes).unwrap();
+    assert_eq!(rep.scheduled_jobs, 1);
+    let restored_jobs = st2.list_scheduled_jobs().unwrap();
+    assert_eq!(restored_jobs.len(), 1);
+    assert_eq!(restored_jobs[0].job_type, "sync_groups");
+
+    // 3. 项 E2：账号批量标签流转（replace：移除旧标签 + 追加新标签，保留其它标签并去重）
+    let migrated = apply_account_tag_mutation(
+        vec!["新号".into(), "北美".into(), "养号期".into()],
+        "replace",
+        &["群发主力".into(), "北美".into()],
+        &["新号".into(), "养号期".into()],
+    );
+    assert_eq!(migrated, vec!["北美".to_string(), "群发主力".to_string()]);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&tmp2);
+}

@@ -909,7 +909,7 @@ pub(crate) fn execute_scheduled_job(
                 ))),
             }
         }
-        "login_check" | "restriction_check" => {
+        "login_check" | "restriction_check" | "sync_groups" => {
             let mut ids: Vec<String> = job
                 .payload
                 .get("account_ids")
@@ -924,16 +924,21 @@ pub(crate) fn execute_scheduled_job(
                 let all_accounts = storage.list_accounts().unwrap_or_default();
                 ids = resolve_account_ids_by_tags(&all_accounts, &account_tags);
             } else if ids.is_empty() {
-                // Empty account_ids & account_tags means "all current accounts"
+                // Empty account_ids & account_tags means "all current accounts" (sync_groups skips 登录失效)
                 ids = storage
                     .list_accounts()
                     .unwrap_or_default()
                     .into_iter()
+                    .filter(|a| job.job_type != "sync_groups" || a.status != "登录失效")
                     .map(|a| a.id)
                     .collect();
             }
             if ids.is_empty() {
-                Err(crate::error::AppError::bad_request("当前无可检测账号"))
+                Err(crate::error::AppError::bad_request(if job.job_type == "sync_groups" {
+                    "当前无可同步群缓存的健康账号"
+                } else {
+                    "当前无可检测账号"
+                }))
             } else {
                 let interval = job
                     .payload
@@ -952,17 +957,17 @@ pub(crate) fn execute_scheduled_job(
                     interval,
                     concurrency,
                 };
-                let kind = if job.job_type == "login_check" {
-                    TaskKind::LoginCheck
-                } else {
-                    TaskKind::RestrictionCheck
+                let (kind, ok_prefix) = match job.job_type.as_str() {
+                    "login_check" => (TaskKind::LoginCheck, "已启动体检任务"),
+                    "sync_groups" => (TaskKind::SyncGroups, "已启动同步群缓存任务"),
+                    _ => (TaskKind::RestrictionCheck, "已启动体检任务"),
                 };
                 let name = format!("[定时] {}", job.name);
                 let tagged =
                     tag_scheduled_payload(serde_json::to_value(cfg).unwrap_or_default(), &job.id);
                 tasks
                     .start_task(name, kind, tagged, total)
-                    .map(|t| format!("已启动体检任务 ({})", &t.id[..8]))
+                    .map(|t| format!("{ok_prefix} ({})", &t.id[..8]))
             }
         }
         "warmup" => match serde_json::from_value::<WarmupTaskConfig>(job.payload.clone()) {

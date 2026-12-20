@@ -47,6 +47,7 @@ export function taskKindName(k: TaskKind): string {
     post_engage: '定向帖子互动',
     spam_appeal: 'SpamBot申诉',
     clean_dialogs: '清理历史会话',
+    sync_groups: '同步群缓存',
   }
   return m[k] || k
 }

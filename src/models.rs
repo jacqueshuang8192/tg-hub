@@ -373,6 +373,8 @@ pub enum TaskKind {
     SpamAppeal,
     /// 回收账号批量清理私聊/机器人/已注销对话
     CleanDialogs,
+    /// 批量同步账号已加群/频道缓存（供定时刷新群组资产库）
+    SyncGroups,
 }
 
 impl TaskKind {
@@ -399,6 +401,7 @@ impl TaskKind {
             Self::PostEngage => "post_engage",
             Self::SpamAppeal => "spam_appeal",
             Self::CleanDialogs => "clean_dialogs",
+            Self::SyncGroups => "sync_groups",
         }
     }
 
@@ -425,6 +428,7 @@ impl TaskKind {
             "post_engage" => Some(Self::PostEngage),
             "spam_appeal" => Some(Self::SpamAppeal),
             "clean_dialogs" => Some(Self::CleanDialogs),
+            "sync_groups" => Some(Self::SyncGroups),
             _ => None,
         }
     }
@@ -453,6 +457,7 @@ impl TaskKind {
             Self::PostEngage => "定向帖子互动",
             Self::SpamAppeal => "SpamBot申诉",
             Self::CleanDialogs => "清理历史会话",
+            Self::SyncGroups => "同步群缓存",
         }
     }
 }

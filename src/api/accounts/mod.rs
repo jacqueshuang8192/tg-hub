@@ -377,17 +377,52 @@ pub async fn update_tags(
 #[derive(Debug, Deserialize)]
 pub struct BatchTagsReq {
     pub account_ids: Vec<String>,
-    /// `"set"` 覆盖 | `"add"` 追加 | `"remove"` 移除
+    /// `"set"` 覆盖 | `"add"` 追加 | `"remove"` 移除 | `"replace"` 标签流转（先移除 `remove_tags` 再追加 `tags`）
     #[serde(default = "default_tag_mode")]
     pub mode: String,
+    #[serde(default)]
     pub tags: Vec<String>,
+    /// 仅在 `mode == "replace"`（标签流转）时生效：需要批量移除的旧标签列表
+    #[serde(default)]
+    pub remove_tags: Vec<String>,
 }
 
 fn default_tag_mode() -> String {
     "add".to_string()
 }
 
-/// 批量为多个账号设置、追加或移除分组标签。
+/// 纯函数执行单账号标签集合变更（支持 `set` / `add` / `remove` / `replace` 流转，忽略大小写去重）。
+pub fn apply_account_tag_mutation(
+    existing: Vec<String>,
+    mode: &str,
+    tags: &[String],
+    remove_tags: &[String],
+) -> Vec<String> {
+    let incoming = normalize_tags(tags);
+    let removals = normalize_tags(remove_tags);
+    match mode {
+        "set" => incoming,
+        "remove" => existing
+            .into_iter()
+            .filter(|t| !incoming.iter().any(|r| r.eq_ignore_ascii_case(t)))
+            .collect(),
+        "replace" => {
+            let mut kept: Vec<String> = existing
+                .into_iter()
+                .filter(|t| !removals.iter().any(|r| r.eq_ignore_ascii_case(t)))
+                .collect();
+            kept.extend(incoming);
+            normalize_tags(&kept)
+        }
+        _ => {
+            let mut merged = existing;
+            merged.extend(incoming);
+            normalize_tags(&merged)
+        }
+    }
+}
+
+/// 批量为多个账号设置、追加、移除或流转分组标签（如「新号→主力」一步迁移）。
 pub async fn batch_update_tags(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -396,24 +431,18 @@ pub async fn batch_update_tags(
     if req.account_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个账号"));
     }
+    if req.mode == "replace"
+        && normalize_tags(&req.tags).is_empty()
+        && normalize_tags(&req.remove_tags).is_empty()
+    {
+        return Err(AppError::bad_request("标签流转请至少填写要移除的旧标签或要追加的新标签"));
+    }
     principal.ensure_account_ids_access(&state.storage, &req.account_ids)?;
-    let incoming = normalize_tags(&req.tags);
     let mut updated = 0usize;
     for id in &req.account_ids {
         if let Some(mut acc) = state.storage.get_account(id)? {
-            acc.tags = match req.mode.as_str() {
-                "set" => incoming.clone(),
-                "remove" => acc
-                    .tags
-                    .into_iter()
-                    .filter(|t| !incoming.iter().any(|r| r.eq_ignore_ascii_case(t)))
-                    .collect(),
-                _ => {
-                    let mut merged = acc.tags;
-                    merged.extend(incoming.clone());
-                    normalize_tags(&merged)
-                }
-            };
+            acc.tags =
+                apply_account_tag_mutation(acc.tags, &req.mode, &req.tags, &req.remove_tags);
             acc.updated_at = now_str();
             state.storage.upsert_account(&acc)?;
             state.tasks.emit_account(&acc);

@@ -17,7 +17,7 @@ const runningSchedId = ref('')
 // Create scheduled health-check modal
 const showNewSched = ref(false)
 const newSchedName = ref('每日全号登录体检')
-const newSchedJobType = ref<'login_check' | 'restriction_check' | 'proxy_check'>('login_check')
+const newSchedJobType = ref<'login_check' | 'restriction_check' | 'proxy_check' | 'sync_groups'>('login_check')
 const newSchedKind = ref<'daily' | 'once'>('daily')
 const newSchedDailyTime = ref('08:30')
 const newSchedRunAt = ref('')
@@ -195,6 +195,7 @@ function jobTypeLabel(t: ScheduledJob['job_type']) {
   if (t === 'join_groups') return '定时加群'
   if (t === 'proxy_check') return '代理池巡检'
   if (t === 'lead_followup') return 'CRM 沉默追单'
+  if (t === 'sync_groups') return '同步群缓存'
   return '双向体检'
 }
 
@@ -561,6 +562,7 @@ async function stopAll() {
               { value: 'spam_appeal', label: '受限申诉' },
               { value: 'clean_dialogs', label: '批量清会话' },
               { value: 'proxy_check', label: '代理池巡检' },
+              { value: 'sync_groups', label: '同步群缓存' },
               { value: 'security_harden', label: '安全加固' },
               { value: 'mute_archive', label: '静音归档' },
             ]"
@@ -653,7 +655,7 @@ async function stopAll() {
       <div class="modal-panel w-full max-w-md space-y-4 p-6">
         <div>
           <h3 class="text-[15.5px] font-semibold text-slate-900">新建定时巡检计划</h3>
-          <p class="mt-0.5 text-xs text-slate-500">支持全号登录体检、@SpamBot 双向体检以及代理资产池定时测速自愈。</p>
+          <p class="mt-0.5 text-xs text-slate-500">支持全号登录体检、@SpamBot 双向体检、代理池测速自愈与定时同步已加群缓存。</p>
         </div>
         <div>
           <label class="mb-1 block text-xs font-medium text-slate-600">计划名称</label>
@@ -667,6 +669,7 @@ async function stopAll() {
               :options="[
                 { value: 'login_check', label: '全号登录检测' },
                 { value: 'restriction_check', label: '全号 @SpamBot 双向检测' },
+                { value: 'sync_groups', label: '全号同步已加群缓存' },
                 { value: 'proxy_check', label: '代理池巡检 + 自动切坏代理' },
               ]"
             />

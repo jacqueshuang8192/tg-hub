@@ -136,6 +136,7 @@ export type TaskKind =
   | 'post_engage'
   | 'spam_appeal'
   | 'clean_dialogs'
+  | 'sync_groups'
 
 export interface TaskRecord {
   id: string
@@ -252,6 +253,7 @@ export interface ScheduledJob {
     | 'join_groups'
     | 'proxy_check'
     | 'lead_followup'
+    | 'sync_groups'
   schedule_kind: 'once' | 'daily'
   run_at: string
   daily_time: string

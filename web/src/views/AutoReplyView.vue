@@ -13,6 +13,7 @@ import {
   Bot,
   FileUp,
   ImagePlus,
+  MessageSquare,
   Pencil,
   Play,
   Plus,
@@ -31,11 +32,13 @@ import {
   api,
   statusBadgeClass,
   type AutoReplyRule,
+  type BroadcastTarget,
   type InboxAgentInfo,
   type KnowledgeBaseEntry,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import MessageTemplateBar from '../components/MessageTemplateBar.vue'
+import TargetPickerModal from '../components/TargetPickerModal.vue'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
 import { askConfirm, refreshAutoReplyRules, store, toast } from '../stores/app'
 
@@ -117,7 +120,26 @@ const dutyStart = ref('')
 const dutyEnd = ref('')
 const simulateTyping = ref(true)
 const standbyTag = ref('')
+const groupTargets = ref<BroadcastTarget[]>([])
+const showGroupPicker = ref(false)
 const startingTask = ref(false)
+
+function removeGroupTarget(accountId: string, groupId: number) {
+  groupTargets.value = groupTargets.value.filter(
+    (g) => !(g.account_id === accountId && g.group_id === groupId),
+  )
+}
+
+function onConfirmGroupTargets(targets: BroadcastTarget[]) {
+  groupTargets.value = targets
+  // 自动同步勾选群聊所属账号，便于直观感知监听账号数
+  const next = new Set(selectedAccountIds.value)
+  for (const t of targets) {
+    if (t.account_id) next.add(t.account_id)
+  }
+  selectedAccountIds.value = next
+  showGroupPicker.value = false
+}
 
 const standbyTagOptions = computed(() => {
   const counts = new Map<string, number>()
@@ -454,8 +476,12 @@ function toggleRuleScope(id: string) {
 }
 
 async function startWatcherTask() {
-  const ids = Array.from(selectedAccountIds.value)
-  if (ids.length === 0) return toast('请至少选择一个监听账号', 'error')
+  const idSet = new Set(selectedAccountIds.value)
+  for (const g of groupTargets.value) {
+    if (g.account_id) idSet.add(g.account_id)
+  }
+  const ids = Array.from(idSet)
+  if (ids.length === 0) return toast('请至少选择一个监听账号或附加答疑群组', 'error')
   if (enabledRuleCount.value === 0) return toast('请先创建并启用至少一条自动回复规则', 'error')
   const scopedRuleIds = Array.from(selectedRuleIds.value).filter((rid) =>
     store.autoReplyRules.some((r) => r.id === rid),
@@ -487,8 +513,14 @@ async function startWatcherTask() {
       active_end: dutyEnd.value.trim() || null,
       simulate_typing: simulateTyping.value,
       standby_tag: standbyTag.value,
+      group_targets: groupTargets.value,
     })
-    toast(`已启动私聊自动回复监听（${ids.length} 个账号）`, 'success')
+    toast(
+      groupTargets.value.length > 0
+        ? `已启动私聊 + ${groupTargets.value.length} 群自动答疑监听（${ids.length} 个账号）`
+        : `已启动私聊自动回复监听（${ids.length} 个账号）`,
+      'success',
+    )
     taskName.value = ''
     store.detailTaskId = task.id
   } catch (e: any) {
@@ -976,6 +1008,55 @@ function crmStatusLabel(st?: string): string {
           </div>
         </div>
 
+        <!-- 附加群聊关键词 / AI 知识库自动答疑（选填） -->
+        <div v-if="store.role !== 'support'" class="space-y-2 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <label class="flex items-center gap-1.5 text-xs font-medium text-[var(--ink)]">
+              <MessageSquare class="h-3.5 w-3.5 text-[var(--accent)]" />
+              <span>附加群聊关键词 / AI 答疑</span>
+              <span class="font-normal text-[var(--muted)]">（已选 {{ groupTargets.length }} 群）</span>
+            </label>
+            <div class="flex items-center gap-1.5">
+              <button
+                v-if="groupTargets.length > 0"
+                type="button"
+                class="text-[11px] text-[var(--muted)] hover:text-rose-600"
+                @click="groupTargets = []"
+              >
+                清空
+              </button>
+              <button
+                type="button"
+                class="btn btn-xs !bg-[var(--surface)]"
+                @click="showGroupPicker = true"
+              >
+                <Plus class="h-3 w-3" />
+                选择答疑群组
+              </button>
+            </div>
+          </div>
+          <div v-if="groupTargets.length > 0" class="flex max-h-24 flex-wrap gap-1.5 overflow-y-auto">
+            <span
+              v-for="g in groupTargets"
+              :key="`${g.account_id}:${g.group_id}`"
+              class="inline-flex items-center gap-1 rounded-[4px] bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--ink)]"
+            >
+              <span class="max-w-[130px] truncate font-medium">{{ g.group_title }}</span>
+              <span class="text-[10px] text-[var(--muted)]">({{ g.account_label }})</span>
+              <button
+                type="button"
+                class="ml-0.5 text-[var(--muted)] hover:text-rose-600"
+                @click="removeGroupTarget(g.account_id, g.group_id)"
+              >
+                <X class="h-3 w-3" />
+              </button>
+            </span>
+          </div>
+          <p class="text-[11px] leading-relaxed text-[var(--muted)]">
+            选填：留空则仅监听私聊。群聊场景自动跳过「兜底欢迎语」规则以防刷屏，仅在群成员触发关键词/正则时引用回复，并共享企业知识库 AI 与单群独立冷却。
+          </p>
+        </div>
+
         <div class="space-y-2">
           <div class="flex items-center justify-between gap-2">
             <label class="text-xs font-medium text-[var(--ink-secondary)]">
@@ -1087,11 +1168,17 @@ function crmStatusLabel(st?: string): string {
         <button
           type="button"
           class="btn btn-accent w-full justify-center"
-          :disabled="startingTask || selectedAccountIds.size === 0 || enabledRuleCount === 0"
+          :disabled="startingTask || (selectedAccountIds.size === 0 && groupTargets.length === 0) || enabledRuleCount === 0"
           @click="startWatcherTask"
         >
           <Play class="h-3.5 w-3.5" />
-          {{ startingTask ? '正在启动…' : `启动自动回复监听 (${selectedAccountIds.size} 号)` }}
+          {{
+            startingTask
+              ? '正在启动…'
+              : groupTargets.length > 0
+                ? `启动私聊 + ${groupTargets.length} 群自动答疑 (${Math.max(selectedAccountIds.size, 1)} 号)`
+                : `启动自动回复监听 (${selectedAccountIds.size} 号)`
+          }}
         </button>
       </div>
     </div>
@@ -1376,5 +1463,14 @@ function crmStatusLabel(st?: string): string {
         </div>
       </div>
     </template>
+
+    <TargetPickerModal
+      :open="showGroupPicker"
+      title="选择附加自动答疑的群组（仅限群聊，支持多号）"
+      groups-only
+      :initial-targets="groupTargets"
+      @close="showGroupPicker = false"
+      @confirm="onConfirmGroupTargets"
+    />
   </div>
 </template>

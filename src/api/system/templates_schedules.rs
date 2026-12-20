@@ -661,10 +661,10 @@ pub(crate) fn validate_schedule_payload(
                 return Err(AppError::bad_request("定时养号账号间隔不能超过 86400 秒"));
             }
         }
-        "login_check" | "restriction_check" => {
+        "login_check" | "restriction_check" | "sync_groups" => {
             if let Some(iv) = payload.get("interval").and_then(|v| v.as_u64()) {
                 if iv > 86_400 {
-                    return Err(AppError::bad_request("定时体检间隔不能超过 86400 秒"));
+                    return Err(AppError::bad_request("定时巡检间隔不能超过 86400 秒"));
                 }
             }
         }

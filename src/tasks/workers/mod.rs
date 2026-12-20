@@ -19,7 +19,7 @@ mod warmup_tasks;
 
 pub use auto_reply_tasks::AutoReplyTaskConfig;
 #[cfg(test)]
-pub(crate) use auto_reply_tasks::apply_rule_crm_and_assign_actions;
+pub(crate) use auto_reply_tasks::{apply_rule_crm_and_assign_actions, match_group_auto_reply_rule};
 #[cfg(test)]
 pub(crate) use broadcast_tasks::{is_broadcast_round_fully_skipped, is_target_assigned_in_round};
 pub use growth_ops_tasks::{
@@ -360,6 +360,9 @@ pub async fn run_task(
         }
         TaskKind::CleanDialogs => {
             growth_ops_tasks::run_clean_dialogs(&mgr, &mut task, &skip_keys, &cancel).await
+        }
+        TaskKind::SyncGroups => {
+            group_tasks::run_sync_groups(&mgr, &mut task, &skip_keys, &cancel).await
         }
     }
 }

@@ -1419,6 +1419,8 @@ pub struct StartAutoReplyTaskReq {
     pub simulate_typing: bool,
     #[serde(default)]
     pub standby_tag: String,
+    #[serde(default)]
+    pub group_targets: Vec<crate::models::BroadcastTarget>,
 }
 
 fn default_ar_poll() -> u64 {
@@ -1433,16 +1435,43 @@ pub async fn start_auto_reply_task(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<StartAutoReplyTaskReq>,
 ) -> AppResult<Json<crate::models::TaskRecord>> {
+    // 保序去重群聊答疑目标，并将其所属账号自动并入监听账号集合（支持纯私聊、纯群聊或私聊+群聊混合值守）
+    let mut seen_grp = HashSet::new();
+    let mut group_targets: Vec<crate::models::BroadcastTarget> = Vec::new();
+    for mut g in req.group_targets {
+        g.account_id = g.account_id.trim().to_string();
+        if g.account_id.is_empty() || g.group_id == 0 {
+            continue;
+        }
+        if seen_grp.insert((g.account_id.clone(), g.group_id)) {
+            group_targets.push(g);
+            if group_targets.len() >= 100 {
+                break;
+            }
+        }
+    }
+
+    if principal.role == "support" && !group_targets.is_empty() {
+        return Err(AppError::forbidden(
+            "仅客服回复角色仅支持私聊自动回复，无权配置群聊答疑监听",
+        ));
+    }
+
     // 保序去重自动回复监听账号 ID，防止同一账号被重复建立两个常驻 MTProto 会话触发 AUTH_KEY_DUPLICATED
     let mut seen_ar = HashSet::new();
-    let account_ids: Vec<String> = req
+    let mut account_ids: Vec<String> = req
         .account_ids
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && seen_ar.insert(s.clone()))
         .collect();
+    for g in &group_targets {
+        if seen_ar.insert(g.account_id.clone()) {
+            account_ids.push(g.account_id.clone());
+        }
+    }
     if account_ids.is_empty() {
-        return Err(AppError::bad_request("请至少选择一个需要开启私聊自动回复的账号"));
+        return Err(AppError::bad_request("请至少选择一个监听账号或附加答疑群组"));
     }
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     let rules = state.storage.list_auto_reply_rules()?;
@@ -1450,11 +1479,20 @@ pub async fn start_auto_reply_task(
         return Err(AppError::bad_request("请先创建并启用至少一条自动回复规则"));
     }
     let name = if req.name.trim().is_empty() {
-        format!(
-            "私聊自动回复 ({} 号) {}",
-            account_ids.len(),
-            chrono::Local::now().format("%H:%M")
-        )
+        if group_targets.is_empty() {
+            format!(
+                "私聊自动回复 ({} 号) {}",
+                account_ids.len(),
+                chrono::Local::now().format("%H:%M")
+            )
+        } else {
+            format!(
+                "私聊+群答疑 ({} 号 / {} 群) {}",
+                account_ids.len(),
+                group_targets.len(),
+                chrono::Local::now().format("%H:%M")
+            )
+        }
     } else {
         req.name.trim().chars().take(80).collect()
     };
@@ -1507,6 +1545,7 @@ pub async fn start_auto_reply_task(
         active_end,
         simulate_typing: req.simulate_typing,
         standby_tag,
+        group_targets,
     };
     let acc_count = cfg.account_ids.len();
     let task = state.tasks.start_task(

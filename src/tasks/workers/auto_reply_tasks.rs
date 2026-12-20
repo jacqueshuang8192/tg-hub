@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{WaitKind, extract_wait_error, safe_invocation_error};
-use crate::models::{AutoReplyRule, DialogNoteRecord, LeadPoolEntry, TaskRecord};
+use crate::models::{AutoReplyRule, BroadcastTarget, DialogNoteRecord, LeadPoolEntry, TaskRecord};
 use crate::notify::{
     emit_alert_async, emit_business_event_async, format_kb_context, generate_ai_auto_reply,
     select_relevant_kb_entries,
@@ -31,6 +31,7 @@ use crate::telegram::broadcast_ops::{
     apply_message_options, build_formatted_message, send_document_with_cache, send_photo_with_cache,
 };
 use crate::telegram::direct_ops::match_auto_reply_rule_with_keyword;
+use crate::telegram::group_ops::peer_ref_from_parts;
 use crate::telegram::history_ops::{AccountSessionLease, mark_dialog_read};
 use crate::telegram::limiter::{WaitOutcome, pick_interval, request_with_wait, sleep_with_countdown};
 use crate::telegram::parser::{TemplateContext, render_message_template};
@@ -184,6 +185,15 @@ fn is_fatal_auto_reply_error(err: &grammers_mtsender::InvocationError) -> bool {
     }
 }
 
+/// 群聊自动答疑安全匹配器：为防群内刷屏骚扰，群聊场景下自动跳过 `match_mode == "any"`（兜底欢迎语）规则，
+/// 仅允许明确配置了关键词（`contains`）或正则（`regex`）且未命中排除词的规则触发。
+pub fn match_group_auto_reply_rule(rule: &AutoReplyRule, text: &str) -> Option<String> {
+    if rule.match_mode.trim().eq_ignore_ascii_case("any") {
+        return None;
+    }
+    match_auto_reply_rule_with_keyword(rule, text)
+}
+
 /// 私聊自动回复后台任务配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutoReplyTaskConfig {
@@ -221,6 +231,9 @@ pub struct AutoReplyTaskConfig {
     /// 可选 7×24 热备替补标签池：当监听号发生掉线/封号/PEER_FLOOD 隔离时，自动从该标签拉起新健康号无缝接管
     #[serde(default)]
     pub standby_tag: String,
+    /// 可选群聊关键词 / AI 知识库自动答疑监听群列表（留空表示仅监听私聊；群聊自动跳过 `any` 兜底欢迎语防刷屏）
+    #[serde(default)]
+    pub group_targets: Vec<BroadcastTarget>,
 }
 
 fn default_poll_10() -> u64 {
@@ -240,46 +253,100 @@ struct AutoReplySession {
     /// 采用 `Option<AccountSessionLease>` 共享全局单号连接，在账号因连续异常或 PEER_FLOOD 被隔离时立刻置 `None` 释放租约
     lease: Option<AccountSessionLease>,
     last_seen: HashMap<i64, i32>,
+    /// 本账号附加监听的群聊答疑目标及对应 PeerRef
+    group_peers: Vec<(BroadcastTarget, PeerRef)>,
+    /// 各监听群聊的已读高水位消息 ID（防回放启动前的历史群消息）
+    last_seen_groups: HashMap<i64, i32>,
     photo_cache: HashMap<String, Media>,
     consecutive_errors: u32,
     /// 若触发 PEER_FLOOD / 封号 / 掉线则记录熔断原因并自动隔离该号
     retired_reason: Option<String>,
 }
 
-/// 建立单个自动回复监听会话并初始化各私聊高水位消息 ID（避免误回复接入前的历史旧私信）。
+/// 建立单个自动回复监听会话并初始化各私聊与附加答疑群的高水位消息 ID（避免误回复接入前的历史旧消息）。
 async fn open_auto_reply_session(
     mgr: &TaskManager,
     acc: &crate::models::AccountRecord,
     settings: &crate::models::AppSettings,
+    all_group_targets: &[BroadcastTarget],
 ) -> Result<AutoReplySession, String> {
     let lease = mgr
         .acquire_account_session(acc, settings)
         .await
         .map_err(|e| e.to_string())?;
     let mut last_seen = HashMap::new();
+    let mut last_seen_groups = HashMap::new();
+    let mut dialog_peers: HashMap<i64, PeerRef> = HashMap::new();
+
+    let wanted_groups: Vec<BroadcastTarget> = all_group_targets
+        .iter()
+        .filter(|g| g.account_id == acc.id)
+        .cloned()
+        .collect();
+    let wanted_gids: HashSet<i64> = wanted_groups.iter().map(|g| g.group_id).collect();
+
     let mut iter = lease.client().iter_dialogs();
     let mut scanned = 0usize;
-    while scanned < 120 {
+    while scanned < 150 {
         match tokio::time::timeout(Duration::from_secs(15), iter.next()).await {
             Ok(Ok(Some(d))) => {
                 scanned += 1;
-                if let Peer::User(u) = d.peer() {
-                    if let Some(uid) = u.id().bare_id() {
-                        if let Some(m) = d.last_message {
-                            last_seen.insert(uid, m.id());
+                match d.peer() {
+                    Peer::User(u) => {
+                        if let Some(uid) = u.id().bare_id() {
+                            if let Some(m) = d.last_message {
+                                last_seen.insert(uid, m.id());
+                            }
                         }
                     }
+                    Peer::Group(_) | Peer::Channel(_) => {
+                        let pref = d.peer_ref();
+                        if let Some(gid) = pref.id.bot_api_dialog_id() {
+                            if wanted_gids.contains(&gid) {
+                                dialog_peers.insert(gid, pref);
+                                if let Some(m) = d.last_message {
+                                    last_seen_groups.insert(gid, m.id());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ => break,
         }
     }
+
+    let mut group_peers = Vec::new();
+    for gt in wanted_groups {
+        let resolved = dialog_peers
+            .get(&gt.group_id)
+            .copied()
+            .or_else(|| peer_ref_from_parts(gt.group_id, gt.access_hash));
+        let Some(pref) = resolved else {
+            continue;
+        };
+        if !last_seen_groups.contains_key(&gt.group_id) {
+            let mut m_iter = lease.client().iter_messages(pref).limit(1);
+            if let Ok(Ok(Some(m))) =
+                tokio::time::timeout(Duration::from_secs(10), m_iter.next()).await
+            {
+                last_seen_groups.insert(gt.group_id, m.id());
+            } else {
+                last_seen_groups.insert(gt.group_id, 0);
+            }
+        }
+        group_peers.push((gt, pref));
+    }
+
     Ok(AutoReplySession {
         account_id: acc.id.clone(),
         phone: acc.phone.clone(),
         label: acc.display_label(),
         lease: Some(lease),
         last_seen,
+        group_peers,
+        last_seen_groups,
         photo_cache: HashMap::new(),
         consecutive_errors: 0,
         retired_reason: None,
@@ -316,7 +383,7 @@ pub(super) async fn run_auto_reply(
         let Some(acc) = mgr.storage.get_account(aid).ok().flatten() else {
             continue;
         };
-        match open_auto_reply_session(mgr, &acc, &settings).await {
+        match open_auto_reply_session(mgr, &acc, &settings, &cfg.group_targets).await {
             Ok(s) => sessions.push(s),
             Err(err_str) => {
                 mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
@@ -347,11 +414,21 @@ pub(super) async fn run_auto_reply(
         .and_then(|v| v.iter().map(|i| i.seq).max())
         .unwrap_or(0);
 
-    task.summary = format!(
-        "正在监听 {} 个账号的新私聊消息（每 {} 秒轮询）",
-        sessions.len(),
-        poll_secs
-    );
+    let total_groups: usize = sessions.iter().map(|s| s.group_peers.len()).sum();
+    task.summary = if total_groups > 0 {
+        format!(
+            "正在监听 {} 个账号私聊 + {} 个群聊答疑（每 {} 秒轮询）",
+            sessions.len(),
+            total_groups,
+            poll_secs
+        )
+    } else {
+        format!(
+            "正在监听 {} 个账号的新私聊消息（每 {} 秒轮询）",
+            sessions.len(),
+            poll_secs
+        )
+    };
     mgr.save_task_snapshot(task);
 
     while !cancel.is_cancelled() {
@@ -533,10 +610,6 @@ pub(super) async fn run_auto_reply(
                     );
                     standby_replacements_needed.push(sess.label.clone());
                 }
-                continue;
-            }
-
-            if incoming.is_empty() {
                 continue;
             }
 
@@ -1038,6 +1111,431 @@ pub(super) async fn run_auto_reply(
                 );
                 mgr.save_task_snapshot(task);
             }
+
+            // 群聊关键词 / AI 知识库自动答疑轮询（仅匹配 contains/regex，自动跳过 any 兜底规则防刷屏）
+            if !sess.group_peers.is_empty()
+                && sess.retired_reason.is_none()
+                && sess.lease.is_some()
+                && !cancel.is_cancelled()
+            {
+                let group_list = sess.group_peers.clone();
+                'group_loop: for (gt, g_peer) in group_list {
+                    if cancel.is_cancelled() || sess.retired_reason.is_some() {
+                        break;
+                    }
+                    let prev_gid_mid = sess
+                        .last_seen_groups
+                        .get(&gt.group_id)
+                        .copied()
+                        .unwrap_or(0);
+                    let mut new_group_msgs: Vec<(i32, i64, String, String, String)> = Vec::new();
+                    let mut max_mid = prev_gid_mid;
+                    let mut g_iter = sess_client.iter_messages(g_peer).limit(10);
+                    while let Ok(Ok(Some(m))) =
+                        tokio::time::timeout(Duration::from_secs(12), g_iter.next()).await
+                    {
+                        let mid = m.id();
+                        if mid > max_mid {
+                            max_mid = mid;
+                        }
+                        if mid <= prev_gid_mid {
+                            break;
+                        }
+                        if m.outgoing() {
+                            continue;
+                        }
+                        let txt = m.text().trim().to_string();
+                        if txt.is_empty() {
+                            continue;
+                        }
+                        let (s_uid, s_name, s_uname, is_bot) = match m.sender() {
+                            Some(Peer::User(u)) => {
+                                let uid = u.id().bare_id().unwrap_or(0);
+                                let f = u.full_name();
+                                let nm = if f.trim().is_empty() {
+                                    format!("群成员 {uid}")
+                                } else {
+                                    f
+                                };
+                                (
+                                    uid,
+                                    nm,
+                                    u.username().unwrap_or_default().to_string(),
+                                    u.is_bot(),
+                                )
+                            }
+                            _ => (0, "群成员".to_string(), String::new(), false),
+                        };
+                        if cfg.skip_bots && is_bot {
+                            continue;
+                        }
+                        new_group_msgs.push((mid, s_uid, s_name, s_uname, txt));
+                    }
+                    sess.last_seen_groups.insert(gt.group_id, max_mid);
+
+                    if !in_duty_window || rules.is_empty() || new_group_msgs.is_empty() {
+                        continue;
+                    }
+                    new_group_msgs.sort_by_key(|(mid, _, _, _, _)| *mid);
+
+                    for (g_mid, s_uid, s_name, s_uname, g_text) in new_group_msgs {
+                        if cancel.is_cancelled() || sess.retired_reason.is_some() {
+                            break 'group_loop;
+                        }
+                        let matched_pair = rules.iter().find_map(|rule| {
+                            match_group_auto_reply_rule(rule, &g_text).map(|kw| (rule, kw))
+                        });
+                        let Some((rule, matched_kw)) = matched_pair else {
+                            continue;
+                        };
+
+                        // 群聊独立持久化冷却键：使用负向 group_id，与正向私聊 uid 彻底隔离
+                        let cd_key = (sess.account_id.clone(), gt.group_id, rule.id.clone());
+                        let cd_secs = rule.cooldown_minutes.saturating_mul(60) as i64;
+                        if cd_secs > 0 {
+                            let now_ts = Utc::now().timestamp();
+                            let last_ts = match cooldowns.get(&cd_key).copied() {
+                                Some(ts) => Some(ts),
+                                None => mgr
+                                    .storage
+                                    .get_auto_reply_cooldown(
+                                        &sess.account_id,
+                                        gt.group_id,
+                                        &rule.id,
+                                    )
+                                    .ok()
+                                    .flatten()
+                                    .inspect(|&ts| {
+                                        cooldowns.insert(cd_key.clone(), ts);
+                                    }),
+                            };
+                            if let Some(prev_ts) = last_ts {
+                                if now_ts.saturating_sub(prev_ts) < cd_secs {
+                                    task.skipped += 1;
+                                    mgr.save_task_snapshot(task);
+                                    continue;
+                                }
+                            }
+                        }
+
+                        let delay = pick_interval(cfg.reply_delay_secs, cfg.reply_delay_max);
+                        if delay > 0 {
+                            let completed = sleep_with_countdown(delay, cancel, |rem| {
+                                task.countdown = format!("准备群答疑 {} · {rem}s", gt.group_title);
+                                mgr.emit_task_countdown(task);
+                            })
+                            .await;
+                            task.countdown.clear();
+                            if !completed {
+                                break 'group_loop;
+                            }
+                        }
+
+                        let tpl_ctx = TemplateContext {
+                            name: &s_name,
+                            username: &s_uname,
+                            group_title: &gt.group_title,
+                            keyword: &matched_kw,
+                        };
+                        let static_fallback = render_message_template(&rule.reply_text, &tpl_ctx);
+                        let mut ai_reply_tag = String::new();
+                        let rendered = if rule.ai_enabled {
+                            let mut ctx_turns: Vec<(bool, String)> = Vec::new();
+                            let mut h_iter = sess_client.iter_messages(g_peer).limit(6);
+                            while let Ok(Ok(Some(m))) =
+                                tokio::time::timeout(Duration::from_secs(8), h_iter.next()).await
+                            {
+                                let t = m.text().trim().to_string();
+                                if !t.is_empty() {
+                                    ctx_turns.push((m.outgoing(), t));
+                                }
+                            }
+                            ctx_turns.reverse();
+                            let cur_settings = mgr.storage.get_settings().unwrap_or_default();
+                            let kb_all = mgr.storage.list_kb_entries().unwrap_or_default();
+                            let kb_matched = select_relevant_kb_entries(&kb_all, &g_text, 5);
+                            let kb_ctx = format_kb_context(&kb_matched);
+                            match generate_ai_auto_reply(
+                                &cur_settings,
+                                &rule.ai_prompt,
+                                &kb_ctx,
+                                &ctx_turns,
+                                &s_name,
+                                &g_text,
+                            )
+                            .await
+                            {
+                                Ok(ai_txt) => {
+                                    ai_reply_tag = "[AI] ".to_string();
+                                    ai_txt
+                                }
+                                Err(e) => {
+                                    if !static_fallback.trim().is_empty()
+                                        || rule
+                                            .image_path
+                                            .as_deref()
+                                            .map(|s| !s.trim().is_empty())
+                                            .unwrap_or(false)
+                                        || rule
+                                            .file_path
+                                            .as_deref()
+                                            .map(|s| !s.trim().is_empty())
+                                            .unwrap_or(false)
+                                    {
+                                        ai_reply_tag = format!("[AI降级静态·{e}] ");
+                                        static_fallback
+                                    } else {
+                                        item_seq += 1;
+                                        task.processed += 1;
+                                        task.failed += 1;
+                                        task.total = task.total.max(task.processed);
+                                        let err_note = format!("群聊 AI 答疑失败且无静态兜底：{e}");
+                                        mgr.record_item(
+                                            &task.id,
+                                            &format!("ar:grp:{}:{}:{}", sess.account_id, gt.group_id, g_mid),
+                                            item_seq,
+                                            &sess.label,
+                                            &format!("[群] {}", gt.group_title),
+                                            "失败",
+                                            &err_note,
+                                        );
+                                        mgr.append_log(&sess.phone, "群聊自动答疑", "失败", &err_note);
+                                        mgr.save_task_snapshot(task);
+                                        continue;
+                                    }
+                                }
+                            }
+                        } else {
+                            static_fallback
+                        };
+
+                        let parse_mode = if ai_reply_tag.starts_with("[AI]") {
+                            "plain"
+                        } else {
+                            rule.parse_mode.as_str()
+                        };
+                        let target_key = format!("grp:{}", gt.group_id);
+                        let mut hit_fatal_reason: Option<String> = None;
+
+                        let send_res: Result<(), String> = if let Some(ref img_raw) = rule
+                            .image_path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            match crate::config::resolve_safe_upload_path(&mgr.uploads_dir, img_raw) {
+                                Ok(safe_p) => match tokio::fs::read(&safe_p).await {
+                                    Ok(bytes) => {
+                                        let fname = safe_p
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("reply.jpg")
+                                            .to_string();
+                                        let cached_media = sess.photo_cache.get(*img_raw).cloned();
+                                        let wres = request_with_wait(
+                                            &mgr.limiter,
+                                            &sess.account_id,
+                                            &target_key,
+                                            cancel,
+                                            |label, rem| {
+                                                if rem > 0 {
+                                                    task.countdown = format!("{label} {rem}s");
+                                                    mgr.emit_task_countdown(task);
+                                                }
+                                            },
+                                            || {
+                                                let client = sess_client.clone();
+                                                let rendered_c = rendered.clone();
+                                                let fname_c = fname.clone();
+                                                let bytes_ref = &bytes;
+                                                let cached_ref = cached_media.as_ref();
+                                                async move {
+                                                    send_photo_with_cache(
+                                                        &client,
+                                                        g_peer,
+                                                        &rendered_c,
+                                                        parse_mode,
+                                                        &fname_c,
+                                                        bytes_ref,
+                                                        cached_ref,
+                                                        Some(g_mid),
+                                                        rule.no_webpage,
+                                                        false,
+                                                    )
+                                                    .await
+                                                    .map(|(_, m)| m)
+                                                }
+                                            },
+                                        )
+                                        .await;
+                                        task.countdown.clear();
+                                        match wres {
+                                            Ok(new_media) => {
+                                                if let Some(m) = new_media {
+                                                    sess.photo_cache.insert(img_raw.to_string(), m);
+                                                }
+                                                Ok(())
+                                            }
+                                            Err(WaitOutcome::Stopped) => break 'group_loop,
+                                            Err(WaitOutcome::Error(e)) => {
+                                                let msg = safe_invocation_error(&e);
+                                                if is_fatal_auto_reply_error(&e) {
+                                                    hit_fatal_reason = Some(msg.clone());
+                                                } else if let Some(wk) = extract_wait_error(&e) {
+                                                    mgr.limiter.defer(&sess.account_id, &target_key, wk);
+                                                }
+                                                Err(msg)
+                                            }
+                                        }
+                                    }
+                                    Err(e) => Err(format!("读取规则配图失败: {e}")),
+                                },
+                                Err(e) => Err(e.to_string()),
+                            }
+                        } else {
+                            let wres = request_with_wait(
+                                &mgr.limiter,
+                                &sess.account_id,
+                                &target_key,
+                                cancel,
+                                |label, rem| {
+                                    if rem > 0 {
+                                        task.countdown = format!("{label} {rem}s");
+                                        mgr.emit_task_countdown(task);
+                                    }
+                                },
+                                || {
+                                    let client = sess_client.clone();
+                                    let input = apply_message_options(
+                                        build_formatted_message(&rendered, parse_mode),
+                                        rule.no_webpage,
+                                        false,
+                                    )
+                                    .reply_to(Some(g_mid));
+                                    async move { client.send_message(g_peer, input).await }
+                                },
+                            )
+                            .await;
+                            task.countdown.clear();
+                            match wres {
+                                Ok(_) => Ok(()),
+                                Err(WaitOutcome::Stopped) => break 'group_loop,
+                                Err(WaitOutcome::Error(e)) => {
+                                    let msg = safe_invocation_error(&e);
+                                    if is_fatal_auto_reply_error(&e) {
+                                        hit_fatal_reason = Some(msg.clone());
+                                    } else if let Some(wk) = extract_wait_error(&e) {
+                                        mgr.limiter.defer(&sess.account_id, &target_key, wk);
+                                    }
+                                    Err(msg)
+                                }
+                            }
+                        };
+
+                        item_seq += 1;
+                        task.processed += 1;
+                        task.total = task.processed;
+                        let target_label = format!("[群] {} · {}", gt.group_title, s_name);
+                        match send_res {
+                            Ok(()) => {
+                                let now_ts = Utc::now().timestamp();
+                                cooldowns.insert(cd_key, now_ts);
+                                let _ = mgr.storage.set_auto_reply_cooldown(
+                                    &sess.account_id,
+                                    gt.group_id,
+                                    &rule.id,
+                                    now_ts,
+                                );
+                                let crm_summary = if s_uid > 0 {
+                                    apply_rule_crm_and_assign_actions(
+                                        &mgr.storage,
+                                        &sess.account_id,
+                                        &gt.group_title,
+                                        s_uid,
+                                        &s_uname,
+                                        &s_name,
+                                        rule,
+                                    )
+                                } else {
+                                    String::new()
+                                };
+                                task.succeeded += 1;
+                                let preview_in: String = g_text.chars().take(40).collect();
+                                let note = if crm_summary.is_empty() {
+                                    format!(
+                                        "{ai_reply_tag}群聊命中「{}」· 提问：{}",
+                                        rule.name, preview_in
+                                    )
+                                } else {
+                                    format!(
+                                        "{ai_reply_tag}群聊命中「{}」· 提问：{} · 联动：{}",
+                                        rule.name, preview_in, crm_summary
+                                    )
+                                };
+                                mgr.record_item(
+                                    &task.id,
+                                    &format!("ar:grp:{}:{}:{}", sess.account_id, gt.group_id, g_mid),
+                                    item_seq,
+                                    &sess.label,
+                                    &target_label,
+                                    "成功",
+                                    &note,
+                                );
+                                mgr.append_log(&sess.phone, "群聊自动答疑", "成功", &note);
+                                if rule.notify_on_hit {
+                                    emit_alert_async(
+                                        Arc::clone(&mgr.storage),
+                                        "keyword_hit",
+                                        format!("群聊命中自动答疑「{}」", rule.name),
+                                        format!(
+                                            "值守号：{}\n群组：{}\n提问人：{}\n问题：{}\n已自动答复：{}",
+                                            sess.phone, gt.group_title, s_name, preview_in, rendered
+                                        ),
+                                    );
+                                }
+                            }
+                            Err(err_msg) => {
+                                task.failed += 1;
+                                mgr.record_item(
+                                    &task.id,
+                                    &format!("ar:grp:{}:{}:{}", sess.account_id, gt.group_id, g_mid),
+                                    item_seq,
+                                    &sess.label,
+                                    &target_label,
+                                    "失败",
+                                    &err_msg,
+                                );
+                                mgr.append_log(&sess.phone, "群聊自动答疑", "失败", &err_msg);
+                                if let Some(fatal) = hit_fatal_reason {
+                                    mgr.record_account_runtime_issue_from_note(&sess.account_id, &fatal);
+                                    if let Some(l) = sess.lease.take() {
+                                        l.invalidate().await;
+                                    }
+                                    sess.retired_reason = Some(fatal.clone());
+                                    active_sessions = active_sessions.saturating_sub(1);
+                                    standby_replacements_needed.push(sess.label.clone());
+                                    emit_alert_async(
+                                        Arc::clone(&mgr.storage),
+                                        "account_error",
+                                        format!("自动回复账号异常隔离 ({})", sess.label),
+                                        format!("群聊答疑时检测到账号受限或掉线：{fatal}"),
+                                    );
+                                    break 'group_loop;
+                                }
+                            }
+                        }
+                        task.summary = format!(
+                            "监听 {} 号 · 已回复 {} · 冷却跳过 {} · 失败 {}（当前 {} 条启用规则）",
+                            active_sessions,
+                            task.succeeded,
+                            task.skipped,
+                            task.failed,
+                            rules.len()
+                        );
+                        mgr.save_task_snapshot(task);
+                    }
+                }
+            }
         }
 
         // 7×24 热备池自动接管：若有监听账号因异常隔离且配置了热备标签池，立即拉起健康替补号无缝接入
@@ -1053,7 +1551,7 @@ pub(super) async fn run_auto_reply(
                     break;
                 };
                 used_account_ids.insert(standby_acc.id.clone());
-                match open_auto_reply_session(mgr, &standby_acc, &cur_settings).await {
+                match open_auto_reply_session(mgr, &standby_acc, &cur_settings, &cfg.group_targets).await {
                     Ok(new_sess) => {
                         let new_label = new_sess.label.clone();
                         let new_phone = new_sess.phone.clone();
