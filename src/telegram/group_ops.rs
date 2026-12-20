@@ -12,7 +12,10 @@ use grammers_session::types::{PeerAuth, PeerId, PeerKind, PeerRef};
 use grammers_tl_types as tl;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{AppError, AppResult, safe_invocation_error};
+use crate::error::{
+    AppError, AppResult, extract_wait_error, is_account_frozen_error, is_auth_invalid_error,
+    safe_invocation_error,
+};
 use crate::models::{AccountRecord, AppSettings, GroupTarget, GroupTargetKind, JoinedGroupInfo};
 use crate::telegram::history_ops::HistoryClientPool;
 use crate::telegram::limiter::{BroadcastLimiter, WaitOutcome, request_with_wait};
@@ -197,9 +200,16 @@ pub async fn fetch_joined_groups_with_client(
             }
             Ok(Ok(None)) => break,
             Ok(Err(e)) => {
-                return Ok((false, safe_invocation_error(&e), groups));
+                let msg = safe_invocation_error(&e);
+                if is_auth_invalid_error(&e) || groups.is_empty() {
+                    return Err(AppError::bad_request(msg));
+                }
+                return Ok((false, msg, groups));
             }
             Err(_) => {
+                if groups.is_empty() {
+                    return Err(AppError::bad_request("读取群组列表超时"));
+                }
                 return Ok((false, "读取群组列表超时".into(), groups));
             }
         }
@@ -215,7 +225,21 @@ pub async fn fetch_joined_groups(
     cancel: &CancellationToken,
 ) -> AppResult<(bool, String, Vec<JoinedGroupInfo>)> {
     let lease = history_pool.acquire_task_session(account, settings).await?;
-    fetch_joined_groups_with_client(lease.client(), cancel).await
+    match fetch_joined_groups_with_client(lease.client(), cancel).await {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&e.to_string()),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                lease.invalidate().await;
+            }
+            Err(e)
+        }
+    }
 }
 
 /// Build an in-memory map of dialog `bot_api_dialog_id -> (JoinedGroupInfo, PeerRef)` on an existing client.
@@ -281,25 +305,30 @@ where
             }
             match target.kind {
                 GroupTargetKind::Public => {
-                    // 为排除链接解析增加 20 秒超时保护，防止代理卡死导致静音归档无限挂起
-                    let res = tokio::time::timeout(
+                    let res = match tokio::time::timeout(
                         Duration::from_secs(20),
                         client.resolve_username(&target.value),
                     )
                     .await
-                    .map_err(|_| {
-                        AppError::bad_request(format!(
-                            "排除链接核对超时（@{}），本次未执行",
-                            target.value
-                        ))
-                    })?
-                    .map_err(|e| {
-                        AppError::bad_request(format!(
-                            "排除链接核对失败（@{}），本次未执行：{}",
-                            target.value,
-                            safe_invocation_error(&e)
-                        ))
-                    })?;
+                    {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(e)) => {
+                            if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                                lease.invalidate().await;
+                            }
+                            return Err(AppError::bad_request(format!(
+                                "排除链接核对失败（@{}），本次未执行：{}",
+                                target.value,
+                                safe_invocation_error(&e)
+                            )));
+                        }
+                        Err(_) => {
+                            return Err(AppError::bad_request(format!(
+                                "排除链接核对超时（@{}），本次未执行",
+                                target.value
+                            )));
+                        }
+                    };
                     match res {
                         Some(Peer::Channel(c)) => {
                             if let Some(id) = c.id().bot_api_dialog_id() {
@@ -320,20 +349,28 @@ where
                     }
                 }
                 GroupTargetKind::Invite => {
-                    let res = tokio::time::timeout(
+                    let res = match tokio::time::timeout(
                         Duration::from_secs(20),
                         client.invoke(&tl::functions::messages::CheckChatInvite {
                             hash: target.value.clone(),
                         }),
                     )
                     .await
-                    .map_err(|_| AppError::bad_request("排除邀请链接核对超时，本次未执行"))?
-                    .map_err(|e| {
-                        AppError::bad_request(format!(
-                            "排除链接核对失败，本次未执行：{}",
-                            safe_invocation_error(&e)
-                        ))
-                    })?;
+                    {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(e)) => {
+                            if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                                lease.invalidate().await;
+                            }
+                            return Err(AppError::bad_request(format!(
+                                "排除链接核对失败，本次未执行：{}",
+                                safe_invocation_error(&e)
+                            )));
+                        }
+                        Err(_) => {
+                            return Err(AppError::bad_request("排除邀请链接核对超时，本次未执行"));
+                        }
+                    };
                     match res {
                         tl::enums::ChatInvite::Already(a) => {
                             let peer = Peer::from_raw(&client, a.chat);
@@ -357,7 +394,21 @@ where
         }
     }
 
-    let dialogs = load_dialog_map(&client, cancel).await?;
+    let dialogs = match load_dialog_map(&client, cancel).await {
+        Ok(d) => d,
+        Err(e) => {
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&e.to_string()),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                lease.invalidate().await;
+            }
+            return Err(e);
+        }
+    };
     for (gid, (info, peer_ref)) in dialogs {
         if cancel.is_cancelled() {
             return Ok("已停止".into());
@@ -393,11 +444,17 @@ where
         match mute_res {
             Err(WaitOutcome::Stopped) => return Ok("已停止".into()),
             Err(WaitOutcome::Error(e)) => {
+                let err_msg = safe_invocation_error(&e);
+                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                    lease.invalidate().await;
+                    on_item(gid, &info.title, "失败", &format!("静音失败：{err_msg}"));
+                    return Err(AppError::bad_request(err_msg));
+                }
                 on_item(
                     gid,
                     &info.title,
                     "失败",
-                    &format!("静音失败：{}", safe_invocation_error(&e)),
+                    &format!("静音失败：{err_msg}"),
                 );
                 continue;
             }
@@ -433,11 +490,22 @@ where
                 return Ok("已停止".into());
             }
             Err(WaitOutcome::Error(e)) => {
+                let err_msg = safe_invocation_error(&e);
+                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                    lease.invalidate().await;
+                    on_item(
+                        gid,
+                        &info.title,
+                        "未完成",
+                        &format!("静音成功；归档失败：{err_msg}"),
+                    );
+                    return Err(AppError::bad_request(err_msg));
+                }
                 on_item(
                     gid,
                     &info.title,
                     "未完成",
-                    &format!("静音成功；归档失败：{}", safe_invocation_error(&e)),
+                    &format!("静音成功；归档失败：{err_msg}"),
                 );
             }
             Ok(_) => {
@@ -1008,16 +1076,37 @@ fn chat_meta_from_tl(chat: &tl::enums::Chat) -> (String, String, bool, Option<i3
 /// 识别公开/私有群组、广播频道、管理员审批群、付费订阅频道及失效链接。
 pub async fn precheck_group_targets(client: &Client, targets: &[GroupTarget]) -> Vec<LinkPrecheckItem> {
     let mut out = Vec::with_capacity(targets.len());
+    let mut abort_reason: Option<String> = None;
     for (idx, target) in targets.iter().enumerate() {
-        if idx > 0 {
-            tokio::time::sleep(Duration::from_millis(350)).await;
-        }
         let target_kind = match target.kind {
             GroupTargetKind::Public => "public",
             GroupTargetKind::Invite => "invite",
             GroupTargetKind::Folder => "folder",
         }
         .to_string();
+        if let Some(ref reason) = abort_reason {
+            out.push(LinkPrecheckItem {
+                link: target.link.clone(),
+                label: target.label.clone(),
+                target_kind,
+                status: "error".into(),
+                entity_type: if target.kind == GroupTargetKind::Folder {
+                    "文件夹"
+                } else {
+                    "未知"
+                }
+                .into(),
+                title: String::new(),
+                participants_count: None,
+                request_needed: false,
+                is_broadcast: false,
+                note: reason.clone(),
+            });
+            continue;
+        }
+        if idx > 0 {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
 
         let item = match target.kind {
             GroupTargetKind::Public => {
@@ -1100,6 +1189,18 @@ pub async fn precheck_group_targets(client: &Client, targets: &[GroupTarget]) ->
                         let raw = format!("{e:?}");
                         let is_invalid = raw.contains("USERNAME_NOT_OCCUPIED")
                             || raw.contains("USERNAME_INVALID");
+                        let note = safe_invocation_error(&e);
+                        if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                            abort_reason = Some("探测账号状态异常，已中止后续验活".into());
+                        } else if let Some(wait) = extract_wait_error(&e) {
+                            let secs = match wait {
+                                crate::error::WaitKind::FloodWait(s)
+                                | crate::error::WaitKind::SlowModeWait(s) => s,
+                            };
+                            abort_reason = Some(format!(
+                                "探测账号触发限流（需等待 {secs}s），已中止后续验活以防封控"
+                            ));
+                        }
                         LinkPrecheckItem {
                             link: target.link.clone(),
                             label: target.label.clone(),
@@ -1110,7 +1211,7 @@ pub async fn precheck_group_targets(client: &Client, targets: &[GroupTarget]) ->
                             participants_count: None,
                             request_needed: false,
                             is_broadcast: false,
-                            note: safe_invocation_error(&e),
+                            note,
                         }
                     }
                     Err(_) => LinkPrecheckItem {
@@ -1190,6 +1291,17 @@ pub async fn precheck_group_targets(client: &Client, targets: &[GroupTarget]) ->
                         let is_invalid = raw.contains("INVITE_HASH_EXPIRED")
                             || raw.contains("INVITE_HASH_INVALID")
                             || raw.contains("INVITE_HASH_EMPTY");
+                        if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                            abort_reason = Some("探测账号状态异常，已中止后续验活".into());
+                        } else if let Some(wait) = extract_wait_error(&e) {
+                            let secs = match wait {
+                                crate::error::WaitKind::FloodWait(s)
+                                | crate::error::WaitKind::SlowModeWait(s) => s,
+                            };
+                            abort_reason = Some(format!(
+                                "探测账号触发限流（需等待 {secs}s），已中止后续验活以防封控"
+                            ));
+                        }
                         LinkPrecheckItem {
                             link: target.link.clone(),
                             label: target.label.clone(),
@@ -1272,6 +1384,17 @@ pub async fn precheck_group_targets(client: &Client, targets: &[GroupTarget]) ->
                         let is_invalid = raw.contains("INVITE_SLUG_EXPIRED")
                             || raw.contains("INVITE_SLUG_INVALID")
                             || raw.contains("INVITE_SLUG_EMPTY");
+                        if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                            abort_reason = Some("探测账号状态异常，已中止后续验活".into());
+                        } else if let Some(wait) = extract_wait_error(&e) {
+                            let secs = match wait {
+                                crate::error::WaitKind::FloodWait(s)
+                                | crate::error::WaitKind::SlowModeWait(s) => s,
+                            };
+                            abort_reason = Some(format!(
+                                "探测账号触发限流（需等待 {secs}s），已中止后续验活以防封控"
+                            ));
+                        }
                         LinkPrecheckItem {
                             link: target.link.clone(),
                             label: target.label.clone(),

@@ -1482,22 +1482,24 @@ pub async fn resolve_peer_to_dialog(
                     can_post,
                 )
             }
-            Peer::Group(g) => (
-                "group".to_string(),
-                match &g.raw {
-                    tl::enums::Chat::Channel(_) => "channel",
-                    _ => "group",
-                }
-                .to_string(),
-                None,
-                g.title().unwrap_or(cleaned).to_string(),
-                g.username().unwrap_or(cleaned).to_string(),
-                String::new(),
-                false,
-                false,
-                false,
-                true,
-            ),
+            Peer::Group(g) => {
+                let (peer_kind, access_hash) = match &g.raw {
+                    tl::enums::Chat::Channel(ch) => ("channel", ch.access_hash),
+                    _ => ("group", None),
+                };
+                (
+                    "group".to_string(),
+                    peer_kind.to_string(),
+                    access_hash,
+                    g.title().unwrap_or(cleaned).to_string(),
+                    g.username().unwrap_or(cleaned).to_string(),
+                    String::new(),
+                    false,
+                    false,
+                    false,
+                    true,
+                )
+            }
             _ => return Err(AppError::bad_request("不支持的对话目标类型")),
         };
 

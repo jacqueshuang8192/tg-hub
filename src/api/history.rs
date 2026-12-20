@@ -26,6 +26,42 @@ pub struct ListDialogsQuery {
     pub reconnect: bool,
 }
 
+/// 统一处理聊天/收件箱协议错误：遇到登录失效或冻结时立即从连接池逐出僵尸连接并回写账号状态。
+async fn handle_history_rpc_err(state: &AppState, account_id: &str, err_msg: &str) {
+    if let Some(issue) = crate::tasks::classify_runtime_issue_from_note(err_msg) {
+        if matches!(
+            issue,
+            crate::tasks::AccountRuntimeIssue::AuthInvalid
+                | crate::tasks::AccountRuntimeIssue::Frozen
+        ) {
+            state.history_pool.force_evict(account_id).await;
+        }
+        state
+            .tasks
+            .record_account_runtime_issue_from_note(account_id, err_msg);
+    }
+}
+
+/// 校验并标准化收件箱回访提醒时间（空串清空；支持 `YYYY-MM-DD HH:MM[:SS]`、`YYYY-MM-DDTHH:MM[:SS]` 或 `YYYY-MM-DD`）。
+pub(crate) fn normalize_follow_up_at(raw: &str) -> AppResult<String> {
+    let cleaned = raw.trim().replace('T', " ");
+    if cleaned.is_empty() {
+        return Ok(String::new());
+    }
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(&cleaned, "%Y-%m-%d %H:%M") {
+        return Ok(dt.format("%Y-%m-%d %H:%M").to_string());
+    }
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(&cleaned, "%Y-%m-%d %H:%M:%S") {
+        return Ok(dt.format("%Y-%m-%d %H:%M").to_string());
+    }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(&cleaned, "%Y-%m-%d") {
+        return Ok(format!("{} 09:00", d.format("%Y-%m-%d")));
+    }
+    Err(AppError::bad_request(
+        "回访提醒时间格式无效，请使用 YYYY-MM-DD HH:MM 格式（留空可清除提醒）",
+    ))
+}
+
 /// 客服在收件箱回复消息后自动执行双闭环：
 /// 1. 若该对话尚无人认领，自动认领为当前客服（`status = "following"`），防多客服抢答撞单；
 /// 2. 若目标为正整数私聊用户且已存在于本地 CRM 线索池，自动推进其状态至 `replied`（不降级已转化/已忽略）。
@@ -195,10 +231,13 @@ pub async fn list_messages(
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
-    let managed = state
-        .history_pool
-        .get_or_connect(&acc, &settings)
-        .await?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
 
     let access_hash = parse_access_hash_str(&q.access_hash);
     let peer_ref = state
@@ -214,7 +253,13 @@ pub async fn list_messages(
         date_from: q.date_from,
         date_to: q.date_to,
     };
-    let page = fetch_dialog_messages(&managed.client, peer_ref, &hq).await?;
+    let page = match fetch_dialog_messages(&managed.client, peer_ref, &hq).await {
+        Ok(p) => p,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
     Ok(Json(page))
 }
 
@@ -236,16 +281,22 @@ pub async fn mark_read(
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
-    let managed = state
-        .history_pool
-        .get_or_connect(&acc, &settings)
-        .await?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
     let access_hash = parse_access_hash_str(&req.access_hash);
     let peer_ref = state
         .history_pool
         .resolve_peer_ref(&acc.id, req.dialog_id, access_hash)
         .await?;
-    mark_dialog_read(&managed.client, peer_ref).await?;
+    if let Err(e) = mark_dialog_read(&managed.client, peer_ref).await {
+        handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+        return Err(e);
+    }
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -266,11 +317,20 @@ pub async fn resolve_dialog(
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
-    let managed = state
-        .history_pool
-        .get_or_connect(&acc, &settings)
-        .await?;
-    let (summary, pref) = resolve_peer_to_dialog(&managed.client, &req.username).await?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    let (summary, pref) = match resolve_peer_to_dialog(&managed.client, &req.username).await {
+        Ok(v) => v,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
     let mut map = HashMap::new();
     map.insert(summary.dialog_id, pref);
     state.history_pool.save_peer_refs(&acc.id, map).await;
@@ -296,16 +356,25 @@ pub async fn delete_message(
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
-    let managed = state
-        .history_pool
-        .get_or_connect(&acc, &settings)
-        .await?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
     let access_hash = parse_access_hash_str(&q.access_hash);
     let peer_ref = state
         .history_pool
         .resolve_peer_ref(&acc.id, q.dialog_id, access_hash)
         .await?;
-    let deleted = delete_dialog_message(&managed.client, peer_ref, msg_id).await?;
+    let deleted = match delete_dialog_message(&managed.client, peer_ref, msg_id).await {
+        Ok(n) => n,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
     state.tasks.append_audit_log(
         &acc.phone,
         "撤回历史消息",
@@ -338,16 +407,22 @@ pub async fn edit_message(
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
-    let managed = state
-        .history_pool
-        .get_or_connect(&acc, &settings)
-        .await?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
     let access_hash = parse_access_hash_str(&req.access_hash);
     let peer_ref = state
         .history_pool
         .resolve_peer_ref(&acc.id, req.dialog_id, access_hash)
         .await?;
-    edit_dialog_message(&managed.client, peer_ref, msg_id, &req.text).await?;
+    if let Err(e) = edit_dialog_message(&managed.client, peer_ref, msg_id, &req.text).await {
+        handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+        return Err(e);
+    }
     let target_desc = if req.dialog_title.trim().is_empty() {
         format!("对话 {}", req.dialog_id)
     } else {
@@ -387,10 +462,13 @@ pub async fn send_message(
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
-    let managed = state
-        .history_pool
-        .get_or_connect(&acc, &settings)
-        .await?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
 
     let access_hash = parse_access_hash_str(&req.access_hash);
     let peer_ref = state
@@ -398,7 +476,13 @@ pub async fn send_message(
         .resolve_peer_ref(&acc.id, req.dialog_id, access_hash)
         .await?;
 
-    let msg = send_dialog_reply(&managed.client, peer_ref, &req.text, req.reply_to_id).await?;
+    let msg = match send_dialog_reply(&managed.client, peer_ref, &req.text, req.reply_to_id).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
     let (auto_claimed, crm_advanced) =
         auto_claim_and_advance_crm(&state, &acc.id, req.dialog_id, &principal.username);
 
@@ -651,10 +735,13 @@ pub async fn get_message_media(
     }
 
     let settings = state.storage.get_settings()?;
-    let managed = state
-        .history_pool
-        .get_or_connect(&acc, &settings)
-        .await?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
 
     let access_hash = parse_access_hash_str(&q.access_hash);
     let peer_ref = state
@@ -662,7 +749,7 @@ pub async fn get_message_media(
         .resolve_peer_ref(&acc.id, q.dialog_id, access_hash)
         .await?;
 
-    let media = fetch_message_media(
+    let media = match fetch_message_media(
         &managed.client,
         &acc.id,
         q.dialog_id,
@@ -670,7 +757,14 @@ pub async fn get_message_media(
         msg_id,
         &cache_dir,
     )
-    .await?;
+    .await
+    {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
 
     let (safe_ct, allow_inline) = sanitize_media_response(&media.content_type, q.download);
     let disp = build_content_disposition(allow_inline, &media.filename);
@@ -804,16 +898,19 @@ pub async fn send_media_message(
     if file_bytes.len() > 25 * 1024 * 1024 {
         return Err(AppError::bad_request("单次发送的聊天附件不能超过 25 MB"));
     }
-    let managed = state
-        .history_pool
-        .get_or_connect(&acc, &settings)
-        .await?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
     let peer_ref = state
         .history_pool
         .resolve_peer_ref(&acc.id, did, access_hash)
         .await?;
 
-    let msg = send_dialog_media(
+    let msg = match send_dialog_media(
         &managed.client,
         peer_ref,
         &text,
@@ -822,7 +919,14 @@ pub async fn send_media_message(
         &file_bytes,
         as_file,
     )
-    .await?;
+    .await
+    {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
     let (auto_claimed, crm_advanced) =
         auto_claim_and_advance_crm(&state, &acc.id, did, &principal.username);
 
@@ -923,7 +1027,7 @@ pub async fn forward_message(
         Ok(id) => id,
         Err(e) => {
             let msg = crate::error::safe_invocation_error(&e);
-            state.tasks.record_account_runtime_issue_from_note(&acc.id, &msg);
+            handle_history_rpc_err(&state, &acc.id, &msg).await;
             return Err(AppError::bad_request(msg));
         }
     };
@@ -999,8 +1103,7 @@ pub async fn react_message(
         .resolve_peer_ref(&acc.id, req.dialog_id, access_hash)
         .await?;
     if let Err(e) = react_dialog_message(&managed.client, peer_ref, req.msg_id, clean_emoji).await {
-        let msg = e.to_string();
-        state.tasks.record_account_runtime_issue_from_note(&acc.id, &msg);
+        handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
         return Err(e);
     }
     let target_desc = if req.dialog_title.trim().is_empty() {
@@ -1084,8 +1187,7 @@ pub async fn pin_message(
     )
     .await
     {
-        let msg = e.to_string();
-        state.tasks.record_account_runtime_issue_from_note(&acc.id, &msg);
+        handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
         return Err(e);
     }
     let target_desc = if req.dialog_title.trim().is_empty() {
@@ -1139,10 +1241,13 @@ pub async fn export_messages(
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
-    let managed = state
-        .history_pool
-        .get_or_connect(&acc, &settings)
-        .await?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
 
     let access_hash = parse_access_hash_str(&q.access_hash);
     let peer_ref = state
@@ -1158,7 +1263,13 @@ pub async fn export_messages(
         date_from: q.date_from,
         date_to: q.date_to,
     };
-    let page = fetch_dialog_messages(&managed.client, peer_ref, &hq).await?;
+    let page = match fetch_dialog_messages(&managed.client, peer_ref, &hq).await {
+        Ok(p) => p,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
     let title = q
         .title
         .as_deref()
@@ -1506,7 +1617,7 @@ pub async fn save_inbox_note(
         _ => "open",
     };
     let follow_up_at: String = match req.follow_up_at {
-        Some(raw) => raw.trim().replace('T', " ").chars().take(32).collect(),
+        Some(raw) => normalize_follow_up_at(&raw)?,
         None => existing
             .as_ref()
             .map(|d| d.follow_up_at.clone())
@@ -1569,18 +1680,29 @@ pub async fn auto_assign_inbox_dialogs(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    if !explicit_agents.is_empty() {
+        let enabled_users = state.storage.list_panel_users()?;
+        for candidate in &explicit_agents {
+            let valid = candidate.eq_ignore_ascii_case(&state.config.admin_username)
+                || enabled_users
+                    .iter()
+                    .any(|u| u.enabled && u.username.eq_ignore_ascii_case(candidate));
+            if !valid {
+                return Err(AppError::bad_request(format!(
+                    "指定派单坐席「{candidate}」不存在或已禁用"
+                )));
+            }
+        }
+    }
     let explicit_slice = if explicit_agents.is_empty() {
         None
     } else {
         Some(explicit_agents.as_slice())
     };
 
-    let mut assigned = 0usize;
-    let mut skipped = 0usize;
-    let mut updated_notes: Vec<crate::models::DialogNoteRecord> = Vec::new();
-    let mut breakdown: HashMap<String, usize> = HashMap::new();
+    // 先原子校验全部待派单对话对应的账号存在且当前角色有权访问，避免前半批落库后半批 403 导致半完成状态
+    let mut deduped_items: Vec<(String, i64)> = Vec::with_capacity(req.items.len());
     let mut seen = std::collections::HashSet::new();
-
     for item in &req.items {
         let aid = item.account_id.trim();
         if aid.is_empty() || item.dialog_id == 0 || !seen.insert((aid.to_string(), item.dialog_id))
@@ -1592,7 +1714,16 @@ pub async fn auto_assign_inbox_dialogs(
             .get_account(aid)?
             .ok_or_else(|| AppError::not_found("账号不存在"))?;
         principal.ensure_account_access(&acc)?;
-        let existing = state.storage.get_dialog_note(aid, item.dialog_id).ok().flatten();
+        deduped_items.push((aid.to_string(), item.dialog_id));
+    }
+
+    let mut assigned = 0usize;
+    let mut skipped = 0usize;
+    let mut updated_notes: Vec<crate::models::DialogNoteRecord> = Vec::new();
+    let mut breakdown: HashMap<String, usize> = HashMap::new();
+
+    for (aid, dialog_id) in deduped_items {
+        let existing = state.storage.get_dialog_note(&aid, dialog_id).ok().flatten();
         if existing
             .as_ref()
             .is_some_and(|dn| !dn.assignee.trim().is_empty())
@@ -1607,8 +1738,8 @@ pub async fn auto_assign_inbox_dialogs(
             return Err(AppError::bad_request("未找到可参与均衡派单的活跃客服或管理员账号"));
         };
         let rec = crate::models::DialogNoteRecord {
-            account_id: aid.to_string(),
-            dialog_id: item.dialog_id,
+            account_id: aid,
+            dialog_id,
             assignee: agent.clone(),
             note: existing
                 .as_ref()
@@ -1710,6 +1841,10 @@ pub async fn handover_inbox_dialogs(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    if !filter_accounts.is_empty() {
+        let explicit_ids: Vec<String> = filter_accounts.iter().cloned().collect();
+        principal.ensure_account_ids_access(&state.storage, &explicit_ids)?;
+    }
     let allowed_accounts: Option<std::collections::HashSet<String>> = if principal.is_account_scoped()
     {
         Some(
@@ -1878,6 +2013,15 @@ pub async fn quick_save_inbox_lead(
     let status = crate::api::direct::normalize_lead_status(&req.status)?;
     let prev_lead = state.storage.get_lead_by_user_id(req.user_id).ok().flatten();
     let now = crate::storage::now_str();
+    let clean_tag: String = req
+        .tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .take(40)
+        .collect();
+    let clean_note: String = req.note.trim().chars().take(400).collect();
     let entry = crate::models::LeadPoolEntry {
         user_id: req.user_id,
         username: req.username.trim().trim_start_matches('@').to_string(),
@@ -1887,9 +2031,9 @@ pub async fn quick_save_inbox_lead(
         source: "inbox".to_string(),
         last_seen_label: "在线".to_string(),
         is_premium: false,
-        tag: req.tag.trim().chars().take(40).collect(),
+        tag: clean_tag.clone(),
         status: status.to_string(),
-        note: req.note.trim().chars().take(400).collect(),
+        note: clean_note.clone(),
         follow_up_count: 0,
         last_contacted_at: String::new(),
         last_variant: String::new(),
@@ -1897,12 +2041,12 @@ pub async fn quick_save_inbox_lead(
         updated_at: now,
     };
     state.storage.upsert_leads(&[entry])?;
-    // 显式覆写 status 与 note（即使该用户原先已存在于线索池且原状态为 new）
+    // 显式覆写 status、清洗后的 tag 与截断后的 note（即使该用户原先已存在于线索池且原状态为 new）
     let _ = state.storage.update_lead_crm(
         req.user_id,
         Some(status),
-        if req.tag.trim().is_empty() { None } else { Some(req.tag.trim()) },
-        if req.note.trim().is_empty() { None } else { Some(req.note.trim()) },
+        if clean_tag.is_empty() { None } else { Some(clean_tag.as_str()) },
+        if clean_note.is_empty() { None } else { Some(clean_note.as_str()) },
     );
     let saved_lead = state.storage.get_lead_by_user_id(req.user_id).ok().flatten();
     if prev_lead.is_none() {

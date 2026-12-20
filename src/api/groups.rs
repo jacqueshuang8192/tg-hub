@@ -65,11 +65,35 @@ pub async fn precheck_links(
         return Err(AppError::bad_request("该探测账号已登录失效，请换一个健康账号。"));
     }
     let settings = state.storage.get_settings()?;
-    let lease = state
+    let lease = match state
         .history_pool
         .acquire_task_session(&account, &settings)
-        .await?;
+        .await
+    {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&account.id, &e.to_string());
+            return Err(e);
+        }
+    };
     let items = crate::telegram::group_ops::precheck_group_targets(lease.client(), &targets).await;
+    if let Some(fatal_item) = items.iter().find(|i| {
+        i.status == "error"
+            && matches!(
+                crate::tasks::classify_runtime_issue_from_note(&i.note),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            )
+    }) {
+        lease.invalidate().await;
+        state
+            .tasks
+            .record_account_runtime_issue_from_note(&account.id, &fatal_item.note);
+    }
     let valid_count = items
         .iter()
         .filter(|i| matches!(i.status.as_str(), "ok" | "already_joined" | "approval_required"))

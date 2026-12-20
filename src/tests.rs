@@ -11626,3 +11626,256 @@ async fn test_round59_scoped_login_tags_api_fallback_isolation_owner_check_and_s
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round60_inbox_atomic_rbac_agent_validation_followup_format_and_quick_lead_bounds() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::history::{
+        AutoAssignInboxReq, AutoAssignItem, HandoverInboxReq, QuickInboxLeadReq, SaveInboxNoteReq,
+        auto_assign_inbox_dialogs, handover_inbox_dialogs, normalize_follow_up_at,
+        quick_save_inbox_lead, save_inbox_note,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, PanelUser, SseEvent};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r60_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _sse_rx) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    let mk_acc = |id: &str, phone: &str, tag: &str| AccountRecord {
+        id: id.into(),
+        session_path: format!("/tmp/{id}.session"),
+        json_path: format!("/tmp/{id}.json"),
+        phone: phone.into(),
+        fingerprint: format!("fp-{id}"),
+        name: id.into(),
+        username: id.into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec![tag.into()],
+        is_master: false,
+        created_at: now_str(),
+        updated_at: now_str(),
+    };
+    let acc_a = mk_acc("acc-r60-a", "+8613000000001", "team_a");
+    let acc_b = mk_acc("acc-r60-b", "+8613000000002", "team_b");
+    storage.upsert_account(&acc_a).unwrap();
+    storage.upsert_account(&acc_b).unwrap();
+
+    // 新增一名启用客服与一名禁用客服
+    let mk_user = |id: &str, uname: &str, enabled: bool| PanelUser {
+        id: id.into(),
+        username: uname.into(),
+        password_hash: "v3:dummy".into(),
+        role: "support".into(),
+        enabled,
+        remark: String::new(),
+        token_version: 1,
+        allowed_tags: vec!["team_a".into()],
+        created_at: now_str(),
+        updated_at: now_str(),
+    };
+    storage
+        .upsert_panel_user(&mk_user("u-r60-1", "alice", true))
+        .unwrap();
+    storage
+        .upsert_panel_user(&mk_user("u-r60-2", "bob_disabled", false))
+        .unwrap();
+
+    let scoped_a = AuthPrincipal {
+        username: "alice".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["team_a".into()],
+    };
+
+    // 1. auto_assign_inbox_dialogs 必须原子校验全部账号权限：第 1 条有权、第 2 条越权时整批 403 且第 1 条不被落库
+    let err = auto_assign_inbox_dialogs(
+        State(state.clone()),
+        Extension(scoped_a.clone()),
+        Json(AutoAssignInboxReq {
+            items: vec![
+                AutoAssignItem {
+                    account_id: acc_a.id.clone(),
+                    dialog_id: 1001,
+                },
+                AutoAssignItem {
+                    account_id: acc_b.id.clone(),
+                    dialog_id: 1002,
+                },
+            ],
+            agent_usernames: vec!["alice".into()],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
+    assert!(
+        storage.get_dialog_note(&acc_a.id, 1001).unwrap().is_none(),
+        "atomic RBAC failure must not persist earlier items"
+    );
+
+    // 2. auto_assign_inbox_dialogs 拒绝不存在或已禁用的指定坐席
+    for bad_agent in ["ghost_agent", "bob_disabled"] {
+        let err = auto_assign_inbox_dialogs(
+            State(state.clone()),
+            Extension(scoped_a.clone()),
+            Json(AutoAssignInboxReq {
+                items: vec![AutoAssignItem {
+                    account_id: acc_a.id.clone(),
+                    dialog_id: 1001,
+                }],
+                agent_usernames: vec![bad_agent.into()],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 3. handover_inbox_dialogs 显式传入越权 account_ids 时直接 403 拒绝
+    let ho_err = handover_inbox_dialogs(
+        State(state.clone()),
+        Extension(scoped_a.clone()),
+        Json(HandoverInboxReq {
+            from_assignee: "alice".into(),
+            mode: "resolve".into(),
+            to_assignee: String::new(),
+            include_resolved: false,
+            account_ids: vec![acc_b.id.clone()],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(ho_err.into_response().status(), StatusCode::FORBIDDEN);
+
+    // 4. normalize_follow_up_at 与 save_inbox_note 校验回访时间格式
+    assert_eq!(normalize_follow_up_at("").unwrap(), "");
+    assert_eq!(
+        normalize_follow_up_at("2026-12-25T10:30:45").unwrap(),
+        "2026-12-25 10:30"
+    );
+    assert_eq!(
+        normalize_follow_up_at("2026-12-25").unwrap(),
+        "2026-12-25 09:00"
+    );
+    assert!(normalize_follow_up_at("invalid-time").is_err());
+
+    let bad_fu = save_inbox_note(
+        State(state.clone()),
+        Extension(scoped_a.clone()),
+        Json(SaveInboxNoteReq {
+            account_id: acc_a.id.clone(),
+            dialog_id: 2001,
+            assignee: "__self__".into(),
+            note: "跟进中".into(),
+            status: "following".into(),
+            follow_up_at: Some("not-a-date".into()),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(bad_fu.into_response().status(), StatusCode::BAD_REQUEST);
+
+    let ok_fu = save_inbox_note(
+        State(state.clone()),
+        Extension(scoped_a.clone()),
+        Json(SaveInboxNoteReq {
+            account_id: acc_a.id.clone(),
+            dialog_id: 2001,
+            assignee: "__self__".into(),
+            note: "跟进中".into(),
+            status: "following".into(),
+            follow_up_at: Some("2026-12-28T15:00".into()),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(ok_fu.follow_up_at, "2026-12-28 15:00");
+
+    // 5. quick_save_inbox_lead 清洗标签前导 '#' 并对更新路径同步执行 40/400 字符截断上限
+    let long_tag = format!("#{}", "T".repeat(60));
+    let long_note = "N".repeat(520);
+    let _ = quick_save_inbox_lead(
+        State(state.clone()),
+        Extension(scoped_a.clone()),
+        Json(QuickInboxLeadReq {
+            user_id: 778899,
+            username: "@buyer".into(),
+            name: "Buyer".into(),
+            phone: String::new(),
+            tag: long_tag.clone(),
+            status: "replied".into(),
+            note: long_note.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+    let lead = storage.get_lead_by_user_id(778899).unwrap().unwrap();
+    assert!(!lead.tag.starts_with('#'));
+    assert_eq!(lead.tag.chars().count(), 40);
+    assert_eq!(lead.note.chars().count(), 400);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
