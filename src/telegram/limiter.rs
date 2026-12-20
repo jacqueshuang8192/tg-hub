@@ -34,7 +34,7 @@ impl BroadcastLimiter {
 
     /// Record a server-mandated deferral (FloodWait applies to account; SlowModeWait applies to account+target).
     pub fn defer(&self, account_id: &str, target_key: &str, kind: WaitKind) {
-        let mut st = self.inner.lock().unwrap();
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         // Prune expired wait entries to keep memory bounded in 7x24 operation
         if st.account_until.len() > 64 {
@@ -43,9 +43,14 @@ impl BroadcastLimiter {
         if st.target_until.len() > 256 {
             st.target_until.retain(|_, until| *until > now);
         }
+        // 上限 7 天防止异常超大秒数触发 Instant::add 溢出 panic
+        const MAX_WAIT_SECS: u64 = 7 * 86_400;
         match kind {
             WaitKind::FloodWait(secs) => {
-                let until = now + Duration::from_secs(secs);
+                let Some(until) = now.checked_add(Duration::from_secs(secs.min(MAX_WAIT_SECS)))
+                else {
+                    return;
+                };
                 let cur = st
                     .account_until
                     .entry(account_id.to_string())
@@ -55,7 +60,10 @@ impl BroadcastLimiter {
                 }
             }
             WaitKind::SlowModeWait(secs) => {
-                let until = now + Duration::from_secs(secs);
+                let Some(until) = now.checked_add(Duration::from_secs(secs.min(MAX_WAIT_SECS)))
+                else {
+                    return;
+                };
                 let cur = st
                     .target_until
                     .entry((account_id.to_string(), target_key.to_string()))
@@ -70,7 +78,7 @@ impl BroadcastLimiter {
     /// Try to acquire exclusive slot for `account_id` + `target_key`.
     /// Returns `Ok(())` if acquired, or `Err((reason, wait_secs))` if caller must wait.
     pub fn try_acquire(&self, account_id: &str, target_key: &str) -> Result<(), (&'static str, u64)> {
-        let mut st = self.inner.lock().unwrap();
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if let Some(&until) = st.account_until.get(account_id) {
             if until > now {
@@ -95,13 +103,13 @@ impl BroadcastLimiter {
     }
 
     pub fn release(&self, account_id: &str) {
-        let mut st = self.inner.lock().unwrap();
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.busy_accounts.remove(account_id);
     }
 
     /// 查询指定 `(account_id, target_key)` 剩余慢速模式冷却秒数（`0` 表示冷却已结束）。
     pub fn slowmode_remaining_secs(&self, account_id: &str, target_key: &str) -> u64 {
-        let mut st = self.inner.lock().unwrap();
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let key = (account_id.to_string(), target_key.to_string());
         if let Some(&until) = st.target_until.get(&key) {

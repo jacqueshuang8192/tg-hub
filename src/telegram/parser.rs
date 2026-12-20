@@ -222,15 +222,22 @@ pub enum MessageSource {
 /// - `https://t.me/s/channelname/123`
 /// - `https://t.me/c/1234567890/123`
 pub fn parse_message_link(link: &str) -> AppResult<MessageSource> {
-    let raw = link.trim();
+    let cleaned = link.replace(['\u{feff}', '\u{200b}'], "");
+    let raw = cleaned.trim();
     if raw.is_empty() {
         return Err(AppError::bad_request(
             "请输入单条频道消息链接，例如 https://t.me/channelname/123",
         ));
     }
+    let lower = raw.to_ascii_lowercase();
     let normalized = if raw.contains("://") {
         raw.to_string()
-    } else if raw.to_ascii_lowercase().starts_with("t.me/") {
+    } else if lower.starts_with("t.me/")
+        || lower.starts_with("www.t.me/")
+        || lower.starts_with("telegram.me/")
+        || lower.starts_with("www.telegram.me/")
+        || lower.starts_with("telegram.dog/")
+    {
         format!("https://{raw}")
     } else {
         return Err(AppError::bad_request(
@@ -369,25 +376,51 @@ pub fn render_spintax(input: &str) -> String {
         current.replace_range(pos..pos + 9, &tag);
     }
 
-    // Resolve innermost `{a|b|...}` groups iteratively (up to 16 nesting passes)
-    for _ in 0..16 {
+    // 使用栈结构迭代展开最内层 `{a|b|...}`（支持最多 128 处展开），
+    // 自动跳过不含 `|` 的 `{{变量}}` 与普通 `{字面量}`，确保 `{欢迎 {{name}}|您好 {{name}}}` 等混合模板正确展开。
+    for _ in 0..128 {
         let bytes = current.as_bytes();
-        let mut last_open: Option<usize> = None;
+        let mut stack: Vec<usize> = Vec::new();
         let mut chosen_span: Option<(usize, usize)> = None;
+        let mut i = 0usize;
 
-        for (i, &b) in bytes.iter().enumerate() {
-            if b == b'{' {
-                last_open = Some(i);
-            } else if b == b'}' {
-                if let Some(open_idx) = last_open {
+        while i < bytes.len() {
+            if bytes[i] == b'{' {
+                // 检查是否为不含嵌套花括号与 `|` 的模板占位符 `{{var}}`，若是则原子跳过
+                if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    let mut j = i + 2;
+                    let mut is_placeholder = false;
+                    while j + 1 < bytes.len() {
+                        match bytes[j] {
+                            b'{' | b'|' => break,
+                            b'}' if bytes[j + 1] == b'}' => {
+                                is_placeholder = j > i + 2;
+                                j += 2;
+                                break;
+                            }
+                            b'}' => break,
+                            _ => j += 1,
+                        }
+                    }
+                    if is_placeholder {
+                        i = j;
+                        continue;
+                    }
+                }
+                stack.push(i);
+                i += 1;
+            } else if bytes[i] == b'}' {
+                if let Some(open_idx) = stack.pop() {
                     let inner = &current[open_idx + 1..i];
                     if inner.contains('|') {
                         chosen_span = Some((open_idx, i));
                         break;
                     }
-                    // Not a spintax choice (no '|'); reset so outer pairs aren't matched wrongly
-                    last_open = None;
+                    // 普通 `{字面量}` 不含 `|`，保留原样同时保持外层栈帧不丢失
                 }
+                i += 1;
+            } else {
+                i += 1;
             }
         }
 

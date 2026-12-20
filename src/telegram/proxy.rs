@@ -23,7 +23,10 @@ pub fn validate_proxy(cfg: &ProxyConfig) -> AppResult<()> {
     if addr.is_empty() {
         return Err(AppError::bad_request("请填写代理地址"));
     }
-    if addr.chars().any(|c| matches!(c, '/' | '@' | '?' | '#' | '\\' | ' ')) {
+    if addr
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '@' | '?' | '#' | '\\'))
+    {
         return Err(AppError::bad_request(
             "代理地址只填写 IP 或域名，不包含协议、端口或账号密码",
         ));
@@ -147,7 +150,14 @@ pub async fn prepare_proxy_url(cfg: &ProxyConfig) -> AppResult<ProxyGuard> {
                                         }
                                     });
                                 }
-                                Err(_) => break,
+                                Err(e) => {
+                                    // 瞬态 accept 错误（如 ECONNABORTED / 临时 fd 紧张）不永久杀死本地代理桥接
+                                    debug!("HTTP proxy bridge accept transient error: {e}");
+                                    tokio::select! {
+                                        _ = loop_cancel.cancelled() => break,
+                                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                                    }
+                                }
                             }
                         }
                     }
@@ -609,7 +619,7 @@ async fn probe_http_connect(cfg: &ProxyConfig) -> Result<(), String> {
     if is_http_connect_ok_status(status_line) {
         return Ok(());
     }
-    if status_line.contains(" 407 ") {
+    if status_line.split_whitespace().nth(1) == Some("407") {
         return Err("HTTP 代理需要鉴权或用户名/密码错误（407 Proxy Authentication Required）".into());
     }
     if status_line.is_empty() {
@@ -627,8 +637,9 @@ async fn probe_http_connect(cfg: &ProxyConfig) -> Result<(), String> {
 /// - `host:port:user:pass`
 /// - `host:port`
 pub fn parse_proxy_lines(raw: &str, default_type: ProxyType) -> AppResult<Vec<ProxyConfig>> {
+    let cleaned = raw.replace(['\u{feff}', '\u{200b}'], "");
     let mut out = Vec::new();
-    for (idx, line) in raw.lines().enumerate() {
+    for (idx, line) in cleaned.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;

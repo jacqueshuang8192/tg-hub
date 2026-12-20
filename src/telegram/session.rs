@@ -98,6 +98,11 @@ pub fn read_telethon_session(session_path: &Path) -> AppResult<TelethonSessionDa
         .ok()
         .filter(|p| *p > 0)
         .unwrap_or(443);
+    let server_address = if server_address.trim().is_empty() {
+        default_dc_ip(dc_id).to_string()
+    } else {
+        server_address
+    };
 
     Ok(TelethonSessionData {
         dc_id,
@@ -132,6 +137,11 @@ pub fn parse_telethon_string_session(raw: &str) -> AppResult<TelethonSessionData
         )));
     }
     let dc_id = decoded[0] as i32;
+    if dc_id <= 0 {
+        return Err(AppError::bad_request(format!(
+            "StringSession 包含无效的 DC 编号（{dc_id}）"
+        )));
+    }
     let (server_address, port_offset) = if decoded.len() == 263 {
         let ip = Ipv4Addr::new(decoded[1], decoded[2], decoded[3], decoded[4]);
         (ip.to_string(), 5)
@@ -777,7 +787,8 @@ pub fn save_as_telethon_files_with_profile(
 
     let session_path = dir.join(format!("{stem}.session"));
     let json_path = dir.join(format!("{stem}.json"));
-    let tmp_session = dir.join(format!("{stem}.session.tmp"));
+    let tmp_suffix = uuid::Uuid::new_v4().simple().to_string();
+    let tmp_session = dir.join(format!(".{stem}.{tmp_suffix}.session.tmp"));
     let _ = std::fs::remove_file(&tmp_session);
 
     let write_res: AppResult<()> = (|| {
@@ -837,7 +848,10 @@ pub fn save_as_telethon_files_with_profile(
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp_session, std::fs::Permissions::from_mode(0o600));
     }
-    std::fs::rename(&tmp_session, &session_path)?;
+    if let Err(e) = std::fs::rename(&tmp_session, &session_path) {
+        let _ = std::fs::remove_file(&tmp_session);
+        return Err(e.into());
+    }
 
     let chosen_profile = profile
         .copied()
@@ -851,7 +865,7 @@ pub fn save_as_telethon_files_with_profile(
         username,
         &chosen_profile,
     );
-    let tmp_json = dir.join(format!("{stem}.json.tmp"));
+    let tmp_json = dir.join(format!(".{stem}.{tmp_suffix}.json.tmp"));
     if let Err(e) = std::fs::write(&tmp_json, serde_json::to_string_pretty(&meta).unwrap()) {
         let _ = std::fs::remove_file(&tmp_json);
         return Err(e.into());
@@ -861,7 +875,10 @@ pub fn save_as_telethon_files_with_profile(
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp_json, std::fs::Permissions::from_mode(0o600));
     }
-    std::fs::rename(&tmp_json, &json_path)?;
+    if let Err(e) = std::fs::rename(&tmp_json, &json_path) {
+        let _ = std::fs::remove_file(&tmp_json);
+        return Err(e.into());
+    }
 
     let fp = session_fingerprint(&auth_key);
     Ok((session_path, json_path, fp))

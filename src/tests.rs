@@ -12612,3 +12612,104 @@ fn test_round63_scheduler_ghost_prune_tag_hash_autodelete_cascade_and_alt_bounds
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round64_spintax_template_vars_proxy_bom_limiter_overflow_and_session() {
+    use base64::Engine;
+
+    use crate::error::WaitKind;
+    use crate::models::{ProxyConfig, ProxyType};
+    use crate::telegram::limiter::BroadcastLimiter;
+    use crate::telegram::parser::{
+        MessageSource, TemplateContext, parse_message_link, render_message_template, render_spintax,
+    };
+    use crate::telegram::proxy::{parse_proxy_lines, validate_proxy};
+    use crate::telegram::session::parse_telethon_string_session;
+
+    let ctx = TemplateContext {
+        name: "Alice",
+        username: "alice_tg",
+        group_title: "VIP群",
+        keyword: "报价",
+    };
+
+    // 1. Spintax 嵌套 {{name}} 模板变量、三重花括号、普通 {字面量} 及 20+ 长段全部正确展开
+    for _ in 0..20 {
+        let out = render_message_template("{欢迎 {{name}}|您好 {{name}}}", &ctx);
+        assert!(
+            out == "欢迎 Alice" || out == "您好 Alice",
+            "unexpected spintax+var output: {out}"
+        );
+
+        let triple = render_message_template("{{{name}}|尊贵客户}", &ctx);
+        assert!(
+            triple == "Alice" || triple == "尊贵客户",
+            "unexpected triple-brace output: {triple}"
+        );
+
+        let nested_start = render_spintax("{{A|B}|C}");
+        assert!(
+            matches!(nested_start.as_str(), "A" | "B" | "C"),
+            "unexpected nested-start output: {nested_start}"
+        );
+
+        let with_lit = render_spintax("{前缀 {保留原样}|另一项}");
+        assert!(
+            with_lit == "前缀 {保留原样}" || with_lit == "另一项",
+            "unexpected literal-in-spintax output: {with_lit}"
+        );
+    }
+    let twenty = "{a|b} ".repeat(20);
+    let expanded20 = render_spintax(&twenty);
+    assert!(
+        !expanded20.contains('{') && !expanded20.contains('|'),
+        "20 sequential spintax blocks must all resolve: {expanded20}"
+    );
+
+    // 2. parse_message_link 兼容无协议头的 telegram.me / telegram.dog / www.t.me 与 BOM/零宽空格
+    for (raw, expected_user, expected_id) in [
+        ("telegram.me/alpha_ch/12", "alpha_ch", 12),
+        ("telegram.dog/beta_ch/34", "beta_ch", 34),
+        ("www.t.me/gamma_ch/56", "gamma_ch", 56),
+        ("\u{feff}\u{200b}t.me/delta_ch/78", "delta_ch", 78),
+    ] {
+        match parse_message_link(raw).unwrap() {
+            MessageSource::Username { username, msg_id } => {
+                assert_eq!(username, expected_user);
+                assert_eq!(msg_id, expected_id);
+            }
+            other => panic!("expected Username for {raw}, got {other:?}"),
+        }
+    }
+
+    // 3. validate_proxy 拦截换行/控制字符；parse_proxy_lines 自动清理 UTF-8 BOM 与零宽空格
+    let bad_proxy = ProxyConfig {
+        proxy_type: ProxyType::Http,
+        addr: "1.2.3.4\r\nEvil: 1".into(),
+        port: 8080,
+        username: String::new(),
+        password: String::new(),
+    };
+    assert!(validate_proxy(&bad_proxy).is_err());
+    let bom_proxies = parse_proxy_lines("\u{feff}1.2.3.4:1080\n\u{200b}5.6.7.8:8080", ProxyType::Socks5)
+        .unwrap();
+    assert_eq!(bom_proxies.len(), 2);
+    assert_eq!(bom_proxies[0].addr, "1.2.3.4");
+    assert_eq!(bom_proxies[1].addr, "5.6.7.8");
+
+    // 4. BroadcastLimiter 对 u64::MAX 超大 FloodWait 不发生 Instant 溢出 panic
+    let limiter = BroadcastLimiter::new();
+    limiter.defer("acc_huge", "tgt", WaitKind::FloodWait(u64::MAX));
+    let err = limiter.try_acquire("acc_huge", "tgt").unwrap_err();
+    assert_eq!(err.0, "限流等待");
+    assert!(err.1 > 0 && err.1 <= 7 * 86_400 + 1);
+
+    // 5. parse_telethon_string_session 拒绝 dc_id == 0
+    let mut bad_raw = Vec::with_capacity(263);
+    bad_raw.push(0u8); // invalid dc_id = 0
+    bad_raw.extend_from_slice(&[149, 154, 167, 51]);
+    bad_raw.extend_from_slice(&443u16.to_be_bytes());
+    bad_raw.extend_from_slice(&[7u8; 256]);
+    let bad_ss = format!("1{}", base64::engine::general_purpose::URL_SAFE.encode(&bad_raw));
+    assert!(parse_telethon_string_session(&bad_ss).is_err());
+}
