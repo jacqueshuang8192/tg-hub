@@ -3230,11 +3230,16 @@ fn dir_size_and_count(dir: &Path) -> (usize, u64) {
     let mut bytes = 0u64;
     if let Ok(rd) = std::fs::read_dir(dir) {
         for entry in rd.flatten() {
+            // 使用不追踪软链接的 file_type()，避免统计目录内恶意符号链接指向的外部文件
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
             if let Ok(meta) = entry.metadata() {
-                if meta.is_file() {
-                    files += 1;
-                    bytes = bytes.saturating_add(meta.len());
-                }
+                files += 1;
+                bytes = bytes.saturating_add(meta.len());
             }
         }
     }
@@ -3273,7 +3278,9 @@ pub fn compute_storage_usage(
         uploads_files,
         uploads_bytes,
         db_bytes,
-        total_bytes: media_cache_bytes + uploads_bytes + db_bytes,
+        total_bytes: media_cache_bytes
+            .saturating_add(uploads_bytes)
+            .saturating_add(db_bytes),
     }
 }
 
@@ -3318,12 +3325,16 @@ pub fn clean_cache_dirs_with_protected(
         let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
         if let Ok(rd) = std::fs::read_dir(media_cache_dir) {
             for e in rd.flatten() {
+                let Ok(ft) = e.file_type() else {
+                    continue;
+                };
+                if !ft.is_file() {
+                    continue;
+                }
                 let p = e.path();
                 if let Ok(meta) = e.metadata() {
-                    if meta.is_file() {
-                        let mtime = meta.modified().unwrap_or(now);
-                        entries.push((p, meta.len(), mtime));
-                    }
+                    let mtime = meta.modified().unwrap_or(now);
+                    entries.push((p, meta.len(), mtime));
                 }
             }
         }
@@ -3373,27 +3384,31 @@ pub fn clean_cache_dirs_with_protected(
             let max_age = Duration::from_secs(days * 86400);
             if let Ok(rd) = std::fs::read_dir(uploads_dir) {
                 for e in rd.flatten() {
+                    let Ok(ft) = e.file_type() else {
+                        continue;
+                    };
+                    if !ft.is_file() {
+                        continue;
+                    }
                     let p = e.path();
                     if let Ok(meta) = e.metadata() {
-                        if meta.is_file() {
-                            // 若该上传文件仍被自动回复规则、定时计划或未结束任务引用，则跳过删除防止任务报错
-                            if let Some(prot) = protected_uploads {
-                                let is_protected = prot.contains(&p)
-                                    || std::fs::canonicalize(&p)
-                                        .map(|c| prot.contains(&c))
-                                        .unwrap_or(false);
-                                if is_protected {
-                                    continue;
-                                }
+                        // 若该上传文件仍被自动回复规则、定时计划或未结束任务引用，则跳过删除防止任务报错
+                        if let Some(prot) = protected_uploads {
+                            let is_protected = prot.contains(&p)
+                                || std::fs::canonicalize(&p)
+                                    .map(|c| prot.contains(&c))
+                                    .unwrap_or(false);
+                            if is_protected {
+                                continue;
                             }
-                            let mtime = meta.modified().unwrap_or(now);
-                            let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
-                            if days == 0 || age > max_age {
-                                let sz = meta.len();
-                                if std::fs::remove_file(&p).is_ok() {
-                                    removed += 1;
-                                    freed = freed.saturating_add(sz);
-                                }
+                        }
+                        let mtime = meta.modified().unwrap_or(now);
+                        let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
+                        if days == 0 || age > max_age {
+                            let sz = meta.len();
+                            if std::fs::remove_file(&p).is_ok() {
+                                removed += 1;
+                                freed = freed.saturating_add(sz);
                             }
                         }
                     }

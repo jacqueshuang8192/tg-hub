@@ -966,7 +966,9 @@ pub(super) async fn run_direct(
                     }
                 }
                 if cfg.content.kind == "forward" && entry.forward_src.is_none() {
-                    let c = entry.client.as_ref().unwrap();
+                    let Some(c) = entry.client.as_ref() else {
+                        continue;
+                    };
                     match load_dialog_map(c, cancel).await {
                         Ok(dmap) => match resolve_forward_source(c, &cfg.content.link, &dmap).await
                         {
@@ -1225,7 +1227,9 @@ pub(super) async fn run_direct(
             }
 
             let recipient_peer = {
-                let sc = sender_pool[s_idx].client.as_ref().unwrap();
+                let Some(sc) = sender_pool[s_idx].client.as_ref() else {
+                    continue;
+                };
                 match resolve_recipient_peer(sc, &rec, same_account).await {
                     Ok(p) => p,
                     Err(reason) => {
@@ -1371,34 +1375,40 @@ pub(super) async fn run_direct(
             };
             let outcome = {
                 let entry = &mut sender_pool[s_idx];
-                let sc = entry.client.as_ref().unwrap().clone();
-                let fwd = entry.forward_src.clone();
-                send_one_direct(
-                    &sc,
-                    &sender_account_id,
-                    &target_key,
-                    &rec,
-                    recipient_peer,
-                    &cfg.content,
-                    text_override,
-                    &preloaded_images,
-                    seq as usize,
-                    &mut entry.photo_cache,
-                    fwd.as_ref(),
-                    cfg.simulate_typing,
-                    &mgr.limiter,
-                    cancel,
-                    |wstate, rem| {
-                        let mut t = lock_or_recover(&task_lock);
-                        t.countdown = if rem > 0 {
-                            format!("{sender_label} · {wstate} {rem} 秒")
-                        } else {
-                            String::new()
-                        };
-                        mgr.emit_task_countdown(&t);
-                    },
-                )
-                .await
+                if let Some(sc) = entry.client.as_ref().cloned() {
+                    let fwd = entry.forward_src.clone();
+                    send_one_direct(
+                        &sc,
+                        &sender_account_id,
+                        &target_key,
+                        &rec,
+                        recipient_peer,
+                        &cfg.content,
+                        text_override,
+                        &preloaded_images,
+                        seq as usize,
+                        &mut entry.photo_cache,
+                        fwd.as_ref(),
+                        cfg.simulate_typing,
+                        &mgr.limiter,
+                        cancel,
+                        |wstate, rem| {
+                            let mut t = lock_or_recover(&task_lock);
+                            t.countdown = if rem > 0 {
+                                format!("{sender_label} · {wstate} {rem} 秒")
+                            } else {
+                                String::new()
+                            };
+                            mgr.emit_task_countdown(&t);
+                        },
+                    )
+                    .await
+                } else {
+                    DirectSendOutcome::StopWithReason(
+                        "失败".to_string(),
+                        "发送账号连接已断开".to_string(),
+                    )
+                }
             };
 
             match outcome {

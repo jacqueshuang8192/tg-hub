@@ -17010,3 +17010,83 @@ fn test_round97_lead_pool_premium_and_username_filters() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round99_storage_indexes_symlink_cleanup_and_session_metadata_limit() {
+    use crate::scheduler::{parse_follow_up_at, parse_restriction_until};
+    use crate::storage::{
+        Storage, clean_cache_dirs_with_protected, compute_storage_usage,
+    };
+    use crate::telegram::session::read_account_metadata;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r99_{}", uuid::Uuid::new_v4()));
+    let media_dir = tmp.join("media_cache");
+    let uploads_dir = tmp.join("uploads");
+    let outside_dir = tmp.join("outside");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    std::fs::create_dir_all(&uploads_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    // 1. 验证 SQLite 补齐了高并发索引
+    let db_path = tmp.join("tg_panel.sqlite3");
+    let dedup_path = tmp.join("detection_sent.sqlite3");
+    let logs_path = tmp.join("tasks.jsonl");
+    let _st = Storage::open(db_path.clone(), dedup_path.clone(), logs_path.clone()).unwrap();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type='index'")
+        .unwrap();
+    let indexes: std::collections::HashSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(indexes.contains("idx_lead_pool_premium"));
+    assert!(indexes.contains("idx_dialog_notes_follow_up"));
+    assert!(indexes.contains("idx_dialog_notes_assignee"));
+
+    // 2. 验证 media_cache / uploads 目录统计与清理忽略符号链接
+    std::fs::write(media_dir.join("real.jpg"), vec![b'a'; 1024]).unwrap();
+    let secret = outside_dir.join("secret.bin");
+    std::fs::write(&secret, vec![b'z'; 4096]).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&secret, media_dir.join("evil_link.jpg")).unwrap();
+        std::os::unix::fs::symlink(&secret, uploads_dir.join("evil_upload.bin")).unwrap();
+    }
+    let stats = compute_storage_usage(&media_dir, &uploads_dir, &db_path, &dedup_path, &logs_path, None);
+    assert_eq!(stats.media_cache_files, 1);
+    assert_eq!(stats.media_cache_bytes, 1024);
+    assert_eq!(stats.uploads_files, 0);
+    let (removed, freed) = clean_cache_dirs_with_protected(
+        &media_dir,
+        &uploads_dir,
+        10,
+        1,
+        true,
+        Some(0),
+        None,
+    );
+    assert_eq!(removed, 1);
+    assert_eq!(freed, 1024);
+    assert!(secret.is_file(), "外部目标文件绝不可被软链接清理波及");
+    #[cfg(unix)]
+    assert!(
+        media_dir.join("evil_link.jpg").symlink_metadata().is_ok(),
+        "软链接条目应被跳过而非追踪处理"
+    );
+
+    // 3. 验证超大伴生元数据 JSON (> 1 MiB) 被安全拒绝
+    let huge_json = tmp.join("huge.json");
+    std::fs::write(&huge_json, vec![b' '; 1024 * 1024 + 16]).unwrap();
+    let err = read_account_metadata(&huge_json).unwrap_err();
+    assert!(err.to_string().contains("1 MB"), "unexpected error: {err}");
+
+    // 4. 验证无 unwrap 日期解析正常
+    assert!(parse_restriction_until("2026-12-31").is_some());
+    assert!(parse_follow_up_at("2026-12-31").is_some());
+    assert!(parse_follow_up_at("2026-12-31T09:30").is_some());
+    assert!(parse_follow_up_at("invalid-date").is_none());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

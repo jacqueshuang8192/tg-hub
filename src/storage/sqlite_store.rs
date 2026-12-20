@@ -410,6 +410,18 @@ impl SqliteStore {
             [],
         );
         let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_lead_pool_premium ON lead_pool(is_premium)",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_dialog_notes_follow_up ON dialog_notes(follow_up_at)",
+            [],
+        );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_dialog_notes_assignee ON dialog_notes(assignee)",
+            [],
+        );
+        let _ = conn.execute(
             "ALTER TABLE api_keys ADD COLUMN allowed_tags_json TEXT NOT NULL DEFAULT '[]'",
             [],
         );

@@ -588,6 +588,12 @@ pub fn read_account_metadata(json_path: &Path) -> AppResult<AccountMetadata> {
     if !json_path.is_file() {
         return Err(AppError::bad_request("缺少同名 JSON 文件"));
     }
+    let meta_len = std::fs::metadata(json_path)
+        .map_err(|_| AppError::bad_request("无法读取同名 JSON 文件"))?
+        .len();
+    if meta_len > 1024 * 1024 {
+        return Err(AppError::bad_request("同名 JSON 元数据文件体积超过 1 MB 上限"));
+    }
     let raw = std::fs::read_to_string(json_path)
         .map_err(|_| AppError::bad_request("无法读取同名 JSON 文件"))?;
     let trimmed = raw.trim_start_matches('\u{feff}');
@@ -850,10 +856,6 @@ pub fn save_as_telethon_files_with_profile(
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp_session, std::fs::Permissions::from_mode(0o600));
     }
-    if let Err(e) = std::fs::rename(&tmp_session, &session_path) {
-        let _ = std::fs::remove_file(&tmp_session);
-        return Err(e.into());
-    }
 
     let chosen_profile = profile
         .copied()
@@ -868,8 +870,13 @@ pub fn save_as_telethon_files_with_profile(
         &chosen_profile,
     );
     let tmp_json = dir.join(format!(".{stem}.{tmp_suffix}.json.tmp"));
-    let json_bytes = serde_json::to_string_pretty(&meta)
-        .map_err(|e| AppError::internal(format!("序列化账号元数据失败: {e}")))?;
+    let json_bytes = match serde_json::to_string_pretty(&meta) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_session);
+            return Err(AppError::internal(format!("序列化账号元数据失败: {e}")));
+        }
+    };
     let json_write_res: std::io::Result<()> = (|| {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
@@ -885,6 +892,7 @@ pub fn save_as_telethon_files_with_profile(
         Ok(())
     })();
     if let Err(e) = json_write_res {
+        let _ = std::fs::remove_file(&tmp_session);
         let _ = std::fs::remove_file(&tmp_json);
         return Err(e.into());
     }
@@ -892,6 +900,12 @@ pub fn save_as_telethon_files_with_profile(
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp_json, std::fs::Permissions::from_mode(0o600));
+    }
+    // 两个临时文件均落盘成功后再顺序原子替换，避免写 JSON 失败时留下孤儿 .session
+    if let Err(e) = std::fs::rename(&tmp_session, &session_path) {
+        let _ = std::fs::remove_file(&tmp_session);
+        let _ = std::fs::remove_file(&tmp_json);
+        return Err(e.into());
     }
     if let Err(e) = std::fs::rename(&tmp_json, &json_path) {
         let _ = std::fs::remove_file(&tmp_json);

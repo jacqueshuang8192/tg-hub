@@ -271,7 +271,8 @@ impl MysqlStore {
                 note LONGTEXT NOT NULL,
                 operator VARCHAR(64) NOT NULL DEFAULT '',
                 UNIQUE KEY uk_task_logs_id (id),
-                KEY idx_task_logs_time (time)
+                KEY idx_task_logs_time (time),
+                KEY idx_task_logs_operator_time (operator, time)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
             "CREATE TABLE IF NOT EXISTS panel_users (
                 id VARCHAR(191) NOT NULL PRIMARY KEY,
@@ -281,7 +282,7 @@ impl MysqlStore {
                 enabled TINYINT(1) NOT NULL DEFAULT 1,
                 remark VARCHAR(255) NOT NULL DEFAULT '',
                 token_version BIGINT NOT NULL DEFAULT 1,
-                allowed_tags_json VARCHAR(1024) NOT NULL DEFAULT '[]',
+                allowed_tags_json LONGTEXT NULL,
                 created_at VARCHAR(32) NOT NULL,
                 updated_at VARCHAR(32) NOT NULL,
                 UNIQUE KEY uk_panel_users_username (username)
@@ -337,6 +338,7 @@ impl MysqlStore {
                 updated_at VARCHAR(32) NOT NULL,
                 KEY idx_lead_pool_tag (tag),
                 KEY idx_lead_pool_status (status),
+                KEY idx_lead_pool_premium (is_premium),
                 KEY idx_lead_pool_updated (updated_at)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
             "CREATE TABLE IF NOT EXISTS dialog_notes (
@@ -348,7 +350,9 @@ impl MysqlStore {
                 follow_up_at VARCHAR(32) NOT NULL DEFAULT '',
                 updated_at VARCHAR(32) NOT NULL,
                 PRIMARY KEY (account_id, dialog_id),
-                KEY idx_dialog_notes_updated (updated_at)
+                KEY idx_dialog_notes_updated (updated_at),
+                KEY idx_dialog_notes_follow_up (follow_up_at),
+                KEY idx_dialog_notes_assignee (assignee)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
             "CREATE TABLE IF NOT EXISTS proxy_pool (
                 id VARCHAR(64) NOT NULL PRIMARY KEY,
@@ -397,7 +401,7 @@ impl MysqlStore {
                 key_prefix VARCHAR(32) NOT NULL,
                 key_hash VARCHAR(128) NOT NULL,
                 role VARCHAR(32) NOT NULL DEFAULT 'operator',
-                allowed_tags_json VARCHAR(1024) NOT NULL DEFAULT '[]',
+                allowed_tags_json LONGTEXT NULL,
                 enabled TINYINT(1) NOT NULL DEFAULT 1,
                 last_used_at VARCHAR(32) NOT NULL DEFAULT '',
                 created_at VARCHAR(32) NOT NULL,
@@ -468,8 +472,19 @@ impl MysqlStore {
             "ALTER TABLE dialog_notes ADD COLUMN follow_up_at VARCHAR(32) NOT NULL DEFAULT ''",
         );
         let _ = conn.query_drop("ALTER TABLE lead_pool ADD KEY idx_lead_pool_status (status)");
+        let _ = conn.query_drop("ALTER TABLE lead_pool ADD KEY idx_lead_pool_premium (is_premium)");
+        let _ = conn.query_drop("ALTER TABLE dialog_notes ADD KEY idx_dialog_notes_follow_up (follow_up_at)");
+        let _ = conn.query_drop("ALTER TABLE dialog_notes ADD KEY idx_dialog_notes_assignee (assignee)");
+        let _ = conn.query_drop("ALTER TABLE task_logs ADD KEY idx_task_logs_operator_time (operator, time)");
         let _ = conn.query_drop(
-            "ALTER TABLE api_keys ADD COLUMN allowed_tags_json VARCHAR(1024) NOT NULL DEFAULT '[]'",
+            "ALTER TABLE api_keys ADD COLUMN allowed_tags_json LONGTEXT NULL",
+        );
+        // 升级旧库的 allowed_tags_json 为 LONGTEXT，防止大量标签 JSON 超过 VARCHAR(1024) 触发严格模式截断报错
+        let _ = conn.query_drop(
+            "ALTER TABLE panel_users MODIFY COLUMN allowed_tags_json LONGTEXT NULL",
+        );
+        let _ = conn.query_drop(
+            "ALTER TABLE api_keys MODIFY COLUMN allowed_tags_json LONGTEXT NULL",
         );
         Ok(())
     }
@@ -587,6 +602,8 @@ impl MysqlStore {
     }
 
     pub fn upsert_template(&self, tpl: &MessageTemplate) -> AppResult<()> {
+        let safe_name = truncate_chars(&tpl.name, 255);
+        let safe_cat = truncate_chars(&tpl.category, 64);
         let mut conn = self.conn()?;
         conn.exec_drop(
             "INSERT INTO message_templates (id, name, category, content, created_at, updated_at)
@@ -598,13 +615,13 @@ impl MysqlStore {
                updated_at = ?",
             (
                 &tpl.id,
-                &tpl.name,
-                &tpl.category,
+                &safe_name,
+                &safe_cat,
                 &tpl.content,
                 &tpl.created_at,
                 &tpl.updated_at,
-                &tpl.name,
-                &tpl.category,
+                &safe_name,
+                &safe_cat,
                 &tpl.content,
                 &tpl.updated_at,
             ),
@@ -642,6 +659,7 @@ impl MysqlStore {
 
     pub fn upsert_target_preset(&self, preset: &TargetPreset) -> AppResult<()> {
         let tj = serde_json::to_string(&preset.targets).unwrap_or_else(|_| "[]".into());
+        let safe_name = truncate_chars(&preset.name, 255);
         let mut conn = self.conn()?;
         conn.exec_drop(
             "INSERT INTO target_presets (id, name, targets_json, created_at, updated_at)
@@ -652,11 +670,11 @@ impl MysqlStore {
                updated_at = ?",
             (
                 &preset.id,
-                &preset.name,
+                &safe_name,
                 &tj,
                 &preset.created_at,
                 &preset.updated_at,
-                &preset.name,
+                &safe_name,
                 &tj,
                 &preset.updated_at,
             ),
@@ -829,43 +847,54 @@ impl MysqlStore {
             Some(s) => s.clone().into(),
             None => Value::NULL,
         };
+        let safe_session = truncate_chars(&acc.session_path, 512);
+        let safe_json = truncate_chars(&acc.json_path, 512);
+        let safe_phone = truncate_chars(&acc.phone, 64);
+        let safe_fp = truncate_chars(&acc.fingerprint, 191);
+        let safe_name = truncate_chars(&acc.name, 255);
+        let safe_username = truncate_chars(&acc.username, 255);
+        let safe_status = truncate_chars(&acc.status, 64);
+        let safe_rstatus = truncate_chars(&acc.restriction_status, 64);
+        let safe_rchecked = truncate_chars(&acc.restriction_checked_at, 32);
+        let safe_runtil = truncate_chars(&acc.restriction_until, 32);
+        let safe_remark = truncate_chars(&acc.remark, 255);
         let params: Vec<Value> = vec![
             acc.id.clone().into(),
-            acc.session_path.clone().into(),
-            acc.json_path.clone().into(),
-            acc.phone.clone().into(),
-            acc.fingerprint.clone().into(),
-            acc.name.clone().into(),
-            acc.username.clone().into(),
-            acc.status.clone().into(),
+            safe_session.clone().into(),
+            safe_json.clone().into(),
+            safe_phone.clone().into(),
+            safe_fp.clone().into(),
+            safe_name.clone().into(),
+            safe_username.clone().into(),
+            safe_status.clone().into(),
             about_val.clone(),
-            acc.restriction_status.clone().into(),
-            acc.restriction_checked_at.clone().into(),
+            safe_rstatus.clone().into(),
+            safe_rchecked.clone().into(),
             acc.restriction_note.clone().into(),
             acc.restriction_raw.clone().into(),
-            acc.restriction_until.clone().into(),
+            safe_runtil.clone().into(),
             conn_json.clone().into(),
-            acc.remark.clone().into(),
+            safe_remark.clone().into(),
             is_master.into(),
             acc.created_at.clone().into(),
             acc.updated_at.clone().into(),
             tags_json.clone().into(),
             // ON DUPLICATE KEY UPDATE params:
-            acc.session_path.clone().into(),
-            acc.json_path.clone().into(),
-            acc.phone.clone().into(),
-            acc.fingerprint.clone().into(),
-            acc.name.clone().into(),
-            acc.username.clone().into(),
-            acc.status.clone().into(),
+            safe_session.into(),
+            safe_json.into(),
+            safe_phone.into(),
+            safe_fp.into(),
+            safe_name.into(),
+            safe_username.into(),
+            safe_status.into(),
             about_val,
-            acc.restriction_status.clone().into(),
-            acc.restriction_checked_at.clone().into(),
+            safe_rstatus.into(),
+            safe_rchecked.into(),
             acc.restriction_note.clone().into(),
             acc.restriction_raw.clone().into(),
-            acc.restriction_until.clone().into(),
+            safe_runtil.into(),
             conn_json.into(),
-            acc.remark.clone().into(),
+            safe_remark.into(),
             is_master.into(),
             acc.updated_at.clone().into(),
             tags_json.into(),
@@ -1653,23 +1682,26 @@ impl MysqlStore {
         let enabled = if user.enabled { 1i64 } else { 0i64 };
         let ver = user.token_version.max(1);
         let tags_json = serde_json::to_string(&user.allowed_tags).unwrap_or_else(|_| "[]".into());
+        let safe_username = truncate_chars(&user.username, 191);
+        let safe_role = truncate_chars(&user.role, 32);
+        let safe_remark = truncate_chars(&user.remark, 255);
         let params: Vec<Value> = vec![
             user.id.clone().into(),
-            user.username.clone().into(),
+            safe_username.clone().into(),
             user.password_hash.clone().into(),
-            user.role.clone().into(),
+            safe_role.clone().into(),
             enabled.into(),
-            user.remark.clone().into(),
+            safe_remark.clone().into(),
             ver.into(),
             tags_json.clone().into(),
             user.created_at.clone().into(),
             user.updated_at.clone().into(),
             // ON DUPLICATE KEY UPDATE:
-            user.username.clone().into(),
+            safe_username.into(),
             user.password_hash.clone().into(),
-            user.role.clone().into(),
+            safe_role.into(),
             enabled.into(),
-            user.remark.clone().into(),
+            safe_remark.into(),
             ver.into(),
             tags_json.into(),
             user.updated_at.clone().into(),
@@ -1727,12 +1759,17 @@ impl MysqlStore {
             Some(s) => s.clone().into(),
             None => Value::NULL,
         };
+        let safe_name = truncate_chars(&rule.name, 255);
+        let safe_mode = truncate_chars(&rule.match_mode, 32);
+        let safe_lead_tag = truncate_chars(&rule.auto_lead_tag, 64);
+        let safe_lead_status = truncate_chars(&rule.auto_lead_status, 32);
+        let safe_assign = truncate_chars(&rule.auto_assign_to, 64);
         let params: Vec<Value> = vec![
             rule.id.clone().into(),
-            rule.name.clone().into(),
+            safe_name.clone().into(),
             enabled.into(),
             (rule.priority as i64).into(),
-            rule.match_mode.clone().into(),
+            safe_mode.clone().into(),
             kw_json.clone().into(),
             ex_json.clone().into(),
             rule.reply_text.clone().into(),
@@ -1744,16 +1781,16 @@ impl MysqlStore {
             (rule.cooldown_minutes as i64).into(),
             ai_en.into(),
             rule.ai_prompt.clone().into(),
-            rule.auto_lead_tag.clone().into(),
-            rule.auto_lead_status.clone().into(),
-            rule.auto_assign_to.clone().into(),
+            safe_lead_tag.clone().into(),
+            safe_lead_status.clone().into(),
+            safe_assign.clone().into(),
             rule.created_at.clone().into(),
             rule.updated_at.clone().into(),
             // ON DUPLICATE KEY UPDATE:
-            rule.name.clone().into(),
+            safe_name.into(),
             enabled.into(),
             (rule.priority as i64).into(),
-            rule.match_mode.clone().into(),
+            safe_mode.into(),
             kw_json.into(),
             ex_json.into(),
             rule.reply_text.clone().into(),
@@ -1765,9 +1802,9 @@ impl MysqlStore {
             (rule.cooldown_minutes as i64).into(),
             ai_en.into(),
             rule.ai_prompt.clone().into(),
-            rule.auto_lead_tag.clone().into(),
-            rule.auto_lead_status.clone().into(),
-            rule.auto_assign_to.clone().into(),
+            safe_lead_tag.into(),
+            safe_lead_status.into(),
+            safe_assign.into(),
             rule.updated_at.clone().into(),
         ];
         let mut conn = self.conn()?;
@@ -3051,10 +3088,12 @@ impl MysqlStore {
         let kw_json = serde_json::to_string(&entry.keywords).unwrap_or_else(|_| "[]".into());
         let always_inc = if entry.always_include { 1i64 } else { 0i64 };
         let enabled = if entry.enabled { 1i64 } else { 0i64 };
+        let safe_title = truncate_chars(&entry.title, 255);
+        let safe_cat = truncate_chars(&entry.category, 64);
         let params: Vec<Value> = vec![
             entry.id.clone().into(),
-            entry.title.clone().into(),
-            entry.category.clone().into(),
+            safe_title.clone().into(),
+            safe_cat.clone().into(),
             kw_json.clone().into(),
             entry.content.clone().into(),
             always_inc.into(),
@@ -3062,8 +3101,8 @@ impl MysqlStore {
             (entry.priority as i64).into(),
             entry.created_at.clone().into(),
             entry.updated_at.clone().into(),
-            entry.title.clone().into(),
-            entry.category.clone().into(),
+            safe_title.into(),
+            safe_cat.into(),
             kw_json.into(),
             entry.content.clone().into(),
             always_inc.into(),
@@ -3104,18 +3143,21 @@ impl MysqlStore {
     pub fn upsert_api_key(&self, rec: &ApiKeyRecord) -> AppResult<()> {
         let tags_json = serde_json::to_string(&rec.allowed_tags).unwrap_or_else(|_| "[]".into());
         let enabled = if rec.enabled { 1i64 } else { 0i64 };
+        let safe_name = truncate_chars(&rec.name, 255);
+        let safe_prefix = truncate_chars(&rec.key_prefix, 32);
+        let safe_role = truncate_chars(&rec.role, 32);
         let params: Vec<Value> = vec![
             rec.id.clone().into(),
-            rec.name.clone().into(),
-            rec.key_prefix.clone().into(),
+            safe_name.clone().into(),
+            safe_prefix.into(),
             rec.key_hash.clone().into(),
-            rec.role.clone().into(),
+            safe_role.clone().into(),
             tags_json.clone().into(),
             enabled.into(),
             rec.last_used_at.clone().into(),
             rec.created_at.clone().into(),
-            rec.name.clone().into(),
-            rec.role.clone().into(),
+            safe_name.into(),
+            safe_role.into(),
             tags_json.into(),
             enabled.into(),
         ];

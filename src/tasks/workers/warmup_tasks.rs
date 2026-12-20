@@ -384,9 +384,7 @@ pub(super) async fn run_warmup(
         if skip_arc.contains(&key) {
             if let Some(a) = acc_map.get(aid) {
                 if !a.username.trim().is_empty() {
-                    discovered_usernames
-                        .lock()
-                        .unwrap()
+                    lock_or_recover(&discovered_usernames)
                         .insert(a.id.clone(), a.username.trim().trim_start_matches('@').to_string());
                 }
             }

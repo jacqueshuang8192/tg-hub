@@ -593,11 +593,13 @@ pub(super) async fn run_auto_reply(
             if cancel.is_cancelled()
                 || sess.consecutive_errors >= 8
                 || sess.retired_reason.is_some()
-                || sess.lease.is_none()
             {
                 continue;
             }
-            let sess_client = sess.lease.as_ref().unwrap().client().clone();
+            let Some(lease) = sess.lease.as_ref() else {
+                continue;
+            };
+            let sess_client = lease.client().clone();
             active_sessions += 1;
             prune_last_seen_if_needed(&mut sess.last_seen);
 

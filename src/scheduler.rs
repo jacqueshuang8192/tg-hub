@@ -80,13 +80,14 @@ pub fn parse_restriction_until(raw: &str) -> Option<NaiveDateTime> {
     if trimmed.is_empty() {
         return None;
     }
-    NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M")
+    if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M")
         .or_else(|_| NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S"))
-        .or_else(|_| {
-            chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
-                .map(|d| d.and_hms_opt(0, 0, 0).unwrap())
-        })
+    {
+        return Some(dt);
+    }
+    chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
         .ok()
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
 }
 
 /// 筛选临时双向受限已到达或超过预计解限时间的账号 ID（排除已登录失效或永久受限账号）。
@@ -115,13 +116,14 @@ pub fn parse_follow_up_at(raw: &str) -> Option<NaiveDateTime> {
         return None;
     }
     let normalized = trimmed.replace('T', " ");
-    NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%d %H:%M")
+    if let Ok(dt) = NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%d %H:%M")
         .or_else(|_| NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%d %H:%M:%S"))
-        .or_else(|_| {
-            chrono::NaiveDate::parse_from_str(&normalized, "%Y-%m-%d")
-                .map(|d| d.and_hms_opt(0, 0, 0).unwrap())
-        })
+    {
+        return Some(dt);
+    }
+    chrono::NaiveDate::parse_from_str(&normalized, "%Y-%m-%d")
         .ok()
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
 }
 
 /// 生成单条回访提醒的幂等去重键（同一会话改期后会生成新键，允许重新触发提醒）。
