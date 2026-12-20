@@ -13280,3 +13280,72 @@ fn test_round70_relay_unicode_keywords_and_safe_strip_links() {
     assert!(cleaned.contains("@大家"));
     assert!(cleaned.contains("@通知"));
 }
+
+#[test]
+fn test_round71_auto_reply_crm_tag_normalization_and_group_loss_classifier() {
+    use crate::models::AutoReplyRule;
+    use crate::tasks::workers::{
+        apply_rule_crm_and_assign_actions, is_permanent_group_loss_note,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r71_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+
+    // 1. 规则自动打标去除前导 # 并截断至 40 字符，避免新插入与更新出现不同标签
+    let long_tag = format!("##{}", "高意向客户VIP".repeat(10));
+    let expected_tag: String = "高意向客户VIP".repeat(10).chars().take(40).collect();
+    let rule = AutoReplyRule {
+        id: "r71_rule".into(),
+        name: "高意向报价".into(),
+        enabled: true,
+        priority: 1,
+        match_mode: "contains".into(),
+        keywords: vec!["报价".into()],
+        exclude_keywords: vec![],
+        reply_text: "您好".into(),
+        parse_mode: "plain".into(),
+        image_path: None,
+        file_path: None,
+        no_webpage: false,
+        notify_on_hit: false,
+        cooldown_minutes: 0,
+        ai_enabled: false,
+        ai_prompt: String::new(),
+        auto_lead_tag: long_tag,
+        auto_lead_status: "replied".into(),
+        auto_assign_to: String::new(),
+        created_at: "2026-12-21 14:00:00".into(),
+        updated_at: "2026-12-21 14:00:00".into(),
+    };
+    let summary = apply_rule_crm_and_assign_actions(
+        &storage,
+        "acc_1",
+        "接待号1",
+        71001,
+        "alice_r71",
+        "Alice",
+        &rule,
+    );
+    assert!(summary.contains("CRM打标"));
+    assert!(summary.contains("阶段→已回复"));
+    let lead = storage.get_lead_by_user_id(71001).unwrap().unwrap();
+    assert_eq!(lead.tag, expected_tag);
+    assert_eq!(lead.status, "replied");
+
+    // 2. 群聊永久失权/被踢/禁言分类器
+    assert!(is_permanent_group_loss_note("RPC error: CHANNEL_PRIVATE"));
+    assert!(is_permanent_group_loss_note("USER_BANNED_IN_CHANNEL"));
+    assert!(is_permanent_group_loss_note("CHAT_WRITE_FORBIDDEN"));
+    assert!(is_permanent_group_loss_note("CHAT_SEND_PLAIN_FORBIDDEN"));
+    assert!(is_permanent_group_loss_note("USER_NOT_PARTICIPANT"));
+    assert!(!is_permanent_group_loss_note("FLOOD_WAIT_30"));
+    assert!(!is_permanent_group_loss_note("network timeout"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

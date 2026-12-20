@@ -18,7 +18,7 @@ use grammers_tl_types as tl;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{WaitKind, extract_wait_error, safe_invocation_error};
+use crate::error::{extract_wait_error, safe_invocation_error};
 use crate::models::{AutoReplyRule, BroadcastTarget, DialogNoteRecord, LeadPoolEntry, TaskRecord};
 use crate::notify::{
     emit_alert_async, emit_business_event_async, format_kb_context, generate_ai_auto_reply,
@@ -65,7 +65,14 @@ pub(crate) fn apply_rule_crm_and_assign_actions(
     rule: &AutoReplyRule,
 ) -> String {
     let mut actions: Vec<String> = Vec::new();
-    let rule_tag = rule.auto_lead_tag.trim();
+    let rule_tag: String = rule
+        .auto_lead_tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .take(40)
+        .collect();
     let rule_status = rule.auto_lead_status.trim();
     let rule_assign = rule.auto_assign_to.trim();
 
@@ -82,7 +89,7 @@ pub(crate) fn apply_rule_crm_and_assign_actions(
                 source: "inbound_dm".into(),
                 last_seen_label: "在线".into(),
                 is_premium: false,
-                tag: rule_tag.chars().take(40).collect(),
+                tag: rule_tag.clone(),
                 status: "new".into(),
                 note: String::new(),
                 follow_up_count: 0,
@@ -105,7 +112,7 @@ pub(crate) fn apply_rule_crm_and_assign_actions(
         let next_tag: Option<&str> = if rule_tag.is_empty() {
             None
         } else {
-            Some(rule_tag)
+            Some(rule_tag.as_str())
         };
         if next_tag.is_some() || next_status.is_some() {
             let _ = storage.update_lead_crm(uid, next_status, next_tag, None);
@@ -172,6 +179,20 @@ pub(crate) fn is_fatal_auto_reply_error(err: &grammers_mtsender::InvocationError
     crate::error::is_auth_invalid_error(err)
         || crate::error::is_account_frozen_error(err)
         || crate::error::is_peer_flood_error(err)
+}
+
+/// 判断群聊错误是否表示账号已被移出/封禁/禁言，需自动移出该群监听列表避免无效轮询刷错。
+pub(crate) fn is_permanent_group_loss_note(note: &str) -> bool {
+    let up = note.to_ascii_uppercase();
+    up.contains("CHANNEL_PRIVATE")
+        || up.contains("USER_BANNED_IN_CHANNEL")
+        || up.contains("CHAT_FORBIDDEN")
+        || up.contains("CHAT_WRITE_FORBIDDEN")
+        || up.contains("CHAT_RESTRICTED")
+        || up.contains("USER_NOT_PARTICIPANT")
+        || up.contains("CHAT_SEND_PLAIN_FORBIDDEN")
+        || up.contains("CHAT_SEND_MEDIA_FORBIDDEN")
+        || up.contains("CHAT_GUEST_SEND_FORBIDDEN")
 }
 
 /// 群聊自动答疑安全匹配器：为防群内刷屏骚扰，群聊场景下自动跳过 `match_mode == "any"`（兜底欢迎语）规则，
@@ -324,7 +345,11 @@ async fn open_auto_reply_session(
     acc: &crate::models::AccountRecord,
     settings: &crate::models::AppSettings,
     all_group_targets: &[BroadcastTarget],
+    cancel: &CancellationToken,
 ) -> Result<AutoReplySession, String> {
+    if cancel.is_cancelled() {
+        return Err("任务已取消".into());
+    }
     let lease = mgr
         .acquire_account_session(acc, settings)
         .await
@@ -343,6 +368,9 @@ async fn open_auto_reply_session(
     let mut iter = lease.client().iter_dialogs();
     let mut scanned = 0usize;
     while scanned < 150 {
+        if cancel.is_cancelled() {
+            return Err("任务已取消".into());
+        }
         match tokio::time::timeout(Duration::from_secs(15), iter.next()).await {
             Ok(Ok(Some(d))) => {
                 scanned += 1;
@@ -368,12 +396,24 @@ async fn open_auto_reply_session(
                     _ => {}
                 }
             }
-            _ => break,
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => {
+                if is_fatal_auto_reply_error(&e) {
+                    let note = safe_invocation_error(&e);
+                    lease.invalidate().await;
+                    return Err(note);
+                }
+                break;
+            }
+            Err(_) => break,
         }
     }
 
     let mut group_peers = Vec::new();
     for gt in wanted_groups {
+        if cancel.is_cancelled() {
+            return Err("任务已取消".into());
+        }
         let resolved = dialog_peers
             .get(&gt.group_id)
             .copied()
@@ -383,12 +423,27 @@ async fn open_auto_reply_session(
         };
         if !last_seen_groups.contains_key(&gt.group_id) {
             let mut m_iter = lease.client().iter_messages(pref).limit(1);
-            if let Ok(Ok(Some(m))) =
-                tokio::time::timeout(Duration::from_secs(10), m_iter.next()).await
-            {
-                last_seen_groups.insert(gt.group_id, m.id());
-            } else {
-                last_seen_groups.insert(gt.group_id, 0);
+            match tokio::time::timeout(Duration::from_secs(10), m_iter.next()).await {
+                Ok(Ok(Some(m))) => {
+                    last_seen_groups.insert(gt.group_id, m.id());
+                }
+                Ok(Ok(None)) => {
+                    last_seen_groups.insert(gt.group_id, 0);
+                }
+                Ok(Err(e)) => {
+                    let note = safe_invocation_error(&e);
+                    if is_fatal_auto_reply_error(&e) {
+                        lease.invalidate().await;
+                        return Err(note);
+                    }
+                    if is_permanent_group_loss_note(&note) {
+                        continue;
+                    }
+                    // 临时网络/RPC 异常不写入 0 水位，留待轮询阶段惰性初始化，杜绝误回历史群消息
+                }
+                Err(_) => {
+                    // 超时不写入 0 水位，留待下轮安全探测
+                }
             }
         }
         group_peers.push((gt, pref));
@@ -438,13 +493,20 @@ pub(super) async fn run_auto_reply(
         let Some(acc) = mgr.storage.get_account(aid).ok().flatten() else {
             continue;
         };
-        match open_auto_reply_session(mgr, &acc, &settings, &cfg.group_targets).await {
+        match open_auto_reply_session(mgr, &acc, &settings, &cfg.group_targets, cancel).await {
             Ok(s) => sessions.push(s),
             Err(err_str) => {
-                mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
-                connect_errors.push(format!("{}: 连接/鉴权失败 ({err_str})", acc.phone));
+                if !cancel.is_cancelled() {
+                    mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
+                    connect_errors.push(format!("{}: 连接/鉴权失败 ({err_str})", acc.phone));
+                }
             }
         }
+    }
+
+    if cancel.is_cancelled() {
+        mgr.finish_worker(task, "已停止", "自动回复任务在启动初始化阶段被手动停止");
+        return;
     }
 
     if sessions.is_empty() {
@@ -568,22 +630,31 @@ pub(super) async fn run_auto_reply(
                         };
 
                         // 修复「客户先发文字紧接着补发图片/表情导致漏回」：
-                        // 若最新消息是空文本媒体，或较上次高水位跨越了多条消息，则补拉最近 6 条来信并拼接未处理文本
+                        // 1. 已有会话跨越了多条消息或最新一条为空文本媒体：补拉最近 6 条未处理来信拼接；
+                        // 2. 全新客户首次私信先发文字紧接着补发图片/贴纸（prev == 0 且最新消息为无文本来信）：
+                        //    仅回溯最近 5 分钟内连续来信，避免误回古代历史。
                         let direct_text = if !msg.outgoing() {
                             msg.text().trim().to_string()
                         } else {
                             String::new()
                         };
-                        let need_backfill = prev > 0
-                            && (msg_id > prev + 1 || (!msg.outgoing() && direct_text.is_empty()));
+                        let need_backfill = (prev > 0
+                            && (msg_id > prev + 1 || (!msg.outgoing() && direct_text.is_empty())))
+                            || (prev == 0 && !msg.outgoing() && direct_text.is_empty());
                         let (eff_msg_id, eff_text) = if need_backfill {
+                            let recent_cutoff = Utc::now().timestamp() - 300;
                             let mut parts: Vec<(i32, String)> = Vec::new();
                             let mut miter = sess_client.iter_messages(pref).limit(6);
                             while let Ok(Ok(Some(m))) =
                                 tokio::time::timeout(Duration::from_secs(10), miter.next()).await
                             {
-                                if m.id() <= prev {
+                                if prev > 0 && m.id() <= prev {
                                     break;
+                                }
+                                if prev == 0 {
+                                    if m.outgoing() || m.date().as_second() < recent_cutoff {
+                                        break;
+                                    }
                                 }
                                 if !m.outgoing() {
                                     let t = m.text().trim().to_string();
@@ -689,10 +760,11 @@ pub(super) async fn run_auto_reply(
                 // 收到主动私信：若启用自动入线索池则幂等写入（status="new" 不覆盖已有进度），随后单调推进为 replied
                 if cfg.auto_save_lead {
                     let now_ts_str = now_str();
-                    let tag = if cfg.lead_tag.trim().is_empty() {
+                    let cleaned_tag = cfg.lead_tag.trim().trim_start_matches('#').trim();
+                    let tag = if cleaned_tag.is_empty() {
                         "主动咨询".to_string()
                     } else {
-                        cfg.lead_tag.trim().chars().take(40).collect()
+                        cleaned_tag.chars().take(40).collect()
                     };
                     let _ = mgr.storage.upsert_leads(&[LeadPoolEntry {
                         user_id: uid,
@@ -813,15 +885,21 @@ pub(super) async fn run_auto_reply(
                 let static_fallback = render_message_template(&rule.reply_text, &tpl_ctx);
                 let mut ai_reply_tag = String::new();
                 let rendered = if rule.ai_enabled {
-                    // 拉取最近 6 条私聊记录作为多轮对话上下文
+                    // 拉取最近 6 条历史私聊记录作为多轮对话上下文（剔除触发本轮回复的当前来信避免重复拼接）
                     let mut ctx_turns: Vec<(bool, String)> = Vec::new();
-                    let mut h_iter = sess_client.iter_messages(peer_ref).limit(6);
+                    let mut h_iter = sess_client.iter_messages(peer_ref).limit(7);
                     while let Ok(Ok(Some(m))) =
                         tokio::time::timeout(Duration::from_secs(8), h_iter.next()).await
                     {
+                        if m.id() >= msg_id {
+                            continue;
+                        }
                         let txt = m.text().trim().to_string();
                         if !txt.is_empty() {
                             ctx_turns.push((m.outgoing(), txt));
+                            if ctx_turns.len() >= 6 {
+                                break;
+                            }
                         }
                     }
                     ctx_turns.reverse();
@@ -1066,12 +1144,8 @@ pub(super) async fn run_auto_reply(
                             let msg = safe_invocation_error(&e);
                             if is_fatal_auto_reply_error(&e) {
                                 hit_fatal_reason = Some(msg.clone());
-                            } else if let Some(WaitKind::FloodWait(s)) = extract_wait_error(&e) {
-                                mgr.limiter.defer(
-                                    &sess.account_id,
-                                    &target_key,
-                                    WaitKind::FloodWait(s),
-                                );
+                            } else if let Some(wk) = extract_wait_error(&e) {
+                                mgr.limiter.defer(&sess.account_id, &target_key, wk);
                             }
                             Err(msg)
                         }
@@ -1257,53 +1331,171 @@ pub(super) async fn run_auto_reply(
                     if cancel.is_cancelled() || sess.retired_reason.is_some() {
                         break;
                     }
-                    let prev_gid_mid = sess
-                        .last_seen_groups
-                        .get(&gt.group_id)
-                        .copied()
-                        .unwrap_or(0);
+                    let prev_gid_mid = match sess.last_seen_groups.get(&gt.group_id).copied() {
+                        Some(w) => w,
+                        None => {
+                            let mut init_iter = sess_client.iter_messages(g_peer).limit(1);
+                            match tokio::time::timeout(Duration::from_secs(10), init_iter.next())
+                                .await
+                            {
+                                Ok(Ok(Some(m))) => {
+                                    sess.last_seen_groups.insert(gt.group_id, m.id());
+                                    continue;
+                                }
+                                Ok(Ok(None)) => {
+                                    sess.last_seen_groups.insert(gt.group_id, 0);
+                                    continue;
+                                }
+                                Ok(Err(e)) => {
+                                    let err_note = safe_invocation_error(&e);
+                                    if is_fatal_auto_reply_error(&e) {
+                                        mgr.record_account_runtime_issue_from_note(
+                                            &sess.account_id,
+                                            &err_note,
+                                        );
+                                        if let Some(l) = sess.lease.take() {
+                                            l.invalidate().await;
+                                        }
+                                        sess.retired_reason = Some(err_note.clone());
+                                        active_sessions = active_sessions.saturating_sub(1);
+                                        standby_replacements_needed.push((
+                                            sess.label.clone(),
+                                            sess.group_peers
+                                                .iter()
+                                                .map(|(g, _)| g.clone())
+                                                .collect(),
+                                        ));
+                                        mgr.append_log(
+                                            &sess.phone,
+                                            "群聊自动答疑",
+                                            "失败",
+                                            &err_note,
+                                        );
+                                        emit_alert_async(
+                                            Arc::clone(&mgr.storage),
+                                            "account_error",
+                                            format!("自动回复账号异常隔离 ({})", sess.label),
+                                            format!("初始化群聊水位时检测到账号受限或掉线：{err_note}"),
+                                        );
+                                        break 'group_loop;
+                                    }
+                                    if is_permanent_group_loss_note(&err_note) {
+                                        sess.group_peers.retain(|(g, _)| g.group_id != gt.group_id);
+                                        mgr.append_log(
+                                            &sess.phone,
+                                            "群聊自动答疑",
+                                            "跳过",
+                                            &format!(
+                                                "群「{}」已失效或被移出（{err_note}），已停止监听该群",
+                                                gt.group_title
+                                            ),
+                                        );
+                                    }
+                                    continue;
+                                }
+                                Err(_) => continue,
+                            }
+                        }
+                    };
                     let mut new_group_msgs: Vec<(i32, i64, String, String, String)> = Vec::new();
                     let mut max_mid = prev_gid_mid;
                     let mut g_iter = sess_client.iter_messages(g_peer).limit(10);
-                    while let Ok(Ok(Some(m))) =
-                        tokio::time::timeout(Duration::from_secs(12), g_iter.next()).await
-                    {
-                        let mid = m.id();
-                        if mid > max_mid {
-                            max_mid = mid;
-                        }
-                        if mid <= prev_gid_mid {
-                            break;
-                        }
-                        if m.outgoing() {
-                            continue;
-                        }
-                        let txt = m.text().trim().to_string();
-                        if txt.is_empty() {
-                            continue;
-                        }
-                        let (s_uid, s_name, s_uname, is_bot) = match m.sender() {
-                            Some(Peer::User(u)) => {
-                                let uid = u.id().bare_id().unwrap_or(0);
-                                let f = u.full_name();
-                                let nm = if f.trim().is_empty() {
-                                    format!("群成员 {uid}")
-                                } else {
-                                    f
+                    let mut group_poll_fatal: Option<String> = None;
+                    let mut group_perm_lost: Option<String> = None;
+                    loop {
+                        match tokio::time::timeout(Duration::from_secs(12), g_iter.next()).await {
+                            Ok(Ok(Some(m))) => {
+                                let mid = m.id();
+                                if mid > max_mid {
+                                    max_mid = mid;
+                                }
+                                if mid <= prev_gid_mid {
+                                    break;
+                                }
+                                if m.outgoing() {
+                                    continue;
+                                }
+                                let txt = m.text().trim().to_string();
+                                if txt.is_empty() {
+                                    continue;
+                                }
+                                let (s_uid, s_name, s_uname, is_bot) = match m.sender() {
+                                    Some(Peer::User(u)) => {
+                                        let uid = u.id().bare_id().unwrap_or(0);
+                                        let f = u.full_name();
+                                        let nm = if f.trim().is_empty() {
+                                            format!("群成员 {uid}")
+                                        } else {
+                                            f
+                                        };
+                                        (
+                                            uid,
+                                            nm,
+                                            u.username().unwrap_or_default().to_string(),
+                                            u.is_bot(),
+                                        )
+                                    }
+                                    _ => (0, "群成员".to_string(), String::new(), false),
                                 };
-                                (
-                                    uid,
-                                    nm,
-                                    u.username().unwrap_or_default().to_string(),
-                                    u.is_bot(),
-                                )
+                                if cfg.skip_bots && is_bot {
+                                    continue;
+                                }
+                                new_group_msgs.push((mid, s_uid, s_name, s_uname, txt));
                             }
-                            _ => (0, "群成员".to_string(), String::new(), false),
-                        };
-                        if cfg.skip_bots && is_bot {
-                            continue;
+                            Ok(Ok(None)) => break,
+                            Ok(Err(e)) => {
+                                let err_note = safe_invocation_error(&e);
+                                if is_fatal_auto_reply_error(&e) {
+                                    group_poll_fatal = Some(err_note);
+                                } else if is_permanent_group_loss_note(&err_note) {
+                                    group_perm_lost = Some(err_note);
+                                }
+                                break;
+                            }
+                            Err(_) => break,
                         }
-                        new_group_msgs.push((mid, s_uid, s_name, s_uname, txt));
+                    }
+                    if let Some(fatal) = group_poll_fatal {
+                        mgr.record_account_runtime_issue_from_note(&sess.account_id, &fatal);
+                        if let Some(l) = sess.lease.take() {
+                            l.invalidate().await;
+                        }
+                        sess.retired_reason = Some(fatal.clone());
+                        active_sessions = active_sessions.saturating_sub(1);
+                        standby_replacements_needed.push((
+                            sess.label.clone(),
+                            sess.group_peers.iter().map(|(g, _)| g.clone()).collect(),
+                        ));
+                        mgr.append_log(&sess.phone, "群聊自动答疑", "失败", &fatal);
+                        emit_alert_async(
+                            Arc::clone(&mgr.storage),
+                            "account_error",
+                            format!("自动回复账号异常隔离 ({})", sess.label),
+                            format!("轮询群聊时检测到账号受限或掉线：{fatal}\n已自动隔离该号，其余账号继续工作。"),
+                        );
+                        task.summary = format!(
+                            "监听 {} 号 · 已回复 {} · 冷却跳过 {} · 失败 {}（当前 {} 条启用规则）",
+                            active_sessions,
+                            task.succeeded,
+                            task.skipped,
+                            task.failed,
+                            rules.len()
+                        );
+                        mgr.save_task_snapshot(task);
+                        break 'group_loop;
+                    }
+                    if let Some(lost_note) = group_perm_lost {
+                        sess.group_peers.retain(|(g, _)| g.group_id != gt.group_id);
+                        mgr.append_log(
+                            &sess.phone,
+                            "群聊自动答疑",
+                            "跳过",
+                            &format!(
+                                "群「{}」已无法访问（{lost_note}），已移出本号群聊答疑监听列表",
+                                gt.group_title
+                            ),
+                        );
+                        continue;
                     }
                     sess.last_seen_groups.insert(gt.group_id, max_mid);
 
@@ -1375,13 +1567,19 @@ pub(super) async fn run_auto_reply(
                         let mut ai_reply_tag = String::new();
                         let rendered = if rule.ai_enabled {
                             let mut ctx_turns: Vec<(bool, String)> = Vec::new();
-                            let mut h_iter = sess_client.iter_messages(g_peer).limit(6);
+                            let mut h_iter = sess_client.iter_messages(g_peer).limit(7);
                             while let Ok(Ok(Some(m))) =
                                 tokio::time::timeout(Duration::from_secs(8), h_iter.next()).await
                             {
+                                if m.id() >= g_mid {
+                                    continue;
+                                }
                                 let t = m.text().trim().to_string();
                                 if !t.is_empty() {
                                     ctx_turns.push((m.outgoing(), t));
+                                    if ctx_turns.len() >= 6 {
+                                        break;
+                                    }
                                 }
                             }
                             ctx_turns.reverse();
@@ -1792,7 +1990,29 @@ pub(super) async fn run_auto_reply(
                                         format!("自动回复账号异常隔离 ({})", sess.label),
                                         format!("群聊答疑时检测到账号受限或掉线：{fatal}"),
                                     );
+                                    task.summary = format!(
+                                        "监听 {} 号 · 已回复 {} · 冷却跳过 {} · 失败 {}（当前 {} 条启用规则）",
+                                        active_sessions,
+                                        task.succeeded,
+                                        task.skipped,
+                                        task.failed,
+                                        rules.len()
+                                    );
+                                    mgr.save_task_snapshot(task);
                                     break 'group_loop;
+                                }
+                                if is_permanent_group_loss_note(&err_msg) {
+                                    sess.group_peers.retain(|(g, _)| g.group_id != gt.group_id);
+                                    mgr.append_log(
+                                        &sess.phone,
+                                        "群聊自动答疑",
+                                        "跳过",
+                                        &format!(
+                                            "群「{}」禁言或无发言权限（{err_msg}），已移出本号群聊答疑监听列表",
+                                            gt.group_title
+                                        ),
+                                    );
+                                    break;
                                 }
                             }
                         }
@@ -1843,7 +2063,15 @@ pub(super) async fn run_auto_reply(
                             rebound_groups.push(gt.clone());
                         }
                     }
-                    match open_auto_reply_session(mgr, &standby_acc, &cur_settings, &rebound_groups).await {
+                    match open_auto_reply_session(
+                        mgr,
+                        &standby_acc,
+                        &cur_settings,
+                        &rebound_groups,
+                        cancel,
+                    )
+                    .await
+                    {
                         Ok(new_sess) => {
                             let new_label = new_sess.label.clone();
                             let new_phone = new_sess.phone.clone();
@@ -1901,6 +2129,9 @@ pub(super) async fn run_auto_reply(
             }
         }
 
+        if cancel.is_cancelled() {
+            break;
+        }
         if active_sessions == 0 {
             mgr.finish_worker(task, "连接异常停止", "全部自动回复监听账号均已断线");
             return;
