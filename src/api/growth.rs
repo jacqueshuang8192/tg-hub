@@ -18,6 +18,7 @@ use crate::models::{BroadcastTarget, RelayPreset, TaskKind, TaskRecord};
 use crate::tasks::workers::{
     ChannelRelayTaskConfig, CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig,
     SpamAppealTaskConfig, TextReplacementRule, apply_relay_text_pipeline,
+    should_skip_relay_content,
 };
 use crate::telegram::parser::parse_message_link;
 
@@ -61,6 +62,12 @@ pub struct SaveRelayPresetReq {
     pub active_end: Option<String>,
     #[serde(default)]
     pub standby_tag: String,
+    #[serde(default)]
+    pub backfill_count: usize,
+    #[serde(default)]
+    pub skip_forwarded: bool,
+    #[serde(default)]
+    pub skip_media_only: bool,
 }
 
 fn relay_preset_allowed_for_principal(
@@ -214,6 +221,9 @@ pub async fn save_relay_preset(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
         standby_tag,
+        backfill_count: req.backfill_count.min(30),
+        skip_forwarded: req.skip_forwarded,
+        skip_media_only: req.skip_media_only,
         created_at,
         updated_at: now,
     };
@@ -299,6 +309,12 @@ pub struct CreateRelayReq {
     pub active_end: Option<String>,
     #[serde(default)]
     pub standby_tag: String,
+    #[serde(default)]
+    pub backfill_count: usize,
+    #[serde(default)]
+    pub skip_forwarded: bool,
+    #[serde(default)]
+    pub skip_media_only: bool,
 }
 
 fn default_poll_15() -> u64 {
@@ -394,6 +410,9 @@ pub async fn create_relay_task(
         active_start,
         active_end,
         standby_tag,
+        backfill_count: req.backfill_count.min(30),
+        skip_forwarded: req.skip_forwarded,
+        skip_media_only: req.skip_media_only,
     };
     let name = req
         .name
@@ -437,6 +456,14 @@ pub struct PreviewRelayReq {
     pub ai_rewrite: bool,
     #[serde(default)]
     pub ai_prompt: String,
+    #[serde(default)]
+    pub skip_forwarded: bool,
+    #[serde(default)]
+    pub skip_media_only: bool,
+    #[serde(default)]
+    pub sample_is_forwarded: bool,
+    #[serde(default)]
+    pub sample_has_media: bool,
 }
 
 /// 在线测试频道搬运的过滤规则、文本替换、外链剥离、品牌尾巴与可选 AI 洗稿效果（不触发真实发送）。
@@ -445,8 +472,24 @@ pub async fn preview_relay_pipeline(
     Json(req): Json<PreviewRelayReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     let sample = req.sample_text.trim();
-    if sample.is_empty() {
-        return Err(AppError::bad_request("请先粘贴一条源频道示例文案再测试"));
+    if sample.is_empty() && !req.sample_has_media {
+        return Err(AppError::bad_request("请先粘贴一条源频道示例文案（或勾选「含媒体附件」）再测试"));
+    }
+    if let Some(skip_reason) = should_skip_relay_content(
+        sample,
+        req.sample_has_media,
+        req.sample_is_forwarded,
+        req.skip_forwarded,
+        req.skip_media_only,
+    ) {
+        return Ok(Json(serde_json::json!({
+            "passed": false,
+            "modified": false,
+            "output_text": "",
+            "ai_used": false,
+            "ai_error": serde_json::Value::Null,
+            "reason": skip_reason,
+        })));
     }
     let src_title = if req.source_title.trim().is_empty() {
         "示例源频道"

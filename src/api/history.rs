@@ -854,6 +854,106 @@ pub async fn send_media_message(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct ForwardMessageReq {
+    pub from_dialog_id: i64,
+    pub from_access_hash: Option<String>,
+    pub msg_id: i32,
+    pub to_dialog_id: i64,
+    pub to_access_hash: Option<String>,
+    #[serde(default)]
+    pub drop_author: bool,
+    #[serde(default)]
+    pub silent: bool,
+    #[serde(default)]
+    pub to_title: String,
+}
+
+/// 将当前账号某会话中的单条消息直接转发至同一账号下的另一对话（群组 / 私聊 / 收藏夹）。
+pub async fn forward_message(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(account_id): Path<String>,
+    Json(req): Json<ForwardMessageReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.from_dialog_id == 0 || req.to_dialog_id == 0 || req.msg_id <= 0 {
+        return Err(AppError::bad_request("缺少有效的来源会话、消息 ID 或目标会话"));
+    }
+    let acc = state
+        .storage
+        .get_account(&account_id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    let settings = state.storage.get_settings()?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            let msg = e.to_string();
+            state.tasks.record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
+
+    let from_ah = parse_access_hash_str(&req.from_access_hash);
+    let to_ah = parse_access_hash_str(&req.to_access_hash);
+    let source_peer = state
+        .history_pool
+        .resolve_peer_ref(&acc.id, req.from_dialog_id, from_ah)
+        .await?;
+    let target_peer = state
+        .history_pool
+        .resolve_peer_ref(&acc.id, req.to_dialog_id, to_ah)
+        .await?;
+
+    let fwd_res = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        crate::telegram::broadcast_ops::forward_messages_batch_with_options(
+            &managed.client,
+            target_peer,
+            source_peer,
+            &[req.msg_id],
+            req.drop_author,
+            None,
+            req.silent,
+        ),
+    )
+    .await
+    .map_err(|_| AppError::bad_request("转发消息超时（20s）"))?;
+
+    let sent_msg_id = match fwd_res {
+        Ok(id) => id,
+        Err(e) => {
+            let msg = crate::error::safe_invocation_error(&e);
+            state.tasks.record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(AppError::bad_request(msg));
+        }
+    };
+
+    let to_desc = if req.to_title.trim().is_empty() {
+        format!("对话 {}", req.to_dialog_id)
+    } else {
+        req.to_title.trim().to_string()
+    };
+    state.tasks.append_audit_log(
+        &acc.phone,
+        &format!("在线转发消息 · {to_desc}"),
+        "成功",
+        &format!(
+            "来源对话 {} #{} → {}{}",
+            req.from_dialog_id,
+            req.msg_id,
+            to_desc,
+            if req.drop_author { "（无痕）" } else { "" }
+        ),
+        &principal.username,
+    );
+
+    Ok(Json(json!({
+        "ok": true,
+        "sent_msg_id": sent_msg_id,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ExportMessagesQuery {
     pub dialog_id: i64,
     pub access_hash: Option<String>,
@@ -1363,6 +1463,149 @@ pub async fn auto_assign_inbox_dialogs(
         "skipped": skipped,
         "updated_notes": updated_notes,
         "breakdown": breakdown,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HandoverInboxReq {
+    /// 交出名下会话的源坐席用户名（`support` 角色仅允许交接本人名下会话）
+    pub from_assignee: String,
+    /// 操作模式：`"transfer"`（转交给目标坐席或释放回未认领池）| `"resolve"`（一键标为已解决）
+    #[serde(default = "default_handover_mode")]
+    pub mode: String,
+    /// 接收会话的目标坐席用户名（仅 `mode == "transfer"` 时生效；留空表示释放回未认领池）
+    #[serde(default)]
+    pub to_assignee: String,
+    /// 是否包含已解决会话（默认 false，仅处理进行中/待跟进会话）
+    #[serde(default)]
+    pub include_resolved: bool,
+    /// 可选限定仅交接指定账号池下的会话（留空覆盖当前角色有权的全部账号）
+    #[serde(default)]
+    pub account_ids: Vec<String>,
+}
+
+fn default_handover_mode() -> String {
+    "transfer".to_string()
+}
+
+/// 客服团队一键换班交接接口：
+/// - 支持将坐席 A 名下所有进行中会话一键转交给坐席 B（或释放回未认领池），或批量标记为已解决；
+/// - 严格执行 RBAC：`support` 角色仅可交接本人名下会话，且账号标签隔离角色仅可交接有权账号下的会话。
+pub async fn handover_inbox_dialogs(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<HandoverInboxReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let from_agent = req.from_assignee.trim();
+    if from_agent.is_empty() {
+        return Err(AppError::bad_request("请选择要交出会话的源坐席"));
+    }
+    if principal.role == "support" && !from_agent.eq_ignore_ascii_case(&principal.username) {
+        return Err(AppError::forbidden("客服角色仅允许交接本人名下的跟进会话"));
+    }
+    let mode = match req.mode.trim() {
+        "resolve" => "resolve",
+        _ => "transfer",
+    };
+    let to_agent = req.to_assignee.trim().to_string();
+    if mode == "transfer" && !to_agent.is_empty() {
+        if to_agent.eq_ignore_ascii_case(from_agent) {
+            return Err(AppError::bad_request("接收坐席不能与源坐席相同"));
+        }
+        let valid_target = to_agent.eq_ignore_ascii_case(&state.config.admin_username)
+            || state
+                .storage
+                .list_panel_users()?
+                .into_iter()
+                .any(|u| u.enabled && u.username.eq_ignore_ascii_case(&to_agent));
+        if !valid_target {
+            return Err(AppError::bad_request(format!(
+                "目标坐席「{to_agent}」不存在或已禁用"
+            )));
+        }
+    }
+
+    let filter_accounts: std::collections::HashSet<String> = req
+        .account_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let allowed_accounts: Option<std::collections::HashSet<String>> = if principal.is_account_scoped()
+    {
+        Some(
+            state
+                .storage
+                .list_accounts()?
+                .into_iter()
+                .filter(|a| principal.allows_account(a))
+                .map(|a| a.id)
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    let now = crate::storage::now_str();
+    let notes = state.storage.list_dialog_notes(None)?;
+    let mut updated_notes: Vec<crate::models::DialogNoteRecord> = Vec::new();
+
+    for mut dn in notes {
+        if !dn.assignee.trim().eq_ignore_ascii_case(from_agent) {
+            continue;
+        }
+        if !req.include_resolved && dn.status == "resolved" {
+            continue;
+        }
+        if !filter_accounts.is_empty() && !filter_accounts.contains(&dn.account_id) {
+            continue;
+        }
+        if let Some(ref allowed) = allowed_accounts {
+            if !allowed.contains(&dn.account_id) {
+                continue;
+            }
+        }
+        if mode == "resolve" {
+            dn.status = "resolved".to_string();
+        } else {
+            dn.assignee = to_agent.clone();
+            if to_agent.is_empty() {
+                if dn.status == "following" {
+                    dn.status = "open".to_string();
+                }
+            } else if dn.status == "open" {
+                dn.status = "following".to_string();
+            }
+        }
+        dn.updated_at = now.clone();
+        state.storage.upsert_dialog_note(&dn)?;
+        updated_notes.push(dn);
+    }
+
+    let count = updated_notes.len();
+    if count > 0 {
+        let action_desc = if mode == "resolve" {
+            format!("@{from_agent} 名下 {count} 条会话已批量标为已解决")
+        } else if to_agent.is_empty() {
+            format!("@{from_agent} 名下 {count} 条会话已释放回未认领池")
+        } else {
+            format!("@{from_agent} → @{to_agent} 共交接 {count} 条会话")
+        };
+        state.tasks.append_audit_log(
+            "-",
+            "客服一键换班交接",
+            "成功",
+            &action_desc,
+            &principal.username,
+        );
+    }
+
+    Ok(Json(json!({
+        "count": count,
+        "mode": mode,
+        "from_assignee": from_agent,
+        "to_assignee": to_agent,
+        "updated_notes": updated_notes,
     })))
 }
 

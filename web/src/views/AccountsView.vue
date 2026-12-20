@@ -41,7 +41,9 @@ import {
   type ProxyTestResult,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
+import AccountImportModal from '../components/accounts/AccountImportModal.vue'
 import AccountSecurityModal from '../components/accounts/AccountSecurityModal.vue'
+import AccountTagsModal from '../components/accounts/AccountTagsModal.vue'
 import BatchProxyModal from '../components/accounts/BatchProxyModal.vue'
 import BatchSecurityModal from '../components/accounts/BatchSecurityModal.vue'
 import PhoneLoginModal from '../components/accounts/PhoneLoginModal.vue'
@@ -134,25 +136,6 @@ function exportFilteredCsv() {
 
 // Import modal (files/ZIP/tdata + StringSession tab)
 const showImport = ref(false)
-const importTab = ref<'files' | 'string'>('files')
-const importFiles = ref<File[]>([])
-const importDragging = ref(false)
-const importRemark = ref('')
-const importTagsText = ref('')
-const importPasscode = ref('')
-const importStringText = ref('')
-const importErrors = ref<string[]>([])
-const importConn = ref<AccountConnection>({
-  mode: 'global',
-  proxy_type: 'socks5',
-  addr: '',
-  port: 1080,
-  username: '',
-  password: '',
-  password_required: false,
-})
-const importAutoAssignProxy = ref(false)
-const importing = ref(false)
 
 // Batch Proxy Speed Test modal
 const showBatchTest = ref(false)
@@ -259,10 +242,6 @@ const batchRemarkBusy = ref(false)
 // 分组标签编辑弹窗（支持单号编辑与批量追加/覆盖/移除/流转）
 const showTagModal = ref(false)
 const tagTargetAccount = ref<AccountRecord | null>(null)
-const tagBatchMode = ref<'add' | 'set' | 'remove' | 'replace'>('add')
-const tagDraftText = ref('')
-const tagRemoveDraftText = ref('')
-const tagBusy = ref(false)
 
 const allTagsWithCounts = computed(() => {
   const counts = new Map<string, number>()
@@ -276,75 +255,15 @@ const allTagsWithCounts = computed(() => {
     .map(([tag, count]) => ({ tag, count }))
 })
 
-function parseTagInput(raw: string): string[] {
-  return raw
-    .split(/[\n,，;；]+/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-}
-
-function appendTagChipToDraft(tag: string, target: 'main' | 'remove' = 'main') {
-  const refTarget = target === 'remove' ? tagRemoveDraftText : tagDraftText
-  const cur = parseTagInput(refTarget.value)
-  if (!cur.some((t) => t.toLowerCase() === tag.toLowerCase())) {
-    cur.push(tag)
-  }
-  refTarget.value = cur.join(', ')
-}
-
 function openSingleTags(a: AccountRecord) {
   tagTargetAccount.value = a
-  tagBatchMode.value = 'set'
-  tagDraftText.value = (a.tags || []).join(', ')
-  tagRemoveDraftText.value = ''
   showTagModal.value = true
 }
 
 function openBatchTags() {
   if (selectedIds.value.size === 0) return toast('请先勾选需要设置标签的账号', 'error')
   tagTargetAccount.value = null
-  tagBatchMode.value = 'add'
-  tagDraftText.value = ''
-  tagRemoveDraftText.value = ''
   showTagModal.value = true
-}
-
-async function submitTagsModal() {
-  const tags = parseTagInput(tagDraftText.value)
-  const removeTags = parseTagInput(tagRemoveDraftText.value)
-  if (!tagTargetAccount.value && tagBatchMode.value === 'replace') {
-    if (tags.length === 0 && removeTags.length === 0) {
-      return toast('标签流转请至少填写要移除的旧标签或要追加的新标签', 'error')
-    }
-  } else if (!tagTargetAccount.value && tagBatchMode.value !== 'set' && tags.length === 0) {
-    return toast('请输入至少一个标签名称', 'error')
-  }
-  tagBusy.value = true
-  try {
-    if (tagTargetAccount.value) {
-      await api.updateAccountTags(tagTargetAccount.value.id, tags)
-      toast(`已更新 ${tagTargetAccount.value.phone} 的分组标签`, 'success')
-    } else {
-      const ids = Array.from(selectedIds.value)
-      const res = await api.batchUpdateTags(
-        ids,
-        tagBatchMode.value,
-        tags,
-        tagBatchMode.value === 'replace' ? removeTags : [],
-      )
-      toast(
-        tagBatchMode.value === 'replace'
-          ? `已完成 ${res.updated} 个账号的标签流转`
-          : `已批量更新 ${res.updated} 个账号的分组标签`,
-        'success',
-      )
-    }
-    showTagModal.value = false
-  } catch (e: any) {
-    toast(e.message || '保存标签失败', 'error')
-  } finally {
-    tagBusy.value = false
-  }
 }
 
 // 批量代理弹窗与持久化代理资产池开关
@@ -547,94 +466,7 @@ function downloadExportedStrings() {
 }
 
 function openImportModal() {
-  importErrors.value = []
-  importFiles.value = []
-  importStringText.value = ''
-  importTagsText.value = ''
-  importPasscode.value = ''
-  importTab.value = 'files'
   showImport.value = true
-}
-
-function onPickFiles(e: Event) {
-  const input = e.target as HTMLInputElement
-  if (input.files) {
-    importFiles.value = Array.from(input.files)
-    importErrors.value = []
-  }
-}
-
-function onDropFiles(e: DragEvent) {
-  importDragging.value = false
-  if (e.dataTransfer?.files?.length) {
-    importFiles.value = Array.from(e.dataTransfer.files)
-    importErrors.value = []
-  }
-}
-
-async function doImport() {
-  importing.value = true
-  importErrors.value = []
-  try {
-    let res: {
-      added: number
-      skipped: number
-      errors: string[]
-      accounts: AccountRecord[]
-      auto_assigned_proxies?: number
-    }
-    if (importTab.value === 'string') {
-      if (!importStringText.value.trim()) {
-        toast('请粘贴至少一条 Telethon StringSession', 'error')
-        return
-      }
-      const parsedTags = importTagsText.value
-        .split(/[,，\n;]+/)
-        .map((s) => s.trim().replace(/^#/, ''))
-        .filter(Boolean)
-      res = await api.importStringSessions({
-        sessions_text: importStringText.value,
-        remark: importRemark.value.trim(),
-        tags: parsedTags,
-        connection: importConn.value,
-        auto_assign_proxy: importAutoAssignProxy.value,
-      })
-    } else {
-      if (importFiles.value.length === 0) {
-        toast('请先选择或拖入 .session / .json / .zip / tdata 文件', 'error')
-        return
-      }
-      const fd = new FormData()
-      fd.append('remark', importRemark.value.trim())
-      if (importTagsText.value.trim()) fd.append('tags', importTagsText.value.trim())
-      if (importPasscode.value) fd.append('passcode', importPasscode.value)
-      fd.append('connection', JSON.stringify(importConn.value))
-      if (importAutoAssignProxy.value) fd.append('auto_assign_proxy', '1')
-      for (const f of importFiles.value) {
-        fd.append('files', f, f.name)
-      }
-      res = await api.importAccounts(fd)
-    }
-    const proxyHint =
-      res.auto_assigned_proxies && res.auto_assigned_proxies > 0
-        ? `，已从代理池自动绑定 ${res.auto_assigned_proxies} 个节点`
-        : ''
-    const msg = `新增 ${res.added} 个账号，跳过重复 ${res.skipped} 个${proxyHint}${res.errors.length ? `，异常 ${res.errors.length} 个` : ''}`
-    toast(msg, res.errors.length > 0 ? 'info' : 'success')
-    if (res.errors.length > 0) {
-      importErrors.value = res.errors
-    } else {
-      showImport.value = false
-      importFiles.value = []
-      importStringText.value = ''
-      importRemark.value = ''
-      importTagsText.value = ''
-    }
-  } catch (e: any) {
-    toast(e.message || '导入失败', 'error')
-  } finally {
-    importing.value = false
-  }
 }
 
 async function runBatchProxyTest() {
@@ -1383,138 +1215,8 @@ async function runMuteArchive(saveExcl: boolean) {
       </template>
     </div>
 
-    <!-- Import Modal with File/ZIP/tdata & StringSession Tabs -->
-    <div v-if="showImport" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="showImport = false">
-      <div class="modal-panel w-full max-w-lg p-6">
-        <h3 class="text-[16px] font-semibold text-slate-900">导入账号（协议号 / tdata / StringSession）</h3>
-        <div class="segmented mt-3 w-full">
-          <button
-            type="button"
-            class="segmented-btn flex-1"
-            :class="importTab === 'files' ? 'segmented-btn-active' : ''"
-            @click="importTab = 'files'"
-          >
-            .session + .json / ZIP / tdata
-          </button>
-          <button
-            type="button"
-            class="segmented-btn flex-1"
-            :class="importTab === 'string' ? 'segmented-btn-active' : ''"
-            @click="importTab = 'string'"
-          >
-            StringSession 批量粘贴
-          </button>
-        </div>
-
-        <div class="mt-4 space-y-3.5">
-          <template v-if="importTab === 'files'">
-            <label
-              class="dropzone flex cursor-pointer flex-col items-center justify-center px-4 py-6 text-center"
-              :class="importDragging ? 'dropzone-active' : ''"
-              @dragover.prevent="importDragging = true"
-              @dragleave.prevent="importDragging = false"
-              @drop.prevent="onDropFiles"
-            >
-              <Upload class="h-6 w-6 text-[#1e56d9]" />
-              <span class="mt-2 text-[13px] font-medium text-slate-700">
-                点击选择或拖入协议号 / Pyrogram session / tdata ZIP 压缩包
-              </span>
-              <span class="mt-1 text-xs text-slate-400">
-                自动配对 Telethon/Pyrogram .session + .json，或自动识别 Telegram Desktop tdata ZIP
-              </span>
-              <span v-if="importFiles.length > 0" class="badge badge-blue mt-3 tabular-nums">
-                已选择 {{ importFiles.length }} 个文件
-              </span>
-              <input type="file" multiple accept=".session,.json,.zip" class="hidden" @change="onPickFiles" />
-            </label>
-            <div>
-              <label class="mb-1 block text-xs font-medium text-slate-600">tdata 本地密码（仅加密 tdata 需填，通常留空）</label>
-              <input v-model="importPasscode" type="password" class="input" placeholder="无本地密码留空" />
-            </div>
-          </template>
-          <template v-else>
-            <div>
-              <label class="mb-1 block text-xs font-medium text-slate-600">
-                Telethon v1 StringSession（每行一条，以字符 1 开头）
-              </label>
-              <textarea
-                v-model="importStringText"
-                rows="5"
-                class="textarea mono text-xs"
-                placeholder="1BVtsOHoBu...&#10;1AgAOMTQ5..."
-              ></textarea>
-              <p class="mt-1 text-[11px] text-slate-400">
-                自动沿用已有账号 API 配置（或桌面端默认 API），导入后可直接一键检测登录读取真实手机号。
-              </p>
-            </div>
-          </template>
-
-          <div
-            v-if="importErrors.length > 0"
-            class="max-h-28 overflow-y-auto rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700"
-          >
-            <div class="font-semibold">以下条目校验未通过：</div>
-            <ul class="mt-1 list-disc pl-4">
-              <li v-for="(err, idx) in importErrors" :key="idx">{{ err }}</li>
-            </ul>
-          </div>
-
-          <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div>
-              <label class="mb-1 block text-xs font-medium text-slate-600">批量备注（可选）</label>
-              <input v-model="importRemark" class="input" placeholder="如：美区号-批次A" />
-            </div>
-            <div>
-              <label class="mb-1 block text-xs font-medium text-slate-600">初始分组标签（可选，逗号分隔）</label>
-              <input v-model="importTagsText" class="input" placeholder="如：新号池, 欧美, 客服号" />
-            </div>
-            <div class="sm:col-span-2">
-              <label class="mb-1 block text-xs font-medium text-slate-600">默认连接方式</label>
-              <AppSelect
-                v-model="importConn.mode"
-                :options="[
-                  { value: 'global', label: '跟随全局设置' },
-                  { value: 'direct', label: '直连（不用代理）' },
-                  { value: 'proxy', label: '独立代理' },
-                ]"
-              />
-            </div>
-          </div>
-
-          <div v-if="importConn.mode === 'proxy'" class="surface-muted grid grid-cols-2 gap-2.5 p-3">
-            <AppSelect
-              v-model="importConn.proxy_type"
-              :options="[
-                { value: 'socks5', label: 'SOCKS5' },
-                { value: 'http', label: 'HTTP' },
-              ]"
-            />
-            <input v-model.number="importConn.port" type="number" class="input tabular-nums" placeholder="端口" />
-            <input v-model="importConn.addr" class="input col-span-2" placeholder="代理 IP 或域名" />
-            <input v-model="importConn.username" class="input" placeholder="用户名（可选）" />
-            <input v-model="importConn.password" type="password" class="input" placeholder="密码（可选）" />
-          </div>
-
-          <label
-            class="flex cursor-pointer items-center gap-2 rounded-[6px] bg-[var(--surface-alt)] px-3 py-2 text-xs text-[var(--ink-secondary)]"
-          >
-            <input v-model="importAutoAssignProxy" type="checkbox" />
-            <span>导入后自动从代理资产池均衡分配健康节点（优先最少绑号 + 低延迟，池空时自动跳过）</span>
-          </label>
-        </div>
-
-        <div class="mt-6 flex justify-end gap-2">
-          <button class="btn" @click="showImport = false">关闭</button>
-          <button
-            class="btn btn-primary"
-            :disabled="importing || (importTab === 'files' ? importFiles.length === 0 : !importStringText.trim())"
-            @click="doImport"
-          >
-            {{ importing ? '导入校验中…' : '开始导入' }}
-          </button>
-        </div>
-      </div>
-    </div>
+    <!-- 协议号 / tdata / StringSession 导入弹窗 -->
+    <AccountImportModal :open="showImport" @close="showImport = false" />
 
     <!-- 手机号登录主号弹窗 -->
     <PhoneLoginModal :open="showPhoneLogin" @close="showPhoneLogin = false" />
@@ -1793,144 +1495,14 @@ async function runMuteArchive(saveExcl: boolean) {
       </div>
     </div>
 
-    <!-- 分组标签单号 / 批量设置弹窗 -->
-    <div v-if="showTagModal" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="showTagModal = false">
-      <div class="modal-panel w-full max-w-md space-y-4 p-6">
-        <div>
-          <h3 class="text-[16px] font-semibold text-slate-900">
-            {{ tagTargetAccount ? `编辑账号标签 · ${tagTargetAccount.phone}` : `批量设置账号标签（已选 ${selectedIds.size} 个）` }}
-          </h3>
-          <p class="mt-1 text-xs text-slate-500">
-            使用逗号或换行分隔多个标签（例如：美国号, 养号池, 群发主力）。单号最多 12 个标签。
-          </p>
-        </div>
-
-        <div v-if="!tagTargetAccount" class="segmented w-full">
-          <button
-            type="button"
-            class="segmented-btn flex-1"
-            :class="{ 'segmented-btn-active': tagBatchMode === 'add' }"
-            @click="tagBatchMode = 'add'"
-          >
-            追加标签
-          </button>
-          <button
-            type="button"
-            class="segmented-btn flex-1"
-            :class="{ 'segmented-btn-active': tagBatchMode === 'set' }"
-            @click="tagBatchMode = 'set'"
-          >
-            覆盖为指定
-          </button>
-          <button
-            type="button"
-            class="segmented-btn flex-1"
-            :class="{ 'segmented-btn-active': tagBatchMode === 'remove' }"
-            @click="tagBatchMode = 'remove'"
-          >
-            移除指定
-          </button>
-          <button
-            type="button"
-            class="segmented-btn flex-1"
-            :class="{ 'segmented-btn-active': tagBatchMode === 'replace' }"
-            @click="tagBatchMode = 'replace'"
-          >
-            标签流转
-          </button>
-        </div>
-
-        <div v-if="!tagTargetAccount && tagBatchMode === 'replace'" class="space-y-3">
-          <div>
-            <label class="mb-1.5 block text-xs font-medium text-slate-600">
-              第一步：移除旧标签（逗号分隔，如：新号, 养号期）
-            </label>
-            <input
-              v-model="tagRemoveDraftText"
-              class="input"
-              placeholder="例如：新号, 待养号"
-              @keyup.enter="submitTagsModal"
-            />
-          </div>
-          <div>
-            <label class="mb-1.5 block text-xs font-medium text-slate-600">
-              第二步：追加新标签（逗号分隔，如：群发主力, 客服专号）
-            </label>
-            <input
-              v-model="tagDraftText"
-              class="input"
-              placeholder="例如：群发主力"
-              @keyup.enter="submitTagsModal"
-            />
-          </div>
-          <p class="text-[11px] text-[var(--muted)]">
-            一步完成号池生命周期流转（如「新号毕业 → 主力」），账号的其他既有标签保持不变。
-          </p>
-        </div>
-
-        <div v-else>
-          <label class="mb-1.5 block text-xs font-medium text-slate-600">标签列表</label>
-          <input
-            v-model="tagDraftText"
-            class="input"
-            placeholder="例如：北美号, 老号, 客服专号"
-            @keyup.enter="submitTagsModal"
-          />
-        </div>
-
-        <div v-if="allTagsWithCounts.length > 0" class="space-y-1.5">
-          <div class="text-[11px] font-medium text-slate-500">
-            {{
-              !tagTargetAccount && tagBatchMode === 'replace'
-                ? '点击「- 标签」填入移除框，「+ 标签」填入追加新标签框：'
-                : '点击已有标签快速填入：'
-            }}
-          </div>
-          <div class="flex flex-wrap gap-1.5">
-            <template v-if="!tagTargetAccount && tagBatchMode === 'replace'">
-              <button
-                v-for="item in allTagsWithCounts"
-                :key="`rm-${item.tag}`"
-                type="button"
-                class="cursor-pointer rounded-[4px] bg-rose-500/10 px-2 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-500/20 dark:text-rose-300"
-                title="填入要移除的旧标签"
-                @click="appendTagChipToDraft(item.tag, 'remove')"
-              >
-                - {{ item.tag }}
-              </button>
-              <button
-                v-for="item in allTagsWithCounts"
-                :key="`add-${item.tag}`"
-                type="button"
-                class="cursor-pointer rounded-[4px] bg-[var(--surface-alt)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
-                title="填入要追加的新标签"
-                @click="appendTagChipToDraft(item.tag, 'main')"
-              >
-                + {{ item.tag }}
-              </button>
-            </template>
-            <template v-else>
-              <button
-                v-for="item in allTagsWithCounts"
-                :key="item.tag"
-                type="button"
-                class="cursor-pointer rounded-[4px] bg-[var(--surface-alt)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
-                @click="appendTagChipToDraft(item.tag, 'main')"
-              >
-                + {{ item.tag }}
-              </button>
-            </template>
-          </div>
-        </div>
-
-        <div class="flex justify-end gap-2 pt-1">
-          <button class="btn" @click="showTagModal = false">取消</button>
-          <button class="btn btn-primary" :disabled="tagBusy" @click="submitTagsModal">
-            {{ tagBusy ? '保存中…' : '确认保存' }}
-          </button>
-        </div>
-      </div>
-    </div>
+    <!-- 分组标签单号 / 批量设置与流转弹窗 -->
+    <AccountTagsModal
+      :open="showTagModal"
+      :target-account="tagTargetAccount"
+      :selected-account-ids="Array.from(selectedIds)"
+      :all-tags-with-counts="allTagsWithCounts"
+      @close="showTagModal = false"
+    />
 
     <!-- 账号安全管理弹窗（活跃设备与 2FA） -->
     <AccountSecurityModal :account="securityAccount" @close="securityAccount = null" />

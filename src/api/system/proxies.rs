@@ -223,6 +223,54 @@ pub async fn import_proxies(
     })))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct UpdateProxyReq {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// 在线更新代理节点的备注或自定义名称（如供应商、地区与到期日标注）。
+pub async fn update_proxy(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateProxyReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let mut entry = state
+        .storage
+        .list_proxy_pool()?
+        .into_iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| AppError::not_found("代理节点不存在"))?;
+    if let Some(name) = req.name {
+        let clean: String = name.trim().chars().take(80).collect();
+        if !clean.is_empty() {
+            entry.name = clean;
+        }
+    }
+    if let Some(note) = req.note {
+        entry.note = note.trim().chars().take(160).collect();
+    }
+    entry.updated_at = now_str();
+    state.storage.upsert_proxy_pool_entries(std::slice::from_ref(&entry))?;
+    state.tasks.append_audit_log(
+        "-",
+        "更新代理节点备注",
+        "成功",
+        &format!("{} · 备注={}", entry.endpoint_key(), entry.note),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "id": entry.id,
+        "name": entry.name,
+        "note": entry.note,
+        "updated_at": entry.updated_at,
+    })))
+}
+
 pub async fn delete_proxy(
     State(state): State<AppState>,
     Path(id): Path<String>,

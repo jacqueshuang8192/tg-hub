@@ -1,0 +1,199 @@
+<script setup lang="ts">
+/**
+ * 单条聊天消息站内跨会话转发弹窗。
+ *
+ * 允许客服将当前对话中的任意一条消息（文本/图片/视频/文件）直接转发至
+ * 同一账号下的另一对话（如内部核对群、主管私聊或收藏夹），支持无痕去来源与静默发送。
+ */
+import { computed, ref, watch } from 'vue'
+import { Bookmark, Forward, RefreshCw, Search, Shield, X } from 'lucide-vue-next'
+import { api, type ChatMessageItem, type DialogSummary } from '../../api/client'
+import { toast } from '../../stores/app'
+import { dialogAvatarClass, dialogTypeLabel, initialsOf } from '../../utils/chatFormat'
+
+const props = defineProps<{
+  open: boolean
+  accountId: string
+  accountLabel: string
+  fromDialog: DialogSummary | null
+  message: ChatMessageItem | null
+  cachedDialogs: DialogSummary[]
+}>()
+
+const emit = defineEmits<{ (e: 'close'): void }>()
+
+const search = ref('')
+const dropAuthor = ref(false)
+const silent = ref(false)
+const loadingDialogs = ref(false)
+const forwardingId = ref<number | null>(null)
+const localDialogs = ref<DialogSummary[]>([])
+
+async function ensureDialogsLoaded() {
+  if (!props.accountId) return
+  if (props.cachedDialogs.length > 0) {
+    localDialogs.value = props.cachedDialogs
+    return
+  }
+  loadingDialogs.value = true
+  try {
+    const res = await api.listAccountDialogs(props.accountId, { limit: 150 })
+    localDialogs.value = res.dialogs || []
+  } catch (e: any) {
+    toast(e.message || '加载目标对话列表失败', 'error')
+  } finally {
+    loadingDialogs.value = false
+  }
+}
+
+watch(
+  () => props.open,
+  (val) => {
+    if (!val) return
+    search.value = ''
+    dropAuthor.value = false
+    silent.value = false
+    forwardingId.value = null
+    void ensureDialogsLoaded()
+  },
+)
+
+const candidateDialogs = computed(() => {
+  const q = search.value.trim().toLowerCase()
+  return localDialogs.value
+    .filter((d) => d.can_send)
+    .filter((d) => {
+      if (!q) return true
+      return (
+        d.title.toLowerCase().includes(q) ||
+        (d.username || '').toLowerCase().includes(q) ||
+        String(d.dialog_id).includes(q)
+      )
+    })
+})
+
+const messagePreview = computed(() => {
+  if (!props.message) return ''
+  const parts: string[] = []
+  if (props.message.media_label) parts.push(props.message.media_label)
+  if (props.message.text?.trim()) parts.push(props.message.text.trim())
+  return parts.join(' · ') || `消息 #${props.message.id}`
+})
+
+async function forwardTo(target: DialogSummary) {
+  if (forwardingId.value !== null || !props.fromDialog || !props.message) return
+  forwardingId.value = target.dialog_id
+  try {
+    await api.forwardAccountMessage(props.accountId, {
+      from_dialog_id: props.fromDialog.dialog_id,
+      from_access_hash: props.fromDialog.access_hash,
+      msg_id: props.message.id,
+      to_dialog_id: target.dialog_id,
+      to_access_hash: target.access_hash,
+      drop_author: dropAuthor.value,
+      silent: silent.value,
+      to_title: target.title,
+    })
+    toast(`已将消息转发至「${target.title}」`, 'success')
+    emit('close')
+  } catch (e: any) {
+    toast(e.message || '转发消息失败', 'error')
+  } finally {
+    forwardingId.value = null
+  }
+}
+</script>
+
+<template>
+  <div v-if="open && message" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="emit('close')">
+    <div class="modal-panel flex max-h-[84vh] w-full max-w-lg flex-col overflow-hidden p-5">
+      <div class="flex items-start justify-between gap-3">
+        <div class="min-w-0">
+          <h3 class="flex items-center gap-2 text-[15px] font-semibold text-[var(--ink)]">
+            <Forward class="h-4 w-4 text-[var(--accent)]" />
+            <span>转发消息至其他对话</span>
+          </h3>
+          <p class="mt-0.5 truncate text-xs text-[var(--muted)]">
+            账号 {{ accountLabel }} · 来源：{{ fromDialog?.title || '-' }} (#{{ message.id }})
+          </p>
+        </div>
+        <button type="button" class="btn btn-ghost btn-xs !px-1.5" @click="emit('close')">
+          <X class="h-4 w-4" />
+        </button>
+      </div>
+
+      <!-- 原消息预览 -->
+      <div class="mt-3 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2 text-xs text-[var(--ink-secondary)]">
+        <p class="line-clamp-2 break-words">{{ messagePreview }}</p>
+      </div>
+
+      <!-- 转发选项与搜索 -->
+      <div class="mt-3 space-y-2.5">
+        <div class="flex flex-wrap items-center gap-4 text-xs text-[var(--ink-secondary)]">
+          <label class="flex cursor-pointer items-center gap-1.5">
+            <input v-model="dropAuthor" type="checkbox" />
+            <span>无痕转发（隐藏原发送者）</span>
+          </label>
+          <label class="flex cursor-pointer items-center gap-1.5">
+            <input v-model="silent" type="checkbox" />
+            <span>静默发送（无提示音）</span>
+          </label>
+        </div>
+
+        <div class="relative">
+          <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+          <input
+            v-model="search"
+            class="input !py-1.5 !pl-8 !text-xs"
+            placeholder="搜索目标群组 / 联系人 / 收藏夹 / @用户名…"
+          />
+        </div>
+      </div>
+
+      <!-- 可发送目标对话列表 -->
+      <div class="mt-3 flex-1 overflow-y-auto rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface)] p-1.5">
+        <div v-if="loadingDialogs" class="flex items-center justify-center gap-2 py-10 text-xs text-[var(--muted)]">
+          <RefreshCw class="h-3.5 w-3.5 animate-spin" />
+          正在加载该账号的可发送对话列表…
+        </div>
+        <div v-else-if="candidateDialogs.length === 0" class="py-10 text-center text-xs text-[var(--muted)]">
+          未找到可发送的目标对话
+        </div>
+        <button
+          v-for="d in candidateDialogs"
+          :key="d.dialog_id"
+          type="button"
+          class="flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-[5px] px-2.5 py-2 text-left transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-50"
+          :disabled="forwardingId !== null"
+          @click="forwardTo(d)"
+        >
+          <div class="flex min-w-0 items-center gap-2.5">
+            <div
+              class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[5px] text-[11px] font-bold"
+              :class="dialogAvatarClass(d)"
+            >
+              <Bookmark v-if="d.is_self" class="h-3.5 w-3.5" />
+              <Shield v-else-if="d.is_official" class="h-3.5 w-3.5" />
+              <span v-else>{{ initialsOf(d.title) }}</span>
+            </div>
+            <div class="min-w-0">
+              <div class="flex items-center gap-1.5">
+                <span class="truncate text-xs font-medium text-[var(--ink)]">{{ d.title }}</span>
+                <span class="shrink-0 rounded bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
+                  {{ d.is_self ? '收藏夹' : dialogTypeLabel(d.dialog_type) }}
+                </span>
+              </div>
+              <p class="mono truncate text-[10.5px] text-[var(--muted)]">
+                {{ d.username ? `@${d.username}` : `ID: ${d.dialog_id}` }}
+              </p>
+            </div>
+          </div>
+          <span class="btn btn-xs shrink-0">
+            <Forward class="h-3 w-3" />
+            {{ forwardingId === d.dialog_id ? '转发中…' : '转发' }}
+          </span>
+        </button>
+      </div>
+    </div>
+  </div>
+</template>

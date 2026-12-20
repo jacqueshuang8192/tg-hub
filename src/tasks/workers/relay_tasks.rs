@@ -87,6 +87,15 @@ pub struct ChannelRelayTaskConfig {
     /// 可选 7×24 热备替补标签池：发布号发生登录失效/封禁/受限时，自动从该标签拉起健康号接管目标发布
     #[serde(default)]
     pub standby_tag: String,
+    /// 首次启动无历史水位时自动回溯搬运的源频道最近历史帖条数（0 表示跳过历史仅搬新帖，最大 30）
+    #[serde(default)]
+    pub backfill_count: usize,
+    /// 是否跳过源频道中的二手转发帖（含 `forward_header`）
+    #[serde(default)]
+    pub skip_forwarded: bool,
+    /// 是否跳过无文字配文的纯图片/贴纸/语音等纯媒体帖
+    #[serde(default)]
+    pub skip_media_only: bool,
 }
 
 fn default_relay_poll() -> u64 {
@@ -97,6 +106,41 @@ fn default_relay_send_interval() -> u64 {
 }
 fn default_relay_true() -> bool {
     true
+}
+
+/// 根据源频道按时间倒序（最新在前）拉取到的消息 ID 列表与冷启动回溯条数，计算初始高水位。
+///
+/// 后续轮询只搬运 `msg_id > watermark` 的消息：
+/// - `backfill_count == 0`：水位即最新一条 ID，跳过全部历史帖；
+/// - `backfill_count > 0` 且总条数 > `backfill_count`：水位设为第 `backfill_count` 条（0-based），
+///   从而首轮刚好回溯最新的 `backfill_count` 条历史帖；
+/// - `backfill_count > 0` 且频道总消息数 <= `backfill_count`：水位为 0，回溯当前全部消息。
+pub fn compute_backfill_watermark(newest_ids: &[i32], backfill_count: usize) -> i32 {
+    if newest_ids.is_empty() {
+        return 0;
+    }
+    let bf = backfill_count.min(30);
+    if bf == 0 {
+        return newest_ids[0];
+    }
+    newest_ids.get(bf).copied().unwrap_or(0)
+}
+
+/// 内容类型前置过滤（在关键词/替换管线之前执行），返回跳过原因 `Some(...)` 或允许继续 `None`。
+pub fn should_skip_relay_content(
+    raw_text: &str,
+    has_media: bool,
+    is_forwarded: bool,
+    skip_forwarded: bool,
+    skip_media_only: bool,
+) -> Option<&'static str> {
+    if skip_forwarded && is_forwarded {
+        return Some("已开启「跳过二手转发帖」，该条原为转发消息已拦截跳过");
+    }
+    if skip_media_only && raw_text.trim().is_empty() && has_media {
+        return Some("已开启「跳过纯媒体无文案帖」，该条无文字配文已拦截跳过");
+    }
+    None
 }
 
 /// 纯函数文本过滤与洗稿预处理管线（供生产执行器与单元测试共用）：
@@ -393,25 +437,38 @@ pub(super) async fn run_channel_relay(
         return;
     }
 
-    // 初始化高水位（首次启动不搬运历史旧帖，断点重启沿用已有水位）
+    // 初始化高水位（首次启动按 backfill_count 决定是否冷启动回溯最近历史帖；断点重启沿用已有水位）
+    let backfill_n = cfg.backfill_count.min(30);
     let mut watermarks = load_watermarks(&task.stats);
     for (src, pref) in &source_peers {
         if watermarks.contains_key(&src.group_id) {
             continue;
         }
-        let mut iter = reader_lease.client().iter_messages(*pref).limit(1);
-        let top_id = match tokio::time::timeout(Duration::from_secs(12), iter.next()).await {
-            Ok(Ok(Some(m))) => m.id(),
-            _ => 0,
-        };
-        watermarks.insert(src.group_id, top_id);
+        let fetch_n = if backfill_n == 0 { 1 } else { backfill_n + 1 };
+        let mut iter = reader_lease.client().iter_messages(*pref).limit(fetch_n);
+        let mut newest_ids = Vec::with_capacity(fetch_n);
+        while let Ok(Ok(Some(m))) = tokio::time::timeout(Duration::from_secs(12), iter.next()).await
+        {
+            newest_ids.push(m.id());
+        }
+        let init_wm = compute_backfill_watermark(&newest_ids, backfill_n);
+        watermarks.insert(src.group_id, init_wm);
     }
     save_watermarks(&mut task.stats, &watermarks);
-    task.summary = format!(
-        "监听中：{} 个源频道 → {} 个目标（已记录最新水位，等待新帖）",
-        source_peers.len(),
-        resolved_targets.len()
-    );
+    task.summary = if backfill_n > 0 {
+        format!(
+            "监听中：{} 个源频道 → {} 个目标（冷启动回溯最近 {} 条历史帖，随后持续监听新帖）",
+            source_peers.len(),
+            resolved_targets.len(),
+            backfill_n
+        )
+    } else {
+        format!(
+            "监听中：{} 个源频道 → {} 个目标（已记录最新水位，等待新帖）",
+            source_peers.len(),
+            resolved_targets.len()
+        )
+    };
     mgr.save_task_snapshot(task);
 
     let poll_secs = cfg.poll_interval_secs.max(5);
@@ -442,7 +499,8 @@ pub(super) async fn run_channel_relay(
                 }
                 let prev_wm = watermarks.get(&src.group_id).copied().unwrap_or(0);
                 let mut newer = Vec::new();
-                let mut iter = reader_lease.client().iter_messages(*src_peer).limit(20);
+                let poll_limit = backfill_n.max(20).min(35);
+                let mut iter = reader_lease.client().iter_messages(*src_peer).limit(poll_limit);
                 let mut src_ok = true;
                 loop {
                     match tokio::time::timeout(Duration::from_secs(12), iter.next()).await {
@@ -509,7 +567,25 @@ pub(super) async fn run_channel_relay(
                         .filter_map(|m| m.media().map(|med| (m.id(), med)))
                         .collect();
                     let has_media = !unit_medias.is_empty();
+                    let is_forwarded = unit.iter().any(|m| m.forward_header().is_some());
                     if raw_text.trim().is_empty() && !has_media {
+                        continue;
+                    }
+                    if let Some(skip_reason) = should_skip_relay_content(
+                        &raw_text,
+                        has_media,
+                        is_forwarded,
+                        cfg.skip_forwarded,
+                        cfg.skip_media_only,
+                    ) {
+                        task.skipped += 1;
+                        mgr.append_log(
+                            &reader_acc.phone,
+                            "频道实时搬运",
+                            "跳过",
+                            &format!("{} #{} · {skip_reason}", src.group_title, primary_mid),
+                        );
+                        mgr.save_task_snapshot(task);
                         continue;
                     }
 

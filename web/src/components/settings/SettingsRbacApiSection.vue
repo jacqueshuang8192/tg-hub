@@ -1,0 +1,756 @@
+<script setup lang="ts">
+/**
+ * 系统设置右侧栏：团队多角色子账号（RBAC）、开放 API Key 与接入文档弹窗。
+ *
+ * 仅对超级管理员展示与挂载，内部自维护子账号与 API Key 的加载、签发、角色/标签隔离与撤销流程。
+ */
+import { computed, onMounted, ref } from 'vue'
+import { Code2, Copy, KeyRound, Plus, Power, Trash2, UserPlus, Users } from 'lucide-vue-next'
+import { api, roleLabel, type ApiKeyRecord, type PanelUser, type UserRole } from '../../api/client'
+import { askConfirm, refreshPanelUsers, store, toast } from '../../stores/app'
+import AppSelect from '../AppSelect.vue'
+
+const allKnownAccountTags = computed(() => {
+  const set = new Set<string>()
+  for (const a of store.accounts) {
+    for (const t of a.tags || []) {
+      const clean = t.trim()
+      if (clean) set.add(clean)
+    }
+  }
+  return Array.from(set).sort()
+})
+
+// RBAC 子账号管理状态
+const newUserForm = ref<{
+  username: string
+  password: string
+  role: UserRole
+  remark: string
+  allowedTagsText: string
+}>({
+  username: '',
+  password: '',
+  role: 'operator',
+  remark: '',
+  allowedTagsText: '',
+})
+const creatingUser = ref(false)
+const updatingUserId = ref<string | null>(null)
+const resetPassTargetId = ref<string | null>(null)
+const resetPassValue = ref('')
+const editScopeTargetId = ref<string | null>(null)
+const editScopeTagsText = ref('')
+
+// 开放 API Key 管理与接入文档弹窗状态
+const apiKeys = ref<ApiKeyRecord[]>([])
+const newKeyName = ref('')
+const newKeyRole = ref<UserRole>('operator')
+const newKeyTagsText = ref('')
+const creatingApiKey = ref(false)
+const revealedPlaintextKey = ref('')
+const revealedKeyName = ref('')
+const showApiDocsModal = ref(false)
+const apiDocsTab = ref<'curl' | 'webhook'>('curl')
+
+const apiBaseOrigin = computed(() =>
+  typeof window !== 'undefined' && window.location?.origin
+    ? window.location.origin
+    : 'http://127.0.0.1:8080',
+)
+
+const apiCurlGuide = computed(() => {
+  const base = apiBaseOrigin.value
+  return `# 1. 查询号池列表（受 API Key 角色与标签范围隔离约束）
+curl -s "${base}/api/accounts" \\
+  -H "X-API-Key: tghub_YOUR_API_KEY"
+
+# 2. 外部表单 / n8n 写入潜在客户至 CRM 线索池
+curl -s -X POST "${base}/api/direct/leads/import" \\
+  -H "Content-Type: application/json" \\
+  -H "X-API-Key: tghub_YOUR_API_KEY" \\
+  -d '{"text":"@alice_vip\\n@bob_trader","tag":"官网表单","note":"来自广告落地页"}'
+
+# 3. 触发 AI 企业知识库在线检索与拟稿
+curl -s -X POST "${base}/api/kb/test" \\
+  -H "Content-Type: application/json" \\
+  -H "X-API-Key: tghub_YOUR_API_KEY" \\
+  -d '{"query":"你们套餐怎么收费，支持USDT吗？","with_ai":true}'
+
+# 4. 查询跨账号群组资产库（自动受标签隔离约束）
+curl -s "${base}/api/groups/directory" \\
+  -H "X-API-Key: tghub_YOUR_API_KEY"
+
+# 5. Prometheus / Grafana / Uptime Kuma 监控指标抓取
+curl -s "${base}/api/system/metrics?format=prometheus" \\
+  -H "X-API-Key: tghub_YOUR_API_KEY"
+
+# 6. 通过 Bearer 令牌订阅 SSE 实时事件流
+curl -N "${base}/api/events" \\
+  -H "Authorization: Bearer tghub_YOUR_API_KEY"`
+})
+
+const webhookVerifyGuide = `# 支持的全部 6 类出站 JSON 业务事件：
+# inbound_dm | lead_created | lead_status_changed | task_finished | account_error | follow_up_due
+
+# Node.js (Express / n8n Code Node) 校验 X-TGHub-Signature-256
+const crypto = require('crypto');
+
+function verifyTgHubSignature(rawBodyBuffer, signatureHeader, secret) {
+  const expected = 'sha256=' + crypto
+    .createHmac('sha256', secret)
+    .update(rawBodyBuffer)
+    .digest('hex');
+  return crypto.timingSafeEqual(
+    Buffer.from(expected),
+    Buffer.from(signatureHeader || '')
+  );
+}
+
+# Python (FastAPI / Flask) 校验 X-TGHub-Signature-256
+import hmac, hashlib
+
+def verify_tghub_signature(raw_body: bytes, signature_header: str, secret: str) -> bool:
+    expected = "sha256=" + hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature_header or "")`
+
+function parseTagsCsv(raw: string): string[] {
+  return Array.from(
+    new Set(
+      raw
+        .split(/[,，;；\n]+/)
+        .map((s) => s.trim().replace(/^#/, ''))
+        .filter(Boolean),
+    ),
+  )
+}
+
+function appendTagToInput(current: string, tag: string): string {
+  const list = parseTagsCsv(current)
+  const idx = list.findIndex((x) => x.toLowerCase() === tag.toLowerCase())
+  if (idx >= 0) list.splice(idx, 1)
+  else list.push(tag)
+  return list.join(', ')
+}
+
+async function copyDocSnippet(text: string, label: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    toast(`已复制${label}到剪贴板`, 'success')
+  } catch {
+    toast('复制失败，请手动选中复制', 'error')
+  }
+}
+
+async function loadApiKeys() {
+  try {
+    apiKeys.value = await api.listApiKeys()
+  } catch {
+    // ignore
+  }
+}
+
+onMounted(() => {
+  if (store.role === 'admin') {
+    refreshPanelUsers()
+    loadApiKeys()
+  }
+})
+
+async function submitCreateUser() {
+  const uname = newUserForm.value.username.trim()
+  if (uname.length < 2) return toast('子账号用户名至少 2 位', 'error')
+  if (newUserForm.value.password.trim().length < 6) return toast('子账号密码至少 6 位', 'error')
+  creatingUser.value = true
+  try {
+    const allowed_tags =
+      newUserForm.value.role === 'admin' ? [] : parseTagsCsv(newUserForm.value.allowedTagsText)
+    await api.createUser({
+      username: uname,
+      password: newUserForm.value.password.trim(),
+      role: newUserForm.value.role,
+      remark: newUserForm.value.remark.trim(),
+      allowed_tags,
+    })
+    toast(`已创建子账号 ${uname}（${roleLabel(newUserForm.value.role)}）`, 'success')
+    newUserForm.value = { username: '', password: '', role: 'operator', remark: '', allowedTagsText: '' }
+    await refreshPanelUsers()
+  } catch (e: any) {
+    toast(e.message || '创建子账号失败', 'error')
+  } finally {
+    creatingUser.value = false
+  }
+}
+
+async function submitEditSubUserScope(u: PanelUser) {
+  updatingUserId.value = u.id
+  try {
+    const allowed_tags = u.role === 'admin' ? [] : parseTagsCsv(editScopeTagsText.value)
+    await api.updateUser(u.id, { allowed_tags })
+    toast(
+      allowed_tags.length > 0
+        ? `已将 ${u.username} 权限隔离至标签 [${allowed_tags.join(' / ')}]`
+        : `已解除 ${u.username} 的账号分组限制（可访问全部账号）`,
+      'success',
+    )
+    editScopeTargetId.value = null
+    editScopeTagsText.value = ''
+    await refreshPanelUsers()
+  } catch (e: any) {
+    toast(e.message || '更新账号范围失败', 'error')
+  } finally {
+    updatingUserId.value = null
+  }
+}
+
+async function toggleSubUserEnabled(u: PanelUser) {
+  updatingUserId.value = u.id
+  try {
+    await api.updateUser(u.id, { enabled: !u.enabled })
+    toast(`${u.username} 已${!u.enabled ? '启用' : '禁用并强制下线'}`, 'success')
+    await refreshPanelUsers()
+  } catch (e: any) {
+    toast(e.message || '更新失败', 'error')
+  } finally {
+    updatingUserId.value = null
+  }
+}
+
+async function changeSubUserRole(u: PanelUser, role: UserRole) {
+  if (u.role === role) return
+  updatingUserId.value = u.id
+  try {
+    await api.updateUser(u.id, { role })
+    toast(`${u.username} 角色已更新为 ${roleLabel(role)}`, 'success')
+    await refreshPanelUsers()
+  } catch (e: any) {
+    toast(e.message || '更新角色失败', 'error')
+  } finally {
+    updatingUserId.value = null
+  }
+}
+
+async function submitResetSubUserPassword(u: PanelUser) {
+  if (resetPassValue.value.trim().length < 6) {
+    return toast('重置密码长度至少 6 位', 'error')
+  }
+  updatingUserId.value = u.id
+  try {
+    await api.updateUser(u.id, { password: resetPassValue.value.trim() })
+    toast(`已重置 ${u.username} 密码并作废其旧会话`, 'success')
+    resetPassTargetId.value = null
+    resetPassValue.value = ''
+  } catch (e: any) {
+    toast(e.message || '重置密码失败', 'error')
+  } finally {
+    updatingUserId.value = null
+  }
+}
+
+async function removeSubUser(u: PanelUser) {
+  const ok = await askConfirm({
+    title: `删除子账号「${u.username}」`,
+    message: '删除后该成员将立即无法登录控制台，此操作不可撤销。确认删除？',
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    await api.deleteUser(u.id)
+    toast(`已删除子账号 ${u.username}`, 'success')
+    await refreshPanelUsers()
+  } catch (e: any) {
+    toast(e.message || '删除失败', 'error')
+  }
+}
+
+async function submitCreateApiKey() {
+  if (!newKeyName.value.trim()) return toast('请填写 API Key 备注名称', 'error')
+  creatingApiKey.value = true
+  try {
+    const allowed_tags = newKeyRole.value === 'admin' ? [] : parseTagsCsv(newKeyTagsText.value)
+    const res = await api.createApiKey({
+      name: newKeyName.value.trim(),
+      role: newKeyRole.value,
+      allowed_tags,
+    })
+    revealedPlaintextKey.value = res.plaintext_key
+    revealedKeyName.value = res.record.name
+    newKeyName.value = ''
+    newKeyTagsText.value = ''
+    await loadApiKeys()
+    toast(`API Key「${res.record.name}」已生成，请立即复制妥善保存（明文仅展示一次）`, 'success')
+  } catch (e: any) {
+    toast(e.message || '创建 API Key 失败', 'error')
+  } finally {
+    creatingApiKey.value = false
+  }
+}
+
+async function copyRevealedApiKey() {
+  if (!revealedPlaintextKey.value) return
+  try {
+    await navigator.clipboard.writeText(revealedPlaintextKey.value)
+    toast('已复制 API Key 明文到剪贴板', 'success')
+  } catch {
+    toast('复制失败，请手动全选复制', 'error')
+  }
+}
+
+async function toggleApiKeyStatus(k: ApiKeyRecord) {
+  try {
+    await api.toggleApiKey(k.id, !k.enabled)
+    await loadApiKeys()
+    toast(`API Key「${k.name}」已${!k.enabled ? '启用' : '停用'}`, 'info')
+  } catch (e: any) {
+    toast(e.message || '操作失败', 'error')
+  }
+}
+
+async function removeApiKey(k: ApiKeyRecord) {
+  const ok = await askConfirm({
+    title: `撤销并删除 API Key「${k.name}」`,
+    message: '删除后使用该 Key 调用 API 的外部脚本或系统（如 n8n / Zapier / CRM）将立即鉴权失败。确认删除？',
+    confirmText: '确认撤销',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    await api.deleteApiKey(k.id)
+    await loadApiKeys()
+    toast('API Key 已撤销删除', 'success')
+  } catch (e: any) {
+    toast(e.message || '删除失败', 'error')
+  }
+}
+</script>
+
+<template>
+  <div class="space-y-2">
+    <!-- 团队多角色子账号管理（RBAC） -->
+    <div class="card space-y-3.5 p-5">
+      <div class="flex items-start justify-between gap-2">
+        <div class="flex items-start gap-2.5">
+          <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
+            <Users class="h-4 w-4" />
+          </div>
+          <div>
+            <h3 class="text-[14.5px] font-semibold text-slate-900">团队多角色子账号（RBAC）</h3>
+            <p class="mt-0.5 text-xs text-slate-500">
+              支持 <span class="font-medium text-slate-700">运营员</span>（日常群发/采集/养号，禁导出协议号与改系统库）与
+              <span class="font-medium text-slate-700">仅客服回复</span>（仅聚合收件箱、聊天回复与自动回复）。
+            </p>
+          </div>
+        </div>
+        <span class="badge badge-blue shrink-0 tabular-nums">{{ store.panelUsers.length }} 位成员</span>
+      </div>
+
+      <form class="surface-muted grid grid-cols-1 gap-2.5 p-3 sm:grid-cols-2" @submit.prevent="submitCreateUser">
+        <input
+          v-model="newUserForm.username"
+          class="input !bg-[var(--surface)] text-xs"
+          placeholder="用户名（字母/数字/_/-）"
+        />
+        <input
+          v-model="newUserForm.password"
+          type="password"
+          class="input !bg-[var(--surface)] text-xs"
+          placeholder="初始密码（至少 6 位）"
+        />
+        <AppSelect
+          v-model="newUserForm.role"
+          :options="[
+            { value: 'operator', label: '运营员（禁导出与系统设置）' },
+            { value: 'support', label: '仅客服回复（仅收件箱与回复）' },
+            { value: 'admin', label: '超级管理员（全部权限）' },
+          ]"
+          surface="card"
+        />
+        <input
+          v-model="newUserForm.remark"
+          class="input !bg-[var(--surface)] text-xs"
+          placeholder="备注（如：白班客服 / 推广组）"
+        />
+        <div v-if="newUserForm.role !== 'admin'" class="sm:col-span-2 space-y-1.5">
+          <input
+            v-model="newUserForm.allowedTagsText"
+            class="input !bg-[var(--surface)] text-xs"
+            placeholder="可访问账号分组标签（逗号分隔，留空 = 全部账号，如：欧美线, VIP）"
+          />
+          <div v-if="allKnownAccountTags.length > 0" class="flex flex-wrap items-center gap-1">
+            <span class="text-[10.5px] text-[var(--muted)]">快捷点选标签：</span>
+            <button
+              v-for="tg in allKnownAccountTags"
+              :key="tg"
+              type="button"
+              class="rounded-full border px-2 py-0.5 text-[10.5px] transition"
+              :class="
+                parseTagsCsv(newUserForm.allowedTagsText).some((x) => x.toLowerCase() === tg.toLowerCase())
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
+                  : 'border-[var(--line-subtle)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'
+              "
+              @click="newUserForm.allowedTagsText = appendTagToInput(newUserForm.allowedTagsText, tg)"
+            >
+              #{{ tg }}
+            </button>
+          </div>
+        </div>
+        <div class="sm:col-span-2 flex justify-end">
+          <button type="submit" class="btn btn-primary btn-xs" :disabled="creatingUser">
+            <UserPlus class="h-3.5 w-3.5" />
+            {{ creatingUser ? '创建中…' : '新增子账号' }}
+          </button>
+        </div>
+      </form>
+
+      <div
+        v-if="store.panelUsers.length === 0"
+        class="rounded-[6px] bg-[var(--surface-alt)] px-3.5 py-4 text-center text-xs text-[var(--muted)]"
+      >
+        暂未创建子账号，当前仅主管理员 <code class="mono">{{ store.username }}</code> 可登录。
+      </div>
+      <div v-else class="space-y-2">
+        <div
+          v-for="u in store.panelUsers"
+          :key="u.id"
+          class="rounded-[6px] bg-[var(--surface-alt)] px-3 py-2.5 text-xs"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="min-w-0">
+              <div class="flex items-center gap-1.5">
+                <span class="mono font-semibold text-[var(--ink)]">{{ u.username }}</span>
+                <span class="badge" :class="u.enabled ? 'badge-green' : 'badge-red'">
+                  {{ u.enabled ? '启用' : '已禁用' }}
+                </span>
+                <span v-if="u.remark" class="truncate text-[11px] text-[var(--muted)]">
+                  · {{ u.remark }}
+                </span>
+              </div>
+              <div v-if="u.role !== 'admin'" class="mt-1 flex flex-wrap items-center gap-1">
+                <span
+                  v-if="!u.allowed_tags || u.allowed_tags.length === 0"
+                  class="rounded bg-[var(--surface)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]"
+                >
+                  账号范围：全部分组
+                </span>
+                <span
+                  v-for="tg in u.allowed_tags || []"
+                  :key="tg"
+                  class="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]"
+                >
+                  限 #{{ tg }}
+                </span>
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <AppSelect
+                :model-value="u.role"
+                :options="[
+                  { value: 'operator', label: '运营员' },
+                  { value: 'support', label: '仅客服回复' },
+                  { value: 'admin', label: '超级管理员' },
+                ]"
+                size="xs"
+                fit
+                align="right"
+                :disabled="updatingUserId === u.id"
+                @update:model-value="changeSubUserRole(u, $event)"
+              />
+              <button
+                v-if="u.role !== 'admin'"
+                type="button"
+                class="btn btn-xs"
+                @click="
+                  () => {
+                    if (editScopeTargetId === u.id) {
+                      editScopeTargetId = null
+                    } else {
+                      editScopeTargetId = u.id
+                      editScopeTagsText = (u.allowed_tags || []).join(', ')
+                    }
+                  }
+                "
+              >
+                分组范围
+              </button>
+              <button
+                type="button"
+                class="btn btn-xs"
+                :disabled="updatingUserId === u.id"
+                @click="toggleSubUserEnabled(u)"
+              >
+                {{ u.enabled ? '禁用' : '启用' }}
+              </button>
+              <button
+                type="button"
+                class="btn btn-xs"
+                @click="
+                  () => {
+                    resetPassTargetId = resetPassTargetId === u.id ? null : u.id
+                    resetPassValue = ''
+                  }
+                "
+              >
+                改密
+              </button>
+              <button type="button" class="btn btn-danger btn-xs" @click="removeSubUser(u)">
+                <Trash2 class="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+          <div v-if="editScopeTargetId === u.id" class="mt-2 space-y-1.5 rounded-[7px] border border-[var(--line-subtle)] bg-[var(--surface)] p-2">
+            <div class="flex items-center gap-1.5">
+              <input
+                v-model="editScopeTagsText"
+                class="input !h-7 flex-1 !bg-[var(--field-bg)] text-xs"
+                placeholder="逗号分隔允许访问的标签（留空 = 不限制全量可见）"
+              />
+              <button
+                type="button"
+                class="btn btn-primary btn-xs shrink-0"
+                :disabled="updatingUserId === u.id"
+                @click="submitEditSubUserScope(u)"
+              >
+                保存范围
+              </button>
+            </div>
+            <div v-if="allKnownAccountTags.length > 0" class="flex flex-wrap gap-1">
+              <button
+                v-for="tg in allKnownAccountTags"
+                :key="tg"
+                type="button"
+                class="rounded-full border px-2 py-0.5 text-[10px] transition"
+                :class="
+                  parseTagsCsv(editScopeTagsText).some((x) => x.toLowerCase() === tg.toLowerCase())
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
+                    : 'border-[var(--line-subtle)] text-[var(--muted)] hover:text-[var(--ink)]'
+                "
+                @click="editScopeTagsText = appendTagToInput(editScopeTagsText, tg)"
+              >
+                #{{ tg }}
+              </button>
+            </div>
+          </div>
+          <div v-if="resetPassTargetId === u.id" class="mt-2 flex items-center gap-1.5">
+            <input
+              v-model="resetPassValue"
+              type="password"
+              class="input !h-7 !bg-[var(--surface)] text-xs"
+              placeholder="输入新密码（至少 6 位）"
+            />
+            <button
+              type="button"
+              class="btn btn-primary btn-xs shrink-0"
+              :disabled="updatingUserId === u.id"
+              @click="submitResetSubUserPassword(u)"
+            >
+              保存
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 开放 API Key（Personal Access Token）管理 -->
+    <div class="card space-y-3.5 p-5">
+      <div class="flex items-start justify-between gap-2">
+        <div class="flex items-start gap-2.5">
+          <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
+            <KeyRound class="h-4 w-4" />
+          </div>
+          <div>
+            <h3 class="text-[14.5px] font-semibold text-slate-900">开放 API Key（自动化集成令牌）</h3>
+            <p class="mt-0.5 text-xs text-slate-500">
+              支持外部脚本 / n8n / ERP 通过 <code>X-API-Key</code> 或 <code>Authorization: Bearer tghub_...</code> 直接调用本系统全部 REST API，受角色与标签隔离约束。
+            </p>
+          </div>
+        </div>
+        <div class="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            class="btn btn-xs"
+            @click="
+              () => {
+                apiDocsTab = 'curl'
+                showApiDocsModal = true
+              }
+            "
+          >
+            <Code2 class="h-3 w-3 text-[var(--accent)]" />
+            接入文档
+          </button>
+          <span class="badge badge-blue tabular-nums">{{ apiKeys.length }} 个密钥</span>
+        </div>
+      </div>
+
+      <div
+        v-if="revealedPlaintextKey"
+        class="space-y-2 rounded-[8px] border border-emerald-400/60 bg-emerald-50/80 p-3 text-xs text-emerald-900 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-100"
+      >
+        <div class="flex items-center justify-between gap-2 font-semibold">
+          <span>新生成的 API Key「{{ revealedKeyName }}」（明文仅展示此一次，请立即保存）：</span>
+          <button type="button" class="text-[11px] underline" @click="revealedPlaintextKey = ''">关闭提示</button>
+        </div>
+        <div class="flex items-center gap-2">
+          <code class="mono flex-1 break-all rounded bg-white/80 px-2 py-1 text-[11.5px] text-slate-900 dark:bg-black/30 dark:text-emerald-100">
+            {{ revealedPlaintextKey }}
+          </code>
+          <button type="button" class="btn btn-primary btn-xs shrink-0" @click="copyRevealedApiKey">
+            <Copy class="h-3 w-3" />
+            复制
+          </button>
+        </div>
+      </div>
+
+      <form class="surface-muted grid grid-cols-1 gap-2.5 p-3 sm:grid-cols-2" @submit.prevent="submitCreateApiKey">
+        <input
+          v-model="newKeyName"
+          class="input !bg-[var(--surface)] text-xs"
+          placeholder="密钥名称（如：n8n 线索同步）"
+        />
+        <AppSelect
+          v-model="newKeyRole"
+          :options="[
+            { value: 'operator', label: '运营员权限' },
+            { value: 'support', label: '仅客服权限' },
+            { value: 'admin', label: '超级管理员' },
+          ]"
+          surface="card"
+        />
+        <input
+          v-if="newKeyRole !== 'admin'"
+          v-model="newKeyTagsText"
+          class="input !bg-[var(--surface)] text-xs sm:col-span-2"
+          placeholder="限定可访问账号标签（逗号分隔，留空=全部账号）"
+        />
+        <div class="flex justify-end sm:col-span-2">
+          <button type="submit" class="btn btn-primary btn-xs" :disabled="creatingApiKey">
+            <Plus class="h-3.5 w-3.5" />
+            {{ creatingApiKey ? '生成中…' : '签发新 API Key' }}
+          </button>
+        </div>
+      </form>
+
+      <div
+        v-if="apiKeys.length === 0"
+        class="rounded-[6px] bg-[var(--surface-alt)] px-3.5 py-4 text-center text-xs text-[var(--muted)]"
+      >
+        暂无已签发的开放 API Key。服务端仅保存 SHA-256 哈希，安全防泄露。
+      </div>
+      <div v-else class="space-y-2">
+        <div
+          v-for="k in apiKeys"
+          :key="k.id"
+          class="rounded-[6px] bg-[var(--surface-alt)] px-3 py-2.5 text-xs"
+          :class="!k.enabled ? 'opacity-60' : ''"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="font-semibold text-[var(--ink)]">{{ k.name }}</span>
+                <code class="mono rounded bg-[var(--surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--muted)]">
+                  {{ k.key_prefix }}…
+                </code>
+                <span class="badge badge-blue">{{ roleLabel(k.role) }}</span>
+                <span class="badge" :class="k.enabled ? 'badge-green' : 'badge-red'">
+                  {{ k.enabled ? '启用' : '停用' }}
+                </span>
+              </div>
+              <div class="mt-1 flex flex-wrap items-center gap-2 text-[10.5px] text-[var(--muted)]">
+                <span>创建：{{ k.created_at }}</span>
+                <span>最近调用：{{ k.last_used_at || '尚未使用' }}</span>
+                <span v-if="k.allowed_tags && k.allowed_tags.length > 0" class="text-[var(--accent)]">
+                  限 {{ k.allowed_tags.map((t) => `#${t}`).join(' ') }}
+                </span>
+              </div>
+            </div>
+            <div class="flex shrink-0 items-center gap-1">
+              <button type="button" class="btn btn-xs" @click="toggleApiKeyStatus(k)">
+                <Power class="h-3 w-3" />
+                {{ k.enabled ? '停用' : '启用' }}
+              </button>
+              <button type="button" class="btn btn-danger btn-xs" @click="removeApiKey(k)">
+                <Trash2 class="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 开放 API 与 Webhook HMAC 验签接入文档弹窗 -->
+    <div
+      v-if="showApiDocsModal"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="showApiDocsModal = false"
+    >
+      <div class="modal-panel max-h-[88dvh] w-full max-w-2xl space-y-4 overflow-y-auto p-6">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 class="flex items-center gap-1.5 text-[15.5px] font-semibold text-[var(--ink)]">
+              <Code2 class="h-4.5 w-4.5 text-[var(--accent)]" />
+              TG-Hub 开放 API 与 Webhook 自动化接入指南
+            </h3>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
+              支持通过 <code>X-API-Key</code> 或 <code>Authorization: Bearer</code> 从 n8n / Zapier / Python / ERP 自动化调度全站接口。
+            </p>
+          </div>
+          <div class="segmented">
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'segmented-btn-active': apiDocsTab === 'curl' }"
+              @click="apiDocsTab = 'curl'"
+            >
+              REST API (cURL)
+            </button>
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'segmented-btn-active': apiDocsTab === 'webhook' }"
+              @click="apiDocsTab = 'webhook'"
+            >
+              Webhook HMAC 验签
+            </button>
+          </div>
+        </div>
+
+        <div v-if="apiDocsTab === 'curl'" class="space-y-2.5 text-xs">
+          <div class="flex items-center justify-between">
+            <span class="font-medium text-[var(--ink-secondary)]">常用自动化 cURL 调用示例（跨源调用已自动放行 CSRF 校验）：</span>
+            <button
+              type="button"
+              class="btn btn-primary btn-xs"
+              @click="copyDocSnippet(apiCurlGuide, 'cURL 示例')"
+            >
+              <Copy class="h-3 w-3" />
+              复制全部示例
+            </button>
+          </div>
+          <pre class="mono overflow-x-auto whitespace-pre rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3.5 text-[11.5px] leading-relaxed text-[var(--ink)]">{{ apiCurlGuide }}</pre>
+        </div>
+
+        <div v-else class="space-y-2.5 text-xs">
+          <div class="flex items-center justify-between">
+            <span class="font-medium text-[var(--ink-secondary)]">出站 JSON 事件请求头：<code>X-TGHub-Event</code> 与 <code>X-TGHub-Signature-256</code></span>
+            <button
+              type="button"
+              class="btn btn-primary btn-xs"
+              @click="copyDocSnippet(webhookVerifyGuide, 'HMAC 验签代码')"
+            >
+              <Copy class="h-3 w-3" />
+              复制验签代码
+            </button>
+          </div>
+          <pre class="mono overflow-x-auto whitespace-pre rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3.5 text-[11.5px] leading-relaxed text-[var(--ink)]">{{ webhookVerifyGuide }}</pre>
+        </div>
+
+        <div class="flex justify-end pt-1">
+          <button type="button" class="btn" @click="showApiDocsModal = false">关闭</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>

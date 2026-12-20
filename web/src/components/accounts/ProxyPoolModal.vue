@@ -5,8 +5,8 @@
  * 支持批量导入/去重保存代理节点、全池并发连通测速、实时展示每个代理绑定的账号密度、
  * 按「最少绑号 + 最低延迟」均衡分配给已勾选账号，以及坏代理一键平滑故障迁移。
  */
-import { ref, watch } from 'vue'
-import { Activity, ArrowRightLeft, Download, Globe, Plus, RefreshCw, Trash2, X } from 'lucide-vue-next'
+import { computed, ref, watch } from 'vue'
+import { Activity, ArrowRightLeft, Check, Download, FileSpreadsheet, Globe, Pencil, Plus, RefreshCw, Search, Trash2, X } from 'lucide-vue-next'
 import { api, type ProxyPoolItem, type ProxyType } from '../../api/client'
 import { askConfirm, toast } from '../../stores/app'
 import AppSelect from '../AppSelect.vue'
@@ -31,6 +31,84 @@ const summary = ref({ total: 0, ok: 0, failed: 0, untested: 0 })
 const importLines = ref('')
 const importType = ref<ProxyType>('socks5')
 const importNote = ref('')
+const statusFilter = ref<'all' | 'ok' | 'failed' | 'untested'>('all')
+const searchQuery = ref('')
+const editingNoteId = ref<string | null>(null)
+const editingNoteDraft = ref('')
+const savingNote = ref(false)
+
+const filteredProxies = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase()
+  return proxies.value.filter((p) => {
+    if (statusFilter.value !== 'all' && p.status !== statusFilter.value) return false
+    if (!q) return true
+    return (
+      p.endpoint.toLowerCase().includes(q) ||
+      (p.note || '').toLowerCase().includes(q) ||
+      (p.username || '').toLowerCase().includes(q) ||
+      (p.last_error || '').toLowerCase().includes(q)
+    )
+  })
+})
+
+function startEditNote(p: ProxyPoolItem) {
+  editingNoteId.value = p.id
+  editingNoteDraft.value = p.note || ''
+}
+
+function cancelEditNote() {
+  editingNoteId.value = null
+  editingNoteDraft.value = ''
+}
+
+async function saveEditNote(p: ProxyPoolItem) {
+  if (savingNote.value) return
+  savingNote.value = true
+  try {
+    const res = await api.updateProxy(p.id, { note: editingNoteDraft.value.trim() })
+    p.note = res.note
+    editingNoteId.value = null
+    toast('已更新代理节点备注', 'success')
+  } catch (e: any) {
+    toast(e.message || '保存备注失败', 'error')
+  } finally {
+    savingNote.value = false
+  }
+}
+
+function safeCsvCell(raw: string | number | null | undefined): string {
+  const s = String(raw ?? '')
+  const neutralized = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s
+  return `"${neutralized.replace(/"/g, '""')}"`
+}
+
+function exportProxiesCsv() {
+  const list = filteredProxies.value
+  if (list.length === 0) return toast('当前筛选范围内没有代理可导出', 'info')
+  const header = ['节点地址', '协议', '认证用户', '状态', '延迟(ms)', '已绑账号数', '备注', '最近检测', '最近错误']
+  const rows = list.map((p) => [
+    p.endpoint,
+    p.proxy_type,
+    p.username || '',
+    proxyStatusLabel(p.status),
+    p.latency_ms > 0 ? p.latency_ms : '',
+    p.bound_accounts,
+    p.note || '',
+    p.last_checked_at || '',
+    p.last_error || '',
+  ])
+  const csv = '\uFEFF' + [header, ...rows].map((r) => r.map(safeCsvCell).join(',')).join('\n') + '\n'
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `tg-proxy-pool-${Date.now()}.csv`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+  toast(`已导出 ${list.length} 条代理池对账 CSV（密码已脱敏）`, 'success')
+}
 
 watch(
   () => props.open,
@@ -269,13 +347,58 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
             @click="exportHealthyProxies"
           >
             <Download class="h-3.5 w-3.5" />
-            导出健康节点 ({{ summary.ok }})
+            导出健康 TXT ({{ summary.ok }})
+          </button>
+          <button
+            v-if="summary.total > 0"
+            class="btn btn-xs"
+            title="导出当前筛选范围内的代理资产台账 CSV（含备注、延迟与绑号数，密码脱敏）"
+            @click="exportProxiesCsv"
+          >
+            <FileSpreadsheet class="h-3.5 w-3.5" />
+            导出 CSV ({{ filteredProxies.length }})
           </button>
         </div>
         <button class="btn btn-xs" :disabled="loading" @click="loadProxies">
           <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': loading }" />
           刷新
         </button>
+      </div>
+
+      <!-- 检索与状态筛选栏 -->
+      <div
+        v-if="summary.total > 0"
+        class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] bg-[var(--surface)] px-6 py-2 text-xs"
+      >
+        <div class="flex items-center gap-1 rounded-[6px] bg-[var(--surface-alt)] p-0.5">
+          <button
+            v-for="tab in [
+              { k: 'all', l: `全部 (${summary.total})` },
+              { k: 'ok', l: `健康 (${summary.ok})` },
+              { k: 'failed', l: `失效 (${summary.failed})` },
+              { k: 'untested', l: `未测 (${summary.untested})` },
+            ]"
+            :key="tab.k"
+            type="button"
+            class="cursor-pointer rounded-[4px] px-2.5 py-1 text-[11px] font-medium transition-colors"
+            :class="
+              statusFilter === tab.k
+                ? 'bg-[var(--ink-field)] text-[var(--ink-field-text)]'
+                : 'text-[var(--muted)] hover:text-[var(--ink)]'
+            "
+            @click="statusFilter = tab.k as any"
+          >
+            {{ tab.l }}
+          </button>
+        </div>
+        <div class="relative w-60 max-w-full">
+          <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+          <input
+            v-model="searchQuery"
+            class="input !py-1 !pl-8 !text-xs"
+            placeholder="搜索 IP / 端口 / 备注 / 用户…"
+          />
+        </div>
       </div>
 
       <!-- 折叠导入抽屉 -->
@@ -326,12 +449,12 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
             </tr>
           </thead>
           <tbody>
-            <tr v-if="proxies.length === 0">
+            <tr v-if="filteredProxies.length === 0">
               <td colspan="5" class="py-12 text-center text-xs text-[var(--muted)]">
-                暂无保存的代理资产，点击左上角「批量导入代理」建立可复用代理库。
+                {{ proxies.length === 0 ? '暂无保存的代理资产，点击左上角「批量导入代理」建立可复用代理库。' : '当前筛选条件下没有匹配的代理节点。' }}
               </td>
             </tr>
-            <tr v-for="p in proxies" :key="p.id">
+            <tr v-for="p in filteredProxies" :key="p.id">
               <td>
                 <div class="mono text-xs font-semibold text-[var(--ink)]">{{ p.endpoint }}</div>
                 <div class="mt-0.5 text-[11px] text-[var(--muted)]">
@@ -358,8 +481,45 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
                 </span>
               </td>
               <td class="text-xs text-[var(--muted)]">
-                <div v-if="p.note" class="text-[var(--ink-secondary)]">{{ p.note }}</div>
-                <div class="tabular-nums text-[11px]">{{ p.last_checked_at || '尚未测速' }}</div>
+                <div v-if="editingNoteId === p.id" class="flex items-center gap-1">
+                  <input
+                    v-model="editingNoteDraft"
+                    class="input !w-40 !py-0.5 !text-xs"
+                    placeholder="供应商 / 地区 / 到期日…"
+                    @keyup.enter="saveEditNote(p)"
+                    @keyup.esc="cancelEditNote"
+                  />
+                  <button
+                    type="button"
+                    class="btn btn-primary btn-xs !px-1.5"
+                    :disabled="savingNote"
+                    title="保存备注"
+                    @click="saveEditNote(p)"
+                  >
+                    <Check class="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-xs !px-1.5"
+                    title="取消"
+                    @click="cancelEditNote"
+                  >
+                    <X class="h-3 w-3" />
+                  </button>
+                </div>
+                <div v-else class="group/note flex items-center gap-1.5">
+                  <span v-if="p.note" class="text-[var(--ink-secondary)]">{{ p.note }}</span>
+                  <span v-else class="text-[11px] opacity-55">无备注</span>
+                  <button
+                    type="button"
+                    class="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--muted)] opacity-60 transition hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] group-hover/note:opacity-100"
+                    title="编辑节点备注（供应商/地区/到期日）"
+                    @click="startEditNote(p)"
+                  >
+                    <Pencil class="h-3 w-3" />
+                  </button>
+                </div>
+                <div class="mt-0.5 tabular-nums text-[11px]">{{ p.last_checked_at || '尚未测速' }}</div>
               </td>
               <td class="text-right">
                 <div class="inline-flex items-center gap-1">

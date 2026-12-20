@@ -720,6 +720,9 @@ export interface RelayPreset {
   active_start?: string | null
   active_end?: string | null
   standby_tag?: string
+  backfill_count?: number
+  skip_forwarded?: boolean
+  skip_media_only?: boolean
   created_at: string
   updated_at: string
 }

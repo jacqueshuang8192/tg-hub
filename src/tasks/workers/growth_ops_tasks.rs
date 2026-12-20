@@ -128,8 +128,14 @@ pub(super) async fn run_invite_group(
         let Some(acc) = acc_map.get(aid) else {
             continue;
         };
-        let Ok(lease) = mgr.acquire_account_session(acc, &settings).await else {
-            continue;
+        let lease = match mgr.acquire_account_session(acc, &settings).await {
+            Ok(l) => l,
+            Err(e) => {
+                let err_str = e.to_string();
+                mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
+                mgr.append_log(&acc.phone, "批量拉人进群", "失败", &err_str);
+                continue;
+            }
         };
         let target_peer = if let Some(gid) = group_id_opt {
             load_dialog_map(lease.client(), cancel)
@@ -259,6 +265,10 @@ pub(super) async fn run_invite_group(
                 task.failed += 1;
                 let note = safe_invocation_error(&e);
                 mgr.record_item(&task.id, &item_key, seq, &slot.label, raw_target, "失败", &note);
+                mgr.record_account_runtime_issue_from_note(&slot.account_id, &note);
+                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) || is_peer_flood_error(&e) {
+                    slot.retired = Some(note);
+                }
                 mgr.save_task_snapshot(task);
                 continue;
             }
@@ -563,10 +573,12 @@ pub(super) async fn run_post_engage(
         let lease = match mgr.acquire_account_session(acc, &settings).await {
             Ok(l) => l,
             Err(e) => {
+                let err_str = e.to_string();
+                mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
                 seq += 1;
                 task.processed += 1;
                 task.failed += 1;
-                mgr.record_item(&task.id, &item_key, seq, &label, &cfg.post_link, "失败", &e.to_string());
+                mgr.record_item(&task.id, &item_key, seq, &label, &cfg.post_link, "失败", &err_str);
                 mgr.save_task_snapshot(task);
                 continue;
             }
@@ -770,6 +782,9 @@ pub(super) async fn run_post_engage(
         } else {
             task.failed += 1;
         }
+        for err in &errors {
+            mgr.record_account_runtime_issue_from_note(&acc.id, err);
+        }
         mgr.record_item(
             &task.id,
             &item_key,
@@ -875,15 +890,18 @@ pub(super) async fn run_spam_appeal(
         let lease = match mgr.acquire_account_session(&acc, &settings).await {
             Ok(l) => l,
             Err(e) => {
+                let err_str = e.to_string();
+                mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
                 seq += 1;
                 task.processed += 1;
                 task.failed += 1;
-                mgr.record_item(&task.id, &item_key, seq, &label, "@SpamBot", "失败", &e.to_string());
+                mgr.record_item(&task.id, &item_key, seq, &label, "@SpamBot", "失败", &err_str);
                 mgr.save_task_snapshot(task);
                 continue;
             }
         };
         let client = lease.client();
+        let mut resolve_err_note: Option<String> = None;
         let bot_peer = match tokio::time::timeout(
             Duration::from_secs(15),
             client.resolve_username("SpamBot"),
@@ -891,13 +909,20 @@ pub(super) async fn run_spam_appeal(
         .await
         {
             Ok(Ok(Some(p))) => p.to_ref().await.ok().flatten(),
+            Ok(Err(e)) => {
+                let err_str = safe_invocation_error(&e);
+                mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
+                resolve_err_note = Some(err_str);
+                None
+            }
             _ => None,
         };
         let Some(bot_ref) = bot_peer else {
             seq += 1;
             task.processed += 1;
             task.failed += 1;
-            mgr.record_item(&task.id, &item_key, seq, &label, "@SpamBot", "失败", "无法解析 @SpamBot");
+            let err_note = resolve_err_note.unwrap_or_else(|| "无法解析 @SpamBot".to_string());
+            mgr.record_item(&task.id, &item_key, seq, &label, "@SpamBot", "失败", &err_note);
             mgr.save_task_snapshot(task);
             continue;
         };
@@ -1063,10 +1088,12 @@ pub(super) async fn run_clean_dialogs(
         let lease = match mgr.acquire_account_session(acc, &settings).await {
             Ok(l) => l,
             Err(e) => {
+                let err_str = e.to_string();
+                mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
                 seq += 1;
                 task.processed += 1;
                 task.failed += 1;
-                mgr.record_item(&task.id, &item_key, seq, &label, &cfg.scope, "失败", &e.to_string());
+                mgr.record_item(&task.id, &item_key, seq, &label, &cfg.scope, "失败", &err_str);
                 mgr.save_task_snapshot(task);
                 continue;
             }
@@ -1107,6 +1134,7 @@ pub(super) async fn run_clean_dialogs(
 
         let mut cleaned = 0usize;
         let mut clean_errs = 0usize;
+        let mut fatal_clean_err: Option<String> = None;
         for pref in to_clean {
             if cancel.is_cancelled() {
                 break;
@@ -1121,24 +1149,40 @@ pub(super) async fn run_clean_dialogs(
             };
             match tokio::time::timeout(Duration::from_secs(12), client.invoke(&req)).await {
                 Ok(Ok(_)) => cleaned += 1,
-                _ => clean_errs += 1,
+                Ok(Err(e)) => {
+                    clean_errs += 1;
+                    let err_str = safe_invocation_error(&e);
+                    mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
+                    if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                        fatal_clean_err = Some(err_str);
+                        break;
+                    }
+                }
+                Err(_) => clean_errs += 1,
             }
             tokio::time::sleep(Duration::from_millis(350)).await;
         }
 
         seq += 1;
         task.processed += 1;
-        task.succeeded += 1;
-        let note = format!(
-            "已清理 {cleaned} 个对话{}",
-            if clean_errs > 0 {
-                format!("（{clean_errs} 个失败）")
-            } else {
-                String::new()
-            }
-        );
-        mgr.record_item(&task.id, &item_key, seq, &label, &cfg.scope, "成功", &note);
-        mgr.append_log(&acc.phone, "回收号清理会话", "成功", &note);
+        if let Some(fatal_msg) = fatal_clean_err {
+            task.failed += 1;
+            let note = format!("已清理 {cleaned} 个后账号异常中止：{fatal_msg}");
+            mgr.record_item(&task.id, &item_key, seq, &label, &cfg.scope, "失败", &note);
+            mgr.append_log(&acc.phone, "回收号清理会话", "失败", &note);
+        } else {
+            task.succeeded += 1;
+            let note = format!(
+                "已清理 {cleaned} 个对话{}",
+                if clean_errs > 0 {
+                    format!("（{clean_errs} 个失败）")
+                } else {
+                    String::new()
+                }
+            );
+            mgr.record_item(&task.id, &item_key, seq, &label, &cfg.scope, "成功", &note);
+            mgr.append_log(&acc.phone, "回收号清理会话", "成功", &note);
+        }
         mgr.save_task_snapshot(task);
     }
 

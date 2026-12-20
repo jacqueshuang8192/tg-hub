@@ -1444,6 +1444,82 @@ pub(super) async fn run_auto_reply(
                                 },
                                 Err(e) => Err(e.to_string()),
                             }
+                        } else if let Some(ref doc_raw) = rule
+                            .file_path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            match crate::config::resolve_safe_upload_path(&mgr.uploads_dir, doc_raw) {
+                                Ok(safe_p) => match tokio::fs::read(&safe_p).await {
+                                    Ok(bytes) => {
+                                        let fname = safe_p
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("attachment.bin")
+                                            .to_string();
+                                        let cached_media = sess.photo_cache.get(*doc_raw).cloned();
+                                        let wres = request_with_wait(
+                                            &mgr.limiter,
+                                            &sess.account_id,
+                                            &target_key,
+                                            cancel,
+                                            |label, rem| {
+                                                if rem > 0 {
+                                                    task.countdown = format!("{label} {rem}s");
+                                                    mgr.emit_task_countdown(task);
+                                                }
+                                            },
+                                            || {
+                                                let client = sess_client.clone();
+                                                let rendered_c = rendered.clone();
+                                                let fname_c = fname.clone();
+                                                let bytes_ref = &bytes;
+                                                let cached_ref = cached_media.as_ref();
+                                                let no_wp = rule.no_webpage;
+                                                async move {
+                                                    send_document_with_cache(
+                                                        &client,
+                                                        g_peer,
+                                                        &rendered_c,
+                                                        parse_mode,
+                                                        &fname_c,
+                                                        bytes_ref,
+                                                        cached_ref,
+                                                        Some(g_mid),
+                                                        no_wp,
+                                                        false,
+                                                    )
+                                                    .await
+                                                    .map(|(_, m)| m)
+                                                }
+                                            },
+                                        )
+                                        .await;
+                                        task.countdown.clear();
+                                        match wres {
+                                            Ok(new_media) => {
+                                                if let Some(m) = new_media {
+                                                    sess.photo_cache.insert(doc_raw.to_string(), m);
+                                                }
+                                                Ok(())
+                                            }
+                                            Err(WaitOutcome::Stopped) => break 'group_loop,
+                                            Err(WaitOutcome::Error(e)) => {
+                                                let msg = safe_invocation_error(&e);
+                                                if is_fatal_auto_reply_error(&e) {
+                                                    hit_fatal_reason = Some(msg.clone());
+                                                } else if let Some(wk) = extract_wait_error(&e) {
+                                                    mgr.limiter.defer(&sess.account_id, &target_key, wk);
+                                                }
+                                                Err(msg)
+                                            }
+                                        }
+                                    }
+                                    Err(e) => Err(format!("读取规则附件失败: {e}")),
+                                },
+                                Err(e) => Err(e.to_string()),
+                            }
                         } else {
                             let wres = request_with_wait(
                                 &mgr.limiter,

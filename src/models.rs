@@ -869,6 +869,15 @@ pub struct RelayPreset {
     /// 可选 7×24 异常掉线热备替补标签池（读取号或跨号发布号掉线时自动拉起健康号接管）
     #[serde(default)]
     pub standby_tag: String,
+    /// 首次启动无历史水位时自动回溯搬运的源频道最近历史帖条数（0 表示仅搬新帖，最大 30）
+    #[serde(default)]
+    pub backfill_count: usize,
+    /// 跳过源频道中的二手转发帖（存在 `forward_header`）
+    #[serde(default)]
+    pub skip_forwarded: bool,
+    /// 跳过无文字说明的纯媒体/贴纸/语音帖
+    #[serde(default)]
+    pub skip_media_only: bool,
     pub created_at: String,
     pub updated_at: String,
 }

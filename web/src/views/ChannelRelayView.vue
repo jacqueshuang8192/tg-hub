@@ -28,6 +28,7 @@ const targets = ref<BroadcastTarget[]>([])
 const pollIntervalSecs = ref(15)
 const sendInterval = ref(3)
 const sendIntervalMax = ref<number | string>(6)
+const backfillCount = ref(0)
 const activeStart = ref('')
 const activeEnd = ref('')
 
@@ -35,6 +36,8 @@ const includeKeywordsText = ref('')
 const excludeKeywordsText = ref('广告\n赞助\n博彩')
 const replacementsText = ref('')
 const stripLinks = ref(false)
+const skipForwarded = ref(false)
+const skipMediaOnly = ref(false)
 const dropAuthor = ref(true)
 const noWebpage = ref(false)
 const silent = ref(false)
@@ -102,6 +105,9 @@ function applyRelayConfigObject(cfg: Partial<RelayPreset>, nameHint?: string) {
   activeStart.value = cfg.active_start || ''
   activeEnd.value = cfg.active_end || ''
   standbyTag.value = cfg.standby_tag || ''
+  backfillCount.value = Math.max(0, Math.min(30, Number(cfg.backfill_count || 0)))
+  skipForwarded.value = Boolean(cfg.skip_forwarded)
+  skipMediaOnly.value = Boolean(cfg.skip_media_only)
 }
 
 function onSelectPreset(id: string) {
@@ -160,6 +166,9 @@ async function saveCurrentAsPreset() {
       active_start: activeStart.value.trim() || null,
       active_end: activeEnd.value.trim() || null,
       standby_tag: standbyTag.value,
+      backfill_count: Math.max(0, Math.min(30, Number(backfillCount.value) || 0)),
+      skip_forwarded: skipForwarded.value,
+      skip_media_only: skipMediaOnly.value,
     })
     await loadRelayPresets(true)
     selectedPresetId.value = saved.id
@@ -196,6 +205,8 @@ async function removeSelectedPreset() {
 // 在线洗稿与过滤规则试跑预览状态
 const showPreviewBox = ref(false)
 const sampleText = ref('')
+const sampleIsForwarded = ref(false)
+const sampleHasMedia = ref(false)
 const previewBusy = ref(false)
 const previewResult = ref<{
   passed: boolean
@@ -208,7 +219,9 @@ const previewResult = ref<{
 
 async function runRelayPreview() {
   if (previewBusy.value) return
-  if (!sampleText.value.trim()) return toast('请先粘贴一条源频道示例消息', 'error')
+  if (!sampleText.value.trim() && !sampleHasMedia.value) {
+    return toast('请先粘贴一条源频道示例消息（或勾选「含媒体附件」）', 'error')
+  }
   previewBusy.value = true
   try {
     previewResult.value = await api.previewRelayPipeline({
@@ -227,6 +240,10 @@ async function runRelayPreview() {
       append_footer: appendFooter.value.trim(),
       ai_rewrite: aiRewrite.value,
       ai_prompt: aiPrompt.value.trim(),
+      skip_forwarded: skipForwarded.value,
+      skip_media_only: skipMediaOnly.value,
+      sample_is_forwarded: sampleIsForwarded.value,
+      sample_has_media: sampleHasMedia.value,
     })
   } catch (e: any) {
     toast(e.message || '预览洗稿规则失败', 'error')
@@ -309,8 +326,17 @@ async function startRelay() {
       active_start: activeStart.value.trim() || null,
       active_end: activeEnd.value.trim() || null,
       standby_tag: standbyTag.value,
+      backfill_count: Math.max(0, Math.min(30, Number(backfillCount.value) || 0)),
+      skip_forwarded: skipForwarded.value,
+      skip_media_only: skipMediaOnly.value,
     })
-    toast('7×24 频道实时搬运任务已启动（已记录最新水位）', 'success')
+    const bf = Math.max(0, Math.min(30, Number(backfillCount.value) || 0))
+    toast(
+      bf > 0
+        ? `7×24 频道实时搬运任务已启动（冷启动回溯最近 ${bf} 条历史帖）`
+        : '7×24 频道实时搬运任务已启动（已记录最新水位）',
+      'success',
+    )
     store.detailTaskId = task.id
     taskName.value = ''
   } catch (e: any) {
@@ -460,7 +486,7 @@ async function del(id: string) {
       </div>
 
       <!-- 节奏与值守窗口 -->
-      <div class="grid grid-cols-2 gap-3 md:grid-cols-5">
+      <div class="grid grid-cols-2 gap-3 md:grid-cols-6">
         <div>
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">轮询间隔（秒）</label>
           <input v-model.number="pollIntervalSecs" type="number" min="5" max="3600" class="input tabular-nums" />
@@ -472,6 +498,15 @@ async function del(id: string) {
         <div>
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">随机上限（秒）</label>
           <input v-model="sendIntervalMax" type="number" min="0" max="3600" class="input tabular-nums" placeholder="固定" />
+        </div>
+        <div>
+          <label
+            class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]"
+            title="新开频道首次启动时，自动搬运源频道最近 N 条历史帖（0 表示跳过历史，最大 30）"
+          >
+            冷启动回溯（条）
+          </label>
+          <input v-model.number="backfillCount" type="number" min="0" max="30" class="input tabular-nums" placeholder="0" />
         </div>
         <div class="col-span-2">
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">活跃搬运时段（留空 7×24 全天）</label>
@@ -520,6 +555,14 @@ async function del(id: string) {
           <label class="flex cursor-pointer items-center gap-1.5 text-[var(--ink-secondary)]">
             <input v-model="stripLinks" type="checkbox" />
             <span>自动剥离原文外链与 @引流号</span>
+          </label>
+          <label class="flex cursor-pointer items-center gap-1.5 text-[var(--ink-secondary)]">
+            <input v-model="skipForwarded" type="checkbox" />
+            <span>跳过二手转发帖</span>
+          </label>
+          <label class="flex cursor-pointer items-center gap-1.5 text-[var(--ink-secondary)]">
+            <input v-model="skipMediaOnly" type="checkbox" />
+            <span>跳过纯媒体无文案帖</span>
           </label>
           <label class="flex cursor-pointer items-center gap-1.5 text-[var(--ink-secondary)]">
             <input v-model="noWebpage" type="checkbox" />
@@ -587,12 +630,22 @@ async function del(id: string) {
           <button
             type="button"
             class="btn btn-primary btn-xs"
-            :disabled="previewBusy || !sampleText.trim()"
+            :disabled="previewBusy || (!sampleText.trim() && !sampleHasMedia)"
             @click="runRelayPreview"
           >
             <Play class="h-3 w-3" />
             {{ previewBusy ? '试跑中…' : '运行模拟测试' }}
           </button>
+        </div>
+        <div class="flex flex-wrap items-center gap-4 text-[11.5px] text-[var(--ink-secondary)]">
+          <label class="flex cursor-pointer items-center gap-1.5">
+            <input v-model="sampleIsForwarded" type="checkbox" />
+            <span>模拟为二手转发帖</span>
+          </label>
+          <label class="flex cursor-pointer items-center gap-1.5">
+            <input v-model="sampleHasMedia" type="checkbox" />
+            <span>模拟包含图片/视频/贴纸媒体</span>
+          </label>
         </div>
         <textarea
           v-model="sampleText"

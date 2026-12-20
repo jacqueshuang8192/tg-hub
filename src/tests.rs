@@ -992,6 +992,9 @@ fn test_mysql_storage_full_roundtrip() {
             active_start: None,
             active_end: None,
             standby_tag: "standby".into(),
+            backfill_count: 5,
+            skip_forwarded: true,
+            skip_media_only: false,
             created_at: now.clone(),
             updated_at: now.clone(),
         })
@@ -5685,6 +5688,9 @@ fn test_round25_relay_presets_and_backup_roundtrip() {
         active_start: Some("08:00".into()),
         active_end: Some("23:30".into()),
         standby_tag: "standby_relay".into(),
+        backfill_count: 10,
+        skip_forwarded: true,
+        skip_media_only: true,
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -6773,6 +6779,298 @@ fn test_round32_kb_bulk_import_and_pending_auto_delete_metrics() {
         },
     );
     assert_eq!(pending_auto_delete_count(&st), 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round33_relay_backfill_content_filters_and_rbac() {
+    use crate::auth::role_allows_route;
+    use crate::tasks::workers::{compute_backfill_watermark, should_skip_relay_content};
+
+    // 1. 冷启动历史回溯高水位计算
+    let newest = vec![105, 104, 103, 102, 101, 100];
+    assert_eq!(compute_backfill_watermark(&[], 5), 0);
+    assert_eq!(compute_backfill_watermark(&newest, 0), 105);
+    assert_eq!(compute_backfill_watermark(&newest, 3), 102); // >102 => 103,104,105 共 3 条
+    assert_eq!(compute_backfill_watermark(&newest, 6), 0); // 刚好等于总数 => 回溯全部
+    assert_eq!(compute_backfill_watermark(&newest, 50), 0); // 上限截断 30 => 回溯全部
+
+    // 2. 内容类型前置过滤：跳过二手转发帖 & 跳过纯媒体无文案帖
+    assert!(should_skip_relay_content("原帖正文", false, true, true, false).is_some());
+    assert!(should_skip_relay_content("原帖正文", false, true, false, false).is_none());
+    assert!(should_skip_relay_content("   ", true, false, false, true).is_some());
+    assert!(should_skip_relay_content("带文案的图片帖", true, false, false, true).is_none());
+    assert!(should_skip_relay_content("", true, false, false, false).is_none());
+
+    // 3. 新路由 RBAC 边界
+    assert!(role_allows_route("support", "POST", "/api/inbox/handover"));
+    assert!(role_allows_route("support", "POST", "/api/accounts/acc1/messages/forward"));
+    assert!(!role_allows_route("support", "PATCH", "/api/proxies/p1"));
+    assert!(role_allows_route("operator", "PATCH", "/api/proxies/p1"));
+    assert!(role_allows_route("admin", "PATCH", "/api/proxies/p1"));
+}
+
+#[tokio::test]
+async fn test_round33_inbox_handover_and_proxy_meta_update() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::history::{HandoverInboxReq, handover_inbox_dialogs};
+    use crate::api::system::proxies::{UpdateProxyReq, update_proxy};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, DialogNoteRecord, PanelUser, ProxyPoolEntry, ProxyType,
+        SseEvent,
+    };
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r33_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("tg_panel.sqlite3"),
+            tmp.join("detection_sent.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_jwt_secret_key".into(),
+        cookie_secure: false,
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        trust_proxy: false,
+    };
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    let now = now_str();
+    let mk_acc = |id: &str, tag: &str| AccountRecord {
+        id: id.into(),
+        phone: format!("+10000{id}"),
+        session_path: format!("{id}.session"),
+        json_path: format!("{id}.json"),
+        fingerprint: id.into(),
+        name: id.into(),
+        username: id.into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_note: String::new(),
+        restriction_checked_at: now.clone(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        is_master: false,
+        tags: vec![tag.into()],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_account(&mk_acc("acc_eu", "欧洲")).unwrap();
+    st.upsert_account(&mk_acc("acc_us", "北美")).unwrap();
+
+    for uname in ["alice", "bob"] {
+        st.upsert_panel_user(&PanelUser {
+            id: format!("u_{uname}"),
+            username: uname.into(),
+            password_hash: "dummy".into(),
+            role: "support".into(),
+            enabled: true,
+            remark: String::new(),
+            token_version: 1,
+            allowed_tags: vec![],
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    }
+
+    for (aid, did, status) in [
+        ("acc_eu", 1001i64, "following"),
+        ("acc_us", 1002i64, "following"),
+        ("acc_eu", 1003i64, "resolved"),
+    ] {
+        st.upsert_dialog_note(&DialogNoteRecord {
+            account_id: aid.into(),
+            dialog_id: did,
+            assignee: "alice".into(),
+            note: "跟进中".into(),
+            status: status.into(),
+            follow_up_at: String::new(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    }
+
+    let mk_principal = |username: &str, role: &str, tags: Vec<&str>| AuthPrincipal {
+        username: username.into(),
+        role: role.into(),
+        is_primary_admin: role == "admin",
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: tags.into_iter().map(String::from).collect(),
+    };
+
+    // 1. support 角色禁止交接同事名下会话
+    let forbidden_res = handover_inbox_dialogs(
+        State(state.clone()),
+        Extension(mk_principal("bob", "support", vec![])),
+        Json(HandoverInboxReq {
+            from_assignee: "alice".into(),
+            mode: "transfer".into(),
+            to_assignee: "bob".into(),
+            include_resolved: false,
+            account_ids: vec![],
+        }),
+    )
+    .await;
+    assert!(forbidden_res.is_err());
+
+    // 2. alice 将本人名下进行中会话转交给 bob（自动跳过已解决记录）
+    let Json(ok_xfer) = handover_inbox_dialogs(
+        State(state.clone()),
+        Extension(mk_principal("alice", "support", vec![])),
+        Json(HandoverInboxReq {
+            from_assignee: "alice".into(),
+            mode: "transfer".into(),
+            to_assignee: "bob".into(),
+            include_resolved: false,
+            account_ids: vec![],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_xfer["count"], 2);
+    assert_eq!(st.get_dialog_note("acc_eu", 1001).unwrap().unwrap().assignee, "bob");
+    assert_eq!(st.get_dialog_note("acc_us", 1002).unwrap().unwrap().assignee, "bob");
+    assert_eq!(st.get_dialog_note("acc_eu", 1003).unwrap().unwrap().assignee, "alice");
+
+    // 3. 标签隔离运营员（仅限「欧洲」）将 bob 名下会话释放回未认领池：仅释放 acc_eu，acc_us 受隔离保护
+    let Json(scoped_rel) = handover_inbox_dialogs(
+        State(state.clone()),
+        Extension(mk_principal("op_eu", "operator", vec!["欧洲"])),
+        Json(HandoverInboxReq {
+            from_assignee: "bob".into(),
+            mode: "transfer".into(),
+            to_assignee: String::new(),
+            include_resolved: false,
+            account_ids: vec![],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(scoped_rel["count"], 1);
+    let eu_note = st.get_dialog_note("acc_eu", 1001).unwrap().unwrap();
+    assert_eq!(eu_note.assignee, "");
+    assert_eq!(eu_note.status, "open");
+    assert_eq!(st.get_dialog_note("acc_us", 1002).unwrap().unwrap().assignee, "bob");
+
+    // 4. 管理员将 bob 剩余进行中会话一键批量标为已解决
+    let Json(batch_res) = handover_inbox_dialogs(
+        State(state.clone()),
+        Extension(mk_principal("admin", "admin", vec![])),
+        Json(HandoverInboxReq {
+            from_assignee: "bob".into(),
+            mode: "resolve".into(),
+            to_assignee: String::new(),
+            include_resolved: false,
+            account_ids: vec![],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(batch_res["count"], 1);
+    assert_eq!(st.get_dialog_note("acc_us", 1002).unwrap().unwrap().status, "resolved");
+
+    // 5. PATCH /api/proxies/{id} 在线编辑代理备注与名称
+    st.upsert_proxy_pool_entries(&[ProxyPoolEntry {
+        id: "px-edit-1".into(),
+        name: "10.1.2.3:1080".into(),
+        proxy_type: ProxyType::Socks5,
+        addr: "10.1.2.3".into(),
+        port: 1080,
+        username: "u1".into(),
+        password: "p1".into(),
+        status: "ok".into(),
+        latency_ms: 42,
+        last_checked_at: now.clone(),
+        last_error: String::new(),
+        note: "初始备注".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    }])
+    .unwrap();
+    let Json(px_upd) = update_proxy(
+        State(state.clone()),
+        Extension(mk_principal("admin", "admin", vec![])),
+        Path("px-edit-1".to_string()),
+        Json(UpdateProxyReq {
+            name: Some("美西专线-A".into()),
+            note: Some("供应商A · 2027-06到期".into()),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(px_upd["ok"], true);
+    assert_eq!(px_upd["note"], "供应商A · 2027-06到期");
+    let persisted = st
+        .list_proxy_pool()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == "px-edit-1")
+        .unwrap();
+    assert_eq!(persisted.name, "美西专线-A");
+    assert_eq!(persisted.note, "供应商A · 2027-06到期");
+
+    let missing_px = update_proxy(
+        State(state),
+        Extension(mk_principal("admin", "admin", vec![])),
+        Path("px-nonexistent".to_string()),
+        Json(UpdateProxyReq {
+            name: None,
+            note: Some("test".into()),
+        }),
+    )
+    .await;
+    assert!(missing_px.is_err());
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

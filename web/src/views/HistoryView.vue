@@ -8,9 +8,7 @@
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  Ban,
   Bookmark,
-  CheckCircle2,
   ChevronUp,
   Clock,
   Copy,
@@ -19,6 +17,7 @@ import {
   Download,
   FileText,
   Filter,
+  Forward,
   KeyRound,
   Languages,
   MessageSquare,
@@ -41,14 +40,15 @@ import {
   type DialogSummary,
   type InboxAgentInfo,
   type InboxSummaryResult,
-  type LeadCrmStatus,
   type LeadPoolEntry,
   type UnifiedInboxItem,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import ChatComposer from '../components/history/ChatComposer.vue'
+import DialogCrmPanel from '../components/history/DialogCrmPanel.vue'
 import DialogListSidebar from '../components/history/DialogListSidebar.vue'
 import MediaLightbox, { type LightboxPayload } from '../components/history/MediaLightbox.vue'
+import MessageForwardModal from '../components/history/MessageForwardModal.vue'
 import { askConfirm, store, toast } from '../stores/app'
 import {
   avatarTone,
@@ -107,21 +107,11 @@ const inboxAgents = ref<InboxAgentInfo[]>([])
 const activeLead = ref<LeadPoolEntry | null>(null)
 const loadingActiveLead = ref(false)
 const showCrmBar = ref(false)
-const crmNoteDraft = ref('')
-const crmQuickTagDraft = ref('')
-const crmFollowUpDraft = ref('')
 const crmSaving = ref(false)
 const editingMsg = ref<ChatMessageItem | null>(null)
 const editingMsgText = ref('')
 const editingMsgBusy = ref(false)
-
-const CRM_STAGE_OPTIONS: { value: LeadCrmStatus; label: string }[] = [
-  { value: 'new', label: '未触达' },
-  { value: 'contacted', label: '已触达' },
-  { value: 'replied', label: '已回复' },
-  { value: 'converted', label: '已转化' },
-  { value: 'ignored', label: '已忽略' },
-]
+const forwardingMsg = ref<ChatMessageItem | null>(null)
 
 const handoffAgentOptions = computed(() => [
   { value: '', label: '未指派（待认领）' },
@@ -196,17 +186,6 @@ function onNotesUpdated(notes: DialogNoteRecord[]) {
   dialogNotesMap.value = next
 }
 
-function toLocalDatetimeInputValue(raw?: string): string {
-  const s = (raw || '').trim()
-  if (!s) return ''
-  return s.replace(' ', 'T').slice(0, 16)
-}
-
-function formatLocalDateTime(dt: Date): string {
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`
-}
-
 function isFollowUpOverdue(raw?: string): boolean {
   const s = (raw || '').trim()
   if (!s) return false
@@ -214,52 +193,17 @@ function isFollowUpOverdue(raw?: string): boolean {
   return !Number.isNaN(ms) && ms <= Date.now()
 }
 
-async function saveDialogFollowUp(value: string) {
-  if (!selectedAccountId.value || !activeDialog.value || crmSaving.value) return
-  crmSaving.value = true
-  try {
-    const cur = activeDialogNote.value
-    const cleaned = value.trim().replace('T', ' ').slice(0, 16)
-    const saved = await api.saveInboxNote({
-      account_id: selectedAccountId.value,
-      dialog_id: activeDialog.value.dialog_id,
-      assignee: cur?.assignee || '__self__',
-      note: crmNoteDraft.value.trim() || cur?.note || '',
-      status: cur?.status || 'following',
-      follow_up_at: cleaned,
-    })
-    dialogNotesMap.value[`${saved.account_id}:${saved.dialog_id}`] = saved
-    crmFollowUpDraft.value = toLocalDatetimeInputValue(saved.follow_up_at)
-    toast(cleaned ? `已设定回访提醒：${cleaned}` : '已清除该对话回访提醒', 'success')
-  } catch (e: any) {
-    toast(e.message || '保存回访提醒失败', 'error')
-  } finally {
-    crmSaving.value = false
-  }
+function onCrmNoteSaved(saved: DialogNoteRecord) {
+  dialogNotesMap.value[`${saved.account_id}:${saved.dialog_id}`] = saved
 }
 
-function applyQuickFollowUp(preset: '2h' | 'tomorrow10' | '24h' | 'clear') {
-  if (preset === 'clear') {
-    void saveDialogFollowUp('')
-    return
-  }
-  const dt = new Date()
-  if (preset === '2h') {
-    dt.setTime(dt.getTime() + 2 * 3600 * 1000)
-  } else if (preset === '24h') {
-    dt.setTime(dt.getTime() + 24 * 3600 * 1000)
-  } else {
-    dt.setDate(dt.getDate() + 1)
-    dt.setHours(10, 0, 0, 0)
-  }
-  void saveDialogFollowUp(formatLocalDateTime(dt))
+function onCrmNoteCleared(payload: { accountId: string; dialogId: number }) {
+  delete dialogNotesMap.value[`${payload.accountId}:${payload.dialogId}`]
 }
 
 watch(
   () => `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}`,
   () => {
-    crmNoteDraft.value = activeDialogNote.value?.note || ''
-    crmFollowUpDraft.value = toLocalDatetimeInputValue(activeDialogNote.value?.follow_up_at)
     if (isPrivateCustomerDialog.value && activeDialog.value) {
       loadActiveLead(activeDialog.value.dialog_id)
     } else {
@@ -277,8 +221,9 @@ async function assignDialogToAgent(targetAssignee: string) {
       account_id: selectedAccountId.value,
       dialog_id: activeDialog.value.dialog_id,
       assignee: targetAssignee,
-      note: crmNoteDraft.value.trim() || cur?.note || '',
+      note: cur?.note || '',
       status: targetAssignee ? 'following' : 'open',
+      follow_up_at: cur?.follow_up_at || undefined,
     })
     dialogNotesMap.value[`${saved.account_id}:${saved.dialog_id}`] = saved
     toast(
@@ -304,8 +249,9 @@ async function toggleClaimDialog() {
       account_id: selectedAccountId.value,
       dialog_id: activeDialog.value.dialog_id,
       assignee: alreadyMine ? '' : '__self__',
-      note: crmNoteDraft.value.trim(),
+      note: cur?.note || '',
       status: alreadyMine ? 'open' : 'following',
+      follow_up_at: cur?.follow_up_at || undefined,
     })
     dialogNotesMap.value[`${saved.account_id}:${saved.dialog_id}`] = saved
     toast(alreadyMine ? '已取消认领该对话' : `已认领该对话（跟进人：${saved.assignee}）`, 'success')
@@ -313,91 +259,6 @@ async function toggleClaimDialog() {
     toast(e.message || '操作失败', 'error')
   } finally {
     crmSaving.value = false
-  }
-}
-
-async function saveDialogCrmNote() {
-  if (!selectedAccountId.value || !activeDialog.value || crmSaving.value) return
-  crmSaving.value = true
-  try {
-    const cur = activeDialogNote.value
-    const saved = await api.saveInboxNote({
-      account_id: selectedAccountId.value,
-      dialog_id: activeDialog.value.dialog_id,
-      assignee: cur?.assignee || '__self__',
-      note: crmNoteDraft.value.trim(),
-      status: cur?.status || 'following',
-    })
-    dialogNotesMap.value[`${saved.account_id}:${saved.dialog_id}`] = saved
-    toast('客服会话备注已保存', 'success')
-  } catch (e: any) {
-    toast(e.message || '保存备注失败', 'error')
-  } finally {
-    crmSaving.value = false
-  }
-}
-
-async function clearDialogCrmNote() {
-  if (!selectedAccountId.value || !activeDialog.value || crmSaving.value) return
-  crmSaving.value = true
-  try {
-    await api.deleteInboxNote(selectedAccountId.value, activeDialog.value.dialog_id)
-    delete dialogNotesMap.value[`${selectedAccountId.value}:${activeDialog.value.dialog_id}`]
-    crmNoteDraft.value = ''
-    crmFollowUpDraft.value = ''
-    toast('已清空该会话的协同备注与认领记录', 'info')
-  } catch (e: any) {
-    toast(e.message || '清空备注失败', 'error')
-  } finally {
-    crmSaving.value = false
-  }
-}
-
-async function quickSaveCustomerToPool(status: LeadCrmStatus) {
-  if (!activeDialog.value || !isPrivateCustomerDialog.value) return
-  try {
-    const res = await api.quickSaveInboxLead({
-      user_id: activeDialog.value.dialog_id,
-      username: activeDialog.value.username || '',
-      name: activeDialog.value.title || '',
-      phone: activeDialog.value.phone || '',
-      status,
-      tag: crmQuickTagDraft.value.trim() || undefined,
-      note: crmNoteDraft.value.trim(),
-    })
-    crmQuickTagDraft.value = ''
-    if (res.lead) {
-      activeLead.value = res.lead
-    } else {
-      loadActiveLead(activeDialog.value.dialog_id)
-    }
-    const labelMap: Record<LeadCrmStatus, string> = {
-      new: '未触达',
-      contacted: '已触达',
-      replied: '已回复',
-      converted: '已转化',
-      ignored: '已忽略',
-    }
-    toast(`已更新客户 CRM 状态为「${labelMap[status]}」`, 'success')
-  } catch (e: any) {
-    toast(e.message || '线索建档失败', 'error')
-  }
-}
-
-async function quickBlacklistCustomer() {
-  if (!activeDialog.value || !isPrivateCustomerDialog.value) return
-  const ok = await askConfirm({
-    title: '一键拉黑该客户（加入私信防重黑名单）',
-    message: `确定将「${activeDialog.value.title}」(${activeDialog.value.dialog_id}) 加入全局私信黑名单？后续监控与私信任务将永久跳过该用户。`,
-    confirmText: '确认拉黑',
-    danger: true,
-  })
-  if (!ok) return
-  try {
-    await api.quickBlacklistInboxUser(activeDialog.value.dialog_id, activeDialog.value.title)
-    toast('已加入全局私信黑名单', 'success')
-  } catch (e: any) {
-    toast(e.message || '拉黑失败', 'error')
   }
 }
 
@@ -831,7 +692,6 @@ const translateEnabled = computed(() => Boolean(store.settings?.translate_enable
 // AI 对话摘要与客户意向评级状态（切对话自动清空）
 const aiSummary = ref<InboxSummaryResult | null>(null)
 const summarizingDialog = ref(false)
-const savingSummaryToCrm = ref(false)
 
 watch(
   () => `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}`,
@@ -863,43 +723,6 @@ async function runAiSummary() {
   } finally {
     summarizingDialog.value = false
   }
-}
-
-async function applyAiSummaryToCrm() {
-  if (!aiSummary.value || !activeDialog.value || savingSummaryToCrm.value) return
-  savingSummaryToCrm.value = true
-  try {
-    const s = aiSummary.value
-    const noteText = s.next_action ? `${s.summary}｜下一步：${s.next_action}` : s.summary
-    const primaryTag = s.suggested_tags[0] || ''
-    const res = await api.quickSaveInboxLead({
-      user_id: activeDialog.value.dialog_id,
-      username: activeDialog.value.username || undefined,
-      name: activeDialog.value.title,
-      phone: activeDialog.value.phone || undefined,
-      status: s.suggested_status,
-      tag: primaryTag || undefined,
-      note: noteText,
-    })
-    if (res.lead) activeLead.value = res.lead
-    toast('已将 AI 对话摘要、意向标签与建议阶段写入 CRM 档案', 'success')
-  } catch (e: any) {
-    toast(e.message || '写入 CRM 失败', 'error')
-  } finally {
-    savingSummaryToCrm.value = false
-  }
-}
-
-function intentBadgeClass(level: string): string {
-  if (level === 'high') return 'badge-green'
-  if (level === 'low') return 'badge-gray'
-  return 'badge-amber'
-}
-
-function intentLabel(level: string): string {
-  if (level === 'high') return '高意向'
-  if (level === 'low') return '低意向'
-  return '中意向'
 }
 
 async function translateMessage(msg: ChatMessageItem) {
@@ -1276,203 +1099,22 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- 私聊客户 CRM 档案直显条（已建档展示来源/标签/阶段切换；未建档支持一键建档入 CRM） -->
-        <div
-          v-if="isPrivateCustomerDialog"
-          class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-4 py-1.5 text-[11.5px]"
-          :class="activeLead ? 'bg-[var(--accent-soft)]/45' : 'bg-[var(--surface-alt)]/75'"
-        >
-          <div class="flex min-w-0 flex-wrap items-center gap-1.5">
-            <span class="inline-flex items-center gap-1 font-semibold text-[var(--accent)]">
-              <Database class="h-3 w-3" />
-              CRM 档案
-            </span>
-            <template v-if="activeLead">
-              <span v-if="activeLead.source_group" class="badge badge-gray !py-0.5 !text-[10.5px]">
-                来源: {{ activeLead.source_group }}
-              </span>
-              <span v-if="activeLead.tag" class="badge badge-blue !py-0.5 !text-[10.5px]">
-                #{{ activeLead.tag }}
-              </span>
-              <span
-                v-if="(activeLead.follow_up_count ?? 0) > 0"
-                class="badge badge-amber !py-0.5 !text-[10.5px] tabular-nums"
-              >
-                已追单 {{ activeLead.follow_up_count }} 次
-              </span>
-              <span v-if="activeLead.note" class="truncate max-w-[240px] text-[var(--ink-secondary)]" :title="activeLead.note">
-                · {{ activeLead.note }}
-              </span>
-            </template>
-            <span v-else-if="loadingActiveLead" class="text-[var(--muted)]">读取客户线索档案中…</span>
-            <span v-else class="text-[var(--muted)]">该私聊客户尚未收录至 CRM 线索池</span>
-          </div>
-          <div v-if="activeLead" class="flex shrink-0 items-center gap-1.5">
-            <span class="text-[11px] text-[var(--muted)]">跟进阶段</span>
-            <AppSelect
-              :model-value="activeLead.status"
-              :options="CRM_STAGE_OPTIONS"
-              size="xs"
-              surface="card"
-              fit
-              align="right"
-              :menu-min-width="118"
-              @update:model-value="quickSaveCustomerToPool"
-            />
-          </div>
-          <div v-else-if="!loadingActiveLead" class="flex shrink-0 flex-wrap items-center gap-1.5">
-            <input
-              v-model="crmQuickTagDraft"
-              class="input !h-6 !w-28 !bg-[var(--surface)] !px-2 !py-0 !text-[11px]"
-              placeholder="客户标签(选填)"
-              @keyup.enter="quickSaveCustomerToPool('replied')"
-            />
-            <button
-              type="button"
-              class="btn btn-xs !bg-[var(--surface)]"
-              @click="quickSaveCustomerToPool('replied')"
-            >
-              一键入 CRM
-            </button>
-            <button
-              type="button"
-              class="btn btn-primary btn-xs"
-              @click="quickSaveCustomerToPool('converted')"
-            >
-              直接标已转化
-            </button>
-          </div>
-        </div>
-
-        <!-- AI 对话摘要与客户意向评级卡片 -->
-        <div
-          v-if="aiSummary"
-          class="space-y-1.5 border-b border-violet-300/60 bg-violet-50/75 px-4 py-2.5 text-xs dark:border-violet-500/30 dark:bg-violet-500/10"
-        >
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex flex-wrap items-center gap-1.5">
-              <Sparkles class="h-3.5 w-3.5 text-violet-600 dark:text-violet-300" />
-              <span class="font-semibold text-violet-900 dark:text-violet-100">AI 对话洞察</span>
-              <span class="badge" :class="intentBadgeClass(aiSummary.intent_level)">
-                {{ intentLabel(aiSummary.intent_level) }}
-              </span>
-              <span
-                v-for="tg in aiSummary.suggested_tags"
-                :key="tg"
-                class="badge badge-blue !py-0 !text-[10.5px]"
-              >
-                #{{ tg }}
-              </span>
-            </div>
-            <div class="flex items-center gap-1.5">
-              <button
-                v-if="isPrivateCustomerDialog"
-                type="button"
-                class="btn btn-primary btn-xs"
-                :disabled="savingSummaryToCrm"
-                @click="applyAiSummaryToCrm"
-              >
-                <Database class="h-3 w-3" />
-                {{ savingSummaryToCrm ? '写入中…' : '一键写入 CRM' }}
-              </button>
-              <button
-                type="button"
-                class="btn btn-ghost btn-xs !px-1.5"
-                title="收起 AI 摘要"
-                @click="aiSummary = null"
-              >
-                <X class="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </div>
-          <p class="leading-relaxed text-[var(--ink)]">{{ aiSummary.summary }}</p>
-          <p v-if="aiSummary.next_action" class="text-[11.5px] font-medium text-violet-800 dark:text-violet-200">
-            建议下一步：{{ aiSummary.next_action }}
-          </p>
-        </div>
-
-        <!-- 客服协同备注、定时回访提醒 & 快捷 CRM 建档栏 -->
-        <div
-          v-if="showCrmBar"
-          class="space-y-2 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-4 py-2 text-xs"
-        >
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex min-w-[220px] flex-1 items-center gap-1.5">
-              <input
-                v-model="crmNoteDraft"
-                class="input flex-1 !bg-[var(--surface)] !py-1 !text-xs"
-                placeholder="输入客户跟进备注（所有客服可见）…"
-                @keyup.enter="saveDialogCrmNote"
-              />
-              <button class="btn btn-primary btn-xs shrink-0" :disabled="crmSaving" @click="saveDialogCrmNote">
-                存备注
-              </button>
-              <button
-                v-if="activeDialogNote"
-                class="btn btn-ghost btn-xs shrink-0 text-rose-600"
-                :disabled="crmSaving"
-                title="删除该会话的协同备注与跟进认领记录"
-                @click="clearDialogCrmNote"
-              >
-                清空备注
-              </button>
-            </div>
-            <div v-if="isPrivateCustomerDialog" class="flex flex-wrap items-center gap-1.5">
-              <button class="btn btn-xs" @click="quickSaveCustomerToPool('replied')">
-                <Database class="h-3 w-3" />
-                入线索池
-              </button>
-              <button
-                class="btn btn-xs !bg-[#dcf2e7] !text-[#0a6b48] dark:!bg-emerald-500/20 dark:!text-emerald-200"
-                @click="quickSaveCustomerToPool('converted')"
-              >
-                <CheckCircle2 class="h-3 w-3" />
-                标已转化
-              </button>
-              <button class="btn btn-danger btn-xs" @click="quickBlacklistCustomer">
-                <Ban class="h-3 w-3" />
-                拉黑防重
-              </button>
-            </div>
-          </div>
-          <div class="flex flex-wrap items-center gap-1.5 border-t border-[var(--line-subtle)]/70 pt-1.5">
-            <span class="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--muted)]">
-              <Clock class="h-3 w-3" />
-              回访提醒
-            </span>
-            <button type="button" class="btn btn-xs" :disabled="crmSaving" @click="applyQuickFollowUp('2h')">
-              +2 小时
-            </button>
-            <button type="button" class="btn btn-xs" :disabled="crmSaving" @click="applyQuickFollowUp('tomorrow10')">
-              明早 10:00
-            </button>
-            <button type="button" class="btn btn-xs" :disabled="crmSaving" @click="applyQuickFollowUp('24h')">
-              24 小时后
-            </button>
-            <input
-              v-model="crmFollowUpDraft"
-              type="datetime-local"
-              class="input !w-auto !bg-[var(--surface)] !py-0.5 !text-[11.5px]"
-            />
-            <button
-              type="button"
-              class="btn btn-xs"
-              :disabled="crmSaving || !crmFollowUpDraft"
-              @click="saveDialogFollowUp(crmFollowUpDraft)"
-            >
-              设提醒
-            </button>
-            <button
-              v-if="activeDialogNote?.follow_up_at"
-              type="button"
-              class="btn btn-ghost btn-xs text-rose-600"
-              :disabled="crmSaving"
-              @click="applyQuickFollowUp('clear')"
-            >
-              清除提醒
-            </button>
-          </div>
-        </div>
+        <!-- 私聊客户 CRM 档案直显条 + AI 摘要卡片 + 协同备注与定时回访栏 -->
+        <DialogCrmPanel
+          :account-id="selectedAccountId"
+          :dialog="activeDialog"
+          :dialog-note="activeDialogNote"
+          :active-lead="activeLead"
+          :loading-active-lead="loadingActiveLead"
+          :is-private-customer="isPrivateCustomerDialog"
+          :show-crm-bar="showCrmBar"
+          :ai-summary="aiSummary"
+          @note-saved="onCrmNoteSaved"
+          @note-cleared="onCrmNoteCleared"
+          @lead-updated="activeLead = $event"
+          @reload-lead="loadActiveLead"
+          @dismiss-ai-summary="aiSummary = null"
+        />
 
         <!-- Collapsible Search & Time Range Filter Drawer -->
         <div
@@ -1637,6 +1279,14 @@ onBeforeUnmount(() => {
                     @click="openEditOwnMessage(entry.msg)"
                   >
                     <Pencil class="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)]"
+                    title="转发至其他对话"
+                    @click="forwardingMsg = entry.msg"
+                  >
+                    <Forward class="h-3 w-3" />
                   </button>
                   <button
                     v-if="activeDialog.can_send"
@@ -1935,6 +1585,14 @@ onBeforeUnmount(() => {
                   >
                     <Copy class="h-3 w-3" />
                   </button>
+                  <button
+                    type="button"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)]"
+                    title="转发至其他对话"
+                    @click="forwardingMsg = entry.msg"
+                  >
+                    <Forward class="h-3 w-3" />
+                  </button>
                 </div>
               </div>
             </template>
@@ -1977,6 +1635,17 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
+
+    <!-- 单条消息站内转发弹窗 -->
+    <MessageForwardModal
+      :open="Boolean(forwardingMsg)"
+      :account-id="selectedAccountId"
+      :account-label="activeAccountLabel || selectedAccountId"
+      :from-dialog="activeDialog"
+      :message="forwardingMsg"
+      :cached-dialogs="loadedDialogsAccountId === selectedAccountId ? dialogs : []"
+      @close="forwardingMsg = null"
+    />
 
     <!-- 全屏图片灯箱预览 -->
     <MediaLightbox :item="lightbox" @close="lightbox = null" />

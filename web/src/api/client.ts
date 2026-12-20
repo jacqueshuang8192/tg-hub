@@ -138,6 +138,14 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  updateProxy: (id: string, payload: { name?: string; note?: string }) =>
+    request<{ ok: boolean; id: string; name: string; note: string; updated_at: string }>(
+      `/api/proxies/${id}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
   deleteProxy: (id: string) =>
     request<{ ok: boolean }>(`/api/proxies/${id}`, { method: 'DELETE' }),
   testProxies: (ids: string[] = []) =>
@@ -753,6 +761,23 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  handoverInbox: (payload: {
+    from_assignee: string
+    mode?: 'transfer' | 'resolve'
+    to_assignee?: string
+    include_resolved?: boolean
+    account_ids?: string[]
+  }) =>
+    request<{
+      count: number
+      mode: 'transfer' | 'resolve'
+      from_assignee: string
+      to_assignee: string
+      updated_notes: DialogNoteRecord[]
+    }>('/api/inbox/handover', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   deleteInboxNote: (account_id: string, dialog_id: number) =>
     request<{ removed: boolean }>(
       `/api/inbox/notes?account_id=${encodeURIComponent(account_id)}&dialog_id=${dialog_id}`,
@@ -791,6 +816,23 @@ export const api = {
   ) =>
     request<{ ok: boolean; text: string }>(`/api/accounts/${id}/messages/${msgId}`, {
       method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  forwardAccountMessage: (
+    id: string,
+    payload: {
+      from_dialog_id: number
+      from_access_hash?: string | null
+      msg_id: number
+      to_dialog_id: number
+      to_access_hash?: string | null
+      drop_author?: boolean
+      silent?: boolean
+      to_title?: string
+    },
+  ) =>
+    request<{ ok: boolean; sent_msg_id: number | null }>(`/api/accounts/${id}/messages/forward`, {
+      method: 'POST',
       body: JSON.stringify(payload),
     }),
   listAccountDialogs: (id: string, opts?: { limit?: number; reconnect?: boolean }) => {
@@ -1090,6 +1132,9 @@ export const api = {
     active_start?: string | null
     active_end?: string | null
     standby_tag?: string
+    backfill_count?: number
+    skip_forwarded?: boolean
+    skip_media_only?: boolean
   }) => request<RelayPreset>('/api/relay/presets', { method: 'POST', body: JSON.stringify(payload) }),
   deleteRelayPreset: (id: string) =>
     request<{ ok: boolean }>(`/api/relay/presets/${id}`, { method: 'DELETE' }),
@@ -1113,6 +1158,9 @@ export const api = {
     active_start?: string | null
     active_end?: string | null
     standby_tag?: string
+    backfill_count?: number
+    skip_forwarded?: boolean
+    skip_media_only?: boolean
   }) =>
     request<TaskRecord>('/api/relay/tasks', { method: 'POST', body: JSON.stringify(payload) }),
   previewRelayPipeline: (payload: {
@@ -1125,6 +1173,10 @@ export const api = {
     append_footer?: string
     ai_rewrite?: boolean
     ai_prompt?: string
+    skip_forwarded?: boolean
+    skip_media_only?: boolean
+    sample_is_forwarded?: boolean
+    sample_has_media?: boolean
   }) =>
     request<{
       passed: boolean

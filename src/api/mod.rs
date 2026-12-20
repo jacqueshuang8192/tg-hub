@@ -97,7 +97,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/proxies/assign", post(system::assign_proxies_from_pool))
         .route("/proxies/replace-failed", post(system::replace_failed_proxies))
         .route("/proxies/prune-failed", post(system::prune_failed_proxies))
-        .route("/proxies/{id}", delete(system::delete_proxy))
+        .route(
+            "/proxies/{id}",
+            patch(system::update_proxy).delete(system::delete_proxy),
+        )
         .route("/notifications/test", post(system::test_notification))
         .route("/notifications/daily-digest", post(system::send_daily_digest_handler))
         .route(
@@ -214,6 +217,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/inbox/lead/{user_id}", get(history::get_inbox_lead))
         .route("/inbox/agents", get(history::list_inbox_agents))
         .route("/inbox/auto-assign", post(history::auto_assign_inbox_dialogs))
+        .route("/inbox/handover", post(history::handover_inbox_dialogs))
         .route("/inbox/quick-blacklist", post(history::quick_blacklist_inbox_user))
         .route("/inbox/translate", post(history::translate_inbox_text))
         .route("/inbox/ai-draft", post(history::ai_draft_inbox_reply))
@@ -224,6 +228,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/accounts/{id}/messages", get(history::list_messages))
         .route("/accounts/{id}/messages/send", post(history::send_message))
         .route("/accounts/{id}/messages/send-media", post(history::send_media_message))
+        .route("/accounts/{id}/messages/forward", post(history::forward_message))
         .route("/accounts/{id}/messages/export", get(history::export_messages))
         .route(
             "/accounts/{id}/messages/{msg_id}",

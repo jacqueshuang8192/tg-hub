@@ -8,6 +8,7 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
+  ArrowRightLeft,
   ArrowUpDown,
   Bell,
   Bookmark,
@@ -32,6 +33,7 @@ import {
 } from '../../api/client'
 import { store, toast } from '../../stores/app'
 import AppSelect from '../AppSelect.vue'
+import InboxHandoverModal from './InboxHandoverModal.vue'
 import {
   dialogAvatarClass,
   dialogTypeLabel,
@@ -81,6 +83,7 @@ const inboxTagFilter = ref('')
 const inboxClaimFilter = ref<'all' | 'unread' | 'unclaimed' | 'mine' | 'followup'>('all')
 const inboxSortMode = ref<'newest' | 'sla_wait'>('newest')
 const autoAssigning = ref(false)
+const handoverOpen = ref(false)
 const nowEpochSec = ref(Math.floor(Date.now() / 1000))
 let slaTickTimer: ReturnType<typeof setInterval> | null = null
 const inboxPollSecs = ref<number>(readStoredPollSecs())
@@ -777,16 +780,27 @@ async function startNewChatByUsername() {
               {{ inboxClaimCounts.slaCritical }} 超时
             </span>
           </button>
-          <button
-            type="button"
-            class="btn btn-xs"
-            :disabled="autoAssigning || inboxClaimCounts.unclaimed === 0"
-            title="将当前列表中的未认领会话按最轻负载自动均衡派发给团队活跃客服"
-            @click="runRoundRobinAutoAssign"
-          >
-            <Shuffle class="h-3 w-3" />
-            {{ autoAssigning ? '派单中…' : `一键均衡派单 (${inboxClaimCounts.unclaimed})` }}
-          </button>
+          <div class="flex items-center gap-1">
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="autoAssigning || inboxClaimCounts.unclaimed === 0"
+              title="将当前列表中的未认领会话按最轻负载自动均衡派发给团队活跃客服"
+              @click="runRoundRobinAutoAssign"
+            >
+              <Shuffle class="h-3 w-3" />
+              {{ autoAssigning ? '派单中…' : `均衡派单 (${inboxClaimCounts.unclaimed})` }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              title="客服两班倒一键换班交接或批量标已解决"
+              @click="handoverOpen = true"
+            >
+              <ArrowRightLeft class="h-3 w-3" />
+              换班交接
+            </button>
+          </div>
         </div>
 
         <div v-if="inboxLoadedOnce" class="flex items-center justify-between text-[11px] text-[var(--muted)]">
@@ -1025,5 +1039,12 @@ async function startNewChatByUsername() {
         </button>
       </div>
     </div>
+
+    <InboxHandoverModal
+      :open="handoverOpen"
+      :dialog-notes-map="props.dialogNotesMap"
+      @close="handoverOpen = false"
+      @notes-updated="emit('notes-updated', $event)"
+    />
   </section>
 </template>
