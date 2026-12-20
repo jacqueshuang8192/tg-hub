@@ -705,6 +705,10 @@ pub struct SystemMetricsSnapshot {
     pub kb_entries_enabled: usize,
     pub relay_presets_total: usize,
     pub group_annotations_total: usize,
+    pub auto_reply_hits_total: u64,
+    pub auto_reply_ai_hits_total: u64,
+    pub warmup_warmed_accounts: usize,
+    pub warmup_runs_total: u64,
 }
 
 /// 将运行时监控快照格式化为标准 Prometheus / OpenMetrics 文本格式（0 第三方依赖）。
@@ -757,7 +761,17 @@ pub(crate) fn format_prometheus_metrics(m: &SystemMetricsSnapshot) -> String {
          tghub_assets_total{{kind=\"auto_reply_rules\"}} {}\n\
          tghub_assets_total{{kind=\"kb_entries\"}} {}\n\
          tghub_assets_total{{kind=\"relay_presets\"}} {}\n\
-         tghub_assets_total{{kind=\"group_annotations\"}} {}\n",
+         tghub_assets_total{{kind=\"group_annotations\"}} {}\n\
+         # HELP tghub_auto_reply_hits_total Cumulative auto-reply rule hits.\n\
+         # TYPE tghub_auto_reply_hits_total counter\n\
+         tghub_auto_reply_hits_total{{kind=\"all\"}} {}\n\
+         tghub_auto_reply_hits_total{{kind=\"ai\"}} {}\n\
+         # HELP tghub_warmup_accounts_warmed Accounts with at least one successful warmup run.\n\
+         # TYPE tghub_warmup_accounts_warmed gauge\n\
+         tghub_warmup_accounts_warmed {}\n\
+         # HELP tghub_warmup_runs_total Cumulative successful warmup runs across managed accounts.\n\
+         # TYPE tghub_warmup_runs_total counter\n\
+         tghub_warmup_runs_total {}\n",
         m.uptime_seconds,
         m.accounts_total,
         m.accounts_valid,
@@ -784,6 +798,10 @@ pub(crate) fn format_prometheus_metrics(m: &SystemMetricsSnapshot) -> String {
         m.kb_entries_enabled,
         m.relay_presets_total,
         m.group_annotations_total,
+        m.auto_reply_hits_total,
+        m.auto_reply_ai_hits_total,
+        m.warmup_warmed_accounts,
+        m.warmup_runs_total,
     )
 }
 
@@ -849,6 +867,18 @@ pub async fn system_metrics(
             .list_group_annotations()
             .map(|v| v.len())
             .unwrap_or(0);
+        let ar_stats = crate::tasks::workers::load_auto_reply_rule_stats(&storage);
+        let auto_reply_hits_total: u64 = ar_stats.values().map(|s| s.hit_count).sum();
+        let auto_reply_ai_hits_total: u64 = ar_stats.values().map(|s| s.ai_hit_count).sum();
+        let wu_map = storage.list_warmup_runs();
+        let warmup_warmed_accounts = accounts
+            .iter()
+            .filter(|a| wu_map.get(&a.id).copied().unwrap_or(0) > 0)
+            .count();
+        let warmup_runs_total: u64 = accounts
+            .iter()
+            .map(|a| wu_map.get(&a.id).copied().unwrap_or(0) as u64)
+            .sum();
 
         Ok(SystemMetricsSnapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -883,6 +913,10 @@ pub async fn system_metrics(
             kb_entries_enabled,
             relay_presets_total,
             group_annotations_total,
+            auto_reply_hits_total,
+            auto_reply_ai_hits_total,
+            warmup_warmed_accounts,
+            warmup_runs_total,
         })
     })
     .await

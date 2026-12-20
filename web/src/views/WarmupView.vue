@@ -15,6 +15,7 @@ import {
   RotateCcw,
   Square,
   Trash2,
+  Upload,
 } from 'lucide-vue-next'
 import { accountLabel, api, statusBadgeClass, type ScheduledJob } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
@@ -218,6 +219,25 @@ function buildPayload() {
     graduate_remove_tag: graduateAfterRuns.value > 0 ? graduateRemoveTag.value.trim() : '',
     graduate_add_tag: graduateAfterRuns.value > 0 ? graduateAddTag.value.trim() : '',
   }
+}
+
+function onLoadChannelsFile(e: Event) {
+  const f = (e.target as HTMLInputElement).files?.[0]
+  if (!f) return
+  if (f.size > 1024 * 1024) {
+    ;(e.target as HTMLInputElement).value = ''
+    return toast('频道列表文件不能超过 1 MB', 'error')
+  }
+  const reader = new FileReader()
+  reader.onload = () => {
+    const content = typeof reader.result === 'string' ? reader.result : ''
+    channelsText.value = channelsText.value.trim()
+      ? `${channelsText.value.trim()}\n${content}`
+      : content
+    toast(`已载入频道列表文件 ${f.name}`, 'info')
+  }
+  reader.readAsText(f)
+  ;(e.target as HTMLInputElement).value = ''
 }
 
 async function startNow() {
@@ -430,9 +450,16 @@ async function deleteWarmupTask(id: string) {
         </div>
 
         <div>
-          <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">
-            浏览互动的公开频道 / 群组列表（每行一个，支持 @username 或 https://t.me/xxx，每次随机打乱顺序）
-          </label>
+          <div class="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+            <label class="text-xs font-medium text-[var(--ink-secondary)]">
+              浏览互动的公开频道 / 群组列表（每行一个，支持 @username 或 https://t.me/xxx，每次随机打乱顺序）
+            </label>
+            <label class="btn btn-xs cursor-pointer" title="从本地 TXT 或 CSV 文件载入公开频道链接">
+              <Upload class="h-3 w-3" />
+              载入 TXT/CSV
+              <input type="file" accept=".txt,.csv,text/plain,text/csv" class="hidden" @change="onLoadChannelsFile" />
+            </label>
+          </div>
           <textarea
             v-model="channelsText"
             rows="3"

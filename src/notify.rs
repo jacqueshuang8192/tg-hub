@@ -996,6 +996,40 @@ pub fn build_daily_digest_report(storage: &Storage) -> AppResult<(String, String
         lines.push(format!("8. 文案 A/B 转化 Top：{}", top_vars.join(" · ")));
     }
 
+    // 自动回复规则累计命中与 AI 接管概况
+    let ar_stats = crate::tasks::workers::load_auto_reply_rule_stats(storage);
+    let ar_total_hits: u64 = ar_stats.values().map(|s| s.hit_count).sum();
+    if ar_total_hits > 0 {
+        let ar_ai_hits: u64 = ar_stats.values().map(|s| s.ai_hit_count).sum();
+        let ar_group_hits: u64 = ar_stats.values().map(|s| s.group_hit_count).sum();
+        let rules = storage.list_auto_reply_rules().unwrap_or_default();
+        let top_rule_hint = rules
+            .iter()
+            .filter_map(|r| ar_stats.get(&r.id).filter(|s| s.hit_count > 0).map(|s| (r.name.as_str(), s.hit_count)))
+            .max_by_key(|(_, cnt)| *cnt)
+            .map(|(name, cnt)| format!("，最热规则「{name}」{cnt} 次"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "9. 自动回复累计成效：共命中 {ar_total_hits} 次（AI 拟稿 {ar_ai_hits} / 群答疑 {ar_group_hits}{top_rule_hint}）"
+        ));
+    }
+
+    // 号池养号孵化进度汇总
+    let wu_map = storage.list_warmup_runs();
+    let warmed_accounts = accounts
+        .iter()
+        .filter(|a| wu_map.get(&a.id).copied().unwrap_or(0) > 0)
+        .count();
+    let wu_total_runs: u64 = accounts
+        .iter()
+        .map(|a| wu_map.get(&a.id).copied().unwrap_or(0) as u64)
+        .sum();
+    if wu_total_runs > 0 {
+        lines.push(format!(
+            "10. 号池养号孵化：已养号 {warmed_accounts}/{total_acc} 个，累计成功 {wu_total_runs} 次"
+        ));
+    }
+
     let title = format!("每日运营战报 ({today_str})");
     Ok((title, lines.join("\n")))
 }

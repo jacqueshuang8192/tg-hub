@@ -3,7 +3,7 @@
  * 批量加群视图：支持公开链接、私有邀请码、共享文件夹与主号群组同步，自动暂存草稿至 sessionStorage。
  */
 import { computed, onMounted, ref, watch } from 'vue'
-import { CalendarClock, FolderSync, SearchCheck, Sparkles, Trash2, UserPlus, Users } from 'lucide-vue-next'
+import { CalendarClock, FolderSync, SearchCheck, Sparkles, Trash2, Upload, UserPlus, Users } from 'lucide-vue-next'
 import { accountLabel, api, statusBadgeClass, type LinkPrecheckResponse } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
@@ -262,6 +262,44 @@ function selectAllAccounts() {
   selectedIds.value = new Set(
     store.accounts.filter((a) => a.id !== syncExcludeMasterId.value).map((a) => a.id),
   )
+}
+
+function onLoadLinksFile(e: Event) {
+  const f = (e.target as HTMLInputElement).files?.[0]
+  if (!f) return
+  if (f.size > 2 * 1024 * 1024) {
+    ;(e.target as HTMLInputElement).value = ''
+    return toast('群链接文件不能超过 2 MB', 'error')
+  }
+  const reader = new FileReader()
+  reader.onload = () => {
+    const content = typeof reader.result === 'string' ? reader.result : ''
+    linksText.value = linksText.value.trim()
+      ? `${linksText.value.trim()}\n${content}`
+      : content
+    toast(`已载入群链接文件 ${f.name}，可点击「整理去重」标准化`, 'info')
+  }
+  reader.readAsText(f)
+  ;(e.target as HTMLInputElement).value = ''
+}
+
+function onLoadInviteFile(e: Event) {
+  const f = (e.target as HTMLInputElement).files?.[0]
+  if (!f) return
+  if (f.size > 2 * 1024 * 1024) {
+    ;(e.target as HTMLInputElement).value = ''
+    return toast('拉人名单文件不能超过 2 MB', 'error')
+  }
+  const reader = new FileReader()
+  reader.onload = () => {
+    const content = typeof reader.result === 'string' ? reader.result : ''
+    inviteTargetsText.value = inviteTargetsText.value.trim()
+      ? `${inviteTargetsText.value.trim()}\n${content}`
+      : content
+    toast(`已载入待拉人名单 ${f.name}（已识别 ${parsedInviteTargets.value.length} 人）`, 'info')
+  }
+  reader.readAsText(f)
+  ;(e.target as HTMLInputElement).value = ''
 }
 
 async function organizeLinks() {
@@ -622,7 +660,12 @@ async function del(id: string) {
       <div class="card space-y-3.5 p-5 xl:col-span-7">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <h3 class="text-[14.5px] font-semibold text-slate-900">目标群组 / 频道 / 共享文件夹链接</h3>
-          <div class="flex gap-2">
+          <div class="flex flex-wrap gap-2">
+            <label class="btn btn-sm cursor-pointer" title="从本地 TXT 或 CSV 文件批量载入群链接">
+              <Upload class="h-3.5 w-3.5" />
+              载入 TXT/CSV
+              <input type="file" accept=".txt,.csv,text/plain,text/csv" class="hidden" @change="onLoadLinksFile" />
+            </label>
             <button class="btn btn-sm" @click="showSyncModal = true">
               <FolderSync class="h-3.5 w-3.5" />
               从主号同步群组
@@ -945,11 +988,18 @@ async function del(id: string) {
             </div>
           </div>
           <div>
-            <div class="mb-1 flex items-center justify-between">
+            <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
               <label class="text-xs font-medium text-[var(--ink-secondary)]">
                 待拉人名单（每行一个 @username 或 t.me/username）
               </label>
-              <span class="badge badge-blue tabular-nums">已识别 {{ parsedInviteTargets.length }} 人</span>
+              <div class="flex items-center gap-1.5">
+                <label class="btn btn-xs cursor-pointer" title="从本地 TXT 或 CSV 文件载入待拉人用户名名单">
+                  <Upload class="h-3 w-3" />
+                  载入 TXT/CSV
+                  <input type="file" accept=".txt,.csv,text/plain,text/csv" class="hidden" @change="onLoadInviteFile" />
+                </label>
+                <span class="badge badge-blue tabular-nums">已识别 {{ parsedInviteTargets.length }} 人</span>
+              </div>
             </div>
             <textarea
               v-model="inviteTargetsText"

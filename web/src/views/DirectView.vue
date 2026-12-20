@@ -16,6 +16,7 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  Upload,
   X,
 } from 'lucide-vue-next'
 import {
@@ -637,6 +638,25 @@ async function submit() {
   }
 }
 
+function onLoadCustomTargetsFile(e: Event) {
+  const f = (e.target as HTMLInputElement).files?.[0]
+  if (!f) return
+  if (f.size > 2 * 1024 * 1024) {
+    ;(e.target as HTMLInputElement).value = ''
+    return toast('名单文件不能超过 2 MB', 'error')
+  }
+  const reader = new FileReader()
+  reader.onload = () => {
+    const content = typeof reader.result === 'string' ? reader.result : ''
+    customTargetsText.value = customTargetsText.value.trim()
+      ? `${customTargetsText.value.trim()}\n${content}`
+      : content
+    toast(`已载入名单文件 ${f.name}（共识别 ${parsedCustomTargets.value.length} 人）`, 'info')
+  }
+  reader.readAsText(f)
+  ;(e.target as HTMLInputElement).value = ''
+}
+
 function openDedupLedger() {
   showDedupModal.value = true
 }
@@ -820,11 +840,18 @@ async function del(id: string) {
 
       <!-- Mode specific config -->
       <div v-if="mode === 'list'" class="space-y-2">
-        <div class="flex items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
           <label class="text-xs font-medium text-slate-600">
             目标用户名 / ID 名单（每行一个，支持 @username、https://t.me/username 或数字用户 ID，自动去重）
           </label>
-          <span class="badge badge-blue tabular-nums">已识别 {{ parsedCustomTargets.length }} 人</span>
+          <div class="flex items-center gap-1.5">
+            <label class="btn btn-xs cursor-pointer" title="从本地 TXT 或 CSV 文件载入目标用户名/ID 名单">
+              <Upload class="h-3 w-3" />
+              载入 TXT/CSV
+              <input type="file" accept=".txt,.csv,text/plain,text/csv" class="hidden" @change="onLoadCustomTargetsFile" />
+            </label>
+            <span class="badge badge-blue tabular-nums">已识别 {{ parsedCustomTargets.length }} 人</span>
+          </div>
         </div>
         <textarea
           v-model="customTargetsText"

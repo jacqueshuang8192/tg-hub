@@ -5540,6 +5540,10 @@ fn test_round23_scoped_rbac_next_run_and_metrics() {
         kb_entries_enabled: 9,
         relay_presets_total: 3,
         group_annotations_total: 14,
+        auto_reply_hits_total: 42,
+        auto_reply_ai_hits_total: 19,
+        warmup_warmed_accounts: 8,
+        warmup_runs_total: 27,
     };
     let prom = format_prometheus_metrics(&snap);
     assert!(prom.contains("tghub_uptime_seconds 3661"));
@@ -8598,6 +8602,150 @@ async fn test_round40_keyword_test_and_global_clear_rbac() {
     assert!(clear_lead_pool(State(state.clone()), Extension(admin.clone())).await.is_ok());
     assert!(dedup_clear(State(state), Extension(admin)).await.is_ok());
     assert_eq!(st.count_leads().unwrap(), 0);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round41_digest_and_prometheus_warmup_rule_metrics() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::extract::{Query, State};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::system::logs_backup::{MetricsQuery, system_metrics};
+    use crate::auth::LoginRateLimiter;
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, AutoReplyRule, SseEvent};
+    use crate::notify::build_daily_digest_report;
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::{
+        record_auto_reply_rule_hit, record_warmup_success_and_maybe_graduate,
+    };
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r41_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_jwt_secret_key".into(),
+        cookie_secure: false,
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let now = now_str();
+    st.upsert_account(&AccountRecord {
+        id: "acc_wu_1".into(),
+        phone: "+15554141414".into(),
+        session_path: "acc_wu_1.session".into(),
+        json_path: "acc_wu_1.json".into(),
+        fingerprint: "acc_wu_1".into(),
+        name: "WU1".into(),
+        username: "wu1".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_note: String::new(),
+        restriction_checked_at: now.clone(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        is_master: false,
+        tags: vec!["新号".into()],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    st.upsert_auto_reply_rule(&AutoReplyRule {
+        id: "rule_hot".into(),
+        name: "热销报价答疑".into(),
+        enabled: true,
+        priority: 1,
+        match_mode: "contains".into(),
+        keywords: vec!["报价".into()],
+        exclude_keywords: vec![],
+        reply_text: "请查收报价".into(),
+        parse_mode: "plain".into(),
+        image_path: None,
+        file_path: None,
+        no_webpage: false,
+        notify_on_hit: false,
+        cooldown_minutes: 0,
+        ai_enabled: true,
+        ai_prompt: String::new(),
+        auto_lead_tag: String::new(),
+        auto_lead_status: String::new(),
+        auto_assign_to: String::new(),
+        created_at: now.clone(),
+        updated_at: now,
+    })
+    .unwrap();
+
+    record_auto_reply_rule_hit(&st, "rule_hot", true, true);
+    record_auto_reply_rule_hit(&st, "rule_hot", false, false);
+    record_warmup_success_and_maybe_graduate(&st, "acc_wu_1", 0, "", "");
+    record_warmup_success_and_maybe_graduate(&st, "acc_wu_1", 0, "", "");
+    record_warmup_success_and_maybe_graduate(&st, "acc_wu_1", 0, "", "");
+
+    // 1. 每日运营战报包含自动回复累计成效与号池养号孵化进度
+    let (_title, body) = build_daily_digest_report(&st).unwrap();
+    assert!(body.contains("自动回复累计成效：共命中 2 次（AI 拟稿 1 / 群答疑 1，最热规则「热销报价答疑」2 次）"));
+    assert!(body.contains("号池养号孵化：已养号 1/1 个，累计成功 3 次"));
+
+    // 2. /api/system/metrics?format=prometheus 暴露自动回复命中与养号指标
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let resp = system_metrics(
+        State(state),
+        Query(MetricsQuery {
+            format: Some("prometheus".into()),
+        }),
+    )
+    .await
+    .unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let prom = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(prom.contains("tghub_auto_reply_hits_total{kind=\"all\"} 2"));
+    assert!(prom.contains("tghub_auto_reply_hits_total{kind=\"ai\"} 1"));
+    assert!(prom.contains("tghub_warmup_accounts_warmed 1"));
+    assert!(prom.contains("tghub_warmup_runs_total 3"));
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
