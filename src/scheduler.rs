@@ -7,6 +7,7 @@
 //! 4. 清理过期的交互式手机号登录临时会话，防止内存与连接泄漏。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -311,6 +312,8 @@ pub fn spawn_scheduler(
         let mut last_cache_clean: Option<Instant> = None;
         let mut last_expiry_check: Option<Instant> = None;
         let mut last_followup_check: Option<Instant> = None;
+        // 避免每小时磁盘缓存/日志维护阻塞 20s 调度主循环，并防止慢盘下重叠触发
+        let cache_clean_running = Arc::new(AtomicBool::new(false));
         // 避免到期复检若因网络抖动或 @SpamBot 延迟释放而反复刷屏：每个账号 2 小时内仅自动复检一次
         let mut expiry_recheck_cooldown: HashMap<String, Instant> = HashMap::new();
         loop {
@@ -543,57 +546,64 @@ pub fn spawn_scheduler(
                 }
             }
 
-            // 3. 每小时在阻塞线程池中执行在用素材保护清理与历史日志裁剪，避免阻塞 Tokio 异步调度
+            // 3. 每小时在后台阻塞线程池异步执行在用素材保护清理与历史日志裁剪（不阻塞 20s 调度主循环，且防重叠）
             if last_cache_clean
                 .map(|t| t.elapsed() >= Duration::from_secs(3600))
                 .unwrap_or(true)
+                && cache_clean_running
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
             {
                 last_cache_clean = Some(Instant::now());
                 let st_bg = Arc::clone(&storage);
                 let media_dir = cfg.media_cache_dir();
                 let uploads_dir = cfg.uploads_dir();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(settings) = st_bg.get_settings() {
-                        let protected = st_bg.collect_referenced_upload_paths();
-                        let (removed, freed) = clean_cache_dirs_with_protected(
-                            &media_dir,
-                            &uploads_dir,
-                            settings.media_cache_max_mb,
-                            settings.media_cache_max_days,
-                            false,
-                            Some(30),
-                            Some(&protected),
-                        );
-                        if removed > 0 {
-                            info!(
-                                "定时缓存维护清理了 {} 个过期文件（释放 {} 字节，已保护 {} 个在用素材）",
-                                removed,
-                                freed,
-                                protected.len()
+                let running_flag = Arc::clone(&cache_clean_running);
+                tokio::spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Ok(settings) = st_bg.get_settings() {
+                            let protected = st_bg.collect_referenced_upload_paths();
+                            let (removed, freed) = clean_cache_dirs_with_protected(
+                                &media_dir,
+                                &uploads_dir,
+                                settings.media_cache_max_mb,
+                                settings.media_cache_max_days,
+                                false,
+                                Some(30),
+                                Some(&protected),
                             );
+                            if removed > 0 {
+                                info!(
+                                    "定时缓存维护清理了 {} 个过期文件（释放 {} 字节，已保护 {} 个在用素材）",
+                                    removed,
+                                    freed,
+                                    protected.len()
+                                );
+                            }
                         }
-                    }
-                    if let Ok(pruned) = st_bg.prune_old_logs(50_000) {
-                        if pruned > 0 {
-                            info!("定时日志保留策略裁剪了 {} 条最早的历史日志", pruned);
+                        if let Ok(pruned) = st_bg.prune_old_logs(50_000) {
+                            if pruned > 0 {
+                                info!("定时日志保留策略裁剪了 {} 条最早的历史日志", pruned);
+                            }
                         }
-                    }
-                    let quota_cutoff = (Local::now().date_naive() - ChronoDuration::days(90))
-                        .format("%Y-%m-%d")
-                        .to_string();
-                    if let Ok(q_pruned) = st_bg.prune_old_daily_quotas(&quota_cutoff) {
-                        if q_pruned > 0 {
-                            info!("定时配额表清理了 {} 条超过 90 天的历史配额记录", q_pruned);
+                        let quota_cutoff = (Local::now().date_naive() - ChronoDuration::days(90))
+                            .format("%Y-%m-%d")
+                            .to_string();
+                        if let Ok(q_pruned) = st_bg.prune_old_daily_quotas(&quota_cutoff) {
+                            if q_pruned > 0 {
+                                info!("定时配额表清理了 {} 条超过 90 天的历史配额记录", q_pruned);
+                            }
                         }
-                    }
-                    let cd_cutoff = chrono::Utc::now().timestamp() - 30 * 86_400;
-                    if let Ok(cd_pruned) = st_bg.prune_old_auto_reply_cooldowns(cd_cutoff) {
-                        if cd_pruned > 0 {
-                            info!("定时清理了 {} 条超过 30 天的自动回复冷却记录", cd_pruned);
+                        let cd_cutoff = chrono::Utc::now().timestamp() - 30 * 86_400;
+                        if let Ok(cd_pruned) = st_bg.prune_old_auto_reply_cooldowns(cd_cutoff) {
+                            if cd_pruned > 0 {
+                                info!("定时清理了 {} 条超过 30 天的自动回复冷却记录", cd_pruned);
+                            }
                         }
-                    }
-                })
-                .await;
+                    })
+                    .await;
+                    running_flag.store(false, Ordering::Release);
+                });
             }
 
             // 4. 每日定时本地滚动自动快照备份（按 settings.auto_backup_enabled / auto_backup_time 每日触发一次）

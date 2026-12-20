@@ -6,8 +6,8 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::Json;
@@ -378,9 +378,9 @@ pub fn verify_token(cfg: &AppConfig, token: &str) -> Option<Claims> {
     verify_token_with_version(cfg, token, 1)
 }
 
-/// 仅校验 JWT 签名与有效期并解析载荷（供主管理员全局版本号与子账号独立版本号分别核验）。
+/// 仅校验 JWT 签名（显式锁定 HS256）与有效期并解析载荷（供主管理员全局版本号与子账号独立版本号分别核验）。
 pub fn verify_token_claims(cfg: &AppConfig, token: &str) -> Option<Claims> {
-    let validation = Validation::default();
+    let validation = Validation::new(jsonwebtoken::Algorithm::HS256);
     decode::<Claims>(
         token,
         &DecodingKey::from_secret(cfg.jwt_secret.as_bytes()),
@@ -543,6 +543,33 @@ fn build_auth_cookie(cfg: &AppConfig, token: String) -> Cookie<'static> {
     cookie
 }
 
+/// 按密钥 ID 节流 `touch_api_key_last_used`（每 60 秒最多落库一次），
+/// 防止 Prometheus / 外部集成高频轮询在 SQLite 模式下触发写锁放大。
+pub(crate) fn should_touch_api_key_last_used(key_id: &str) -> bool {
+    const TOUCH_INTERVAL_SECS: u64 = 60;
+    const MAX_KEYS: usize = 1024;
+    static LAST_TOUCH: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let map_lock = LAST_TOUCH.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let ttl = Duration::from_secs(TOUCH_INTERVAL_SECS);
+    if map.len() > 256 {
+        map.retain(|_, ts| now.duration_since(*ts) < ttl);
+    }
+    if let Some(prev) = map.get(key_id) {
+        if now.duration_since(*prev) < ttl {
+            return false;
+        }
+    }
+    if map.len() >= MAX_KEYS && !map.contains_key(key_id) {
+        if let Some(oldest) = map.iter().min_by_key(|(_, ts)| **ts).map(|(k, _)| k.clone()) {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(key_id.to_string(), now);
+    true
+}
+
 /// 基础登录鉴权中间件：校验 JWT 签名及对应主体版本号（主管理员校验全局版本、子账号校验专属版本），
 /// 并将操作者身份注入请求扩展；同时按角色强制执行 RBAC 访问边界。
 pub async fn require_auth_middleware(
@@ -578,11 +605,13 @@ pub async fn require_auth_middleware(
             )
                 .into_response();
         }
-        let st_touch = state.storage.clone();
-        let key_id = rec.id.clone();
-        tokio::task::spawn_blocking(move || {
-            let _ = st_touch.touch_api_key_last_used(&key_id);
-        });
+        if should_touch_api_key_last_used(&rec.id) {
+            let st_touch = state.storage.clone();
+            let key_id = rec.id.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = st_touch.touch_api_key_last_used(&key_id);
+            });
+        }
         let allowed_tags = if rec.role == "admin" {
             Vec::new()
         } else {

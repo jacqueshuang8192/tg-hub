@@ -21,26 +21,30 @@ use crate::telegram::proxy::global_proxy_from_settings;
 /// 同类告警冷却时间（秒）：防止异常高峰期重复轰炸通知渠道。
 const ALERT_COOLDOWN_SECS: u64 = 30;
 
-/// 判断给定 IP 地址是否属于 Webhook 禁止访问的高危地址（回环、链路本地/云元数据、阿里云/AWS IMDSv2 元数据、未指定地址）。
+/// 判断给定 IP 地址是否属于 Webhook 禁止访问的高危地址（回环、链路本地/云元数据、阿里云/AWS IMDSv2 元数据、广播/组播与未指定地址）。
 pub fn is_forbidden_webhook_ip(ip: IpAddr) -> bool {
     const ALIYUN_METADATA_V4: std::net::Ipv4Addr = std::net::Ipv4Addr::new(100, 100, 100, 200);
     const AWS_IMDS_V6: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+    let is_forbidden_v4 = |v4: std::net::Ipv4Addr| {
+        v4.is_loopback()
+            || v4.is_link_local()
+            || v4.is_unspecified()
+            || v4.is_broadcast()
+            || v4.is_multicast()
+            || v4 == ALIYUN_METADATA_V4
+    };
     match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4 == ALIYUN_METADATA_V4
-        }
+        IpAddr::V4(v4) => is_forbidden_v4(v4),
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
-                mapped.is_loopback()
-                    || mapped.is_link_local()
-                    || mapped.is_unspecified()
-                    || mapped == ALIYUN_METADATA_V4
+                is_forbidden_v4(mapped)
+            } else if let Some(compat) = v6.to_ipv4() {
+                // 同时拦截废弃的 IPv4-compatible IPv6 形式（如 ::127.0.0.1 / ::169.254.169.254）
+                v6.is_loopback() || v6.is_unspecified() || is_forbidden_v4(compat)
             } else {
                 v6.is_loopback()
                     || v6.is_unspecified()
+                    || v6.is_multicast()
                     || (v6.segments()[0] & 0xffc0) == 0xfe80
                     || v6 == AWS_IMDS_V6
             }
@@ -162,8 +166,10 @@ fn shared_direct_client() -> AppResult<reqwest::Client> {
     }
 }
 
-/// 构建用于访问外部 API / Telegram Bot API 的 HTTP 客户端（若配置了全局代理则自动走代理隧道；兜底超时 30 秒以兼容 24s 大模型请求）。
+/// 构建并按代理签名进程级缓存用于访问外部 API / Telegram Bot API 的 HTTP 客户端
+/// （避免高频 AI 自动回复 / 频道洗稿 / Webhook 每次请求重建 TLS 与连接池）。
 fn build_telegram_bot_client(settings: &AppSettings) -> AppResult<reqwest::Client> {
+    static PROXY_CLIENT_CACHE: OnceLock<Mutex<Option<(String, reqwest::Client)>>> = OnceLock::new();
     if let Ok(Some(proxy_cfg)) = global_proxy_from_settings(settings) {
         let scheme = match proxy_cfg.proxy_type {
             ProxyType::Socks5 => "socks5h",
@@ -175,6 +181,19 @@ fn build_telegram_bot_client(settings: &AppSettings) -> AppResult<reqwest::Clien
             proxy_cfg.addr.clone()
         };
         let proxy_url = format!("{scheme}://{host}:{}", proxy_cfg.port);
+        let cache_key = format!(
+            "{proxy_url}|{}|{}",
+            proxy_cfg.username, proxy_cfg.password
+        );
+        let cache = PROXY_CLIENT_CACHE.get_or_init(|| Mutex::new(None));
+        {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ref cached_key, ref client)) = *guard {
+                if cached_key == &cache_key {
+                    return Ok(client.clone());
+                }
+            }
+        }
         if let Ok(mut p) = reqwest::Proxy::all(&proxy_url) {
             if !proxy_cfg.username.is_empty() || !proxy_cfg.password.is_empty() {
                 p = p.basic_auth(&proxy_cfg.username, &proxy_cfg.password);
@@ -185,11 +204,69 @@ fn build_telegram_bot_client(settings: &AppSettings) -> AppResult<reqwest::Clien
                 .proxy(p)
                 .build()
             {
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some((cache_key, c.clone()));
                 return Ok(c);
             }
         }
     }
     shared_direct_client()
+}
+
+/// 在字节上限与读取超时约束下安全读取外部 HTTP 响应体，防止慢速流式响应挂死或超大响应体 OOM。
+async fn read_bounded_response_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    timeout_secs: u64,
+) -> Result<Vec<u8>, String> {
+    let cap = max_bytes.max(1024);
+    let mut out = Vec::with_capacity(cap.min(64 * 1024));
+    let res = tokio::time::timeout(Duration::from_secs(timeout_secs.max(1)), async {
+        while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+            let remain = cap.saturating_sub(out.len());
+            if remain == 0 {
+                break;
+            }
+            if chunk.len() <= remain {
+                out.extend_from_slice(&chunk);
+            } else {
+                out.extend_from_slice(&chunk[..remain]);
+                break;
+            }
+        }
+        Ok::<(), String>(())
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => Ok(out),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(format!("读取外部响应体超时 ({timeout_secs}s)")),
+    }
+}
+
+/// 有界读取错误摘要文本（上限 16 KiB，超时 5 秒），截断至 `max_chars` 字符供日志与前端提示。
+async fn read_bounded_error_snippet(resp: reqwest::Response, max_chars: usize) -> String {
+    match read_bounded_response_bytes(resp, 16 * 1024, 5).await {
+        Ok(bytes) => String::from_utf8_lossy(&bytes)
+            .chars()
+            .take(max_chars)
+            .collect(),
+        Err(e) => e.chars().take(max_chars).collect(),
+    }
+}
+
+/// 有界读取外部 JSON 响应体（默认上限 2 MiB，带体读取超时），防止恶意或异常大响应触发 OOM。
+async fn read_bounded_json(
+    resp: reqwest::Response,
+    label: &str,
+    timeout_secs: u64,
+) -> AppResult<serde_json::Value> {
+    const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
+    let bytes = read_bounded_response_bytes(resp, MAX_JSON_BYTES, timeout_secs)
+        .await
+        .map_err(|e| AppError::bad_request(format!("读取{label}失败: {e}")))?;
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .map_err(|e| AppError::bad_request(format!("解析{label}失败: {e}")))
 }
 
 /// 清理拼入大模型 System Prompt 的称呼字符串（剥离换行与控制字符并截断长度，降低提示词注入风险）。
@@ -211,8 +288,9 @@ pub(crate) fn sanitize_prompt_name(raw: &str) -> String {
     }
 }
 
-/// 判断 `(event, title)` 告警是否应当立即发送；若在 30 秒冷却期内则返回 `false` 抑制风暴。
+/// 判断 `(event, title)` 告警是否应当立即发送；若在 30 秒冷却期内则返回 `false` 抑制风暴（进程级硬上限 1024 条）。
 pub fn should_emit_alert(event: &str, title: &str) -> bool {
+    const MAX_COOLDOWN_ENTRIES: usize = 1024;
     static COOLDOWN_MAP: OnceLock<Mutex<HashMap<(String, String), Instant>>> = OnceLock::new();
     let map_lock = COOLDOWN_MAP.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = map_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -225,6 +303,15 @@ pub fn should_emit_alert(event: &str, title: &str) -> bool {
     if let Some(prev) = map.get(&key) {
         if now.duration_since(*prev) < cooldown {
             return false;
+        }
+    }
+    if map.len() >= MAX_COOLDOWN_ENTRIES && !map.contains_key(&key) {
+        if let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, ts)| **ts)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
         }
     }
     map.insert(key, now);
@@ -331,8 +418,7 @@ pub async fn send_notification(
                     }
                     Ok(resp) => {
                         let code = resp.status().as_u16();
-                        let txt = resp.text().await.unwrap_or_default();
-                        let snippet: String = txt.chars().take(120).collect();
+                        let snippet = read_bounded_error_snippet(resp, 120).await;
                         errors.push(format!("Webhook 返回 HTTP {code}: {snippet}"));
                     }
                     Err(e) => errors.push(format!("Webhook 请求失败: {}", e.without_url())),
@@ -369,8 +455,7 @@ pub async fn send_notification(
                 }
                 Ok(resp) => {
                     let code = resp.status().as_u16();
-                    let txt = resp.text().await.unwrap_or_default();
-                    let snippet: String = txt.chars().take(120).collect();
+                    let snippet = read_bounded_error_snippet(resp, 120).await;
                     errors.push(format!("Telegram Bot 返回 HTTP {code}: {snippet}"));
                 }
                 // 使用 without_url() 剥离请求 URL 中的明文 Bot Token，防止凭据泄露至日志或界面报错
@@ -455,16 +540,12 @@ pub async fn translate_text_with_settings(
             .map_err(|e| AppError::bad_request(format!("DeepL 请求失败: {}", e.without_url())))?;
         if !resp.status().is_success() {
             let code = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            let snippet: String = body.chars().take(160).collect();
+            let snippet = read_bounded_error_snippet(resp, 160).await;
             return Err(AppError::bad_request(format!(
                 "DeepL 返回 HTTP {code}: {snippet}"
             )));
         }
-        let val: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| AppError::bad_request(format!("解析 DeepL 响应失败: {e}")))?;
+        let val = read_bounded_json(resp, "DeepL 响应", 15).await?;
         let translated = val
             .get("translations")
             .and_then(|v| v.as_array())
@@ -529,16 +610,12 @@ pub async fn translate_text_with_settings(
         .map_err(|e| AppError::bad_request(format!("翻译接口请求失败: {}", e.without_url())))?;
     if !resp.status().is_success() {
         let code = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        let snippet: String = body.chars().take(160).collect();
+        let snippet = read_bounded_error_snippet(resp, 160).await;
         return Err(AppError::bad_request(format!(
             "翻译接口返回 HTTP {code}: {snippet}"
         )));
     }
-    let val: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| AppError::bad_request(format!("解析翻译接口响应失败: {e}")))?;
+    let val = read_bounded_json(resp, "翻译接口响应", 15).await?;
     let translated = val
         .get("choices")
         .and_then(|v| v.as_array())
@@ -730,14 +807,10 @@ pub async fn generate_ai_auto_reply(
         .map_err(|e| AppError::bad_request(format!("AI 回复请求失败: {}", e.without_url())))?;
     if !resp.status().is_success() {
         let code = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        let snippet: String = body.chars().take(120).collect();
+        let snippet = read_bounded_error_snippet(resp, 120).await;
         return Err(AppError::bad_request(format!("AI 回复 HTTP {code}: {snippet}")));
     }
-    let val: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| AppError::bad_request(format!("解析 AI 回复响应失败: {e}")))?;
+    let val = read_bounded_json(resp, "AI 回复响应", 15).await?;
     let reply = val
         .get("choices")
         .and_then(|v| v.as_array())
@@ -758,9 +831,10 @@ pub fn parse_ai_variants_response(raw: &str, max_count: usize) -> Vec<String> {
     if trimmed.is_empty() {
         return Vec::new();
     }
-    // 1. 尝试直接或剥离 ```json ... ``` 后按 JSON 数组解析
+    // 1. 尝试直接或剥离 ```json / ```JSON ... ``` 后按 JSON 数组解析
     let stripped = trimmed
         .trim_start_matches("```json")
+        .trim_start_matches("```JSON")
         .trim_start_matches("```")
         .trim_end_matches("```")
         .trim();
@@ -896,14 +970,10 @@ pub async fn generate_copy_variants(
         .map_err(|e| AppError::bad_request(format!("AI 接口请求失败: {}", e.without_url())))?;
     if !resp.status().is_success() {
         let code = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        let snippet: String = body.chars().take(160).collect();
+        let snippet = read_bounded_error_snippet(resp, 160).await;
         return Err(AppError::bad_request(format!("AI 接口返回 HTTP {code}: {snippet}")));
     }
-    let val: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| AppError::bad_request(format!("解析 AI 响应失败: {e}")))?;
+    let val = read_bounded_json(resp, "AI 响应", 15).await?;
     let content = val
         .get("choices")
         .and_then(|v| v.as_array())
@@ -1169,14 +1239,10 @@ pub async fn rewrite_relay_text_with_ai(
         .map_err(|e| AppError::bad_request(format!("AI 洗稿请求失败: {}", e.without_url())))?;
     if !resp.status().is_success() {
         let code = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        let snippet: String = body.chars().take(120).collect();
+        let snippet = read_bounded_error_snippet(resp, 120).await;
         return Err(AppError::bad_request(format!("AI 洗稿 HTTP {code}: {snippet}")));
     }
-    let val: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| AppError::bad_request(format!("解析 AI 洗稿响应失败: {e}")))?;
+    let val = read_bounded_json(resp, "AI 洗稿响应", 15).await?;
     let out = val
         .get("choices")
         .and_then(|v| v.as_array())
@@ -1346,7 +1412,7 @@ async fn send_business_event_webhook_once(
     let status = resp.status();
     let code = status.as_u16();
     if !status.is_success() {
-        let snippet: String = resp.text().await.unwrap_or_default().chars().take(160).collect();
+        let snippet = read_bounded_error_snippet(resp, 160).await;
         let msg = format!("业务事件 Webhook 返回 HTTP {code}: {snippet}");
         record_webhook_delivery(WebhookDeliveryRecord {
             id: uuid::Uuid::new_v4().to_string(),
@@ -1618,16 +1684,12 @@ pub async fn summarize_inbox_conversation(
         .map_err(|e| AppError::bad_request(format!("AI 接口请求失败: {}", e.without_url())))?;
     if !resp.status().is_success() {
         let code = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        let snippet: String = body.chars().take(140).collect();
+        let snippet = read_bounded_error_snippet(resp, 140).await;
         return Err(AppError::bad_request(format!(
             "AI 摘要接口返回 HTTP {code}: {snippet}"
         )));
     }
-    let val: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| AppError::bad_request(format!("解析 AI 摘要响应失败: {e}")))?;
+    let val = read_bounded_json(resp, "AI 摘要响应", 15).await?;
     let content = val
         .get("choices")
         .and_then(|v| v.as_array())

@@ -16349,3 +16349,32 @@ async fn test_round90_telegram_peer_refs_cap_proxy_validation_range_and_preload_
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round92_ssrf_ipv4_compat_api_key_touch_throttle_and_ai_variants_fence() {
+    use std::net::IpAddr;
+
+    use crate::auth::should_touch_api_key_last_used;
+    use crate::notify::{is_forbidden_webhook_ip, parse_ai_variants_response};
+
+    // 1. is_forbidden_webhook_ip 拦截废弃 IPv4-compatible IPv6、组播与广播地址，放行普通公网与内网私网
+    assert!(is_forbidden_webhook_ip("::127.0.0.1".parse::<IpAddr>().unwrap()));
+    assert!(is_forbidden_webhook_ip("::169.254.169.254".parse::<IpAddr>().unwrap()));
+    assert!(is_forbidden_webhook_ip("::100.100.100.200".parse::<IpAddr>().unwrap()));
+    assert!(is_forbidden_webhook_ip("255.255.255.255".parse::<IpAddr>().unwrap()));
+    assert!(is_forbidden_webhook_ip("224.0.0.1".parse::<IpAddr>().unwrap()));
+    assert!(is_forbidden_webhook_ip("ff02::1".parse::<IpAddr>().unwrap()));
+    assert!(!is_forbidden_webhook_ip("10.0.0.5".parse::<IpAddr>().unwrap()));
+    assert!(!is_forbidden_webhook_ip("192.168.1.10".parse::<IpAddr>().unwrap()));
+    assert!(!is_forbidden_webhook_ip("1.1.1.1".parse::<IpAddr>().unwrap()));
+
+    // 2. parse_ai_variants_response 兼容大写 ```JSON 代码块
+    let raw = "```JSON\n[\"变体A\", \"变体B\", \"变体A\"]\n```";
+    let vars = parse_ai_variants_response(raw, 4);
+    assert_eq!(vars, vec!["变体A".to_string(), "变体B".to_string()]);
+
+    // 3. API Key last_used_at 落库节流：同 Key 60 秒内仅首次返回 true
+    let kid = format!("key_r92_{}", uuid::Uuid::new_v4());
+    assert!(should_touch_api_key_last_used(&kid));
+    assert!(!should_touch_api_key_last_used(&kid));
+}
