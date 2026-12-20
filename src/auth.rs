@@ -53,7 +53,7 @@ impl LoginRateLimiter {
     }
 
     pub fn check_locked(&self, key: &str) -> Option<u64> {
-        let mut map = self.records.lock().unwrap();
+        let mut map = self.records.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         if let Some(rec) = map.get_mut(key) {
             if let Some(until) = rec.locked_until {
@@ -68,7 +68,8 @@ impl LoginRateLimiter {
     }
 
     pub fn record_failure(&self, key: &str) -> Option<u64> {
-        let mut map = self.records.lock().unwrap();
+        const MAX_TRACKED_KEYS: usize = 16_384;
+        let mut map = self.records.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let window = Duration::from_secs(RATE_WINDOW_SECS);
         if map.len() > 1024 {
@@ -77,6 +78,20 @@ impl LoginRateLimiter {
                 let recent = rec.failed_at.iter().any(|t| now.duration_since(*t) < window);
                 locked || recent
             });
+        }
+        // 分布式爆破防内存膨胀：过期清理后若仍达上限，优先驱逐非锁定/最旧条目
+        if map.len() >= MAX_TRACKED_KEYS && !map.contains_key(key) {
+            let victim = map
+                .iter()
+                .min_by_key(|(_, rec)| {
+                    let locked_prio = u8::from(rec.locked_until.is_some_and(|u| u > now));
+                    let last_ts = rec.failed_at.last().copied().unwrap_or(now);
+                    (locked_prio, last_ts)
+                })
+                .map(|(k, _)| k.clone());
+            if let Some(k) = victim {
+                map.remove(&k);
+            }
         }
         let rec = map.entry(key.to_string()).or_default();
         rec.failed_at.retain(|t| now.duration_since(*t) < window);
@@ -89,9 +104,28 @@ impl LoginRateLimiter {
     }
 
     pub fn clear(&self, key: &str) {
-        let mut map = self.records.lock().unwrap();
+        let mut map = self.records.lock().unwrap_or_else(|e| e.into_inner());
         map.remove(key);
     }
+}
+
+fn sanitize_forwarded_ip_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return Some(ip.to_string());
+    }
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return Some(sa.ip().to_string());
+    }
+    let clean: String = trimmed
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .take(64)
+        .collect();
+    if clean.is_empty() { None } else { Some(clean) }
 }
 
 /// 根据配置与对端 TCP 地址解析限流客户端键：
@@ -105,18 +139,16 @@ pub fn resolve_client_ip_key(
 ) -> String {
     if trust_proxy {
         if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-            let t = xri.trim();
-            if !t.is_empty() {
-                return t.to_string();
+            if let Some(clean) = sanitize_forwarded_ip_token(xri) {
+                return clean;
             }
         }
         if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
             if let Some(last) = xff
                 .rsplit(',')
-                .map(str::trim)
-                .find(|s| !s.is_empty())
+                .find_map(sanitize_forwarded_ip_token)
             {
-                return last.to_string();
+                return last;
             }
         }
     }
@@ -160,12 +192,12 @@ impl AuthPrincipal {
             return true;
         }
         acc.tags.iter().any(|t| {
-            let tl = t.trim();
+            let tl = t.trim().trim_start_matches('#').trim();
             !tl.is_empty()
-                && self
-                    .allowed_tags
-                    .iter()
-                    .any(|allowed| allowed.eq_ignore_ascii_case(tl))
+                && self.allowed_tags.iter().any(|allowed| {
+                    let al = allowed.trim().trim_start_matches('#').trim();
+                    !al.is_empty() && al.eq_ignore_ascii_case(tl)
+                })
         })
     }
 
@@ -922,12 +954,19 @@ pub async fn me_handler(State(state): State<AppState>, req: Request) -> impl Int
             );
             if is_primary {
                 if claims.ver == expected_ver {
+                    let cfg_dp = state.config.clone();
+                    let st_dp = state.storage.clone();
+                    let is_def = tokio::task::spawn_blocking(move || {
+                        is_using_default_password(&cfg_dp, &st_dp)
+                    })
+                    .await
+                    .unwrap_or(false);
                     return Json(json!({
                         "authenticated": true,
                         "username": claims.sub,
                         "role": "admin",
                         "allowed_tags": Vec::<String>::new(),
-                        "is_default_password": is_using_default_password(&state.config, &state.storage),
+                        "is_default_password": is_def,
                     }));
                 }
             } else {

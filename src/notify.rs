@@ -146,12 +146,12 @@ pub fn validate_telegram_bot_token(token: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// 返回进程级复用的直连 HTTP 客户端（禁用自动重定向防止 302 跳转内网 SSRF），用于推送 Webhook。
+/// 返回进程级复用的直连 HTTP 客户端（禁用自动重定向防止 302 跳转内网 SSRF；设置 30 秒兜底超时，具体单次接口由每请求 timeout 精细控制）。
 fn shared_direct_client() -> AppResult<reqwest::Client> {
     static DIRECT_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     match DIRECT_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .timeout(Duration::from_secs(12))
+            .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| e.to_string())
@@ -161,7 +161,7 @@ fn shared_direct_client() -> AppResult<reqwest::Client> {
     }
 }
 
-/// 构建用于访问 Telegram Bot API 的 HTTP 客户端（若配置了全局代理则自动走代理隧道）。
+/// 构建用于访问外部 API / Telegram Bot API 的 HTTP 客户端（若配置了全局代理则自动走代理隧道；兜底超时 30 秒以兼容 24s 大模型请求）。
 fn build_telegram_bot_client(settings: &AppSettings) -> AppResult<reqwest::Client> {
     if let Ok(Some(proxy_cfg)) = global_proxy_from_settings(settings) {
         let scheme = match proxy_cfg.proxy_type {
@@ -179,7 +179,7 @@ fn build_telegram_bot_client(settings: &AppSettings) -> AppResult<reqwest::Clien
                 p = p.basic_auth(&proxy_cfg.username, &proxy_cfg.password);
             }
             if let Ok(c) = reqwest::Client::builder()
-                .timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
                 .proxy(p)
                 .build()
@@ -191,11 +191,30 @@ fn build_telegram_bot_client(settings: &AppSettings) -> AppResult<reqwest::Clien
     shared_direct_client()
 }
 
+/// 清理拼入大模型 System Prompt 的称呼字符串（剥离换行与控制字符并截断长度，降低提示词注入风险）。
+pub(crate) fn sanitize_prompt_name(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(64)
+        .collect();
+    if clean.is_empty() {
+        "客户".to_string()
+    } else {
+        clean
+    }
+}
+
 /// 判断 `(event, title)` 告警是否应当立即发送；若在 30 秒冷却期内则返回 `false` 抑制风暴。
 pub fn should_emit_alert(event: &str, title: &str) -> bool {
     static COOLDOWN_MAP: OnceLock<Mutex<HashMap<(String, String), Instant>>> = OnceLock::new();
     let map_lock = COOLDOWN_MAP.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = map_lock.lock().unwrap();
+    let mut map = map_lock.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     let cooldown = Duration::from_secs(ALERT_COOLDOWN_SECS);
     if map.len() > 256 {
@@ -269,71 +288,93 @@ pub async fn send_notification(
     let mut errors = Vec::new();
 
     if !webhook.is_empty() {
-        validate_webhook_url(webhook)?;
-        validate_webhook_resolved_ips(webhook).await?;
-        let lower = webhook.to_ascii_lowercase();
-        let payload = if lower.contains("open.feishu.cn") || lower.contains("open.larksuite.com") {
-            json!({
-                "msg_type": "text",
-                "content": { "text": full_text }
-            })
-        } else if lower.contains("oapi.dingtalk.com") || lower.contains("qyapi.weixin.qq.com") {
-            json!({
-                "msgtype": "text",
-                "text": { "content": full_text }
-            })
-        } else if lower.contains("discord.com/api/webhooks") {
-            json!({ "content": full_text })
-        } else {
-            json!({
-                "event": event,
-                "title": title,
-                "message": body,
-                "text": full_text,
-                "time": now
-            })
+        let wh_valid = match validate_webhook_url(webhook) {
+            Ok(()) => validate_webhook_resolved_ips(webhook).await,
+            Err(e) => Err(e),
         };
+        match wh_valid {
+            Err(e) => errors.push(e.to_string()),
+            Ok(()) => {
+                let lower = webhook.to_ascii_lowercase();
+                let payload = if lower.contains("open.feishu.cn") || lower.contains("open.larksuite.com") {
+                    json!({
+                        "msg_type": "text",
+                        "content": { "text": full_text }
+                    })
+                } else if lower.contains("oapi.dingtalk.com") || lower.contains("qyapi.weixin.qq.com") {
+                    json!({
+                        "msgtype": "text",
+                        "text": { "content": full_text }
+                    })
+                } else if lower.contains("discord.com/api/webhooks") {
+                    json!({ "content": full_text })
+                } else {
+                    json!({
+                        "event": event,
+                        "title": title,
+                        "message": body,
+                        "text": full_text,
+                        "time": now
+                    })
+                };
 
-        match direct_client.post(webhook).json(&payload).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                delivered.push("Webhook 推送成功".to_string());
+                match direct_client
+                    .post(webhook)
+                    .timeout(Duration::from_secs(12))
+                    .json(&payload)
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        delivered.push("Webhook 推送成功".to_string());
+                    }
+                    Ok(resp) => {
+                        let code = resp.status().as_u16();
+                        let txt = resp.text().await.unwrap_or_default();
+                        let snippet: String = txt.chars().take(120).collect();
+                        errors.push(format!("Webhook 返回 HTTP {code}: {snippet}"));
+                    }
+                    Err(e) => errors.push(format!("Webhook 请求失败: {}", e.without_url())),
+                }
             }
-            Ok(resp) => {
-                let code = resp.status().as_u16();
-                let txt = resp.text().await.unwrap_or_default();
-                let snippet: String = txt.chars().take(120).collect();
-                errors.push(format!("Webhook 返回 HTTP {code}: {snippet}"));
-            }
-            Err(e) => errors.push(format!("Webhook 请求失败: {}", e.without_url())),
         }
     }
 
     if !bot_token.is_empty() && !chat_id.is_empty() {
-        validate_telegram_bot_token(bot_token)?;
-        let tg_client = build_telegram_bot_client(settings)?;
-        let url = format!("https://api.telegram.org/bot{bot_token}/sendMessage");
-        let payload = json!({
-            "chat_id": chat_id,
-            "text": full_text,
-            "disable_web_page_preview": true
-        });
-        match tg_client.post(&url).json(&payload).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                let suffix = if settings.proxy_mode == "proxy" {
-                    "（经全局代理）"
-                } else {
-                    ""
-                };
-                delivered.push(format!("Telegram Bot 推送成功{suffix}"));
+        if let Err(e) = validate_telegram_bot_token(bot_token) {
+            errors.push(e.to_string());
+        } else {
+            let tg_client = build_telegram_bot_client(settings)?;
+            let url = format!("https://api.telegram.org/bot{bot_token}/sendMessage");
+            let payload = json!({
+                "chat_id": chat_id,
+                "text": full_text,
+                "disable_web_page_preview": true
+            });
+            match tg_client
+                .post(&url)
+                .timeout(Duration::from_secs(15))
+                .json(&payload)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let suffix = if settings.proxy_mode == "proxy" {
+                        "（经全局代理）"
+                    } else {
+                        ""
+                    };
+                    delivered.push(format!("Telegram Bot 推送成功{suffix}"));
+                }
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    let txt = resp.text().await.unwrap_or_default();
+                    let snippet: String = txt.chars().take(120).collect();
+                    errors.push(format!("Telegram Bot 返回 HTTP {code}: {snippet}"));
+                }
+                // 使用 without_url() 剥离请求 URL 中的明文 Bot Token，防止凭据泄露至日志或界面报错
+                Err(e) => errors.push(format!("Telegram Bot 请求失败: {}", e.without_url())),
             }
-            Ok(resp) => {
-                let code = resp.status().as_u16();
-                let txt = resp.text().await.unwrap_or_default();
-                let snippet: String = txt.chars().take(120).collect();
-                errors.push(format!("Telegram Bot 返回 HTTP {code}: {snippet}"));
-            }
-            // 使用 without_url() 剥离请求 URL 中的明文 Bot Token，防止凭据泄露至日志或界面报错
-            Err(e) => errors.push(format!("Telegram Bot 请求失败: {}", e.without_url())),
         }
     }
 
@@ -405,6 +446,7 @@ pub async fn translate_text_with_settings(
         });
         let resp = client
             .post(api_url)
+            .timeout(Duration::from_secs(20))
             .header("Authorization", format!("DeepL-Auth-Key {api_key}"))
             .json(&payload)
             .send()
@@ -473,7 +515,10 @@ pub async fn translate_text_with_settings(
             }
         ]
     });
-    let mut req_builder = client.post(api_url).json(&payload);
+    let mut req_builder = client
+        .post(api_url)
+        .timeout(Duration::from_secs(20))
+        .json(&payload);
     if !api_key.is_empty() {
         req_builder = req_builder.bearer_auth(api_key);
     }
@@ -632,8 +677,9 @@ pub async fn generate_ai_auto_reply(
     };
     let custom_prompt: String = rule_prompt.trim().chars().take(3000).collect();
     let kb_trimmed: String = kb_context.trim().chars().take(2600).collect();
+    let safe_sender = sanitize_prompt_name(sender_name);
     let mut sys_parts = vec![format!(
-        "你是一名专业友好的 Telegram 人工客服。当前客户称呼：{sender_name}。请使用与客户相同的语言进行简洁、自然的纯文本回复（不要暴露你是 AI 模型，不要编造未在知识库中出现的价格、优惠或链接）。"
+        "你是一名专业友好的 Telegram 人工客服。当前客户称呼：{safe_sender}。请使用与客户相同的语言进行简洁、自然的纯文本回复（不要暴露你是 AI 模型，不要编造未在知识库中出现的价格、优惠或链接）。"
     )];
     if !kb_trimmed.is_empty() {
         sys_parts.push(format!("【企业权威产品知识库 / FAQ（请优先严格遵循）】\n{kb_trimmed}"));
@@ -644,7 +690,8 @@ pub async fn generate_ai_auto_reply(
     let sys_content = sys_parts.join("\n\n");
 
     let mut messages = vec![json!({ "role": "system", "content": sys_content })];
-    for (outgoing, body) in history.iter().take(6) {
+    // 取最近 8 轮对话（按时间顺序），避免长对话误取最旧历史丢失最新语境
+    for (outgoing, body) in history.iter().rev().take(8).rev() {
         let trimmed: String = body.trim().chars().take(500).collect();
         if trimmed.is_empty() {
             continue;
@@ -1011,13 +1058,22 @@ pub fn build_daily_digest_report(storage: &Storage) -> AppResult<(String, String
         lines.push(format!("8. 文案 A/B 转化 Top：{}", top_vars.join(" · ")));
     }
 
-    // 自动回复规则累计命中与 AI 接管概况
+    // 自动回复规则累计命中与 AI 接管概况（仅统计现存规则，排除历史孤儿统计并与 Prometheus 指标对齐）
     let ar_stats = crate::tasks::workers::load_auto_reply_rule_stats(storage);
-    let ar_total_hits: u64 = ar_stats.values().map(|s| s.hit_count).sum();
+    let rules = storage.list_auto_reply_rules().unwrap_or_default();
+    let valid_rule_ids: std::collections::HashSet<&str> =
+        rules.iter().map(|r| r.id.as_str()).collect();
+    let (ar_total_hits, ar_ai_hits, ar_group_hits) = ar_stats
+        .iter()
+        .filter(|(rid, _)| valid_rule_ids.contains(rid.as_str()))
+        .fold((0u64, 0u64, 0u64), |acc, (_, s)| {
+            (
+                acc.0.saturating_add(s.hit_count),
+                acc.1.saturating_add(s.ai_hit_count),
+                acc.2.saturating_add(s.group_hit_count),
+            )
+        });
     if ar_total_hits > 0 {
-        let ar_ai_hits: u64 = ar_stats.values().map(|s| s.ai_hit_count).sum();
-        let ar_group_hits: u64 = ar_stats.values().map(|s| s.group_hit_count).sum();
-        let rules = storage.list_auto_reply_rules().unwrap_or_default();
         let top_rule_hint = rules
             .iter()
             .filter_map(|r| ar_stats.get(&r.id).filter(|s| s.hit_count > 0).map(|s| (r.name.as_str(), s.hit_count)))
@@ -1513,7 +1569,8 @@ pub async fn summarize_inbox_conversation(
   \"next_action\": \"1句具体可执行的下一步跟进建议\"\n\
 }";
 
-    let user_msg = format!("客户称呼：{customer_name}\n\n最近聊天记录：\n{transcript}");
+    let safe_customer = sanitize_prompt_name(customer_name);
+    let user_msg = format!("客户称呼：{safe_customer}\n\n最近聊天记录：\n{transcript}");
     let payload = json!({
         "model": model,
         "temperature": 0.3,

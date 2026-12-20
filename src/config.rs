@@ -202,7 +202,7 @@ fn restrict_secret_file_permissions(path: &Path) {
 #[cfg(not(unix))]
 fn restrict_secret_file_permissions(_path: &Path) {}
 
-/// 读取或原子生成 64 位十六进制持久化 JWT 签名密钥（同时在 Unix 下强制 `0600` 权限）。
+/// 读取或原子生成 64 位十六进制持久化 JWT 签名密钥（Unix 下从创建伊始即以 `0600` 权限写入，零明文暴露窗口）。
 pub(crate) fn load_or_create_secret(path: &Path) -> anyhow::Result<String> {
     if path.is_file() {
         restrict_secret_file_permissions(path);
@@ -215,10 +215,39 @@ pub(crate) fn load_or_create_secret(path: &Path) -> anyhow::Result<String> {
     let mut bytes = [0u8; 32];
     rand::rng().fill(&mut bytes);
     let secret = hex::encode(bytes);
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, &secret)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let base_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(".jwt_secret");
+    let tmp = parent.join(format!(
+        ".{}.{}.tmp",
+        base_name.trim_start_matches('.'),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let write_res: std::io::Result<()> = (|| {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(secret.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     restrict_secret_file_permissions(&tmp);
-    std::fs::rename(&tmp, path)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(secret)
 }
 
