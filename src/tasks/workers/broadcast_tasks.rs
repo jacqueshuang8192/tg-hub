@@ -116,6 +116,7 @@ fn schedule_durable_auto_delete(
             msg_id,
             delay_secs: secs,
             delete_at_ts,
+            retries: 0,
         },
     );
 }

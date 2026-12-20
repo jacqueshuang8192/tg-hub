@@ -6489,6 +6489,7 @@ fn test_round30_durable_auto_delete_and_scoped_rbac_closure() {
             msg_id: 501,
             delay_secs: 180,
             delete_at_ts: 1000,
+            retries: 0,
         },
     );
     // 同一消息重复入队只保留最新一条
@@ -6502,6 +6503,7 @@ fn test_round30_durable_auto_delete_and_scoped_rbac_closure() {
             msg_id: 501,
             delay_secs: 180,
             delete_at_ts: 1005,
+            retries: 0,
         },
     );
     enqueue_pending_auto_delete(
@@ -6514,6 +6516,7 @@ fn test_round30_durable_auto_delete_and_scoped_rbac_closure() {
             msg_id: 601,
             delay_secs: 600,
             delete_at_ts: 2000,
+            retries: 0,
         },
     );
     // 模拟重启重新打开数据库，验证仅弹出已到期的一条，未到期的仍持久保留
@@ -6784,6 +6787,7 @@ fn test_round32_kb_bulk_import_and_pending_auto_delete_metrics() {
             msg_id: 11,
             delay_secs: 300,
             delete_at_ts: 9999999999,
+            retries: 0,
         },
     );
     assert_eq!(pending_auto_delete_count(&st), 1);
@@ -9619,6 +9623,132 @@ async fn test_round45_growth_dedup_validation_and_backup_download_audit() {
     let logs = st.read_logs(50).unwrap();
     assert!(logs.iter().any(|l| l.op == "删除搬运预设" && l.operator == "admin" && l.note.contains("跨区搬运预设")));
     assert!(logs.iter().any(|l| l.op == "下载本地快照备份" && l.operator == "admin" && l.note.contains(&created.filename)));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round46_auto_delete_retry_backoff_and_flexible_silent_timestamps() {
+    use crate::api::direct::{LeadPoolQuery, filter_lead_pool_entries};
+    use crate::models::LeadPoolEntry;
+    use crate::scheduler::{
+        PendingAutoDelete, auto_delete_retry_backoff_secs, select_due_silent_lead_targets,
+    };
+    use crate::storage::Storage;
+
+    // 1. 瞬态自毁失败按 60 -> 180 -> 300s 退避重试，达到 3 次上限或遇永久错误立即停止
+    assert_eq!(auto_delete_retry_backoff_secs("timeout", 0), Some(60));
+    assert_eq!(auto_delete_retry_backoff_secs("proxy connection reset", 1), Some(180));
+    assert_eq!(auto_delete_retry_backoff_secs("FLOOD_WAIT_12", 2), Some(300));
+    assert_eq!(auto_delete_retry_backoff_secs("timeout", 3), None);
+    assert_eq!(auto_delete_retry_backoff_secs("AUTH_KEY_UNREGISTERED", 0), None);
+    assert_eq!(auto_delete_retry_backoff_secs("USER_DEACTIVATED_BAN", 0), None);
+    assert_eq!(auto_delete_retry_backoff_secs("MESSAGE_DELETE_FORBIDDEN", 0), None);
+    assert_eq!(auto_delete_retry_backoff_secs("MSG_ID_INVALID", 0), None);
+
+    // 旧版无 retries 字段的 PendingAutoDelete JSON 反序列化兼容为 retries=0
+    let legacy_json = r#"{"account_id":"a1","group_id":-1001,"group_title":"G","msg_id":9,"delay_secs":60,"delete_at_ts":1234}"#;
+    let parsed: PendingAutoDelete = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(parsed.retries, 0);
+
+    // 2. CRM 沉默筛选与定时沉默追单统一兼容 YYYY-MM-DD HH:MM、ISO T 与日期精度时间戳
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r46_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("tg_panel.sqlite3"),
+        tmp.join("detection_sent.sqlite3"),
+        tmp.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let now_dt = chrono::Local::now().naive_local();
+    let old_min = (now_dt - chrono::Duration::days(5))
+        .format("%Y-%m-%d %H:%M")
+        .to_string();
+    let old_iso = (now_dt - chrono::Duration::days(4))
+        .format("%Y-%m-%dT%H:%M:%S")
+        .to_string();
+    let recent_min = (now_dt - chrono::Duration::hours(1))
+        .format("%Y-%m-%d %H:%M")
+        .to_string();
+    let leads = vec![
+        LeadPoolEntry {
+            user_id: 94601,
+            username: "minute_ts".into(),
+            name: "MinuteTS".into(),
+            phone: String::new(),
+            source_group: "g".into(),
+            source: "member".into(),
+            last_seen_label: "在线".into(),
+            is_premium: false,
+            tag: "VIP".into(),
+            status: "contacted".into(),
+            note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: old_min.clone(),
+            last_variant: String::new(),
+            created_at: old_min.clone(),
+            updated_at: old_min,
+        },
+        LeadPoolEntry {
+            user_id: 94602,
+            username: "iso_ts".into(),
+            name: "IsoTS".into(),
+            phone: String::new(),
+            source_group: "g".into(),
+            source: "member".into(),
+            last_seen_label: "在线".into(),
+            is_premium: false,
+            tag: "VIP".into(),
+            status: "contacted".into(),
+            note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: old_iso.clone(),
+            last_variant: String::new(),
+            created_at: old_iso.clone(),
+            updated_at: old_iso,
+        },
+        LeadPoolEntry {
+            user_id: 94603,
+            username: "recent_ts".into(),
+            name: "RecentTS".into(),
+            phone: String::new(),
+            source_group: "g".into(),
+            source: "member".into(),
+            last_seen_label: "在线".into(),
+            is_premium: false,
+            tag: "VIP".into(),
+            status: "contacted".into(),
+            note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: recent_min.clone(),
+            last_variant: String::new(),
+            created_at: recent_min.clone(),
+            updated_at: recent_min,
+        },
+    ];
+    st.upsert_leads(&leads).unwrap();
+
+    let due = select_due_silent_lead_targets(&st, 48, 1, "VIP", 10, now_dt);
+    assert!(due.contains(&"@minute_ts".to_string()));
+    assert!(due.contains(&"@iso_ts".to_string()));
+    assert!(!due.contains(&"@recent_ts".to_string()));
+
+    // CRM 查询/CSV 导出过滤器同样精准命中 2 条沉默线索
+    let filtered = filter_lead_pool_entries(
+        &st,
+        &LeadPoolQuery {
+            tag: Some("VIP".into()),
+            status: Some("contacted".into()),
+            q: None,
+            limit: Some(100),
+            exclude_dedup: false,
+            silent_hours: Some(48),
+            max_followups: Some(1),
+        },
+        100,
+    )
+    .unwrap();
+    assert_eq!(filtered.len(), 2);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

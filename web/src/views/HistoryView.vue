@@ -8,6 +8,7 @@
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
+  ArrowDown,
   Bookmark,
   ChevronUp,
   Clock,
@@ -100,9 +101,44 @@ const imageError = ref<Record<number, boolean>>({})
 const imageRetry = ref<Record<number, number>>({})
 const lightbox = ref<LightboxPayload | null>(null)
 
-// 引用回复目标与消息滚动容器
+// 引用回复目标、消息滚动容器与置顶/回底交互状态
 const replyTarget = ref<ChatMessageItem | null>(null)
 const scrollBox = ref<HTMLElement | null>(null)
+const showJumpToBottom = ref(false)
+const unreadBelowCount = ref(0)
+const activePinnedIdx = ref(0)
+
+const pinnedMessages = computed(() =>
+  [...messages.value].filter((m) => m.pinned).reverse(),
+)
+const activePinnedMsg = computed<ChatMessageItem | null>(() => {
+  if (pinnedMessages.value.length === 0) return null
+  const idx = activePinnedIdx.value % pinnedMessages.value.length
+  return pinnedMessages.value[idx] || pinnedMessages.value[0]
+})
+
+function cycleAndJumpPinned() {
+  const list = pinnedMessages.value
+  if (list.length === 0) return
+  const idx = activePinnedIdx.value % list.length
+  const target = list[idx]
+  if (target) {
+    jumpToMessage(target.id)
+  }
+  if (list.length > 1) {
+    activePinnedIdx.value = (idx + 1) % list.length
+  }
+}
+
+function onChatScroll() {
+  const el = scrollBox.value
+  if (!el) return
+  const dist = el.scrollHeight - el.scrollTop - el.clientHeight
+  showJumpToBottom.value = dist > 260
+  if (dist < 120) {
+    unreadBelowCount.value = 0
+  }
+}
 
 // 客服协同（会话认领备注、转派同事、CRM 客户档案直显）与编辑已发消息
 const dialogNotesMap = ref<Record<string, DialogNoteRecord>>({})
@@ -470,6 +506,9 @@ async function pollNewMessages() {
         activeDialog.value.last_message_ts = latest.date_ts
         if (wasNearBottom) {
           await scrollToBottom()
+        } else {
+          unreadBelowCount.value += fresh.length
+          showJumpToBottom.value = true
         }
         api
           .markDialogRead(
@@ -570,11 +609,17 @@ async function copyText(text: string) {
   }
 }
 
-async function scrollToBottom() {
+async function scrollToBottom(smooth = false) {
   await nextTick()
   if (scrollBox.value) {
-    scrollBox.value.scrollTop = scrollBox.value.scrollHeight
+    if (smooth) {
+      scrollBox.value.scrollTo({ top: scrollBox.value.scrollHeight, behavior: 'smooth' })
+    } else {
+      scrollBox.value.scrollTop = scrollBox.value.scrollHeight
+    }
   }
+  showJumpToBottom.value = false
+  unreadBelowCount.value = 0
 }
 
 async function loadDialogs(reconnect = false) {
@@ -629,6 +674,9 @@ async function loadMessages(reset = true) {
   if (reset) {
     loadingMessages.value = true
     messageError.value = ''
+    activePinnedIdx.value = 0
+    showJumpToBottom.value = false
+    unreadBelowCount.value = 0
   } else {
     if (!hasMore.value || !oldestId.value || loadingOlder.value) return
     loadingOlder.value = true
@@ -1239,8 +1287,38 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- Recessed Chat Canvas with Date Dividers, Grouped Avatars & Real Images -->
-        <div ref="scrollBox" class="flex-1 overflow-y-auto bg-[var(--chat-canvas)] px-4 py-4 sm:px-6">
+        <!-- 置顶消息快速定位条（类似 Telegram 原生顶部置顶栏，点击循环定位至置顶消息） -->
+        <button
+          v-if="activePinnedMsg"
+          type="button"
+          class="flex w-full cursor-pointer items-center justify-between gap-2.5 border-b border-[var(--line-subtle)] bg-[var(--surface)] px-4 py-2 text-left text-xs transition hover:bg-[var(--surface-hover)]"
+          title="点击定位至置顶消息（多条置顶时依次循环切换）"
+          @click="cycleAndJumpPinned"
+        >
+          <div class="flex min-w-0 items-center gap-2">
+            <Pin class="h-3.5 w-3.5 shrink-0 text-amber-600" />
+            <div class="min-w-0">
+              <div class="flex items-center gap-1.5 text-[11px] font-semibold text-amber-700 dark:text-amber-400">
+                <span>置顶消息</span>
+                <span v-if="pinnedMessages.length > 1" class="tabular-nums opacity-80">
+                  {{ (activePinnedIdx % pinnedMessages.length) + 1 }} / {{ pinnedMessages.length }}
+                </span>
+              </div>
+              <div class="truncate text-xs text-[var(--ink-secondary)]">
+                {{ activePinnedMsg.text || activePinnedMsg.media_label || `消息 #${activePinnedMsg.id}` }}
+              </div>
+            </div>
+          </div>
+          <span class="shrink-0 text-[11px] text-[var(--muted)]">点击定位</span>
+        </button>
+
+        <!-- Recessed Chat Canvas with Date Dividers, Grouped Avatars, Real Images & Floating Jump-to-Latest -->
+        <div class="relative flex-1 overflow-hidden">
+          <div
+            ref="scrollBox"
+            class="h-full overflow-y-auto bg-[var(--chat-canvas)] px-4 py-4 sm:px-6"
+            @scroll="onChatScroll"
+          >
           <div v-if="hasMore" class="mb-4 flex justify-center">
             <button
               class="btn btn-xs !bg-[var(--surface)]"
@@ -1757,6 +1835,22 @@ onBeforeUnmount(() => {
               </div>
             </template>
           </div>
+          </div>
+
+          <!-- 悬浮「回到底部 / 未读新消息」快捷跳转按钮 -->
+          <button
+            v-if="showJumpToBottom || unreadBelowCount > 0"
+            type="button"
+            class="absolute bottom-4 right-5 z-10 inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--line-subtle)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] shadow-md transition hover:border-[var(--accent)] hover:text-[var(--accent)]"
+            title="跳回最新消息"
+            @click="scrollToBottom(true)"
+          >
+            <ArrowDown class="h-3.5 w-3.5" />
+            <span v-if="unreadBelowCount > 0" class="tabular-nums text-[var(--accent)]">
+              {{ unreadBelowCount }} 条新消息
+            </span>
+            <span v-else>回到底部</span>
+          </button>
         </div>
 
         <!-- 底部回复与发图/文件输入栏 -->

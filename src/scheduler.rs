@@ -163,6 +163,32 @@ pub struct PendingAutoDelete {
     pub msg_id: i32,
     pub delay_secs: u64,
     pub delete_at_ts: i64,
+    /// 已执行的瞬态失败退避重试次数（向后兼容旧快照默认 0）
+    #[serde(default)]
+    pub retries: u8,
+}
+
+/// 群发定时自毁失败退避策略：永久性错误不重试；瞬态网络/代理/限流错误按 60s → 180s → 300s 最多重试 3 次。
+pub fn auto_delete_retry_backoff_secs(err_msg: &str, current_retries: u8) -> Option<u64> {
+    const BACKOFFS: [u64; 3] = [60, 180, 300];
+    if (current_retries as usize) >= BACKOFFS.len() {
+        return None;
+    }
+    let upper = err_msg.to_ascii_uppercase();
+    let is_permanent = upper.contains("AUTH_KEY")
+        || upper.contains("USER_DEACTIVATED")
+        || upper.contains("SESSION_REVOKED")
+        || upper.contains("CHANNEL_PRIVATE")
+        || upper.contains("MESSAGE_DELETE_FORBIDDEN")
+        || upper.contains("MESSAGE_ID_INVALID")
+        || upper.contains("MSG_ID_INVALID")
+        || upper.contains("CHAT_ADMIN_REQUIRED")
+        || err_msg.contains("登录失效")
+        || err_msg.contains("封禁");
+    if is_permanent {
+        return None;
+    }
+    Some(BACKOFFS[current_retries as usize])
 }
 
 static PENDING_AUTO_DELETE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -314,30 +340,94 @@ pub fn spawn_scheduler(
                                         );
                                     }
                                     Ok(Err(e)) => {
-                                        tasks_del.append_log(
-                                            &acc.phone,
-                                            &format!("定时自毁 · {}", item.group_title),
-                                            "失败",
-                                            &format!("自动撤回消息 #{} 失败：{e}", item.msg_id),
-                                        );
+                                        let err_s = e.to_string();
+                                        if let Some(backoff) =
+                                            auto_delete_retry_backoff_secs(&err_s, item.retries)
+                                        {
+                                            let mut retry_item = item.clone();
+                                            retry_item.retries = retry_item.retries.saturating_add(1);
+                                            retry_item.delete_at_ts =
+                                                chrono::Utc::now().timestamp().saturating_add(backoff as i64);
+                                            enqueue_pending_auto_delete(&st_del, retry_item);
+                                            tasks_del.append_log(
+                                                &acc.phone,
+                                                &format!("定时自毁 · {}", item.group_title),
+                                                "失败",
+                                                &format!(
+                                                    "自动撤回消息 #{} 临时失败，将于 {} 秒后第 {}/3 次重试：{err_s}",
+                                                    item.msg_id,
+                                                    backoff,
+                                                    item.retries + 1
+                                                ),
+                                            );
+                                        } else {
+                                            tasks_del.append_log(
+                                                &acc.phone,
+                                                &format!("定时自毁 · {}", item.group_title),
+                                                "失败",
+                                                &format!("自动撤回消息 #{} 失败：{err_s}", item.msg_id),
+                                            );
+                                        }
                                     }
                                     Err(_) => {
-                                        tasks_del.append_log(
-                                            &acc.phone,
-                                            &format!("定时自毁 · {}", item.group_title),
-                                            "失败",
-                                            &format!("自动撤回消息 #{} 超时", item.msg_id),
-                                        );
+                                        if let Some(backoff) =
+                                            auto_delete_retry_backoff_secs("timeout", item.retries)
+                                        {
+                                            let mut retry_item = item.clone();
+                                            retry_item.retries = retry_item.retries.saturating_add(1);
+                                            retry_item.delete_at_ts =
+                                                chrono::Utc::now().timestamp().saturating_add(backoff as i64);
+                                            enqueue_pending_auto_delete(&st_del, retry_item);
+                                            tasks_del.append_log(
+                                                &acc.phone,
+                                                &format!("定时自毁 · {}", item.group_title),
+                                                "失败",
+                                                &format!(
+                                                    "自动撤回消息 #{} 超时，将于 {} 秒后第 {}/3 次重试",
+                                                    item.msg_id,
+                                                    backoff,
+                                                    item.retries + 1
+                                                ),
+                                            );
+                                        } else {
+                                            tasks_del.append_log(
+                                                &acc.phone,
+                                                &format!("定时自毁 · {}", item.group_title),
+                                                "失败",
+                                                &format!("自动撤回消息 #{} 超时", item.msg_id),
+                                            );
+                                        }
                                     }
                                 }
                             }
                             Err(e) => {
-                                tasks_del.append_log(
-                                    &acc.phone,
-                                    &format!("定时自毁 · {}", item.group_title),
-                                    "失败",
-                                    &format!("连接账号执行定时撤回失败：{e}"),
-                                );
+                                let err_s = e.to_string();
+                                if let Some(backoff) =
+                                    auto_delete_retry_backoff_secs(&err_s, item.retries)
+                                {
+                                    let mut retry_item = item.clone();
+                                    retry_item.retries = retry_item.retries.saturating_add(1);
+                                    retry_item.delete_at_ts =
+                                        chrono::Utc::now().timestamp().saturating_add(backoff as i64);
+                                    enqueue_pending_auto_delete(&st_del, retry_item);
+                                    tasks_del.append_log(
+                                        &acc.phone,
+                                        &format!("定时自毁 · {}", item.group_title),
+                                        "失败",
+                                        &format!(
+                                            "连接账号撤回失败，将于 {} 秒后第 {}/3 次重试：{err_s}",
+                                            backoff,
+                                            item.retries + 1
+                                        ),
+                                    );
+                                } else {
+                                    tasks_del.append_log(
+                                        &acc.phone,
+                                        &format!("定时自毁 · {}", item.group_title),
+                                        "失败",
+                                        &format!("连接账号执行定时撤回失败：{err_s}"),
+                                    );
+                                }
                             }
                         }
                     }
@@ -1006,7 +1096,7 @@ pub fn select_due_silent_lead_targets(
         } else {
             e.updated_at.trim()
         };
-        let is_silent = NaiveDateTime::parse_from_str(ts_raw, "%Y-%m-%d %H:%M:%S")
+        let is_silent = parse_follow_up_at(ts_raw)
             .map(|dt| dt <= cutoff)
             .unwrap_or(false);
         if !is_silent {

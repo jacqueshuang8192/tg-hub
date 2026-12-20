@@ -623,7 +623,7 @@ pub(crate) fn filter_lead_pool_entries(
             } else {
                 e.updated_at.trim()
             };
-            chrono::NaiveDateTime::parse_from_str(ts_raw, "%Y-%m-%d %H:%M:%S")
+            crate::scheduler::parse_follow_up_at(ts_raw)
                 .map(|dt| dt <= cutoff)
                 .unwrap_or(false)
         });
