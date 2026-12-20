@@ -252,7 +252,34 @@ pub(crate) fn schedule_allowed_for_principal(
                 .any(|allowed| allowed.eq_ignore_ascii_case(st))
         })
         .unwrap_or(true);
-    ids_ok && tags_ok && standby_ok
+    let graduate_ok = if job_type == "warmup"
+        && payload
+            .get("graduate_after_runs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            > 0
+    {
+        let add_tag = payload
+            .get("graduate_add_tag")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let rm_tag = payload
+            .get("graduate_remove_tag")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let add_ok = add_tag.is_empty()
+            || principal
+                .allowed_tags
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(add_tag));
+        let rm_ok = rm_tag.is_empty() || !add_tag.is_empty();
+        add_ok && rm_ok
+    } else {
+        true
+    };
+    ids_ok && tags_ok && standby_ok && graduate_ok
 }
 
 pub async fn list_presets(

@@ -55,6 +55,17 @@ watch(
   },
 )
 
+watch(
+  () => store.joinGroupsDraftLinks,
+  (val) => {
+    if (val) {
+      linksText.value = val
+      store.joinGroupsDraftLinks = ''
+      activeTab.value = 'join'
+    }
+  },
+)
+
 const parsedInviteTargets = computed(() => {
   const seen = new Set<string>()
   const out: string[] = []
@@ -122,7 +133,13 @@ const selectedIds = ref<Set<string>>(
   new Set(Array.isArray(initDraft.selectedIds) ? initDraft.selectedIds : []),
 )
 const taskName = ref<string>(typeof initDraft.taskName === 'string' ? initDraft.taskName : '')
-const linksText = ref<string>(typeof initDraft.linksText === 'string' ? initDraft.linksText : '')
+const linksText = ref<string>(
+  store.joinGroupsDraftLinks || (typeof initDraft.linksText === 'string' ? initDraft.linksText : ''),
+)
+if (store.joinGroupsDraftLinks) {
+  store.joinGroupsDraftLinks = ''
+  activeTab.value = 'join'
+}
 const groupInterval = ref<number>(
   typeof initDraft.groupInterval === 'number'
     ? initDraft.groupInterval

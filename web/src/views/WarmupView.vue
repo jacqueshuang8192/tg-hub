@@ -126,6 +126,9 @@ const concurrency = ref(2)
 const actionMin = ref(4)
 const actionMax = ref(12)
 const accountInterval = ref(5)
+const graduateAfterRuns = ref(0)
+const graduateRemoveTag = ref('新号')
+const graduateAddTag = ref('主力')
 const dailyTime = ref('09:30')
 const scheduleName = ref('')
 const scheduleJitter = ref(15)
@@ -211,6 +214,9 @@ function buildPayload() {
     action_interval_min: Math.max(1, Number(actionMin.value) || 4),
     action_interval_max: Math.max(Number(actionMin.value) || 4, Number(actionMax.value) || 12),
     account_interval: Math.max(0, Number(accountInterval.value) || 5),
+    graduate_after_runs: Math.max(0, Math.min(365, Number(graduateAfterRuns.value) || 0)),
+    graduate_remove_tag: graduateAfterRuns.value > 0 ? graduateRemoveTag.value.trim() : '',
+    graduate_add_tag: graduateAfterRuns.value > 0 ? graduateAddTag.value.trim() : '',
   }
 }
 
@@ -520,6 +526,55 @@ async function deleteWarmupTask(id: string) {
           <div v-if="saveNoteToSelf">
             <label class="mb-1 block text-[var(--muted)]">收藏夹日常备忘文案池（每行一条，支持 Spintax）</label>
             <textarea v-model="selfNotesText" rows="2" class="textarea !bg-[var(--surface)] text-xs"></textarea>
+          </div>
+        </div>
+
+        <!-- 新号自动毕业晋升（标签自动流转） -->
+        <div class="surface-muted space-y-2.5 rounded-[8px] p-3.5 text-xs">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <span class="font-semibold text-[var(--ink)]">新号自动毕业晋升（可选）</span>
+              <span class="ml-1.5 text-[11px] text-[var(--muted)]">
+                累计养号成功满指定次数后自动流转账号标签，配合每日定时养号实现无人值守孵化
+              </span>
+            </div>
+          </div>
+          <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+            <div>
+              <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">
+                满几次成功自动毕业（0=关闭）
+              </label>
+              <input
+                v-model.number="graduateAfterRuns"
+                type="number"
+                min="0"
+                max="365"
+                class="input !bg-[var(--surface)] tabular-nums text-xs"
+                placeholder="0"
+              />
+            </div>
+            <div>
+              <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">
+                毕业时移除旧标签
+              </label>
+              <input
+                v-model="graduateRemoveTag"
+                :disabled="graduateAfterRuns <= 0"
+                class="input !bg-[var(--surface)] text-xs"
+                placeholder="如：新号"
+              />
+            </div>
+            <div>
+              <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">
+                毕业时晋升新标签
+              </label>
+              <input
+                v-model="graduateAddTag"
+                :disabled="graduateAfterRuns <= 0"
+                class="input !bg-[var(--surface)] text-xs"
+                placeholder="如：群发主力"
+              />
+            </div>
           </div>
         </div>
 

@@ -95,6 +95,41 @@ const kbAlwaysInclude = ref(false)
 const kbEnabled = ref(true)
 const kbSaving = ref(false)
 
+// 规则列表排序与命中统计清零
+const ruleSortMode = ref<'priority' | 'hits'>('priority')
+const resettingRuleStats = ref(false)
+const totalRuleHits = computed(() =>
+  store.autoReplyRules.reduce((sum, r) => sum + (r.hit_count || 0), 0),
+)
+const sortedAutoReplyRules = computed(() => {
+  const list = [...store.autoReplyRules]
+  if (ruleSortMode.value === 'hits') {
+    return list.sort((a, b) => (b.hit_count || 0) - (a.hit_count || 0) || a.priority - b.priority)
+  }
+  return list.sort((a, b) => a.priority - b.priority)
+})
+
+async function resetRuleHitStats(rule?: AutoReplyRule) {
+  const ok = await askConfirm({
+    title: rule ? `清零规则「${rule.name}」命中统计` : '清零全部规则命中统计',
+    message: rule
+      ? `确定将规则「${rule.name}」的历史命中次数清零？不会影响规则本身。`
+      : '确定清零所有自动回复规则的累计命中统计，重新开始新周期效果对比？',
+    confirmText: '确认清零',
+  })
+  if (!ok) return
+  resettingRuleStats.value = true
+  try {
+    await api.resetAutoReplyRuleStats(rule?.id)
+    await refreshAutoReplyRules()
+    toast(rule ? `已清零规则「${rule.name}」命中统计` : '已清零全部规则命中统计', 'success')
+  } catch (e: any) {
+    toast(e.message || '清零统计失败', 'error')
+  } finally {
+    resettingRuleStats.value = false
+  }
+}
+
 // 规则在线命中试测器状态
 const ruleTestText = ref('')
 const ruleTestScene = ref<'dm' | 'group'>('dm')
@@ -955,9 +990,40 @@ function crmStatusLabel(st?: string): string {
             <h3 class="text-[14px] font-semibold text-[var(--ink)]">
               规则列表
               <span class="tabular-nums text-xs font-normal text-[var(--muted)]">
-                (启用 {{ enabledRuleCount }} / 共 {{ store.autoReplyRules.length }} 条 · 按优先级从小到大匹配)
+                (启用 {{ enabledRuleCount }} / 共 {{ store.autoReplyRules.length }} 条 · 累计命中 {{ totalRuleHits }} 次)
               </span>
             </h3>
+            <div v-if="store.autoReplyRules.length > 0" class="flex flex-wrap items-center gap-1.5">
+              <div class="segmented">
+                <button
+                  type="button"
+                  class="segmented-btn !px-2 !py-0.5 !text-[11px]"
+                  :class="{ 'segmented-btn-active': ruleSortMode === 'priority' }"
+                  @click="ruleSortMode = 'priority'"
+                >
+                  按优先级
+                </button>
+                <button
+                  type="button"
+                  class="segmented-btn !px-2 !py-0.5 !text-[11px]"
+                  :class="{ 'segmented-btn-active': ruleSortMode === 'hits' }"
+                  @click="ruleSortMode = 'hits'"
+                >
+                  按命中排行
+                </button>
+              </div>
+              <button
+                v-if="totalRuleHits > 0"
+                type="button"
+                class="btn btn-xs"
+                :disabled="resettingRuleStats"
+                title="清零全部自动回复规则的命中统计，开启新周期对比"
+                @click="resetRuleHitStats()"
+              >
+                <RotateCcw class="h-3 w-3" />
+                清零统计
+              </button>
+            </div>
           </div>
 
           <!-- 规则命中在线模拟器（验证正则/关键词优先级、排除词与群聊防刷屏护栏） -->
@@ -1044,7 +1110,7 @@ function crmStatusLabel(st?: string): string {
 
           <div v-else class="space-y-2">
             <div
-              v-for="r in store.autoReplyRules"
+              v-for="r in sortedAutoReplyRules"
               :key="r.id"
               class="rounded-[6px] bg-[var(--surface-alt)] p-3.5 text-xs"
               :class="!r.enabled ? 'opacity-60' : ''"
@@ -1075,6 +1141,17 @@ function crmStatusLabel(st?: string): string {
                     }}
                   </span>
                   <span class="text-[11px] text-[var(--muted)]">冷却 {{ r.cooldown_minutes }} 分钟</span>
+                  <span
+                    class="badge tabular-nums"
+                    :class="(r.hit_count || 0) > 0 ? 'badge-green' : 'badge-gray'"
+                    :title="
+                      r.last_hit_at
+                        ? `累计命中 ${r.hit_count || 0} 次（AI ${r.ai_hit_count || 0} / 群聊 ${r.group_hit_count || 0}）· 最近：${r.last_hit_at}`
+                        : '尚未命中过客户消息'
+                    "
+                  >
+                    命中 {{ r.hit_count || 0 }} 次<template v-if="(r.ai_hit_count || 0) > 0"> · AI {{ r.ai_hit_count }}</template><template v-if="(r.group_hit_count || 0) > 0"> · 群 {{ r.group_hit_count }}</template>
+                  </span>
                 </div>
                 <div class="flex items-center gap-1">
                   <button

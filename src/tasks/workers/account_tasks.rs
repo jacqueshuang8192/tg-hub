@@ -627,7 +627,11 @@ pub(super) async fn run_security_harden(
             let mut ok_parts: Vec<String> = Vec::new();
             let mut err_parts: Vec<String> = Vec::new();
 
-            if cfg_arc.hide_phone || cfg_arc.restrict_group_invite || cfg_arc.hide_last_seen {
+            if cfg_arc.hide_phone
+                || cfg_arc.restrict_group_invite
+                || cfg_arc.hide_last_seen
+                || cfg_arc.hide_forwards
+            {
                 match apply_account_privacy(
                     acc,
                     &settings,
@@ -635,6 +639,7 @@ pub(super) async fn run_security_harden(
                     cfg_arc.hide_phone,
                     cfg_arc.restrict_group_invite,
                     cfg_arc.hide_last_seen,
+                    cfg_arc.hide_forwards,
                 )
                 .await
                 {

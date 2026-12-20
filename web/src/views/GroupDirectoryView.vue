@@ -16,6 +16,7 @@ import {
   Search,
   Send,
   Tag,
+  UserPlus,
   Users,
   X,
 } from 'lucide-vue-next'
@@ -371,6 +372,35 @@ function sendSelectedToScrape() {
   emit('navigate', 'leads')
 }
 
+function sendSelectedToJoinGroups() {
+  const src = selectedEntries.value.length > 0 ? selectedEntries.value : filtered.value
+  const links: string[] = []
+  const seen = new Set<string>()
+  let skippedPrivate = 0
+  for (const e of src) {
+    const uname = (e.username || '').trim().replace(/^@/, '')
+    if (!uname) {
+      skippedPrivate += 1
+      continue
+    }
+    const key = uname.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    links.push(`https://t.me/${uname}`)
+  }
+  if (links.length === 0) {
+    return toast('所选群组均无公开 @username（私有群无法生成直加链接，请在批量加群使用「从主号同步」或私有邀请链）', 'info')
+  }
+  store.joinGroupsDraftLinks = links.join('\n')
+  toast(
+    `已提取 ${links.length} 条公开群链接至「批量加群」${
+      skippedPrivate > 0 ? `（跳过无 @username 私有群 ${skippedPrivate} 个）` : ''
+    }`,
+    'success',
+  )
+  emit('navigate', 'join')
+}
+
 function rateBadgeClass(e: GroupDirectoryEntry): string {
   if (e.success_rate_pct === null || e.success_rate_pct === undefined) return 'badge-gray'
   if (e.success_rate_pct >= 80) return 'badge-green'
@@ -679,6 +709,15 @@ function exportDirectoryCsv() {
             >
               <BookmarkPlus class="h-3 w-3" />
               存为群发预设
+            </button>
+            <button
+              class="btn btn-xs"
+              :disabled="filtered.length === 0"
+              title="提取所选或当前筛选公开群的 t.me 链接一键带入「批量加群」，快速让新号镜像同步老号群矩阵"
+              @click="sendSelectedToJoinGroups"
+            >
+              <UserPlus class="h-3 w-3" />
+              {{ selectedIds.size > 0 ? `新号同步加群 (${selectedIds.size})` : '带入批量加群' }}
             </button>
             <button
               class="btn btn-xs"

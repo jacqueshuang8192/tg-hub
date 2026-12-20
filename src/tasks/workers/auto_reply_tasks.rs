@@ -7,7 +7,7 @@
 //! - 内置 `(account_id, dialog_id)` 冷却窗口防刷屏死循环，支持 Spintax、可选配图 `copy_media` 复用与高意向告警。
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use chrono::{Local, Utc};
@@ -234,6 +234,82 @@ pub struct AutoReplyTaskConfig {
     /// 可选群聊关键词 / AI 知识库自动答疑监听群列表（留空表示仅监听私聊；群聊自动跳过 `any` 兜底欢迎语防刷屏）
     #[serde(default)]
     pub group_targets: Vec<BroadcastTarget>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AutoReplyRuleHitStats {
+    #[serde(default)]
+    pub hit_count: u64,
+    #[serde(default)]
+    pub ai_hit_count: u64,
+    #[serde(default)]
+    pub group_hit_count: u64,
+    #[serde(default)]
+    pub last_hit_at: String,
+}
+
+static RULE_HIT_STATS_LOCK: StdMutex<()> = StdMutex::new(());
+
+/// 读取全部自动回复规则的持久化命中统计台账（存放在 `app_meta` 中，自动随双引擎备份与迁移保留）。
+pub fn load_auto_reply_rule_stats(
+    storage: &crate::storage::Storage,
+) -> HashMap<String, AutoReplyRuleHitStats> {
+    storage
+        .get_meta_value("auto_reply_rule_stats_json")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// 原子累加某条自动回复规则的命中次数（含 AI 路径与群聊答疑子计数）并更新最近触发时间。
+pub fn record_auto_reply_rule_hit(
+    storage: &crate::storage::Storage,
+    rule_id: &str,
+    used_ai: bool,
+    is_group: bool,
+) {
+    let rid = rule_id.trim();
+    if rid.is_empty() {
+        return;
+    }
+    let _guard = RULE_HIT_STATS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = load_auto_reply_rule_stats(storage);
+    let entry = map.entry(rid.to_string()).or_default();
+    entry.hit_count = entry.hit_count.saturating_add(1);
+    if used_ai {
+        entry.ai_hit_count = entry.ai_hit_count.saturating_add(1);
+    }
+    if is_group {
+        entry.group_hit_count = entry.group_hit_count.saturating_add(1);
+    }
+    entry.last_hit_at = crate::storage::now_str();
+    if let Ok(raw) = serde_json::to_string(&map) {
+        let _ = storage.set_meta_value("auto_reply_rule_stats_json", &raw);
+    }
+}
+
+/// 清零单条或全部自动回复规则的命中统计台账（用于 A/B 话术周期重置），返回被重置的规则条目数。
+pub fn reset_auto_reply_rule_stats(
+    storage: &crate::storage::Storage,
+    rule_id: Option<&str>,
+) -> usize {
+    let _guard = RULE_HIT_STATS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = load_auto_reply_rule_stats(storage);
+    let cleared = match rule_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(rid) => usize::from(map.remove(rid).is_some()),
+        None => {
+            let n = map.len();
+            map.clear();
+            n
+        }
+    };
+    if cleared > 0 {
+        if let Ok(raw) = serde_json::to_string(&map) {
+            let _ = storage.set_meta_value("auto_reply_rule_stats_json", &raw);
+        }
+    }
+    cleared
 }
 
 fn default_poll_10() -> u64 {
@@ -1079,6 +1155,12 @@ pub(super) async fn run_auto_reply(
                             }
                         }
                         task.succeeded += 1;
+                        record_auto_reply_rule_hit(
+                            &mgr.storage,
+                            &rule.id,
+                            ai_reply_tag.starts_with("[AI]"),
+                            false,
+                        );
                         let preview_in: String = incoming_text.chars().take(40).collect();
                         let note = if crm_summary.is_empty() {
                             format!("{ai_reply_tag}命中规则「{}」· 来信：{}", rule.name, preview_in)
@@ -1618,6 +1700,12 @@ pub(super) async fn run_auto_reply(
                                     }
                                 }
                                 task.succeeded += 1;
+                                record_auto_reply_rule_hit(
+                                    &mgr.storage,
+                                    &rule.id,
+                                    ai_reply_tag.starts_with("[AI]"),
+                                    true,
+                                );
                                 let preview_in: String = g_text.chars().take(40).collect();
                                 let note = if crm_summary.is_empty() {
                                     format!(

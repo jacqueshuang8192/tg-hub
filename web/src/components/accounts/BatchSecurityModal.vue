@@ -22,6 +22,7 @@ const emit = defineEmits<{
 const hidePhone = ref(true)
 const restrictGroupInvite = ref(true)
 const hideLastSeen = ref(false)
+const hideForwards = ref(true)
 const kickOtherDevices = ref(false)
 const setTwofa = ref(false)
 const currentTwofaPass = ref('')
@@ -49,6 +50,7 @@ async function submitHarden() {
     !hidePhone.value &&
     !restrictGroupInvite.value &&
     !hideLastSeen.value &&
+    !hideForwards.value &&
     !kickOtherDevices.value &&
     !setTwofa.value
   ) {
@@ -62,6 +64,7 @@ async function submitHarden() {
   if (hidePhone.value) actions.push('隐藏手机号')
   if (restrictGroupInvite.value) actions.push('禁止陌生人拉群')
   if (hideLastSeen.value) actions.push('隐藏上线时间')
+  if (hideForwards.value) actions.push('隐藏转发消息来源链接')
   if (kickOtherDevices.value) actions.push('踢出其他所有设备')
   if (setTwofa.value) actions.push('统一更新 2FA 云密码')
 
@@ -80,6 +83,7 @@ async function submitHarden() {
       hide_phone: hidePhone.value,
       restrict_group_invite: restrictGroupInvite.value,
       hide_last_seen: hideLastSeen.value,
+      hide_forwards: hideForwards.value,
       kick_other_devices: kickOtherDevices.value,
       set_twofa: setTwofa.value,
       current_twofa_password: setTwofa.value ? currentTwofaPass.value : '',
@@ -159,6 +163,15 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
             <div>
               <div class="font-medium text-slate-800">隐藏最后上线时间（设为无人可见）</div>
               <div class="text-[11px] text-slate-500">隐藏精确在线时间戳，降低批量运营号同步上线特征暴露</div>
+            </div>
+          </label>
+          <label class="surface-muted flex cursor-pointer items-start gap-2.5 rounded-[6px] p-3">
+            <input v-model="hideForwards" type="checkbox" class="mt-0.5 rounded" />
+            <div>
+              <div class="font-medium text-slate-800">隐藏转发消息来源链接（设为无人可见）</div>
+              <div class="text-[11px] text-slate-500">
+                阻止他人转发该账号消息时附带主页直达链接，显著降低推广号被跨群溯源恶意举报风险
+              </div>
             </div>
           </label>
         </div>

@@ -499,6 +499,10 @@ export interface AutoReplyRule {
   auto_lead_tag?: string
   auto_lead_status?: '' | 'contacted' | 'replied' | 'converted'
   auto_assign_to?: string
+  hit_count?: number
+  ai_hit_count?: number
+  group_hit_count?: number
+  last_hit_at?: string
   created_at: string
   updated_at: string
 }

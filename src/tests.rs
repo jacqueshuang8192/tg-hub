@@ -4414,6 +4414,7 @@ fn test_round16_ha_security_and_crm_suite() {
         hide_phone: true,
         restrict_group_invite: true,
         hide_last_seen: false,
+        hide_forwards: true,
         kick_other_devices: true,
         set_twofa: true,
         twofa_secret_id: Some(secret_tok.clone()),
@@ -7071,6 +7072,144 @@ async fn test_round33_inbox_handover_and_proxy_meta_update() {
     )
     .await;
     assert!(missing_px.is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round34_warmup_graduation_rule_stats_and_followup_standby() {
+    use std::collections::HashSet;
+
+    use crate::api::system::templates_schedules::schedule_allowed_for_principal;
+    use crate::auth::{AuthPrincipal, role_allows_route};
+    use crate::models::{AccountConnection, AccountRecord};
+    use crate::scheduler::LeadFollowupSchedulePayload;
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::workers::{
+        load_auto_reply_rule_stats, record_auto_reply_rule_hit,
+        record_warmup_success_and_maybe_graduate, reset_auto_reply_rule_stats,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r34_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("tg_panel.sqlite3"),
+        tmp.join("detection_sent.sqlite3"),
+        tmp.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let now = now_str();
+
+    // 1. 养号新号自动毕业晋升：满 3 次自动移除 #新号 并追加 #主力，保留其他标签
+    let acc = AccountRecord {
+        id: "wu_acc_1".into(),
+        phone: "+15550001111".into(),
+        session_path: "wu_acc_1.session".into(),
+        json_path: "wu_acc_1.json".into(),
+        fingerprint: "wu_acc_1".into(),
+        name: "NewAcc".into(),
+        username: "newacc1".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_note: String::new(),
+        restriction_checked_at: now.clone(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        is_master: false,
+        tags: vec!["美区".into(), "新号".into()],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_account(&acc).unwrap();
+
+    let (c1, g1) = record_warmup_success_and_maybe_graduate(&st, "wu_acc_1", 3, "新号", "主力");
+    assert_eq!(c1, 1);
+    assert!(g1.is_none());
+
+    let (c2, g2) = record_warmup_success_and_maybe_graduate(&st, "wu_acc_1", 3, "新号", "主力");
+    assert_eq!(c2, 2);
+    assert!(g2.is_none());
+
+    let (c3, g3) = record_warmup_success_and_maybe_graduate(&st, "wu_acc_1", 3, "新号", "主力");
+    assert_eq!(c3, 3);
+    let graduated = g3.expect("should graduate on 3rd run");
+    assert_eq!(graduated.tags, vec!["美区".to_string(), "主力".to_string()]);
+    assert_eq!(
+        st.get_account("wu_acc_1").unwrap().unwrap().tags,
+        vec!["美区".to_string(), "主力".to_string()]
+    );
+
+    // 满次后再执行不重复触发标签变更
+    let (c4, g4) = record_warmup_success_and_maybe_graduate(&st, "wu_acc_1", 3, "新号", "主力");
+    assert_eq!(c4, 4);
+    assert!(g4.is_none());
+
+    // 2. 分组隔离 RBAC 保护养号毕业目标标签与定时追单热备标签
+    let scoped = AuthPrincipal {
+        username: "op_us".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["新号".into(), "美区主力".into()],
+    };
+    let allowed_ids = HashSet::from(["wu_acc_1".to_string()]);
+    let ok_wu_sched = serde_json::json!({
+        "account_tags": ["新号"],
+        "graduate_after_runs": 5,
+        "graduate_remove_tag": "新号",
+        "graduate_add_tag": "美区主力"
+    });
+    let bad_wu_sched = serde_json::json!({
+        "account_tags": ["新号"],
+        "graduate_after_runs": 5,
+        "graduate_remove_tag": "新号",
+        "graduate_add_tag": "越权池"
+    });
+    let orphan_wu_sched = serde_json::json!({
+        "account_tags": ["新号"],
+        "graduate_after_runs": 5,
+        "graduate_remove_tag": "新号",
+        "graduate_add_tag": ""
+    });
+    assert!(schedule_allowed_for_principal("warmup", &ok_wu_sched, &scoped, &allowed_ids));
+    assert!(!schedule_allowed_for_principal("warmup", &bad_wu_sched, &scoped, &allowed_ids));
+    assert!(!schedule_allowed_for_principal("warmup", &orphan_wu_sched, &scoped, &allowed_ids));
+
+    // 3. 自动回复规则命中统计累加与清零
+    record_auto_reply_rule_hit(&st, "rule_a", false, false);
+    record_auto_reply_rule_hit(&st, "rule_a", true, true);
+    record_auto_reply_rule_hit(&st, "rule_b", true, false);
+    let stats = load_auto_reply_rule_stats(&st);
+    assert_eq!(stats["rule_a"].hit_count, 2);
+    assert_eq!(stats["rule_a"].ai_hit_count, 1);
+    assert_eq!(stats["rule_a"].group_hit_count, 1);
+    assert!(!stats["rule_a"].last_hit_at.is_empty());
+    assert_eq!(stats["rule_b"].hit_count, 1);
+    assert_eq!(reset_auto_reply_rule_stats(&st, Some("rule_a")), 1);
+    assert!(!load_auto_reply_rule_stats(&st).contains_key("rule_a"));
+    assert_eq!(reset_auto_reply_rule_stats(&st, None), 1);
+    assert!(load_auto_reply_rule_stats(&st).is_empty());
+    assert!(role_allows_route("support", "POST", "/api/auto-reply/rules/reset-stats"));
+
+    // 4. 定时沉默追单 standby_tag 反序列化与标签隔离校验
+    let fu_json = serde_json::json!({
+        "account_tags": ["新号"],
+        "standby_tag": "美区主力",
+        "content": { "kind": "text", "text": "您好，上次咨询的方案有更新" }
+    });
+    let fu_pl: LeadFollowupSchedulePayload = serde_json::from_value(fu_json.clone()).unwrap();
+    assert_eq!(fu_pl.standby_tag, "美区主力");
+    assert!(schedule_allowed_for_principal("lead_followup", &fu_json, &scoped, &allowed_ids));
+    let fu_bad = serde_json::json!({
+        "account_tags": ["新号"],
+        "standby_tag": "未授权热备",
+        "content": { "kind": "text", "text": "hi" }
+    });
+    assert!(!schedule_allowed_for_principal("lead_followup", &fu_bad, &scoped, &allowed_ids));
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

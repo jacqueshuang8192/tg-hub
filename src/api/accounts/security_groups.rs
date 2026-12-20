@@ -522,6 +522,28 @@ pub async fn start_warmup_task(
     }
     cfg.concurrency = cfg.concurrency.clamp(1, 5);
     cfg.reaction_probability = cfg.reaction_probability.min(100);
+    cfg.graduate_after_runs = cfg.graduate_after_runs.min(365);
+    cfg.graduate_remove_tag = cfg.graduate_remove_tag.trim().chars().take(32).collect();
+    cfg.graduate_add_tag = cfg.graduate_add_tag.trim().chars().take(32).collect();
+    if cfg.graduate_after_runs > 0 && principal.is_account_scoped() {
+        let tag_allowed = |t: &str| {
+            principal
+                .allowed_tags
+                .iter()
+                .any(|a| a.trim().eq_ignore_ascii_case(t))
+        };
+        if !cfg.graduate_add_tag.is_empty() && !tag_allowed(&cfg.graduate_add_tag) {
+            return Err(AppError::forbidden(format!(
+                "当前账号无权在养号毕业规则中晋升未授权标签「#{}」",
+                cfg.graduate_add_tag
+            )));
+        }
+        if !cfg.graduate_remove_tag.is_empty() && cfg.graduate_add_tag.is_empty() {
+            return Err(AppError::forbidden(
+                "分组隔离角色启用养号毕业移除旧标签时，必须同时指定已授权的晋升目标标签",
+            ));
+        }
+    }
     let total = cfg.account_ids.len();
     let name = format!(
         "自动养号 ({}号) {}",
@@ -554,6 +576,8 @@ pub struct BatchSecurityHardenReq {
     #[serde(default)]
     pub hide_last_seen: bool,
     #[serde(default)]
+    pub hide_forwards: bool,
+    #[serde(default)]
     pub kick_other_devices: bool,
     #[serde(default)]
     pub set_twofa: bool,
@@ -580,6 +604,7 @@ pub async fn start_batch_security_harden(
     if !req.hide_phone
         && !req.restrict_group_invite
         && !req.hide_last_seen
+        && !req.hide_forwards
         && !req.kick_other_devices
         && !req.set_twofa
     {
@@ -607,6 +632,7 @@ pub async fn start_batch_security_harden(
         hide_phone: req.hide_phone,
         restrict_group_invite: req.restrict_group_invite,
         hide_last_seen: req.hide_last_seen,
+        hide_forwards: req.hide_forwards,
         kick_other_devices: req.kick_other_devices,
         set_twofa: req.set_twofa,
         twofa_secret_id,
@@ -624,6 +650,9 @@ pub async fn start_batch_security_harden(
     }
     if cfg.hide_last_seen {
         actions.push("隐上线");
+    }
+    if cfg.hide_forwards {
+        actions.push("隐转发溯源");
     }
     if cfg.kick_other_devices {
         actions.push("踢设备");

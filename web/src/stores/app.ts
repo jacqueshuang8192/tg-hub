@@ -111,6 +111,8 @@ export const store = reactive({
   broadcastDraftTargets: [] as import('../api/client').BroadcastTarget[],
   /** 由「群组资产库」一键带入「线索采集」的群组列表 */
   leadScrapeDraftGroups: [] as import('../api/client').BroadcastTarget[],
+  /** 由「群组资产库」一键带入「批量加群」的公开群链接文本（用于新号池镜像扩军） */
+  joinGroupsDraftLinks: '' as string,
   confirmDialog: null as ConfirmOptions | null,
 })
 
@@ -148,6 +150,7 @@ export function clearSessionState() {
   store.inviteGroupDraftTargets = ''
   store.broadcastDraftTargets = []
   store.leadScrapeDraftGroups = []
+  store.joinGroupsDraftLinks = ''
   if (confirmResolver) {
     confirmResolver(false)
     confirmResolver = null

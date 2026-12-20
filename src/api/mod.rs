@@ -280,6 +280,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/direct/dedup/{user_id}", delete(direct::dedup_remove))
         .route("/auto-reply/rules", get(direct::list_auto_reply_rules).post(direct::save_auto_reply_rule))
         .route("/auto-reply/rules/test", post(direct::test_auto_reply_rules))
+        .route("/auto-reply/rules/reset-stats", post(direct::reset_auto_reply_rule_stats_handler))
         .route("/auto-reply/rules/{id}/toggle", patch(direct::toggle_auto_reply_rule))
         .route("/auto-reply/rules/{id}", delete(direct::delete_auto_reply_rule))
         .route("/auto-reply/tasks", post(direct::start_auto_reply_task))

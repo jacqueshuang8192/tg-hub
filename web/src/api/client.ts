@@ -473,6 +473,7 @@ export const api = {
     hide_phone: boolean
     restrict_group_invite: boolean
     hide_last_seen: boolean
+    hide_forwards?: boolean
     kick_other_devices: boolean
     set_twofa: boolean
     current_twofa_password?: string
@@ -605,6 +606,9 @@ export const api = {
     action_interval_min: number
     action_interval_max: number
     account_interval: number
+    graduate_after_runs?: number
+    graduate_remove_tag?: string
+    graduate_add_tag?: string
   }) =>
     request<TaskRecord>('/api/accounts/warmup', {
       method: 'POST',
@@ -1391,6 +1395,11 @@ export const api = {
     }),
   deleteAutoReplyRule: (id: string) =>
     request<{ ok: boolean }>(`/api/auto-reply/rules/${id}`, { method: 'DELETE' }),
+  resetAutoReplyRuleStats: (rule_id?: string) =>
+    request<{ ok: boolean; cleared: number }>('/api/auto-reply/rules/reset-stats', {
+      method: 'POST',
+      body: JSON.stringify({ rule_id: rule_id || null }),
+    }),
   testAutoReplyRules: (payload: {
     text: string
     scene?: 'dm' | 'group'

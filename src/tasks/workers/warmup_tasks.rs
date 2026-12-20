@@ -83,6 +83,69 @@ pub struct WarmupTaskConfig {
     /// 切换下一个账号前等待秒数
     #[serde(default = "default_wu_acc")]
     pub account_interval: u64,
+    /// 可选新号自动毕业阈值：累计养号成功达到该次数时自动触发标签流转（0 表示关闭，最大 365）
+    #[serde(default)]
+    pub graduate_after_runs: u32,
+    /// 自动毕业时移除的旧标签（如 `新号` / `孵化`）
+    #[serde(default)]
+    pub graduate_remove_tag: String,
+    /// 自动毕业时追加的新标签（如 `主力` / `群发主力`）
+    #[serde(default)]
+    pub graduate_add_tag: String,
+}
+
+static WARMUP_RUNS_LOCK: StdMutex<()> = StdMutex::new(());
+
+/// 持久化累计账号养号成功次数；若达到 `graduate_after_runs` 阈值则自动执行原子标签流转（移除旧标签 + 追加新标签）。
+///
+/// 返回 `(累计养号成功次数, Some(已毕业更新后的账号记录) 或 None)`。
+pub fn record_warmup_success_and_maybe_graduate(
+    storage: &crate::storage::Storage,
+    account_id: &str,
+    graduate_after_runs: u32,
+    remove_tag: &str,
+    add_tag: &str,
+) -> (u32, Option<AccountRecord>) {
+    let _guard = WARMUP_RUNS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut counts: HashMap<String, u32> = storage
+        .get_meta_value("account_warmup_runs_json")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let next_count = counts.get(account_id).copied().unwrap_or(0).saturating_add(1);
+    counts.insert(account_id.to_string(), next_count);
+    if let Ok(serialized) = serde_json::to_string(&counts) {
+        let _ = storage.set_meta_value("account_warmup_runs_json", &serialized);
+    }
+
+    let rm = remove_tag.trim();
+    let ad = add_tag.trim();
+    if graduate_after_runs == 0 || next_count < graduate_after_runs || (rm.is_empty() && ad.is_empty()) {
+        return (next_count, None);
+    }
+    let Ok(Some(mut acc)) = storage.get_account(account_id) else {
+        return (next_count, None);
+    };
+    let orig_tags = acc.tags.clone();
+    if !rm.is_empty() {
+        acc.tags.retain(|t| !t.trim().eq_ignore_ascii_case(rm));
+    }
+    if !ad.is_empty()
+        && !acc.tags.iter().any(|t| t.trim().eq_ignore_ascii_case(ad))
+        && acc.tags.len() < 12
+    {
+        acc.tags.push(ad.chars().take(32).collect());
+    }
+    if acc.tags == orig_tags {
+        return (next_count, None);
+    }
+    acc.updated_at = crate::storage::now_str();
+    if storage.upsert_account(&acc).is_ok() {
+        (next_count, Some(acc))
+    } else {
+        (next_count, None)
+    }
 }
 
 fn default_true_wu() -> bool {
@@ -570,11 +633,41 @@ pub(super) async fn run_warmup(
                 parts.push("收藏夹已保活".to_string());
             }
             if !parts.is_empty() || cfg_arc.enable_p2p_chat {
-                let summary_item = if parts.is_empty() {
+                let mut summary_item = if parts.is_empty() {
                     "基础连接就绪，等待进入池内互聊".to_string()
                 } else {
                     parts.join(" · ")
                 };
+                let (run_cnt, graduated_acc) = record_warmup_success_and_maybe_graduate(
+                    &mgr.storage,
+                    &acc.id,
+                    cfg_arc.graduate_after_runs.min(365),
+                    &cfg_arc.graduate_remove_tag,
+                    &cfg_arc.graduate_add_tag,
+                );
+                if let Some(updated_acc) = graduated_acc {
+                    mgr.emit_account(&updated_acc);
+                    let rm_hint = cfg_arc.graduate_remove_tag.trim();
+                    let ad_hint = cfg_arc.graduate_add_tag.trim();
+                    let trans_desc = match (!rm_hint.is_empty(), !ad_hint.is_empty()) {
+                        (true, true) => format!("#{rm_hint} → #{ad_hint}"),
+                        (true, false) => format!("移除 #{rm_hint}"),
+                        (false, true) => format!("晋升 #{ad_hint}"),
+                        (false, false) => String::new(),
+                    };
+                    let grad_note = format!(
+                        "账号 {} 累计成功养号 {run_cnt} 次，已自动毕业流转标签（{trans_desc}）",
+                        updated_acc.display_label()
+                    );
+                    summary_item.push_str(&format!(" · 自动毕业({trans_desc})"));
+                    mgr.append_log(&updated_acc.phone, "养号自动毕业", "成功", &grad_note);
+                    crate::notify::emit_alert_async(
+                        Arc::clone(&mgr.storage),
+                        "task_done",
+                        "新号养号自动毕业晋升".to_string(),
+                        grad_note,
+                    );
+                }
                 mgr.record_item(&task_id, &key, idx as i64, &label, "养号保活", "成功", &summary_item);
                 mgr.append_log(&acc.phone, "自动养号", "成功", &summary_item);
             } else {

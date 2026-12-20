@@ -954,6 +954,9 @@ pub struct LeadFollowupSchedulePayload {
     pub active_end: Option<String>,
     #[serde(default = "default_fu_true")]
     pub simulate_typing: bool,
+    /// 可选热备替补标签池（发送号触发掉线/PEER_FLOOD 时自动拉起健康备用号接管追单）
+    #[serde(default)]
+    pub standby_tag: String,
 }
 
 fn default_fu_silent_hours() -> u64 {
@@ -1296,7 +1299,7 @@ pub(crate) fn execute_scheduled_job(
                                 capture_only: false,
                                 simulate_typing: pl.simulate_typing,
                                 followup_mode: true,
-                                standby_tag: String::new(),
+                                standby_tag: pl.standby_tag.trim().chars().take(40).collect(),
                             };
                             let name = format!("[定时追单] {} ({total}人)", job.name);
                             let tagged = tag_scheduled_payload(

@@ -17,9 +17,12 @@ mod profile_tasks;
 mod relay_tasks;
 mod warmup_tasks;
 
-pub use auto_reply_tasks::{AutoReplyTaskConfig, match_group_auto_reply_rule};
+pub use auto_reply_tasks::{
+    AutoReplyTaskConfig, load_auto_reply_rule_stats, match_group_auto_reply_rule,
+    reset_auto_reply_rule_stats,
+};
 #[cfg(test)]
-pub(crate) use auto_reply_tasks::apply_rule_crm_and_assign_actions;
+pub(crate) use auto_reply_tasks::{apply_rule_crm_and_assign_actions, record_auto_reply_rule_hit};
 #[cfg(test)]
 pub(crate) use broadcast_tasks::{is_broadcast_round_fully_skipped, is_target_assigned_in_round};
 pub use growth_ops_tasks::{
@@ -32,6 +35,8 @@ pub use relay_tasks::{
 #[cfg(test)]
 pub use relay_tasks::{compute_backfill_watermark, group_relay_units};
 pub use warmup_tasks::WarmupTaskConfig;
+#[cfg(test)]
+pub use warmup_tasks::record_warmup_success_and_maybe_graduate;
 pub(crate) use warmup_tasks::resolve_warmup_account_ids;
 
 use std::collections::{HashMap, HashSet};
@@ -72,6 +77,9 @@ pub struct SecurityHardenTaskConfig {
     /// 隐藏最后上线时间（设为无人可见）
     #[serde(default)]
     pub hide_last_seen: bool,
+    /// 隐藏转发消息的原账号链接（设为无人可见，防恶意点击溯源举报）
+    #[serde(default)]
+    pub hide_forwards: bool,
     /// 一键踢出除当前会话外的全部其他在线设备
     #[serde(default)]
     pub kick_other_devices: bool,

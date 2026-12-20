@@ -126,6 +126,7 @@ const fuIntervalMax = ref<number | string>(40)
 const fuParseMode = ref<'plain' | 'markdown' | 'html'>('plain')
 const fuText = ref('')
 const fuSimulateTyping = ref(true)
+const fuStandbyTag = ref('')
 const fuSaving = ref(false)
 
 const WEEKDAY_LABELS: Record<number, string> = { 1: '一', 2: '二', 3: '三', 4: '四', 5: '五', 6: '六', 7: '日' }
@@ -199,6 +200,7 @@ async function submitFollowupSchedule() {
         interval: Math.max(1, Number(fuInterval.value) || 20),
         interval_max: maxIntervalVal && maxIntervalVal > 0 ? maxIntervalVal : null,
         simulate_typing: fuSimulateTyping.value,
+        standby_tag: fuStandbyTag.value,
         jitter_minutes: fuKind.value === 'daily' ? Math.max(0, Math.min(180, Number(fuJitter.value) || 0)) : 0,
         weekdays: fuKind.value === 'daily' ? [...fuWeekdays.value] : [],
       },
@@ -1539,10 +1541,25 @@ function activityBadgeClass(label?: string): string {
           ></textarea>
         </div>
 
-        <label class="flex cursor-pointer items-center gap-2 text-xs text-[var(--ink-secondary)]">
-          <input v-model="fuSimulateTyping" type="checkbox" />
-          <span>发送前模拟「正在输入」提升拟真度</span>
-        </label>
+        <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <label class="flex cursor-pointer items-center gap-2 text-[var(--ink-secondary)]">
+            <input v-model="fuSimulateTyping" type="checkbox" />
+            <span>发送前模拟「正在输入」提升拟真度</span>
+          </label>
+          <AppSelect
+            v-if="availableAccountTags.length > 0"
+            v-model="fuStandbyTag"
+            :options="[
+              { value: '', label: '热备替补池：不启用' },
+              ...availableAccountTags.map((tg) => ({ value: tg, label: `热备池 #${tg}` })),
+            ]"
+            size="xs"
+            fit
+            align="right"
+            :menu-min-width="160"
+            title="发送号触发掉线或 PEER_FLOOD 时自动从该标签拉起健康备用号接管追单"
+          />
+        </div>
 
         <div class="flex justify-end gap-2 pt-1">
           <button class="btn" @click="showFollowupSched = false">取消</button>

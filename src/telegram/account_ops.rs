@@ -2052,7 +2052,7 @@ pub async fn update_twofa_password(
     Ok(())
 }
 
-/// 批量/单号设置 Telegram 账号隐私保护（隐藏手机号、禁止陌生人拉群、隐藏最后上线时间）。
+/// 批量/单号设置 Telegram 账号隐私保护（隐藏手机号、禁止陌生人拉群、隐藏最后上线时间、隐藏转发消息来源链接）。
 pub async fn apply_account_privacy(
     account: &AccountRecord,
     settings: &AppSettings,
@@ -2060,6 +2060,7 @@ pub async fn apply_account_privacy(
     hide_phone: bool,
     restrict_group_invite: bool,
     hide_last_seen: bool,
+    hide_forwards: bool,
 ) -> AppResult<Vec<String>> {
     let lease = history_pool.acquire_task_session(account, settings).await?;
     let mut applied = Vec::new();
@@ -2113,6 +2114,22 @@ pub async fn apply_account_privacy(
         .map_err(|_| AppError::bad_request("设置隐藏上线时间超时"))?
         .map_err(|e| AppError::bad_request(format!("隐藏上线时间失败: {}", safe_invocation_error(&e))))?;
         applied.push("隐藏上线时间".to_string());
+    }
+
+    if hide_forwards {
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            lease.client().invoke(&tl::functions::account::SetPrivacy {
+                key: tl::enums::InputPrivacyKey::Forwards,
+                rules: vec![tl::enums::InputPrivacyRule::InputPrivacyValueDisallowAll],
+            }),
+        )
+        .await
+        .map_err(|_| AppError::bad_request("设置隐藏转发来源链接超时"))?
+        .map_err(|e| {
+            AppError::bad_request(format!("隐藏转发来源链接失败: {}", safe_invocation_error(&e)))
+        })?;
+        applied.push("隐藏转发来源链接".to_string());
     }
 
     Ok(applied)

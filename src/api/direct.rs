@@ -1194,10 +1194,35 @@ pub async fn export_lead_pool_csv(
 
 // ---------- 私聊关键词自动回复规则 & 任务 ----------
 
+#[derive(Debug, serde::Serialize)]
+pub struct AutoReplyRuleWithStats {
+    #[serde(flatten)]
+    pub rule: AutoReplyRule,
+    pub hit_count: u64,
+    pub ai_hit_count: u64,
+    pub group_hit_count: u64,
+    pub last_hit_at: String,
+}
+
 pub async fn list_auto_reply_rules(
     State(state): State<AppState>,
-) -> AppResult<Json<Vec<AutoReplyRule>>> {
-    Ok(Json(state.storage.list_auto_reply_rules()?))
+) -> AppResult<Json<Vec<AutoReplyRuleWithStats>>> {
+    let rules = state.storage.list_auto_reply_rules()?;
+    let stats_map = crate::tasks::workers::load_auto_reply_rule_stats(&state.storage);
+    let out = rules
+        .into_iter()
+        .map(|rule| {
+            let st = stats_map.get(&rule.id).cloned().unwrap_or_default();
+            AutoReplyRuleWithStats {
+                rule,
+                hit_count: st.hit_count,
+                ai_hit_count: st.ai_hit_count,
+                group_hit_count: st.group_hit_count,
+                last_hit_at: st.last_hit_at,
+            }
+        })
+        .collect();
+    Ok(Json(out))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1389,7 +1414,39 @@ pub async fn delete_auto_reply_rule(
     if !ok {
         return Err(AppError::not_found("自动回复规则不存在"));
     }
+    let _ = crate::tasks::workers::reset_auto_reply_rule_stats(&state.storage, Some(&id));
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResetRuleStatsReq {
+    #[serde(default)]
+    pub rule_id: Option<String>,
+}
+
+/// 清零单条或全部自动回复规则的命中统计台账。
+pub async fn reset_auto_reply_rule_stats_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<ResetRuleStatsReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let rid = req
+        .rule_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cleared = crate::tasks::workers::reset_auto_reply_rule_stats(&state.storage, rid);
+    state.tasks.append_audit_log(
+        "-",
+        "清零自动回复规则统计",
+        "成功",
+        &match rid {
+            Some(id) => format!("规则 {id} 命中计数已清零"),
+            None => format!("已清零全部 {cleared} 条规则命中统计"),
+        },
+        &principal.username,
+    );
+    Ok(Json(json!({ "ok": true, "cleared": cleared })))
 }
 
 #[derive(Debug, Deserialize)]
