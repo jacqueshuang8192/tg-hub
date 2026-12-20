@@ -2,7 +2,7 @@
 /**
  * 操作流水日志视图：支持按手机号、状态、日期区间与关键字组合查询，并提供 CSV / JSON 导出与清空。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { Download, FileSpreadsheet, RefreshCw, Search, Trash2 } from 'lucide-vue-next'
 import { api, statusBadgeClass } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
@@ -109,6 +109,47 @@ function setQuickPreset(preset: 'all' | 'errors' | 'mine' | 'audit') {
   quickPreset.value = preset
   page.value = 1
 }
+
+function togglePhoneFilter(phone: string) {
+  if (!phone) return
+  phoneFilter.value = phoneFilter.value === phone ? '' : phone
+  page.value = 1
+}
+
+function toggleOperatorFilter(op: string) {
+  const clean = (op || '').trim()
+  if (!clean) return
+  operatorFilter.value = operatorFilter.value === clean ? '' : clean
+  page.value = 1
+}
+
+function consumeLogsPresetFilter() {
+  const preset = store.logsPresetFilter
+  if (!preset) return
+  store.logsPresetFilter = null
+  search.value = preset.search ?? ''
+  phoneFilter.value = preset.phone ?? ''
+  stateFilter.value = ''
+  operatorFilter.value = preset.operator ?? ''
+  quickPreset.value = preset.quickPreset ?? 'all'
+  dateFrom.value = ''
+  dateTo.value = ''
+  page.value = 1
+  if (preset.autoQuery) {
+    void reload()
+  }
+}
+
+onMounted(() => {
+  consumeLogsPresetFilter()
+})
+
+watch(
+  () => store.logsPresetFilter,
+  (val) => {
+    if (val) consumeLogsPresetFilter()
+  },
+)
 
 const totalPages = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize.value)))
 // 筛选或清空日志后自动回退越界页码，避免停留在空白页
@@ -226,7 +267,7 @@ function exportCsv() {
       <div class="flex flex-wrap items-center justify-between gap-2.5">
         <div class="flex flex-wrap items-center gap-2">
           <div class="relative w-64">
-            <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
             <input
               v-model="search"
               class="input !pl-8"
@@ -271,7 +312,7 @@ function exportCsv() {
             @change="page = 1"
           />
           <input v-model="dateFrom" type="date" class="input !w-auto !text-xs" title="开始日期" @change="page = 1" />
-          <span class="text-xs text-slate-400">~</span>
+          <span class="text-xs text-[var(--muted)]">~</span>
           <input v-model="dateTo" type="date" class="input !w-auto !text-xs" title="结束日期" @change="page = 1" />
           <button
             v-if="search || phoneFilter || stateFilter || operatorFilter || quickPreset !== 'all' || dateFrom || dateTo"
@@ -390,16 +431,35 @@ function exportCsv() {
             </tr>
             <tr v-for="l in pageRows" :key="l.id">
               <td class="tabular-nums text-xs text-[var(--muted)]">{{ l.time }}</td>
-              <td class="mono text-xs font-medium text-[var(--ink)]">{{ l.phone }}</td>
+              <td class="mono text-xs font-medium text-[var(--ink)]">
+                <button
+                  v-if="l.phone"
+                  type="button"
+                  class="cursor-pointer rounded px-1 py-0.5 text-left transition hover:bg-[var(--surface-hover)] hover:text-[var(--accent)]"
+                  :class="phoneFilter === l.phone ? 'bg-[var(--accent-soft)] text-[var(--accent)]' : ''"
+                  :title="phoneFilter === l.phone ? '点击取消按该账号筛选' : '点击仅查看该账号的日志'"
+                  @click="togglePhoneFilter(l.phone)"
+                >
+                  {{ l.phone }}
+                </button>
+                <span v-else class="text-[var(--muted)]">—</span>
+              </td>
               <td class="text-[var(--ink-secondary)]">
                 <span>{{ l.op }}</span>
-                <span
+                <button
                   v-if="l.operator"
-                  class="ml-1.5 rounded-[4px] bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--muted)]"
-                  title="审计操作人"
+                  type="button"
+                  class="ml-1.5 cursor-pointer rounded-[4px] px-1.5 py-0.5 text-[10.5px] font-medium transition hover:text-[var(--accent)]"
+                  :class="
+                    operatorFilter === l.operator.trim()
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                      : 'bg-[var(--surface-alt)] text-[var(--muted)] hover:bg-[var(--surface-hover)]'
+                  "
+                  :title="operatorFilter === l.operator.trim() ? '点击取消按该操作人筛选' : `点击仅查看 @${l.operator} 的操作`"
+                  @click="toggleOperatorFilter(l.operator)"
                 >
                   @{{ l.operator }}
-                </span>
+                </button>
               </td>
               <td><span class="badge" :class="statusBadgeClass(l.state)">{{ l.state }}</span></td>
               <td class="break-all text-xs text-[var(--ink-secondary)]">{{ l.note }}</td>

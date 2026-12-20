@@ -17090,3 +17090,30 @@ fn test_round99_storage_indexes_symlink_cleanup_and_session_metadata_limit() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round102_frozen_error_classification_and_resume_skip() {
+    use crate::tasks::is_resume_skipped_item_state;
+    use crate::telegram::account_ops::classify_auth_check_error;
+
+    // 1. 疑似冻结识别必须先于泛化连接失败，且不影响正常失效与超时分类
+    assert_eq!(
+        classify_auth_check_error("RPC FROZEN_METHOD_INVALID: 账号疑似被 Telegram 冻结限制"),
+        "疑似冻结"
+    );
+    assert_eq!(
+        classify_auth_check_error("FROZEN_PARTICIPANT_MISSING"),
+        "疑似冻结"
+    );
+    assert_eq!(classify_auth_check_error("该账号已冻结，无法操作"), "疑似冻结");
+    assert_eq!(classify_auth_check_error("AUTH_KEY_UNREGISTERED"), "登录失效");
+    assert_eq!(classify_auth_check_error("proxy timeout"), "连接超时");
+    assert_eq!(classify_auth_check_error("connection reset"), "连接失败");
+
+    // 2. 断点续跑必须自动跳过「疑似冻结」与「登录失效」等终态项，避免重复探测触发风控
+    assert!(is_resume_skipped_item_state("疑似冻结"));
+    assert!(is_resume_skipped_item_state("登录失效"));
+    assert!(is_resume_skipped_item_state("双向受限"));
+    assert!(!is_resume_skipped_item_state("失败"));
+    assert!(!is_resume_skipped_item_state("连接超时"));
+}

@@ -94,10 +94,10 @@ pub(crate) async fn persist_logged_in_account(
     {
         if let Err(err) = principal.ensure_account_access(&existing) {
             if new_acc.session_path != existing.session_path {
-                let _ = std::fs::remove_file(PathBuf::from(&new_acc.session_path));
+                let _ = tokio::fs::remove_file(PathBuf::from(&new_acc.session_path)).await;
             }
             if new_acc.json_path != existing.json_path {
-                let _ = std::fs::remove_file(PathBuf::from(&new_acc.json_path));
+                let _ = tokio::fs::remove_file(PathBuf::from(&new_acc.json_path)).await;
             }
             return Err(err);
         }
@@ -125,19 +125,19 @@ pub(crate) async fn persist_logged_in_account(
         existing.updated_at = now_str();
         if let Err(err) = state.storage.upsert_account(&existing) {
             if existing.session_path != old_sess {
-                let _ = std::fs::remove_file(PathBuf::from(&existing.session_path));
+                let _ = tokio::fs::remove_file(PathBuf::from(&existing.session_path)).await;
             }
             if existing.json_path != old_json {
-                let _ = std::fs::remove_file(PathBuf::from(&existing.json_path));
+                let _ = tokio::fs::remove_file(PathBuf::from(&existing.json_path)).await;
             }
             return Err(err);
         }
         state.history_pool.force_evict(&existing.id).await;
         if old_sess != existing.session_path {
-            let _ = std::fs::remove_file(PathBuf::from(old_sess));
+            let _ = tokio::fs::remove_file(PathBuf::from(old_sess)).await;
         }
         if old_json != existing.json_path {
-            let _ = std::fs::remove_file(PathBuf::from(old_json));
+            let _ = tokio::fs::remove_file(PathBuf::from(old_json)).await;
         }
         state.tasks.emit_account(&existing);
         state.tasks.append_audit_log(
@@ -164,8 +164,8 @@ pub(crate) async fn persist_logged_in_account(
         let clean_remark: String = new_acc.remark.trim().chars().take(100).collect();
         new_acc.remark = clean_remark;
         if let Err(err) = state.storage.upsert_account(&new_acc) {
-            let _ = std::fs::remove_file(PathBuf::from(&new_acc.session_path));
-            let _ = std::fs::remove_file(PathBuf::from(&new_acc.json_path));
+            let _ = tokio::fs::remove_file(PathBuf::from(&new_acc.session_path)).await;
+            let _ = tokio::fs::remove_file(PathBuf::from(&new_acc.json_path)).await;
             return Err(err);
         }
         state.tasks.emit_account(&new_acc);

@@ -47,6 +47,20 @@ export interface AccountsPresetFilter {
   openProxyPool?: boolean
 }
 
+export interface LogsPresetFilter {
+  quickPreset?: 'all' | 'errors' | 'mine' | 'audit'
+  operator?: string
+  phone?: string
+  search?: string
+  autoQuery?: boolean
+}
+
+export interface GroupDirPresetFilter {
+  search?: string
+  scope?: 'all' | 'postable' | 'overlap' | 'groups' | 'channels' | 'low_health'
+  tag?: string
+}
+
 let toastSeq = 0
 let sse: EventSource | null = null
 let sseWasDisconnected = false
@@ -128,6 +142,10 @@ export const store = reactive({
   autoReplyOpenTab: '' as '' | 'rules' | 'kb',
   /** 由「运营驾驶舱」点击标签健康/过密代理/风险号钻取到「账号管理」的一次性预置筛选条件 */
   accountsPresetFilter: null as AccountsPresetFilter | null,
+  /** 由「运营驾驶舱」失败归因 / 团队工作量钻取到「审计日志」的一次性预置筛选条件 */
+  logsPresetFilter: null as LogsPresetFilter | null,
+  /** 由「运营驾驶舱」智能死群诊断钻取到「群组资产库」的一次性预置筛选条件 */
+  groupDirPresetFilter: null as GroupDirPresetFilter | null,
   confirmDialog: null as ConfirmOptions | null,
 })
 
@@ -167,6 +185,12 @@ export function clearSessionState() {
   store.broadcastDraftTargets = []
   store.leadScrapeDraftGroups = []
   store.joinGroupsDraftLinks = ''
+  store.joinOpenTab = ''
+  store.warmupOpenTab = ''
+  store.autoReplyOpenTab = ''
+  store.accountsPresetFilter = null
+  store.logsPresetFilter = null
+  store.groupDirPresetFilter = null
   if (confirmResolver) {
     confirmResolver(false)
     confirmResolver = null

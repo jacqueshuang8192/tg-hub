@@ -30,7 +30,16 @@ import {
   Users,
 } from 'lucide-vue-next'
 import { api, computeAccountHealthScore, statusBadgeClass, taskKindName } from '../api/client'
-import { askConfirm, refreshDashboard, refreshPresets, store, toast, type AccountsPresetFilter } from '../stores/app'
+import {
+  askConfirm,
+  refreshDashboard,
+  refreshPresets,
+  store,
+  toast,
+  type AccountsPresetFilter,
+  type GroupDirPresetFilter,
+  type LogsPresetFilter,
+} from '../stores/app'
 
 const emit = defineEmits<{ (e: 'navigate', tab: string): void }>()
 
@@ -61,6 +70,18 @@ function drillAccounts(filter: AccountsPresetFilter) {
   if (isSupportRole.value) return
   store.accountsPresetFilter = filter
   emit('navigate', 'accounts')
+}
+
+function drillLogs(filter: LogsPresetFilter) {
+  if (isSupportRole.value) return
+  store.logsPresetFilter = filter
+  emit('navigate', 'logs')
+}
+
+function drillGroupDirectory(filter: GroupDirPresetFilter) {
+  if (isSupportRole.value) return
+  store.groupDirPresetFilter = filter
+  emit('navigate', 'group_directory')
 }
 const todayQuotas = computed(() => store.dashboard?.today_quotas || [])
 const proxyOverloads = computed(() => store.dashboard?.proxy_overloads || [])
@@ -1071,10 +1092,14 @@ const isSupportRole = computed(() => store.role === 'support')
           <p class="mt-1 text-[11.5px]">同一群组在近 {{ currentDays }} 天群发失败 ≥ 2 次时自动标出</p>
         </div>
         <div v-else class="space-y-1.5">
-          <div
+          <button
             v-for="dg in deadGroups.slice(0, 5)"
             :key="`${dg.group_id ?? 't'}-${dg.group_title}`"
-            class="rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3.5 py-2.5 text-xs"
+            type="button"
+            class="block w-full rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3.5 py-2.5 text-left text-xs transition"
+            :class="!isSupportRole ? 'cursor-pointer hover:border-[var(--accent-ring)] hover:bg-[var(--surface-hover)]' : 'cursor-default'"
+            :title="!isSupportRole ? `点击前往群组资产库排查「${dg.group_title}」覆盖账号与历史健康度` : ''"
+            @click="!isSupportRole && drillGroupDirectory({ search: dg.group_id ? String(dg.group_id) : dg.group_title })"
           >
             <div class="flex items-center justify-between gap-2">
               <span class="truncate font-semibold text-[var(--ink)]" :title="dg.group_title">
@@ -1090,7 +1115,7 @@ const isSupportRole = computed(() => store.role === 'support')
             <div class="mt-1 truncate text-[11px] text-[var(--muted)]" :title="dg.last_error">
               {{ dg.last_error || '群发失败（可能禁言/被踢/失效）' }}
             </div>
-          </div>
+          </button>
         </div>
       </div>
     </section>
@@ -1216,10 +1241,14 @@ const isSupportRole = computed(() => store.role === 'support')
           <p class="mt-1 text-[11px]">自动按限流 / 代理 / 权限 / 失效归类排查</p>
         </div>
         <div v-else class="space-y-2">
-          <div
+          <button
             v-for="row in failureReasons.slice(0, 6)"
             :key="row.reason"
-            class="rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2 text-xs"
+            type="button"
+            class="block w-full rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2 text-left text-xs transition"
+            :class="!isSupportRole ? 'cursor-pointer hover:border-rose-400/60 hover:bg-[var(--surface-hover)]' : 'cursor-default'"
+            :title="!isSupportRole ? '点击直达审计日志查看近期全部失败与异常明细' : ''"
+            @click="!isSupportRole && drillLogs({ quickPreset: 'errors', autoQuery: true })"
           >
             <div class="flex items-center justify-between gap-2">
               <span class="truncate font-semibold text-[var(--ink)]" :title="row.reason">{{ row.reason }}</span>
@@ -1233,7 +1262,7 @@ const isSupportRole = computed(() => store.role === 'support')
                 :style="{ width: `${Math.min(100, Math.max(4, Math.round(row.pct)))}%` }"
               ></div>
             </div>
-          </div>
+          </button>
         </div>
       </div>
 
@@ -1255,10 +1284,14 @@ const isSupportRole = computed(() => store.role === 'support')
           <p class="mt-1 text-[11px]">收件箱认领跟进与人工回复将自动统计绩效</p>
         </div>
         <div v-else class="space-y-1.5">
-          <div
+          <button
             v-for="op in operatorWorkload.slice(0, 6)"
             :key="op.operator"
-            class="rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2 text-xs"
+            type="button"
+            class="block w-full rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2 text-left text-xs transition"
+            :class="!isSupportRole ? 'cursor-pointer hover:border-[var(--accent-ring)] hover:bg-[var(--surface-hover)]' : 'cursor-default'"
+            :title="!isSupportRole ? `点击查看操作人 @${op.operator} 的历史审计流水` : ''"
+            @click="!isSupportRole && drillLogs({ operator: op.operator, autoQuery: true })"
           >
             <div class="flex items-center justify-between gap-2">
               <span class="truncate font-semibold text-[var(--ink)]">{{ op.operator }}</span>
@@ -1268,7 +1301,7 @@ const isSupportRole = computed(() => store.role === 'support')
               <span>客服回复 <strong class="text-[var(--ink)]">{{ op.replies }}</strong></span>
               <span>总操作 <strong class="text-[var(--ink)]">{{ op.total_ops }}</strong></span>
             </div>
-          </div>
+          </button>
         </div>
       </div>
     </section>
@@ -1366,10 +1399,13 @@ const isSupportRole = computed(() => store.role === 'support')
             </div>
           </div>
           <div class="space-y-1.5">
-            <div
+            <button
               v-for="acc in warmupSummary.top_accounts"
               :key="acc.id"
-              class="flex items-center justify-between gap-2 rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-1.5 text-xs"
+              type="button"
+              class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-1.5 text-left text-xs transition hover:border-[var(--accent-ring)] hover:bg-[var(--surface-hover)]"
+              :title="`点击在账号管理中定位 ${acc.label}`"
+              @click="drillAccounts({ search: acc.label })"
             >
               <div class="flex min-w-0 items-center gap-1.5">
                 <span class="truncate font-semibold text-[var(--ink)]">{{ acc.label }}</span>
@@ -1380,7 +1416,7 @@ const isSupportRole = computed(() => store.role === 'support')
                 >#{{ t }}</span>
               </div>
               <span class="badge badge-amber shrink-0 tabular-nums">养号 {{ acc.runs }} 次</span>
-            </div>
+            </button>
           </div>
         </div>
       </div>

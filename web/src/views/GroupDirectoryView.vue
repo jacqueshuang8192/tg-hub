@@ -3,7 +3,7 @@
  * 群组资产库（Group Directory）：跨账号聚合全部已加群缓存与历史发送成功率，
  * 支持查看多号同群重合覆盖、自定义群业务标签/备注、以及防撞车一键带入批量群发或线索采集。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import {
   BookmarkPlus,
   Copy,
@@ -59,6 +59,8 @@ const search = ref('')
 const scopeFilter = ref<'all' | 'postable' | 'overlap' | 'groups' | 'channels' | 'low_health'>('all')
 const sortBy = ref<'coverage' | 'members' | 'sent' | 'rate'>('coverage')
 const tagFilter = ref('')
+const page = ref(1)
+const pageSize = ref(20)
 const selectedIds = ref<Set<number>>(new Set())
 
 // 批量打标与退群治理
@@ -153,9 +155,42 @@ async function loadDirectory(silent = false) {
   }
 }
 
+function consumePresetFilter() {
+  const preset = store.groupDirPresetFilter
+  if (!preset) return
+  store.groupDirPresetFilter = null
+  search.value = preset.search ?? ''
+  scopeFilter.value = preset.scope ?? 'all'
+  tagFilter.value = preset.tag ?? ''
+  page.value = 1
+}
+
+function resetFilters() {
+  search.value = ''
+  scopeFilter.value = 'all'
+  tagFilter.value = ''
+  sortBy.value = 'coverage'
+  page.value = 1
+}
+
+function jumpToAccount(phone: string) {
+  if (!phone) return
+  inspectEntry.value = null
+  store.accountsPresetFilter = { search: phone }
+  emit('navigate', 'accounts')
+}
+
 onMounted(() => {
+  consumePresetFilter()
   loadDirectory(true)
 })
+
+watch(
+  () => store.groupDirPresetFilter,
+  (val) => {
+    if (val) consumePresetFilter()
+  },
+)
 
 async function syncAllAccountCaches() {
   if (refreshingAll.value) return
@@ -222,6 +257,22 @@ const filtered = computed(() => {
   })
 })
 
+const totalPages = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize.value)))
+watch([search, scopeFilter, tagFilter, sortBy], () => {
+  page.value = 1
+})
+watch(totalPages, (tp) => {
+  if (page.value > tp) page.value = tp
+})
+const pageRows = computed(() => {
+  const start = (page.value - 1) * pageSize.value
+  return filtered.value.slice(start, start + pageSize.value)
+})
+
+const hasActiveFilters = computed(
+  () => Boolean(search.value.trim() || scopeFilter.value !== 'all' || tagFilter.value || sortBy.value !== 'coverage'),
+)
+
 const selectedEntries = computed(() =>
   filtered.value.filter((e) => selectedIds.value.has(e.group_id)),
 )
@@ -238,17 +289,23 @@ function toggleRow(gid: number) {
   selectedIds.value = next
 }
 
-const allVisibleSelected = computed(
-  () => filtered.value.length > 0 && filtered.value.every((e) => selectedIds.value.has(e.group_id)),
+const allPageSelected = computed(
+  () => pageRows.value.length > 0 && pageRows.value.every((e) => selectedIds.value.has(e.group_id)),
 )
 
-function toggleAllVisible() {
+function toggleCurrentPage() {
   const next = new Set(selectedIds.value)
-  if (allVisibleSelected.value) {
-    for (const e of filtered.value) next.delete(e.group_id)
+  if (allPageSelected.value) {
+    for (const e of pageRows.value) next.delete(e.group_id)
   } else {
-    for (const e of filtered.value) next.add(e.group_id)
+    for (const e of pageRows.value) next.add(e.group_id)
   }
+  selectedIds.value = next
+}
+
+function selectAllFiltered() {
+  const next = new Set(selectedIds.value)
+  for (const e of filtered.value) next.add(e.group_id)
   selectedIds.value = next
 }
 
@@ -849,10 +906,23 @@ function exportDirectoryCsv() {
               <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': loading }" />
               刷新
             </button>
+            <button v-if="hasActiveFilters" class="btn btn-ghost btn-xs" @click="resetFilters">
+              重置筛选
+            </button>
           </div>
-          <span class="tabular-nums text-xs text-[var(--muted)]">
-            展示 {{ filtered.length }} / {{ entries.length }} 个群资产
-          </span>
+          <div class="flex items-center gap-2 text-xs text-[var(--muted)]">
+            <button
+              v-if="filtered.length > pageRows.length && selectedEntries.length < filtered.length"
+              type="button"
+              class="cursor-pointer font-medium text-[var(--accent)] hover:underline"
+              @click="selectAllFiltered"
+            >
+              全选筛选结果 ({{ filtered.length }})
+            </button>
+            <span class="tabular-nums">
+              展示 {{ filtered.length }} / {{ entries.length }} 个群资产
+            </span>
+          </div>
         </div>
 
         <!-- 群业务标签快捷芯片 -->
@@ -938,8 +1008,9 @@ function exportDirectoryCsv() {
               <th class="w-9">
                 <input
                   type="checkbox"
-                  :checked="allVisibleSelected"
-                  @change="toggleAllVisible"
+                  :checked="allPageSelected"
+                  title="全选/取消当前页"
+                  @change="toggleCurrentPage"
                 />
               </th>
               <th>群组 / 频道</th>
@@ -960,7 +1031,7 @@ function exportDirectoryCsv() {
                 }}
               </td>
             </tr>
-            <tr v-for="e in filtered" :key="e.group_id">
+            <tr v-for="e in pageRows" :key="e.group_id">
               <td>
                 <input
                   type="checkbox"
@@ -1034,6 +1105,31 @@ function exportDirectoryCsv() {
             </tr>
           </tbody>
         </table>
+      </div>
+      <div
+        v-if="filtered.length > 0"
+        class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] bg-[var(--surface-alt)] px-5 py-3 text-xs text-[var(--muted)]"
+      >
+        <div class="flex items-center gap-2.5">
+          <span class="tabular-nums">第 {{ page }} / {{ totalPages }} 页 · 共 {{ filtered.length }} 项</span>
+          <AppSelect
+            v-model="pageSize"
+            :options="[
+              { value: 20, label: '20 条/页' },
+              { value: 50, label: '50 条/页' },
+              { value: 100, label: '100 条/页' },
+            ]"
+            size="xs"
+            fit
+            align="right"
+            tabular
+            @change="page = 1"
+          />
+        </div>
+        <div class="flex gap-2">
+          <button class="btn btn-xs" :disabled="page <= 1" @click="page--">上一页</button>
+          <button class="btn btn-xs" :disabled="page >= totalPages" @click="page++">下一页</button>
+        </div>
       </div>
     </div>
 
@@ -1111,7 +1207,15 @@ function exportDirectoryCsv() {
           >
             <div>
               <span class="font-medium text-[var(--ink)]">{{ c.account_label }}</span>
-              <span class="mono ml-2 text-[11px] text-[var(--muted)]">{{ c.phone }}</span>
+              <button
+                v-if="c.phone"
+                type="button"
+                class="mono ml-2 cursor-pointer text-[11px] text-[var(--muted)] transition hover:text-[var(--accent)] hover:underline"
+                title="点击前往账号管理定位该账号"
+                @click="jumpToAccount(c.phone)"
+              >
+                {{ c.phone }}
+              </button>
             </div>
             <div class="flex items-center gap-1.5">
               <span class="badge" :class="c.status === '可用' ? 'badge-green' : 'badge-gray'">

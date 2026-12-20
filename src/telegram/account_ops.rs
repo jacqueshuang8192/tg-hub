@@ -52,10 +52,17 @@ pub struct AccountCheckResult {
     pub note: String,
 }
 
-/// 区分真正的账号登录失效（需重导协议号）与临时网络/代理超时（避免代理抖动把健康账号误标为「登录失效」）。
+/// 区分真正的账号登录失效（需重导协议号）、疑似冻结与临时网络/代理超时（避免代理抖动把健康账号误标为「登录失效」）。
 pub fn classify_auth_check_error(err_msg: &str) -> &'static str {
     let lower = err_msg.to_lowercase();
-    if err_msg.contains("失效")
+    if err_msg.contains("冻结限制")
+        || err_msg.contains("已冻结")
+        || err_msg.contains("疑似冻结")
+        || lower.contains("frozen_method_invalid")
+        || lower.contains("frozen_participant_missing")
+    {
+        "疑似冻结"
+    } else if err_msg.contains("失效")
         || err_msg.contains("注销")
         || err_msg.contains("停用")
         || err_msg.contains("封禁")
@@ -82,7 +89,7 @@ pub async fn check_account_login(
         Err(e) => {
             let msg = e.to_string();
             let st = classify_auth_check_error(&msg);
-            if st == "登录失效" {
+            if matches!(st, "登录失效" | "疑似冻结") {
                 history_pool.force_evict(&account.id).await;
             }
             return AccountCheckResult {
@@ -208,6 +215,10 @@ pub async fn check_account_restriction(
                     history_pool.force_evict(&account.id).await;
                     "登录失效"
                 }
+                "疑似冻结" => {
+                    history_pool.force_evict(&account.id).await;
+                    "疑似冻结"
+                }
                 _ => "检测失败",
             };
             return RestrictionCheckResult {
@@ -261,7 +272,7 @@ pub async fn check_account_restriction(
                 "登录失效"
             } else if is_account_frozen_error(&e) {
                 lease.invalidate().await;
-                "检测失败"
+                "疑似冻结"
             } else {
                 "检测失败"
             };
@@ -307,7 +318,7 @@ pub async fn check_account_restriction(
                 "登录失效"
             } else if is_account_frozen_error(&e) {
                 lease.invalidate().await;
-                "检测失败"
+                "疑似冻结"
             } else {
                 "检测失败"
             };
@@ -391,7 +402,7 @@ pub async fn check_account_restriction(
                             status: if is_auth_invalid_error(&e) {
                                 "登录失效".into()
                             } else {
-                                "检测失败".into()
+                                "疑似冻结".into()
                             },
                             note: safe_invocation_error(&e),
                             raw: String::new(),
@@ -808,7 +819,7 @@ pub async fn check_username_for_account(
         Ok(l) => l,
         Err(e) => {
             let msg = e.to_string();
-            if classify_auth_check_error(&msg) == "登录失效" {
+            if matches!(classify_auth_check_error(&msg), "登录失效" | "疑似冻结") {
                 history_pool.force_evict(&account.id).await;
             }
             return (false, initial_candidate.to_string(), msg);
@@ -909,11 +920,16 @@ where
         Ok(l) => l,
         Err(e) => {
             let msg = e.to_string();
-            let field = if classify_auth_check_error(&msg) == "登录失效" {
-                history_pool.force_evict(&account.id).await;
-                "登录"
-            } else {
-                "连接"
+            let field = match classify_auth_check_error(&msg) {
+                "登录失效" => {
+                    history_pool.force_evict(&account.id).await;
+                    "登录"
+                }
+                "疑似冻结" => {
+                    history_pool.force_evict(&account.id).await;
+                    "风控"
+                }
+                _ => "连接",
             };
             emit(field, "失败", &msg);
             // 连接或登录失效必须返回 any_failed = true，禁止汇总误判为成功
@@ -2031,7 +2047,7 @@ pub async fn list_active_devices(
     {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
-            if is_auth_invalid_error(&e) {
+            if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                 lease.invalidate().await;
             }
             return Err(AppError::bad_request(safe_invocation_error(&e)));
@@ -2131,7 +2147,7 @@ pub async fn get_twofa_status(
     {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
-            if is_auth_invalid_error(&e) {
+            if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                 lease.invalidate().await;
             }
             return Err(AppError::bad_request(safe_invocation_error(&e)));
@@ -2190,7 +2206,7 @@ pub async fn update_twofa_password(
     {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
-            if is_auth_invalid_error(&e) {
+            if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                 lease.invalidate().await;
             }
             return Err(AppError::bad_request(safe_invocation_error(&e)));
@@ -2305,7 +2321,7 @@ pub async fn update_twofa_password(
     {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => {
-            if is_auth_invalid_error(&e) {
+            if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                 lease.invalidate().await;
             }
             return Err(AppError::bad_request(safe_invocation_error(&e)));

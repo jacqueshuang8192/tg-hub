@@ -88,6 +88,7 @@ pub(crate) fn is_resume_skipped_item_state(state: &str) -> bool {
             | "双向受限"
             | "永久受限"
             | "登录失效"
+            | "疑似冻结"
     )
 }
 
