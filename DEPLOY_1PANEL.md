@@ -353,3 +353,25 @@ location ^~ / {
 | 访问域名报 `502 Bad Gateway` | 容器未就绪、端口未监听或 OpenResty 非 host 网络 | 检查 `curl http://127.0.0.1:8080/api/health`；若 OpenResty 为桥接网络，代理地址改为 `http://tg-panel-rs:8080` |
 | MySQL 连接报错 `Access denied` | MySQL 用户仅允许 `localhost` | 在 1Panel 将 `tgpanel` 用户访问权限改为 `%` |
 | 宿主机代理连不上 | 代理主机误填 `127.0.0.1` 或宿主机防火墙拦截 Docker 网段 | 代理主机填 `host.docker.internal`，宿主机开启 Allow LAN 并放行 `172.16.0.0/12` |
+
+---
+
+## 九、可观测性（Prometheus / Uptime Kuma）与 Open API 接入
+
+1. **签发只读/管理员 API Key**：登录后台前往 **系统设置 → 开放 API Key**，签发 `tghub_...` 长期令牌（服务端仅存储 SHA-256 哈希）。
+2. **Prometheus / Grafana 指标抓取**：
+   ```yaml
+   # prometheus.yml 示例
+   scrape_configs:
+     - job_name: 'tg-hub'
+       metrics_path: '/api/system/metrics'
+       params:
+         format: ['prometheus']
+       authorization:
+         type: 'Bearer'
+         credentials: 'tghub_YOUR_ADMIN_API_KEY'
+       static_configs:
+         - targets: ['127.0.0.1:8080']
+   ```
+   内置导出 `tghub_accounts_total`、`tghub_tasks_running`、`tghub_mtproto_pool_active_leases`、`tghub_proxies_total`、`tghub_crm_leads_total`、`tghub_due_follow_ups`（到期未处理客服回访数）、`tghub_pending_auto_deletes`（持久化待自毁队列）及 `tghub_webhook_recent_deliveries` 等核心指标。
+3. **n8n / 外部 CRM 出站事件集成**：在 **系统设置 → 出站业务事件 Webhook** 填写接收地址与 HMAC-SHA256 密钥，可实时推送 `inbound_dm` / `lead_created` / `lead_status_changed` / `task_finished` / `account_error` / `follow_up_due` 6 类结构化事件，并支持在后台直接查看最近 50 条投递流水与一键失败重放。

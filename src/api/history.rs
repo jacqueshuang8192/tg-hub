@@ -1452,6 +1452,7 @@ pub async fn quick_save_inbox_lead(
         return Err(AppError::bad_request("仅支持对有效的私聊用户（正整数用户 ID）执行入池建档"));
     }
     let status = crate::api::direct::normalize_lead_status(&req.status)?;
+    let prev_lead = state.storage.get_lead_by_user_id(req.user_id).ok().flatten();
     let now = crate::storage::now_str();
     let entry = crate::models::LeadPoolEntry {
         user_id: req.user_id,
@@ -1480,6 +1481,34 @@ pub async fn quick_save_inbox_lead(
         if req.note.trim().is_empty() { None } else { Some(req.note.trim()) },
     );
     let saved_lead = state.storage.get_lead_by_user_id(req.user_id).ok().flatten();
+    if prev_lead.is_none() {
+        crate::notify::emit_business_event_async(
+            state.storage.clone(),
+            "lead_created",
+            json!({
+                "source": "inbox_quick_save",
+                "user_id": req.user_id,
+                "username": req.username.trim().trim_start_matches('@'),
+                "name": req.name.trim(),
+                "status": status,
+                "tag": req.tag.trim(),
+                "operator": principal.username,
+            }),
+        );
+    } else if prev_lead.as_ref().map(|l| l.status.as_str()) != Some(status) {
+        crate::notify::emit_business_event_async(
+            state.storage.clone(),
+            "lead_status_changed",
+            json!({
+                "source": "inbox_quick_save",
+                "user_id": req.user_id,
+                "previous_status": prev_lead.as_ref().map(|l| l.status.as_str()).unwrap_or(""),
+                "status": status,
+                "tag": req.tag.trim(),
+                "operator": principal.username,
+            }),
+        );
+    }
     state.tasks.append_audit_log(
         "-",
         "收件箱快捷线索建档",

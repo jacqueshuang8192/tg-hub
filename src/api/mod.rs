@@ -115,6 +115,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/settings/translate-test", post(system::test_translate_handler))
         // AI Knowledge Base / FAQ
         .route("/kb", get(system::list_kb).post(system::save_kb))
+        .route("/kb/import", post(system::import_kb))
         .route("/kb/test", post(system::test_kb))
         .route("/kb/{id}", delete(system::delete_kb))
         // Open API Keys (Personal Access Tokens, admin only)
@@ -273,6 +274,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/direct/dedup/blacklist", post(direct::dedup_add_blacklist))
         .route("/direct/dedup/{user_id}", delete(direct::dedup_remove))
         .route("/auto-reply/rules", get(direct::list_auto_reply_rules).post(direct::save_auto_reply_rule))
+        .route("/auto-reply/rules/test", post(direct::test_auto_reply_rules))
         .route("/auto-reply/rules/{id}/toggle", patch(direct::toggle_auto_reply_rule))
         .route("/auto-reply/rules/{id}", delete(direct::delete_auto_reply_rule))
         .route("/auto-reply/tasks", post(direct::start_auto_reply_task))

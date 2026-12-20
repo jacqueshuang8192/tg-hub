@@ -258,6 +258,26 @@ async function toggleSchedule(job: ScheduledJob) {
   }
 }
 
+async function cloneSchedule(job: ScheduledJob) {
+  try {
+    const copyName = `${job.name} (副本)`.slice(0, 76)
+    const created = await api.saveSchedule({
+      name: copyName,
+      job_type: job.job_type,
+      schedule_kind: job.schedule_kind,
+      daily_time: job.daily_time,
+      run_at: job.run_at,
+      enabled: false,
+      payload: JSON.parse(JSON.stringify(job.payload || {})),
+    })
+    await refreshSchedules()
+    openEditSchedule(created)
+    toast(`已克隆定时计划「${copyName}」（默认暂停态，修改时间/标签后即可启用）`, 'success')
+  } catch (e: any) {
+    toast(e.message || '克隆定时计划失败', 'error')
+  }
+}
+
 async function removeSchedule(job: ScheduledJob) {
   const ok = await askConfirm({
     title: '删除定时计划',
@@ -456,6 +476,9 @@ async function stopAll() {
                   </button>
                   <button class="btn btn-xs" title="在线编辑计划时间、抖动与动态标签" @click="openEditSchedule(j)">
                     <Pencil class="h-3 w-3" />
+                  </button>
+                  <button class="btn btn-xs" title="克隆为新计划副本（默认暂停，便于微调时段或分组标签）" @click="cloneSchedule(j)">
+                    <Copy class="h-3 w-3" />
                   </button>
                   <button class="btn btn-xs" @click="toggleSchedule(j)">
                     {{ j.enabled ? '暂停' : '启用' }}

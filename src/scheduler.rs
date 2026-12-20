@@ -228,6 +228,17 @@ pub fn pop_due_auto_deletes(
     due
 }
 
+/// 零副作用查询当前持久化待撤回队列长度（供 Prometheus / 监控指标采集）。
+pub fn pending_auto_delete_count(storage: &Storage) -> usize {
+    storage
+        .get_meta_value(PENDING_AUTO_DELETES_META_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<PendingAutoDelete>>(&raw).ok())
+        .map(|v| v.len())
+        .unwrap_or(0)
+}
+
 /// 启动后台常驻调度器协程，每 20 秒巡检一次：
 /// 1. 触发到期的一次性或每日循环计划任务（群发 / 登录检测 / 双向检测）；
 /// 2. 主动回收闲置超过 180 秒的聊天连接池会话与过期手机号登录态；

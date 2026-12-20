@@ -11,6 +11,7 @@ import {
   Bell,
   BookOpen,
   Bot,
+  Download,
   FileUp,
   ImagePlus,
   MessageSquare,
@@ -24,6 +25,7 @@ import {
   Square,
   Tag,
   Trash2,
+  Upload,
   UserCheck,
   X,
 } from 'lucide-vue-next'
@@ -92,6 +94,86 @@ const kbContent = ref('')
 const kbAlwaysInclude = ref(false)
 const kbEnabled = ref(true)
 const kbSaving = ref(false)
+
+// 规则在线命中试测器状态
+const ruleTestText = ref('')
+const ruleTestScene = ref<'dm' | 'group'>('dm')
+const ruleTesting = ref(false)
+const ruleTestResult = ref<{
+  matched: boolean
+  scene: 'dm' | 'group'
+  checked_rules: number
+  skipped_any_in_group: boolean
+  rule: AutoReplyRule | null
+  matched_keyword: string
+  rendered_preview: string
+  kb_titles: string[]
+  crm_actions: string[]
+} | null>(null)
+
+// 知识库批量导入弹窗状态
+const showKbImportModal = ref(false)
+const kbImportText = ref('')
+const kbImportCategory = ref('产品与定价')
+const kbImporting = ref(false)
+
+async function runRuleTest() {
+  if (!ruleTestText.value.trim() || ruleTesting.value) return
+  ruleTesting.value = true
+  try {
+    ruleTestResult.value = await api.testAutoReplyRules({
+      text: ruleTestText.value.trim(),
+      scene: ruleTestScene.value,
+      rule_ids: Array.from(selectedRuleIds.value),
+    })
+  } catch (e: any) {
+    toast(e.message || '规则命中试测失败', 'error')
+  } finally {
+    ruleTesting.value = false
+  }
+}
+
+async function submitKbBulkImport() {
+  if (!kbImportText.value.trim() || kbImporting.value) return
+  kbImporting.value = true
+  try {
+    const res = await api.importKb({
+      raw_text: kbImportText.value,
+      default_category: kbImportCategory.value.trim(),
+    })
+    toast(`已批量导入 ${res.imported} 条企业知识库条目`, 'success')
+    kbImportText.value = ''
+    showKbImportModal.value = false
+    await loadKbEntries(true)
+  } catch (e: any) {
+    toast(e.message || '批量导入知识库失败', 'error')
+  } finally {
+    kbImporting.value = false
+  }
+}
+
+function exportKbJson() {
+  if (kbEntries.value.length === 0) return toast('当前没有可导出的知识库条目', 'info')
+  const payload = kbEntries.value.map((k) => ({
+    title: k.title,
+    category: k.category,
+    keywords: k.keywords,
+    content: k.content,
+    always_include: k.always_include,
+    enabled: k.enabled,
+    priority: k.priority,
+  }))
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `tg-hub-kb-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}.json`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
+  toast(`已导出 ${payload.length} 条知识库 JSON`, 'success')
+}
 
 // 知识库在线匹配模拟器状态
 const kbTestQuery = ref('')
@@ -869,13 +951,88 @@ function crmStatusLabel(st?: string): string {
 
         <!-- 已有规则列表 -->
         <div class="card space-y-3 p-5">
-          <div class="flex items-center justify-between">
+          <div class="flex flex-wrap items-center justify-between gap-2">
             <h3 class="text-[14px] font-semibold text-[var(--ink)]">
               规则列表
               <span class="tabular-nums text-xs font-normal text-[var(--muted)]">
                 (启用 {{ enabledRuleCount }} / 共 {{ store.autoReplyRules.length }} 条 · 按优先级从小到大匹配)
               </span>
             </h3>
+          </div>
+
+          <!-- 规则命中在线模拟器（验证正则/关键词优先级、排除词与群聊防刷屏护栏） -->
+          <div class="space-y-2 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3 text-xs">
+            <div class="flex flex-wrap items-center gap-2">
+              <div class="segmented shrink-0">
+                <button
+                  type="button"
+                  class="segmented-btn !px-2.5 !py-1 !text-[11px]"
+                  :class="{ 'segmented-btn-active': ruleTestScene === 'dm' }"
+                  @click="ruleTestScene = 'dm'"
+                >
+                  私聊模拟
+                </button>
+                <button
+                  type="button"
+                  class="segmented-btn !px-2.5 !py-1 !text-[11px]"
+                  :class="{ 'segmented-btn-active': ruleTestScene === 'group' }"
+                  @click="ruleTestScene = 'group'"
+                >
+                  群聊答疑模拟
+                </button>
+              </div>
+              <input
+                v-model="ruleTestText"
+                class="input flex-1 !bg-[var(--surface)] !py-1 !text-xs"
+                placeholder="输入模拟客户消息，即时验算哪条规则命中及 Spintax 渲染效果…"
+                @keyup.enter="runRuleTest"
+              />
+              <button
+                type="button"
+                class="btn btn-primary btn-xs shrink-0"
+                :disabled="ruleTesting || !ruleTestText.trim()"
+                @click="runRuleTest"
+              >
+                <Search class="h-3 w-3" />
+                {{ ruleTesting ? '验算中…' : '模拟匹配' }}
+              </button>
+            </div>
+            <div
+              v-if="ruleTestResult"
+              class="rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface)] p-2.5 text-[11.5px]"
+            >
+              <template v-if="ruleTestResult.matched && ruleTestResult.rule">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="badge badge-green">命中 P{{ ruleTestResult.rule.priority }}「{{ ruleTestResult.rule.name }}」</span>
+                  <span v-if="ruleTestResult.matched_keyword" class="badge badge-blue mono">
+                    词: {{ ruleTestResult.matched_keyword }}
+                  </span>
+                  <span v-if="ruleTestResult.rule.ai_enabled" class="badge bg-violet-100 text-violet-700 dark:bg-violet-950/60 dark:text-violet-300">
+                    将调用 AI 生成回复
+                  </span>
+                  <span
+                    v-for="act in ruleTestResult.crm_actions"
+                    :key="act"
+                    class="badge badge-amber"
+                  >
+                    {{ act }}
+                  </span>
+                </div>
+                <div v-if="ruleTestResult.kb_titles.length > 0" class="mt-1.5 text-[11px] text-[var(--muted)]">
+                  召回知识库：{{ ruleTestResult.kb_titles.join(' / ') }}
+                </div>
+                <div v-if="ruleTestResult.rendered_preview" class="mt-1.5 whitespace-pre-wrap rounded bg-[var(--surface-alt)] px-2.5 py-1.5 text-[var(--ink)]">
+                  {{ ruleTestResult.rendered_preview }}
+                </div>
+              </template>
+              <div v-else class="text-[var(--muted)]">
+                未命中任何启用规则（已检查 {{ ruleTestResult.checked_rules }} 条{{
+                  ruleTestResult.skipped_any_in_group
+                    ? '；群聊模式已自动跳过兜底欢迎语规则防刷屏'
+                    : ''
+                }}）。
+              </div>
+            </div>
           </div>
 
           <div
@@ -1320,13 +1477,33 @@ function crmStatusLabel(st?: string): string {
           </div>
 
           <div class="card space-y-3 p-5">
-            <div class="flex items-center justify-between">
+            <div class="flex flex-wrap items-center justify-between gap-2">
               <h3 class="text-[14px] font-semibold text-[var(--ink)]">
                 已收录知识库条目
                 <span class="tabular-nums text-xs font-normal text-[var(--muted)]">
                   （启用 {{ enabledKbCount }} / 共 {{ kbEntries.length }} 条）
                 </span>
               </h3>
+              <div class="flex items-center gap-1.5">
+                <button
+                  v-if="store.role !== 'support'"
+                  type="button"
+                  class="btn btn-xs"
+                  @click="showKbImportModal = true"
+                >
+                  <Upload class="h-3 w-3" />
+                  批量导入 (JSON/MD)
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  :disabled="kbEntries.length === 0"
+                  @click="exportKbJson"
+                >
+                  <Download class="h-3 w-3" />
+                  导出 JSON
+                </button>
+              </div>
             </div>
             <div v-if="kbLoading" class="py-8 text-center text-xs text-[var(--muted)]">加载知识库中…</div>
             <div
@@ -1472,5 +1649,48 @@ function crmStatusLabel(st?: string): string {
       @close="showGroupPicker = false"
       @confirm="onConfirmGroupTargets"
     />
+
+    <!-- AI 知识库批量导入弹窗（支持 JSON 数组与 Markdown ## 分段 FAQ） -->
+    <div
+      v-if="showKbImportModal"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="showKbImportModal = false"
+    >
+      <div class="modal-panel w-full max-w-xl space-y-4 p-6">
+        <div>
+          <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">批量导入企业知识库 / FAQ</h3>
+          <p class="mt-0.5 text-xs text-[var(--muted)]">
+            支持粘贴本系统导出的 JSON 数组，或直接粘贴 Markdown FAQ 文档（用 <code>## 标题</code> 分段，可选首行写 <code>关键词：价格, USDT</code>）。
+          </p>
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">默认分类标签（Markdown 或 JSON 未指定时使用）</label>
+          <input v-model="kbImportCategory" class="input text-xs" placeholder="如：产品与定价" />
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">知识库内容（JSON 或 Markdown）</label>
+          <textarea
+            v-model="kbImportText"
+            rows="9"
+            class="textarea mono text-xs"
+            placeholder="## 套餐价格&#10;关键词：价格, 报价, 多少钱, USDT&#10;基础版 29U/月，专业版 79U/月，支持 USDT-TRC20。&#10;&#10;## 售后与退款&#10;关键词：退款, 售后&#10;开通前支持随时全额退款，7×24 在线技术协助。"
+          ></textarea>
+        </div>
+        <div class="flex justify-end gap-2">
+          <button type="button" class="btn" @click="showKbImportModal = false">取消</button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="kbImporting || !kbImportText.trim()"
+            @click="submitKbBulkImport"
+          >
+            <Upload class="h-3.5 w-3.5" />
+            {{ kbImporting ? '导入中…' : '确认批量导入' }}
+          </button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>

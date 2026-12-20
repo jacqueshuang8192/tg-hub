@@ -108,6 +108,7 @@ const activeLead = ref<LeadPoolEntry | null>(null)
 const loadingActiveLead = ref(false)
 const showCrmBar = ref(false)
 const crmNoteDraft = ref('')
+const crmQuickTagDraft = ref('')
 const crmFollowUpDraft = ref('')
 const crmSaving = ref(false)
 const editingMsg = ref<ChatMessageItem | null>(null)
@@ -361,8 +362,10 @@ async function quickSaveCustomerToPool(status: LeadCrmStatus) {
       name: activeDialog.value.title || '',
       phone: activeDialog.value.phone || '',
       status,
+      tag: crmQuickTagDraft.value.trim() || undefined,
       note: crmNoteDraft.value.trim(),
     })
+    crmQuickTagDraft.value = ''
     if (res.lead) {
       activeLead.value = res.lead
     } else {
@@ -1273,10 +1276,11 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- 私聊客户 CRM 档案直显条（来源群 / 标签 / 追单次数 / 漏斗阶段一键切换） -->
+        <!-- 私聊客户 CRM 档案直显条（已建档展示来源/标签/阶段切换；未建档支持一键建档入 CRM） -->
         <div
-          v-if="isPrivateCustomerDialog && (activeLead || loadingActiveLead)"
-          class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] bg-[var(--accent-soft)]/45 px-4 py-1.5 text-[11.5px]"
+          v-if="isPrivateCustomerDialog"
+          class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-4 py-1.5 text-[11.5px]"
+          :class="activeLead ? 'bg-[var(--accent-soft)]/45' : 'bg-[var(--surface-alt)]/75'"
         >
           <div class="flex min-w-0 flex-wrap items-center gap-1.5">
             <span class="inline-flex items-center gap-1 font-semibold text-[var(--accent)]">
@@ -1300,7 +1304,8 @@ onBeforeUnmount(() => {
                 · {{ activeLead.note }}
               </span>
             </template>
-            <span v-else class="text-[var(--muted)]">读取客户线索档案中…</span>
+            <span v-else-if="loadingActiveLead" class="text-[var(--muted)]">读取客户线索档案中…</span>
+            <span v-else class="text-[var(--muted)]">该私聊客户尚未收录至 CRM 线索池</span>
           </div>
           <div v-if="activeLead" class="flex shrink-0 items-center gap-1.5">
             <span class="text-[11px] text-[var(--muted)]">跟进阶段</span>
@@ -1314,6 +1319,28 @@ onBeforeUnmount(() => {
               :menu-min-width="118"
               @update:model-value="quickSaveCustomerToPool"
             />
+          </div>
+          <div v-else-if="!loadingActiveLead" class="flex shrink-0 flex-wrap items-center gap-1.5">
+            <input
+              v-model="crmQuickTagDraft"
+              class="input !h-6 !w-28 !bg-[var(--surface)] !px-2 !py-0 !text-[11px]"
+              placeholder="客户标签(选填)"
+              @keyup.enter="quickSaveCustomerToPool('replied')"
+            />
+            <button
+              type="button"
+              class="btn btn-xs !bg-[var(--surface)]"
+              @click="quickSaveCustomerToPool('replied')"
+            >
+              一键入 CRM
+            </button>
+            <button
+              type="button"
+              class="btn btn-primary btn-xs"
+              @click="quickSaveCustomerToPool('converted')"
+            >
+              直接标已转化
+            </button>
           </div>
         </div>
 

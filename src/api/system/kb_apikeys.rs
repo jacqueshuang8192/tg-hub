@@ -124,6 +124,177 @@ pub async fn delete_kb(
 }
 
 #[derive(Debug, Deserialize)]
+struct BulkKbJsonItem {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    keywords: Vec<String>,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    always_include: bool,
+    #[serde(default = "default_kb_enabled")]
+    enabled: bool,
+    #[serde(default = "default_kb_priority")]
+    priority: i32,
+}
+
+/// 解析批量导入的 AI 企业知识库文本（自动识别 JSON 数组格式与 Markdown `## 标题` 分段 FAQ 格式，单次最多 200 条）。
+pub fn parse_kb_bulk_import(
+    raw: &str,
+    default_category: &str,
+) -> AppResult<Vec<KnowledgeBaseEntry>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::bad_request("请粘贴 JSON 数组或 Markdown 分段 FAQ 内容"));
+    }
+    let now = now_str();
+    let fallback_cat: String = default_category.trim().chars().take(40).collect();
+    let mut entries = Vec::new();
+
+    if trimmed.starts_with('[') {
+        let items: Vec<BulkKbJsonItem> = serde_json::from_str(trimmed)
+            .map_err(|e| AppError::bad_request(format!("知识库 JSON 格式无效: {e}")))?;
+        for it in items.into_iter().take(200) {
+            let title: String = it.title.trim().chars().take(120).collect();
+            let content: String = it.content.trim().chars().take(4000).collect();
+            if title.is_empty() || content.is_empty() {
+                continue;
+            }
+            let cat_raw = it.category.trim();
+            let category = if cat_raw.is_empty() {
+                fallback_cat.clone()
+            } else {
+                cat_raw.chars().take(40).collect()
+            };
+            let keywords: Vec<String> = it
+                .keywords
+                .into_iter()
+                .map(|s| s.trim().chars().take(60).collect::<String>())
+                .filter(|s| !s.is_empty())
+                .take(30)
+                .collect();
+            entries.push(KnowledgeBaseEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                title,
+                category,
+                keywords,
+                content,
+                always_include: it.always_include,
+                enabled: it.enabled,
+                priority: it.priority.clamp(1, 999),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            });
+        }
+    } else {
+        // Markdown 分段解析：以 `# ` / `## ` / `### ` 开头的行作为条目标题，支持可选 `关键词：...` / `Keywords: ...` 行
+        let mut cur_title = String::new();
+        let mut cur_keywords: Vec<String> = Vec::new();
+        let mut cur_lines: Vec<String> = Vec::new();
+        let flush = |entries: &mut Vec<KnowledgeBaseEntry>,
+                     title: &mut String,
+                     kws: &mut Vec<String>,
+                     lines: &mut Vec<String>| {
+            let t: String = title.trim().chars().take(120).collect();
+            let body: String = lines.join("\n").trim().chars().take(4000).collect();
+            if !t.is_empty() && !body.is_empty() && entries.len() < 200 {
+                entries.push(KnowledgeBaseEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    title: t,
+                    category: fallback_cat.clone(),
+                    keywords: kws.iter().take(30).cloned().collect(),
+                    content: body,
+                    always_include: false,
+                    enabled: true,
+                    priority: 10,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                });
+            }
+            title.clear();
+            kws.clear();
+            lines.clear();
+        };
+
+        for line in trimmed.lines() {
+            let l = line.trim();
+            if let Some(rest) = l
+                .strip_prefix("### ")
+                .or_else(|| l.strip_prefix("## "))
+                .or_else(|| l.strip_prefix("# "))
+            {
+                flush(&mut entries, &mut cur_title, &mut cur_keywords, &mut cur_lines);
+                cur_title = rest.trim().to_string();
+                continue;
+            }
+            if cur_title.is_empty() {
+                continue;
+            }
+            let lower = l.to_ascii_lowercase();
+            let kw_rest = l
+                .strip_prefix("关键词：")
+                .or_else(|| l.strip_prefix("关键词:"))
+                .or_else(|| {
+                    if lower.starts_with("keywords:") {
+                        Some(&l["keywords:".len()..])
+                    } else {
+                        None
+                    }
+                });
+            if let Some(rest) = kw_rest {
+                for part in rest.split([',', '，', ';', '；', '、']) {
+                    let clean: String = part.trim().chars().take(60).collect();
+                    if !clean.is_empty() {
+                        cur_keywords.push(clean);
+                    }
+                }
+            } else {
+                cur_lines.push(line.to_string());
+            }
+        }
+        flush(&mut entries, &mut cur_title, &mut cur_keywords, &mut cur_lines);
+    }
+
+    if entries.is_empty() {
+        return Err(AppError::bad_request(
+            "未解析出有效知识条目（JSON 需包含 title/content，Markdown 请使用 `## 标题` 分段）",
+        ));
+    }
+    Ok(entries)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ImportKbReq {
+    pub raw_text: String,
+    #[serde(default)]
+    pub default_category: String,
+}
+
+/// 批量导入 AI 企业知识库条目（支持 JSON 数组与 Markdown `## 标题` FAQ 文档）。
+pub async fn import_kb(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<ImportKbReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let entries = parse_kb_bulk_import(&req.raw_text, &req.default_category)?;
+    let count = entries.len();
+    for entry in &entries {
+        state.storage.upsert_kb_entry(entry)?;
+    }
+    state.tasks.append_audit_log(
+        "-",
+        "批量导入 AI 知识库",
+        "成功",
+        &format!("批量导入 {count} 条 FAQ 知识条目"),
+        &principal.username,
+    );
+    Ok(Json(json!({ "imported": count, "entries": entries })))
+}
+
+#[derive(Debug, Deserialize)]
 pub struct TestKbReq {
     pub query: String,
     #[serde(default)]

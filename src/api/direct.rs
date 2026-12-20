@@ -1393,6 +1393,141 @@ pub async fn delete_auto_reply_rule(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct TestAutoReplyRulesReq {
+    pub text: String,
+    /// `"dm"`（私聊）| `"group"`（群聊答疑，自动跳过 `any` 兜底规则）
+    #[serde(default = "default_test_scene_dm")]
+    pub scene: String,
+    #[serde(default)]
+    pub sender_name: String,
+    #[serde(default)]
+    pub group_title: String,
+    #[serde(default)]
+    pub rule_ids: Vec<String>,
+}
+
+fn default_test_scene_dm() -> String {
+    "dm".to_string()
+}
+
+/// 在线试测自动回复规则匹配结果（按线上优先级顺序、私聊/群聊护栏、排除词、Spintax 渲染与 AI 知识库召回做全真推演，不发送真实消息）。
+pub async fn test_auto_reply_rules(
+    State(state): State<AppState>,
+    Json(req): Json<TestAutoReplyRulesReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let text = req.text.trim();
+    if text.is_empty() {
+        return Err(AppError::bad_request("请输入模拟来信文本"));
+    }
+    let is_group = req.scene.trim().eq_ignore_ascii_case("group");
+    let rule_filter: HashSet<String> = req
+        .rule_ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let rules: Vec<AutoReplyRule> = state
+        .storage
+        .list_auto_reply_rules()?
+        .into_iter()
+        .filter(|r| r.enabled && (rule_filter.is_empty() || rule_filter.contains(&r.id)))
+        .collect();
+
+    let mut skipped_any_in_group = false;
+    let mut matched: Option<(AutoReplyRule, String)> = None;
+    for r in &rules {
+        if is_group {
+            if r.match_mode.trim().eq_ignore_ascii_case("any") {
+                skipped_any_in_group = true;
+                continue;
+            }
+            if let Some(kw) = crate::tasks::workers::match_group_auto_reply_rule(r, text) {
+                matched = Some((r.clone(), kw));
+                break;
+            }
+        } else if let Some(kw) =
+            crate::telegram::direct_ops::match_auto_reply_rule_with_keyword(r, text)
+        {
+            matched = Some((r.clone(), kw));
+            break;
+        }
+    }
+
+    let Some((rule, matched_kw)) = matched else {
+        return Ok(Json(json!({
+            "matched": false,
+            "scene": if is_group { "group" } else { "dm" },
+            "checked_rules": rules.len(),
+            "skipped_any_in_group": skipped_any_in_group,
+            "rule": null,
+            "matched_keyword": "",
+            "rendered_preview": "",
+            "kb_titles": [],
+            "crm_actions": [],
+        })));
+    };
+
+    let sender_name = if req.sender_name.trim().is_empty() {
+        "测试客户"
+    } else {
+        req.sender_name.trim()
+    };
+    let group_title = if is_group {
+        if req.group_title.trim().is_empty() {
+            "交流答疑群"
+        } else {
+            req.group_title.trim()
+        }
+    } else {
+        ""
+    };
+    let rendered_preview = crate::telegram::parser::render_message_template(
+        &rule.reply_text,
+        &crate::telegram::parser::TemplateContext {
+            name: sender_name,
+            username: "demo_user",
+            group_title,
+            keyword: &matched_kw,
+        },
+    );
+    let kb_titles: Vec<String> = if rule.ai_enabled {
+        let kb_all = state.storage.list_kb_entries().unwrap_or_default();
+        crate::notify::select_relevant_kb_entries(&kb_all, text, 5)
+            .into_iter()
+            .map(|k| k.title)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut crm_actions = Vec::new();
+    if !rule.auto_lead_tag.trim().is_empty() {
+        crm_actions.push(format!("CRM 打标「{}」", rule.auto_lead_tag.trim()));
+    }
+    if !rule.auto_lead_status.trim().is_empty() {
+        crm_actions.push(format!("推进阶段 → {}", rule.auto_lead_status.trim()));
+    }
+    if !rule.auto_assign_to.trim().is_empty() {
+        if rule.auto_assign_to == "__round_robin__" {
+            crm_actions.push("均衡轮询自动派单".to_string());
+        } else {
+            crm_actions.push(format!("自动派单 → @{}", rule.auto_assign_to.trim()));
+        }
+    }
+
+    Ok(Json(json!({
+        "matched": true,
+        "scene": if is_group { "group" } else { "dm" },
+        "checked_rules": rules.len(),
+        "skipped_any_in_group": skipped_any_in_group,
+        "rule": rule,
+        "matched_keyword": matched_kw,
+        "rendered_preview": rendered_preview,
+        "kb_titles": kb_titles,
+        "crm_actions": crm_actions,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
 pub struct StartAutoReplyTaskReq {
     #[serde(default)]
     pub name: String,

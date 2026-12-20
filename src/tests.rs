@@ -5527,6 +5527,12 @@ fn test_round23_scoped_rbac_next_run_and_metrics() {
         dedup_pending: 5,
         webhook_recent_ok: 18,
         webhook_recent_failed: 1,
+        due_follow_ups: 2,
+        pending_auto_deletes: 4,
+        auto_reply_rules_enabled: 5,
+        kb_entries_enabled: 9,
+        relay_presets_total: 3,
+        group_annotations_total: 14,
     };
     let prom = format_prometheus_metrics(&snap);
     assert!(prom.contains("tghub_uptime_seconds 3661"));
@@ -5534,6 +5540,9 @@ fn test_round23_scoped_rbac_next_run_and_metrics() {
     assert!(prom.contains("tghub_mtproto_pool_active_leases 2"));
     assert!(prom.contains("tghub_crm_leads_total{stage=\"converted\"} 11"));
     assert!(prom.contains("tghub_webhook_recent_deliveries{outcome=\"failed\"} 1"));
+    assert!(prom.contains("tghub_due_follow_ups 2"));
+    assert!(prom.contains("tghub_pending_auto_deletes 4"));
+    assert!(prom.contains("tghub_assets_total{kind=\"kb_entries\"} 9"));
 }
 
 #[test]
@@ -6705,6 +6714,65 @@ fn test_round31_auto_proxy_import_broadcast_standby_and_support_templates() {
     assert!(validate_template_access_for_role("support", "all").is_err());
     assert!(validate_template_access_for_role("operator", "broadcast").is_ok());
     assert!(validate_template_access_for_role("admin", "all").is_ok());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round32_kb_bulk_import_and_pending_auto_delete_metrics() {
+    use crate::api::system::kb_apikeys::parse_kb_bulk_import;
+    use crate::auth::role_allows_route;
+    use crate::scheduler::{PendingAutoDelete, enqueue_pending_auto_delete, pending_auto_delete_count};
+    use crate::storage::Storage;
+
+    // 1. Markdown 分段 FAQ 批量解析（含关键词提取与默认分类）
+    let md = "## 套餐价格与支付\n关键词：价格, 报价, USDT\n基础版 29U/月，专业版 79U/月。\n\n## 售后政策\nKeywords: refund, 售后\n7x24 在线技术支持，未开通可退。";
+    let md_entries = parse_kb_bulk_import(md, "产品与定价").unwrap();
+    assert_eq!(md_entries.len(), 2);
+    assert_eq!(md_entries[0].title, "套餐价格与支付");
+    assert_eq!(md_entries[0].category, "产品与定价");
+    assert_eq!(md_entries[0].keywords, vec!["价格", "报价", "USDT"]);
+    assert!(md_entries[0].content.contains("29U/月"));
+    assert_eq!(md_entries[1].title, "售后政策");
+    assert_eq!(md_entries[1].keywords, vec!["refund", "售后"]);
+
+    // 2. JSON 数组导出格式回灌解析
+    let json_raw = r#"[
+      {"title": "品牌简介", "category": "品牌", "keywords": ["介绍"], "content": "TG-Hub 控制台", "always_include": true, "priority": 1}
+    ]"#;
+    let json_entries = parse_kb_bulk_import(json_raw, "默认").unwrap();
+    assert_eq!(json_entries.len(), 1);
+    assert!(json_entries[0].always_include);
+    assert_eq!(json_entries[0].priority, 1);
+
+    // 3. RBAC 路由边界：support 可测试规则，不可批量导入知识库
+    assert!(role_allows_route("support", "POST", "/api/auto-reply/rules/test"));
+    assert!(!role_allows_route("support", "POST", "/api/kb/import"));
+    assert!(role_allows_route("operator", "POST", "/api/kb/import"));
+
+    // 4. pending_auto_delete_count 零副作用计数
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r32_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("tg_panel.sqlite3"),
+        tmp.join("detection_sent.sqlite3"),
+        tmp.join("tasks.jsonl"),
+    )
+    .unwrap();
+    assert_eq!(pending_auto_delete_count(&st), 0);
+    enqueue_pending_auto_delete(
+        &st,
+        PendingAutoDelete {
+            account_id: "a1".into(),
+            group_id: -1001,
+            access_hash: None,
+            group_title: "G1".into(),
+            msg_id: 11,
+            delay_secs: 300,
+            delete_at_ts: 9999999999,
+        },
+    );
+    assert_eq!(pending_auto_delete_count(&st), 1);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

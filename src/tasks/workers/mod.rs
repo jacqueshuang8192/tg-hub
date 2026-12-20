@@ -17,9 +17,9 @@ mod profile_tasks;
 mod relay_tasks;
 mod warmup_tasks;
 
-pub use auto_reply_tasks::AutoReplyTaskConfig;
+pub use auto_reply_tasks::{AutoReplyTaskConfig, match_group_auto_reply_rule};
 #[cfg(test)]
-pub(crate) use auto_reply_tasks::{apply_rule_crm_and_assign_actions, match_group_auto_reply_rule};
+pub(crate) use auto_reply_tasks::apply_rule_crm_and_assign_actions;
 #[cfg(test)]
 pub(crate) use broadcast_tasks::{is_broadcast_round_fully_skipped, is_target_assigned_in_round};
 pub use growth_ops_tasks::{

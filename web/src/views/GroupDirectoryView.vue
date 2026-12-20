@@ -5,6 +5,7 @@
  */
 import { computed, onMounted, ref } from 'vue'
 import {
+  BookmarkPlus,
   Crosshair,
   Download,
   FolderKanban,
@@ -25,7 +26,7 @@ import {
   type GroupDirectoryEntry,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
-import { askConfirm, store, toast } from '../stores/app'
+import { askConfirm, refreshPresets, store, toast } from '../stores/app'
 
 const emit = defineEmits<{ (e: 'navigate', tab: string): void }>()
 
@@ -60,6 +61,66 @@ const savingMeta = ref(false)
 
 // 覆盖账号展开弹窗
 const inspectEntry = ref<GroupDirectoryEntry | null>(null)
+
+// 一键存为可复用群发目标预设弹窗
+const showSavePresetModal = ref(false)
+const presetNameDraft = ref('')
+const savingPreset = ref(false)
+const presetPreviewTargets = ref<BroadcastTarget[]>([])
+const presetSkippedNoPost = ref(0)
+
+function buildAntiCollisionTargets(): { targets: BroadcastTarget[]; skippedNoPost: number } {
+  const src = selectedEntries.value.length > 0 ? selectedEntries.value : filtered.value
+  const targets: BroadcastTarget[] = []
+  let skippedNoPost = 0
+  for (const e of src) {
+    const best = pickBestAccount(e, true)
+    if (!best) {
+      skippedNoPost += 1
+      continue
+    }
+    targets.push({
+      account_id: best.account_id,
+      account_label: best.account_label,
+      group_id: e.group_id,
+      group_title: e.title,
+      group_type: e.group_type,
+      access_hash: best.access_hash,
+      peer_kind: e.peer_kind,
+    })
+  }
+  return { targets, skippedNoPost }
+}
+
+function openSavePresetModal() {
+  const { targets, skippedNoPost } = buildAntiCollisionTargets()
+  if (targets.length === 0) {
+    return toast('所选群组均无具备发言权限的健康账号，无法保存为群发预设', 'info')
+  }
+  presetPreviewTargets.value = targets
+  presetSkippedNoPost.value = skippedNoPost
+  presetNameDraft.value = tagFilter.value
+    ? `#${tagFilter.value} 防撞车群发组 (${targets.length} 群)`
+    : `群资产防撞车预设 (${targets.length} 群)`
+  showSavePresetModal.value = true
+}
+
+async function confirmSavePreset() {
+  const name = presetNameDraft.value.trim()
+  if (!name) return toast('请填写预设方案名称', 'error')
+  if (presetPreviewTargets.value.length === 0 || savingPreset.value) return
+  savingPreset.value = true
+  try {
+    await api.savePreset({ name, targets: presetPreviewTargets.value })
+    await refreshPresets()
+    showSavePresetModal.value = false
+    toast(`已保存群发目标预设「${name}」（${presetPreviewTargets.value.length} 个防撞车群目标）`, 'success')
+  } catch (e: any) {
+    toast(e.message || '保存群发预设失败', 'error')
+  } finally {
+    savingPreset.value = false
+  }
+}
 
 async function loadDirectory(silent = false) {
   loading.value = true
@@ -613,6 +674,15 @@ function exportDirectoryCsv() {
             <button
               class="btn btn-xs"
               :disabled="filtered.length === 0"
+              title="按「每群 1 健康可发号防撞车」保存为可复用群发目标预设，供批量群发或定时群发一键调用"
+              @click="openSavePresetModal"
+            >
+              <BookmarkPlus class="h-3 w-3" />
+              存为群发预设
+            </button>
+            <button
+              class="btn btn-xs"
+              :disabled="filtered.length === 0"
               @click="sendSelectedToScrape"
             >
               <Crosshair class="h-3 w-3" />
@@ -946,6 +1016,47 @@ function exportDirectoryCsv() {
               <span v-if="c.is_creator" class="badge badge-amber">群主</span>
             </div>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 存为防撞车群发预设弹窗 -->
+    <div
+      v-if="showSavePresetModal"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="showSavePresetModal = false"
+    >
+      <div class="modal-panel w-full max-w-md space-y-4 p-6">
+        <div>
+          <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">保存为可复用群发目标预设</h3>
+          <p class="mt-1 text-xs text-[var(--muted)]">
+            已按「每群分配 1 个最健康可发账号防撞车」生成 <strong class="tabular-nums text-[var(--ink)]">{{ presetPreviewTargets.length }}</strong> 个目标{{
+              presetSkippedNoPost > 0 ? `（自动跳过只读/禁言群 ${presetSkippedNoPost} 个）` : ''
+            }}，保存后可在「批量群发 → 目标预设」随时一键载入。
+          </p>
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">预设方案名称</label>
+          <input
+            v-model="presetNameDraft"
+            class="input"
+            placeholder="例如：北美币圈高活群组"
+            @keyup.enter="confirmSavePreset"
+          />
+        </div>
+        <div class="flex justify-end gap-2">
+          <button type="button" class="btn btn-sm" @click="showSavePresetModal = false">取消</button>
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            :disabled="savingPreset || !presetNameDraft.trim()"
+            @click="confirmSavePreset"
+          >
+            <BookmarkPlus class="h-3.5 w-3.5" />
+            {{ savingPreset ? '保存中…' : '确认保存预设' }}
+          </button>
         </div>
       </div>
     </div>

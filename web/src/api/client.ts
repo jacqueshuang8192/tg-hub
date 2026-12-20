@@ -216,6 +216,11 @@ export const api = {
     ),
   // AI Knowledge Base (FAQ)
   listKb: () => request<KnowledgeBaseEntry[]>('/api/kb'),
+  importKb: (payload: { raw_text: string; default_category?: string }) =>
+    request<{ imported: number; entries: KnowledgeBaseEntry[] }>('/api/kb/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   saveKb: (payload: {
     id?: string
     title: string
@@ -1334,6 +1339,27 @@ export const api = {
     }),
   deleteAutoReplyRule: (id: string) =>
     request<{ ok: boolean }>(`/api/auto-reply/rules/${id}`, { method: 'DELETE' }),
+  testAutoReplyRules: (payload: {
+    text: string
+    scene?: 'dm' | 'group'
+    sender_name?: string
+    group_title?: string
+    rule_ids?: string[]
+  }) =>
+    request<{
+      matched: boolean
+      scene: 'dm' | 'group'
+      checked_rules: number
+      skipped_any_in_group: boolean
+      rule: AutoReplyRule | null
+      matched_keyword: string
+      rendered_preview: string
+      kb_titles: string[]
+      crm_actions: string[]
+    }>('/api/auto-reply/rules/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   startAutoReplyTask: (payload: {
     name?: string
     account_ids: string[]

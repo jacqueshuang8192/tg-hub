@@ -697,6 +697,12 @@ pub struct SystemMetricsSnapshot {
     pub dedup_pending: usize,
     pub webhook_recent_ok: usize,
     pub webhook_recent_failed: usize,
+    pub due_follow_ups: usize,
+    pub pending_auto_deletes: usize,
+    pub auto_reply_rules_enabled: usize,
+    pub kb_entries_enabled: usize,
+    pub relay_presets_total: usize,
+    pub group_annotations_total: usize,
 }
 
 /// 将运行时监控快照格式化为标准 Prometheus / OpenMetrics 文本格式（0 第三方依赖）。
@@ -737,7 +743,19 @@ pub(crate) fn format_prometheus_metrics(m: &SystemMetricsSnapshot) -> String {
          # HELP tghub_webhook_recent_deliveries Recent outbound business webhook outcomes (last 50).\n\
          # TYPE tghub_webhook_recent_deliveries gauge\n\
          tghub_webhook_recent_deliveries{{outcome=\"ok\"}} {}\n\
-         tghub_webhook_recent_deliveries{{outcome=\"failed\"}} {}\n",
+         tghub_webhook_recent_deliveries{{outcome=\"failed\"}} {}\n\
+         # HELP tghub_due_follow_ups Overdue unresolved customer follow-up reminders.\n\
+         # TYPE tghub_due_follow_ups gauge\n\
+         tghub_due_follow_ups {}\n\
+         # HELP tghub_pending_auto_deletes Queued durable broadcast self-destruct deletions.\n\
+         # TYPE tghub_pending_auto_deletes gauge\n\
+         tghub_pending_auto_deletes {}\n\
+         # HELP tghub_assets_total Enabled auto-reply rules, KB FAQs, relay presets and group annotations.\n\
+         # TYPE tghub_assets_total gauge\n\
+         tghub_assets_total{{kind=\"auto_reply_rules\"}} {}\n\
+         tghub_assets_total{{kind=\"kb_entries\"}} {}\n\
+         tghub_assets_total{{kind=\"relay_presets\"}} {}\n\
+         tghub_assets_total{{kind=\"group_annotations\"}} {}\n",
         m.uptime_seconds,
         m.accounts_total,
         m.accounts_valid,
@@ -758,6 +776,12 @@ pub(crate) fn format_prometheus_metrics(m: &SystemMetricsSnapshot) -> String {
         m.dedup_pending,
         m.webhook_recent_ok,
         m.webhook_recent_failed,
+        m.due_follow_ups,
+        m.pending_auto_deletes,
+        m.auto_reply_rules_enabled,
+        m.kb_entries_enabled,
+        m.relay_presets_total,
+        m.group_annotations_total,
     )
 }
 
@@ -802,6 +826,27 @@ pub async fn system_metrics(
         let proxies_failed = proxies.iter().filter(|p| p.status == "failed").count();
         let funnel = storage.lead_funnel_stats().ok();
         let (dedup_sent, dedup_pending) = storage.dedup_stats().unwrap_or((0, 0));
+        let dialog_notes = storage.list_dialog_notes(None).unwrap_or_default();
+        let due_follow_ups = crate::scheduler::find_due_dialog_follow_ups(
+            &dialog_notes,
+            chrono::Local::now().naive_local(),
+            &std::collections::HashSet::new(),
+        )
+        .len();
+        let pending_auto_deletes = crate::scheduler::pending_auto_delete_count(&storage);
+        let auto_reply_rules_enabled = storage
+            .list_auto_reply_rules()
+            .map(|v| v.into_iter().filter(|r| r.enabled).count())
+            .unwrap_or(0);
+        let kb_entries_enabled = storage
+            .list_kb_entries()
+            .map(|v| v.into_iter().filter(|k| k.enabled).count())
+            .unwrap_or(0);
+        let relay_presets_total = storage.list_relay_presets().map(|v| v.len()).unwrap_or(0);
+        let group_annotations_total = storage
+            .list_group_annotations()
+            .map(|v| v.len())
+            .unwrap_or(0);
 
         Ok(SystemMetricsSnapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -830,6 +875,12 @@ pub async fn system_metrics(
             dedup_pending,
             webhook_recent_ok,
             webhook_recent_failed,
+            due_follow_ups,
+            pending_auto_deletes,
+            auto_reply_rules_enabled,
+            kb_entries_enabled,
+            relay_presets_total,
+            group_annotations_total,
         })
     })
     .await
