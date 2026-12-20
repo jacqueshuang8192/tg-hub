@@ -277,7 +277,7 @@ async function retryFailedCurrent() {
                 class="input !h-8 !w-64 text-sm"
                 maxlength="80"
                 @keyup.enter="saveRename"
-                @keyup.escape="editingName = false"
+                @keydown.escape.stop="editingName = false"
               />
               <button class="btn btn-primary btn-xs" :disabled="savingName" @click="saveRename">
                 <Check class="h-3 w-3" />
@@ -329,7 +329,7 @@ async function retryFailedCurrent() {
             <Square class="h-3 w-3 fill-current" />
             停止任务
           </button>
-          <button v-else-if="canMutateTask" class="btn btn-primary btn-sm" @click="resume">
+          <button v-else-if="canMutateTask && task.status !== '已完成'" class="btn btn-primary btn-sm" @click="resume">
             <Play class="h-3 w-3 fill-current" />
             继续 / 恢复
           </button>

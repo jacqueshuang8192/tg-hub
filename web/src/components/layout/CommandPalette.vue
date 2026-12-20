@@ -136,13 +136,6 @@ const items = computed<PaletteEntry[]>(() => {
         run: () => emit('select-tab', 'channel_relay'),
       },
       {
-        id: 'sub:kb',
-        group: '子模块直达',
-        title: 'AI 企业知识库 (FAQ) 与在线模拟器',
-        desc: '配置标准报价/售后口径，自动注入 7×24 自动回复与收件箱 AI 草稿',
-        run: () => emit('select-tab', 'auto_reply'),
-      },
-      {
         id: 'sub:invite',
         group: '子模块直达',
         title: '批量拉人进群（多号轮询池）',
@@ -158,6 +151,13 @@ const items = computed<PaletteEntry[]>(() => {
       },
     )
   }
+  list.push({
+    id: 'sub:kb',
+    group: '子模块直达',
+    title: 'AI 企业知识库 (FAQ) 与在线模拟器',
+    desc: '配置标准报价/售后口径，自动注入 7×24 自动回复与收件箱 AI 草稿',
+    run: () => emit('select-tab', 'auto_reply'),
+  })
   if (store.role === 'admin') {
     list.push({
       id: 'sub:apikeys',

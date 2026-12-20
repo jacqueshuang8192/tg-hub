@@ -595,7 +595,7 @@ function exportDirectoryCsv() {
   if (src.length === 0) return toast('当前没有可导出的群组资产', 'info')
   const safeCell = (val: unknown): string => {
     let s = val == null ? '' : String(val)
-    if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`
+    if (/^[=+\-@\t\r]/.test(s.replace(/^ +/, ''))) s = `'${s}`
     return `"${s.replace(/"/g, '""')}"`
   }
   const header = [
@@ -643,7 +643,7 @@ function exportDirectoryCsv() {
   document.body.appendChild(a)
   a.click()
   document.body.removeChild(a)
-  URL.revokeObjectURL(url)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
   toast(`已导出 ${src.length} 条群组资产 CSV`, 'success')
 }
 </script>

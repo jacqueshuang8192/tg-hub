@@ -123,7 +123,7 @@ async function saveEditNote(p: ProxyPoolItem) {
 
 function safeCsvCell(raw: string | number | null | undefined): string {
   const s = String(raw ?? '')
-  const neutralized = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s
+  const neutralized = /^[=+\-@\t\r]/.test(s.replace(/^ +/, '')) ? `'${s}` : s
   return `"${neutralized.replace(/"/g, '""')}"`
 }
 

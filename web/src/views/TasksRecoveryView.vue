@@ -2,9 +2,9 @@
 /**
  * 任务恢复与定时计划视图：管理断点续跑、克隆、仅重跑失败项、一键清理已结束任务以及定时调度（含立即试跑）。
  */
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { CalendarClock, Copy, Pencil, Play, Plus, RotateCcw, Search, Square, Trash2 } from 'lucide-vue-next'
-import { api, statusBadgeClass, taskKindName, type ScheduledJob, type TaskKind } from '../api/client'
+import { api, statusBadgeClass, taskKindName, type ScheduledJob, type TaskKind, type TaskRecord } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import { askConfirm, refreshSchedules, store, toast } from '../stores/app'
 
@@ -13,6 +13,12 @@ const statusFilter = ref<'all' | 'running' | 'recoverable' | 'finished'>('all')
 const search = ref('')
 const purgingFinished = ref(false)
 const runningSchedId = ref('')
+const nowTick = ref(Date.now())
+let tickTimer: ReturnType<typeof setInterval> | null = null
+
+function canMutateTask(t: TaskRecord): boolean {
+  return store.role !== 'support' || t.kind === 'auto_reply'
+}
 
 // Create scheduled health-check modal
 const showNewSched = ref(false)
@@ -91,6 +97,22 @@ async function saveEditedSchedule() {
   const job = editingSched.value
   if (!job || savingEditSched.value) return
   if (!editSchedName.value.trim()) return toast('请填写计划名称', 'error')
+  if (editSchedKind.value === 'once' && !editSchedRunAt.value.trim()) {
+    return toast('请选择单次执行时间', 'error')
+  }
+  if (editSchedKind.value === 'daily' && !editSchedDailyTime.value.trim()) {
+    return toast('请选择每日触发时间', 'error')
+  }
+  const hasExplicitAccountIds =
+    Array.isArray(job.payload?.account_ids) && job.payload.account_ids.length > 0
+  if (
+    isAccountScoped.value &&
+    supportsDynamicTags(job.job_type) &&
+    !hasExplicitAccountIds &&
+    editSchedTags.value.size === 0
+  ) {
+    return toast('受限子账号至少需要保留 1 个授权分组标签', 'error')
+  }
   const aStart = editSchedActiveStart.value.trim()
   const aEnd = editSchedActiveEnd.value.trim()
   if (supportsActiveWindow(job.job_type) && ((aStart && !aEnd) || (!aStart && aEnd))) {
@@ -198,7 +220,7 @@ function formatNextRunCountdown(nextRunAt?: string): string {
   const normalized = nextRunAt.replace(' ', 'T')
   const targetMs = Date.parse(normalized)
   if (Number.isNaN(targetMs)) return ''
-  const diffMins = Math.round((targetMs - Date.now()) / 60000)
+  const diffMins = Math.round((targetMs - nowTick.value) / 60000)
   if (diffMins <= 0) return '即将触发'
   if (diffMins < 60) return `${diffMins} 分钟后`
   const hours = Math.floor(diffMins / 60)
@@ -225,7 +247,7 @@ const filtered = computed(() => {
   return store.tasks.filter((t) => {
     if (kindFilter.value !== 'all' && t.kind !== kindFilter.value) return false
     if (statusFilter.value === 'running' && !['执行中', '正在停止'].includes(t.status)) return false
-    if (statusFilter.value === 'recoverable' && !['已中断，待继续', '已停止'].includes(t.status))
+    if (statusFilter.value === 'recoverable' && ['执行中', '正在停止', '已完成'].includes(t.status))
       return false
     if (statusFilter.value === 'finished' && !isFinishedStatus(t.status)) return false
     if (!q) return true
@@ -250,6 +272,15 @@ function jobTypeLabel(t: ScheduledJob['job_type']) {
 
 async function createHealthSchedule() {
   if (!newSchedName.value.trim()) return toast('请填写计划名称', 'error')
+  if (newSchedKind.value === 'once' && !newSchedRunAt.value.trim()) {
+    return toast('请选择单次执行时间', 'error')
+  }
+  if (newSchedKind.value === 'daily' && !newSchedDailyTime.value.trim()) {
+    return toast('请选择每日触发时间', 'error')
+  }
+  if (isAccountScoped.value && newSchedJobType.value !== 'proxy_check' && newSchedTags.value.size === 0) {
+    return toast('受限子账号请至少选择 1 个授权分组标签', 'error')
+  }
   savingSched.value = true
   try {
     const jitter =
@@ -432,6 +463,32 @@ async function stopAll() {
   })
   if (res) toast(`已向 ${res.stopping} 个运行中任务发送停止信号`, 'info')
 }
+
+function onModalKeydown(e: KeyboardEvent) {
+  if (e.key !== 'Escape' || store.confirmDialog || store.detailTaskId) return
+  if (editingSched.value) {
+    e.preventDefault()
+    editingSched.value = null
+  } else if (showNewSched.value) {
+    e.preventDefault()
+    showNewSched.value = false
+  }
+}
+
+onMounted(() => {
+  tickTimer = setInterval(() => {
+    nowTick.value = Date.now()
+  }, 30000)
+  window.addEventListener('keydown', onModalKeydown)
+})
+
+onBeforeUnmount(() => {
+  if (tickTimer) {
+    clearInterval(tickTimer)
+    tickTimer = null
+  }
+  window.removeEventListener('keydown', onModalKeydown)
+})
 </script>
 
 <template>
@@ -639,6 +696,7 @@ async function stopAll() {
               { value: 'profile_edit', label: '批量修改资料' },
               { value: 'login_check', label: '登录检测' },
               { value: 'restriction_check', label: '双向检测' },
+              { value: 'username_check', label: '用户名检测' },
               { value: 'spam_appeal', label: '受限申诉' },
               { value: 'clean_dialogs', label: '批量清会话' },
               { value: 'proxy_check', label: '代理池巡检' },
@@ -690,12 +748,19 @@ async function stopAll() {
               <td>
                 <div class="flex flex-wrap justify-end gap-1.5">
                   <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
-                  <button class="btn btn-xs" title="一键克隆参数重新执行" @click="cloneTask(t.id)">
+                  <button
+                    v-if="canMutateTask(t) && store.role !== 'support'"
+                    class="btn btn-xs"
+                    title="一键克隆参数重新执行"
+                    @click="cloneTask(t.id)"
+                  >
                     <Copy class="h-3 w-3" />
                     克隆
                   </button>
                   <button
                     v-if="
+                      canMutateTask(t) &&
+                      store.role !== 'support' &&
                       !['执行中', '正在停止'].includes(t.status) &&
                       t.failed > 0 &&
                       !['auto_reply', 'direct_watch', 'direct_keyword', 'channel_relay'].includes(t.kind)
@@ -708,15 +773,21 @@ async function stopAll() {
                     重跑失败
                   </button>
                   <button
-                    v-if="['执行中', '正在停止'].includes(t.status)"
+                    v-if="canMutateTask(t) && ['执行中', '正在停止'].includes(t.status)"
                     class="btn btn-danger btn-xs"
                     @click="stop(t.id)"
                   >
                     停止
                   </button>
-                  <button v-else class="btn btn-primary btn-xs" @click="resume(t.id)">继续</button>
                   <button
-                    v-if="!['执行中', '正在停止'].includes(t.status)"
+                    v-else-if="canMutateTask(t) && t.status !== '已完成'"
+                    class="btn btn-primary btn-xs"
+                    @click="resume(t.id)"
+                  >
+                    继续
+                  </button>
+                  <button
+                    v-if="canMutateTask(t) && !['执行中', '正在停止'].includes(t.status)"
                     class="btn btn-ghost btn-xs"
                     @click="del(t.id)"
                   >
@@ -913,7 +984,7 @@ async function stopAll() {
           class="space-y-1"
         >
           <label class="block text-xs font-medium text-[var(--ink-secondary)]">
-            动态分组标签（不选=保留原账号范围）
+            {{ isAccountScoped ? '动态分组标签（受限子账号至少保留 1 个）' : '动态分组标签（不选=保留原账号范围）' }}
           </label>
           <div class="flex flex-wrap gap-1.5">
             <button

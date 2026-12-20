@@ -292,6 +292,9 @@ const currentGroupTitle = computed(
 const runningCount = computed(
   () => store.tasks.filter((t) => ['执行中', '正在停止'].includes(t.status)).length,
 )
+const canStopAll = computed(
+  () => store.role === 'admin' || (store.role === 'operator' && store.allowedTags.length === 0),
+)
 const dueFollowUpsCount = computed(() => store.dashboard?.due_follow_ups || 0)
 
 function readTabFromHash(): string {
@@ -672,10 +675,16 @@ onBeforeUnmount(() => {
                 <h1 class="truncate text-[15.5px] font-bold tracking-[-0.025em] text-[var(--ink)]">
                   {{ currentNav.label }}
                 </h1>
-                <span v-if="runningCount > 0" class="badge badge-blue tabular-nums shrink-0">
+                <button
+                  v-if="runningCount > 0"
+                  type="button"
+                  class="badge badge-blue tabular-nums shrink-0 cursor-pointer transition hover:ring-1 hover:ring-[var(--accent-ring)]"
+                  title="点击直达运行中任务列表"
+                  @click="selectTab(validTabs.has('tasks') ? 'tasks' : 'auto_reply')"
+                >
                   <span class="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent)]"></span>
                   运行中 {{ runningCount }}
-                </span>
+                </button>
               </div>
               <p class="hidden truncate text-[11.5px] text-[var(--muted)] md:block">
                 {{ currentNav.subtitle }}
@@ -697,7 +706,7 @@ onBeforeUnmount(() => {
               </kbd>
             </button>
             <button
-              v-if="runningCount > 0 && store.role !== 'support'"
+              v-if="runningCount > 0 && canStopAll"
               type="button"
               class="btn btn-danger btn-sm"
               @click="stopAll"

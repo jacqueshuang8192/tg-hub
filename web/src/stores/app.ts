@@ -129,6 +129,7 @@ export function clearSessionState() {
   store.role = 'admin'
   store.allowedTags = []
   store.isDefaultPassword = false
+  store.defaultPasswordBannerDismissed = false
   store.accounts = []
   store.tasks = []
   store.logs = []
@@ -218,7 +219,7 @@ export async function refreshAll() {
   ] = await Promise.all([
     api.listAccounts().catch(() => [] as AccountRecord[]),
     api.listTasks().catch(() => [] as TaskRecord[]),
-    api.listLogs(400).catch(() => [] as LogEntry[]),
+    store.role === 'support' ? Promise.resolve([] as LogEntry[]) : api.listLogs(400).catch(() => [] as LogEntry[]),
     api.listTemplates().catch(() => [] as MessageTemplate[]),
     api.listPresets().catch(() => [] as TargetPreset[]),
     api.listSchedules().catch(() => [] as ScheduledJob[]),
@@ -322,6 +323,10 @@ export function connectSse() {
           if (!me.authenticated && store.authenticated) {
             clearSessionState()
             toast('登录会话已过期或已在他处改密，请重新登录', 'error')
+          } else if (me.authenticated) {
+            store.role = me.role || 'admin'
+            store.allowedTags = Array.isArray(me.allowed_tags) ? me.allowed_tags : []
+            store.isDefaultPassword = me.is_default_password
           }
         })
         .catch(() => {})

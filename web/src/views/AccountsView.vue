@@ -104,7 +104,7 @@ function exportFilteredCsv() {
   if (filtered.value.length === 0) return toast('当前筛选结果为空', 'info')
   const esc = (v: string) => {
     const raw = String(v ?? '')
-    const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw
+    const safe = /^[=+\-@\t\r]/.test(raw.replace(/^ +/, '')) ? `'${raw}` : raw
     return `"${safe.replace(/"/g, '""')}"`
   }
   const rows = [

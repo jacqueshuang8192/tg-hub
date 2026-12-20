@@ -532,7 +532,7 @@ function exportCsv() {
   if (filteredLeads.value.length === 0) return toast('没有可导出的线索', 'info')
   const esc = (v: string) => {
     const raw = String(v ?? '')
-    const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw
+    const safe = /^[=+\-@\t\r]/.test(raw.replace(/^ +/, '')) ? `'${raw}` : raw
     return `"${safe.replace(/"/g, '""')}"`
   }
   const rows = [
