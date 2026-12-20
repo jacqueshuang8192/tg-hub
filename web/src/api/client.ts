@@ -1267,6 +1267,22 @@ export const api = {
     request<TaskRecord>('/api/broadcast/tasks', { method: 'POST', body: JSON.stringify(payload) }),
 
   // Direct, Lead Scraping & Auto-Reply
+  testDirectKeywords: (payload: {
+    sample_text: string
+    keywords: string[]
+    exclude_keywords: string[]
+    match_mode: 'contains' | 'regex'
+  }) =>
+    request<{
+      valid: boolean
+      error: string | null
+      matched: boolean
+      matched_keyword: string
+      blocked_by_exclude: string
+    }>('/api/direct/keyword-test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   createDirectTask: (payload: {
     mode: 'batch' | 'watch' | 'keyword' | 'list'
     name: string

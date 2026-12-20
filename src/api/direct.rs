@@ -1170,10 +1170,75 @@ pub async fn delete_lead_pool(
     Ok(Json(json!({ "removed": removed, "total": total })))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct TestDirectKeywordsReq {
+    pub sample_text: String,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub exclude_keywords: Vec<String>,
+    #[serde(default = "default_match_mode")]
+    pub match_mode: String,
+}
+
+/// 关键词/正则监控规则在线命中试测器：使用与后台任务完全一致的 Rust `KeywordMatcher`（含正则 DFA 上限与排除词拦截诊断）。
+pub async fn test_direct_keywords(
+    Json(req): Json<TestDirectKeywordsReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let opts = WatchOptions {
+        history_limit: Some(0),
+        keywords: req.keywords,
+        exclude_keywords: req.exclude_keywords,
+        match_mode: req.match_mode,
+    };
+    let matcher = match KeywordMatcher::build(&opts) {
+        Ok(m) => m,
+        Err(e) => {
+            return Ok(Json(json!({
+                "valid": false,
+                "error": e.to_string(),
+                "matched": false,
+                "matched_keyword": "",
+                "blocked_by_exclude": "",
+            })));
+        }
+    };
+    let trimmed = req.sample_text.trim();
+    let lower = trimmed.to_lowercase();
+    if !trimmed.is_empty() {
+        if let Some(ex) = matcher
+            .exclude_plain
+            .iter()
+            .find(|ex| lower.contains(ex.as_str()))
+        {
+            return Ok(Json(json!({
+                "valid": true,
+                "error": null,
+                "matched": false,
+                "matched_keyword": "",
+                "blocked_by_exclude": ex,
+            })));
+        }
+    }
+    let hit = matcher.find_matched_keyword(trimmed);
+    Ok(Json(json!({
+        "valid": true,
+        "error": null,
+        "matched": hit.is_some(),
+        "matched_keyword": hit.unwrap_or_default(),
+        "blocked_by_exclude": "",
+    })))
+}
+
 pub async fn clear_lead_pool(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "账号标签隔离模式下的子账号不可清空全局 CRM 线索池，请仅勾选并移除单条线索",
+        ));
+    }
     let cleared = state.storage.clear_leads()?;
     state.tasks.append_audit_log(
         "-",
@@ -1818,6 +1883,11 @@ pub async fn dedup_clear(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "账号标签隔离模式下的子账号不可清空全局私信防重与黑名单账本",
+        ));
+    }
     let cleared = state.storage.dedup_clear()?;
     state.tasks.append_audit_log(
         "-",

@@ -263,6 +263,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/relay/tasks", post(growth::create_relay_task))
         // Direct messages, lead scraping, persistent lead pool, auto-reply & dedup ledger
         .route("/direct/tasks", post(direct::create_task))
+        .route("/direct/keyword-test", post(direct::test_direct_keywords))
         .route("/direct/scrape", post(direct::scrape_leads))
         .route(
             "/direct/leads",

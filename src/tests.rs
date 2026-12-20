@@ -8450,3 +8450,154 @@ async fn test_round39_crm_export_parity_batch_audit_and_archive_guard() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round40_keyword_test_and_global_clear_rbac() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::direct::{
+        TestDirectKeywordsReq, clear_lead_pool, dedup_clear, test_direct_keywords,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{LeadPoolEntry, SseEvent};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. 关键词/正则在线试测器：命中、排除词拦截、非法正则诊断
+    let Json(hit) = test_direct_keywords(Json(TestDirectKeywordsReq {
+        sample_text: "请问 USDT 怎么开户？".into(),
+        keywords: vec![r"\b(USDT|开户)\b".into()],
+        exclude_keywords: vec!["广告".into()],
+        match_mode: "regex".into(),
+    }))
+    .await
+    .unwrap();
+    assert_eq!(hit["valid"], true);
+    assert_eq!(hit["matched"], true);
+    assert_eq!(hit["matched_keyword"], "USDT");
+    assert_eq!(hit["blocked_by_exclude"], "");
+
+    let Json(blocked) = test_direct_keywords(Json(TestDirectKeywordsReq {
+        sample_text: "专业 USDT 广告推广".into(),
+        keywords: vec![r"\bUSDT\b".into()],
+        exclude_keywords: vec!["广告".into()],
+        match_mode: "regex".into(),
+    }))
+    .await
+    .unwrap();
+    assert_eq!(blocked["valid"], true);
+    assert_eq!(blocked["matched"], false);
+    assert_eq!(blocked["blocked_by_exclude"], "广告");
+
+    let Json(bad_re) = test_direct_keywords(Json(TestDirectKeywordsReq {
+        sample_text: "hello".into(),
+        keywords: vec!["[unclosed".into()],
+        exclude_keywords: vec![],
+        match_mode: "regex".into(),
+    }))
+    .await
+    .unwrap();
+    assert_eq!(bad_re["valid"], false);
+    assert!(bad_re["error"].as_str().unwrap_or("").contains("无效"));
+
+    // 2. 标签隔离运营员禁止清空全局 CRM 线索池与全局防重黑名单账本
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r40_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_jwt_secret_key".into(),
+        cookie_secure: false,
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let now = now_str();
+    st.upsert_leads(&[LeadPoolEntry {
+        user_id: 77701,
+        username: "lead_keep".into(),
+        name: "Keep".into(),
+        phone: String::new(),
+        source_group: "G1".into(),
+        source: "active".into(),
+        last_seen_label: String::new(),
+        is_premium: false,
+        tag: "美区".into(),
+        status: "new".into(),
+        note: String::new(),
+        follow_up_count: 0,
+        last_contacted_at: String::new(),
+        last_variant: String::new(),
+        created_at: now.clone(),
+        updated_at: now,
+    }])
+    .unwrap();
+    st.dedup_add_blacklist(&[77701]).unwrap();
+
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let scoped_op = AuthPrincipal {
+        username: "op_eu".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["欧洲".into()],
+    };
+    assert!(clear_lead_pool(State(state.clone()), Extension(scoped_op.clone())).await.is_err());
+    assert!(dedup_clear(State(state.clone()), Extension(scoped_op)).await.is_err());
+    assert_eq!(st.count_leads().unwrap(), 1);
+    assert!(st.dedup_is_blacklisted(77701).unwrap());
+
+    // 超级管理员放行
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    assert!(clear_lead_pool(State(state.clone()), Extension(admin.clone())).await.is_ok());
+    assert!(dedup_clear(State(state), Extension(admin)).await.is_ok());
+    assert_eq!(st.count_leads().unwrap(), 0);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -4,10 +4,8 @@
  */
 import { computed, ref, watch } from 'vue'
 import {
-  Ban,
   Copy,
   Database,
-  Download,
   Eye,
   FileUp,
   FolderOpen,
@@ -25,13 +23,13 @@ import {
   api,
   statusBadgeClass,
   type BroadcastTarget,
-  type DedupEntry,
   type TaskKind,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import MessageTemplateBar from '../components/MessageTemplateBar.vue'
 import TargetPickerModal from '../components/TargetPickerModal.vue'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
+import DedupLedgerModal from '../components/direct/DedupLedgerModal.vue'
 import {
   createDraftController,
   readSessionDraft,
@@ -385,11 +383,44 @@ watch(
 
 // Dedup Ledger Viewer Modal
 const showDedupModal = ref(false)
-const dedupSearch = ref('')
-const dedupEntries = ref<DedupEntry[]>([])
-const dedupLoading = ref(false)
-const blacklistInput = ref('')
-const blacklistBusy = ref(false)
+// 关键词/正则监控规则在线命中试测器状态（直连后端 Rust KeywordMatcher，100% 还原正则与排除词判定）
+const kwTestSample = ref('')
+const kwTesting = ref(false)
+const kwTestResult = ref<{
+  valid: boolean
+  error: string | null
+  matched: boolean
+  matched_keyword: string
+  blocked_by_exclude: string
+} | null>(null)
+
+async function runKeywordTest() {
+  if (kwTesting.value) return
+  const keywords =
+    props.mode === 'keyword'
+      ? keywordsText.value
+          .split('\n')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : []
+  const exclude_keywords = excludeKeywordsText.value
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  kwTesting.value = true
+  try {
+    kwTestResult.value = await api.testDirectKeywords({
+      sample_text: kwTestSample.value,
+      keywords,
+      exclude_keywords,
+      match_mode: props.mode === 'keyword' ? matchMode.value : 'contains',
+    })
+  } catch (e: any) {
+    toast(e.message || '规则试测失败', 'error')
+  } finally {
+    kwTesting.value = false
+  }
+}
 
 watch(
   () => props.mode,
@@ -606,62 +637,8 @@ async function submit() {
   }
 }
 
-async function openDedupLedger() {
+function openDedupLedger() {
   showDedupModal.value = true
-  await loadDedupList()
-}
-
-async function loadDedupList() {
-  dedupLoading.value = true
-  try {
-    const res = await api.dedupList(dedupSearch.value, 200)
-    dedupEntries.value = res.entries
-  } catch (e: any) {
-    toast(e.message || '读取去重账本失败', 'error')
-  } finally {
-    dedupLoading.value = false
-  }
-}
-
-async function addBlacklist() {
-  if (!blacklistInput.value.trim()) return toast('请输入要拉黑屏蔽的用户数字 ID 或 @用户名', 'error')
-  blacklistBusy.value = true
-  try {
-    const res = await api.dedupAddBlacklist(blacklistInput.value)
-    blacklistInput.value = ''
-    await Promise.all([loadDedupList(), refreshDashboard()])
-    const resolvedNote =
-      res.resolved_usernames && res.resolved_usernames > 0
-        ? `（含自动解析 @用户名 ${res.resolved_usernames} 个）`
-        : ''
-    const failedNote =
-      res.failed_usernames && res.failed_usernames.length > 0
-        ? `；未能解析：${res.failed_usernames.slice(0, 5).join(', ')}`
-        : ''
-    toast(
-      `已加入 ${res.added} 条黑名单用户${resolvedNote}${failedNote}`,
-      res.failed_usernames && res.failed_usernames.length > 0 ? 'info' : 'success',
-    )
-  } catch (e: any) {
-    toast(e.message, 'error')
-  } finally {
-    blacklistBusy.value = false
-  }
-}
-
-async function removeDedupItem(uid: number) {
-  try {
-    await api.dedupRemove(uid)
-    dedupEntries.value = dedupEntries.value.filter((e) => e.user_id !== uid)
-    await refreshDashboard()
-    toast(`已移除记录 ${uid}`, 'info')
-  } catch (e: any) {
-    toast(e.message, 'error')
-  }
-}
-
-function exportDedupCsv() {
-  window.open('/api/direct/dedup/export', '_blank', 'noopener,noreferrer')
 }
 
 async function clearDedup() {
@@ -675,7 +652,6 @@ async function clearDedup() {
   try {
     const res = await api.dedupClear()
     await refreshDashboard()
-    dedupEntries.value = []
     toast(`已清空 ${res.cleared} 条去重记录`, 'success')
   } catch (e: any) {
     toast(e.message, 'error')
@@ -953,6 +929,36 @@ async function del(id: string) {
             class="textarea text-xs"
             placeholder="例如：&#10;广告&#10;同行&#10;骗子"
           ></textarea>
+        </div>
+        <!-- 在线试测器（直连后端 Rust KeywordMatcher，零网络验证正则与排除词） -->
+        <div class="rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3 text-xs md:col-span-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="relative flex-1 min-w-[220px]">
+              <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+              <input
+                v-model="kwTestSample"
+                class="input !bg-[var(--surface)] !pl-8 !text-xs"
+                placeholder="输入一条模拟群消息（如：请问 USDT 怎么开户？），点击试测验证上方关键词/正则与排除词…"
+                @keyup.enter="runKeywordTest"
+              />
+            </div>
+            <button type="button" class="btn btn-xs" :disabled="kwTesting" @click="runKeywordTest">
+              {{ kwTesting ? '试测中…' : '试测规则命中' }}
+            </button>
+          </div>
+          <div v-if="kwTestResult" class="mt-2 flex flex-wrap items-center gap-2 text-[11.5px]">
+            <span v-if="!kwTestResult.valid" class="badge badge-red">表达式无效</span>
+            <span v-else-if="kwTestResult.blocked_by_exclude" class="badge badge-amber">
+              已被排除词拦截：{{ kwTestResult.blocked_by_exclude }}
+            </span>
+            <span v-else-if="kwTestResult.matched" class="badge badge-green">
+              命中触发{{ kwTestResult.matched_keyword ? ` · 匹配片段「${kwTestResult.matched_keyword}」` : '' }}
+            </span>
+            <span v-else class="badge badge-gray">未命中（不触发私信）</span>
+            <span v-if="kwTestResult.error" class="text-rose-600 dark:text-rose-300">
+              {{ kwTestResult.error }}
+            </span>
+          </div>
         </div>
       </div>
 
@@ -1323,100 +1329,7 @@ async function del(id: string) {
     </div>
 
     <!-- Dedup Ledger Viewer & Blacklist Modal -->
-    <div
-      v-if="showDedupModal"
-      class="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      @click.self="showDedupModal = false"
-    >
-      <div class="modal-panel flex max-h-[88dvh] w-full max-w-3xl flex-col overflow-hidden">
-        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-6 py-4">
-          <div>
-            <h3 class="text-[15.5px] font-semibold text-slate-900">私信去重账本与黑名单管理</h3>
-            <p class="tabular-nums mt-0.5 text-xs text-slate-500">
-              总记录 {{ store.dedup.total }} 条（已发送 {{ store.dedup.sent }} / 黑名单或待确认 {{ store.dedup.pending }}）
-            </p>
-          </div>
-          <div class="flex items-center gap-2">
-            <button class="btn btn-primary btn-xs" @click="exportDedupCsv">
-              <Download class="h-3 w-3" />
-              导出 CSV
-            </button>
-            <button class="btn btn-xs" @click="showDedupModal = false">关闭</button>
-          </div>
-        </div>
-
-        <div class="space-y-3 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-6 py-3">
-          <div class="flex flex-wrap items-center gap-2">
-            <div class="relative flex-1 min-w-[200px]">
-              <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-              <input
-                v-model="dedupSearch"
-                class="input !bg-[var(--surface)] !pl-8 !text-xs"
-                placeholder="按用户 ID 或状态（sent / blacklist）搜索…"
-                @keyup.enter="loadDedupList"
-              />
-            </div>
-            <button class="btn btn-xs" @click="loadDedupList">查询</button>
-          </div>
-
-          <div class="flex flex-wrap items-center gap-2">
-            <input
-              v-model="blacklistInput"
-              class="input flex-1 !bg-[var(--surface)] !text-xs mono"
-              placeholder="批量导入黑名单：支持数字 User ID 或 @用户名 / t.me/username（空格或逗号分隔）"
-            />
-            <button class="btn btn-xs" :disabled="blacklistBusy" @click="addBlacklist">
-              <Ban class="h-3 w-3" />
-              加入黑名单
-            </button>
-          </div>
-        </div>
-
-        <div class="table-wrap flex-1 overflow-y-auto px-2 py-2">
-          <div v-if="dedupLoading" class="py-10 text-center text-xs text-slate-500">加载去重记录中…</div>
-          <table v-else class="data-table">
-            <thead>
-              <tr>
-                <th>目标用户 ID</th>
-                <th>状态</th>
-                <th>发送账号 ID</th>
-                <th>更新时间</th>
-                <th class="w-20 text-right">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-if="dedupEntries.length === 0">
-                <td colspan="5" class="py-10 text-center text-xs text-slate-400">暂无匹配记录</td>
-              </tr>
-              <tr v-for="e in dedupEntries" :key="e.user_id">
-                <td class="mono text-xs font-semibold text-slate-800">{{ e.user_id }}</td>
-                <td>
-                  <span
-                    class="badge"
-                    :class="
-                      e.status === 'sent'
-                        ? 'badge-green'
-                        : e.status === 'blacklist'
-                          ? 'badge-red'
-                          : 'badge-amber'
-                    "
-                  >
-                    {{ e.status === 'sent' ? '已发送' : e.status === 'blacklist' ? '黑名单' : e.status }}
-                  </span>
-                </td>
-                <td class="mono text-xs text-slate-500">{{ e.sender_id || '—' }}</td>
-                <td class="tabular-nums text-xs text-slate-400">{{ e.updated }}</td>
-                <td class="text-right">
-                  <button class="btn btn-ghost btn-xs" @click="removeDedupItem(e.user_id)">移除</button>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </div>
+    <DedupLedgerModal :open="showDedupModal" @close="showDedupModal = false" />
 
     <!-- 收藏夹试投预览弹窗 -->
     <div v-if="showTestSend" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="showTestSend = false">
