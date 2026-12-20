@@ -9365,3 +9365,260 @@ async fn test_round44_task_lifecycle_audit_trails() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round45_growth_dedup_validation_and_backup_download_audit() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::growth::{
+        CreateRelayReq, StartCleanDialogsReq, StartSpamAppealReq, create_relay_task,
+        delete_relay_preset, relay_preset_allowed_for_principal, start_clean_dialogs_task,
+        start_spam_appeal_task,
+    };
+    use crate::api::system::logs_backup::{create_and_prune_local_backup, download_local_backup};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, BroadcastTarget, RelayPreset, SseEvent,
+    };
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r45_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let now = now_str();
+    st.upsert_account(&AccountRecord {
+        id: "acc_eu_45".into(),
+        phone: "+44123450045".into(),
+        session_path: String::new(),
+        json_path: String::new(),
+        fingerprint: "fp_eu45".into(),
+        name: "EU45".into(),
+        username: "eu45".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_note: String::new(),
+        restriction_checked_at: now.clone(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        is_master: false,
+        tags: vec!["欧洲".into()],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg.clone(),
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let scoped_eu = AuthPrincipal {
+        username: "op_eu".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["欧洲".into()],
+    };
+
+    // 1. 频道搬运校验非法 HH:MM 活跃时段
+    let tgt = BroadcastTarget {
+        account_id: "acc_eu_45".into(),
+        account_label: "EU45".into(),
+        group_id: -1004501,
+        group_title: "Source".into(),
+        group_type: "频道".into(),
+        access_hash: None,
+        peer_kind: "channel".into(),
+        topic_id: None,
+    };
+    let bad_win = create_relay_task(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(CreateRelayReq {
+            name: Some("bad_win".into()),
+            sources: vec![tgt.clone()],
+            targets: vec![tgt.clone()],
+            poll_interval_secs: 15,
+            send_interval: 3,
+            send_interval_max: None,
+            include_keywords: vec![],
+            exclude_keywords: vec![],
+            replacements: vec![],
+            strip_links: false,
+            append_footer: String::new(),
+            drop_author: true,
+            ai_rewrite: false,
+            ai_prompt: String::new(),
+            no_webpage: false,
+            silent: false,
+            active_start: Some("25:99".into()),
+            active_end: Some("23:00".into()),
+            standby_tag: String::new(),
+            backfill_count: 0,
+            skip_forwarded: false,
+            skip_media_only: false,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(bad_win.into_response().status(), StatusCode::BAD_REQUEST);
+
+    // 2. 搬运预设 standby_tag 标签隔离校验 + 删除搬运预设审计日志
+    let preset_us_standby = RelayPreset {
+        id: "rp_r45".into(),
+        name: "跨区搬运预设".into(),
+        sources: vec![tgt.clone()],
+        targets: vec![tgt],
+        poll_interval_secs: 15,
+        send_interval: 3,
+        send_interval_max: None,
+        include_keywords: vec![],
+        exclude_keywords: vec![],
+        replacements: vec![],
+        strip_links: false,
+        append_footer: String::new(),
+        drop_author: true,
+        ai_rewrite: false,
+        ai_prompt: String::new(),
+        no_webpage: false,
+        silent: false,
+        active_start: None,
+        active_end: None,
+        standby_tag: "北美备用".into(),
+        backfill_count: 0,
+        skip_forwarded: false,
+        skip_media_only: false,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    let allowed_eu: HashSet<String> = ["acc_eu_45".to_string()].into_iter().collect();
+    assert!(!relay_preset_allowed_for_principal(
+        &preset_us_standby,
+        &scoped_eu,
+        &allowed_eu
+    ));
+    st.upsert_relay_preset(&preset_us_standby).unwrap();
+    let del_err = delete_relay_preset(
+        State(state.clone()),
+        Extension(scoped_eu),
+        Path("rp_r45".into()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(del_err.into_response().status(), StatusCode::FORBIDDEN);
+    let del_ok = delete_relay_preset(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path("rp_r45".into()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(del_ok["ok"], true);
+
+    // 3. SpamBot 申诉与清会话对重复 account_ids 保序去重（total == 1）
+    let t_appeal = start_spam_appeal_task(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(StartSpamAppealReq {
+            account_ids: vec!["acc_eu_45".into(), " acc_eu_45 ".into()],
+            appeal_text: "Hello".into(),
+            interval: 5,
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(t_appeal.total, 1);
+    let _ = state.tasks.stop_task(&t_appeal.id);
+
+    let t_clean = start_clean_dialogs_task(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(StartCleanDialogsReq {
+            account_ids: vec!["acc_eu_45".into(), "acc_eu_45".into()],
+            scope: "deleted_users".into(),
+            revoke: false,
+            max_per_account: 50,
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(t_clean.total, 1);
+    let _ = state.tasks.stop_task(&t_clean.id);
+
+    // 4. 下载本地快照备份写入带操作人审计日志
+    let created = create_and_prune_local_backup(&st, &cfg, "r45-snap", 5).unwrap();
+    let _resp = download_local_backup(
+        State(state.clone()),
+        Extension(admin),
+        Path(created.filename.clone()),
+    )
+    .await
+    .unwrap();
+
+    let logs = st.read_logs(50).unwrap();
+    assert!(logs.iter().any(|l| l.op == "删除搬运预设" && l.operator == "admin" && l.note.contains("跨区搬运预设")));
+    assert!(logs.iter().any(|l| l.op == "下载本地快照备份" && l.operator == "admin" && l.note.contains(&created.filename)));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

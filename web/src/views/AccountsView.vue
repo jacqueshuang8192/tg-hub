@@ -37,7 +37,6 @@ import {
   type AccountDailyQuotaSummary,
   type AccountRecord,
   type BatchProxyResultRow,
-  type JoinedGroupInfo,
   type ProxyTestResult,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
@@ -46,6 +45,7 @@ import AccountSecurityModal from '../components/accounts/AccountSecurityModal.vu
 import AccountTagsModal from '../components/accounts/AccountTagsModal.vue'
 import BatchProxyModal from '../components/accounts/BatchProxyModal.vue'
 import BatchSecurityModal from '../components/accounts/BatchSecurityModal.vue'
+import JoinedGroupsModal from '../components/accounts/JoinedGroupsModal.vue'
 import PhoneLoginModal from '../components/accounts/PhoneLoginModal.vue'
 import ProxyPoolModal from '../components/accounts/ProxyPoolModal.vue'
 import { askConfirm, store, toast } from '../stores/app'
@@ -290,11 +290,6 @@ const restrictionAccount = ref<AccountRecord | null>(null)
 
 // Joined groups & Mute/Archive modal
 const joinedAccount = ref<AccountRecord | null>(null)
-const joinedMeta = ref<{ fetched_at: string; complete: boolean; note: string; groups: JoinedGroupInfo[] } | null>(null)
-const joinedLoading = ref(false)
-const joinedSearch = ref('')
-const showExclEditor = ref(false)
-const exclText = ref('')
 
 const filtered = computed(() => {
   const q = search.value.trim().toLowerCase()
@@ -657,71 +652,8 @@ async function saveConnection() {
   }
 }
 
-async function openJoinedGroups(a: AccountRecord) {
+function openJoinedGroups(a: AccountRecord) {
   joinedAccount.value = a
-  joinedMeta.value = null
-  joinedSearch.value = ''
-  showExclEditor.value = false
-  exclText.value = (store.settings?.archive_exclusions || []).join('\n')
-  const targetId = a.id
-  try {
-    const res = await api.getJoinedGroups(targetId)
-    // 竞态保护：若加载期间用户已切换或关闭弹窗，丢弃过时响应
-    if (joinedAccount.value?.id !== targetId) return
-    joinedMeta.value = res
-  } catch (e: any) {
-    if (joinedAccount.value?.id === targetId) toast(e.message, 'error')
-  }
-}
-
-async function refreshJoined() {
-  const targetId = joinedAccount.value?.id
-  if (!targetId) return
-  joinedLoading.value = true
-  try {
-    const res = await api.refreshJoinedGroups(targetId)
-    if (joinedAccount.value?.id !== targetId) return
-    joinedMeta.value = res
-    toast(`已刷新，共 ${res.groups.length} 个群组/频道`, 'success')
-  } catch (e: any) {
-    if (joinedAccount.value?.id === targetId) toast(e.message, 'error')
-  } finally {
-    if (joinedAccount.value?.id === targetId || !joinedAccount.value) {
-      joinedLoading.value = false
-    }
-  }
-}
-
-const filteredJoined = computed(() => {
-  const list = joinedMeta.value?.groups || []
-  const q = joinedSearch.value.trim().toLowerCase()
-  if (!q) return list
-  return list.filter(
-    (g) =>
-      g.title.toLowerCase().includes(q) ||
-      String(g.id).includes(q) ||
-      g.link.toLowerCase().includes(q),
-  )
-})
-
-async function runMuteArchive(saveExcl: boolean) {
-  if (!joinedAccount.value) return
-  const exclusions = exclText.value
-    .split('\n')
-    .map((s) => s.trim())
-    .filter(Boolean)
-  try {
-    const task = await api.startMuteArchive(joinedAccount.value.id, exclusions, saveExcl)
-    if (saveExcl && store.settings) {
-      store.settings.archive_exclusions = exclusions
-    }
-    toast('已创建静音并归档任务', 'success')
-    showExclEditor.value = false
-    joinedAccount.value = null
-    store.detailTaskId = task.id
-  } catch (e: any) {
-    toast(e.message, 'error')
-  }
 }
 </script>
 
@@ -1372,83 +1304,7 @@ async function runMuteArchive(saveExcl: boolean) {
     </div>
 
     <!-- Joined Groups & Mute/Archive Modal -->
-    <div v-if="joinedAccount" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="joinedAccount = null">
-      <div class="modal-panel flex max-h-[88dvh] w-full max-w-5xl flex-col overflow-hidden">
-        <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line-subtle)] px-6 py-4">
-          <div>
-            <h3 class="text-[15px] font-semibold text-slate-900">
-              已加入群组 / 频道 · {{ accountLabel(joinedAccount) }}
-            </h3>
-            <p class="mt-0.5 text-xs text-slate-500">
-              {{ joinedMeta?.note || '尚未读取' }}
-              <span v-if="joinedMeta?.fetched_at" class="tabular-nums"> · 更新于 {{ joinedMeta.fetched_at }}</span>
-            </p>
-          </div>
-          <div class="flex gap-2">
-            <button class="btn btn-primary btn-sm" :disabled="joinedLoading" @click="refreshJoined">
-              {{ joinedLoading ? '读取中…' : '刷新群组 / 频道' }}
-            </button>
-            <button class="btn btn-sm" @click="showExclEditor = !showExclEditor">全部静音并归档</button>
-            <button class="btn btn-ghost btn-sm" @click="joinedAccount = null">关闭</button>
-          </div>
-        </div>
-
-        <div v-if="showExclEditor" class="border-b border-[var(--line-subtle)] bg-[var(--accent-soft)] px-6 py-3.5">
-          <div class="text-xs font-semibold text-slate-800">
-            全部静音并归档 · 不归档排除链接（仍会静音，不移动归档位置；每行一个，不支持文件夹链接）
-          </div>
-          <textarea
-            v-model="exclText"
-            rows="3"
-            class="textarea mono mt-2 text-xs"
-            placeholder="@群组用户名 或 https://t.me/用户名 或私有邀请链接"
-          ></textarea>
-          <div class="mt-2.5 flex justify-end gap-2">
-            <button class="btn btn-xs" @click="showExclEditor = false">收起</button>
-            <button class="btn btn-primary btn-xs" @click="runMuteArchive(true)">保存排除设置并执行</button>
-          </div>
-        </div>
-
-        <div class="flex items-center justify-between border-b border-[var(--line-subtle)] px-6 py-2.5">
-          <div class="relative">
-            <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-            <input v-model="joinedSearch" class="input !w-72 !pl-8" placeholder="搜索群名 / 群 ID / 公开链接…" />
-          </div>
-          <span class="tabular-nums text-xs text-slate-500">共 {{ filteredJoined.length }} 个群组 / 频道</span>
-        </div>
-
-        <div class="table-wrap flex-1 overflow-y-auto px-2 pb-2">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>名称</th>
-                <th>类型</th>
-                <th>身份</th>
-                <th>人数</th>
-                <th>归档</th>
-                <th>链接 / ID</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-if="filteredJoined.length === 0">
-                <td colspan="6" class="py-10 text-center text-xs text-slate-400">暂无数据，请点击“刷新群组 / 频道”</td>
-              </tr>
-              <tr v-for="g in filteredJoined" :key="g.id">
-                <td class="font-medium text-slate-900">{{ g.title }}</td>
-                <td><span class="badge" :class="g.is_broadcast ? 'badge-blue' : 'badge-gray'">{{ g.group_type }}</span></td>
-                <td>{{ g.role }}</td>
-                <td class="tabular-nums">{{ g.participants_count ?? '—' }}</td>
-                <td>{{ g.archived ? '是' : '否' }}</td>
-                <td class="text-xs text-slate-500">
-                  <div>{{ g.link || '私有（无公开链接）' }}</div>
-                  <div class="mono text-[11px] text-slate-400">{{ g.id }}</div>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </div>
+    <JoinedGroupsModal :account="joinedAccount" @close="joinedAccount = null" />
 
     <!-- Batch Proxy Speed Test Modal -->
     <div v-if="showBatchTest" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="showBatchTest = false">

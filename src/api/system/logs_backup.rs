@@ -351,7 +351,7 @@ pub async fn restore_backup_zip(
         if let Ok(accounts) = state.storage.list_accounts() {
             for acc in accounts {
                 if acc.connection.mode == ConnectionMode::Global {
-                    state.history_pool.evict(&acc.id).await;
+                    state.history_pool.force_evict(&acc.id).await;
                 }
             }
         }
@@ -560,9 +560,10 @@ pub async fn run_local_backup(
     Ok(Json(created))
 }
 
-/// 下载服务端 `DATA_DIR/backups/` 中的指定快照 ZIP。
+/// 下载服务端 `DATA_DIR/backups/` 中的指定快照 ZIP，并写入操作人审计日志。
 pub async fn download_local_backup(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(name): Path<String>,
 ) -> AppResult<impl IntoResponse> {
     let safe_name = validate_backup_filename(&name)?;
@@ -571,6 +572,13 @@ pub async fn download_local_backup(
         return Err(AppError::not_found("指定的本地备份快照不存在"));
     }
     let bytes = tokio::fs::read(&full).await?;
+    state.tasks.append_audit_log(
+        "-",
+        "下载本地快照备份",
+        "成功",
+        &format!("{safe_name}（{} 字节）", bytes.len()),
+        &principal.username,
+    );
     Ok((
         [
             (header::CONTENT_TYPE, "application/zip".to_string()),
@@ -630,7 +638,7 @@ pub async fn restore_local_backup(
         if let Ok(accounts) = state.storage.list_accounts() {
             for acc in accounts {
                 if acc.connection.mode == ConnectionMode::Global {
-                    state.history_pool.evict(&acc.id).await;
+                    state.history_pool.force_evict(&acc.id).await;
                 }
             }
         }

@@ -70,13 +70,63 @@ pub struct SaveRelayPresetReq {
     pub skip_media_only: bool,
 }
 
-fn relay_preset_allowed_for_principal(
+fn dedup_growth_account_ids(ids: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn validate_optional_hhmm_window(
+    start: &Option<String>,
+    end: &Option<String>,
+) -> AppResult<(Option<String>, Option<String>)> {
+    let st = start
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let ed = end
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if st.is_some() != ed.is_some() {
+        return Err(AppError::bad_request("活跃时段需同时填写开始和结束时间"));
+    }
+    if let (Some(a), Some(b)) = (&st, &ed) {
+        if chrono::NaiveTime::parse_from_str(a, "%H:%M").is_err()
+            || chrono::NaiveTime::parse_from_str(b, "%H:%M").is_err()
+        {
+            return Err(AppError::bad_request(
+                "活跃时段格式无效，需为 HH:MM（如 09:00 ~ 22:30）",
+            ));
+        }
+    }
+    Ok((st, ed))
+}
+
+pub(crate) fn relay_preset_allowed_for_principal(
     preset: &RelayPreset,
     principal: &AuthPrincipal,
     allowed_ids: &HashSet<String>,
 ) -> bool {
     if !principal.is_account_scoped() {
         return true;
+    }
+    let standby = preset.standby_tag.trim();
+    if !standby.is_empty()
+        && !principal
+            .allowed_tags
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(standby))
+    {
+        return false;
     }
     let refs: Vec<&str> = preset
         .sources
@@ -172,6 +222,8 @@ pub async fn save_relay_preset(
             "当前账号无权在搬运预设中绑定未授权热备标签池「#{standby_tag}」"
         )));
     }
+    let (active_start, active_end) =
+        validate_optional_hhmm_window(&req.active_start, &req.active_end)?;
     let created_at = existing
         .map(|p| p.created_at)
         .unwrap_or_else(|| now.clone());
@@ -212,14 +264,8 @@ pub async fn save_relay_preset(
         ai_prompt: req.ai_prompt.chars().take(1200).collect(),
         no_webpage: req.no_webpage,
         silent: req.silent,
-        active_start: req
-            .active_start
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
-        active_end: req
-            .active_end
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
+        active_start,
+        active_end,
         standby_tag,
         backfill_count: req.backfill_count.min(30),
         skip_forwarded: req.skip_forwarded,
@@ -244,6 +290,11 @@ pub async fn delete_relay_preset(
     Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
+    let existing = state
+        .storage
+        .list_relay_presets()?
+        .into_iter()
+        .find(|p| p.id == id);
     if principal.is_account_scoped() {
         let allowed_ids: HashSet<String> = state
             .storage
@@ -252,13 +303,8 @@ pub async fn delete_relay_preset(
             .filter(|a| principal.allows_account(a))
             .map(|a| a.id)
             .collect();
-        if let Some(prev) = state
-            .storage
-            .list_relay_presets()?
-            .into_iter()
-            .find(|p| p.id == id)
-        {
-            if !relay_preset_allowed_for_principal(&prev, &principal, &allowed_ids) {
+        if let Some(ref prev) = existing {
+            if !relay_preset_allowed_for_principal(prev, &principal, &allowed_ids) {
                 return Err(AppError::forbidden("无权删除其他分组的频道搬运预设方案"));
             }
         }
@@ -267,6 +313,14 @@ pub async fn delete_relay_preset(
     if !ok {
         return Err(AppError::not_found("搬运预设方案不存在"));
     }
+    let name = existing.map(|p| p.name).unwrap_or(id);
+    state.tasks.append_audit_log(
+        "-",
+        "删除搬运预设",
+        "成功",
+        &format!("已删除搬运预设「{name}」"),
+        &principal.username,
+    );
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -354,11 +408,8 @@ pub async fn create_relay_task(
     let poll_interval_secs = req.poll_interval_secs.clamp(5, 3600);
     let send_interval = req.send_interval.min(3600);
     let send_interval_max = req.send_interval_max.map(|m| m.clamp(send_interval, 3600));
-    let active_start = req.active_start.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let active_end = req.active_end.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    if active_start.is_some() != active_end.is_some() {
-        return Err(AppError::bad_request("活跃时段需同时填写开始和结束时间"));
-    }
+    let (active_start, active_end) =
+        validate_optional_hhmm_window(&req.active_start, &req.active_end)?;
 
     let standby_tag: String = req.standby_tag.trim().chars().take(40).collect();
     if !standby_tag.is_empty()
@@ -577,14 +628,15 @@ pub async fn start_invite_task(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<StartInviteReq>,
 ) -> AppResult<Json<TaskRecord>> {
-    if req.account_ids.is_empty() {
+    let account_ids = dedup_growth_account_ids(&req.account_ids);
+    if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个用于拉人的健康操作账号"));
     }
     let group_link = req.group_link.trim().to_string();
     if group_link.is_empty() {
         return Err(AppError::bad_request("请填写目标群组的 @用户名、链接或数字群 ID"));
     }
-    principal.ensure_account_ids_access(&state.storage, &req.account_ids)?;
+    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
 
     let mut seen = HashSet::new();
     let targets: Vec<String> = req
@@ -601,9 +653,9 @@ pub async fn start_invite_task(
     let interval = req.interval.clamp(2, 3600);
     let interval_max = req.interval_max.map(|m| m.clamp(interval, 3600));
     let total = targets.len();
-    let acc_cnt = req.account_ids.len();
+    let acc_cnt = account_ids.len();
     let cfg = InviteGroupTaskConfig {
-        account_ids: req.account_ids,
+        account_ids,
         group_link: group_link.clone(),
         targets,
         interval,
@@ -672,12 +724,13 @@ pub async fn start_engage_task(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<StartEngageReq>,
 ) -> AppResult<Json<TaskRecord>> {
-    if req.account_ids.is_empty() {
+    let account_ids = dedup_growth_account_ids(&req.account_ids);
+    if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个参与互动的账号"));
     }
     let post_link = req.post_link.trim().to_string();
     parse_message_link(&post_link)?;
-    principal.ensure_account_ids_access(&state.storage, &req.account_ids)?;
+    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
 
     if !req.increment_view
         && !req.send_reaction
@@ -710,9 +763,9 @@ pub async fn start_engage_task(
 
     let interval = req.interval.min(3600);
     let interval_max = req.interval_max.map(|m| m.clamp(interval, 3600));
-    let total = req.account_ids.len();
+    let total = account_ids.len();
     let cfg = PostEngageTaskConfig {
-        account_ids: req.account_ids,
+        account_ids,
         post_link: post_link.clone(),
         increment_view: req.increment_view,
         send_reaction: req.send_reaction,
@@ -763,13 +816,14 @@ pub async fn start_spam_appeal_task(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<StartSpamAppealReq>,
 ) -> AppResult<Json<TaskRecord>> {
-    if req.account_ids.is_empty() {
+    let account_ids = dedup_growth_account_ids(&req.account_ids);
+    if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个受限账号执行 @SpamBot 自动申诉"));
     }
-    principal.ensure_account_ids_access(&state.storage, &req.account_ids)?;
-    let total = req.account_ids.len();
+    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
+    let total = account_ids.len();
     let cfg = SpamAppealTaskConfig {
-        account_ids: req.account_ids,
+        account_ids,
         appeal_text: req.appeal_text.trim().chars().take(600).collect(),
         interval: req.interval.min(300),
     };
@@ -815,18 +869,19 @@ pub async fn start_clean_dialogs_task(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<StartCleanDialogsReq>,
 ) -> AppResult<Json<TaskRecord>> {
-    if req.account_ids.is_empty() {
+    let account_ids = dedup_growth_account_ids(&req.account_ids);
+    if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个要清理历史会话的账号"));
     }
-    principal.ensure_account_ids_access(&state.storage, &req.account_ids)?;
+    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     let scope = match req.scope.trim() {
         "bots_only" => "bots_only",
         "private_all" => "private_all",
         _ => "deleted_users",
     };
-    let total = req.account_ids.len();
+    let total = account_ids.len();
     let cfg = CleanDialogsTaskConfig {
-        account_ids: req.account_ids,
+        account_ids,
         scope: scope.to_string(),
         revoke: req.revoke,
         max_per_account: req.max_per_account.clamp(1, 1000),

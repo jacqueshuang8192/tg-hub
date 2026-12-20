@@ -1,0 +1,240 @@
+<script setup lang="ts">
+/**
+ * 单账号已加入群组 / 频道查看与一键静音归档弹窗。
+ *
+ * - 支持实时刷新缓存、按群名/ID/链接搜索、一键复制公开链接；
+ * - 静音归档严格对齐 RBAC：所有操作角色均可执行「仅本次执行」，仅超级管理员可执行「保存为全局默认并执行」。
+ */
+import { computed, ref, watch } from 'vue'
+import { Copy, Search } from 'lucide-vue-next'
+import { accountLabel, api, type AccountRecord, type JoinedGroupInfo } from '../../api/client'
+import { store, toast } from '../../stores/app'
+
+const props = defineProps<{
+  account: AccountRecord | null
+}>()
+
+const emit = defineEmits<{ (e: 'close'): void }>()
+
+const joinedMeta = ref<{
+  fetched_at: string
+  complete: boolean
+  note: string
+  groups: JoinedGroupInfo[]
+} | null>(null)
+const joinedLoading = ref(false)
+const joinedSearch = ref('')
+const showExclEditor = ref(false)
+const exclText = ref('')
+const runningArchive = ref(false)
+
+const isAdmin = computed(() => store.role === 'admin')
+
+watch(
+  () => props.account,
+  async (acc) => {
+    joinedMeta.value = null
+    joinedSearch.value = ''
+    showExclEditor.value = false
+    exclText.value = (store.settings?.archive_exclusions || []).join('\n')
+    if (!acc) return
+    const targetId = acc.id
+    try {
+      const res = await api.getJoinedGroups(targetId)
+      if (props.account?.id !== targetId) return
+      joinedMeta.value = res
+    } catch (e: any) {
+      if (props.account?.id === targetId) toast(e.message, 'error')
+    }
+  },
+  { immediate: true },
+)
+
+async function refreshJoined() {
+  const targetId = props.account?.id
+  if (!targetId) return
+  joinedLoading.value = true
+  try {
+    const res = await api.refreshJoinedGroups(targetId)
+    if (props.account?.id !== targetId) return
+    joinedMeta.value = res
+    toast(`已刷新，共 ${res.groups.length} 个群组/频道`, 'success')
+  } catch (e: any) {
+    if (props.account?.id === targetId) toast(e.message, 'error')
+  } finally {
+    if (props.account?.id === targetId || !props.account) {
+      joinedLoading.value = false
+    }
+  }
+}
+
+const filteredJoined = computed(() => {
+  const list = joinedMeta.value?.groups || []
+  const q = joinedSearch.value.trim().toLowerCase()
+  if (!q) return list
+  return list.filter(
+    (g) =>
+      g.title.toLowerCase().includes(q) ||
+      String(g.id).includes(q) ||
+      g.link.toLowerCase().includes(q),
+  )
+})
+
+const publicLinks = computed(() =>
+  Array.from(
+    new Set(
+      filteredJoined.value
+        .map((g) => g.link.trim())
+        .filter((l) => l.length > 0),
+    ),
+  ),
+)
+
+async function copyPublicLinks() {
+  if (publicLinks.value.length === 0) return toast('当前筛选范围内没有公开群链接可复制', 'info')
+  try {
+    await navigator.clipboard.writeText(publicLinks.value.join('\n'))
+    toast(`已复制 ${publicLinks.value.length} 条公开群/频道链接`, 'success')
+  } catch {
+    toast('复制失败，请检查浏览器剪贴板权限', 'error')
+  }
+}
+
+async function runMuteArchive(saveExcl: boolean) {
+  if (!props.account || runningArchive.value) return
+  const exclusions = exclText.value
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  runningArchive.value = true
+  try {
+    const task = await api.startMuteArchive(props.account.id, exclusions, saveExcl)
+    if (saveExcl && store.settings) {
+      store.settings.archive_exclusions = exclusions
+    }
+    toast('已创建静音并归档任务', 'success')
+    showExclEditor.value = false
+    emit('close')
+    store.detailTaskId = task.id
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    runningArchive.value = false
+  }
+}
+</script>
+
+<template>
+  <div
+    v-if="account"
+    class="modal-backdrop"
+    role="dialog"
+    aria-modal="true"
+    @click.self="emit('close')"
+  >
+    <div class="modal-panel flex max-h-[88dvh] w-full max-w-5xl flex-col overflow-hidden">
+      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line-subtle)] px-6 py-4">
+        <div>
+          <h3 class="text-[15px] font-semibold text-[var(--ink)]">
+            已加入群组 / 频道 · {{ accountLabel(account) }}
+          </h3>
+          <p class="mt-0.5 text-xs text-[var(--muted)]">
+            {{ joinedMeta?.note || '尚未读取' }}
+            <span v-if="joinedMeta?.fetched_at" class="tabular-nums"> · 更新于 {{ joinedMeta.fetched_at }}</span>
+          </p>
+        </div>
+        <div class="flex flex-wrap gap-2">
+          <button class="btn btn-primary btn-sm" :disabled="joinedLoading" @click="refreshJoined">
+            {{ joinedLoading ? '读取中…' : '刷新群组 / 频道' }}
+          </button>
+          <button class="btn btn-sm" @click="showExclEditor = !showExclEditor">全部静音并归档</button>
+          <button class="btn btn-ghost btn-sm" @click="emit('close')">关闭</button>
+        </div>
+      </div>
+
+      <div v-if="showExclEditor" class="border-b border-[var(--line-subtle)] bg-[var(--accent-soft)] px-6 py-3.5">
+        <div class="text-xs font-semibold text-[var(--ink)]">
+          全部静音并归档 · 不归档排除链接（仍会静音，不移动归档位置；每行一个，不支持文件夹链接）
+        </div>
+        <textarea
+          v-model="exclText"
+          rows="3"
+          class="textarea mono mt-2 text-xs"
+          placeholder="@群组用户名 或 https://t.me/用户名 或私有邀请链接"
+        ></textarea>
+        <div class="mt-2.5 flex flex-wrap justify-end gap-2">
+          <button class="btn btn-xs" @click="showExclEditor = false">收起</button>
+          <button
+            class="btn btn-xs"
+            :class="{ 'btn-primary': !isAdmin }"
+            :disabled="runningArchive"
+            title="使用上方排除列表立即对当前账号执行静音归档，不修改全局默认设置"
+            @click="runMuteArchive(false)"
+          >
+            {{ runningArchive ? '启动中…' : '仅本次执行' }}
+          </button>
+          <button
+            v-if="isAdmin"
+            class="btn btn-primary btn-xs"
+            :disabled="runningArchive"
+            title="保存为全局默认排除列表并立即执行（仅超级管理员）"
+            @click="runMuteArchive(true)"
+          >
+            {{ runningArchive ? '启动中…' : '保存为全局默认并执行' }}
+          </button>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-6 py-2.5">
+        <div class="relative">
+          <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+          <input v-model="joinedSearch" class="input !w-72 !pl-8" placeholder="搜索群名 / 群 ID / 公开链接…" />
+        </div>
+        <div class="flex items-center gap-2.5">
+          <button
+            v-if="publicLinks.length > 0"
+            type="button"
+            class="btn btn-xs"
+            title="复制当前筛选范围内的全部公开群/频道链接"
+            @click="copyPublicLinks"
+          >
+            <Copy class="h-3 w-3" />
+            复制公开链接 ({{ publicLinks.length }})
+          </button>
+          <span class="tabular-nums text-xs text-[var(--muted)]">共 {{ filteredJoined.length }} 个群组 / 频道</span>
+        </div>
+      </div>
+
+      <div class="table-wrap flex-1 overflow-y-auto px-2 pb-2">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>名称</th>
+              <th>类型</th>
+              <th>身份</th>
+              <th>人数</th>
+              <th>归档</th>
+              <th>链接 / ID</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="filteredJoined.length === 0">
+              <td colspan="6" class="py-10 text-center text-xs text-[var(--muted)]">暂无数据，请点击“刷新群组 / 频道”</td>
+            </tr>
+            <tr v-for="g in filteredJoined" :key="g.id">
+              <td class="font-medium text-[var(--ink)]">{{ g.title }}</td>
+              <td><span class="badge" :class="g.is_broadcast ? 'badge-blue' : 'badge-gray'">{{ g.group_type }}</span></td>
+              <td>{{ g.role }}</td>
+              <td class="tabular-nums">{{ g.participants_count ?? '—' }}</td>
+              <td>{{ g.archived ? '是' : '否' }}</td>
+              <td class="text-xs text-[var(--muted)]">
+                <div>{{ g.link || '私有（无公开链接）' }}</div>
+                <div class="mono text-[11px] opacity-75">{{ g.id }}</div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</template>
