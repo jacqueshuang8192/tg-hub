@@ -8353,6 +8353,14 @@ async fn test_round39_crm_export_parity_batch_audit_and_archive_guard() {
 
     let csv_resp = export_lead_pool_csv(
         State(state.clone()),
+        Extension(AuthPrincipal {
+            username: "admin".into(),
+            role: "admin".into(),
+            is_primary_admin: true,
+            token_version: 1,
+            api_key_id: None,
+            allowed_tags: vec![],
+        }),
         Query(LeadPoolQuery {
             tag: Some("美区".into()),
             status: None,
@@ -10372,6 +10380,215 @@ async fn test_round50_account_delete_cascade_and_inbox_note_rbac() {
         st.get_auto_reply_cooldown(&acc.id, 888001, "rule-1").unwrap(),
         None
     );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round51_groups_sync_rbac_and_dedup_group_audit() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, Query, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::direct::{DedupBlacklistReq, dedup_add_blacklist, dedup_remove};
+    use crate::api::groups::{BatchGroupTagsReq, SyncQuery, batch_update_group_tags, sync_from_master};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, JoinedGroupInfo, SseEvent};
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r51_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, mut sse_rx) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    // 1. sync_from_master 对孤儿主号返回 404，对越权主号返回 403
+    st.save_joined_groups(
+        "orphan-master",
+        true,
+        "ok",
+        &[JoinedGroupInfo {
+            id: -10051001,
+            title: "Orphan Master Group".into(),
+            group_type: "超级群".into(),
+            username: "orphan_grp".into(),
+            link: "https://t.me/orphan_grp".into(),
+            can_post: true,
+            is_broadcast: false,
+            is_creator: false,
+            participants_count: Some(10),
+            access_hash: Some(1),
+            peer_kind: "channel".into(),
+            role: "成员".into(),
+            archived: false,
+        }],
+    )
+    .unwrap();
+    let acc_b = AccountRecord {
+        id: "master-b".into(),
+        session_path: tmp.join("mb.session").to_string_lossy().to_string(),
+        json_path: tmp.join("mb.json").to_string_lossy().to_string(),
+        phone: "+15550005101".into(),
+        fingerprint: "fp-51".into(),
+        name: "B主号".into(),
+        username: "master_b".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec!["TeamB".into()],
+        is_master: true,
+        created_at: "2026-12-21 02:40:00".into(),
+        updated_at: "2026-12-21 02:40:00".into(),
+    };
+    st.upsert_account(&acc_b).unwrap();
+
+    let scoped_a = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["TeamA".into()],
+    };
+    let err_404 = sync_from_master(
+        State(state.clone()),
+        Extension(scoped_a.clone()),
+        Path("orphan-master".into()),
+        Query(SyncQuery {
+            include_channels: false,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_404.into_response().status(), StatusCode::NOT_FOUND);
+
+    let err_403 = sync_from_master(
+        State(state.clone()),
+        Extension(scoped_a),
+        Path("master-b".into()),
+        Query(SyncQuery {
+            include_channels: false,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_403.into_response().status(), StatusCode::FORBIDDEN);
+
+    // 2. batch_update_group_tags 自动去重重复 group_id 并写入实时审计事件
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let batch_res = batch_update_group_tags(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchGroupTagsReq {
+            group_ids: vec![-10051001, -10051001],
+            mode: "add".into(),
+            tags: vec!["高转化".into()],
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(batch_res["updated"], 1);
+    match sse_rx.try_recv().unwrap() {
+        SseEvent::LogAdded(e) => {
+            assert_eq!(e.op, "批量更新群组标签");
+            assert_eq!(e.operator, "admin");
+        }
+        other => panic!("expected LogAdded for batch_update_group_tags, got {other:?}"),
+    }
+
+    // 3. dedup_add_blacklist 与 dedup_remove 均写入操作人实时审计日志
+    let bl_res = dedup_add_blacklist(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(DedupBlacklistReq {
+            user_ids_text: "510001\n510002".into(),
+            account_id: None,
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(bl_res["added"], 2);
+    match sse_rx.try_recv().unwrap() {
+        SseEvent::LogAdded(e) => {
+            assert_eq!(e.op, "批量导入防重黑名单");
+            assert_eq!(e.operator, "admin");
+        }
+        other => panic!("expected LogAdded for dedup_add_blacklist, got {other:?}"),
+    }
+
+    let rm_res = dedup_remove(State(state), Extension(admin), Path(510001))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(rm_res["removed"], true);
+    match sse_rx.try_recv().unwrap() {
+        SseEvent::LogAdded(e) => {
+            assert_eq!(e.op, "移出防重账本");
+            assert_eq!(e.operator, "admin");
+        }
+        other => panic!("expected LogAdded for dedup_remove, got {other:?}"),
+    }
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

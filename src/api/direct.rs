@@ -1277,11 +1277,13 @@ fn csv_escape_cell(raw: &str) -> String {
 
 pub async fn export_lead_pool_csv(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Query(q): Query<LeadPoolQuery>,
 ) -> AppResult<impl IntoResponse> {
     let storage = state.storage.clone();
-    let csv = tokio::task::spawn_blocking(move || -> AppResult<String> {
+    let (csv, exported_count) = tokio::task::spawn_blocking(move || -> AppResult<(String, usize)> {
         let rows = filter_lead_pool_entries(&storage, &q, 50_000)?;
+        let count = rows.len();
         let mut out = String::from("\u{feff}user_id,username,name,phone,source_group,source,activity,premium,tag,status,follow_up_count,last_contacted_at,last_variant,note,updated_at\n");
         for r in rows {
             out.push_str(&format!(
@@ -1303,10 +1305,17 @@ pub async fn export_lead_pool_csv(
                 csv_escape_cell(&r.updated_at),
             ));
         }
-        Ok(out)
+        Ok((out, count))
     })
     .await
     .map_err(|e| AppError::internal(format!("导出线索池 CSV 线程异常: {e}")))??;
+    state.tasks.append_audit_log(
+        "-",
+        "导出线索池 CSV",
+        "成功",
+        &format!("共导出 {exported_count} 条线索记录"),
+        &principal.username,
+    );
     Ok((
         [
             (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
@@ -1975,7 +1984,10 @@ pub async fn dedup_list(
 }
 
 /// 导出防重账本 CSV（上限 50,000 条并附带 `X-Total-Count` / `X-Truncated` 响应头，避免静默截断）。
-pub async fn dedup_export_csv(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
+pub async fn dedup_export_csv(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> AppResult<impl IntoResponse> {
     let storage = state.storage.clone();
     let (csv, exported, total) =
         tokio::task::spawn_blocking(move || -> AppResult<(String, usize, usize)> {
@@ -1987,6 +1999,13 @@ pub async fn dedup_export_csv(State(state): State<AppState>) -> AppResult<impl I
         })
         .await
         .map_err(|e| AppError::internal(format!("导出防重 CSV 线程异常: {e}")))??;
+    state.tasks.append_audit_log(
+        "-",
+        "导出防重账本 CSV",
+        "成功",
+        &format!("导出 {exported} / {total} 条防重记录"),
+        &principal.username,
+    );
     Ok((
         [
             (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
@@ -2137,6 +2156,22 @@ pub async fn dedup_add_blacklist(
     let added = tokio::task::spawn_blocking(move || storage.dedup_add_blacklist(&ids))
         .await
         .map_err(|e| AppError::internal(format!("批量写入黑名单线程异常: {e}")))??;
+    if added > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "批量导入防重黑名单",
+            "成功",
+            &format!(
+                "写入 {added} 条黑名单记录{}",
+                if resolved_usernames > 0 {
+                    format!("（含在线解析 @{resolved_usernames} 个）")
+                } else {
+                    String::new()
+                }
+            ),
+            &principal.username,
+        );
+    }
     Ok(Json(json!({
         "added": added,
         "resolved_usernames": resolved_usernames,
@@ -2146,8 +2181,18 @@ pub async fn dedup_add_blacklist(
 
 pub async fn dedup_remove(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(user_id): Path<i64>,
 ) -> AppResult<Json<serde_json::Value>> {
     let ok = state.storage.dedup_remove(user_id)?;
+    if ok {
+        state.tasks.append_audit_log(
+            "-",
+            "移出防重账本",
+            "成功",
+            &format!("用户 ID {user_id}"),
+            &principal.username,
+        );
+    }
     Ok(Json(json!({ "removed": ok })))
 }

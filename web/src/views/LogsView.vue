@@ -339,12 +339,12 @@ function exportCsv() {
           </thead>
           <tbody>
             <tr v-if="pageRows.length === 0">
-              <td colspan="5" class="py-12 text-center text-xs text-slate-400">暂无匹配的任务执行记录</td>
+              <td colspan="5" class="py-12 text-center text-xs text-[var(--muted)]">暂无匹配的任务执行记录</td>
             </tr>
             <tr v-for="l in pageRows" :key="l.id">
-              <td class="tabular-nums text-xs text-slate-400">{{ l.time }}</td>
-              <td class="mono text-xs font-medium text-slate-800">{{ l.phone }}</td>
-              <td class="text-slate-700">
+              <td class="tabular-nums text-xs text-[var(--muted)]">{{ l.time }}</td>
+              <td class="mono text-xs font-medium text-[var(--ink)]">{{ l.phone }}</td>
+              <td class="text-[var(--ink-secondary)]">
                 <span>{{ l.op }}</span>
                 <span
                   v-if="l.operator"
@@ -355,12 +355,12 @@ function exportCsv() {
                 </span>
               </td>
               <td><span class="badge" :class="statusBadgeClass(l.state)">{{ l.state }}</span></td>
-              <td class="break-all text-xs text-slate-600">{{ l.note }}</td>
+              <td class="break-all text-xs text-[var(--ink-secondary)]">{{ l.note }}</td>
             </tr>
           </tbody>
         </table>
       </div>
-      <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] bg-[var(--surface-alt)] px-5 py-3 text-xs text-slate-500">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] bg-[var(--surface-alt)] px-5 py-3 text-xs text-[var(--muted)]">
         <div class="flex items-center gap-2.5">
           <span class="tabular-nums">第 {{ page }} / {{ totalPages }} 页</span>
           <AppSelect

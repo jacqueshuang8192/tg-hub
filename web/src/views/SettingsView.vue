@@ -425,15 +425,15 @@ async function submitPasswordChange() {
             <Globe class="h-4.5 w-4.5" />
           </div>
           <div>
-            <h3 class="text-[14.5px] font-semibold text-slate-900">全局网络与代理设置</h3>
-            <p class="mt-0.5 text-xs text-slate-500">
+            <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">全局网络与代理设置</h3>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
               未配置独立代理的账号将继承此设置。Docker 容器访问宿主机代理请填写宿主机 IP 或
-              <code class="mono rounded bg-slate-100 px-1 py-0.5 text-[11px] text-slate-700">host.docker.internal</code>。
+              <code class="mono rounded bg-[var(--surface-alt)] px-1 py-0.5 text-[11px] text-[var(--ink)]">host.docker.internal</code>。
             </p>
           </div>
         </div>
         <button class="btn btn-sm" :disabled="testingProxy" @click="runProxyTest">
-          <Activity class="h-3.5 w-3.5" :class="{ 'animate-pulse text-[#1e56d9]': testingProxy }" />
+          <Activity class="h-3.5 w-3.5" :class="{ 'animate-pulse text-[var(--accent)]': testingProxy }" />
           {{ testingProxy ? '测速中…' : '测试连通性' }}
         </button>
       </div>
@@ -459,7 +459,7 @@ async function submitPasswordChange() {
 
       <div class="flex flex-wrap items-end gap-5">
         <div>
-          <label class="mb-1.5 block text-xs font-medium text-slate-600">连接方式</label>
+          <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">连接方式</label>
           <div class="segmented">
             <button
               type="button"
@@ -491,7 +491,7 @@ async function submitPasswordChange() {
         </div>
 
         <div v-if="draft.proxy_mode === 'proxy'">
-          <label class="mb-1.5 block text-xs font-medium text-slate-600">代理协议</label>
+          <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">代理协议</label>
           <div class="segmented">
             <button
               type="button"
@@ -515,22 +515,22 @@ async function submitPasswordChange() {
 
       <div v-if="draft.proxy_mode === 'proxy'" class="surface-muted grid grid-cols-1 gap-3.5 p-4 md:grid-cols-2">
         <div>
-          <label class="mb-1.5 block text-xs font-medium text-slate-600">代理地址（IP 或域名）</label>
+          <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">代理地址（IP 或域名）</label>
           <input v-model="draft.proxy_host" class="input mono" placeholder="127.0.0.1" />
         </div>
         <div>
-          <label class="mb-1.5 block text-xs font-medium text-slate-600">代理端口</label>
+          <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">代理端口</label>
           <input v-model.number="draft.proxy_port" type="number" min="1" max="65535" class="input tabular-nums" />
         </div>
         <div>
-          <label class="mb-1.5 block text-xs font-medium text-slate-600">代理用户名（可选）</label>
+          <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">代理用户名（可选）</label>
           <input v-model="draft.proxy_user" class="input" placeholder="无认证留空" />
         </div>
         <div>
-          <label class="mb-1.5 block text-xs font-medium text-slate-600">代理密码（可选）</label>
+          <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">代理密码（可选）</label>
           <input v-model="draft.proxy_pass" type="password" class="input" placeholder="无认证留空" />
         </div>
-        <label class="col-span-full flex cursor-pointer items-center gap-2 pt-0.5 text-xs text-slate-600">
+        <label class="col-span-full flex cursor-pointer items-center gap-2 pt-0.5 text-xs text-[var(--ink-secondary)]">
           <input type="checkbox" v-model="draft.save_proxy_password" />
           <span>持久化保存代理密码到服务器数据卷（方便容器无人值守重启后自动恢复任务）</span>
         </label>
@@ -538,20 +538,20 @@ async function submitPasswordChange() {
 
       <div class="border-t border-[var(--line-subtle)] pt-5">
         <div class="mb-3.5 flex items-center gap-2">
-          <SlidersHorizontal class="h-4 w-4 text-slate-400" />
-          <h4 class="text-[13.5px] font-semibold text-slate-800">默认执行间隔与随机抖动上限</h4>
+          <SlidersHorizontal class="h-4 w-4 text-[var(--muted)]" />
+          <h4 class="text-[13.5px] font-semibold text-[var(--ink)]">默认执行间隔与随机抖动上限</h4>
         </div>
         <div class="grid grid-cols-2 gap-3.5 md:grid-cols-3">
           <div>
-            <label class="mb-1.5 block text-xs font-medium text-slate-600">账号间隔（秒）</label>
+            <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">账号间隔（秒）</label>
             <input v-model.number="draft.account_interval" type="number" min="0" class="input tabular-nums" />
           </div>
           <div>
-            <label class="mb-1.5 block text-xs font-medium text-slate-600">加群间隔（秒）</label>
+            <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">加群间隔（秒）</label>
             <input v-model.number="draft.group_interval" type="number" min="0" class="input tabular-nums" />
           </div>
           <div>
-            <label class="mb-1.5 block text-xs font-medium text-slate-600">加群随机上限（选填）</label>
+            <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">加群随机上限（选填）</label>
             <input
               v-model="draft.group_interval_max"
               type="number"
@@ -561,11 +561,11 @@ async function submitPasswordChange() {
             />
           </div>
           <div>
-            <label class="mb-1.5 block text-xs font-medium text-slate-600">群发单条间隔（秒）</label>
+            <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">群发单条间隔（秒）</label>
             <input v-model.number="draft.send_interval" type="number" min="1" class="input tabular-nums" />
           </div>
           <div>
-            <label class="mb-1.5 block text-xs font-medium text-slate-600">群发随机上限（选填）</label>
+            <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">群发随机上限（选填）</label>
             <input
               v-model="draft.send_interval_max"
               type="number"
@@ -575,11 +575,11 @@ async function submitPasswordChange() {
             />
           </div>
           <div>
-            <label class="mb-1.5 block text-xs font-medium text-slate-600">群发默认轮数</label>
+            <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">群发默认轮数</label>
             <input v-model.number="draft.send_rounds" type="number" min="0" class="input tabular-nums" />
           </div>
           <div>
-            <label class="mb-1.5 block text-xs font-medium text-slate-600">群发轮次间隔（秒）</label>
+            <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">群发轮次间隔（秒）</label>
             <input v-model.number="draft.round_interval" type="number" min="0" class="input tabular-nums" />
           </div>
         </div>
@@ -591,16 +591,16 @@ async function submitPasswordChange() {
           <div class="flex items-center gap-2">
             <ShieldCheck class="h-4 w-4 text-[var(--accent)]" />
             <div>
-              <h4 class="text-[13.5px] font-semibold text-slate-800">账号级全局安全日配额护栏与新号保护</h4>
-              <p class="text-[11px] text-slate-500">
-                跨任务统一生效（`0` = 不限）；建任务未填上限或超限时自动取较严格值，防多任务并发超发封号。
+              <h4 class="text-[13.5px] font-semibold text-[var(--ink)]">账号级全局安全日配额护栏与新号保护</h4>
+              <p class="text-[11px] text-[var(--muted)]">
+                跨任务统一生效（0 = 不限）；建任务未填上限或超限时自动取较严格值，防多任务并发超发封号。
               </p>
             </div>
           </div>
         </div>
         <div class="surface-muted grid grid-cols-2 gap-3 p-4 md:grid-cols-3">
           <div>
-            <label class="mb-1 block text-xs font-medium text-slate-600">全局单号日私信上限</label>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">全局单号日私信上限</label>
             <input
               v-model.number="draft.global_daily_direct_limit"
               type="number"
@@ -611,7 +611,7 @@ async function submitPasswordChange() {
             />
           </div>
           <div>
-            <label class="mb-1 block text-xs font-medium text-slate-600">全局单号日群发上限</label>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">全局单号日群发上限</label>
             <input
               v-model.number="draft.global_daily_broadcast_limit"
               type="number"
@@ -622,7 +622,7 @@ async function submitPasswordChange() {
             />
           </div>
           <div>
-            <label class="mb-1 block text-xs font-medium text-slate-600">全局单号日加群上限</label>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">全局单号日加群上限</label>
             <input
               v-model.number="draft.global_daily_join_limit"
               type="number"
@@ -633,7 +633,7 @@ async function submitPasswordChange() {
             />
           </div>
           <div>
-            <label class="mb-1 block text-xs font-medium text-slate-600">全局单号日拉人上限</label>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">全局单号日拉人上限</label>
             <input
               v-model.number="draft.global_daily_invite_limit"
               type="number"
@@ -644,7 +644,7 @@ async function submitPasswordChange() {
             />
           </div>
           <div>
-            <label class="mb-1 block text-xs font-medium text-slate-600">新号孵化保护期（天）</label>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">新号孵化保护期（天）</label>
             <input
               v-model.number="draft.new_account_protect_days"
               type="number"
@@ -655,9 +655,9 @@ async function submitPasswordChange() {
             />
           </div>
           <div>
-            <label class="mb-1 block text-xs font-medium text-slate-600">
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
               新号配额折算（%）
-              <span class="font-normal text-slate-400">· 新号自动打折</span>
+              <span class="font-normal text-[var(--muted)]">· 新号自动打折</span>
             </label>
             <input
               v-model.number="draft.new_account_quota_percent"
@@ -674,16 +674,16 @@ async function submitPasswordChange() {
         <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2">
             <Bell class="h-4 w-4 text-[var(--accent)]" />
-            <h4 class="text-[13.5px] font-semibold text-slate-800">远程告警推送（Webhook / 飞书 / 钉钉 / 企业微信 / Telegram Bot）</h4>
+            <h4 class="text-[13.5px] font-semibold text-[var(--ink)]">远程告警推送（Webhook / 飞书 / 钉钉 / 企业微信 / Telegram Bot）</h4>
           </div>
-          <label class="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700">
+          <label class="flex cursor-pointer items-center gap-2 text-xs font-medium text-[var(--ink-secondary)]">
             <input type="checkbox" v-model="draft.notify_enabled" />
             <span>启用自动推送</span>
           </label>
         </div>
         <div class="surface-muted space-y-3 p-4">
           <div>
-            <label class="mb-1 block text-xs font-medium text-slate-600">Webhook URL（自动识别飞书 / 钉钉 / 企微 / Discord / 通用 JSON）</label>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">Webhook URL（自动识别飞书 / 钉钉 / 企微 / Discord / 通用 JSON）</label>
             <input
               v-model="draft.notify_webhook_url"
               class="input mono !bg-[var(--surface)]"
@@ -692,7 +692,7 @@ async function submitPasswordChange() {
           </div>
           <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
             <div>
-              <label class="mb-1 block text-xs font-medium text-slate-600">Telegram Bot Token（可选，自动走全局代理）</label>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">Telegram Bot Token（可选，自动走全局代理）</label>
               <input
                 v-model="draft.notify_tg_bot_token"
                 type="password"
@@ -701,7 +701,7 @@ async function submitPasswordChange() {
               />
             </div>
             <div>
-              <label class="mb-1 block text-xs font-medium text-slate-600">接收通知 Chat ID（可选，同事件 30 秒冷却防刷屏）</label>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">接收通知 Chat ID（可选，同事件 30 秒冷却防刷屏）</label>
               <input
                 v-model="draft.notify_tg_chat_id"
                 class="input mono !bg-[var(--surface)]"
@@ -710,7 +710,7 @@ async function submitPasswordChange() {
             </div>
           </div>
           <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <div class="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+            <div class="flex flex-wrap items-center gap-3 text-xs text-[var(--ink-secondary)]">
               <label
                 v-for="ev in NOTIFY_EVENT_OPTIONS"
                 :key="ev.key"
@@ -769,8 +769,8 @@ async function submitPasswordChange() {
           <div class="flex items-center gap-2">
             <Link2 class="h-4 w-4 text-[var(--accent)]" />
             <div>
-              <h4 class="text-[13.5px] font-semibold text-slate-800">出站 JSON 业务事件 Webhook（HMAC-SHA256）</h4>
-              <p class="text-[11px] text-slate-500">
+              <h4 class="text-[13.5px] font-semibold text-[var(--ink)]">出站 JSON 业务事件 Webhook（HMAC-SHA256）</h4>
+              <p class="text-[11px] text-[var(--muted)]">
                 实时推送标准 JSON 事件流至 n8n / Zapier / 自建 CRM，携带 <code>X-TGHub-Event</code> 与 <code>X-TGHub-Signature-256</code> 验签头。
               </p>
             </div>
@@ -803,7 +803,7 @@ async function submitPasswordChange() {
         <div class="surface-muted space-y-3 p-4 text-xs">
           <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
             <div>
-              <label class="mb-1 block font-medium text-slate-600">事件接收 URL（留空关闭）</label>
+              <label class="mb-1 block font-medium text-[var(--ink-secondary)]">事件接收 URL（留空关闭）</label>
               <input
                 v-model="draft.event_webhook_url"
                 class="input mono !bg-[var(--surface)]"
@@ -811,7 +811,7 @@ async function submitPasswordChange() {
               />
             </div>
             <div>
-              <label class="mb-1 block font-medium text-slate-600">HMAC-SHA256 签名密钥（可选）</label>
+              <label class="mb-1 block font-medium text-[var(--ink-secondary)]">HMAC-SHA256 签名密钥（可选）</label>
               <input
                 v-model="draft.event_webhook_secret"
                 type="password"
@@ -821,7 +821,7 @@ async function submitPasswordChange() {
               />
             </div>
           </div>
-          <div class="flex flex-wrap items-center gap-3 text-slate-600">
+          <div class="flex flex-wrap items-center gap-3 text-[var(--ink-secondary)]">
             <label
               v-for="ev in EVENT_WEBHOOK_OPTIONS"
               :key="ev.key"
@@ -896,13 +896,13 @@ async function submitPasswordChange() {
           <div class="flex items-center gap-2">
             <Globe class="h-4 w-4 text-[var(--accent)]" />
             <div>
-              <h4 class="text-[13.5px] font-semibold text-slate-800">AI 大模型与多语翻译引擎</h4>
-              <p class="text-[11px] text-slate-500">
+              <h4 class="text-[13.5px] font-semibold text-[var(--ink)]">AI 大模型与多语翻译引擎</h4>
+              <p class="text-[11px] text-[var(--muted)]">
                 开启后统一驱动：收件箱多语翻译、AI 客服拟稿建议、AI 拟人自动回复以及群发/私发多变体防重改写；API Key 仅由服务端保管不暴露前端。
               </p>
             </div>
           </div>
-          <label class="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700">
+          <label class="flex cursor-pointer items-center gap-2 text-xs font-medium text-[var(--ink-secondary)]">
             <input v-model="draft.translate_enabled" type="checkbox" class="rounded" />
             <span>启用 AI / 翻译引擎</span>
           </label>
@@ -911,7 +911,7 @@ async function submitPasswordChange() {
         <div v-if="draft.translate_enabled" class="surface-muted space-y-3 p-4 text-xs">
           <div class="grid grid-cols-1 gap-3 md:grid-cols-3">
             <div>
-              <label class="mb-1 block font-medium text-slate-600">接口协议</label>
+              <label class="mb-1 block font-medium text-[var(--ink-secondary)]">接口协议</label>
               <AppSelect
                 v-model="draft.translate_provider"
                 :options="[
@@ -931,7 +931,7 @@ async function submitPasswordChange() {
               />
             </div>
             <div v-if="draft.translate_provider !== 'deepl'">
-              <label class="mb-1 block font-medium text-slate-600">模型名称</label>
+              <label class="mb-1 block font-medium text-[var(--ink-secondary)]">模型名称</label>
               <input
                 v-model="draft.translate_model"
                 class="input mono !bg-[var(--surface)]"
@@ -939,7 +939,7 @@ async function submitPasswordChange() {
               />
             </div>
             <div>
-              <label class="mb-1 block font-medium text-slate-600">收件箱默认译入语种</label>
+              <label class="mb-1 block font-medium text-[var(--ink-secondary)]">收件箱默认译入语种</label>
               <AppSelect
                 v-model="draft.translate_default_target"
                 :options="[
@@ -956,7 +956,7 @@ async function submitPasswordChange() {
           </div>
           <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
             <div>
-              <label class="mb-1 block font-medium text-slate-600">API 请求地址</label>
+              <label class="mb-1 block font-medium text-[var(--ink-secondary)]">API 请求地址</label>
               <input
                 v-model="draft.translate_api_url"
                 class="input mono !bg-[var(--surface)]"
@@ -964,7 +964,7 @@ async function submitPasswordChange() {
               />
             </div>
             <div>
-              <label class="mb-1 block font-medium text-slate-600">API Key</label>
+              <label class="mb-1 block font-medium text-[var(--ink-secondary)]">API Key</label>
               <input
                 v-model="draft.translate_api_key"
                 type="password"
@@ -978,7 +978,7 @@ async function submitPasswordChange() {
             <span v-if="translateTestOutput" class="text-[11.5px] font-medium text-emerald-700 dark:text-emerald-300">
               测试译文：{{ translateTestOutput }}
             </span>
-            <span v-else class="text-[11px] text-slate-400">
+            <span v-else class="text-[11px] text-[var(--muted)]">
               自动遵守上方全局代理配置（国内服务器访问海外 API 可直走全局代理）
             </span>
             <button
@@ -995,7 +995,7 @@ async function submitPasswordChange() {
       </div>
 
       <div class="flex items-center justify-between border-t border-[var(--line-subtle)] pt-4">
-        <span class="text-xs text-slate-400">修改后对下一次新创建的任务生效</span>
+        <span class="text-xs text-[var(--muted)]">修改后对下一次新创建的任务生效</span>
         <button class="btn btn-primary" :disabled="saving" @click="save">
           <Save class="h-3.5 w-3.5" />
           {{ saving ? '保存中…' : '保存全部设置' }}
@@ -1011,10 +1011,10 @@ async function submitPasswordChange() {
               <Activity class="h-4 w-4" />
             </div>
             <div class="min-w-0 flex-1">
-              <h3 class="text-[14.5px] font-semibold text-slate-900">实时运行遥测与 Prometheus 监控</h3>
-              <p class="mt-0.5 text-xs text-slate-500">
+              <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">实时运行遥测与 Prometheus 监控</h3>
+              <p class="mt-0.5 text-xs text-[var(--muted)]">
                 支持 1Panel / Uptime Kuma / Grafana 通过
-                <code class="mono text-[11px] text-slate-700">/api/system/metrics?format=prometheus</code>
+                <code class="mono text-[11px] text-[var(--ink-secondary)]">/api/system/metrics?format=prometheus</code>
                 采集运行时指标。
               </p>
             </div>
@@ -1127,8 +1127,8 @@ async function submitPasswordChange() {
               <KeyRound class="h-4 w-4" />
             </div>
             <div>
-              <h3 class="text-[14.5px] font-semibold text-slate-900">管理后台密码安全</h3>
-              <p class="mt-0.5 text-xs text-slate-500">
+              <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">管理后台密码安全</h3>
+              <p class="mt-0.5 text-xs text-[var(--muted)]">
                 在线改密（100,000 轮 PBKDF2-HMAC-SHA256 加盐拉伸哈希），提交后立即生效并自动作废其他设备的旧登录会话。
               </p>
             </div>
@@ -1178,8 +1178,8 @@ async function submitPasswordChange() {
             <BellOff class="h-4 w-4" />
           </div>
           <div>
-            <h3 class="text-[14.5px] font-semibold text-slate-900">静音归档 · 不归档白名单</h3>
-            <p class="mt-0.5 text-xs text-slate-500">
+            <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">静音归档 · 不归档白名单</h3>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
               执行“全部静音并归档”时，下列群组/频道仍会被静音，但保留在主对话列表中（每行一个）。
             </p>
           </div>
@@ -1197,16 +1197,16 @@ async function submitPasswordChange() {
 
       <div class="card space-y-3 p-5">
         <div class="flex items-center gap-2">
-          <Server class="h-4 w-4 text-slate-400" />
-          <h3 class="text-[14.5px] font-semibold text-slate-900">服务端运行信息</h3>
+          <Server class="h-4 w-4 text-[var(--muted)]" />
+          <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">服务端运行信息</h3>
         </div>
         <div class="surface-muted divide-y divide-[var(--line-subtle)] px-3.5 text-xs">
           <div class="flex items-center justify-between py-2.5">
-            <span class="text-slate-500">服务引擎版本</span>
-            <span class="font-medium text-slate-800">v{{ store.dashboard?.version || '0.5.0' }} · Rust / Axum</span>
+            <span class="text-[var(--muted)]">服务引擎版本</span>
+            <span class="font-medium text-[var(--ink)]">v{{ store.dashboard?.version || '0.5.0' }} · Rust / Axum</span>
           </div>
           <div class="flex items-center justify-between gap-4 py-2.5">
-            <span class="shrink-0 text-slate-500">存储引擎</span>
+            <span class="shrink-0 text-[var(--muted)]">存储引擎</span>
             <code
               class="mono truncate rounded bg-[var(--surface)] px-1.5 py-0.5 text-[11px] text-[var(--ink)]"
               :title="store.dashboard?.db_label || 'SQLite'"
@@ -1215,20 +1215,20 @@ async function submitPasswordChange() {
             </code>
           </div>
           <div class="flex items-center justify-between gap-4 py-2.5">
-            <span class="shrink-0 text-slate-500">数据持久化目录</span>
+            <span class="shrink-0 text-[var(--muted)]">数据持久化目录</span>
             <code class="mono truncate rounded bg-[var(--surface)] px-1.5 py-0.5 text-[11px] text-[var(--ink)]">
               {{ store.dashboard?.data_dir || '/data' }}
             </code>
           </div>
           <div class="flex items-center justify-between py-2.5">
-            <span class="text-slate-500">当前管理账号</span>
-            <span class="font-medium text-slate-800">{{ store.username }}</span>
+            <span class="text-[var(--muted)]">当前管理账号</span>
+            <span class="font-medium text-[var(--ink)]">{{ store.username }}</span>
           </div>
         </div>
-        <p class="text-[11.5px] leading-relaxed text-slate-400">
+        <p class="text-[11.5px] leading-relaxed text-[var(--muted)]">
           运行任务期间请勿使用其他程序同时操作相同的
-          <code class="mono text-slate-500">.session</code>
-          文件，以免触发 Telegram <code class="mono text-slate-500">AUTH_KEY_DUPLICATED</code> 强制掉线。
+          <code class="mono text-[var(--ink-secondary)]">.session</code>
+          文件，以免触发 Telegram <code class="mono text-[var(--ink-secondary)]">AUTH_KEY_DUPLICATED</code> 强制掉线。
         </p>
       </div>
     </div>

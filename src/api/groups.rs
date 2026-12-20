@@ -102,9 +102,11 @@ pub async fn sync_from_master(
     Path(account_id): Path<String>,
     Query(q): Query<SyncQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if let Some(acc) = state.storage.get_account(&account_id)? {
-        principal.ensure_account_access(&acc)?;
-    }
+    let acc = state
+        .storage
+        .get_account(&account_id)?
+        .ok_or_else(|| AppError::not_found("主号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     let cached = state
         .storage
         .get_joined_groups_cache(&account_id)?
@@ -513,6 +515,20 @@ pub async fn save_group_meta(
         updated_at: crate::storage::now_str(),
     };
     state.storage.upsert_group_annotation(&ann)?;
+    state.tasks.append_audit_log(
+        "-",
+        "更新群组标注",
+        "成功",
+        &format!(
+            "群组 {group_id} · 标签={}",
+            if ann.tags.is_empty() {
+                "无".to_string()
+            } else {
+                ann.tags.join(",")
+            }
+        ),
+        &principal.username,
+    );
     Ok(Json(ann))
 }
 
@@ -536,10 +552,16 @@ pub async fn batch_update_group_tags(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchGroupTagsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.group_ids.is_empty() {
+    let mut seen_gids = HashSet::new();
+    let group_ids: Vec<i64> = req
+        .group_ids
+        .into_iter()
+        .filter(|gid| seen_gids.insert(*gid))
+        .collect();
+    if group_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选需要打标的群组"));
     }
-    ensure_scoped_group_ids_access(&state.storage, &principal, &req.group_ids)?;
+    ensure_scoped_group_ids_access(&state.storage, &principal, &group_ids)?;
     let clean_tags = normalize_group_tags(&req.tags);
     let existing_map: std::collections::HashMap<i64, crate::models::GroupAnnotation> = state
         .storage
@@ -549,7 +571,7 @@ pub async fn batch_update_group_tags(
         .collect();
     let now = crate::storage::now_str();
     let mut updated = 0usize;
-    for gid in req.group_ids {
+    for gid in group_ids {
         let prev = existing_map.get(&gid);
         let mut next_tags = prev.map(|a| a.tags.clone()).unwrap_or_default();
         match req.mode.as_str() {
@@ -575,6 +597,27 @@ pub async fn batch_update_group_tags(
         };
         state.storage.upsert_group_annotation(&ann)?;
         updated += 1;
+    }
+    if updated > 0 {
+        let mode_label = match req.mode.as_str() {
+            "set" => "覆写",
+            "remove" => "移除",
+            _ => "追加",
+        };
+        state.tasks.append_audit_log(
+            "-",
+            "批量更新群组标签",
+            "成功",
+            &format!(
+                "{mode_label} {updated} 个群组 · 标签={}",
+                if clean_tags.is_empty() {
+                    "清空".to_string()
+                } else {
+                    clean_tags.join(",")
+                }
+            ),
+            &principal.username,
+        );
     }
     Ok(Json(json!({ "updated": updated })))
 }
