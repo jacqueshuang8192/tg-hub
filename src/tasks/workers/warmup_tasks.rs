@@ -100,8 +100,6 @@ pub struct WarmupTaskConfig {
     pub graduate_add_tag: String,
 }
 
-static WARMUP_RUNS_LOCK: StdMutex<()> = StdMutex::new(());
-
 /// 持久化累计账号养号成功次数；若达到 `graduate_after_runs` 阈值则自动执行原子标签流转（移除旧标签 + 追加新标签）。
 ///
 /// 返回 `(累计养号成功次数, Some(已毕业更新后的账号记录) 或 None)`。
@@ -112,7 +110,9 @@ pub fn record_warmup_success_and_maybe_graduate(
     remove_tag: &str,
     add_tag: &str,
 ) -> (u32, Option<AccountRecord>) {
-    let _guard = WARMUP_RUNS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::storage::Storage::warmup_runs_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut counts: HashMap<String, u32> = storage
         .get_meta_value("account_warmup_runs_json")
         .ok()
@@ -162,7 +162,9 @@ pub fn prune_warmup_runs_for_accounts(
     if account_ids.is_empty() {
         return 0;
     }
-    let _guard = WARMUP_RUNS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::storage::Storage::warmup_runs_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut counts: HashMap<String, u32> = storage
         .get_meta_value("account_warmup_runs_json")
         .ok()

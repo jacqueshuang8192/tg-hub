@@ -741,13 +741,20 @@ pub(crate) fn filter_lead_pool_entries(
         q.q.as_deref(),
         q.limit.unwrap_or(default_limit),
     )?;
+    let need_dedup_lookup = q.silent_hours.unwrap_or(0) > 0 || q.exclude_dedup;
+    let dedup_map = if need_dedup_lookup && !entries.is_empty() {
+        let ids: Vec<i64> = entries.iter().map(|e| e.user_id).collect();
+        storage.dedup_lookup_statuses(&ids).unwrap_or_default()
+    } else {
+        std::collections::HashMap::new()
+    };
     if let Some(hours) = q.silent_hours.filter(|&h| h > 0) {
         let cutoff = chrono::Local::now().naive_local() - chrono::Duration::hours(hours as i64);
         entries.retain(|e| {
             if e.status != "contacted" {
                 return false;
             }
-            if storage.dedup_is_blacklisted(e.user_id).unwrap_or(false) {
+            if dedup_map.get(&e.user_id).map(String::as_str) == Some("blacklist") {
                 return false;
             }
             let ts_raw = if !e.last_contacted_at.trim().is_empty() {
@@ -764,7 +771,7 @@ pub(crate) fn filter_lead_pool_entries(
         entries.retain(|e| e.follow_up_count <= max_fu);
     }
     if q.exclude_dedup {
-        entries.retain(|e| !storage.dedup_contains(e.user_id).unwrap_or(false));
+        entries.retain(|e| !dedup_map.contains_key(&e.user_id));
     }
     Ok(entries)
 }

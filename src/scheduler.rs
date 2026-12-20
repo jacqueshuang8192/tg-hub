@@ -1136,13 +1136,19 @@ pub fn select_due_silent_lead_targets(
     let entries = storage
         .list_leads(tag_opt, Some("contacted"), None, 5000)
         .unwrap_or_default();
+    let dedup_map = if !entries.is_empty() {
+        let ids: Vec<i64> = entries.iter().map(|e| e.user_id).collect();
+        storage.dedup_lookup_statuses(&ids).unwrap_or_default()
+    } else {
+        std::collections::HashMap::new()
+    };
     let cutoff = now_dt - ChronoDuration::hours(silent_hours.max(1) as i64);
     let mut out = Vec::new();
     for e in entries {
         if e.status != "contacted" || e.follow_up_count > max_followups {
             continue;
         }
-        if storage.dedup_is_blacklisted(e.user_id).unwrap_or(false) {
+        if dedup_map.get(&e.user_id).map(String::as_str) == Some("blacklist") {
             continue;
         }
         let ts_raw = if !e.last_contacted_at.trim().is_empty() {

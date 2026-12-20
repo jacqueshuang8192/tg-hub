@@ -15417,3 +15417,443 @@ async fn test_round84_scoped_dashboard_analytics_isolation_and_frozen_recount() 
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round86_storage_crash_recovery_batch_dedup_backup_sanitization_and_streaming_logs() {
+    use crate::api::direct::{LeadPoolQuery, filter_lead_pool_entries};
+    use crate::models::{
+        AppSettings, AutoReplyRule, DedupEntry, DialogNoteRecord, LeadPoolEntry, TaskItemRecord,
+        TaskKind, TaskRecord,
+    };
+    use crate::scheduler::select_due_silent_lead_targets;
+    use crate::storage::{LogFilter, Storage, now_str};
+    use crate::tasks::is_resume_skipped_item_state;
+    use std::io::{Cursor, Write};
+    use zip::write::SimpleFileOptions;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r86_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let db_path = tmp.join("panel.sqlite3");
+    let dedup_path = tmp.join("dedup.sqlite3");
+    let logs_path = tmp.join("tasks.jsonl");
+
+    // 1. 崩溃恢复：广播「准备中」项应重置为「未完成」（可安全续跑），「发送中」项应置为「结果未知」（禁止重做）
+    {
+        let st = Storage::open(db_path.clone(), dedup_path.clone(), logs_path.clone()).unwrap();
+        let now = now_str();
+        let task = TaskRecord {
+            id: "task_r86_crash".into(),
+            name: "崩溃恢复验证".into(),
+            kind: TaskKind::Broadcast,
+            status: "执行中".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            hold_until: 0.0,
+            summary: String::new(),
+            countdown: "5s".into(),
+            total: 2,
+            processed: 0,
+            succeeded: 0,
+            failed: 0,
+            skipped: 0,
+            config: serde_json::json!({}),
+            stats: serde_json::json!({}),
+        };
+        st.create_task(&task).unwrap();
+        st.upsert_task_item(&TaskItemRecord {
+            task_id: task.id.clone(),
+            item_key: "r1:t0".into(),
+            seq: 0,
+            account_label: "+8613800001".into(),
+            target_label: "第1轮 · 准备群".into(),
+            state: "准备中".into(),
+            note: "连接中".into(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+        st.upsert_task_item(&TaskItemRecord {
+            task_id: task.id.clone(),
+            item_key: "r1:t1".into(),
+            seq: 1,
+            account_label: "+8613800001".into(),
+            target_label: "第1轮 · 发送群".into(),
+            state: "发送中".into(),
+            note: "发送中".into(),
+            updated_at: now,
+        })
+        .unwrap();
+    }
+    let st = Storage::open(db_path.clone(), dedup_path.clone(), logs_path.clone()).unwrap();
+    let recovered_task = st.get_task("task_r86_crash").unwrap().unwrap();
+    assert_eq!(recovered_task.status, "已中断，待继续");
+    let items = st.list_task_items("task_r86_crash").unwrap();
+    let prep_item = items.iter().find(|i| i.item_key == "r1:t0").unwrap();
+    let send_item = items.iter().find(|i| i.item_key == "r1:t1").unwrap();
+    assert_eq!(prep_item.state, "未完成");
+    assert!(!is_resume_skipped_item_state(&prep_item.state));
+    assert_eq!(send_item.state, "结果未知");
+    assert!(is_resume_skipped_item_state(&send_item.state));
+
+    // 2. 防重账本：dedup_import_batch 过滤非法 user_id<=0 与非法状态；SQLite dedup_list 支持 >5000 上限；批量 dedup_lookup_statuses 跨分片(>500)准确查询
+    let now = now_str();
+    let mut batch = Vec::with_capacity(5105);
+    batch.push(DedupEntry {
+        user_id: 0,
+        status: "sent".into(),
+        sender_id: 1,
+        updated: now.clone(),
+    });
+    batch.push(DedupEntry {
+        user_id: -99,
+        status: "sent".into(),
+        sender_id: 1,
+        updated: now.clone(),
+    });
+    batch.push(DedupEntry {
+        user_id: 900_001,
+        status: "malformed_status".into(),
+        sender_id: 1,
+        updated: now.clone(),
+    });
+    batch.push(DedupEntry {
+        user_id: 900_002,
+        status: "blacklist".into(),
+        sender_id: 0,
+        updated: now.clone(),
+    });
+    for i in 0..5100i64 {
+        batch.push(DedupEntry {
+            user_id: 100_000 + i,
+            status: "sent".into(),
+            sender_id: 77,
+            updated: now.clone(),
+        });
+    }
+    let imported = st.dedup_import_batch(&batch).unwrap();
+    assert_eq!(imported, 5102);
+    let listed = st.dedup_list(None, 6000).unwrap();
+    assert_eq!(listed.len(), 5102, "SQLite dedup_list must match MySQL 50k cap");
+
+    let mut lookup_ids: Vec<i64> = (100_000..100_600).collect();
+    lookup_ids.push(900_001);
+    lookup_ids.push(900_002);
+    lookup_ids.push(999_999);
+    let statuses = st.dedup_lookup_statuses(&lookup_ids).unwrap();
+    assert_eq!(statuses.get(&900_001).map(String::as_str), Some("sent"));
+    assert_eq!(statuses.get(&900_002).map(String::as_str), Some("blacklist"));
+    assert_eq!(statuses.get(&100_599).map(String::as_str), Some("sent"));
+    assert!(!statuses.contains_key(&999_999));
+
+    // 3. 批量防重过滤在 filter_lead_pool_entries 与 select_due_silent_lead_targets 中生效 + batch_update_leads_crm 预编译复用
+    let old_ts = (chrono::Local::now().naive_local() - chrono::Duration::hours(48))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    st.upsert_leads(&[
+        LeadPoolEntry {
+            user_id: 900_002, // blacklisted
+            username: "blk_user".into(),
+            name: "Blacklisted".into(),
+            phone: String::new(),
+            source_group: "g1".into(),
+            source: "members".into(),
+            last_seen_label: String::new(),
+            is_premium: false,
+            tag: "vip".into(),
+            status: "contacted".into(),
+            note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: old_ts.clone(),
+            last_variant: String::new(),
+            created_at: old_ts.clone(),
+            updated_at: old_ts.clone(),
+        },
+        LeadPoolEntry {
+            user_id: 900_003, // silent & not blacklisted
+            username: "ok_silent".into(),
+            name: "SilentOK".into(),
+            phone: String::new(),
+            source_group: "g1".into(),
+            source: "members".into(),
+            last_seen_label: String::new(),
+            is_premium: false,
+            tag: "vip".into(),
+            status: "contacted".into(),
+            note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: old_ts.clone(),
+            last_variant: String::new(),
+            created_at: old_ts.clone(),
+            updated_at: old_ts.clone(),
+        },
+    ])
+    .unwrap();
+    let silent_filtered = filter_lead_pool_entries(
+        &st,
+        &LeadPoolQuery {
+            tag: Some("vip".into()),
+            status: None,
+            q: None,
+            limit: Some(50),
+            exclude_dedup: false,
+            silent_hours: Some(24),
+            max_followups: Some(2),
+        },
+        50,
+    )
+    .unwrap();
+    assert_eq!(silent_filtered.len(), 1);
+    assert_eq!(silent_filtered[0].user_id, 900_003);
+
+    let due = select_due_silent_lead_targets(
+        &st,
+        24,
+        2,
+        "#vip",
+        10,
+        chrono::Local::now().naive_local(),
+    );
+    assert_eq!(due, vec!["@ok_silent".to_string()]);
+
+    let updated_leads = st
+        .batch_update_leads_crm(&[900_002, 900_003], Some("replied"), Some("hot"))
+        .unwrap();
+    assert_eq!(updated_leads, 2);
+    assert_eq!(
+        st.get_lead_by_user_id(900_003).unwrap().unwrap().tag,
+        "hot"
+    );
+
+    // 4. 流式定长环形过滤 query_logs：仅保留最新 N 条命中记录
+    for idx in 1..=15 {
+        let phone = if idx % 3 == 0 { "+8613900001" } else { "+8613900002" };
+        st.append_log(phone, "批量群发", "成功", &format!("msg-{idx}"))
+            .unwrap();
+    }
+    let q_logs = st
+        .query_logs(
+            &LogFilter {
+                phone: Some("+8613900001".into()),
+                ..Default::default()
+            },
+            2,
+        )
+        .unwrap();
+    assert_eq!(q_logs.len(), 2);
+    assert_eq!(q_logs[0].note, "msg-15");
+    assert_eq!(q_logs[1].note, "msg-12");
+
+    // 5. delete_auto_reply_rule 原子事务同步清除冷却记录
+    let rule = AutoReplyRule {
+        id: "ar_r86_1".into(),
+        name: "test".into(),
+        enabled: true,
+        priority: 1,
+        match_mode: "contains".into(),
+        keywords: vec!["hi".into()],
+        exclude_keywords: vec![],
+        reply_text: "hello".into(),
+        parse_mode: "plain".into(),
+        image_path: None,
+        file_path: None,
+        no_webpage: false,
+        notify_on_hit: false,
+        cooldown_minutes: 60,
+        ai_enabled: false,
+        ai_prompt: String::new(),
+        auto_lead_tag: String::new(),
+        auto_lead_status: String::new(),
+        auto_assign_to: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_auto_reply_rule(&rule).unwrap();
+    st.set_auto_reply_cooldown("acc1", 12345, "ar_r86_1", 1_700_000_000)
+        .unwrap();
+    assert!(st.delete_auto_reply_rule("ar_r86_1").unwrap());
+    assert!(
+        st.get_auto_reply_cooldown("acc1", 12345, "ar_r86_1")
+            .unwrap()
+            .is_none()
+    );
+
+    // 6. 备份恢复安全清理：非法全局代理、非法翻译引擎、超大冷却分钟数(u64::MAX)、非法正则、非法线索/会话状态
+    let mut bad_settings = AppSettings::default();
+    bad_settings.proxy_mode = "proxy".into();
+    bad_settings.proxy_host = "bad\nhost".into();
+    bad_settings.proxy_port = 0;
+    bad_settings.translate_provider = "evil_provider".into();
+    bad_settings.username_suffix = "shell".into();
+    bad_settings.username_length = 999;
+    bad_settings.auto_backup_time = " 04:15 ".into();
+
+    let bad_rule = AutoReplyRule {
+        id: "ar_r86_bad".into(),
+        name: "bad_rule".into(),
+        enabled: true,
+        priority: 5,
+        match_mode: "regex".into(),
+        keywords: vec!["[unclosed_regex".into()],
+        exclude_keywords: vec![],
+        reply_text: "ok".into(),
+        parse_mode: "plain".into(),
+        image_path: None,
+        file_path: None,
+        no_webpage: false,
+        notify_on_hit: false,
+        cooldown_minutes: u64::MAX,
+        ai_enabled: false,
+        ai_prompt: String::new(),
+        auto_lead_tag: String::new(),
+        auto_lead_status: String::new(),
+        auto_assign_to: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let bad_leads = vec![
+        LeadPoolEntry {
+            user_id: -5,
+            username: "neg".into(),
+            name: String::new(),
+            phone: String::new(),
+            source_group: String::new(),
+            source: String::new(),
+            last_seen_label: String::new(),
+            is_premium: false,
+            tag: String::new(),
+            status: "new".into(),
+            note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: String::new(),
+            last_variant: String::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        LeadPoolEntry {
+            user_id: 900_050,
+            username: "weird_status".into(),
+            name: String::new(),
+            phone: String::new(),
+            source_group: String::new(),
+            source: String::new(),
+            last_seen_label: String::new(),
+            is_premium: false,
+            tag: String::new(),
+            status: "bogus".into(),
+            note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: String::new(),
+            last_variant: String::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+    ];
+    let bad_notes = vec![
+        DialogNoteRecord {
+            account_id: "   ".into(),
+            dialog_id: 1,
+            assignee: "u1".into(),
+            note: "drop me".into(),
+            status: "open".into(),
+            follow_up_at: String::new(),
+            updated_at: now.clone(),
+        },
+        DialogNoteRecord {
+            account_id: "acc_ok".into(),
+            dialog_id: 2,
+            assignee: "u1".into(),
+            note: "keep me".into(),
+            status: "invalid_state".into(),
+            follow_up_at: String::new(),
+            updated_at: now.clone(),
+        },
+    ];
+
+    let mut cur = Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut cur);
+        let opts = SimpleFileOptions::default();
+        zw.start_file("settings.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&bad_settings).unwrap())
+            .unwrap();
+        zw.start_file("auto_reply_rules.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&vec![bad_rule]).unwrap())
+            .unwrap();
+        zw.start_file("lead_pool.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&bad_leads).unwrap())
+            .unwrap();
+        zw.start_file("dialog_notes.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&bad_notes).unwrap())
+            .unwrap();
+        zw.finish().unwrap();
+    }
+    let rep = st
+        .restore_from_backup_zip_safe(&cur.into_inner(), Some(&tmp), "admin")
+        .unwrap();
+    assert_eq!(rep.lead_pool, 1);
+    assert_eq!(rep.dialog_notes, 1);
+
+    let restored_s = st.get_settings().unwrap();
+    assert_eq!(restored_s.proxy_mode, "direct");
+    assert_eq!(restored_s.translate_provider, "openai");
+    assert_eq!(restored_s.username_suffix, "digits");
+    assert_eq!(restored_s.username_length, 32);
+    assert_eq!(restored_s.auto_backup_time, "04:15");
+
+    let restored_rule = st
+        .list_auto_reply_rules()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == "ar_r86_bad")
+        .unwrap();
+    assert_eq!(restored_rule.match_mode, "contains");
+    assert_eq!(restored_rule.cooldown_minutes, 525_600);
+
+    let restored_lead = st.get_lead_by_user_id(900_050).unwrap().unwrap();
+    assert_eq!(restored_lead.status, "new");
+    let restored_dn = st.get_dialog_note("acc_ok", 2).unwrap().unwrap();
+    assert_eq!(restored_dn.status, "open");
+
+    // 7. 兼容缺少 allowed_tags_json 列的旧版 SQLite api_keys 表平滑恢复
+    let legacy_db = tmp.join("legacy.sqlite3");
+    {
+        let conn = rusqlite::Connection::open(&legacy_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE api_keys (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                key_prefix TEXT NOT NULL,
+                key_hash TEXT NOT NULL UNIQUE,
+                role TEXT NOT NULL DEFAULT 'operator',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_used_at TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO api_keys(id, name, key_prefix, key_hash, role, enabled, last_used_at, created_at)
+            VALUES('k_legacy', 'Legacy', 'tgp_1234',
+                   '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+                   'operator', 1, '', '2026-01-01 00:00:00');",
+        )
+        .unwrap();
+    }
+    let mut legacy_zip = Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut legacy_zip);
+        zw.start_file("panel.sqlite3", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(&std::fs::read(&legacy_db).unwrap()).unwrap();
+        zw.finish().unwrap();
+    }
+    let legacy_rep = st
+        .restore_from_backup_zip_safe(&legacy_zip.into_inner(), Some(&tmp), "admin")
+        .unwrap();
+    assert_eq!(legacy_rep.api_keys, 1);
+    let legacy_key = st
+        .list_api_keys()
+        .unwrap()
+        .into_iter()
+        .find(|k| k.id == "k_legacy")
+        .unwrap();
+    assert!(legacy_key.allowed_tags.is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

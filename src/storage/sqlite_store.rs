@@ -54,6 +54,7 @@ pub struct SqliteSnapshot {
     pub group_annotations: Vec<crate::models::GroupAnnotation>,
     pub warmup_runs: HashMap<String, u32>,
     pub auto_reply_rule_stats: HashMap<String, crate::models::AutoReplyRuleHitStats>,
+    pub auto_reply_cooldowns: Vec<(String, i64, String, i64)>,
 }
 
 impl SqliteStore {
@@ -408,6 +409,10 @@ impl SqliteStore {
             "CREATE INDEX IF NOT EXISTS idx_lead_pool_status ON lead_pool(status)",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE api_keys ADD COLUMN allowed_tags_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
 
         // Crash recovery on startup: mark interrupted tasks and uncertain in-flight items
         let now = now_str();
@@ -417,6 +422,16 @@ impl SqliteStore {
                  note = '任务中断时未收到确认，请核实；不会自动重做此项',
                  updated_at = ?1
              WHERE state IN ('发送中', '执行中', '加入中')
+               AND task_id IN (SELECT id FROM tasks WHERE status IN ('执行中', '正在停止'))",
+            params![&now],
+        )?;
+        // 连接/准备阶段尚未发起实际发送的明细重置为「未完成」，避免永久卡在「准备中」并支持安全续跑
+        conn.execute(
+            "UPDATE task_items
+             SET state = '未完成',
+                 note = '任务中断时仍处于连接准备阶段，尚未发送，可安全续跑',
+                 updated_at = ?1
+             WHERE state = '准备中'
                AND task_id IN (SELECT id FROM tasks WHERE status IN ('执行中', '正在停止'))",
             params![&now],
         )?;
@@ -484,6 +499,7 @@ impl SqliteStore {
             group_annotations: Vec::new(),
             warmup_runs: HashMap::new(),
             auto_reply_rule_stats: HashMap::new(),
+            auto_reply_cooldowns: Vec::new(),
         };
 
         if db_path.is_file() {
@@ -881,12 +897,44 @@ impl SqliteStore {
             }
 
             if table_exists("api_keys") {
-                let mut stmt = conn.prepare(
-                    "SELECT id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at
-                     FROM api_keys ORDER BY created_at DESC",
-                )?;
+                let ak_cols: std::collections::HashSet<String> = conn
+                    .prepare("PRAGMA table_info(api_keys)")
+                    .ok()
+                    .and_then(|mut s| {
+                        s.query_map([], |r| r.get::<_, String>(1))
+                            .ok()
+                            .map(|it| it.flatten().collect())
+                    })
+                    .unwrap_or_default();
+                let tags_expr = if ak_cols.contains("allowed_tags_json") {
+                    "COALESCE(allowed_tags_json, '[]')"
+                } else {
+                    "'[]'"
+                };
+                let sql = format!(
+                    "SELECT id, name, key_prefix, key_hash, role, {tags_expr}, enabled, last_used_at, created_at
+                     FROM api_keys ORDER BY created_at DESC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
                 for row in stmt.query_map([], map_api_key_row)? {
                     snap.api_keys.push(row?);
+                }
+            }
+
+            if table_exists("auto_reply_cooldowns") {
+                let mut stmt = conn.prepare(
+                    "SELECT account_id, user_id, rule_id, last_replied_at_ts FROM auto_reply_cooldowns",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    snap.auto_reply_cooldowns.push(row?);
                 }
             }
 
@@ -1374,10 +1422,10 @@ impl SqliteStore {
                 tx.prepare_cached("DELETE FROM auto_reply_cooldowns WHERE account_id = ?1")?;
             for id in ids {
                 count += del_acc.execute(params![id])?;
-                let _ = del_grp.execute(params![id]);
-                let _ = del_quota.execute(params![id]);
-                let _ = del_notes.execute(params![id]);
-                let _ = del_cd.execute(params![id]);
+                del_grp.execute(params![id])?;
+                del_quota.execute(params![id])?;
+                del_notes.execute(params![id])?;
+                del_cd.execute(params![id])?;
             }
         }
         tx.commit()?;
@@ -1842,7 +1890,7 @@ impl SqliteStore {
 
     pub fn dedup_list(&self, search: Option<&str>, limit: usize) -> AppResult<Vec<DedupEntry>> {
         let conn = self.dedup_conn();
-        let cap = limit.clamp(1, 5000) as i64;
+        let cap = limit.clamp(1, 50_000) as i64;
         let q = search.map(str::trim).filter(|s| !s.is_empty());
         let mut out = Vec::new();
         if let Some(kw) = q {
@@ -1914,6 +1962,37 @@ impl SqliteStore {
         Ok(n > 0)
     }
 
+    /// 批量查询多个 `user_id` 的防重账本状态映射（每 500 个 ID 一批 `IN (...)`，避免 N+1 锁竞争）。
+    pub fn dedup_lookup_statuses(&self, user_ids: &[i64]) -> AppResult<HashMap<i64, String>> {
+        let valid_ids: Vec<i64> = user_ids.iter().copied().filter(|&id| id > 0).collect();
+        if valid_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.dedup_conn();
+        let mut out = HashMap::new();
+        for chunk in valid_ids.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT user_id, status FROM recipients WHERE user_id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let params: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .map(|&id| rusqlite::types::Value::Integer(id))
+                .collect();
+            let rows = stmt.query_map(rusqlite::params_from_iter(params), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (uid, st) = row?;
+                out.insert(uid, st);
+            }
+        }
+        Ok(out)
+    }
+
     /// 在单个 SQLite 事务中批量幂等导入防重账本记录（万条级备份恢复从数十秒提速至毫秒级）。
     pub fn dedup_import_batch(&self, entries: &[DedupEntry]) -> AppResult<usize> {
         if entries.is_empty() {
@@ -1927,9 +2006,17 @@ impl SqliteStore {
                 "INSERT OR IGNORE INTO recipients(user_id, status, sender_id, updated) VALUES(?1, ?2, ?3, ?4)",
             )?;
             for entry in entries {
+                if entry.user_id <= 0 {
+                    continue;
+                }
+                let st = if matches!(entry.status.as_str(), "sent" | "sending" | "blacklist") {
+                    entry.status.as_str()
+                } else {
+                    "sent"
+                };
                 let n = stmt.execute(params![
                     entry.user_id,
-                    entry.status,
+                    st,
                     entry.sender_id,
                     entry.updated
                 ])?;
@@ -2134,8 +2221,10 @@ impl SqliteStore {
 
     pub fn delete_auto_reply_rule(&self, id: &str) -> AppResult<bool> {
         let conn = self.db_conn();
-        let _ = conn.execute("DELETE FROM auto_reply_cooldowns WHERE rule_id = ?1", params![id]);
-        let n = conn.execute("DELETE FROM auto_reply_rules WHERE id = ?1", params![id])?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM auto_reply_cooldowns WHERE rule_id = ?1", params![id])?;
+        let n = tx.execute("DELETE FROM auto_reply_rules WHERE id = ?1", params![id])?;
+        tx.commit()?;
         Ok(n > 0)
     }
 
@@ -2339,21 +2428,29 @@ impl SqliteStore {
         let conn = self.db_conn();
         let tx = conn.unchecked_transaction()?;
         let now = now_str();
+        let mut sets = vec!["updated_at = ?"];
+        if status.is_some() {
+            sets.push("status = ?");
+        }
+        if tag.is_some() {
+            sets.push("tag = ?");
+        }
+        let sql = format!("UPDATE lead_pool SET {} WHERE user_id = ?", sets.join(", "));
         let mut updated = 0usize;
-        for &uid in user_ids {
-            let mut sets = vec!["updated_at = ?".to_string()];
-            let mut vals: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(now.clone())];
-            if let Some(st) = status {
-                sets.push("status = ?".to_string());
-                vals.push(rusqlite::types::Value::Text(st.to_string()));
+        {
+            let mut stmt = tx.prepare(&sql)?;
+            for &uid in user_ids {
+                let mut vals: Vec<rusqlite::types::Value> =
+                    vec![rusqlite::types::Value::Text(now.clone())];
+                if let Some(st) = status {
+                    vals.push(rusqlite::types::Value::Text(st.to_string()));
+                }
+                if let Some(t) = tag {
+                    vals.push(rusqlite::types::Value::Text(t.to_string()));
+                }
+                vals.push(rusqlite::types::Value::Integer(uid));
+                updated += stmt.execute(rusqlite::params_from_iter(vals))?;
             }
-            if let Some(t) = tag {
-                sets.push("tag = ?".to_string());
-                vals.push(rusqlite::types::Value::Text(t.to_string()));
-            }
-            vals.push(rusqlite::types::Value::Integer(uid));
-            let sql = format!("UPDATE lead_pool SET {} WHERE user_id = ?", sets.join(", "));
-            updated += tx.execute(&sql, rusqlite::params_from_iter(vals))?;
         }
         tx.commit()?;
         Ok(updated)
@@ -3057,15 +3154,47 @@ impl SqliteStore {
         filter: &super::LogFilter,
         limit: usize,
     ) -> AppResult<Vec<LogEntry>> {
-        let all = self.read_logs(0)?;
-        let mut filtered: Vec<LogEntry> = all
-            .into_iter()
-            .filter(|l| filter.matches(l))
-            .collect();
-        if limit > 0 && filtered.len() > limit {
-            filtered.truncate(limit);
+        let _guard = self.logs_guard();
+        if !self.logs_path.is_file() {
+            return Ok(Vec::new());
         }
-        Ok(filtered)
+        let file = File::open(&self.logs_path)?;
+        let reader = BufReader::new(file);
+        // 边流式解析边过滤；指定 limit 时仅维护最新 N 条命中记录的环形队列，避免全文件未命中日志常驻内存
+        if limit > 0 {
+            let mut ring: VecDeque<LogEntry> = VecDeque::with_capacity(limit.min(4096));
+            for l in reader.lines().map_while(Result::ok) {
+                let trimmed = l.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(entry) = serde_json::from_str::<LogEntry>(trimmed) {
+                    if filter.matches(&entry) {
+                        if ring.len() == limit {
+                            ring.pop_front();
+                        }
+                        ring.push_back(entry);
+                    }
+                }
+            }
+            let mut out: Vec<LogEntry> = ring.into_iter().collect();
+            out.reverse();
+            return Ok(out);
+        }
+        let mut out = Vec::new();
+        for l in reader.lines().map_while(Result::ok) {
+            let trimmed = l.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(entry) = serde_json::from_str::<LogEntry>(trimmed) {
+                if filter.matches(&entry) {
+                    out.push(entry);
+                }
+            }
+        }
+        out.reverse();
+        Ok(out)
     }
 
     pub fn prune_old_logs(&self, max_keep: usize) -> AppResult<usize> {

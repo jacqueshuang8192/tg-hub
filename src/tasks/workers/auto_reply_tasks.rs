@@ -7,7 +7,7 @@
 //! - 内置 `(account_id, dialog_id)` 冷却窗口防刷屏死循环，支持 Spintax、可选配图 `copy_media` 复用与高意向告警。
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{Local, Utc};
@@ -248,8 +248,6 @@ pub struct AutoReplyTaskConfig {
 
 pub use crate::models::AutoReplyRuleHitStats;
 
-static RULE_HIT_STATS_LOCK: StdMutex<()> = StdMutex::new(());
-
 /// 读取全部自动回复规则的持久化命中统计台账（存放在 `app_meta` 中，自动随双引擎备份与迁移保留）。
 pub fn load_auto_reply_rule_stats(
     storage: &crate::storage::Storage,
@@ -273,7 +271,9 @@ pub fn record_auto_reply_rule_hit(
     if rid.is_empty() {
         return;
     }
-    let _guard = RULE_HIT_STATS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::storage::Storage::auto_reply_rule_stats_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut map = load_auto_reply_rule_stats(storage);
     let entry = map.entry(rid.to_string()).or_default();
     entry.hit_count = entry.hit_count.saturating_add(1);
@@ -294,7 +294,9 @@ pub fn reset_auto_reply_rule_stats(
     storage: &crate::storage::Storage,
     rule_id: Option<&str>,
 ) -> usize {
-    let _guard = RULE_HIT_STATS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::storage::Storage::auto_reply_rule_stats_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut map = load_auto_reply_rule_stats(storage);
     let cleared = match rule_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(rid) => usize::from(map.remove(rid).is_some()),

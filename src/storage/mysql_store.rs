@@ -19,7 +19,16 @@ use crate::models::{
 };
 
 use super::sqlite_store::SqliteSnapshot;
-use super::{MysqlTestResult, SqliteMigrationReport, escape_like_pattern, now_str};
+use super::{MysqlTestResult, SqliteMigrationReport, Storage, escape_like_pattern, now_str};
+
+/// 按 Unicode 字符数安全截断写入 MySQL `VARCHAR(N)` 列的文本，避免严格模式（`STRICT_TRANS_TABLES`）下因超长报错中止更新。
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        s.chars().take(max_chars).collect()
+    }
+}
 
 pub struct MysqlStore {
     pool: Pool,
@@ -459,6 +468,9 @@ impl MysqlStore {
             "ALTER TABLE dialog_notes ADD COLUMN follow_up_at VARCHAR(32) NOT NULL DEFAULT ''",
         );
         let _ = conn.query_drop("ALTER TABLE lead_pool ADD KEY idx_lead_pool_status (status)");
+        let _ = conn.query_drop(
+            "ALTER TABLE api_keys ADD COLUMN allowed_tags_json VARCHAR(1024) NOT NULL DEFAULT '[]'",
+        );
         Ok(())
     }
 
@@ -471,6 +483,17 @@ impl MysqlStore {
                  ti.note = '任务中断时未收到确认，请核实；不会自动重做此项',
                  ti.updated_at = ?
              WHERE ti.state IN ('发送中', '执行中', '加入中')
+               AND t.status IN ('执行中', '正在停止')",
+            (&now,),
+        )?;
+        // 连接/准备阶段尚未发起实际发送的明细重置为「未完成」，避免永久卡在「准备中」并支持安全续跑
+        conn.exec_drop(
+            "UPDATE task_items ti
+             INNER JOIN tasks t ON ti.task_id = t.id
+             SET ti.state = '未完成',
+                 ti.note = '任务中断时仍处于连接准备阶段，尚未发送，可安全续跑',
+                 ti.updated_at = ?
+             WHERE ti.state = '准备中'
                AND t.status IN ('执行中', '正在停止')",
             (&now,),
         )?;
@@ -674,10 +697,12 @@ impl MysqlStore {
     pub fn upsert_scheduled_job(&self, job: &ScheduledJob) -> AppResult<()> {
         let pj = serde_json::to_string(&job.payload).unwrap_or_else(|_| "{}".into());
         let en = if job.enabled { 1i64 } else { 0i64 };
+        let safe_name = truncate_chars(&job.name, 255);
+        let safe_status = truncate_chars(&job.last_status, 255);
         let mut conn = self.conn()?;
         let params: Vec<Value> = vec![
             job.id.clone().into(),
-            job.name.clone().into(),
+            safe_name.clone().into(),
             job.job_type.clone().into(),
             job.schedule_kind.clone().into(),
             job.run_at.clone().into(),
@@ -685,11 +710,11 @@ impl MysqlStore {
             en.into(),
             pj.clone().into(),
             job.last_run_at.clone().into(),
-            job.last_status.clone().into(),
+            safe_status.clone().into(),
             job.created_at.clone().into(),
             job.updated_at.clone().into(),
             // ON DUPLICATE KEY UPDATE params:
-            job.name.clone().into(),
+            safe_name.into(),
             job.job_type.clone().into(),
             job.schedule_kind.clone().into(),
             job.run_at.clone().into(),
@@ -697,7 +722,7 @@ impl MysqlStore {
             en.into(),
             pj.into(),
             job.last_run_at.clone().into(),
-            job.last_status.clone().into(),
+            safe_status.into(),
             job.updated_at.clone().into(),
         ];
         conn.exec_drop(
@@ -734,16 +759,17 @@ impl MysqlStore {
         last_status: &str,
         disable_after: bool,
     ) -> AppResult<()> {
+        let safe_status = truncate_chars(last_status, 255);
         let mut conn = self.conn()?;
         if disable_after {
             conn.exec_drop(
                 "UPDATE scheduled_jobs SET last_run_at=?, last_status=?, enabled=0, updated_at=? WHERE id=?",
-                (last_run_at, last_status, now_str(), id),
+                (last_run_at, &safe_status, now_str(), id),
             )?;
         } else {
             conn.exec_drop(
                 "UPDATE scheduled_jobs SET last_run_at=?, last_status=?, updated_at=? WHERE id=?",
-                (last_run_at, last_status, now_str(), id),
+                (last_run_at, &safe_status, now_str(), id),
             )?;
         }
         Ok(())
@@ -891,10 +917,10 @@ impl MysqlStore {
         for id in ids {
             tx.exec_drop(&del_acc, (id,))?;
             count += tx.affected_rows() as usize;
-            let _ = tx.exec_drop(&del_grp, (id,));
-            let _ = tx.exec_drop(&del_quota, (id,));
-            let _ = tx.exec_drop(&del_notes, (id,));
-            let _ = tx.exec_drop(&del_cd, (id,));
+            tx.exec_drop(&del_grp, (id,))?;
+            tx.exec_drop(&del_quota, (id,))?;
+            tx.exec_drop(&del_notes, (id,))?;
+            tx.exec_drop(&del_cd, (id,))?;
         }
         tx.commit()?;
         Ok(count)
@@ -1017,14 +1043,19 @@ impl MysqlStore {
             "INSERT INTO account_daily_quotas(account_id, day, direct_sent, broadcast_sent, group_joins, group_invites, updated_at)
              VALUES(?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
-                direct_sent = GREATEST(direct_sent, VALUES(direct_sent)),
-                broadcast_sent = GREATEST(broadcast_sent, VALUES(broadcast_sent)),
-                group_joins = GREATEST(group_joins, VALUES(group_joins)),
-                group_invites = GREATEST(group_invites, VALUES(group_invites)),
-                updated_at = VALUES(updated_at)",
+                direct_sent = GREATEST(direct_sent, ?),
+                broadcast_sent = GREATEST(broadcast_sent, ?),
+                group_joins = GREATEST(group_joins, ?),
+                group_invites = GREATEST(group_invites, ?),
+                updated_at = ?",
             (
                 &row.account_id,
                 &row.day,
+                row.direct_sent as i64,
+                row.broadcast_sent as i64,
+                row.group_joins as i64,
+                row.group_invites as i64,
+                &row.updated_at,
                 row.direct_sent as i64,
                 row.broadcast_sent as i64,
                 row.group_joins as i64,
@@ -1108,14 +1139,14 @@ impl MysqlStore {
         let stats = serde_json::to_string(&task.stats).unwrap_or_else(|_| "{}".into());
         let params: Vec<Value> = vec![
             task.id.clone().into(),
-            task.name.clone().into(),
+            truncate_chars(&task.name, 255).into(),
             task.kind.as_str().into(),
-            task.status.clone().into(),
+            truncate_chars(&task.status, 64).into(),
             task.created_at.clone().into(),
             task.updated_at.clone().into(),
             task.hold_until.into(),
             task.summary.clone().into(),
-            task.countdown.clone().into(),
+            truncate_chars(&task.countdown, 128).into(),
             (task.total as i64).into(),
             (task.processed as i64).into(),
             (task.succeeded as i64).into(),
@@ -1138,16 +1169,19 @@ impl MysqlStore {
     fn upsert_task_for_migration(&self, task: &TaskRecord) -> AppResult<()> {
         let cfg = serde_json::to_string(&task.config).unwrap_or_else(|_| "{}".into());
         let stats = serde_json::to_string(&task.stats).unwrap_or_else(|_| "{}".into());
+        let safe_name = truncate_chars(&task.name, 255);
+        let safe_status = truncate_chars(&task.status, 64);
+        let safe_countdown = truncate_chars(&task.countdown, 128);
         let params: Vec<Value> = vec![
             task.id.clone().into(),
-            task.name.clone().into(),
+            safe_name.clone().into(),
             task.kind.as_str().into(),
-            task.status.clone().into(),
+            safe_status.clone().into(),
             task.created_at.clone().into(),
             task.updated_at.clone().into(),
             task.hold_until.into(),
             task.summary.clone().into(),
-            task.countdown.clone().into(),
+            safe_countdown.clone().into(),
             (task.total as i64).into(),
             (task.processed as i64).into(),
             (task.succeeded as i64).into(),
@@ -1156,12 +1190,12 @@ impl MysqlStore {
             cfg.clone().into(),
             stats.clone().into(),
             // ON DUPLICATE KEY UPDATE
-            task.name.clone().into(),
-            task.status.clone().into(),
+            safe_name.into(),
+            safe_status.into(),
             task.updated_at.clone().into(),
             task.hold_until.into(),
             task.summary.clone().into(),
-            task.countdown.clone().into(),
+            safe_countdown.into(),
             (task.total as i64).into(),
             (task.processed as i64).into(),
             (task.succeeded as i64).into(),
@@ -1189,12 +1223,12 @@ impl MysqlStore {
         let cfg = serde_json::to_string(&task.config).unwrap_or_else(|_| "{}".into());
         let stats = serde_json::to_string(&task.stats).unwrap_or_else(|_| "{}".into());
         let params: Vec<Value> = vec![
-            task.name.clone().into(),
-            task.status.clone().into(),
+            truncate_chars(&task.name, 255).into(),
+            truncate_chars(&task.status, 64).into(),
             task.updated_at.clone().into(),
             task.hold_until.into(),
             task.summary.clone().into(),
-            task.countdown.clone().into(),
+            truncate_chars(&task.countdown, 128).into(),
             (task.total as i64).into(),
             (task.processed as i64).into(),
             (task.succeeded as i64).into(),
@@ -1217,10 +1251,11 @@ impl MysqlStore {
     }
 
     pub fn rename_task(&self, id: &str, name: &str) -> AppResult<bool> {
+        let safe_name = truncate_chars(name, 255);
         let mut conn = self.conn()?;
         conn.exec_drop(
             "UPDATE tasks SET name=?, updated_at=? WHERE id=?",
-            (name, now_str(), id),
+            (&safe_name, now_str(), id),
         )?;
         Ok(conn.affected_rows() > 0)
     }
@@ -1266,22 +1301,25 @@ impl MysqlStore {
     }
 
     pub fn upsert_task_item(&self, item: &TaskItemRecord) -> AppResult<()> {
+        let safe_acc = truncate_chars(&item.account_label, 255);
+        let safe_tgt = truncate_chars(&item.target_label, 255);
+        let safe_state = truncate_chars(&item.state, 64);
         let params: Vec<Value> = vec![
             item.task_id.clone().into(),
-            item.item_key.clone().into(),
+            truncate_chars(&item.item_key, 191).into(),
             item.seq.into(),
-            item.account_label.clone().into(),
-            item.target_label.clone().into(),
-            item.state.clone().into(),
+            safe_acc.clone().into(),
+            safe_tgt.clone().into(),
+            safe_state.clone().into(),
             item.note.clone().into(),
             item.updated_at.clone().into(),
             // ON DUPLICATE KEY UPDATE
             item.seq.into(),
-            item.account_label.clone().into(),
-            item.account_label.clone().into(),
-            item.target_label.clone().into(),
-            item.target_label.clone().into(),
-            item.state.clone().into(),
+            safe_acc.clone().into(),
+            safe_acc.into(),
+            safe_tgt.clone().into(),
+            safe_tgt.into(),
+            safe_state.into(),
             item.note.clone().into(),
             item.updated_at.clone().into(),
         ];
@@ -1504,6 +1542,47 @@ impl MysqlStore {
         Ok(conn.affected_rows() > 0)
     }
 
+    /// 供整库备份导出全量私信防重账本（避免 50,000 行查询上限静默截断）。
+    pub fn list_all_dedup_entries(&self) -> AppResult<Vec<DedupEntry>> {
+        let mut conn = self.conn()?;
+        let rows: Vec<DedupEntry> = conn.query_map(
+            "SELECT user_id, status, sender_id, updated FROM dedup_recipients ORDER BY updated DESC",
+            |mut r: Row| DedupEntry {
+                user_id: col_i64(&mut r, 0),
+                status: col_str(&mut r, 1),
+                sender_id: col_i64(&mut r, 2),
+                updated: col_str(&mut r, 3),
+            },
+        )?;
+        Ok(rows)
+    }
+
+    /// 批量查询多个 `user_id` 的防重账本状态映射（每 500 个 ID 一批 `IN (...)`，消除列表筛选 N+1 网络往返）。
+    pub fn dedup_lookup_statuses(&self, user_ids: &[i64]) -> AppResult<HashMap<i64, String>> {
+        let valid_ids: Vec<i64> = user_ids.iter().copied().filter(|&id| id > 0).collect();
+        if valid_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut conn = self.conn()?;
+        let mut out = HashMap::new();
+        for chunk in valid_ids.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT user_id, status FROM dedup_recipients WHERE user_id IN ({placeholders})"
+            );
+            let params: Vec<Value> = chunk.iter().map(|&id| id.into()).collect();
+            let rows: Vec<(i64, String)> = conn.exec_map(&sql, params, |mut r: Row| {
+                (col_i64(&mut r, 0), col_str(&mut r, 1))
+            })?;
+            for (uid, st) in rows {
+                out.insert(uid, st);
+            }
+        }
+        Ok(out)
+    }
+
     /// 按 1000 条分批事务 + 预编译语句幂等导入防重账本记录，避免单次大事务撑爆 undo 日志或网络往返瓶颈。
     pub fn dedup_import_batch(&self, entries: &[DedupEntry]) -> AppResult<usize> {
         if entries.is_empty() {
@@ -1517,7 +1596,15 @@ impl MysqlStore {
                 "INSERT IGNORE INTO dedup_recipients(user_id, status, sender_id, updated) VALUES(?, ?, ?, ?)",
             )?;
             for entry in chunk {
-                tx.exec_drop(&stmt, (entry.user_id, &entry.status, entry.sender_id, &entry.updated))?;
+                if entry.user_id <= 0 {
+                    continue;
+                }
+                let st = if matches!(entry.status.as_str(), "sent" | "sending" | "blacklist") {
+                    entry.status.as_str()
+                } else {
+                    "sent"
+                };
+                tx.exec_drop(&stmt, (entry.user_id, st, entry.sender_id, &entry.updated))?;
                 if tx.affected_rows() > 0 {
                     inserted += 1;
                 }
@@ -1724,9 +1811,12 @@ impl MysqlStore {
 
     pub fn delete_auto_reply_rule(&self, id: &str) -> AppResult<bool> {
         let mut conn = self.conn()?;
-        let _ = conn.exec_drop("DELETE FROM auto_reply_cooldowns WHERE rule_id = ?", (id,));
-        conn.exec_drop("DELETE FROM auto_reply_rules WHERE id = ?", (id,))?;
-        Ok(conn.affected_rows() > 0)
+        let mut tx = conn.start_transaction(TxOpts::default())?;
+        tx.exec_drop("DELETE FROM auto_reply_cooldowns WHERE rule_id = ?", (id,))?;
+        tx.exec_drop("DELETE FROM auto_reply_rules WHERE id = ?", (id,))?;
+        let deleted = tx.affected_rows() > 0;
+        tx.commit()?;
+        Ok(deleted)
     }
 
     // ---------- Persistent Auto-Reply Cooldowns ----------
@@ -1757,8 +1847,8 @@ impl MysqlStore {
         conn.exec_drop(
             "INSERT INTO auto_reply_cooldowns(account_id, user_id, rule_id, last_replied_at_ts)
              VALUES(?, ?, ?, ?)
-             ON DUPLICATE KEY UPDATE last_replied_at_ts = VALUES(last_replied_at_ts)",
-            (account_id, user_id, rule_id, ts),
+             ON DUPLICATE KEY UPDATE last_replied_at_ts = ?",
+            (account_id, user_id, rule_id, ts, ts),
         )?;
         Ok(())
     }
@@ -1788,20 +1878,20 @@ impl MysqlStore {
                     is_premium, tag, status, note, follow_up_count, last_contacted_at, last_variant, created_at, updated_at
                  ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                  ON DUPLICATE KEY UPDATE
-                    username = IF(VALUES(username) != '', VALUES(username), username),
-                    name = IF(VALUES(name) != '', VALUES(name), name),
-                    phone = IF(VALUES(phone) != '', VALUES(phone), phone),
-                    source_group = IF(VALUES(source_group) != '', VALUES(source_group), source_group),
-                    source = IF(VALUES(source) != '', VALUES(source), source),
-                    last_seen_label = IF(VALUES(last_seen_label) != '', VALUES(last_seen_label), last_seen_label),
-                    is_premium = GREATEST(is_premium, VALUES(is_premium)),
-                    tag = IF(VALUES(tag) != '', VALUES(tag), tag),
-                    status = IF(VALUES(status) != '' AND VALUES(status) != 'new', VALUES(status), status),
-                    note = IF(VALUES(note) != '', VALUES(note), note),
-                    follow_up_count = GREATEST(COALESCE(follow_up_count, 0), VALUES(follow_up_count)),
-                    last_contacted_at = IF(VALUES(last_contacted_at) != '', VALUES(last_contacted_at), COALESCE(last_contacted_at, '')),
-                    last_variant = IF(VALUES(last_variant) != '', VALUES(last_variant), COALESCE(last_variant, '')),
-                    updated_at = VALUES(updated_at)",
+                    username = IF(? != '', ?, username),
+                    name = IF(? != '', ?, name),
+                    phone = IF(? != '', ?, phone),
+                    source_group = IF(? != '', ?, source_group),
+                    source = IF(? != '', ?, source),
+                    last_seen_label = IF(? != '', ?, last_seen_label),
+                    is_premium = GREATEST(is_premium, ?),
+                    tag = IF(? != '', ?, tag),
+                    status = IF(? != '' AND ? != 'new', ?, status),
+                    note = IF(? != '', ?, note),
+                    follow_up_count = GREATEST(COALESCE(follow_up_count, 0), ?),
+                    last_contacted_at = IF(? != '', ?, COALESCE(last_contacted_at, '')),
+                    last_variant = IF(? != '', ?, COALESCE(last_variant, '')),
+                    updated_at = ?",
             )?;
             for e in chunk {
                 if e.user_id <= 0 {
@@ -1810,24 +1900,63 @@ impl MysqlStore {
                 let st = if e.status.trim().is_empty() {
                     "new".to_string()
                 } else {
-                    e.status.trim().to_string()
+                    truncate_chars(e.status.trim(), 32)
                 };
+                let username = truncate_chars(&e.username, 191);
+                let name = truncate_chars(&e.name, 255);
+                let phone = truncate_chars(&e.phone, 64);
+                let source_group = truncate_chars(&e.source_group, 255);
+                let source = truncate_chars(&e.source, 64);
+                let last_seen = truncate_chars(&e.last_seen_label, 64);
+                let is_prem = if e.is_premium { 1i64 } else { 0i64 };
+                let tag = truncate_chars(&e.tag, 64);
+                let note = truncate_chars(&e.note, 512);
+                let fu_cnt = e.follow_up_count as i64;
+                let last_contacted = truncate_chars(&e.last_contacted_at, 32);
+                let last_variant = truncate_chars(&e.last_variant, 128);
                 let params: Vec<Value> = vec![
                     e.user_id.into(),
-                    e.username.clone().into(),
-                    e.name.clone().into(),
-                    e.phone.clone().into(),
-                    e.source_group.clone().into(),
-                    e.source.clone().into(),
-                    e.last_seen_label.clone().into(),
-                    (if e.is_premium { 1i64 } else { 0i64 }).into(),
-                    e.tag.clone().into(),
-                    st.into(),
-                    e.note.clone().into(),
-                    (e.follow_up_count as i64).into(),
-                    e.last_contacted_at.clone().into(),
-                    e.last_variant.clone().into(),
+                    username.clone().into(),
+                    name.clone().into(),
+                    phone.clone().into(),
+                    source_group.clone().into(),
+                    source.clone().into(),
+                    last_seen.clone().into(),
+                    is_prem.into(),
+                    tag.clone().into(),
+                    st.clone().into(),
+                    note.clone().into(),
+                    fu_cnt.into(),
+                    last_contacted.clone().into(),
+                    last_variant.clone().into(),
                     e.created_at.clone().into(),
+                    e.updated_at.clone().into(),
+                    // ON DUPLICATE KEY UPDATE params (MySQL 8.4/9.x & MariaDB 兼容，无 VALUES() 弃用告警):
+                    username.clone().into(),
+                    username.into(),
+                    name.clone().into(),
+                    name.into(),
+                    phone.clone().into(),
+                    phone.into(),
+                    source_group.clone().into(),
+                    source_group.into(),
+                    source.clone().into(),
+                    source.into(),
+                    last_seen.clone().into(),
+                    last_seen.into(),
+                    is_prem.into(),
+                    tag.clone().into(),
+                    tag.into(),
+                    st.clone().into(),
+                    st.clone().into(),
+                    st.into(),
+                    note.clone().into(),
+                    note.into(),
+                    fu_cnt.into(),
+                    last_contacted.clone().into(),
+                    last_contacted.into(),
+                    last_variant.clone().into(),
+                    last_variant.into(),
                     e.updated_at.clone().into(),
                 ];
                 tx.exec_drop(&stmt, params)?;
@@ -1836,6 +1965,19 @@ impl MysqlStore {
             tx.commit()?;
         }
         Ok(count)
+    }
+
+    /// 供整库备份导出全量 CRM 线索池（避免查询上限截断）。
+    pub fn list_all_leads(&self) -> AppResult<Vec<LeadPoolEntry>> {
+        let mut conn = self.conn()?;
+        let rows: Vec<LeadPoolEntry> = conn.query_map(
+            "SELECT user_id, username, name, phone, source_group, source, last_seen_label,
+                    is_premium, tag, status, note, created_at, updated_at,
+                    COALESCE(follow_up_count, 0), COALESCE(last_contacted_at, ''), COALESCE(last_variant, '')
+             FROM lead_pool ORDER BY updated_at DESC",
+            map_lead_pool_row,
+        )?;
+        Ok(rows)
     }
 
     pub fn list_leads(
@@ -1889,15 +2031,15 @@ impl MysqlStore {
         let mut params: Vec<Value> = vec![now.into()];
         if let Some(st) = status {
             sets.push("status = ?".to_string());
-            params.push(st.to_string().into());
+            params.push(truncate_chars(st, 32).into());
         }
         if let Some(t) = tag {
             sets.push("tag = ?".to_string());
-            params.push(t.to_string().into());
+            params.push(truncate_chars(t, 64).into());
         }
         if let Some(n) = note {
             sets.push("note = ?".to_string());
-            params.push(n.to_string().into());
+            params.push(truncate_chars(n, 512).into());
         }
         params.push(user_id.into());
         let sql = format!("UPDATE lead_pool SET {} WHERE user_id = ?", sets.join(", "));
@@ -1914,27 +2056,36 @@ impl MysqlStore {
         if user_ids.is_empty() || (status.is_none() && tag.is_none()) {
             return Ok(0);
         }
+        let mut sets = vec!["updated_at = ?"];
+        let clean_status = status.map(|st| truncate_chars(st, 32));
+        let clean_tag = tag.map(|t| truncate_chars(t, 64));
+        if clean_status.is_some() {
+            sets.push("status = ?");
+        }
+        if clean_tag.is_some() {
+            sets.push("tag = ?");
+        }
+        let sql = format!("UPDATE lead_pool SET {} WHERE user_id = ?", sets.join(", "));
         let mut conn = self.conn()?;
-        let mut tx = conn.start_transaction(TxOpts::default())?;
         let now = now_str();
         let mut updated = 0usize;
-        for &uid in user_ids {
-            let mut sets = vec!["updated_at = ?".to_string()];
-            let mut params: Vec<Value> = vec![now.clone().into()];
-            if let Some(st) = status {
-                sets.push("status = ?".to_string());
-                params.push(st.to_string().into());
+        for chunk in user_ids.chunks(500) {
+            let mut tx = conn.start_transaction(TxOpts::default())?;
+            let stmt = tx.prep(&sql)?;
+            for &uid in chunk {
+                let mut params: Vec<Value> = vec![now.clone().into()];
+                if let Some(ref st) = clean_status {
+                    params.push(st.clone().into());
+                }
+                if let Some(ref t) = clean_tag {
+                    params.push(t.clone().into());
+                }
+                params.push(uid.into());
+                tx.exec_drop(&stmt, params)?;
+                updated += tx.affected_rows() as usize;
             }
-            if let Some(t) = tag {
-                sets.push("tag = ?".to_string());
-                params.push(t.to_string().into());
-            }
-            params.push(uid.into());
-            let sql = format!("UPDATE lead_pool SET {} WHERE user_id = ?", sets.join(", "));
-            tx.exec_drop(&sql, params)?;
-            updated += tx.affected_rows() as usize;
+            tx.commit()?;
         }
-        tx.commit()?;
         Ok(updated)
     }
 
@@ -2048,13 +2199,16 @@ impl MysqlStore {
             return Ok(0);
         }
         let mut conn = self.conn()?;
-        let mut tx = conn.start_transaction(TxOpts::default())?;
         let mut removed = 0usize;
-        for &uid in user_ids {
-            tx.exec_drop("DELETE FROM lead_pool WHERE user_id = ?", (uid,))?;
-            removed += tx.affected_rows() as usize;
+        for chunk in user_ids.chunks(500) {
+            let mut tx = conn.start_transaction(TxOpts::default())?;
+            let stmt = tx.prep("DELETE FROM lead_pool WHERE user_id = ?")?;
+            for &uid in chunk {
+                tx.exec_drop(&stmt, (uid,))?;
+                removed += tx.affected_rows() as usize;
+            }
+            tx.commit()?;
         }
-        tx.commit()?;
         Ok(removed)
     }
 
@@ -2124,24 +2278,52 @@ impl MysqlStore {
         }))
     }
 
+    /// 供整库备份导出全量客服会话认领与备注（避免 5,000 行查询上限截断）。
+    pub fn list_all_dialog_notes(&self) -> AppResult<Vec<DialogNoteRecord>> {
+        let mut conn = self.conn()?;
+        let rows: Vec<DialogNoteRecord> = conn.query_map(
+            "SELECT account_id, dialog_id, assignee, note, status, follow_up_at, updated_at
+             FROM dialog_notes ORDER BY updated_at DESC",
+            |mut r: Row| DialogNoteRecord {
+                account_id: col_str(&mut r, 0),
+                dialog_id: col_i64(&mut r, 1),
+                assignee: col_str(&mut r, 2),
+                note: col_str(&mut r, 3),
+                status: col_str(&mut r, 4),
+                follow_up_at: col_str(&mut r, 5),
+                updated_at: col_str(&mut r, 6),
+            },
+        )?;
+        Ok(rows)
+    }
+
     pub fn upsert_dialog_note(&self, rec: &DialogNoteRecord) -> AppResult<()> {
+        let safe_assignee = truncate_chars(&rec.assignee, 64);
+        let safe_note = truncate_chars(&rec.note, 512);
+        let safe_status = truncate_chars(&rec.status, 32);
+        let safe_fu = truncate_chars(&rec.follow_up_at, 32);
         let mut conn = self.conn()?;
         conn.exec_drop(
             "INSERT INTO dialog_notes(account_id, dialog_id, assignee, note, status, follow_up_at, updated_at)
              VALUES(?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
-                assignee = VALUES(assignee),
-                note = VALUES(note),
-                status = VALUES(status),
-                follow_up_at = VALUES(follow_up_at),
-                updated_at = VALUES(updated_at)",
+                assignee = ?,
+                note = ?,
+                status = ?,
+                follow_up_at = ?,
+                updated_at = ?",
             (
                 &rec.account_id,
                 rec.dialog_id,
-                &rec.assignee,
-                &rec.note,
-                &rec.status,
-                &rec.follow_up_at,
+                &safe_assignee,
+                &safe_note,
+                &safe_status,
+                &safe_fu,
+                &rec.updated_at,
+                &safe_assignee,
+                &safe_note,
+                &safe_status,
+                &safe_fu,
                 &rec.updated_at,
             ),
         )?;
@@ -2193,35 +2375,56 @@ impl MysqlStore {
                 status, latency_ms, last_checked_at, last_error, note, created_at, updated_at
              ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
              ON DUPLICATE KEY UPDATE
-                name = VALUES(name),
-                proxy_type = VALUES(proxy_type),
-                addr = VALUES(addr),
-                port = VALUES(port),
-                username = VALUES(username),
-                password = VALUES(password),
-                status = VALUES(status),
-                latency_ms = VALUES(latency_ms),
-                last_checked_at = VALUES(last_checked_at),
-                last_error = VALUES(last_error),
-                note = VALUES(note),
-                updated_at = VALUES(updated_at)",
+                name = ?,
+                proxy_type = ?,
+                addr = ?,
+                port = ?,
+                username = ?,
+                password = ?,
+                status = ?,
+                latency_ms = ?,
+                last_checked_at = ?,
+                last_error = ?,
+                note = ?,
+                updated_at = ?",
         )?;
         let mut count = 0usize;
         for e in entries {
+            let safe_name = truncate_chars(&e.name, 128);
+            let safe_pt = e.proxy_type.as_str().to_string();
+            let safe_addr = truncate_chars(&e.addr, 255);
+            let safe_user = truncate_chars(&e.username, 191);
+            let safe_pass = truncate_chars(&e.password, 255);
+            let safe_status = truncate_chars(&e.status, 32);
+            let safe_err = truncate_chars(&e.last_error, 255);
+            let safe_note = truncate_chars(&e.note, 255);
             let params: Vec<Value> = vec![
-                e.id.clone().into(),
-                e.name.clone().into(),
-                e.proxy_type.as_str().to_string().into(),
-                e.addr.clone().into(),
+                truncate_chars(&e.id, 64).into(),
+                safe_name.clone().into(),
+                safe_pt.clone().into(),
+                safe_addr.clone().into(),
                 (e.port as i64).into(),
-                e.username.clone().into(),
-                e.password.clone().into(),
-                e.status.clone().into(),
+                safe_user.clone().into(),
+                safe_pass.clone().into(),
+                safe_status.clone().into(),
                 (e.latency_ms as i64).into(),
                 e.last_checked_at.clone().into(),
-                e.last_error.clone().into(),
-                e.note.clone().into(),
+                safe_err.clone().into(),
+                safe_note.clone().into(),
                 e.created_at.clone().into(),
+                e.updated_at.clone().into(),
+                // ON DUPLICATE KEY UPDATE params:
+                safe_name.into(),
+                safe_pt.into(),
+                safe_addr.into(),
+                (e.port as i64).into(),
+                safe_user.into(),
+                safe_pass.into(),
+                safe_status.into(),
+                (e.latency_ms as i64).into(),
+                e.last_checked_at.clone().into(),
+                safe_err.into(),
+                safe_note.into(),
                 e.updated_at.clone().into(),
             ];
             tx.exec_drop(&stmt, params)?;
@@ -2240,11 +2443,13 @@ impl MysqlStore {
     ) -> AppResult<()> {
         let mut conn = self.conn()?;
         let now = now_str();
+        let safe_status = truncate_chars(status, 32);
+        let safe_err = truncate_chars(last_error, 255);
         conn.exec_drop(
             "UPDATE proxy_pool
              SET status = ?, latency_ms = ?, last_checked_at = ?, last_error = ?, updated_at = ?
              WHERE id = ?",
-            (status, latency_ms as i64, &now, last_error, &now, id),
+            (&safe_status, latency_ms as i64, &now, &safe_err, &now, id),
         )?;
         Ok(())
     }
@@ -2272,11 +2477,11 @@ impl MysqlStore {
         let entry = LogEntry {
             id: uuid::Uuid::new_v4().to_string(),
             time: now_str(),
-            phone: phone.to_string(),
-            op: op.to_string(),
-            state: state.to_string(),
+            phone: truncate_chars(phone, 64),
+            op: truncate_chars(op, 255),
+            state: truncate_chars(state, 64),
             note: note.to_string(),
-            operator: operator.to_string(),
+            operator: truncate_chars(operator, 64),
         };
         let mut conn = self.conn()?;
         conn.exec_drop(
@@ -2487,7 +2692,11 @@ impl MysqlStore {
 
     // ---------- SQLite -> MySQL Idempotent Migration ----------
 
-    pub fn import_sqlite_snapshot(&self, snap: SqliteSnapshot) -> AppResult<SqliteMigrationReport> {
+    pub fn import_sqlite_snapshot(
+        &self,
+        snap: SqliteSnapshot,
+        admin_username: &str,
+    ) -> AppResult<SqliteMigrationReport> {
         let mut report = SqliteMigrationReport::default();
 
         if let Some(ref s) = snap.app_settings {
@@ -2532,39 +2741,37 @@ impl MysqlStore {
         }
 
         for user in &snap.panel_users {
-            let uname = user.username.trim();
-            if uname.is_empty()
-                || uname.eq_ignore_ascii_case("admin")
-                || user.password_hash.trim().is_empty()
-            {
+            if !Storage::is_restored_panel_user_valid(user, admin_username) {
                 continue;
             }
-            if let Ok(Some(existing)) = self.get_panel_user_by_username(uname) {
+            if let Ok(Some(existing)) = self.get_panel_user_by_username(user.username.trim()) {
                 if existing.id != user.id {
                     continue;
                 }
             }
             let mut clean_user = user.clone();
-            let mut seen_tags = std::collections::HashSet::new();
-            clean_user.allowed_tags = user
-                .allowed_tags
-                .iter()
-                .map(|t| t.trim().trim_start_matches('#').trim().to_string())
-                .filter(|t| !t.is_empty() && seen_tags.insert(t.to_lowercase()))
-                .collect();
+            clean_user.allowed_tags = Storage::normalize_restored_tags(clean_user.allowed_tags);
             self.upsert_panel_user(&clean_user)?;
             report.panel_users += 1;
         }
 
+        let mut migrated_task_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(snap.tasks.len());
         for task in &snap.tasks {
             self.upsert_task_for_migration(task)?;
+            migrated_task_ids.insert(task.id.clone());
             report.tasks += 1;
         }
 
-        // 每 1,000 条为一个事务并复用预编译语句导入任务明细，避免万条级迁移逐条往返触发 HTTP 超时
-        if !snap.task_items.is_empty() {
+        // 每 1,000 条为一个事务并复用预编译语句导入任务明细；过滤 SQLite 遗留孤儿明细，避免触发 MySQL 外键报错中断整次迁移
+        let valid_task_items: Vec<&TaskItemRecord> = snap
+            .task_items
+            .iter()
+            .filter(|it| migrated_task_ids.contains(&it.task_id))
+            .collect();
+        if !valid_task_items.is_empty() {
             let mut conn = self.conn()?;
-            for chunk in snap.task_items.chunks(1000) {
+            for chunk in valid_task_items.chunks(1000) {
                 let mut tx = conn.start_transaction(TxOpts::default())?;
                 let stmt = tx.prep(
                     "INSERT INTO task_items(task_id, item_key, seq, account_label, target_label, state, note, updated_at)
@@ -2578,21 +2785,24 @@ impl MysqlStore {
                         updated_at=?",
                 )?;
                 for item in chunk {
+                    let safe_acc = truncate_chars(&item.account_label, 255);
+                    let safe_tgt = truncate_chars(&item.target_label, 255);
+                    let safe_state = truncate_chars(&item.state, 64);
                     let params: Vec<Value> = vec![
                         item.task_id.clone().into(),
-                        item.item_key.clone().into(),
+                        truncate_chars(&item.item_key, 191).into(),
                         item.seq.into(),
-                        item.account_label.clone().into(),
-                        item.target_label.clone().into(),
-                        item.state.clone().into(),
+                        safe_acc.clone().into(),
+                        safe_tgt.clone().into(),
+                        safe_state.clone().into(),
                         item.note.clone().into(),
                         item.updated_at.clone().into(),
                         item.seq.into(),
-                        item.account_label.clone().into(),
-                        item.account_label.clone().into(),
-                        item.target_label.clone().into(),
-                        item.target_label.clone().into(),
-                        item.state.clone().into(),
+                        safe_acc.clone().into(),
+                        safe_acc.into(),
+                        safe_tgt.clone().into(),
+                        safe_tgt.into(),
+                        safe_state.into(),
                         item.note.clone().into(),
                         item.updated_at.clone().into(),
                     ];
@@ -2605,29 +2815,7 @@ impl MysqlStore {
 
         // 每 1,000 条为一个事务并复用预编译语句，大幅提升大账本 SQLite -> MySQL 迁移速度
         if !snap.dedup_entries.is_empty() {
-            let mut conn = self.conn()?;
-            for chunk in snap.dedup_entries.chunks(1000) {
-                let mut tx = conn.start_transaction(TxOpts::default())?;
-                let stmt = tx.prep(
-                    "INSERT IGNORE INTO dedup_recipients(user_id, status, sender_id, updated)
-                     VALUES(?, ?, ?, ?)",
-                )?;
-                for entry in chunk {
-                    tx.exec_drop(
-                        &stmt,
-                        (
-                            entry.user_id,
-                            &entry.status,
-                            entry.sender_id,
-                            &entry.updated,
-                        ),
-                    )?;
-                    if tx.affected_rows() > 0 {
-                        report.dedup_entries += 1;
-                    }
-                }
-                tx.commit()?;
-            }
+            report.dedup_entries += self.dedup_import_batch(&snap.dedup_entries)?;
         }
 
         if !snap.logs.is_empty() {
@@ -2639,16 +2827,20 @@ impl MysqlStore {
                      VALUES(?, ?, ?, ?, ?, ?, ?)",
                 )?;
                 for entry in chunk {
+                    let safe_phone = truncate_chars(&entry.phone, 64);
+                    let safe_op = truncate_chars(&entry.op, 255);
+                    let safe_state = truncate_chars(&entry.state, 64);
+                    let safe_operator = truncate_chars(&entry.operator, 64);
                     tx.exec_drop(
                         &stmt,
                         (
-                            &entry.id,
-                            &entry.time,
-                            &entry.phone,
-                            &entry.op,
-                            &entry.state,
+                            truncate_chars(&entry.id, 64),
+                            truncate_chars(&entry.time, 32),
+                            &safe_phone,
+                            &safe_op,
+                            &safe_state,
                             &entry.note,
-                            &entry.operator,
+                            &safe_operator,
                         ),
                     )?;
                     if tx.affected_rows() > 0 {
@@ -2663,7 +2855,7 @@ impl MysqlStore {
             report.lead_pool += self.upsert_leads(&snap.lead_pool).unwrap_or(0);
         }
         for dn in &snap.dialog_notes {
-            if self.upsert_dialog_note(dn).is_ok() {
+            if !dn.account_id.trim().is_empty() && self.upsert_dialog_note(dn).is_ok() {
                 report.dialog_notes += 1;
             }
         }
@@ -2676,23 +2868,19 @@ impl MysqlStore {
             }
         }
         for k in &snap.api_keys {
-            let kh = k.key_hash.trim();
-            if kh.len() != 64 || !kh.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !Storage::is_restored_api_key_valid(k) {
                 continue;
             }
             let mut clean_key = k.clone();
-            let mut seen_tags = std::collections::HashSet::new();
-            clean_key.allowed_tags = k
-                .allowed_tags
-                .iter()
-                .map(|t| t.trim().trim_start_matches('#').trim().to_string())
-                .filter(|t| !t.is_empty() && seen_tags.insert(t.to_lowercase()))
-                .collect();
+            clean_key.allowed_tags = Storage::normalize_restored_tags(clean_key.allowed_tags);
             if self.upsert_api_key(&clean_key).is_ok() {
                 report.api_keys += 1;
             }
         }
         if !snap.relay_presets.is_empty() {
+            let _guard = Storage::relay_presets_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let mut merged: Vec<crate::models::RelayPreset> = self
                 .get_meta_value("relay_presets_json")
                 .ok()
@@ -2707,11 +2895,18 @@ impl MysqlStore {
                 }
                 report.relay_presets += 1;
             }
+            if merged.len() > 100 {
+                merged.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                merged.truncate(100);
+            }
             if let Ok(raw) = serde_json::to_string(&merged) {
                 let _ = self.set_meta_value("relay_presets_json", &raw);
             }
         }
         if !snap.group_annotations.is_empty() {
+            let _guard = Storage::group_annotations_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let mut merged: Vec<crate::models::GroupAnnotation> = self
                 .get_meta_value("group_annotations_json")
                 .ok()
@@ -2726,11 +2921,18 @@ impl MysqlStore {
                 }
                 report.group_annotations += 1;
             }
+            if merged.len() > 5000 {
+                merged.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                merged.truncate(5000);
+            }
             if let Ok(raw) = serde_json::to_string(&merged) {
                 let _ = self.set_meta_value("group_annotations_json", &raw);
             }
         }
         if !snap.warmup_runs.is_empty() {
+            let _guard = Storage::warmup_runs_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let mut merged: HashMap<String, u32> = self
                 .get_meta_value("account_warmup_runs_json")
                 .ok()
@@ -2748,6 +2950,9 @@ impl MysqlStore {
             }
         }
         if !snap.auto_reply_rule_stats.is_empty() {
+            let _guard = Storage::auto_reply_rule_stats_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let mut merged: HashMap<String, crate::models::AutoReplyRuleHitStats> = self
                 .get_meta_value("auto_reply_rule_stats_json")
                 .ok()
@@ -2770,32 +2975,61 @@ impl MysqlStore {
 
         if !snap.daily_quotas.is_empty() {
             let mut conn = self.conn()?;
-            let mut tx = conn.start_transaction(TxOpts::default())?;
-            let stmt = tx.prep(
-                "INSERT INTO account_daily_quotas(account_id, day, direct_sent, broadcast_sent, group_joins, group_invites, updated_at)
-                 VALUES(?, ?, ?, ?, ?, ?, ?)
-                 ON DUPLICATE KEY UPDATE
-                    direct_sent = GREATEST(direct_sent, VALUES(direct_sent)),
-                    broadcast_sent = GREATEST(broadcast_sent, VALUES(broadcast_sent)),
-                    group_joins = GREATEST(group_joins, VALUES(group_joins)),
-                    group_invites = GREATEST(group_invites, VALUES(group_invites)),
-                    updated_at = VALUES(updated_at)",
-            )?;
-            for q in &snap.daily_quotas {
-                tx.exec_drop(
-                    &stmt,
-                    (
-                        &q.account_id,
-                        &q.day,
-                        q.direct_sent as i64,
-                        q.broadcast_sent as i64,
-                        q.group_joins as i64,
-                        q.group_invites as i64,
-                        &q.updated_at,
-                    ),
+            for chunk in snap.daily_quotas.chunks(1000) {
+                let mut tx = conn.start_transaction(TxOpts::default())?;
+                let stmt = tx.prep(
+                    "INSERT INTO account_daily_quotas(account_id, day, direct_sent, broadcast_sent, group_joins, group_invites, updated_at)
+                     VALUES(?, ?, ?, ?, ?, ?, ?)
+                     ON DUPLICATE KEY UPDATE
+                        direct_sent = GREATEST(direct_sent, ?),
+                        broadcast_sent = GREATEST(broadcast_sent, ?),
+                        group_joins = GREATEST(group_joins, ?),
+                        group_invites = GREATEST(group_invites, ?),
+                        updated_at = ?",
                 )?;
+                for q in chunk {
+                    if q.account_id.trim().is_empty() || q.day.trim().is_empty() {
+                        continue;
+                    }
+                    tx.exec_drop(
+                        &stmt,
+                        (
+                            &q.account_id,
+                            &q.day,
+                            q.direct_sent as i64,
+                            q.broadcast_sent as i64,
+                            q.group_joins as i64,
+                            q.group_invites as i64,
+                            &q.updated_at,
+                            q.direct_sent as i64,
+                            q.broadcast_sent as i64,
+                            q.group_joins as i64,
+                            q.group_invites as i64,
+                            &q.updated_at,
+                        ),
+                    )?;
+                    report.daily_quotas += 1;
+                }
+                tx.commit()?;
             }
-            tx.commit()?;
+        }
+
+        // 迁移活跃自动回复冷却记录，避免切换到 MySQL 后立即重复回复近期刚触发过的客户
+        if !snap.auto_reply_cooldowns.is_empty() {
+            let mut conn = self.conn()?;
+            for chunk in snap.auto_reply_cooldowns.chunks(1000) {
+                let mut tx = conn.start_transaction(TxOpts::default())?;
+                let stmt = tx.prep(
+                    "INSERT INTO auto_reply_cooldowns(account_id, user_id, rule_id, last_replied_at_ts)
+                     VALUES(?, ?, ?, ?)
+                     ON DUPLICATE KEY UPDATE last_replied_at_ts = GREATEST(last_replied_at_ts, ?)",
+                )?;
+                for (aid, uid, rid, ts) in chunk {
+                    tx.exec_drop(&stmt, (aid, *uid, rid, *ts, *ts))?;
+                    report.auto_reply_cooldowns += 1;
+                }
+                tx.commit()?;
+            }
         }
 
         Ok(report)

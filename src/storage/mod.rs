@@ -86,6 +86,10 @@ pub struct SqliteMigrationReport {
     pub relay_presets: usize,
     #[serde(default)]
     pub group_annotations: usize,
+    #[serde(default)]
+    pub daily_quotas: usize,
+    #[serde(default)]
+    pub auto_reply_cooldowns: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -440,11 +444,23 @@ impl Storage {
     }
 
     /// Import data from existing local SQLite + JSONL files into the active MySQL database.
+    #[allow(dead_code)]
     pub fn migrate_from_sqlite(
         &self,
         db_path: &Path,
         dedup_db_path: &Path,
         logs_path: &Path,
+    ) -> AppResult<SqliteMigrationReport> {
+        self.migrate_from_sqlite_for_admin(db_path, dedup_db_path, logs_path, "admin")
+    }
+
+    /// 将本地 SQLite + JSONL 数据幂等迁移至当前激活的 MySQL 数据库（按主管理员用户名剔除重名子账号并校验角色/哈希/外键完整性）。
+    pub fn migrate_from_sqlite_for_admin(
+        &self,
+        db_path: &Path,
+        dedup_db_path: &Path,
+        logs_path: &Path,
+        admin_username: &str,
     ) -> AppResult<SqliteMigrationReport> {
         let DbBackend::Mysql(mysql) = &self.backend else {
             return Err(AppError::bad_request(
@@ -457,7 +473,7 @@ impl Storage {
             ));
         }
         let snap = SqliteStore::read_snapshot(db_path, dedup_db_path, logs_path)?;
-        mysql.import_sqlite_snapshot(snap)
+        mysql.import_sqlite_snapshot(snap, admin_username)
     }
 
     /// 生成适配当前存储后端的整库备份 ZIP（SQLite 优先使用 `VACUUM INTO` 原子热备份快照；MySQL 生成全量 JSON 快照包）。
@@ -489,11 +505,11 @@ impl Storage {
                 let panel_users = mysql.list_panel_users().unwrap_or_default();
                 let tasks = mysql.list_tasks(None)?;
                 let task_items = mysql.list_all_task_items()?;
-                let dedup = mysql.dedup_list(None, 50_000)?;
+                let dedup = mysql.list_all_dedup_entries()?;
                 let logs = mysql.read_logs(50_000)?;
                 let daily_quotas = mysql.list_all_daily_quotas().unwrap_or_default();
-                let lead_pool = mysql.list_leads(None, None, None, 50_000).unwrap_or_default();
-                let dialog_notes = mysql.list_dialog_notes(None).unwrap_or_default();
+                let lead_pool = mysql.list_all_leads().unwrap_or_default();
+                let dialog_notes = mysql.list_all_dialog_notes().unwrap_or_default();
                 let proxy_pool = mysql.list_proxy_pool().unwrap_or_default();
                 let knowledge_base = mysql.list_kb_entries().unwrap_or_default();
                 let api_keys = mysql.list_api_keys().unwrap_or_default();
@@ -957,6 +973,14 @@ impl Storage {
         }
     }
 
+    /// 批量查询多个 `user_id` 在私信防重账本中的状态映射（`user_id -> "sent" | "sending" | "blacklist"`），消除列表筛选 N+1 查询。
+    pub fn dedup_lookup_statuses(&self, user_ids: &[i64]) -> AppResult<HashMap<i64, String>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.dedup_lookup_statuses(user_ids),
+            DbBackend::Mysql(m) => m.dedup_lookup_statuses(user_ids),
+        }
+    }
+
     /// 批量幂等导入防重账本记录（单事务提交，显著加速大体积备份恢复与迁移）。
     pub fn dedup_import_batch(&self, entries: &[DedupEntry]) -> AppResult<usize> {
         match &self.backend {
@@ -965,8 +989,35 @@ impl Storage {
         }
     }
 
-    /// 清理待恢复的全局设置：拦截恶意 SSRF Webhook、非法 Bot Token 及越界间隔/缓存参数。
+    /// 清理待恢复的全局设置：拦截恶意 SSRF Webhook、非法 Bot Token、异常代理配置及越界间隔/缓存参数。
     fn sanitize_restored_settings(mut settings: AppSettings) -> AppSettings {
+        if !matches!(settings.proxy_mode.as_str(), "direct" | "proxy") {
+            settings.proxy_mode = "direct".to_string();
+        }
+        settings.proxy_host = settings.proxy_host.trim().to_string();
+        if settings.proxy_mode == "proxy" {
+            let proxy_cfg = crate::models::ProxyConfig {
+                proxy_type: settings.proxy_type,
+                addr: settings.proxy_host.clone(),
+                port: settings.proxy_port,
+                username: settings.proxy_user.clone(),
+                password: settings.proxy_pass.clone(),
+            };
+            if crate::telegram::proxy::validate_proxy(&proxy_cfg).is_err() {
+                settings.proxy_mode = "direct".to_string();
+                settings.proxy_host.clear();
+                settings.proxy_port = 1080;
+                settings.proxy_user.clear();
+                settings.proxy_pass.clear();
+            }
+        }
+        if !matches!(settings.translate_provider.as_str(), "openai" | "deepl") {
+            settings.translate_provider = "openai".to_string();
+        }
+        if !matches!(settings.username_suffix.as_str(), "digits" | "alnum") {
+            settings.username_suffix = "digits".to_string();
+        }
+        settings.username_length = settings.username_length.clamp(4, 32);
         if crate::notify::validate_webhook_url(&settings.notify_webhook_url).is_err() {
             settings.notify_webhook_url.clear();
         }
@@ -991,10 +1042,12 @@ impl Storage {
             }
         }
         settings.auto_backup_keep = settings.auto_backup_keep.clamp(1, 30);
-        if chrono::NaiveTime::parse_from_str(settings.auto_backup_time.trim(), "%H:%M").is_err() {
+        settings.auto_backup_time = settings.auto_backup_time.trim().to_string();
+        if chrono::NaiveTime::parse_from_str(&settings.auto_backup_time, "%H:%M").is_err() {
             settings.auto_backup_time = "03:30".into();
         }
-        if chrono::NaiveTime::parse_from_str(settings.daily_digest_time.trim(), "%H:%M").is_err() {
+        settings.daily_digest_time = settings.daily_digest_time.trim().to_string();
+        if chrono::NaiveTime::parse_from_str(&settings.daily_digest_time, "%H:%M").is_err() {
             settings.daily_digest_time = "21:00".into();
         }
         settings.global_daily_direct_limit = settings.global_daily_direct_limit.min(100_000);
@@ -1084,6 +1137,19 @@ impl Storage {
         if !matches!(rule.match_mode.as_str(), "contains" | "regex" | "any") {
             rule.match_mode = "contains".to_string();
         }
+        rule.keywords.truncate(200);
+        rule.exclude_keywords.truncate(200);
+        if rule.match_mode == "regex" {
+            let any_invalid = rule
+                .keywords
+                .iter()
+                .any(|kw| !kw.trim().is_empty() && regex::Regex::new(kw.trim()).is_err());
+            if any_invalid {
+                rule.match_mode = "contains".to_string();
+            }
+        }
+        // 限制冷却分钟上限为 1 年（525,600 分钟），防止超大 u64 强转 i64 溢出为负数
+        rule.cooldown_minutes = rule.cooldown_minutes.min(525_600);
         if !matches!(rule.parse_mode.as_str(), "plain" | "markdown" | "html") {
             rule.parse_mode = "plain".to_string();
         }
@@ -1105,7 +1171,7 @@ impl Storage {
     }
 
     /// 规范化恢复出的标签列表（去前导 `#`、去重、单条截断 32 字符，上限 20 条）。
-    fn normalize_restored_tags(tags: Vec<String>) -> Vec<String> {
+    pub(crate) fn normalize_restored_tags(tags: Vec<String>) -> Vec<String> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for raw in tags {
@@ -1127,7 +1193,7 @@ impl Storage {
     }
 
     /// 校验待恢复 API Key 合法性（必须为 64 位十六进制 SHA-256 哈希且角色合法）。
-    fn is_restored_api_key_valid(key: &ApiKeyRecord) -> bool {
+    pub(crate) fn is_restored_api_key_valid(key: &ApiKeyRecord) -> bool {
         let h = key.key_hash.trim();
         h.len() == 64
             && h.bytes().all(|b| b.is_ascii_hexdigit())
@@ -1152,7 +1218,7 @@ impl Storage {
     }
 
     /// 校验待恢复子账号合法性（禁止非法角色、伪造哈希或与主管理员重名）。
-    fn is_restored_panel_user_valid(user: &PanelUser, admin_username: &str) -> bool {
+    pub(crate) fn is_restored_panel_user_valid(user: &PanelUser, admin_username: &str) -> bool {
         let uname = user.username.trim();
         let hash = user.password_hash.trim();
         if uname.is_empty() || hash.is_empty() {
@@ -1165,6 +1231,34 @@ impl Storage {
             return false;
         }
         hash.starts_with("v3:") || hash.starts_with("v2:") || hash.starts_with("v1:")
+    }
+
+    /// 规范化待恢复的 CRM 线索记录（剔除非法 `user_id` 并约束状态枚举）。
+    fn sanitize_restored_leads(entries: Vec<LeadPoolEntry>) -> Vec<LeadPoolEntry> {
+        entries
+            .into_iter()
+            .filter(|e| e.user_id > 0)
+            .map(|mut e| {
+                if !matches!(
+                    e.status.as_str(),
+                    "new" | "contacted" | "replied" | "converted" | "ignored"
+                ) {
+                    e.status = "new".to_string();
+                }
+                e
+            })
+            .collect()
+    }
+
+    /// 规范化待恢复的客服会话备注（要求 `account_id` 非空，约束状态枚举）。
+    fn sanitize_restored_dialog_note(mut dn: DialogNoteRecord) -> Option<DialogNoteRecord> {
+        if dn.account_id.trim().is_empty() {
+            return None;
+        }
+        if !matches!(dn.status.as_str(), "open" | "pending" | "resolved") {
+            dn.status = "open".to_string();
+        }
+        Some(dn)
     }
 
     /// 从本系统导出的 MySQL JSON 快照 ZIP 或 SQLite 备份 ZIP 幂等恢复核心配置与防重账本（仅单测便捷入口；生产请调用 [`Self::restore_from_backup_zip_safe`]）。
@@ -1295,13 +1389,16 @@ impl Storage {
             }
             if let Some(bytes) = read_entry(&mut archive, "lead_pool.json")? {
                 if let Ok(list) = serde_json::from_slice::<Vec<LeadPoolEntry>>(&bytes) {
-                    report.lead_pool += self.upsert_leads(&list).unwrap_or(0);
+                    let clean = Self::sanitize_restored_leads(list);
+                    if !clean.is_empty() {
+                        report.lead_pool += self.upsert_leads(&clean).unwrap_or(0);
+                    }
                 }
             }
             if let Some(bytes) = read_entry(&mut archive, "dialog_notes.json")? {
                 if let Ok(list) = serde_json::from_slice::<Vec<DialogNoteRecord>>(&bytes) {
-                    for dn in &list {
-                        if self.upsert_dialog_note(dn).is_ok() {
+                    for dn in list.into_iter().filter_map(Self::sanitize_restored_dialog_note) {
+                        if self.upsert_dialog_note(&dn).is_ok() {
                             report.dialog_notes += 1;
                         }
                     }
@@ -1451,11 +1548,16 @@ impl Storage {
                 report.daily_quotas += 1;
             }
         }
-        if !snap.lead_pool.is_empty() {
-            report.lead_pool += self.upsert_leads(&snap.lead_pool).unwrap_or(0);
+        let clean_leads = Self::sanitize_restored_leads(snap.lead_pool);
+        if !clean_leads.is_empty() {
+            report.lead_pool += self.upsert_leads(&clean_leads).unwrap_or(0);
         }
-        for dn in &snap.dialog_notes {
-            if self.upsert_dialog_note(dn).is_ok() {
+        for dn in snap
+            .dialog_notes
+            .into_iter()
+            .filter_map(Self::sanitize_restored_dialog_note)
+        {
+            if self.upsert_dialog_note(&dn).is_ok() {
                 report.dialog_notes += 1;
             }
         }
@@ -1493,6 +1595,27 @@ impl Storage {
         Ok(report)
     }
 
+    /// 全局互斥锁：协调养号任务累加、账号删除清理与备份恢复/迁移对 `account_warmup_runs_json` 的并发读写。
+    pub(crate) fn warmup_runs_lock() -> &'static std::sync::Mutex<()> {
+        static WARMUP_RUNS_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        WARMUP_RUNS_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
+    /// 全局互斥锁：协调自动回复规则命中累加、重置与备份恢复/迁移对 `auto_reply_rule_stats_json` 的并发读写。
+    pub(crate) fn auto_reply_rule_stats_lock() -> &'static std::sync::Mutex<()> {
+        static AUTO_REPLY_RULE_STATS_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        AUTO_REPLY_RULE_STATS_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
+    /// 全局互斥锁：协调群组资产标注保存与迁移合并。
+    pub(crate) fn group_annotations_lock() -> &'static std::sync::Mutex<()> {
+        static GROUP_ANNOTATIONS_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        GROUP_ANNOTATIONS_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
     /// 读取全部账号的累计养号成功次数台账（供账号资产页进度展示与自动毕业判断共用）。
     pub fn list_warmup_runs(&self) -> HashMap<String, u32> {
         self.get_meta_value("account_warmup_runs_json")
@@ -1507,6 +1630,9 @@ impl Storage {
         if incoming.is_empty() {
             return Ok(());
         }
+        let _guard = Self::warmup_runs_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut cur = self.list_warmup_runs();
         for (k, &v) in incoming {
             let e = cur.entry(k.clone()).or_insert(0);
@@ -1528,6 +1654,9 @@ impl Storage {
         if incoming.is_empty() {
             return Ok(());
         }
+        let _guard = Self::auto_reply_rule_stats_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut cur: HashMap<String, crate::models::AutoReplyRuleHitStats> = self
             .get_meta_value("auto_reply_rule_stats_json")
             .ok()
@@ -1561,7 +1690,7 @@ impl Storage {
         Ok(list)
     }
 
-    fn relay_presets_lock() -> &'static std::sync::Mutex<()> {
+    pub(crate) fn relay_presets_lock() -> &'static std::sync::Mutex<()> {
         static RELAY_PRESETS_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
             std::sync::OnceLock::new();
         RELAY_PRESETS_LOCK.get_or_init(|| std::sync::Mutex::new(()))
@@ -1612,10 +1741,7 @@ impl Storage {
     }
 
     pub fn upsert_group_annotation(&self, ann: &crate::models::GroupAnnotation) -> AppResult<()> {
-        static GROUP_ANNOTATIONS_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
-            std::sync::OnceLock::new();
-        let _guard = GROUP_ANNOTATIONS_LOCK
-            .get_or_init(|| std::sync::Mutex::new(()))
+        let _guard = Self::group_annotations_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut list = self.list_group_annotations()?;
