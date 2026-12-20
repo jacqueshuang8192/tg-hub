@@ -416,6 +416,13 @@ pub struct DialogSummary {
     pub last_message_ts: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessageReaction {
+    pub emoji: String,
+    pub count: i32,
+    pub chosen: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessageItem {
     pub id: i32,
@@ -437,6 +444,10 @@ pub struct ChatMessageItem {
     pub forwarded_from: String,
     pub edited: bool,
     pub views: Option<i32>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub reactions: Vec<ChatMessageReaction>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -662,6 +673,36 @@ fn describe_service_action(action: &tl::enums::MessageAction) -> String {
     }
 }
 
+/// 从原始 TL `Message` 提取置顶标记与标准 Emoji 表态列表（供聚合收件箱气泡实时展示与切换）。
+pub(crate) fn extract_message_pinned_and_reactions(
+    raw: &tl::enums::Message,
+) -> (bool, Vec<ChatMessageReaction>) {
+    match raw {
+        tl::enums::Message::Message(m) => {
+            let mut out = Vec::new();
+            if let Some(tl::enums::MessageReactions::Reactions(mr)) = &m.reactions {
+                for rc in &mr.results {
+                    let tl::enums::ReactionCount::Count(c) = rc;
+                    if c.count <= 0 {
+                        continue;
+                    }
+                    if let tl::enums::Reaction::Emoji(em) = &c.reaction {
+                        if !em.emoticon.trim().is_empty() {
+                            out.push(ChatMessageReaction {
+                                emoji: em.emoticon.clone(),
+                                count: c.count,
+                                chosen: c.chosen_order.is_some(),
+                            });
+                        }
+                    }
+                }
+            }
+            (m.pinned, out)
+        }
+        _ => (false, Vec::new()),
+    }
+}
+
 fn message_to_item(msg: &Message) -> ChatMessageItem {
     let ts = msg.date().as_second();
     let media_info = describe_media(msg.media());
@@ -729,6 +770,8 @@ fn message_to_item(msg: &Message) -> ChatMessageItem {
         None => String::new(),
     };
 
+    let (pinned, reactions) = extract_message_pinned_and_reactions(&msg.raw);
+
     ChatMessageItem {
         id: msg.id(),
         date_ts: ts,
@@ -749,6 +792,8 @@ fn message_to_item(msg: &Message) -> ChatMessageItem {
         forwarded_from,
         edited: msg.edit_date().is_some(),
         views: msg.view_count(),
+        pinned,
+        reactions,
     }
 }
 
@@ -1288,6 +1333,61 @@ pub async fn edit_dialog_message(
     .await
     .map_err(|_| AppError::bad_request("编辑消息超时，请稍后刷新确认"))?
     .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+    Ok(())
+}
+
+/// 对会话内单条消息发送或取消（`emoji` 为空）Emoji 表态，支持客服/群运营真实拟人化快速互动。
+pub async fn react_dialog_message(
+    client: &Client,
+    peer_ref: PeerRef,
+    msg_id: i32,
+    emoji: &str,
+) -> AppResult<()> {
+    let clean = emoji.trim();
+    if clean.chars().count() > 16 {
+        return Err(AppError::bad_request("表态表情格式无效"));
+    }
+    let reaction = if clean.is_empty() {
+        Some(Vec::new())
+    } else {
+        Some(vec![tl::enums::Reaction::Emoji(tl::types::ReactionEmoji {
+            emoticon: clean.to_string(),
+        })])
+    };
+    let req = tl::functions::messages::SendReaction {
+        big: false,
+        add_to_recent: true,
+        peer: peer_ref.into(),
+        msg_id,
+        reaction,
+    };
+    tokio::time::timeout(Duration::from_secs(15), client.invoke(&req))
+        .await
+        .map_err(|_| AppError::bad_request("发送表态超时，请稍后重试"))?
+        .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+    Ok(())
+}
+
+/// 置顶或取消置顶会话内单条消息（支持静默置顶与单向/双向置顶）。
+pub async fn pin_dialog_message(
+    client: &Client,
+    peer_ref: PeerRef,
+    msg_id: i32,
+    unpin: bool,
+    silent: bool,
+    pm_oneside: bool,
+) -> AppResult<()> {
+    let req = tl::functions::messages::UpdatePinnedMessage {
+        silent,
+        unpin,
+        pm_oneside,
+        peer: peer_ref.into(),
+        id: msg_id,
+    };
+    tokio::time::timeout(Duration::from_secs(15), client.invoke(&req))
+        .await
+        .map_err(|_| AppError::bad_request("置顶操作超时，请稍后重试"))?
+        .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
     Ok(())
 }
 

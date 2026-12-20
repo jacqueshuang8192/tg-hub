@@ -15,8 +15,8 @@ use crate::error::{AppError, AppResult};
 use crate::telegram::history_ops::{
     HistoryQuery, delete_dialog_message, edit_dialog_message, fetch_all_dialogs,
     fetch_dialog_messages, fetch_message_media, format_messages_as_txt, lookup_cached_media_file,
-    mark_dialog_read, parse_access_hash_str, read_file_byte_range, resolve_peer_to_dialog,
-    send_dialog_media, send_dialog_reply,
+    mark_dialog_read, parse_access_hash_str, pin_dialog_message, react_dialog_message,
+    read_file_byte_range, resolve_peer_to_dialog, send_dialog_media, send_dialog_reply,
 };
 
 #[derive(Debug, Deserialize)]
@@ -950,6 +950,163 @@ pub async fn forward_message(
     Ok(Json(json!({
         "ok": true,
         "sent_msg_id": sent_msg_id,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReactMessageReq {
+    pub dialog_id: i64,
+    pub access_hash: Option<String>,
+    pub msg_id: i32,
+    /// Emoji 表态字符（留空表示取消本人表态）
+    #[serde(default)]
+    pub emoji: String,
+    #[serde(default)]
+    pub dialog_title: String,
+}
+
+/// 在线对对话内某条消息发送或取消 Emoji 表态（`support` / `operator` / `admin` 均可用，受账号标签隔离约束）。
+pub async fn react_message(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(account_id): Path<String>,
+    Json(req): Json<ReactMessageReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.dialog_id == 0 || req.msg_id <= 0 {
+        return Err(AppError::bad_request("缺少有效的对话 ID 或消息 ID"));
+    }
+    let clean_emoji = req.emoji.trim();
+    if clean_emoji.chars().count() > 16 {
+        return Err(AppError::bad_request("表态表情格式无效"));
+    }
+    let acc = state
+        .storage
+        .get_account(&account_id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    let settings = state.storage.get_settings()?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            let msg = e.to_string();
+            state.tasks.record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
+    let access_hash = parse_access_hash_str(&req.access_hash);
+    let peer_ref = state
+        .history_pool
+        .resolve_peer_ref(&acc.id, req.dialog_id, access_hash)
+        .await?;
+    if let Err(e) = react_dialog_message(&managed.client, peer_ref, req.msg_id, clean_emoji).await {
+        let msg = e.to_string();
+        state.tasks.record_account_runtime_issue_from_note(&acc.id, &msg);
+        return Err(e);
+    }
+    let target_desc = if req.dialog_title.trim().is_empty() {
+        format!("对话 {}", req.dialog_id)
+    } else {
+        req.dialog_title.trim().to_string()
+    };
+    state.tasks.append_audit_log(
+        &acc.phone,
+        &format!("消息表态 · {target_desc}"),
+        "成功",
+        &if clean_emoji.is_empty() {
+            format!("#{} 取消表态", req.msg_id)
+        } else {
+            format!("#{} 表态 {clean_emoji}", req.msg_id)
+        },
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "msg_id": req.msg_id,
+        "emoji": clean_emoji,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PinMessageReq {
+    pub dialog_id: i64,
+    pub access_hash: Option<String>,
+    pub msg_id: i32,
+    #[serde(default)]
+    pub unpin: bool,
+    #[serde(default = "default_pin_silent_req")]
+    pub silent: bool,
+    #[serde(default)]
+    pub pm_oneside: bool,
+    #[serde(default)]
+    pub dialog_title: String,
+}
+
+fn default_pin_silent_req() -> bool {
+    true
+}
+
+/// 在线置顶或取消置顶对话内单条消息（`support` / `operator` / `admin` 均可用，受账号标签隔离约束）。
+pub async fn pin_message(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(account_id): Path<String>,
+    Json(req): Json<PinMessageReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.dialog_id == 0 || req.msg_id <= 0 {
+        return Err(AppError::bad_request("缺少有效的对话 ID 或消息 ID"));
+    }
+    let acc = state
+        .storage
+        .get_account(&account_id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    let settings = state.storage.get_settings()?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            let msg = e.to_string();
+            state.tasks.record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
+    let access_hash = parse_access_hash_str(&req.access_hash);
+    let peer_ref = state
+        .history_pool
+        .resolve_peer_ref(&acc.id, req.dialog_id, access_hash)
+        .await?;
+    if let Err(e) = pin_dialog_message(
+        &managed.client,
+        peer_ref,
+        req.msg_id,
+        req.unpin,
+        req.silent,
+        req.pm_oneside,
+    )
+    .await
+    {
+        let msg = e.to_string();
+        state.tasks.record_account_runtime_issue_from_note(&acc.id, &msg);
+        return Err(e);
+    }
+    let target_desc = if req.dialog_title.trim().is_empty() {
+        format!("对话 {}", req.dialog_id)
+    } else {
+        req.dialog_title.trim().to_string()
+    };
+    state.tasks.append_audit_log(
+        &acc.phone,
+        &format!(
+            "{} · {target_desc}",
+            if req.unpin { "取消置顶消息" } else { "置顶消息" }
+        ),
+        "成功",
+        &format!("对话 {} · 消息 #{}", req.dialog_id, req.msg_id),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "msg_id": req.msg_id,
+        "pinned": !req.unpin,
     })))
 }
 

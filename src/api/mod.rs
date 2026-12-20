@@ -229,6 +229,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/accounts/{id}/messages/send", post(history::send_message))
         .route("/accounts/{id}/messages/send-media", post(history::send_media_message))
         .route("/accounts/{id}/messages/forward", post(history::forward_message))
+        .route("/accounts/{id}/messages/react", post(history::react_message))
+        .route("/accounts/{id}/messages/pin", post(history::pin_message))
         .route("/accounts/{id}/messages/export", get(history::export_messages))
         .route(
             "/accounts/{id}/messages/{msg_id}",

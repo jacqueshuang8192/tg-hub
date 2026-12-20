@@ -432,6 +432,12 @@ export interface DialogSummary {
   last_message_ts: number
 }
 
+export interface ChatMessageReaction {
+  emoji: string
+  count: number
+  chosen: boolean
+}
+
 export interface ChatMessageItem {
   id: number
   date_ts: number
@@ -452,6 +458,8 @@ export interface ChatMessageItem {
   forwarded_from: string
   edited: boolean
   views: number | null
+  pinned?: boolean
+  reactions?: ChatMessageReaction[]
 }
 
 export interface MessagesPage {

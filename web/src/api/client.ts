@@ -847,6 +847,36 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  reactChatMessage: (
+    id: string,
+    payload: {
+      dialog_id: number
+      access_hash?: string | null
+      msg_id: number
+      emoji: string
+      dialog_title?: string
+    },
+  ) =>
+    request<{ ok: boolean; msg_id: number; emoji: string }>(`/api/accounts/${id}/messages/react`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  pinChatMessage: (
+    id: string,
+    payload: {
+      dialog_id: number
+      access_hash?: string | null
+      msg_id: number
+      unpin?: boolean
+      silent?: boolean
+      pm_oneside?: boolean
+      dialog_title?: string
+    },
+  ) =>
+    request<{ ok: boolean; msg_id: number; pinned: boolean }>(`/api/accounts/${id}/messages/pin`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   listAccountDialogs: (id: string, opts?: { limit?: number; reconnect?: boolean }) => {
     const qs = new URLSearchParams()
     if (opts?.limit) qs.set('limit', String(opts.limit))

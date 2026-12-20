@@ -22,10 +22,13 @@ import {
   Languages,
   MessageSquare,
   Pencil,
+  Pin,
+  PinOff,
   Radio,
   RefreshCw,
   Search,
   Shield,
+  SmilePlus,
   Sparkles,
   Trash2,
   UserCheck,
@@ -347,6 +350,72 @@ async function deleteOwnMessage(m: ChatMessageItem) {
     toast('消息已删除', 'success')
   } catch (e: any) {
     toast(e.message || '删除消息失败', 'error')
+  }
+}
+
+const QUICK_REACTIONS = ['👍', '❤️', '🔥', '👌', '🎉', '😂']
+const reactPickerMsgId = ref<number | null>(null)
+const reactingMsgId = ref<number | null>(null)
+const pinningMsgId = ref<number | null>(null)
+
+async function reactToMessage(m: ChatMessageItem, emoji: string) {
+  if (!selectedAccountId.value || !activeDialog.value || reactingMsgId.value === m.id) return
+  const prev = (m.reactions || []).map((r) => ({ ...r }))
+  const alreadyChosen = prev.find((r) => r.chosen && r.emoji === emoji)
+  const targetEmoji = alreadyChosen ? '' : emoji
+  reactPickerMsgId.value = null
+  reactingMsgId.value = m.id
+
+  // 乐观更新本地气泡表态列表
+  const next = prev
+    .map((r) => (r.chosen ? { ...r, chosen: false, count: Math.max(0, r.count - 1) } : r))
+    .filter((r) => r.count > 0)
+  if (targetEmoji) {
+    const hit = next.find((r) => r.emoji === targetEmoji)
+    if (hit) {
+      hit.count += 1
+      hit.chosen = true
+    } else {
+      next.push({ emoji: targetEmoji, count: 1, chosen: true })
+    }
+  }
+  m.reactions = next
+
+  try {
+    await api.reactChatMessage(selectedAccountId.value, {
+      dialog_id: activeDialog.value.dialog_id,
+      access_hash: activeDialog.value.access_hash,
+      msg_id: m.id,
+      emoji: targetEmoji,
+      dialog_title: activeDialog.value.title,
+    })
+  } catch (e: any) {
+    m.reactions = prev
+    toast(e.message || '发送表态失败', 'error')
+  } finally {
+    if (reactingMsgId.value === m.id) reactingMsgId.value = null
+  }
+}
+
+async function togglePinMessage(m: ChatMessageItem) {
+  if (!selectedAccountId.value || !activeDialog.value || pinningMsgId.value === m.id) return
+  const wantUnpin = Boolean(m.pinned)
+  pinningMsgId.value = m.id
+  try {
+    await api.pinChatMessage(selectedAccountId.value, {
+      dialog_id: activeDialog.value.dialog_id,
+      access_hash: activeDialog.value.access_hash,
+      msg_id: m.id,
+      unpin: wantUnpin,
+      silent: true,
+      dialog_title: activeDialog.value.title,
+    })
+    m.pinned = !wantUnpin
+    toast(wantUnpin ? '已取消置顶该条消息' : '已静默置顶该条消息', 'success')
+  } catch (e: any) {
+    toast(e.message || (wantUnpin ? '取消置顶失败' : '置顶消息失败（可能无管理员权限）'), 'error')
+  } finally {
+    if (pinningMsgId.value === m.id) pinningMsgId.value = null
   }
 }
 
@@ -1283,6 +1352,24 @@ onBeforeUnmount(() => {
                   <button
                     type="button"
                     class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)]"
+                    title="发送 Emoji 表态"
+                    @click="reactPickerMsgId = reactPickerMsgId === entry.msg.id ? null : entry.msg.id"
+                  >
+                    <SmilePlus class="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)]"
+                    :disabled="pinningMsgId === entry.msg.id"
+                    :title="entry.msg.pinned ? '取消置顶消息' : '静默置顶消息'"
+                    @click="togglePinMessage(entry.msg)"
+                  >
+                    <PinOff v-if="entry.msg.pinned" class="h-3 w-3 text-amber-600" />
+                    <Pin v-else class="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)]"
                     title="转发至其他对话"
                     @click="forwardingMsg = entry.msg"
                   >
@@ -1540,11 +1627,66 @@ onBeforeUnmount(() => {
                       class="mt-1 flex items-center justify-end gap-2 text-[10.5px]"
                       :class="entry.msg.outgoing ? 'text-white/75' : 'text-[var(--muted)]'"
                     >
+                      <span
+                        v-if="entry.msg.pinned"
+                        class="inline-flex items-center gap-0.5 font-medium"
+                        title="已置顶消息"
+                      >
+                        <Pin class="h-2.5 w-2.5" />
+                        置顶
+                      </span>
                       <span v-if="entry.msg.views" class="tabular-nums">{{ entry.msg.views }} 浏览</span>
                       <span v-if="entry.msg.edited">已编辑</span>
                       <span class="tabular-nums" :title="`${entry.msg.date} · #${entry.msg.id}`">
                         {{ msgClock(entry.msg.date) }}
                       </span>
+                    </div>
+                    <!-- 快速表态选择条（点击表情图标展开） -->
+                    <div
+                      v-if="reactPickerMsgId === entry.msg.id"
+                      class="mt-1.5 flex flex-wrap items-center gap-1 rounded-[5px] px-1.5 py-1"
+                      :class="entry.msg.outgoing ? 'bg-white/15' : 'bg-[var(--surface-alt)]'"
+                    >
+                      <button
+                        v-for="em in QUICK_REACTIONS"
+                        :key="em"
+                        type="button"
+                        class="rounded px-1.5 py-0.5 text-[13px] transition hover:scale-110"
+                        :class="
+                          entry.msg.reactions?.some((r) => r.emoji === em && r.chosen)
+                            ? 'bg-white/30 ring-1 ring-white/50'
+                            : 'hover:bg-black/10'
+                        "
+                        @click="reactToMessage(entry.msg, em)"
+                      >
+                        {{ em }}
+                      </button>
+                    </div>
+                    <!-- 已有表态胶囊（点击直接切换自己的表态） -->
+                    <div
+                      v-if="entry.msg.reactions && entry.msg.reactions.length > 0"
+                      class="mt-1.5 flex flex-wrap items-center gap-1"
+                    >
+                      <button
+                        v-for="r in entry.msg.reactions"
+                        :key="r.emoji"
+                        type="button"
+                        class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] tabular-nums transition"
+                        :class="
+                          entry.msg.outgoing
+                            ? r.chosen
+                              ? 'bg-white text-[var(--accent)] font-semibold'
+                              : 'bg-white/20 text-white hover:bg-white/30'
+                            : r.chosen
+                              ? 'bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent)]/40 font-semibold'
+                              : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
+                        "
+                        :title="r.chosen ? '点击取消该表态' : '点击 +1 表态'"
+                        @click="reactToMessage(entry.msg, r.emoji)"
+                      >
+                        <span>{{ r.emoji }}</span>
+                        <span>{{ r.count }}</span>
+                      </button>
                     </div>
                   </div>
                 </div>
@@ -1562,6 +1704,24 @@ onBeforeUnmount(() => {
                     @click="replyTarget = entry.msg"
                   >
                     <CornerUpLeft class="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)]"
+                    title="发送 Emoji 表态"
+                    @click="reactPickerMsgId = reactPickerMsgId === entry.msg.id ? null : entry.msg.id"
+                  >
+                    <SmilePlus class="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)]"
+                    :disabled="pinningMsgId === entry.msg.id"
+                    :title="entry.msg.pinned ? '取消置顶消息' : '静默置顶消息'"
+                    @click="togglePinMessage(entry.msg)"
+                  >
+                    <PinOff v-if="entry.msg.pinned" class="h-3 w-3 text-amber-600" />
+                    <Pin v-else class="h-3 w-3" />
                   </button>
                   <button
                     v-if="entry.msg.text && translateEnabled"

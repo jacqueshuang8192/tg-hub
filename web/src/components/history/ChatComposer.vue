@@ -26,6 +26,7 @@ import {
   type MessageTemplate,
 } from '../../api/client'
 import { refreshTemplates, store, toast } from '../../stores/app'
+import { clearChatDraft, getChatDraft, setChatDraft } from '../../composables/useChatDrafts'
 import AppSelect from '../AppSelect.vue'
 
 const props = defineProps<{
@@ -48,7 +49,7 @@ const emit = defineEmits<{
   ): void
 }>()
 
-const replyText = ref('')
+const replyText = ref(getChatDraft(props.accountId, props.dialog.dialog_id))
 const pendingImage = ref<File | null>(null)
 const pendingImagePreview = ref('')
 const pendingAsFile = ref(false)
@@ -152,15 +153,23 @@ async function translateDraftText() {
   }
 }
 
-/** 切换对话或账号时自动重置输入框与待发送附件。 */
+/** 切换对话或账号时自动保存旧对话草稿并恢复新对话未发草稿，同时重置待发送附件。 */
+let syncingDraft = false
 watch(
   () => `${props.accountId}:${props.dialog.dialog_id}`,
-  () => {
-    replyText.value = ''
+  (_next, _prev) => {
+    syncingDraft = true
+    replyText.value = getChatDraft(props.accountId, props.dialog.dialog_id)
     showQuickTemplates.value = false
     clearPendingAttachment()
+    syncingDraft = false
   },
 )
+
+watch(replyText, (val) => {
+  if (syncingDraft) return
+  setChatDraft(props.accountId, props.dialog.dialog_id, val)
+})
 
 /** 单附件最大允许体积（与后端 25 MB 限制保持一致，提前在客户端即时拦截超大文件）。 */
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
@@ -283,6 +292,7 @@ async function sendReply() {
 
     const previewText = body ? body.slice(0, 120) : wasAsFile ? '[文件]' : '[图片]'
     replyText.value = ''
+    clearChatDraft(props.accountId, props.dialog.dialog_id)
     clearPendingAttachment()
     emit('clear-reply')
     emit('sent', { message: sentMsg, previewText, autoClaimed, crmAdvanced })

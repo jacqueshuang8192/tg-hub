@@ -32,6 +32,7 @@ import {
   type UnifiedInboxItem,
 } from '../../api/client'
 import { store, toast } from '../../stores/app'
+import { getChatDraft } from '../../composables/useChatDrafts'
 import AppSelect from '../AppSelect.vue'
 import InboxHandoverModal from './InboxHandoverModal.vue'
 import {
@@ -880,10 +881,16 @@ async function startNewChatByUsername() {
             </div>
 
             <div class="mt-0.5 flex items-center justify-between gap-2">
-              <div class="flex min-w-0 items-center gap-1 text-[12px] opacity-65">
-                <span class="shrink-0 text-[11px] font-medium">{{ dialogTypeLabel(d) }}</span>
-                <span v-if="d.archived" class="shrink-0 text-[11px]">· 归档</span>
-                <span v-if="d.last_message_text" class="truncate">· {{ d.last_message_text }}</span>
+              <div class="flex min-w-0 items-center gap-1 text-[12px] opacity-75">
+                <template v-if="getChatDraft(selectedAccountId, d.dialog_id)">
+                  <span class="shrink-0 font-semibold text-rose-500">[草稿]</span>
+                  <span class="truncate">{{ getChatDraft(selectedAccountId, d.dialog_id) }}</span>
+                </template>
+                <template v-else>
+                  <span class="shrink-0 text-[11px] font-medium opacity-85">{{ dialogTypeLabel(d) }}</span>
+                  <span v-if="d.archived" class="shrink-0 text-[11px] opacity-85">· 归档</span>
+                  <span v-if="d.last_message_text" class="truncate opacity-85">· {{ d.last_message_text }}</span>
+                </template>
               </div>
               <span
                 v-if="noteForDialog(selectedAccountId, d.dialog_id)?.follow_up_at"
@@ -1021,8 +1028,13 @@ async function startNewChatByUsername() {
               </span>
             </div>
 
-            <div class="mt-1 truncate text-[12px] opacity-70">
-              {{ item.last_message_text || '（媒体消息）' }}
+            <div class="mt-1 truncate text-[12px] opacity-80">
+              <template v-if="getChatDraft(item.account_id, item.dialog_id)">
+                <span class="mr-1 font-semibold text-rose-500">[草稿]</span>{{ getChatDraft(item.account_id, item.dialog_id) }}
+              </template>
+              <template v-else>
+                {{ item.last_message_text || '（媒体消息）' }}
+              </template>
             </div>
 
             <div v-if="item.otp_code" class="mt-1.5 flex items-center gap-1.5">

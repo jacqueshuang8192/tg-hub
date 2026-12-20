@@ -358,6 +358,8 @@ user3:pass3@13.14.15.16:9090
             forwarded_from: String::new(),
             edited: false,
             views: None,
+            pinned: false,
+            reactions: vec![],
         }],
     );
     assert!(txt.contains("Login code: 12345"));
@@ -7714,6 +7716,264 @@ async fn test_round36_task_rbac_closure_profile_clear_and_dashboard() {
     .unwrap();
     assert!(sup_dash["warmup_summary"].is_null());
     assert_eq!(sup_dash["top_auto_reply_rules"][0]["id"], "r_high");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round37_reactions_pin_and_rbac_routes() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use grammers_tl_types as tl;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::history::{PinMessageReq, ReactMessageReq, pin_message, react_message};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter, role_allows_route};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, SseEvent};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::{
+        ChatMessageReaction, HistoryClientPool, extract_message_pinned_and_reactions,
+    };
+
+    // 1. 提取 TL 消息中的 pinned 标记与标准 Emoji 表态（含 chosen 状态，跳过零计数/非标准项）
+    let raw_msg = tl::enums::Message::Message(tl::types::Message {
+        out: false,
+        mentioned: false,
+        media_unread: false,
+        silent: false,
+        post: false,
+        from_scheduled: false,
+        legacy: false,
+        edit_hide: false,
+        pinned: true,
+        noforwards: false,
+        invert_media: false,
+        offline: false,
+        video_processing_pending: false,
+        paid_suggested_post_stars: false,
+        paid_suggested_post_ton: false,
+        id: 42,
+        from_id: None,
+        from_boosts_applied: None,
+        from_rank: None,
+        peer_id: tl::enums::Peer::User(tl::types::PeerUser { user_id: 1001 }),
+        saved_peer_id: None,
+        fwd_from: None,
+        via_bot_id: None,
+        via_business_bot_id: None,
+        guestchat_via_from: None,
+        reply_to: None,
+        date: 1_700_000_000,
+        message: "hello".into(),
+        media: None,
+        reply_markup: None,
+        entities: None,
+        views: None,
+        forwards: None,
+        replies: None,
+        edit_date: None,
+        post_author: None,
+        grouped_id: None,
+        reactions: Some(tl::enums::MessageReactions::Reactions(
+            tl::types::MessageReactions {
+                min: false,
+                can_see_list: true,
+                reactions_as_tags: false,
+                results: vec![
+                    tl::enums::ReactionCount::Count(tl::types::ReactionCount {
+                        chosen_order: Some(0),
+                        reaction: tl::enums::Reaction::Emoji(tl::types::ReactionEmoji {
+                            emoticon: "👍".into(),
+                        }),
+                        count: 3,
+                    }),
+                    tl::enums::ReactionCount::Count(tl::types::ReactionCount {
+                        chosen_order: None,
+                        reaction: tl::enums::Reaction::Emoji(tl::types::ReactionEmoji {
+                            emoticon: "🔥".into(),
+                        }),
+                        count: 1,
+                    }),
+                    tl::enums::ReactionCount::Count(tl::types::ReactionCount {
+                        chosen_order: None,
+                        reaction: tl::enums::Reaction::Paid,
+                        count: 2,
+                    }),
+                ],
+                recent_reactions: None,
+                top_reactors: None,
+            },
+        )),
+        restriction_reason: None,
+        ttl_period: None,
+        quick_reply_shortcut_id: None,
+        effect: None,
+        factcheck: None,
+        report_delivery_until_date: None,
+        paid_message_stars: None,
+        suggested_post: None,
+        schedule_repeat_period: None,
+        summary_from_language: None,
+        rich_message: None,
+    });
+    let (pinned, reactions) = extract_message_pinned_and_reactions(&raw_msg);
+    assert!(pinned);
+    assert_eq!(
+        reactions,
+        vec![
+            ChatMessageReaction {
+                emoji: "👍".into(),
+                count: 3,
+                chosen: true,
+            },
+            ChatMessageReaction {
+                emoji: "🔥".into(),
+                count: 1,
+                chosen: false,
+            },
+        ]
+    );
+
+    // 2. RBAC 路由放行：support / operator / admin 均可操作消息表态与置顶
+    for role in ["support", "operator", "admin"] {
+        assert!(role_allows_route(role, "POST", "/accounts/a1/messages/react"));
+        assert!(role_allows_route(role, "POST", "/accounts/a1/messages/pin"));
+    }
+
+    // 3. 参数合法性校验与账号标签隔离保护
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r37_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_jwt_secret_key".into(),
+        cookie_secure: false,
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let now = now_str();
+    st.upsert_account(&AccountRecord {
+        id: "acc_us".into(),
+        phone: "+15559990000".into(),
+        session_path: "acc_us.session".into(),
+        json_path: "acc_us.json".into(),
+        fingerprint: "acc_us".into(),
+        name: "US".into(),
+        username: "us_acc".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_note: String::new(),
+        restriction_checked_at: now.clone(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        is_master: false,
+        tags: vec!["北美".into()],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let eu_support = AuthPrincipal {
+        username: "kefu_eu".into(),
+        role: "support".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["欧洲".into()],
+    };
+
+    // 非法消息 ID 拒绝
+    assert!(
+        react_message(
+            State(state.clone()),
+            Extension(eu_support.clone()),
+            Path("acc_us".into()),
+            Json(ReactMessageReq {
+                dialog_id: 1001,
+                access_hash: None,
+                msg_id: 0,
+                emoji: "👍".into(),
+                dialog_title: String::new(),
+            }),
+        )
+        .await
+        .is_err()
+    );
+    // 跨标签越权账号在连接前即被拒绝
+    assert!(
+        react_message(
+            State(state.clone()),
+            Extension(eu_support.clone()),
+            Path("acc_us".into()),
+            Json(ReactMessageReq {
+                dialog_id: 1001,
+                access_hash: None,
+                msg_id: 10,
+                emoji: "👍".into(),
+                dialog_title: String::new(),
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        pin_message(
+            State(state),
+            Extension(eu_support),
+            Path("acc_us".into()),
+            Json(PinMessageReq {
+                dialog_id: 1001,
+                access_hash: None,
+                msg_id: 10,
+                unpin: false,
+                silent: true,
+                pm_oneside: false,
+                dialog_title: String::new(),
+            }),
+        )
+        .await
+        .is_err()
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
