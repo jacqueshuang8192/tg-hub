@@ -101,6 +101,7 @@ function applyRelayConfigObject(cfg: Partial<RelayPreset>, nameHint?: string) {
   silent.value = Boolean(cfg.silent)
   activeStart.value = cfg.active_start || ''
   activeEnd.value = cfg.active_end || ''
+  standbyTag.value = cfg.standby_tag || ''
 }
 
 function onSelectPreset(id: string) {
@@ -158,6 +159,7 @@ async function saveCurrentAsPreset() {
       silent: silent.value,
       active_start: activeStart.value.trim() || null,
       active_end: activeEnd.value.trim() || null,
+      standby_tag: standbyTag.value,
     })
     await loadRelayPresets(true)
     selectedPresetId.value = saved.id

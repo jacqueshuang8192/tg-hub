@@ -6,16 +6,17 @@
 //! 3. 主动回收闲置超过 180 秒的聊天连接池会话，降低 `AUTH_KEY_DUPLICATED` 风险；
 //! 4. 清理过期的交互式手机号登录临时会话，防止内存与连接泄漏。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDateTime, NaiveTime, Timelike};
+use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::config::AppConfig;
-use crate::models::{AccountRecord, ScheduledJob, TaskKind};
+use crate::models::{AccountRecord, DialogNoteRecord, ScheduledJob, TaskKind};
 use crate::storage::{Storage, clean_cache_dirs_with_protected, now_str};
 use crate::tasks::TaskManager;
 use crate::tasks::workers::{
@@ -104,6 +105,52 @@ pub fn find_expired_restricted_accounts(
         .collect()
 }
 
+/// 解析客服会话回访提醒时间（支持 `YYYY-MM-DD HH:MM`、`YYYY-MM-DDTHH:MM`、`YYYY-MM-DD HH:MM:SS` 与 `YYYY-MM-DD`）。
+pub fn parse_follow_up_at(raw: &str) -> Option<NaiveDateTime> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.replace('T', " ");
+    NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%d %H:%M")
+        .or_else(|_| NaiveDateTime::parse_from_str(&normalized, "%Y-%m-%d %H:%M:%S"))
+        .or_else(|_| {
+            chrono::NaiveDate::parse_from_str(&normalized, "%Y-%m-%d")
+                .map(|d| d.and_hms_opt(0, 0, 0).unwrap())
+        })
+        .ok()
+}
+
+/// 生成单条回访提醒的幂等去重键（同一会话改期后会生成新键，允许重新触发提醒）。
+pub fn follow_up_dedup_key(note: &DialogNoteRecord) -> String {
+    format!(
+        "{}:{}:{}",
+        note.account_id,
+        note.dialog_id,
+        note.follow_up_at.trim()
+    )
+}
+
+/// 筛选当前已到期且尚未推送提醒的未完结客服回访记录（`status != "resolved"`）。
+pub fn find_due_dialog_follow_ups(
+    notes: &[DialogNoteRecord],
+    now_dt: NaiveDateTime,
+    notified_keys: &HashSet<String>,
+) -> Vec<DialogNoteRecord> {
+    notes
+        .iter()
+        .filter(|n| {
+            n.status != "resolved"
+                && !n.follow_up_at.trim().is_empty()
+                && parse_follow_up_at(&n.follow_up_at)
+                    .map(|dt| now_dt >= dt)
+                    .unwrap_or(false)
+                && !notified_keys.contains(&follow_up_dedup_key(n))
+        })
+        .cloned()
+        .collect()
+}
+
 /// 启动后台常驻调度器协程，每 20 秒巡检一次：
 /// 1. 触发到期的一次性或每日循环计划任务（群发 / 登录检测 / 双向检测）；
 /// 2. 主动回收闲置超过 180 秒的聊天连接池会话与过期手机号登录态；
@@ -120,6 +167,7 @@ pub fn spawn_scheduler(
         // 用 Option<Instant> 替代 `Instant::now() - 3600s`，防止刚开机不满 1 小时的主机/容器发生单调时钟下溢 Panic
         let mut last_cache_clean: Option<Instant> = None;
         let mut last_expiry_check: Option<Instant> = None;
+        let mut last_followup_check: Option<Instant> = None;
         // 避免到期复检若因网络抖动或 @SpamBot 延迟释放而反复刷屏：每个账号 2 小时内仅自动复检一次
         let mut expiry_recheck_cooldown: HashMap<String, Instant> = HashMap::new();
         loop {
@@ -379,6 +427,131 @@ pub fn spawn_scheduler(
                                 Err(e) => warn!("生成每日运营战报线程异常: {e}"),
                             }
                         });
+                    }
+                }
+
+                // 6. 每 60 秒巡检到期的客服会话回访提醒（follow_up_at），支持幂等去重、告警推送与出站 JSON 事件
+                if last_followup_check
+                    .map(|t| t.elapsed() >= Duration::from_secs(60))
+                    .unwrap_or(true)
+                {
+                    last_followup_check = Some(Instant::now());
+                    if let Ok(notes) = storage.list_dialog_notes(None) {
+                        let now_dt = Local::now().naive_local();
+                        let mut notified: HashSet<String> = storage
+                            .get_meta_value("notified_follow_ups_json")
+                            .ok()
+                            .flatten()
+                            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                            .map(|v| v.into_iter().collect())
+                            .unwrap_or_default();
+                        let active_keys: HashSet<String> = notes
+                            .iter()
+                            .filter(|n| {
+                                n.status != "resolved" && !n.follow_up_at.trim().is_empty()
+                            })
+                            .map(follow_up_dedup_key)
+                            .collect();
+                        let orig_len = notified.len();
+                        notified.retain(|k| active_keys.contains(k));
+                        let pruned = notified.len() != orig_len;
+
+                        let due = find_due_dialog_follow_ups(&notes, now_dt, &notified);
+                        if !due.is_empty() {
+                            for n in &due {
+                                notified.insert(follow_up_dedup_key(n));
+                            }
+                            if let Ok(raw) = serde_json::to_string(
+                                &notified.iter().cloned().collect::<Vec<String>>(),
+                            ) {
+                                let _ = storage.set_meta_value("notified_follow_ups_json", &raw);
+                            }
+
+                            let acc_labels: HashMap<String, String> = storage
+                                .list_accounts()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|a| (a.id.clone(), a.display_label()))
+                                .collect();
+
+                            let mut summary_lines = Vec::new();
+                            for n in &due {
+                                let label = acc_labels
+                                    .get(&n.account_id)
+                                    .cloned()
+                                    .unwrap_or_else(|| n.account_id.clone());
+                                let who = if n.assignee.trim().is_empty() {
+                                    "未认领"
+                                } else {
+                                    n.assignee.trim()
+                                };
+                                let memo: String = n.note.trim().chars().take(60).collect();
+                                summary_lines.push(format!(
+                                    "- 账号 {} · 对话 {} · 负责人 {} · 预约 {}{}",
+                                    label,
+                                    n.dialog_id,
+                                    who,
+                                    n.follow_up_at.trim(),
+                                    if memo.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" · 备注：{memo}")
+                                    }
+                                ));
+                                crate::notify::emit_business_event_async(
+                                    Arc::clone(&storage),
+                                    "follow_up_due",
+                                    json!({
+                                        "account_id": n.account_id,
+                                        "account_label": label,
+                                        "dialog_id": n.dialog_id,
+                                        "assignee": n.assignee,
+                                        "status": n.status,
+                                        "follow_up_at": n.follow_up_at,
+                                        "note": n.note,
+                                    }),
+                                );
+                            }
+
+                            let brief = format!("{} 条客户回访已到期", due.len());
+                            tasks.append_log(
+                                "-",
+                                "客服回访提醒到期",
+                                "成功",
+                                &format!("{brief}：{}", summary_lines.join("；")),
+                            );
+
+                            if settings.notify_enabled
+                                && (!settings.notify_webhook_url.trim().is_empty()
+                                    || (!settings.notify_tg_bot_token.trim().is_empty()
+                                        && !settings.notify_tg_chat_id.trim().is_empty()))
+                            {
+                                let sets_fu = settings.clone();
+                                let title = format!("客户回访提醒到期（{} 条）", due.len());
+                                let body = format!(
+                                    "以下客服会话已到达预约回访时间，请前往「聚合收件箱 → 待回访」跟进：\n{}",
+                                    summary_lines.join("\n")
+                                );
+                                tokio::spawn(async move {
+                                    if let Err(e) = crate::notify::send_notification(
+                                        &sets_fu,
+                                        "follow_up_due",
+                                        &title,
+                                        &body,
+                                    )
+                                    .await
+                                    {
+                                        warn!("回访提醒推送失败: {e}");
+                                    }
+                                });
+                            }
+                        } else if pruned {
+                            if let Ok(raw) = serde_json::to_string(
+                                &notified.iter().cloned().collect::<Vec<String>>(),
+                            ) {
+                                let _ = storage.set_meta_value("notified_follow_ups_json", &raw);
+                            }
+                        }
                     }
                 }
             }

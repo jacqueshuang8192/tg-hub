@@ -69,6 +69,8 @@ pub struct SqliteMigrationReport {
     pub api_keys: usize,
     #[serde(default)]
     pub relay_presets: usize,
+    #[serde(default)]
+    pub group_annotations: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -97,6 +99,8 @@ pub struct BackupRestoreReport {
     pub api_keys: usize,
     #[serde(default)]
     pub relay_presets: usize,
+    #[serde(default)]
+    pub group_annotations: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -501,6 +505,7 @@ impl Storage {
                         "knowledge_base": knowledge_base.len(),
                         "api_keys": api_keys.len(),
                         "relay_presets": relay_presets.len(),
+                        "group_annotations": group_annotations.len(),
                         "logs": logs.len(),
                     }
                 });
@@ -1215,7 +1220,9 @@ impl Storage {
             if let Some(bytes) = read_entry(&mut archive, "group_annotations.json")? {
                 if let Ok(list) = serde_json::from_slice::<Vec<crate::models::GroupAnnotation>>(&bytes) {
                     for ann in &list {
-                        let _ = self.upsert_group_annotation(ann);
+                        if self.upsert_group_annotation(ann).is_ok() {
+                            report.group_annotations += 1;
+                        }
                     }
                 }
             }
@@ -1325,7 +1332,9 @@ impl Storage {
             }
         }
         for ann in &snap.group_annotations {
-            let _ = self.upsert_group_annotation(ann);
+            if self.upsert_group_annotation(ann).is_ok() {
+                report.group_annotations += 1;
+            }
         }
         Ok(report)
     }

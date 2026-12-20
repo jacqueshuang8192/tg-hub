@@ -97,6 +97,8 @@ export const store = reactive({
   historyAccountId: '' as string,
   /** 当由 ⌘K 命令面板触发「直达全号聚合收件箱」时置为 true，由收件箱侧边栏自动消费并切入聚合模式 */
   historyOpenInbox: false as boolean,
+  /** 当由首页到期回访预警横幅触发直达时置为 true，由收件箱侧边栏自动消费并切至「待回访 + 等待最久优先」 */
+  historyOpenFollowUp: false as boolean,
   /** 由「线索采集」页一键带入「指定名单私发」的草稿目标列表 */
   directListDraftTargets: '' as string,
   /** 若由「线索 CRM → 沉默待追单」一键带入，则自动在名单私发页开启受控二次追单模式 */
@@ -137,6 +139,7 @@ export function clearSessionState() {
   store.detailTaskId = null
   store.historyAccountId = ''
   store.historyOpenInbox = false
+  store.historyOpenFollowUp = false
   store.directListDraftTargets = ''
   store.directListDraftFollowup = false
   store.inviteGroupDraftTargets = ''

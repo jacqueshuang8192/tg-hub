@@ -865,6 +865,12 @@ pub fn build_daily_digest_report(storage: &Storage) -> AppResult<(String, String
     let analytics = storage.compute_dashboard_analytics(1, &accounts, &presets)?;
     let funnel = storage.lead_funnel_stats().unwrap_or_default();
     let proxies = storage.list_proxy_pool().unwrap_or_default();
+    let dialog_notes = storage.list_dialog_notes(None).unwrap_or_default();
+    let due_follow_ups = crate::scheduler::find_due_dialog_follow_ups(
+        &dialog_notes,
+        now.naive_local(),
+        &std::collections::HashSet::new(),
+    );
 
     let total_acc = accounts.len();
     let valid_acc = accounts.iter().filter(|a| a.status == "可用").count();
@@ -966,6 +972,28 @@ pub fn build_daily_digest_report(storage: &Storage) -> AppResult<(String, String
             .map(|o| format!("{}(回复{}/认领{})", o.operator, o.replies, o.claimed_dialogs))
             .collect();
         lines.push(format!("6. 团队今日活跃：{}", top_ops.join(" · ")));
+    }
+
+    if !due_follow_ups.is_empty() {
+        lines.push(format!(
+            "7. 待处理到期回访：{} 条（请前往「聚合收件箱 → 待回访」优先跟进）",
+            due_follow_ups.len()
+        ));
+    }
+
+    if !analytics.variant_roi.is_empty() {
+        let top_vars: Vec<String> = analytics
+            .variant_roi
+            .iter()
+            .take(3)
+            .map(|v| {
+                format!(
+                    "{}(触达{}/回复{}/转化{}, {:.1}%)",
+                    v.variant, v.contacted, v.replied, v.converted, v.reply_rate_pct
+                )
+            })
+            .collect();
+        lines.push(format!("8. 文案 A/B 转化 Top：{}", top_vars.join(" · ")));
     }
 
     let title = format!("每日运营战报 ({today_str})");

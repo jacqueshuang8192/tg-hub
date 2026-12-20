@@ -6,9 +6,12 @@
 import { computed, onMounted, ref } from 'vue'
 import {
   Crosshair,
+  Download,
   FolderKanban,
+  LogOut,
   Pencil,
   RefreshCw,
+  Scissors,
   Search,
   Send,
   Tag,
@@ -22,7 +25,7 @@ import {
   type GroupDirectoryEntry,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
-import { store, toast } from '../stores/app'
+import { askConfirm, store, toast } from '../stores/app'
 
 const emit = defineEmits<{ (e: 'navigate', tab: string): void }>()
 
@@ -43,10 +46,11 @@ const sortBy = ref<'coverage' | 'members' | 'sent' | 'rate'>('coverage')
 const tagFilter = ref('')
 const selectedIds = ref<Set<number>>(new Set())
 
-// 批量打标
+// 批量打标与退群治理
 const batchTagsText = ref('')
 const batchTagMode = ref<'add' | 'set' | 'remove'>('add')
 const batchBusy = ref(false)
+const leavingBusy = ref(false)
 
 // 单群标注编辑弹窗
 const editingEntry = ref<GroupDirectoryEntry | null>(null)
@@ -144,6 +148,11 @@ const filtered = computed(() => {
 const selectedEntries = computed(() =>
   filtered.value.filter((e) => selectedIds.value.has(e.group_id)),
 )
+
+const overlapCandidates = computed(() => {
+  const src = selectedEntries.value.length > 0 ? selectedEntries.value : filtered.value
+  return src.filter((e) => e.covered_accounts.length >= 2)
+})
 
 function toggleRow(gid: number) {
   const next = new Set(selectedIds.value)
@@ -307,6 +316,207 @@ function rateBadgeClass(e: GroupDirectoryEntry): string {
   if (e.success_rate_pct >= 60) return 'badge-amber'
   return 'badge-red'
 }
+
+/** 选择重合群精简时的最佳保留账号（优先群主 > 可用且可发言 > 可用 > 可发言 > 非失效）。 */
+function pickKeeperAccount(entry: GroupDirectoryEntry): GroupCoverageAccount | null {
+  const list = entry.covered_accounts
+  if (list.length === 0) return null
+  return (
+    list.find((c) => c.is_creator) ||
+    list.find((c) => c.can_post && c.status === '可用') ||
+    list.find((c) => c.status === '可用') ||
+    list.find((c) => c.can_post && c.status !== '登录失效') ||
+    list.find((c) => c.status !== '登录失效') ||
+    list[0]
+  )
+}
+
+function toLeaveTarget(entry: GroupDirectoryEntry, cov: GroupCoverageAccount): BroadcastTarget {
+  return {
+    account_id: cov.account_id,
+    account_label: cov.account_label,
+    group_id: entry.group_id,
+    group_title: entry.title,
+    group_type: entry.group_type,
+    access_hash: cov.access_hash,
+    peer_kind: entry.peer_kind,
+  }
+}
+
+/** 一键批量退出当前勾选群组的全部非群主覆盖账号（保护群主与跳过失效号）。 */
+async function leaveSelectedGroups() {
+  if (leavingBusy.value || selectedEntries.value.length === 0) return
+  const targets: BroadcastTarget[] = []
+  let skippedCreators = 0
+  let skippedInvalid = 0
+  for (const e of selectedEntries.value) {
+    for (const c of e.covered_accounts) {
+      if (c.is_creator) {
+        skippedCreators += 1
+        continue
+      }
+      if (c.status === '登录失效') {
+        skippedInvalid += 1
+        continue
+      }
+      targets.push(toLeaveTarget(e, c))
+    }
+  }
+  if (targets.length === 0) {
+    toast(
+      skippedCreators > 0
+        ? `所选群组仅包含群主自建身份（已自动保护跳过 ${skippedCreators} 个），无可退目标`
+        : '所选群组没有可执行的在线覆盖账号',
+      'info',
+    )
+    return
+  }
+  const ok = await askConfirm({
+    title: '确认批量退出所选群组',
+    message: `将启动后台退群任务，退出已选 ${selectedEntries.value.length} 个群组下的 ${targets.length} 条账号成员关系（随机间隔 4–10 秒）。${
+      skippedCreators > 0 ? `已自动保护跳过 ${skippedCreators} 条群主身份；` : ''
+    }${skippedInvalid > 0 ? `跳过 ${skippedInvalid} 条失效号缓存。` : ''}确认继续？`,
+    confirmText: '启动批量退群',
+    danger: true,
+  })
+  if (!ok) return
+  leavingBusy.value = true
+  try {
+    const task = await api.startLeaveTask({
+      name: `群资产批量退群 (${selectedEntries.value.length} 群 / ${targets.length} 条)`,
+      targets,
+      interval: 4,
+      interval_max: 10,
+    })
+    store.detailTaskId = task.id
+    toast(`已启动批量退群任务（共 ${targets.length} 条成员关系）`, 'success')
+  } catch (e: any) {
+    toast(e.message || '启动批量退群失败', 'error')
+  } finally {
+    leavingBusy.value = false
+  }
+}
+
+/** 多号重合群一键精简：每个重合群仅保留 1 个最佳健康号，其余冗余非群主账号自动退群。 */
+async function dedupOverlappingGroups() {
+  if (leavingBusy.value) return
+  const overlaps = overlapCandidates.value
+  if (overlaps.length === 0) {
+    toast('当前范围内没有 2 个及以上账号重合覆盖的群组', 'info')
+    return
+  }
+  const targets: BroadcastTarget[] = []
+  let keptCount = 0
+  let skippedCreators = 0
+  let skippedInvalid = 0
+  let affectedGroups = 0
+  for (const e of overlaps) {
+    const keeper = pickKeeperAccount(e)
+    if (!keeper) continue
+    keptCount += 1
+    let groupAdded = 0
+    for (const c of e.covered_accounts) {
+      if (c.account_id === keeper.account_id) continue
+      if (c.is_creator) {
+        skippedCreators += 1
+        continue
+      }
+      if (c.status === '登录失效') {
+        skippedInvalid += 1
+        continue
+      }
+      targets.push(toLeaveTarget(e, c))
+      groupAdded += 1
+    }
+    if (groupAdded > 0) affectedGroups += 1
+  }
+  if (targets.length === 0) {
+    toast('当前重合群均已仅剩群主或失效号，无需精简', 'info')
+    return
+  }
+  const ok = await askConfirm({
+    title: '多号重合群精简（每群保留 1 健康号）',
+    message: `共扫描 ${overlaps.length} 个重合群：将为每群保留 1 个最健康可发账号（共保留 ${keptCount} 个），并让 ${affectedGroups} 个群中多余的 ${targets.length} 条重复覆盖关系执行退群（间隔 4–10 秒）。${
+      skippedCreators > 0 ? `已自动保护 ${skippedCreators} 条群主关系；` : ''
+    }${skippedInvalid > 0 ? `跳过 ${skippedInvalid} 条失效号。` : ''}确认执行？`,
+    confirmText: '启动重合群精简',
+    danger: true,
+  })
+  if (!ok) return
+  leavingBusy.value = true
+  try {
+    const task = await api.startLeaveTask({
+      name: `重合群精简 (${affectedGroups} 群留 1 号，退 ${targets.length} 冗余)`,
+      targets,
+      interval: 4,
+      interval_max: 10,
+    })
+    store.detailTaskId = task.id
+    toast(`已启动重合群精简任务，将自动退出 ${targets.length} 条冗余覆盖`, 'success')
+  } catch (e: any) {
+    toast(e.message || '启动重合群精简失败', 'error')
+  } finally {
+    leavingBusy.value = false
+  }
+}
+
+/** 导出当前筛选（或勾选）的群组资产为 UTF-8 BOM CSV（内置 Excel 公式注入防护）。 */
+function exportDirectoryCsv() {
+  const src = selectedEntries.value.length > 0 ? selectedEntries.value : filtered.value
+  if (src.length === 0) return toast('当前没有可导出的群组资产', 'info')
+  const safeCell = (val: unknown): string => {
+    let s = val == null ? '' : String(val)
+    if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`
+    return `"${s.replace(/"/g, '""')}"`
+  }
+  const header = [
+    '群ID',
+    '群名称',
+    '类型',
+    '用户名',
+    '链接',
+    '成员数',
+    '覆盖号数',
+    '覆盖账号明细',
+    '允许发言',
+    '历史成功',
+    '历史失败',
+    '成功率(%)',
+    '业务标签',
+    '备注',
+  ]
+  const rows = src.map((e) => [
+    e.group_id,
+    e.title,
+    e.group_type,
+    e.username ? `@${e.username}` : '',
+    e.link,
+    e.participants_count ?? '',
+    e.covered_accounts.length,
+    e.covered_accounts
+      .map((c) => `${c.account_label}(${c.status}${c.is_creator ? ',群主' : ''}${c.can_post ? ',可发' : ',只读'})`)
+      .join(' | '),
+    e.can_post_any ? '是' : '否',
+    e.sent_ok,
+    e.sent_fail,
+    e.success_rate_pct ?? '',
+    (e.tags || []).join(','),
+    e.note || '',
+  ])
+  const csv =
+    '\uFEFF' + [header.map(safeCell).join(','), ...rows.map((r) => r.map(safeCell).join(','))].join('\r\n')
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '')
+  a.href = url
+  a.download = `group-directory-${stamp}.csv`
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  URL.revokeObjectURL(url)
+  toast(`已导出 ${src.length} 条群组资产 CSV`, 'success')
+}
 </script>
 
 <template>
@@ -381,6 +591,24 @@ function rateBadgeClass(e: GroupDirectoryEntry): string {
             >
               <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': refreshingAll }" />
               {{ refreshingAll ? '同步中…' : '全号同步群缓存' }}
+            </button>
+            <button
+              class="btn btn-xs"
+              :disabled="leavingBusy || overlapCandidates.length === 0"
+              title="对多号重合群仅保留 1 个最健康可发账号，其余冗余非群主账号自动退群防撞车"
+              @click="dedupOverlappingGroups"
+            >
+              <Scissors class="h-3 w-3" />
+              重合群精简 ({{ overlapCandidates.length }})
+            </button>
+            <button
+              class="btn btn-xs"
+              :disabled="filtered.length === 0"
+              title="导出当前筛选或勾选的群组资产为 Excel 友好 CSV"
+              @click="exportDirectoryCsv"
+            >
+              <Download class="h-3 w-3" />
+              {{ selectedIds.size > 0 ? `导出选中 CSV (${selectedIds.size})` : '导出 CSV' }}
             </button>
             <button
               class="btn btn-xs"
@@ -509,6 +737,15 @@ function rateBadgeClass(e: GroupDirectoryEntry): string {
           <button class="btn btn-primary btn-xs" :disabled="batchBusy" @click="applyBatchTags">
             <Tag class="h-3 w-3" />
             {{ batchBusy ? '更新中…' : '应用群标签' }}
+          </button>
+          <button
+            class="btn btn-danger btn-xs"
+            :disabled="leavingBusy"
+            title="批量退出所选群组的全部非群主覆盖账号（群主身份自动跳过保护）"
+            @click="leaveSelectedGroups"
+          >
+            <LogOut class="h-3 w-3" />
+            {{ leavingBusy ? '启动中…' : '一键退选定群' }}
           </button>
           <button class="btn btn-ghost btn-xs ml-auto" @click="selectedIds = new Set()">取消勾选</button>
         </div>

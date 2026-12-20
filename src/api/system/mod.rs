@@ -127,6 +127,20 @@ pub async fn dashboard_handler(
         } else {
             storage.lead_funnel_stats().ok()
         };
+        let due_follow_ups = {
+            let scoped_notes: Vec<crate::models::DialogNoteRecord> = storage
+                .list_dialog_notes(None)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|n| allowed_account_ids.contains(&n.account_id))
+                .collect();
+            crate::scheduler::find_due_dialog_follow_ups(
+                &scoped_notes,
+                chrono::Local::now().naive_local(),
+                &std::collections::HashSet::new(),
+            )
+            .len()
+        };
         let proxy_pool_summary = if is_support {
             None
         } else {
@@ -168,6 +182,7 @@ pub async fn dashboard_handler(
             "failure_reasons": if is_support { Vec::new() } else { analytics.failure_reasons },
             "proxy_overloads": if is_support { Vec::new() } else { analytics.proxy_overloads },
             "lead_funnel": lead_funnel,
+            "due_follow_ups": due_follow_ups,
             "proxy_pool_summary": proxy_pool_summary,
             "data_dir": if is_support { String::new() } else { cfg.data_dir.to_string_lossy().to_string() },
             "db_backend": if storage.is_mysql() { "mysql" } else { "sqlite" },

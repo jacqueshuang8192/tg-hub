@@ -1071,6 +1071,7 @@ export const api = {
     silent?: boolean
     active_start?: string | null
     active_end?: string | null
+    standby_tag?: string
   }) => request<RelayPreset>('/api/relay/presets', { method: 'POST', body: JSON.stringify(payload) }),
   deleteRelayPreset: (id: string) =>
     request<{ ok: boolean }>(`/api/relay/presets/${id}`, { method: 'DELETE' }),

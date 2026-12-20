@@ -311,17 +311,19 @@ pub(super) async fn run_channel_relay(
 
     let settings = mgr.storage.get_settings().unwrap_or_default();
     let mut accounts = super::load_account_map(mgr);
-    let reader_id = cfg.sources[0].account_id.clone();
+    let mut reader_id = cfg.sources[0].account_id.clone();
     let mut used_relay_ids: HashSet<String> = HashSet::from([reader_id.clone()]);
-    let Some(reader_acc) = accounts.get(&reader_id).cloned() else {
+    let Some(mut reader_acc) = accounts.get(&reader_id).cloned() else {
         mgr.finish_worker(task, "异常结束", "监听读取账号不存在");
         return;
     };
 
-    let reader_lease = match mgr.acquire_account_session(&reader_acc, &settings).await {
+    let mut reader_lease = match mgr.acquire_account_session(&reader_acc, &settings).await {
         Ok(l) => l,
         Err(e) => {
-            mgr.finish_worker(task, "连接异常", &format!("读取号连接失败: {e}"));
+            let err_str = e.to_string();
+            mgr.record_account_runtime_issue_from_note(&reader_acc.id, &err_str);
+            mgr.finish_worker(task, "连接异常", &format!("读取号连接失败: {err_str}"));
             return;
         }
     };
@@ -414,6 +416,7 @@ pub(super) async fn run_channel_relay(
 
     let poll_secs = cfg.poll_interval_secs.max(5);
     let mut seq = task.processed as i64;
+    let mut reader_fail_streak: u32 = 0;
 
     loop {
         if cancel.is_cancelled() {
@@ -429,6 +432,10 @@ pub(super) async fn run_channel_relay(
 
         if in_window {
             let cur_settings = mgr.storage.get_settings().unwrap_or_default();
+            let mut reader_fatal_reason: Option<String> = None;
+            let mut reader_poll_err_note: Option<String> = None;
+            let mut reader_poll_any_ok = false;
+
             for (src, src_peer) in &source_peers {
                 if cancel.is_cancelled() {
                     break;
@@ -436,13 +443,37 @@ pub(super) async fn run_channel_relay(
                 let prev_wm = watermarks.get(&src.group_id).copied().unwrap_or(0);
                 let mut newer = Vec::new();
                 let mut iter = reader_lease.client().iter_messages(*src_peer).limit(20);
-                while let Ok(Ok(Some(msg))) =
-                    tokio::time::timeout(Duration::from_secs(12), iter.next()).await
-                {
-                    if msg.id() <= prev_wm {
-                        break;
+                let mut src_ok = true;
+                loop {
+                    match tokio::time::timeout(Duration::from_secs(12), iter.next()).await {
+                        Ok(Ok(Some(msg))) => {
+                            if msg.id() <= prev_wm {
+                                break;
+                            }
+                            newer.push(msg);
+                        }
+                        Ok(Ok(None)) => break,
+                        Ok(Err(e)) => {
+                            let err_note = safe_invocation_error(&e);
+                            src_ok = false;
+                            reader_poll_err_note = Some(err_note.clone());
+                            if crate::tasks::classify_runtime_issue_from_note(&err_note).is_some() {
+                                reader_fatal_reason = Some(err_note);
+                            }
+                            break;
+                        }
+                        Err(_) => {
+                            src_ok = false;
+                            reader_poll_err_note = Some("拉取源频道消息超时（12s）".to_string());
+                            break;
+                        }
                     }
-                    newer.push(msg);
+                }
+                if src_ok {
+                    reader_poll_any_ok = true;
+                }
+                if reader_fatal_reason.is_some() {
+                    break;
                 }
                 if newer.is_empty() {
                     continue;
@@ -945,6 +976,124 @@ pub(super) async fn run_channel_relay(
                         task.succeeded, task.skipped, task.failed
                     );
                     mgr.save_task_snapshot(task);
+                }
+            }
+
+            // 读取号健康检测与 7×24 热备读取号接管（杜绝读取号掉线/封号后任务静默“假活着”）
+            if reader_poll_any_ok && reader_fatal_reason.is_none() {
+                reader_fail_streak = 0;
+            } else if reader_fatal_reason.is_some() || reader_poll_err_note.is_some() {
+                reader_fail_streak += 1;
+                let trigger_failover = reader_fatal_reason.is_some() || reader_fail_streak >= 6;
+                if trigger_failover {
+                    let reason = reader_fatal_reason
+                        .or(reader_poll_err_note)
+                        .unwrap_or_else(|| "连续 6 轮拉取源频道失败".to_string());
+                    let old_reader_id = reader_id.clone();
+                    let old_reader_label = reader_acc.display_label();
+                    let old_reader_phone = reader_acc.phone.clone();
+                    mgr.record_account_runtime_issue_from_note(&old_reader_id, &reason);
+                    mgr.append_log(
+                        &old_reader_phone,
+                        "频道搬运读取号异常",
+                        "失败",
+                        &reason,
+                    );
+
+                    // 尝试从热备标签池自动拉起新读取号并重新解析源频道 PeerRef（保留全部 watermarks）
+                    let mut switched_reader = false;
+                    if !cfg.standby_tag.trim().is_empty() {
+                        while let Some(standby_acc) = super::pick_standby_account(
+                            &mgr.storage,
+                            &cfg.standby_tag,
+                            &used_relay_ids,
+                        ) {
+                            used_relay_ids.insert(standby_acc.id.clone());
+                            let Ok(new_lease) =
+                                mgr.acquire_account_session(&standby_acc, &cur_settings).await
+                            else {
+                                continue;
+                            };
+                            let new_dm = load_dialog_map(new_lease.client(), cancel)
+                                .await
+                                .unwrap_or_default();
+                            let mut next_sources: Vec<(BroadcastTarget, PeerRef)> = Vec::new();
+                            for src in &cfg.sources {
+                                let pref = new_dm
+                                    .get(&src.group_id)
+                                    .map(|(_, p)| *p)
+                                    .or_else(|| peer_ref_from_parts(src.group_id, src.access_hash));
+                                if let Some(p) = pref {
+                                    let mut cloned_src = src.clone();
+                                    cloned_src.account_id = standby_acc.id.clone();
+                                    cloned_src.account_label = standby_acc.display_label();
+                                    next_sources.push((cloned_src, p));
+                                }
+                            }
+                            if next_sources.is_empty() {
+                                continue;
+                            }
+                            // 将原本复用原读取号发送的目标同步切换到新读取号
+                            for (tgt, tgt_peer) in resolved_targets.iter_mut() {
+                                if tgt.account_id == old_reader_id {
+                                    if let Some(np) = new_dm
+                                        .get(&tgt.group_id)
+                                        .map(|(_, p)| *p)
+                                        .or_else(|| peer_ref_from_parts(tgt.group_id, tgt.access_hash))
+                                    {
+                                        tgt.account_id = standby_acc.id.clone();
+                                        tgt.account_label = standby_acc.display_label();
+                                        *tgt_peer = np;
+                                    }
+                                }
+                            }
+                            let old_lease = std::mem::replace(&mut reader_lease, new_lease);
+                            old_lease.invalidate().await;
+                            reader_id = standby_acc.id.clone();
+                            let new_label = standby_acc.display_label();
+                            let new_phone = standby_acc.phone.clone();
+                            reader_acc = standby_acc.clone();
+                            accounts.insert(standby_acc.id.clone(), standby_acc);
+                            source_peers = next_sources;
+                            reader_fail_streak = 0;
+                            switched_reader = true;
+                            seq += 1;
+                            let fo_note = format!(
+                                "原读取号 {old_reader_label} 异常（{reason}），热备池「#{}」已自动切换 {new_label} 接管监听",
+                                cfg.standby_tag.trim()
+                            );
+                            mgr.record_item(
+                                &task.id,
+                                &format!("relay:reader-failover:{}:{}", reader_id, seq),
+                                seq,
+                                &new_label,
+                                "读取号热备接管",
+                                "成功",
+                                &fo_note,
+                            );
+                            mgr.append_log(&new_phone, "频道搬运读取号热备切换", "成功", &fo_note);
+                            mgr.notify_alert(
+                                "account_error",
+                                format!("频道搬运读取号热备已接管 ({new_label})"),
+                                fo_note,
+                            );
+                            break;
+                        }
+                    }
+
+                    if !switched_reader {
+                        reader_lease.invalidate().await;
+                        let stop_note = format!(
+                            "监听读取号 {old_reader_label} 异常中断且无可用热备号接管：{reason}"
+                        );
+                        mgr.notify_alert(
+                            "account_error",
+                            format!("频道搬运读取号中断 ({})", task.name),
+                            stop_note.clone(),
+                        );
+                        mgr.finish_worker(task, "连接异常停止", &stop_note);
+                        return;
+                    }
                 }
             }
         }

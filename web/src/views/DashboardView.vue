@@ -10,6 +10,7 @@ import {
   Activity,
   AlertTriangle,
   ArrowUpRight,
+  Bell,
   Bot,
   Crosshair,
   Flame,
@@ -47,7 +48,14 @@ const opBreakdown = computed(() => store.dashboard?.op_breakdown || [])
 const tagHealth = computed(() => store.dashboard?.tag_health || [])
 const deadGroups = computed(() => store.dashboard?.dead_groups || [])
 const leadFunnel = computed(() => store.dashboard?.lead_funnel || null)
+const dueFollowUps = computed(() => store.dashboard?.due_follow_ups || 0)
 const proxyPoolSummary = computed(() => store.dashboard?.proxy_pool_summary || null)
+
+function openDueFollowUps() {
+  store.historyOpenInbox = true
+  store.historyOpenFollowUp = true
+  emit('navigate', 'history')
+}
 const todayQuotas = computed(() => store.dashboard?.today_quotas || [])
 const proxyOverloads = computed(() => store.dashboard?.proxy_overloads || [])
 const sourceRoi = computed(() => store.dashboard?.source_roi || [])
@@ -271,6 +279,30 @@ const isSupportRole = computed(() => store.role === 'support')
 
 <template>
   <div class="space-y-3.5">
+    <!-- 到期客服回访提醒预警条（点击直达聚合收件箱「待回访」队列） -->
+    <div
+      v-if="dueFollowUps > 0"
+      class="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-amber-300/70 bg-amber-500/[0.08] px-4 py-2.5 text-xs text-amber-900 dark:border-amber-400/35 dark:bg-amber-500/10 dark:text-amber-200"
+    >
+      <div class="flex items-center gap-2.5">
+        <span class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-300">
+          <Bell class="h-3.5 w-3.5" />
+        </span>
+        <div>
+          <span class="font-semibold">当前有 {{ dueFollowUps }} 条预约客户回访已到期</span>
+          <span class="ml-2 text-[11px] opacity-85">后台每分钟自动巡检并通过告警通道提醒，建议立即优先处理</span>
+        </div>
+      </div>
+      <button
+        type="button"
+        class="btn btn-sm !border-amber-400/60 !bg-amber-500 !text-white hover:!bg-amber-600"
+        @click="openDueFollowUps"
+      >
+        <Inbox class="h-3.5 w-3.5" />
+        立即处理待回访
+      </button>
+    </div>
+
     <!-- Band 1: Double-Bezel 非对称驾驶舱 Hero（6 / 3 / 3，避免窄屏卡片文字折行） -->
     <section class="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
       <!-- 6 列：主控简报与核心入口 -->

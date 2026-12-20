@@ -2683,6 +2683,7 @@ impl MysqlStore {
                 } else {
                     merged.push(ann.clone());
                 }
+                report.group_annotations += 1;
             }
             if let Ok(raw) = serde_json::to_string(&merged) {
                 let _ = self.set_meta_value("group_annotations_json", &raw);

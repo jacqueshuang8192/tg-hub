@@ -448,6 +448,11 @@ watch(inboxPollSecs, (secs) => {
 
 // 初始挂载若直接进入聚合模式则仅拉取一次，并启动可配置周期的静默自动巡检定时器
 onMounted(() => {
+  if (store.historyOpenFollowUp) {
+    inboxClaimFilter.value = 'followup'
+    inboxSortMode.value = 'sla_wait'
+    store.historyOpenFollowUp = false
+  }
   if (props.sidebarMode === 'inbox' && !inboxLoadedOnce.value) {
     loadUnifiedInbox(false)
   }
@@ -475,6 +480,16 @@ watch(
     if (mode === 'inbox' && !inboxLoadedOnce.value) {
       loadUnifiedInbox(false)
     }
+  },
+)
+
+watch(
+  () => store.historyOpenFollowUp,
+  (flag) => {
+    if (!flag) return
+    inboxClaimFilter.value = 'followup'
+    inboxSortMode.value = 'sla_wait'
+    store.historyOpenFollowUp = false
   },
 )
 

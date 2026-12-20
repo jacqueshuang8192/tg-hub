@@ -622,6 +622,7 @@ fn default_event_webhook_events() -> Vec<String> {
         "lead_status_changed".to_string(),
         "task_finished".to_string(),
         "account_error".to_string(),
+        "follow_up_due".to_string(),
     ]
 }
 
@@ -860,6 +861,9 @@ pub struct RelayPreset {
     pub active_start: Option<String>,
     #[serde(default)]
     pub active_end: Option<String>,
+    /// 可选 7×24 异常掉线热备替补标签池（读取号或跨号发布号掉线时自动拉起健康号接管）
+    #[serde(default)]
+    pub standby_tag: String,
     pub created_at: String,
     pub updated_at: String,
 }

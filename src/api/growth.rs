@@ -59,6 +59,8 @@ pub struct SaveRelayPresetReq {
     pub active_start: Option<String>,
     #[serde(default)]
     pub active_end: Option<String>,
+    #[serde(default)]
+    pub standby_tag: String,
 }
 
 fn relay_preset_allowed_for_principal(
@@ -151,6 +153,18 @@ pub async fn save_relay_preset(
             }
         }
     }
+    let standby_tag: String = req.standby_tag.trim().chars().take(40).collect();
+    if !standby_tag.is_empty()
+        && principal.is_account_scoped()
+        && !principal
+            .allowed_tags
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(&standby_tag))
+    {
+        return Err(AppError::forbidden(format!(
+            "当前账号无权在搬运预设中绑定未授权热备标签池「#{standby_tag}」"
+        )));
+    }
     let created_at = existing
         .map(|p| p.created_at)
         .unwrap_or_else(|| now.clone());
@@ -199,6 +213,7 @@ pub async fn save_relay_preset(
             .active_end
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
+        standby_tag,
         created_at,
         updated_at: now,
     };

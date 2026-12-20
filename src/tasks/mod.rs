@@ -372,6 +372,19 @@ impl TaskManager {
             acc.updated_at = now;
             if self.storage.upsert_account(&acc).is_ok() {
                 self.emit_account(&acc);
+                crate::notify::emit_business_event_async(
+                    Arc::clone(&self.storage),
+                    "account_error",
+                    serde_json::json!({
+                        "account_id": acc.id,
+                        "phone": acc.phone,
+                        "account_label": acc.display_label(),
+                        "issue": format!("{issue:?}"),
+                        "status": acc.status,
+                        "restriction_status": acc.restriction_status,
+                        "detail": brief,
+                    }),
+                );
             }
         }
     }

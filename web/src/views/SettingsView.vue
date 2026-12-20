@@ -97,7 +97,7 @@ const draft = ref<AppSettings>({
   daily_digest_time: '21:30',
   event_webhook_url: '',
   event_webhook_secret: '',
-  event_webhook_events: ['inbound_dm', 'lead_created', 'lead_status_changed', 'task_finished', 'account_error'],
+  event_webhook_events: ['inbound_dm', 'lead_created', 'lead_status_changed', 'task_finished', 'account_error', 'follow_up_due'],
 })
 const exclText = ref('')
 const saving = ref(false)
@@ -128,6 +128,7 @@ const EVENT_WEBHOOK_OPTIONS = [
   { key: 'lead_status_changed', label: 'CRM 状态变更 (lead_status_changed)' },
   { key: 'task_finished', label: '任务执行完结 (task_finished)' },
   { key: 'account_error', label: '账号异常熔断 (account_error)' },
+  { key: 'follow_up_due', label: '客服回访提醒到期 (follow_up_due)' },
 ]
 
 function toggleEventWebhookType(key: string) {

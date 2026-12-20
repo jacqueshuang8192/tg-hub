@@ -389,6 +389,8 @@ export interface SqliteMigrationReport {
   task_items: number
   dedup_entries: number
   logs: number
+  relay_presets?: number
+  group_annotations?: number
 }
 
 export interface BackupRestoreReport {
@@ -402,6 +404,8 @@ export interface BackupRestoreReport {
   dedup_entries: number
   daily_quotas?: number
   lead_pool?: number
+  relay_presets?: number
+  group_annotations?: number
 }
 
 export interface DialogSummary {
@@ -713,6 +717,7 @@ export interface RelayPreset {
   silent: boolean
   active_start?: string | null
   active_end?: string | null
+  standby_tag?: string
   created_at: string
   updated_at: string
 }
@@ -803,6 +808,7 @@ export interface DashboardData {
   failure_reasons?: FailureReasonRow[]
   proxy_overloads?: ProxyOverloadRow[]
   lead_funnel?: LeadFunnelStats | null
+  due_follow_ups?: number
   proxy_pool_summary?: {
     total: number
     ok: number

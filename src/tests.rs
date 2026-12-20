@@ -991,6 +991,7 @@ fn test_mysql_storage_full_roundtrip() {
             silent: false,
             active_start: None,
             active_end: None,
+            standby_tag: "standby".into(),
             created_at: now.clone(),
             updated_at: now.clone(),
         })
@@ -5674,6 +5675,7 @@ fn test_round25_relay_presets_and_backup_roundtrip() {
         silent: false,
         active_start: Some("08:00".into()),
         active_end: Some("23:30".into()),
+        standby_tag: "standby_relay".into(),
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -5712,6 +5714,7 @@ fn test_round25_relay_presets_and_backup_roundtrip() {
     let restored_list = st_restored.list_relay_presets().unwrap();
     assert_eq!(restored_list.len(), 1);
     assert_eq!(restored_list[0].ai_prompt, "提炼为三行中文快讯");
+    assert_eq!(restored_list[0].standby_tag, "standby_relay");
     assert!(st_restored.delete_relay_preset("rp-1").unwrap());
     assert!(st_restored.list_relay_presets().unwrap().is_empty());
 
@@ -6111,6 +6114,164 @@ fn test_round27_inbox_sla_variant_roi_and_standby_failover() {
     assert_eq!(second.id, "sb_ok_2");
     used.insert(second.id);
     assert!(pick_standby_account(&st, "standby", &used).is_none());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&tmp2);
+}
+
+#[test]
+fn test_round28_relay_standby_preset_followup_due_and_reports() {
+    use std::collections::HashSet;
+
+    use chrono::NaiveDate;
+
+    use crate::config::AppConfig;
+    use crate::models::{DialogNoteRecord, GroupAnnotation, LeadPoolEntry};
+    use crate::notify::build_daily_digest_report;
+    use crate::scheduler::{find_due_dialog_follow_ups, follow_up_dedup_key, parse_follow_up_at};
+    use crate::storage::{Storage, now_str};
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r28_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("tg_panel.sqlite3"),
+        tmp.join("detection_sent.sqlite3"),
+        tmp.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let now = now_str();
+
+    // 1. 客服回访提醒解析与到期筛选（含已完结跳过、未来跳过与幂等去重键）
+    assert!(parse_follow_up_at("2026-12-20 14:30").is_some());
+    assert!(parse_follow_up_at("2026-12-20T14:30").is_some());
+    assert!(parse_follow_up_at("").is_none());
+
+    let now_dt = NaiveDate::from_ymd_opt(2026, 12, 20)
+        .unwrap()
+        .and_hms_opt(15, 0, 0)
+        .unwrap();
+    let n_due = DialogNoteRecord {
+        account_id: "acc1".into(),
+        dialog_id: 1001,
+        assignee: "alice".into(),
+        note: "报价后 2 小时跟进".into(),
+        status: "following".into(),
+        follow_up_at: "2026-12-20 14:30".into(),
+        updated_at: now.clone(),
+    };
+    let n_future = DialogNoteRecord {
+        account_id: "acc1".into(),
+        dialog_id: 1002,
+        assignee: "bob".into(),
+        note: "明天联系".into(),
+        status: "open".into(),
+        follow_up_at: "2026-12-21 10:00".into(),
+        updated_at: now.clone(),
+    };
+    let n_resolved = DialogNoteRecord {
+        account_id: "acc1".into(),
+        dialog_id: 1003,
+        assignee: "alice".into(),
+        note: "已成交".into(),
+        status: "resolved".into(),
+        follow_up_at: "2026-12-20 12:00".into(),
+        updated_at: now.clone(),
+    };
+    let notes = vec![n_due.clone(), n_future.clone(), n_resolved.clone()];
+    let mut notified = HashSet::new();
+    let due1 = find_due_dialog_follow_ups(&notes, now_dt, &notified);
+    assert_eq!(due1.len(), 1);
+    assert_eq!(due1[0].dialog_id, 1001);
+
+    // 标记已通知后再次扫描应为空，改期后应重新触发
+    notified.insert(follow_up_dedup_key(&due1[0]));
+    assert!(find_due_dialog_follow_ups(&notes, now_dt, &notified).is_empty());
+    let mut rescheduled = n_due.clone();
+    rescheduled.follow_up_at = "2026-12-20 14:55".into();
+    let due2 = find_due_dialog_follow_ups(&[rescheduled], now_dt, &notified);
+    assert_eq!(due2.len(), 1);
+
+    // 2. 每日战报汇总待处理到期回访 + 文案 A/B Top 变体
+    let past_note = DialogNoteRecord {
+        account_id: "acc1".into(),
+        dialog_id: 2001,
+        assignee: "kefu".into(),
+        note: "回访VIP".into(),
+        status: "following".into(),
+        follow_up_at: "2020-01-01 09:00".into(),
+        updated_at: now.clone(),
+    };
+    st.upsert_dialog_note(&past_note).unwrap();
+    st.upsert_leads(&[LeadPoolEntry {
+        user_id: 77001,
+        username: "vip_lead".into(),
+        name: "VIP".into(),
+        phone: String::new(),
+        source_group: "币圈主群".into(),
+        source: "member".into(),
+        last_seen_label: "在线".into(),
+        is_premium: true,
+        tag: "VIP".into(),
+        status: "new".into(),
+        note: String::new(),
+        follow_up_count: 0,
+        last_contacted_at: String::new(),
+        last_variant: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    }])
+    .unwrap();
+    st.record_lead_contacted_with_variant(77001, false, Some("开场白 · 变体A"))
+        .unwrap();
+    st.update_lead_crm(77001, Some("converted"), None, None)
+        .unwrap();
+
+    let (_title, digest_body) = build_daily_digest_report(&st).unwrap();
+    assert!(
+        digest_body.contains("待处理到期回访：1 条"),
+        "daily digest should include overdue follow-up count: {digest_body}"
+    );
+    assert!(
+        digest_body.contains("开场白 · 变体A"),
+        "daily digest should include top A/B copy variant: {digest_body}"
+    );
+
+    // 3. 备份/恢复报告准确计入 group_annotations 数量
+    st.upsert_group_annotation(&GroupAnnotation {
+        group_id: -100999888,
+        tags: vec!["高活".into(), "币圈".into()],
+        note: "转化极高".into(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let zip_bytes = st.build_backup_zip_for_config(&cfg).unwrap();
+    let tmp2 = std::env::temp_dir().join(format!("tg_panel_r28_res_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp2).unwrap();
+    let st2 = Storage::open(
+        tmp2.join("tg_panel.sqlite3"),
+        tmp2.join("detection_sent.sqlite3"),
+        tmp2.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let rep = st2.restore_from_backup_zip(&zip_bytes).unwrap();
+    assert_eq!(rep.group_annotations, 1);
+    let restored_ann = st2.list_group_annotations().unwrap();
+    assert_eq!(restored_ann.len(), 1);
+    assert_eq!(restored_ann[0].group_id, -100999888);
 
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&tmp2);

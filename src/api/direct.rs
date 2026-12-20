@@ -543,6 +543,18 @@ pub async fn scrape_leads(
             })
             .collect();
         saved_to_pool = state.storage.upsert_leads(&entries).unwrap_or(0);
+        if saved_to_pool > 0 {
+            crate::notify::emit_business_event_async(
+                state.storage.clone(),
+                "lead_created",
+                json!({
+                    "source": "scrape_leads",
+                    "saved": saved_to_pool,
+                    "tag": tag_clean,
+                    "groups_scraped": group_titles.len(),
+                }),
+            );
+        }
     }
 
     let group_title = if group_titles.is_empty() {
@@ -671,6 +683,17 @@ pub async fn save_lead_pool(
     let saved = tokio::task::spawn_blocking(move || storage.upsert_leads(&entries))
         .await
         .map_err(|e| AppError::internal(format!("保存线索池线程异常: {e}")))??;
+    if saved > 0 {
+        crate::notify::emit_business_event_async(
+            state.storage.clone(),
+            "lead_created",
+            json!({
+                "source": "save_lead_pool",
+                "saved": saved,
+                "tag": tag_clean,
+            }),
+        );
+    }
     let funnel = state.storage.lead_funnel_stats()?;
     Ok(Json(json!({ "saved": saved, "total": funnel.total, "funnel": funnel })))
 }
