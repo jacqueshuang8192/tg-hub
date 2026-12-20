@@ -4,6 +4,7 @@
 //! - 同账号后续群发直接复用 [`InputMessage::copy_media`] 免重复上传，遇到 `FILE_REFERENCE_*` 过期时自动回退重传；
 //! - 支持 Markdown / HTML 富文本解析以及隐藏原频道来源的复制转发模式。
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::Path;
@@ -26,7 +27,8 @@ use crate::models::{BroadcastContent, JoinedGroupInfo};
 use crate::telegram::group_ops::leave_one_group;
 use crate::telegram::limiter::{BroadcastLimiter, PolicyWaitOutcome, request_with_wait_policy};
 use crate::telegram::parser::{
-    MessageSource, TemplateContext, parse_message_link, render_message_template,
+    MessageSource, TELEGRAM_MAX_CAPTION_UTF16, TELEGRAM_MAX_TEXT_UTF16, TemplateContext,
+    parse_message_link, render_message_template, truncate_telegram_text,
 };
 
 #[derive(Debug, Clone)]
@@ -35,13 +37,29 @@ pub struct ResolvedForward {
     pub msg_id: i32,
 }
 
-/// Build an `InputMessage` honoring plain / markdown / html parse mode.
-pub fn build_formatted_message(text: &str, parse_mode: &str) -> InputMessage {
-    match parse_mode.trim() {
-        "markdown" => InputMessage::new().markdown(text),
-        "html" => InputMessage::new().html(text),
-        _ => InputMessage::new().text(text),
+fn build_formatted_with_limit(text: &str, parse_mode: &str, max_utf16: usize) -> InputMessage {
+    let safe = truncate_telegram_text(text, max_utf16);
+    // 若触发了超长截断，在 HTML/Markdown 模式下回退为纯文本，防止截断到未闭合标签导致 ENTITY_BOUNDS_INVALID
+    let effective_mode = if matches!(safe, Cow::Owned(_)) {
+        "plain"
+    } else {
+        parse_mode.trim()
+    };
+    match effective_mode {
+        "markdown" => InputMessage::new().markdown(safe.as_ref()),
+        "html" => InputMessage::new().html(safe.as_ref()),
+        _ => InputMessage::new().text(safe.as_ref()),
     }
+}
+
+/// Build an `InputMessage` honoring plain / markdown / html parse mode, guarded by Telegram's 4096 UTF-16 limit.
+pub fn build_formatted_message(text: &str, parse_mode: &str) -> InputMessage {
+    build_formatted_with_limit(text, parse_mode, TELEGRAM_MAX_TEXT_UTF16)
+}
+
+/// Build a media caption `InputMessage`, guarded by Telegram's 1024 UTF-16 caption limit.
+pub fn build_formatted_caption(text: &str, parse_mode: &str) -> InputMessage {
+    build_formatted_with_limit(text, parse_mode, TELEGRAM_MAX_CAPTION_UTF16)
 }
 
 /// Apply optional `no_webpage` (disable link preview) and `silent` (no notification sound) flags.
@@ -320,7 +338,7 @@ pub async fn send_photo_with_cache(
 ) -> Result<(i32, Option<Media>), InvocationError> {
     if let Some(media) = cached {
         let mut msg_req = apply_message_options(
-            build_formatted_message(rendered_text, parse_mode).copy_media(media),
+            build_formatted_caption(rendered_text, parse_mode).copy_media(media),
             no_webpage,
             silent,
         );
@@ -345,7 +363,7 @@ pub async fn send_photo_with_cache(
         .await
         .map_err(InvocationError::Io)?;
     let mut msg_req = apply_message_options(
-        build_formatted_message(rendered_text, parse_mode).photo(uploaded),
+        build_formatted_caption(rendered_text, parse_mode).photo(uploaded),
         no_webpage,
         silent,
     );
@@ -373,7 +391,7 @@ pub async fn send_document_with_cache(
 ) -> Result<(i32, Option<Media>), InvocationError> {
     if let Some(media) = cached {
         let mut msg_req = apply_message_options(
-            build_formatted_message(rendered_text, parse_mode).copy_media(media),
+            build_formatted_caption(rendered_text, parse_mode).copy_media(media),
             no_webpage,
             silent,
         );
@@ -398,7 +416,7 @@ pub async fn send_document_with_cache(
         .await
         .map_err(InvocationError::Io)?;
     let mut msg_req = apply_message_options(
-        build_formatted_message(rendered_text, parse_mode).document(uploaded),
+        build_formatted_caption(rendered_text, parse_mode).document(uploaded),
         no_webpage,
         silent,
     );

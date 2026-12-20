@@ -10018,3 +10018,185 @@ fn test_round48_auto_reply_rule_tag_only_lead_creation() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round49_telegram_utf16_truncation_and_groups_cache_rbac() {
+    use std::borrow::Cow;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::extract::{Extension, Path, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::accounts::get_joined_groups;
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, JoinedGroupInfo, SseEvent};
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+    use crate::telegram::parser::{
+        TELEGRAM_MAX_CAPTION_UTF16, TELEGRAM_MAX_TEXT_UTF16, truncate_telegram_text,
+    };
+    use crate::telegram::account_ops::PhoneLoginManager;
+
+    // 1. UTF-16 长度守卫：未超限时零拷贝返回，超限时安全按字符边界截断且严守 UTF-16 预算（含 2 单位 Emoji 代理对）
+    let short = "你好 Telegram 🔥";
+    assert!(matches!(
+        truncate_telegram_text(short, TELEGRAM_MAX_CAPTION_UTF16),
+        Cow::Borrowed(_)
+    ));
+
+    // 600 个 🔥 = 1200 UTF-16 单位 > 1024 上限
+    let many_emojis = "🔥".repeat(600);
+    let clamped_cap = truncate_telegram_text(&many_emojis, TELEGRAM_MAX_CAPTION_UTF16);
+    assert!(matches!(clamped_cap, Cow::Owned(_)));
+    assert!(clamped_cap.ends_with('…'));
+    assert!(clamped_cap.encode_utf16().count() <= TELEGRAM_MAX_CAPTION_UTF16);
+    assert_eq!(clamped_cap.encode_utf16().count(), 1023); // 511 * 2 + 1 = 1023 <= 1024
+
+    // 超长普通正文截断至 4096 UTF-16 单位内
+    let long_text = format!("<b>{}</b>", "测".repeat(5000));
+    let clamped_text = truncate_telegram_text(&long_text, TELEGRAM_MAX_TEXT_UTF16);
+    assert!(matches!(clamped_text, Cow::Owned(_)));
+    assert_eq!(clamped_text.encode_utf16().count(), TELEGRAM_MAX_TEXT_UTF16);
+    assert!(clamped_text.ends_with('…'));
+
+    // 极端边界 0 与 1（代理对不崩溃）
+    assert_eq!(truncate_telegram_text("abc", 0), "");
+    assert_eq!(truncate_telegram_text("🔥abc", 1), "…");
+    assert_eq!(truncate_telegram_text("abc", 1), "a");
+
+    // 2. get_joined_groups 严格校验账号存在性与分组隔离（孤儿缓存不可绕过 RBAC）
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r49_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("logs.jsonl"),
+        )
+        .expect("open sqlite"),
+    );
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    // 写入一条孤儿账号群组缓存（accounts 表中不存在该 ID）
+    st.save_joined_groups(
+        "orphan-acc",
+        true,
+        "cached",
+        &[JoinedGroupInfo {
+            id: -100123456,
+            title: "Secret Group".into(),
+            group_type: "超级群".into(),
+            username: "secret_grp".into(),
+            link: "https://t.me/secret_grp".into(),
+            can_post: true,
+            is_broadcast: false,
+            is_creator: false,
+            participants_count: Some(42),
+            access_hash: Some(99),
+            peer_kind: "channel".into(),
+            role: "成员".into(),
+            archived: false,
+        }],
+    )
+    .unwrap();
+
+    // 再写入一个属于 TeamB 的真实账号及其群组缓存
+    let acc_b = AccountRecord {
+        id: "acc-b-r49".into(),
+        session_path: tmp.join("b.session").to_string_lossy().to_string(),
+        json_path: tmp.join("b.json").to_string_lossy().to_string(),
+        phone: "+15550004901".into(),
+        fingerprint: "fp-b".into(),
+        name: "B号".into(),
+        username: "b_user".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec!["TeamB".into()],
+        is_master: false,
+        created_at: "2026-12-21 02:00:00".into(),
+        updated_at: "2026-12-21 02:00:00".into(),
+    };
+    st.upsert_account(&acc_b).unwrap();
+
+    let scoped_a = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["TeamA".into()],
+    };
+
+    // 孤儿缓存返回 404，不再泄漏缓存数据
+    let err_orphan = get_joined_groups(
+        State(state.clone()),
+        Extension(scoped_a.clone()),
+        Path("orphan-acc".into()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_orphan.into_response().status(), StatusCode::NOT_FOUND);
+
+    // 越权访问 TeamB 账号群组缓存返回 403
+    let err_forbidden = get_joined_groups(
+        State(state),
+        Extension(scoped_a),
+        Path("acc-b-r49".into()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err_forbidden.into_response().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

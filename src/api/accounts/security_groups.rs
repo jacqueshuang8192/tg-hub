@@ -135,9 +135,11 @@ pub async fn get_joined_groups(
     Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if let Some(acc) = state.storage.get_account(&id)? {
-        principal.ensure_account_access(&acc)?;
-    }
+    let acc = state
+        .storage
+        .get_account(&id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     let cached = state.storage.get_joined_groups_cache(&id)?;
     match cached {
         Some((fetched_at, complete, note, groups)) => Ok(Json(json!({
@@ -433,6 +435,7 @@ pub async fn kick_devices(
         .storage
         .get_account(&id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
     kick_account_devices(&acc, &settings, &state.history_pool, req.hash.as_deref()).await?;
     let note = if req.hash.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() {
@@ -448,12 +451,14 @@ pub async fn kick_devices(
 
 pub async fn get_twofa(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
 ) -> AppResult<Json<crate::models::TwoFaStatus>> {
     let acc = state
         .storage
         .get_account(&id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
     Ok(Json(get_twofa_status(&acc, &settings, &state.history_pool).await?))
 }
@@ -479,6 +484,7 @@ pub async fn update_twofa(
         .storage
         .get_account(&id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
     update_twofa_password(
         &acc,
@@ -627,6 +633,7 @@ pub async fn start_batch_security_harden(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少勾选一个要执行安全加固的账号"));
     }
+    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     if !req.hide_phone
         && !req.restrict_group_invite
         && !req.hide_last_seen

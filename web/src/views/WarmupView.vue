@@ -5,7 +5,7 @@
  * 支持多账号按标签快速勾选、模拟真实人类浏览公开频道并标记已读、随机发送正向 Emoji 表情互动、
  * 向自身收藏夹发送 Spintax 日常备忘保活，以及一键保存为每日定时养号计划。
  */
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import {
   CalendarClock,
   Flame,
@@ -148,13 +148,59 @@ const WEEKDAY_OPTS = [
   { d: 7, l: '日' },
 ]
 
+const isAccountScoped = computed(
+  () => store.role !== 'admin' && store.allowedTags.length > 0,
+)
+
 const availableAccountTags = computed(() => {
+  if (isAccountScoped.value) {
+    return [...store.allowedTags].sort()
+  }
   const s = new Set<string>()
   for (const a of store.accounts) {
     for (const t of a.tags || []) s.add(t)
   }
   return Array.from(s).sort()
 })
+
+watch(
+  [isAccountScoped, () => store.allowedTags],
+  ([scoped, allowed]) => {
+    if (!scoped || allowed.length === 0) return
+    if (
+      !graduateAddTag.value.trim() ||
+      !allowed.some((t) => t.toLowerCase() === graduateAddTag.value.trim().toLowerCase())
+    ) {
+      graduateAddTag.value = allowed[0]
+    }
+    const allowedLower = new Set(allowed.map((t) => t.toLowerCase()))
+    let changed = false
+    const next = new Set<string>()
+    for (const tg of scheduleTags.value) {
+      if (allowedLower.has(tg.toLowerCase())) next.add(tg)
+      else changed = true
+    }
+    if (changed) scheduleTags.value = next
+  },
+  { immediate: true },
+)
+
+function validateScopedGraduation(payload: {
+  graduate_after_runs: number
+  graduate_remove_tag: string
+  graduate_add_tag: string
+}): string | null {
+  if (!isAccountScoped.value || payload.graduate_after_runs <= 0) return null
+  const addTag = payload.graduate_add_tag.trim()
+  const rmTag = payload.graduate_remove_tag.trim()
+  if (addTag && !store.allowedTags.some((t) => t.toLowerCase() === addTag.toLowerCase())) {
+    return `当前角色受账号分组隔离约束，晋升新标签仅限授权标签（${store.allowedTags.map((t) => `#${t}`).join(' / ')}）`
+  }
+  if (rmTag && !addTag) {
+    return '分组隔离角色在毕业移除旧标签时，必须同时填写一个已授权的晋升新标签'
+  }
+  return null
+}
 
 function toggleScheduleWeekday(d: number) {
   const idx = scheduleWeekdays.value.indexOf(d)
@@ -251,6 +297,8 @@ async function startNow() {
   ) {
     return toast('请至少启用一项养号动作（公开频道 / 浏览已加群 / 收藏夹备忘 / 池内互聊）', 'error')
   }
+  const gradErr = validateScopedGraduation(payload)
+  if (gradErr) return toast(gradErr, 'error')
   launching.value = true
   try {
     const task = await api.startWarmup(payload)
@@ -277,6 +325,8 @@ async function saveDailySchedule() {
   ) {
     return toast('请至少启用一项养号动作', 'error')
   }
+  const gradErr = validateScopedGraduation(base)
+  if (gradErr) return toast(gradErr, 'error')
   const payload = {
     ...base,
     account_ids: account_tags.length > 0 ? [] : base.account_ids,
@@ -599,9 +649,29 @@ async function deleteWarmupTask(id: string) {
                 v-model="graduateAddTag"
                 :disabled="graduateAfterRuns <= 0"
                 class="input !bg-[var(--surface)] text-xs"
-                placeholder="如：群发主力"
+                :placeholder="isAccountScoped ? '请选择下方授权标签' : '如：群发主力'"
               />
             </div>
+          </div>
+          <div
+            v-if="isAccountScoped && graduateAfterRuns > 0 && store.allowedTags.length > 0"
+            class="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--muted)]"
+          >
+            <span>当前分组隔离角色晋升标签仅限授权范围：</span>
+            <button
+              v-for="tg in store.allowedTags"
+              :key="tg"
+              type="button"
+              class="btn btn-xs"
+              :class="
+                graduateAddTag.trim().toLowerCase() === tg.toLowerCase()
+                  ? '!bg-[var(--accent)] !text-white'
+                  : '!bg-[var(--surface)]'
+              "
+              @click="graduateAddTag = tg"
+            >
+              #{{ tg }}
+            </button>
           </div>
         </div>
 

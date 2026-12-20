@@ -24,8 +24,8 @@ use crate::notify::rewrite_relay_text_with_ai;
 use crate::scheduler::is_within_active_window;
 use crate::tasks::TaskManager;
 use crate::telegram::broadcast_ops::{
-    apply_message_options, build_formatted_message, forward_messages_batch_with_options,
-    send_document_with_cache, send_photo_with_cache,
+    apply_message_options, build_formatted_caption, build_formatted_message,
+    forward_messages_batch_with_options, send_document_with_cache, send_photo_with_cache,
 };
 use crate::telegram::group_ops::{load_dialog_map, peer_ref_from_parts};
 use crate::telegram::limiter::{WaitOutcome, pick_interval, request_with_wait, sleep_with_countdown};
@@ -774,7 +774,7 @@ pub(super) async fn run_channel_relay(
                                         let med_c = med.clone();
                                         async move {
                                             let mut input = apply_message_options(
-                                                build_formatted_message(&cap_c, "plain")
+                                                build_formatted_caption(&cap_c, "plain")
                                                     .copy_media(&med_c),
                                                 cfg.no_webpage,
                                                 cfg.silent,

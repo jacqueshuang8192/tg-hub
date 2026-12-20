@@ -6,6 +6,7 @@
 import { computed, onMounted, ref } from 'vue'
 import {
   BookmarkPlus,
+  Copy,
   Crosshair,
   Download,
   FolderKanban,
@@ -372,6 +373,43 @@ function sendSelectedToScrape() {
   emit('navigate', 'leads')
 }
 
+const publicLinksInScope = computed(() => {
+  const src = selectedEntries.value.length > 0 ? selectedEntries.value : filtered.value
+  const links: string[] = []
+  const seen = new Set<string>()
+  for (const e of src) {
+    const uname = (e.username || '').trim().replace(/^@/, '')
+    if (!uname) continue
+    const key = uname.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    links.push(`https://t.me/${uname}`)
+  }
+  return links
+})
+
+async function copyPublicLinks() {
+  const links = publicLinksInScope.value
+  if (links.length === 0) {
+    return toast('当前范围内没有带公开 @username 的群组或频道', 'info')
+  }
+  const text = links.join('\n')
+  try {
+    await navigator.clipboard.writeText(text)
+    toast(`已复制 ${links.length} 条公开群/频道链接`, 'success')
+  } catch {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    document.execCommand('copy')
+    document.body.removeChild(ta)
+    toast(`已复制 ${links.length} 条公开群/频道链接`, 'success')
+  }
+}
+
 function sendSelectedToJoinGroups() {
   const src = selectedEntries.value.length > 0 ? selectedEntries.value : filtered.value
   const links: string[] = []
@@ -691,6 +729,15 @@ function exportDirectoryCsv() {
             >
               <Scissors class="h-3 w-3" />
               重合群精简 ({{ overlapCandidates.length }})
+            </button>
+            <button
+              class="btn btn-xs"
+              :disabled="publicLinksInScope.length === 0"
+              title="复制所选或当前筛选公开群/频道的去重 t.me 链接到剪贴板"
+              @click="copyPublicLinks"
+            >
+              <Copy class="h-3 w-3" />
+              复制公开链接 ({{ publicLinksInScope.length }})
             </button>
             <button
               class="btn btn-xs"

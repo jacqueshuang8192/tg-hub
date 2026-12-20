@@ -3,6 +3,7 @@
 //! - 支持解析公开 `@username`、`t.me/+invite` 私有邀请、`t.me/addlist/...` 共享文件夹与频道单条消息链接；
 //! - 支持嵌套 `{选项A|选项B}` 随机话术展开及群发/私信内容长度与合法性校验。
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -458,4 +459,49 @@ pub fn render_message_template(input: &str, ctx: &TemplateContext<'_>) -> String
         }
     }
     rendered
+}
+
+/// Telegram 普通文本消息最大长度（UTF-16 代码单元）。
+pub const TELEGRAM_MAX_TEXT_UTF16: usize = 4096;
+/// Telegram 图片/视频/文档配文最大长度（UTF-16 代码单元，普通账号硬上限）。
+pub const TELEGRAM_MAX_CAPTION_UTF16: usize = 1024;
+
+/// 按 Telegram 协议的 UTF-16 代码单元上限安全截断文本（Emoji 代理对按 2 单位计）。
+///
+/// - 未超限时零拷贝返回 `Cow::Borrowed(text)`；
+/// - 超限时严格按 Unicode 字符边界截断并追加省略号 `…`，杜绝 `MESSAGE_TOO_LONG`、`MEDIA_CAPTION_TOO_LONG` 及 UTF-8 切片 panic。
+pub fn truncate_telegram_text(text: &str, max_utf16_units: usize) -> Cow<'_, str> {
+    if text.encode_utf16().count() <= max_utf16_units {
+        return Cow::Borrowed(text);
+    }
+    if max_utf16_units == 0 {
+        return Cow::Owned(String::new());
+    }
+    if max_utf16_units == 1 {
+        let mut out = String::new();
+        if let Some(ch) = text.chars().next() {
+            if ch.len_utf16() <= 1 {
+                out.push(ch);
+            } else {
+                out.push('…');
+            }
+        }
+        return Cow::Owned(out);
+    }
+    let budget = max_utf16_units - 1;
+    let mut used = 0usize;
+    let mut end_byte = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let u = ch.len_utf16();
+        if used + u > budget {
+            break;
+        }
+        used += u;
+        end_byte = idx + ch.len_utf8();
+    }
+    let trimmed = text[..end_byte].trim_end();
+    let mut out = String::with_capacity(trimmed.len() + '…'.len_utf8());
+    out.push_str(trimmed);
+    out.push('…');
+    Cow::Owned(out)
 }
