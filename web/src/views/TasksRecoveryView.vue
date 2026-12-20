@@ -6,6 +6,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { CalendarClock, Copy, Pencil, Play, Plus, RotateCcw, Search, Square, Trash2 } from 'lucide-vue-next'
 import { api, statusBadgeClass, taskKindName, type ScheduledJob, type TaskKind, type TaskRecord } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
+import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, refreshSchedules, store, toast } from '../stores/app'
 
 const kindFilter = ref<'all' | TaskKind>('all')
@@ -464,22 +465,18 @@ async function stopAll() {
   if (res) toast(`已向 ${res.stopping} 个运行中任务发送停止信号`, 'info')
 }
 
-function onModalKeydown(e: KeyboardEvent) {
-  if (e.key !== 'Escape' || store.confirmDialog || store.detailTaskId) return
-  if (editingSched.value) {
-    e.preventDefault()
-    editingSched.value = null
-  } else if (showNewSched.value) {
-    e.preventDefault()
-    showNewSched.value = false
-  }
-}
+useEscapeKey(
+  () => Boolean(!store.detailTaskId && (editingSched.value || showNewSched.value)),
+  () => {
+    if (editingSched.value) editingSched.value = null
+    else if (showNewSched.value) showNewSched.value = false
+  },
+)
 
 onMounted(() => {
   tickTimer = setInterval(() => {
     nowTick.value = Date.now()
   }, 30000)
-  window.addEventListener('keydown', onModalKeydown)
 })
 
 onBeforeUnmount(() => {
@@ -487,7 +484,6 @@ onBeforeUnmount(() => {
     clearInterval(tickTimer)
     tickTimer = null
   }
-  window.removeEventListener('keydown', onModalKeydown)
 })
 </script>
 

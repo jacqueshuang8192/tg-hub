@@ -51,6 +51,7 @@ function toggleEngageAccount(id: string) {
 }
 
 async function startEngageNow() {
+  if (startingEngage.value) return
   const ids = Array.from(engageSelectedIds.value)
   if (ids.length === 0) return toast('请至少勾选一个参与互动的账号', 'error')
   if (!engagePostLink.value.trim()) return toast('请输入目标频道帖子链接（如 https://t.me/channel/123）', 'error')
@@ -77,10 +78,14 @@ async function startEngageNow() {
     .split(/[\s,，]+/)
     .map((s) => s.trim())
     .filter(Boolean)
+  const baseIv = Math.max(1, Number(engageInterval.value) || 6)
   const maxVal =
     engageIntervalMax.value === '' || engageIntervalMax.value === null
       ? null
       : Number(engageIntervalMax.value)
+  if (maxVal !== null && Number.isFinite(maxVal) && maxVal > 0 && maxVal < baseIv) {
+    return toast('互动间隔随机上限不能小于基础间隔', 'error')
+  }
   startingEngage.value = true
   try {
     const task = await api.startEngageTask({
@@ -219,6 +224,23 @@ function toggleScheduleTag(t: string) {
 const warmupTasks = computed(() => store.tasks.filter((t) => t.kind === 'warmup'))
 const warmupSchedules = computed(() => store.schedules.filter((s) => s.job_type === 'warmup'))
 
+/** 若有账号被删除，同步清理常规养号与定向帖子氛围组中的已选账号集合。 */
+watch(
+  () => store.accounts,
+  (accs) => {
+    if (accs.length === 0 && !store.authenticated) return
+    const valid = new Set(accs.map((a) => a.id))
+    if (selectedIds.value.size > 0) {
+      const next = new Set(Array.from(selectedIds.value).filter((id) => valid.has(id)))
+      if (next.size !== selectedIds.value.size) selectedIds.value = next
+    }
+    if (engageSelectedIds.value.size > 0) {
+      const next = new Set(Array.from(engageSelectedIds.value).filter((id) => valid.has(id)))
+      if (next.size !== engageSelectedIds.value.size) engageSelectedIds.value = next
+    }
+  },
+)
+
 function toggleAccount(id: string) {
   const next = new Set(selectedIds.value)
   if (next.has(id)) next.delete(id)
@@ -287,6 +309,10 @@ function onLoadChannelsFile(e: Event) {
 }
 
 async function startNow() {
+  if (launching.value) return
+  if (Number(actionMax.value) > 0 && Number(actionMax.value) < Number(actionMin.value)) {
+    return toast('单步动作最大间隔不能小于最小间隔', 'error')
+  }
   const payload = buildPayload()
   if (payload.account_ids.length === 0) return toast('请至少勾选一个需要养号的账号', 'error')
   if (
@@ -312,6 +338,10 @@ async function startNow() {
 }
 
 async function saveDailySchedule() {
+  if (savingSchedule.value) return
+  if (Number(actionMax.value) > 0 && Number(actionMax.value) < Number(actionMin.value)) {
+    return toast('单步动作最大间隔不能小于最小间隔', 'error')
+  }
   const base = buildPayload()
   const account_tags = Array.from(scheduleTags.value)
   if (base.account_ids.length === 0 && account_tags.length === 0) {

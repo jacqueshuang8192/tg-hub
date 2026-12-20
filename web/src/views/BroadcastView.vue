@@ -386,9 +386,43 @@ function buildBroadcastPayload() {
   }
 }
 
+/** 若账号被删除或从会话草稿恢复时失效，自动从待群发目标列表中清理幽灵条目。 */
+watch(
+  () => store.accounts,
+  (accs) => {
+    if (accs.length === 0 && !store.authenticated) return
+    if (targets.value.length === 0) return
+    const valid = new Set(accs.map((a) => a.id))
+    const filtered = targets.value.filter((t) => valid.has(t.account_id))
+    if (filtered.length !== targets.value.length) {
+      targets.value = filtered
+    }
+  },
+  { immediate: true },
+)
+
+function validateBroadcastTiming(): string | null {
+  const start = activeStart.value.trim()
+  const end = activeEnd.value.trim()
+  if ((start && !end) || (!start && end)) {
+    return '活跃时段需同时填写开始和结束时间，或全部留空表示全天运行'
+  }
+  const baseIv = Number(sendInterval.value)
+  const maxVal =
+    sendIntervalMax.value === '' || sendIntervalMax.value === null
+      ? null
+      : Number(sendIntervalMax.value)
+  if (maxVal !== null && Number.isFinite(maxVal) && maxVal > 0 && maxVal < baseIv) {
+    return '发送间隔随机上限不能小于基础发送间隔'
+  }
+  return null
+}
+
 async function createTask() {
   if (creatingTask.value) return
   if (targets.value.length === 0) return toast('请先选择发送账号与已加入群组 / 频道', 'error')
+  const timingErr = validateBroadcastTiming()
+  if (timingErr) return toast(timingErr, 'error')
   const payload = buildBroadcastPayload()
   const roundText =
     rounds.value === 0
@@ -449,6 +483,9 @@ function openScheduleModal() {
 }
 
 async function submitSchedule() {
+  if (schedBusy.value) return
+  const timingErr = validateBroadcastTiming()
+  if (timingErr) return toast(timingErr, 'error')
   schedBusy.value = true
   try {
     const payload = {
@@ -480,14 +517,18 @@ async function submitSchedule() {
 
 const broadcastTasks = computed(() => store.tasks.filter((t) => t.kind === 'broadcast'))
 
+const renamingTask = ref(false)
 async function submitRename() {
-  if (!renameTarget.value || !renameTarget.value.name.trim()) return
+  if (renamingTask.value || !renameTarget.value || !renameTarget.value.name.trim()) return
+  renamingTask.value = true
   try {
     await api.renameTask(renameTarget.value.id, renameTarget.value.name.trim())
     renameTarget.value = null
     toast('任务名称已修改', 'success')
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    renamingTask.value = false
   }
 }
 

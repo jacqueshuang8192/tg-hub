@@ -258,6 +258,7 @@ function hydrateDraftForMode(m: DirectMode) {
     pickedGroups.value = m === 'batch' ? groups.slice(0, 1) : groups
     senderPoolIds.value = Array.isArray(d.senderPoolIds) ? d.senderPoolIds : []
     dailyLimitPerAccount.value = typeof d.dailyLimitPerAccount === 'number' ? d.dailyLimitPerAccount : 0
+    standbyTag.value = typeof d.standbyTag === 'string' ? d.standbyTag : ''
     taskName.value = typeof d.taskName === 'string' ? d.taskName : ''
     contentMode.value =
       d.contentMode === 'photo' || d.contentMode === 'document' || d.contentMode === 'forward'
@@ -318,6 +319,7 @@ watch(
     pickedGroups,
     senderPoolIds,
     dailyLimitPerAccount,
+    standbyTag,
     taskName,
     contentMode,
     parseMode,
@@ -350,6 +352,7 @@ watch(
       pickedGroups: pickedGroups.value.slice(0, 100),
       senderPoolIds: senderPoolIds.value,
       dailyLimitPerAccount: dailyLimitPerAccount.value,
+      standbyTag: standbyTag.value,
       taskName: taskName.value,
       contentMode: contentMode.value,
       parseMode: parseMode.value,
@@ -426,6 +429,28 @@ watch(
   (nextMode) => {
     hydrateDraftForMode(nextMode)
   },
+)
+
+/** 若账号被删除或从会话草稿恢复时已不存在，自动清理读取群组、发送号池与名单解析号中的幽灵账号。 */
+watch(
+  () => store.accounts,
+  (accs) => {
+    if (accs.length === 0 && !store.authenticated) return
+    const valid = new Set(accs.map((a) => a.id))
+    if (pickedGroups.value.length > 0) {
+      const nextGroups = pickedGroups.value.filter((g) => valid.has(g.account_id))
+      if (nextGroups.length !== pickedGroups.value.length) pickedGroups.value = nextGroups
+    }
+    if (senderPoolIds.value.length > 0) {
+      const nextPool = senderPoolIds.value.filter((id) => valid.has(id))
+      if (nextPool.length !== senderPoolIds.value.length) senderPoolIds.value = nextPool
+    }
+    if (listReaderAccountId.value && !valid.has(listReaderAccountId.value)) {
+      listReaderAccountId.value =
+        accs.find((a) => !isAccountUnavailable(a.status))?.id || accs[0]?.id || ''
+    }
+  },
+  { immediate: true },
 )
 
 const modeMeta = computed(() => {
@@ -534,6 +559,16 @@ async function submit() {
   const isCaptureMode = (props.mode === 'watch' || props.mode === 'keyword') && captureOnly.value
   if (!isCaptureMode && !consent.value) {
     return toast('请勾选确认接收成员已同意接收此次私信', 'error')
+  }
+  const winStart = activeStart.value.trim()
+  const winEnd = activeEnd.value.trim()
+  if ((winStart && !winEnd) || (!winStart && winEnd)) {
+    return toast('活跃发送时段需同时填写开始和结束时间，或全部留空表示全天运行', 'error')
+  }
+  const ivMaxVal =
+    intervalMax.value === '' || intervalMax.value === null ? null : Number(intervalMax.value)
+  if (ivMaxVal !== null && Number.isFinite(ivMaxVal) && ivMaxVal > 0 && ivMaxVal < Number(interval.value)) {
+    return toast('私信间隔随机上限不能小于基础发送间隔', 'error')
   }
 
   const keywords = keywordsText.value

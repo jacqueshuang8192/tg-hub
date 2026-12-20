@@ -6,7 +6,7 @@
  * 本地线索池支持完整转化漏斗（未触达 → 已触达 → 已回复 → 已转化）统计、批量打标改状态、
  * 备注跟进，以及按需跳过防重库一键带入「指定名单私发」。
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import {
   CalendarClock,
   Clock,
@@ -41,6 +41,7 @@ import AppSelect from '../components/AppSelect.vue'
 import TargetPickerModal from '../components/TargetPickerModal.vue'
 import LeadFollowupScheduleModal from '../components/leads/LeadFollowupScheduleModal.vue'
 import LeadImportModal from '../components/leads/LeadImportModal.vue'
+import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, store, toast } from '../stores/app'
 
 const emit = defineEmits<{ (e: 'navigate', tab: string): void }>()
@@ -100,11 +101,24 @@ const editingTagDraft = ref('')
 let poolLoadSeq = 0
 const canClearPool = computed(() => store.role === 'admin' || store.allowedTags.length === 0)
 
-function onKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && editingNoteLead.value) {
+useEscapeKey(
+  () => Boolean(editingNoteLead.value),
+  () => {
     editingNoteLead.value = null
-  }
-}
+  },
+)
+
+/** 若读取账号被删除，自动清理待采集群组中的对应条目。 */
+watch(
+  () => store.accounts,
+  (accs) => {
+    if (accs.length === 0 && !store.authenticated) return
+    if (pickedGroups.value.length === 0) return
+    const valid = new Set(accs.map((a) => a.id))
+    const next = pickedGroups.value.filter((g) => valid.has(g.account_id))
+    if (next.length !== pickedGroups.value.length) pickedGroups.value = next
+  },
+)
 
 // 外部客户名单批量导入 & 定时自动追单弹窗显隐状态（主体逻辑已拆分至 leads/ 子组件）
 const showImportModal = ref(false)
@@ -150,17 +164,12 @@ const selectedPoolEntries = computed(() =>
 )
 
 onMounted(() => {
-  window.addEventListener('keydown', onKeydown)
   if (store.leadScrapeDraftGroups.length > 0) {
     pickedGroups.value = [...store.leadScrapeDraftGroups]
     store.leadScrapeDraftGroups = []
     activeTab.value = 'scrape'
   }
   loadLeadPool(true)
-})
-
-onBeforeUnmount(() => {
-  window.removeEventListener('keydown', onKeydown)
 })
 
 function onPickGroups(list: BroadcastTarget[]) {
@@ -177,6 +186,7 @@ function onPickGroups(list: BroadcastTarget[]) {
 }
 
 async function runScrape() {
+  if (scraping.value) return
   if (pickedGroups.value.length === 0) return toast('请先选择读取账号与至少一个目标群组', 'error')
   scraping.value = true
   resultGroupErrors.value = []
@@ -213,6 +223,7 @@ async function runScrape() {
 }
 
 async function manualSaveToPool() {
+  if (savingPool.value) return
   if (filteredLeads.value.length === 0) return toast('当前没有可存入的线索', 'info')
   savingPool.value = true
   try {

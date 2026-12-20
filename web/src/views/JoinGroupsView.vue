@@ -99,10 +99,14 @@ async function createInviteTask() {
   if (parsedInviteTargets.value.length === 0) {
     return toast('请粘贴至少一个被邀请用户的 @username 或数字 ID', 'error')
   }
+  const baseIv = Math.max(1, Number(inviteInterval.value) || 20)
   const maxVal =
     inviteIntervalMax.value === '' || inviteIntervalMax.value === null
       ? null
       : Number(inviteIntervalMax.value)
+  if (maxVal !== null && Number.isFinite(maxVal) && maxVal > 0 && maxVal < baseIv) {
+    return toast('拉人间隔随机上限不能小于基础间隔', 'error')
+  }
   const ok = await askConfirm({
     title: '确认启动批量拉人进群任务',
     message: `拉人号池：${ids.length} 个账号（遇 PEER_FLOOD 自动轮转下一健康号）\n目标群组：${inviteGroupLink.value.trim()}\n待邀请名单：${parsedInviteTargets.value.length} 人（用户隐私限制或已在群自动跳过）\n单号日拉人上限：${inviteDailyLimit.value > 0 ? `${inviteDailyLimit.value} 人` : '沿用全局护栏'}`,
@@ -260,6 +264,10 @@ watch(
       else changed = true
     }
     if (changed) selectedIds.value = next
+    if (inviteSelectedIds.value.size > 0) {
+      const nextInvite = new Set(Array.from(inviteSelectedIds.value).filter((id) => valid.has(id)))
+      if (nextInvite.size !== inviteSelectedIds.value.size) inviteSelectedIds.value = nextInvite
+    }
     if (syncExcludeMasterId.value && !valid.has(syncExcludeMasterId.value)) {
       syncExcludeMasterId.value = ''
     }

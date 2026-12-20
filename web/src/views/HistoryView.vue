@@ -53,6 +53,7 @@ import DialogCrmPanel from '../components/history/DialogCrmPanel.vue'
 import DialogListSidebar from '../components/history/DialogListSidebar.vue'
 import MediaLightbox, { type LightboxPayload } from '../components/history/MediaLightbox.vue'
 import MessageForwardModal from '../components/history/MessageForwardModal.vue'
+import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, store, toast } from '../stores/app'
 import {
   avatarTone,
@@ -795,18 +796,17 @@ function findMessageSnippet(id: number): string {
   return `${found.outgoing ? '我' : found.sender_name}: ${body.slice(0, 50)}`
 }
 
-function onGlobalKeydown(e: KeyboardEvent) {
-  if (e.key !== 'Escape') return
-  if (lightbox.value) {
-    lightbox.value = null
-  } else if (editingMsg.value) {
-    editingMsg.value = null
-  } else if (forwardingMsg.value) {
-    forwardingMsg.value = null
-  } else if (reactPickerMsgId.value !== null) {
-    reactPickerMsgId.value = null
-  }
-}
+/** 支持按 Escape 关闭当前编辑消息框或表情表态弹层（自动让位于 ConfirmDialog / Lightbox / ForwardModal 等上层弹层）。 */
+useEscapeKey(
+  () => Boolean(!lightbox.value && !forwardingMsg.value && (editingMsg.value || reactPickerMsgId.value !== null)),
+  () => {
+    if (editingMsg.value) {
+      editingMsg.value = null
+    } else if (reactPickerMsgId.value !== null) {
+      reactPickerMsgId.value = null
+    }
+  },
+)
 
 let suppressNextAccountReset = false
 const activeAccountLabel = computed(() => {
@@ -1043,7 +1043,6 @@ watch(timePreset, (val) => {
 })
 
 onMounted(() => {
-  window.addEventListener('keydown', onGlobalKeydown)
   pollTimer = setInterval(pollNewMessages, 6000)
   loadDialogNotes()
   loadInboxAgents()
@@ -1062,7 +1061,6 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  window.removeEventListener('keydown', onGlobalKeydown)
   if (pollTimer) {
     clearInterval(pollTimer)
     pollTimer = null

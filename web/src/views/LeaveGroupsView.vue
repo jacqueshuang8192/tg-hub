@@ -32,6 +32,9 @@ async function startLeave() {
   if (targets.value.length === 0) return toast('请先选择需要退出的群组 / 频道', 'error')
   const maxVal =
     intervalMax.value === '' || intervalMax.value === null ? null : Number(intervalMax.value)
+  if (maxVal !== null && Number.isFinite(maxVal) && maxVal > 0 && maxVal < Number(interval.value)) {
+    return toast('退群间隔随机上限不能小于基础退群间隔', 'error')
+  }
   const ivText =
     maxVal && maxVal > Number(interval.value)
       ? `${interval.value} ~ ${maxVal} 秒随机`
