@@ -161,7 +161,11 @@ where
     if seconds == 0 {
         return true;
     }
-    let deadline = Instant::now() + Duration::from_secs(seconds);
+    const MAX_SLEEP_SECS: u64 = 7 * 86_400;
+    let clamped = seconds.min(MAX_SLEEP_SECS);
+    let Some(deadline) = Instant::now().checked_add(Duration::from_secs(clamped)) else {
+        return true;
+    };
     loop {
         if cancel.is_cancelled() {
             return false;

@@ -380,13 +380,18 @@ pub fn is_csrf_request_allowed(method: &Method, headers: &HeaderMap, trust_proxy
             return false;
         }
     }
-    // 若存在 Origin 头，必须与当前服务 Host（或受信任反代转发 Host）匹配
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+    // 若存在 Origin 头，必须与当前服务 Host（或受信任反代转发 Host）匹配；
+    // 若缺少 Origin 但浏览器附带了 Referer（例如部分表单或降级客户端），同样做同源校验兜底
+    let source_url = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| headers.get(header::REFERER).and_then(|v| v.to_str().ok()));
+    if let Some(src) = source_url {
         let host = headers
             .get(header::HOST)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        if !host.is_empty() && origin_matches_host(origin, host) {
+        if !host.is_empty() && origin_matches_host(src, host) {
             return true;
         }
         if trust_proxy {
@@ -395,7 +400,7 @@ pub fn is_csrf_request_allowed(method: &Method, headers: &HeaderMap, trust_proxy
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.split(',').next())
             {
-                if origin_matches_host(origin, xfh) {
+                if origin_matches_host(src, xfh) {
                     return true;
                 }
             }

@@ -465,6 +465,23 @@ pub fn hash_api_key(raw: &str) -> String {
     hex::encode(h.finalize())
 }
 
+/// 按 RFC 6750 提取 `Authorization: Bearer <token>` 中的凭据（忽略方案大小写并兼容多余空格）。
+fn extract_bearer_value(req: &Request) -> Option<&str> {
+    let auth = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())?;
+    let trimmed = auth.trim_start();
+    let (scheme, rest) = trimmed.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        let val = rest.trim();
+        if !val.is_empty() {
+            return Some(val);
+        }
+    }
+    None
+}
+
 /// 从请求头提取长期 API Key（支持 `X-API-Key: tghub_...` 或 `Authorization: Bearer tghub_...`）。
 pub fn extract_api_key_from_request(req: &Request) -> Option<String> {
     if let Some(v) = req.headers().get("x-api-key").and_then(|h| h.to_str().ok()) {
@@ -473,19 +490,9 @@ pub fn extract_api_key_from_request(req: &Request) -> Option<String> {
             return Some(t.to_string());
         }
     }
-    if let Some(auth) = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(rest) = auth
-            .strip_prefix("Bearer ")
-            .or_else(|| auth.strip_prefix("bearer "))
-        {
-            let t = rest.trim();
-            if t.starts_with("tghub_") && t.len() >= 20 {
-                return Some(t.to_string());
-            }
+    if let Some(t) = extract_bearer_value(req) {
+        if t.starts_with("tghub_") && t.len() >= 20 {
+            return Some(t.to_string());
         }
     }
     None
@@ -493,20 +500,8 @@ pub fn extract_api_key_from_request(req: &Request) -> Option<String> {
 
 pub fn extract_token_from_request(req: &Request) -> Option<String> {
     // 1. Authorization: Bearer <token>
-    if let Some(auth) = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(rest) = auth
-            .strip_prefix("Bearer ")
-            .or_else(|| auth.strip_prefix("bearer "))
-        {
-            let t = rest.trim();
-            if !t.is_empty() {
-                return Some(t.to_string());
-            }
-        }
+    if let Some(t) = extract_bearer_value(req) {
+        return Some(t.to_string());
     }
 
     // 2. Cookie header

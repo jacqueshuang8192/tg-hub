@@ -114,7 +114,8 @@ pub fn read_telethon_session(session_path: &Path) -> AppResult<TelethonSessionDa
 
 /// Parse a Telethon v1 StringSession (`1` + URL-safe base64 of dc_id + IPv4/IPv6 + port + 256-byte auth_key).
 pub fn parse_telethon_string_session(raw: &str) -> AppResult<TelethonSessionData> {
-    let trimmed = raw.trim();
+    let cleaned = raw.replace(['\u{feff}', '\u{200b}'], "");
+    let trimmed = cleaned.trim();
     if trimmed.len() < 100 {
         return Err(AppError::bad_request("StringSession 长度无效"));
     }
@@ -127,6 +128,7 @@ pub fn parse_telethon_string_session(raw: &str) -> AppResult<TelethonSessionData
         .decode(body)
         .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body))
         .or_else(|_| base64::engine::general_purpose::STANDARD.decode(body))
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(body))
         .map_err(|_| AppError::bad_request("StringSession Base64 解码失败"))?;
 
     // Valid lengths: 1 + 4 + 2 + 256 = 263 (IPv4) OR 1 + 16 + 2 + 256 = 275 (IPv6)
@@ -866,7 +868,23 @@ pub fn save_as_telethon_files_with_profile(
         &chosen_profile,
     );
     let tmp_json = dir.join(format!(".{stem}.{tmp_suffix}.json.tmp"));
-    if let Err(e) = std::fs::write(&tmp_json, serde_json::to_string_pretty(&meta).unwrap()) {
+    let json_bytes = serde_json::to_string_pretty(&meta)
+        .map_err(|e| AppError::internal(format!("序列化账号元数据失败: {e}")))?;
+    let json_write_res: std::io::Result<()> = (|| {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_json)?;
+        f.write_all(json_bytes.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = json_write_res {
         let _ = std::fs::remove_file(&tmp_json);
         return Err(e.into());
     }

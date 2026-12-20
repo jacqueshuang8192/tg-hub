@@ -15060,3 +15060,133 @@ async fn test_round81_webhook_fqdn_ssrf_frozen_parity_and_scoped_inbox_agents() 
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round82_rfc6750_bearer_referer_csrf_parser_proxy80_session_and_limiter() {
+    use axum::body::Body;
+    use axum::http::{HeaderMap, HeaderValue, Method, Request, header};
+    use base64::Engine;
+    use grammers_mtsender::{InvocationError, RpcError};
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::is_csrf_request_allowed;
+    use crate::auth::{extract_api_key_from_request, extract_token_from_request};
+    use crate::error::{is_definitive_send_error, safe_rpc_error};
+    use crate::models::{BroadcastContent, ProxyType};
+    use crate::telegram::limiter::sleep_with_countdown;
+    use crate::telegram::parser::{
+        MessageSource, parse_group_targets, parse_message_link, validate_broadcast_content,
+    };
+    use crate::telegram::proxy::parse_proxy_lines;
+    use crate::telegram::session::parse_telethon_string_session;
+
+    // 1. RFC 6750 大小写不敏感 Bearer 方案提取（JWT 与开放 API Key）
+    let req_jwt = Request::builder()
+        .uri("/api/accounts")
+        .header(header::AUTHORIZATION, "BEARER   eyJhbGciOiJIUzI1NiJ9.payload.sig")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        extract_token_from_request(&req_jwt).as_deref(),
+        Some("eyJhbGciOiJIUzI1NiJ9.payload.sig")
+    );
+    let req_key = Request::builder()
+        .uri("/api/accounts")
+        .header(
+            header::AUTHORIZATION,
+            "bEaReR tghub_1234567890abcdef1234567890abcdef",
+        )
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        extract_api_key_from_request(&req_key).as_deref(),
+        Some("tghub_1234567890abcdef1234567890abcdef")
+    );
+
+    // 2. CSRF 防护：无 Origin 时兜底校验 Referer 同源性
+    let mut h_bad_ref = HeaderMap::new();
+    h_bad_ref.insert(header::HOST, HeaderValue::from_static("panel.local:8080"));
+    h_bad_ref.insert(
+        header::REFERER,
+        HeaderValue::from_static("https://evil.example/form"),
+    );
+    assert!(!is_csrf_request_allowed(&Method::POST, &h_bad_ref, false));
+
+    let mut h_ok_ref = HeaderMap::new();
+    h_ok_ref.insert(header::HOST, HeaderValue::from_static("panel.local:8080"));
+    h_ok_ref.insert(
+        header::REFERER,
+        HeaderValue::from_static("http://panel.local:8080/tasks"),
+    );
+    assert!(is_csrf_request_allowed(&Method::POST, &h_ok_ref, false));
+
+    // 3. Telegram 错误分类与本地化：FROZEN_PARTICIPANT_MISSING / 视频文档贴纸禁言
+    let frozen_rpc = RpcError {
+        code: 400,
+        name: "FROZEN_PARTICIPANT_MISSING".into(),
+        value: None,
+        caused_by: None,
+    };
+    assert!(safe_rpc_error(&frozen_rpc).contains("冻结"));
+    for code_name in [
+        "CHAT_SEND_VIDEOS_FORBIDDEN",
+        "CHAT_SEND_DOCS_FORBIDDEN",
+        "CHAT_SEND_STICKERS_FORBIDDEN",
+    ] {
+        let rpc = RpcError {
+            code: 403,
+            name: code_name.into(),
+            value: None,
+            caused_by: None,
+        };
+        assert!(is_definitive_send_error(&InvocationError::Rpc(rpc.clone())));
+        assert!(safe_rpc_error(&rpc).contains("禁止"));
+    }
+
+    // 4. 链接解析器支持无协议 www.t.me / www.telegram.dog，且 validate_broadcast_content 大小写不敏感校验 parse_mode
+    let targets = parse_group_targets("www.t.me/test_group_82\nwww.telegram.dog/dog_channel_82")
+        .unwrap();
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0].value, "test_group_82");
+    assert_eq!(targets[1].value, "dog_channel_82");
+    match parse_message_link("www.telegram.dog/dog_channel_82/99").unwrap() {
+        MessageSource::Username { username, msg_id } => {
+            assert_eq!(username, "dog_channel_82");
+            assert_eq!(msg_id, 99);
+        }
+        _ => panic!("expected username message source"),
+    }
+    let content_upper_pm: BroadcastContent = serde_json::from_value(serde_json::json!({
+        "kind": "text",
+        "text": "<b>hello</b>",
+        "parse_mode": "HTML"
+    }))
+    .unwrap();
+    assert!(validate_broadcast_content(&content_upper_pm, true).is_ok());
+
+    // 5. 代理池 URL 显式默认端口 :80 / :443 正常解析，但省略端口的 http://1.2.3.4 依然报错
+    let proxies = parse_proxy_lines(
+        "http://u:p@1.2.3.4:80\nhttps://1.2.3.5:443\nhttp://[2001:db8::1]:80",
+        ProxyType::Socks5,
+    )
+    .unwrap();
+    assert_eq!(proxies.len(), 3);
+    assert_eq!(proxies[0].port, 80);
+    assert_eq!(proxies[1].port, 443);
+    assert_eq!(proxies[2].port, 80);
+    assert!(parse_proxy_lines("http://1.2.3.4", ProxyType::Http).is_err());
+
+    // 6. StringSession 解析支持前导 BOM/零宽字符与 STANDARD_NO_PAD Base64
+    let mut raw_sess = vec![2u8, 149, 154, 167, 51, 0x01, 0xBB]; // DC2 + IP + 443
+    raw_sess.extend_from_slice(&[0xFBu8; 256]); // 含 0xFB 使 STANDARD Base64 出现 `+` / `/`
+    let b64_std_no_pad = base64::engine::general_purpose::STANDARD_NO_PAD.encode(&raw_sess);
+    let bom_str = format!("\u{feff}1{b64_std_no_pad}\u{200b}");
+    let parsed_sess = parse_telethon_string_session(&bom_str).unwrap();
+    assert_eq!(parsed_sess.dc_id, 2);
+    assert_eq!(parsed_sess.port, 443);
+
+    // 7. sleep_with_countdown 面对极端 u64::MAX 秒数不会发生 Instant::add 溢出 panic
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    assert!(!sleep_with_countdown(u64::MAX, &cancel, |_| {}).await);
+}

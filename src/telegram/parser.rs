@@ -110,12 +110,15 @@ fn parse_single_target(
         )));
     }
 
-    // 3. URL (t.me / telegram.me / telegram.dog)
+    // 3. URL (t.me / telegram.me / telegram.dog，兼容带 www. 前缀的无协议链接)
     let lower = raw.to_ascii_lowercase();
     if lower.contains("://")
         || lower.starts_with("t.me/")
+        || lower.starts_with("www.t.me/")
         || lower.starts_with("telegram.me/")
+        || lower.starts_with("www.telegram.me/")
         || lower.starts_with("telegram.dog/")
+        || lower.starts_with("www.telegram.dog/")
     {
         let normalized = if lower.contains("://") {
             raw.to_string()
@@ -127,7 +130,12 @@ fn parse_single_target(
         let host = url.host_str().unwrap_or("").to_ascii_lowercase();
         if !matches!(
             host.as_str(),
-            "t.me" | "www.t.me" | "telegram.me" | "www.telegram.me" | "telegram.dog"
+            "t.me"
+                | "www.t.me"
+                | "telegram.me"
+                | "www.telegram.me"
+                | "telegram.dog"
+                | "www.telegram.dog"
         ) {
             return Err(AppError::bad_request(format!(
                 "第 {line_no} 行请使用 Telegram 群组或频道链接。"
@@ -237,6 +245,7 @@ pub fn parse_message_link(link: &str) -> AppResult<MessageSource> {
         || lower.starts_with("telegram.me/")
         || lower.starts_with("www.telegram.me/")
         || lower.starts_with("telegram.dog/")
+        || lower.starts_with("www.telegram.dog/")
     {
         format!("https://{raw}")
     } else {
@@ -251,7 +260,12 @@ pub fn parse_message_link(link: &str) -> AppResult<MessageSource> {
     let host = url.host_str().unwrap_or("").to_ascii_lowercase();
     if !matches!(
         host.as_str(),
-        "t.me" | "www.t.me" | "telegram.me" | "www.telegram.me" | "telegram.dog"
+        "t.me"
+            | "www.t.me"
+            | "telegram.me"
+            | "www.telegram.me"
+            | "telegram.dog"
+            | "www.telegram.dog"
     ) {
         return Err(AppError::bad_request(
             "请输入单条频道消息链接，例如 https://t.me/channelname/123",
@@ -299,8 +313,8 @@ pub fn parse_message_link(link: &str) -> AppResult<MessageSource> {
 }
 
 pub fn validate_broadcast_content(content: &BroadcastContent, allow_photo: bool) -> AppResult<()> {
-    let pm = content.parse_mode.trim();
-    if !pm.is_empty() && !matches!(pm, "plain" | "markdown" | "html") {
+    let pm = content.parse_mode.trim().to_ascii_lowercase();
+    if !pm.is_empty() && !matches!(pm.as_str(), "plain" | "markdown" | "html") {
         return Err(AppError::bad_request("不支持的富文本格式（仅支持 plain / markdown / html）。"));
     }
     match content.kind.as_str() {

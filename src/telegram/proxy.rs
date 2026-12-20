@@ -670,7 +670,38 @@ fn parse_single_proxy_line(line: &str, default_type: ProxyType) -> Result<ProxyC
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_string();
-        let port = u.port().ok_or_else(|| "缺少端口号".to_string())?;
+        // 注意：`url::Url::port()` 会把 http://...:80 与 https://...:443 的默认端口折叠为 None；
+        // 若原始 URL 的 authority 显式写了 `:80` / `:443`，则通过 port_or_known_default() 正确还原，同时仍拒绝漏写端口的地址。
+        let port = match u.port() {
+            Some(p) => p,
+            None => {
+                let authority = line
+                    .split_once("://")
+                    .map(|(_, rest)| rest.split('/').next().unwrap_or(""))
+                    .unwrap_or("");
+                let host_port = authority
+                    .rsplit_once('@')
+                    .map(|(_, hp)| hp)
+                    .unwrap_or(authority);
+                let explicit_port = if let Some(after_bracket) = host_port.strip_prefix('[') {
+                    after_bracket
+                        .split_once("]:")
+                        .map(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                        .unwrap_or(false)
+                } else {
+                    host_port
+                        .rsplit_once(':')
+                        .map(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                        .unwrap_or(false)
+                };
+                if explicit_port {
+                    u.port_or_known_default()
+                        .ok_or_else(|| "缺少端口号".to_string())?
+                } else {
+                    return Err("缺少端口号".to_string());
+                }
+            }
+        };
         let username = percent_decode(u.username());
         let password = u.password().map(percent_decode).unwrap_or_default();
         return Ok(ProxyConfig {

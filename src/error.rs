@@ -130,6 +130,9 @@ pub fn is_definitive_send_error(err: &InvocationError) -> bool {
                 | "CHAT_SEND_PLAIN_FORBIDDEN"
                 | "CHAT_SEND_MEDIA_FORBIDDEN"
                 | "CHAT_SEND_PHOTOS_FORBIDDEN"
+                | "CHAT_SEND_VIDEOS_FORBIDDEN"
+                | "CHAT_SEND_DOCS_FORBIDDEN"
+                | "CHAT_SEND_STICKERS_FORBIDDEN"
                 | "CHAT_FORWARDS_RESTRICTED"
                 | "CHAT_ADMIN_REQUIRED"
                 | "USER_BANNED_IN_CHANNEL"
@@ -199,6 +202,9 @@ pub fn safe_rpc_error(rpc: &RpcError) -> String {
         "USER_BANNED_IN_CHANNEL" => "当前账号被该群组或频道限制".into(),
         "CHAT_SEND_MEDIA_FORBIDDEN" => "该目标禁止发送媒体".into(),
         "CHAT_SEND_PHOTOS_FORBIDDEN" => "该目标禁止发送图片".into(),
+        "CHAT_SEND_VIDEOS_FORBIDDEN" => "该目标禁止发送视频".into(),
+        "CHAT_SEND_DOCS_FORBIDDEN" => "该目标禁止发送文件/文档".into(),
+        "CHAT_SEND_STICKERS_FORBIDDEN" => "该目标禁止发送贴纸".into(),
         "CHAT_FORWARDS_RESTRICTED" => "消息或目标禁止转发".into(),
         "CHANNEL_PRIVATE" => "目标不可访问或账号已失去访问权限".into(),
         "MESSAGE_ID_INVALID" => "转发的消息不存在或已被删除".into(),
@@ -234,7 +240,9 @@ pub fn safe_rpc_error(rpc: &RpcError) -> String {
         "INPUT_USER_DEACTIVATED" => "对方账号已注销，无法发送消息".into(),
         "PEER_ID_INVALID" => "目标会话无效或当前账号无权访问".into(),
         "MESSAGE_TOO_LONG" => "消息字数超过 Telegram 限制，请精简后再试".into(),
-        "FROZEN_METHOD_INVALID" => "账号处于冻结限制状态，无法执行此操作".into(),
+        "FROZEN_METHOD_INVALID" | "FROZEN_PARTICIPANT_MISSING" => {
+            "账号处于冻结限制状态，无法执行此操作".into()
+        }
         "PHONE_NUMBER_INVALID" => "手机号无效，请检查国家区号".into(),
         "PHONE_NUMBER_BANNED" => "该手机号被 Telegram 限制登录".into(),
         "PHONE_NUMBER_UNOCCUPIED" => "该手机号未注册，只支持登录已有账号".into(),
