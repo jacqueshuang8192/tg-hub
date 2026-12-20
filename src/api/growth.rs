@@ -119,7 +119,7 @@ pub(crate) fn relay_preset_allowed_for_principal(
     if !principal.is_account_scoped() {
         return true;
     }
-    let standby = preset.standby_tag.trim();
+    let standby = preset.standby_tag.trim().trim_start_matches('#').trim();
     if !standby.is_empty()
         && !principal
             .allowed_tags
@@ -210,7 +210,14 @@ pub async fn save_relay_preset(
             }
         }
     }
-    let standby_tag: String = req.standby_tag.trim().chars().take(40).collect();
+    let standby_tag: String = req
+        .standby_tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .take(40)
+        .collect();
     if !standby_tag.is_empty()
         && principal.is_account_scoped()
         && !principal
@@ -258,7 +265,7 @@ pub async fn save_relay_preset(
             .take(40)
             .collect(),
         strip_links: req.strip_links,
-        append_footer: req.append_footer.chars().take(600).collect(),
+        append_footer: req.append_footer.trim().chars().take(1000).collect(),
         drop_author: req.drop_author,
         ai_rewrite: req.ai_rewrite,
         ai_prompt: req.ai_prompt.chars().take(1200).collect(),
@@ -411,7 +418,14 @@ pub async fn create_relay_task(
     let (active_start, active_end) =
         validate_optional_hhmm_window(&req.active_start, &req.active_end)?;
 
-    let standby_tag: String = req.standby_tag.trim().chars().take(40).collect();
+    let standby_tag: String = req
+        .standby_tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .take(40)
+        .collect();
     if !standby_tag.is_empty()
         && principal.is_account_scoped()
         && !principal
@@ -449,7 +463,7 @@ pub async fn create_relay_task(
             .replacements
             .into_iter()
             .filter(|r| !r.find.trim().is_empty())
-            .take(30)
+            .take(40)
             .collect(),
         strip_links: req.strip_links,
         append_footer: req.append_footer.trim().chars().take(1000).collect(),

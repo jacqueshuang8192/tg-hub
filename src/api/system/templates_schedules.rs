@@ -257,7 +257,7 @@ pub(crate) fn schedule_allowed_for_principal(
     let standby_ok = payload
         .get("standby_tag")
         .and_then(|v| v.as_str())
-        .map(str::trim)
+        .map(|s| s.trim().trim_start_matches('#').trim())
         .filter(|s| !s.is_empty())
         .map(|st| {
             principal
@@ -276,7 +276,7 @@ pub(crate) fn schedule_allowed_for_principal(
         let add_tag = payload
             .get("graduate_add_tag")
             .and_then(|v| v.as_str())
-            .map(str::trim)
+            .map(|s| s.trim().trim_start_matches('#').trim())
             .unwrap_or("");
         let rm_tag = payload
             .get("graduate_remove_tag")

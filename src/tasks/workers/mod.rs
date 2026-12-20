@@ -411,7 +411,7 @@ pub(crate) fn pick_standby_account(
     standby_tag: &str,
     exclude_ids: &HashSet<String>,
 ) -> Option<AccountRecord> {
-    let want = standby_tag.trim();
+    let want = standby_tag.trim().trim_start_matches('#').trim();
     if want.is_empty() {
         return None;
     }

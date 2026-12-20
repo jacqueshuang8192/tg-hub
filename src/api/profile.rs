@@ -42,6 +42,7 @@ pub async fn upload_avatar(
         let raw = bytes.to_vec();
         let (path_str, preview_data_url, size) = tokio::task::spawn_blocking(move || {
             let jpeg = process_avatar_square_jpeg(&raw)?;
+            let _ = std::fs::create_dir_all(&uploads_dir);
             let fname = format!("avatar_{}.jpg", uuid::Uuid::new_v4());
             let dest = uploads_dir.join(&fname);
             std::fs::write(&dest, &jpeg)?;

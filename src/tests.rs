@@ -11879,3 +11879,260 @@ async fn test_round60_inbox_atomic_rbac_agent_validation_followup_format_and_qui
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round61_direct_alt_text_bounds_tag_hash_normalization_and_readable_audit() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::direct::{
+        CreateDirectReq, DedupBlacklistReq, ResetRuleStatsReq, SaveAutoReplyRuleReq,
+        SaveLeadPoolReq, create_task as create_direct_task, dedup_add_blacklist,
+        reset_auto_reply_rule_stats_handler, save_auto_reply_rule, save_lead_pool,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, BroadcastContent, ScrapedLead, SseEvent,
+    };
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::{pick_standby_account, record_auto_reply_rule_hit};
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r61_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, mut sse_rx) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    let acc = AccountRecord {
+        id: "acc-r61-1".into(),
+        session_path: "/tmp/acc_r61.session".into(),
+        json_path: "/tmp/acc_r61.json".into(),
+        phone: "+8613100001111".into(),
+        fingerprint: "fp-r61-1".into(),
+        name: "StandbyOne".into(),
+        username: "standbyone".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec!["热备池".into()],
+        is_master: false,
+        created_at: now_str(),
+        updated_at: now_str(),
+    };
+    storage.upsert_account(&acc).unwrap();
+
+    let scoped = AuthPrincipal {
+        username: "op_hot".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["热备池".into()],
+    };
+
+    // 1. pick_standby_account 自动剥离前导 '#'，即使历史配置写入 "#热备池" 也能正确命中热备号
+    let picked = pick_standby_account(&storage, "#热备池", &HashSet::new());
+    assert_eq!(picked.as_ref().map(|a| a.id.as_str()), Some("acc-r61-1"));
+
+    // 2. create_direct_task 拒绝超过 4096 UTF-16 单位的 alt_texts
+    let too_long_alt = "A".repeat(4100);
+    let err = create_direct_task(
+        State(state.clone()),
+        Extension(scoped.clone()),
+        Json(CreateDirectReq {
+            mode: "list".into(),
+            name: "超长候选用例".into(),
+            reader_account_id: acc.id.clone(),
+            sender_account_id: acc.id.clone(),
+            sender_account_ids: vec![acc.id.clone()],
+            daily_limit_per_account: 20,
+            group_id: 0,
+            group_title: String::new(),
+            extra_groups: vec![],
+            custom_targets: vec!["@demo_target".into()],
+            content: BroadcastContent {
+                kind: "text".into(),
+                text: "hello".into(),
+                parse_mode: "plain".into(),
+                image_path: None,
+                image_paths: vec![],
+                file_path: None,
+                file_name: String::new(),
+                link: String::new(),
+                drop_author: false,
+                no_webpage: false,
+                silent: false,
+            },
+            interval: Some(10),
+            interval_max: None,
+            history_scope: None,
+            keywords: vec![],
+            exclude_keywords: vec![],
+            match_mode: "contains".into(),
+            consent_confirmed: true,
+            use_dedup_ledger: true,
+            active_start: None,
+            active_end: None,
+            alt_texts: vec![too_long_alt],
+            save_to_lead_pool: false,
+            lead_tag: "#潜在客户".into(),
+            capture_only: false,
+            simulate_typing: false,
+            followup_mode: false,
+            standby_tag: "#热备池".into(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+
+    // 3. save_lead_pool 剥离前导 '#' 并记录实时操作人审计日志
+    let _ = save_lead_pool(
+        State(state.clone()),
+        Extension(scoped.clone()),
+        Json(SaveLeadPoolReq {
+            leads: vec![ScrapedLead {
+                user_id: 909090,
+                username: "lead909".into(),
+                name: "Lead 909".into(),
+                phone: String::new(),
+                source_group: "测试群".into(),
+                source: "members".into(),
+                last_seen_label: "在线".into(),
+                is_premium: false,
+                access_hash: None,
+                is_admin: false,
+            }],
+            tag: "##高意向".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    let saved_lead = storage.get_lead_by_user_id(909090).unwrap().unwrap();
+    assert_eq!(saved_lead.tag, "高意向");
+    match sse_rx.try_recv().unwrap() {
+        SseEvent::LogAdded(e) => {
+            assert_eq!(e.op, "保存采集线索至 CRM 池");
+            assert_eq!(e.operator, "op_hot");
+            assert!(e.note.contains("#高意向"));
+        }
+        other => panic!("expected LogAdded for save_lead_pool, got {other:?}"),
+    }
+
+    // 4. reset_auto_reply_rule_stats_handler 审计日志记录可读规则名称而非裸 UUID
+    let rule = save_auto_reply_rule(
+        State(state.clone()),
+        Extension(scoped.clone()),
+        Json(SaveAutoReplyRuleReq {
+            id: None,
+            name: "价格咨询自动回复".into(),
+            enabled: true,
+            priority: 10,
+            match_mode: "contains".into(),
+            keywords: vec!["价格".into()],
+            exclude_keywords: vec![],
+            reply_text: "您好，这是最新报价".into(),
+            parse_mode: "plain".into(),
+            image_path: None,
+            file_path: None,
+            no_webpage: false,
+            notify_on_hit: false,
+            cooldown_minutes: 60,
+            ai_enabled: false,
+            ai_prompt: String::new(),
+            auto_lead_tag: "#询价".into(),
+            auto_lead_status: "replied".into(),
+            auto_assign_to: String::new(),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(rule.auto_lead_tag, "询价");
+    let _ = sse_rx.try_recv();
+    record_auto_reply_rule_hit(&storage, &rule.id, false, false);
+    let _ = reset_auto_reply_rule_stats_handler(
+        State(state.clone()),
+        Extension(scoped.clone()),
+        Json(ResetRuleStatsReq {
+            rule_id: Some(rule.id.clone()),
+        }),
+    )
+    .await
+    .unwrap();
+    match sse_rx.try_recv().unwrap() {
+        SseEvent::LogAdded(e) => {
+            assert_eq!(e.op, "清零自动回复规则统计");
+            assert!(e.note.contains("价格咨询自动回复"));
+        }
+        other => panic!("expected LogAdded for reset_rule_stats, got {other:?}"),
+    }
+
+    // 5. dedup_add_blacklist 显式传入不存在的解析账号 ID 时返回 404 而非静默吞掉
+    let missing_err = dedup_add_blacklist(
+        State(state),
+        Extension(scoped),
+        Json(DedupBlacklistReq {
+            user_ids_text: "@someone_valid".into(),
+            account_id: Some("nonexistent-acc-id".into()),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(missing_err.into_response().status(), StatusCode::NOT_FOUND);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -304,7 +304,29 @@ pub async fn create_task(
         .filter(|s| !s.is_empty())
         .take(20)
         .collect();
-    let standby_tag: String = req.standby_tag.trim().chars().take(40).collect();
+    if !req.capture_only {
+        let max_units = if req.content.kind == "photo" || req.content.kind == "document" {
+            1024
+        } else {
+            4096
+        };
+        for (idx, txt) in alt_texts.iter().enumerate() {
+            if txt.encode_utf16().count() > max_units {
+                return Err(AppError::bad_request(format!(
+                    "第 {} 条私信轮播候选文案超过 {max_units} 字符单位上限。",
+                    idx + 1
+                )));
+            }
+        }
+    }
+    let standby_tag: String = req
+        .standby_tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .take(40)
+        .collect();
     if !standby_tag.is_empty()
         && principal.is_account_scoped()
         && !principal
@@ -320,7 +342,7 @@ pub async fn create_task(
         reader_account_id: req.reader_account_id,
         sender_account_id: sender_id,
         sender_account_ids: sender_ids,
-        daily_limit_per_account: req.daily_limit_per_account,
+        daily_limit_per_account: req.daily_limit_per_account.min(100_000),
         group_id: req.group_id,
         group_title: if req.group_title.trim().is_empty() && kind == TaskKind::DirectList {
             format!("指定名单 ({total_est} 人)")
@@ -338,7 +360,14 @@ pub async fn create_task(
         active_end,
         alt_texts,
         save_to_lead_pool: req.save_to_lead_pool || req.capture_only,
-        lead_tag: req.lead_tag.trim().chars().take(40).collect(),
+        lead_tag: req
+            .lead_tag
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .take(40)
+            .collect(),
         capture_only: req.capture_only,
         simulate_typing: req.simulate_typing,
         followup_mode: req.followup_mode && kind == TaskKind::DirectList,
@@ -439,15 +468,34 @@ pub async fn scrape_leads(
         .ok_or_else(|| AppError::not_found("读取账号不存在"))?;
     principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
-    let lease = state
+    let lease = match state
         .history_pool
         .acquire_task_session(&acc, &settings)
-        .await?;
-    let client = lease.client().clone();
-    let me = tokio::time::timeout(std::time::Duration::from_secs(20), client.get_me())
         .await
-        .map_err(|_| AppError::bad_request("读取线索采集账号信息超时（20s）"))?
-        .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
+    {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    let client = lease.client().clone();
+    let me = match tokio::time::timeout(std::time::Duration::from_secs(20), client.get_me()).await {
+        Ok(Ok(u)) => u,
+        Ok(Err(e)) => {
+            let msg = crate::error::safe_invocation_error(&e);
+            if crate::error::is_auth_invalid_error(&e) || crate::error::is_account_frozen_error(&e) {
+                lease.invalidate().await;
+            }
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(AppError::bad_request(msg));
+        }
+        Err(_) => return Err(AppError::bad_request("读取线索采集账号信息超时（20s）")),
+    };
     let own_id = me.id().bare_id().unwrap_or(0);
 
     let require_members = !req.source.eq_ignore_ascii_case("active_senders");
@@ -520,7 +568,14 @@ pub async fn scrape_leads(
     let mut saved_to_pool = 0usize;
     if req.save_to_pool && !all_leads.is_empty() {
         let now = now_str();
-        let tag_clean: String = req.pool_tag.trim().chars().take(40).collect();
+        let tag_clean: String = req
+            .pool_tag
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .take(40)
+            .collect();
         let entries: Vec<LeadPoolEntry> = all_leads
             .iter()
             .map(|l| LeadPoolEntry {
@@ -659,13 +714,21 @@ pub struct SaveLeadPoolReq {
 
 pub async fn save_lead_pool(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<SaveLeadPoolReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     if req.leads.is_empty() {
         return Err(AppError::bad_request("没有可保存的线索"));
     }
     let now = now_str();
-    let tag_clean: String = req.tag.trim().chars().take(40).collect();
+    let tag_clean: String = req
+        .tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .take(40)
+        .collect();
     let entries: Vec<LeadPoolEntry> = req
         .leads
         .into_iter()
@@ -694,6 +757,20 @@ pub async fn save_lead_pool(
         .await
         .map_err(|e| AppError::internal(format!("保存线索池线程异常: {e}")))??;
     if saved > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "保存采集线索至 CRM 池",
+            "成功",
+            &format!(
+                "入池 {saved} 条线索{}",
+                if tag_clean.is_empty() {
+                    String::new()
+                } else {
+                    format!("（标签 #{tag_clean}）")
+                }
+            ),
+            &principal.username,
+        );
         crate::notify::emit_business_event_async(
             state.storage.clone(),
             "lead_created",
@@ -850,7 +927,14 @@ pub async fn import_lead_pool(
         Some(s) => normalize_lead_status(s)?,
         None => "new",
     };
-    let tag_clean: String = req.tag.trim().chars().take(40).collect();
+    let tag_clean: String = req
+        .tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .take(40)
+        .collect();
     let note_clean: String = req.note.trim().chars().take(400).collect();
     let now = now_str();
 
@@ -905,13 +989,27 @@ pub async fn import_lead_pool(
             return Err(AppError::bad_request("所选解析账号已登录失效，请换一个健康账号。"));
         }
         let settings = state.storage.get_settings()?;
-        let lease = state
+        let lease = match state
             .history_pool
             .acquire_task_session(&probe_acc, &settings)
-            .await?;
+            .await
+        {
+            Ok(l) => l,
+            Err(e) => {
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&probe_acc.id, &e.to_string());
+                return Err(e);
+            }
+        };
         let client = lease.client();
 
+        let mut abort_resolve_reason: Option<String> = None;
         for (idx, uname) in usernames.iter().enumerate() {
+            if let Some(ref reason) = abort_resolve_reason {
+                failed_usernames.push(format!("@{uname}（{reason}）"));
+                continue;
+            }
             if idx > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(350)).await;
             }
@@ -980,10 +1078,24 @@ pub async fn import_lead_pool(
                     failed_usernames.push(format!("@{uname}（用户不存在）"));
                 }
                 Ok(Err(e)) => {
-                    failed_usernames.push(format!(
-                        "@{uname}（{}）",
-                        crate::error::safe_invocation_error(&e)
-                    ));
+                    let msg = crate::error::safe_invocation_error(&e);
+                    if crate::error::is_auth_invalid_error(&e)
+                        || crate::error::is_account_frozen_error(&e)
+                    {
+                        lease.invalidate().await;
+                        state
+                            .tasks
+                            .record_account_runtime_issue_from_note(&probe_acc.id, &msg);
+                        abort_resolve_reason = Some("解析账号状态异常，已中止后续解析".into());
+                    } else if let Some(wait) = crate::error::extract_wait_error(&e) {
+                        let secs = match wait {
+                            crate::error::WaitKind::FloodWait(s)
+                            | crate::error::WaitKind::SlowModeWait(s) => s,
+                        };
+                        abort_resolve_reason =
+                            Some(format!("触发平台限流（需等待 {secs}s），已中止后续解析"));
+                    }
+                    failed_usernames.push(format!("@{uname}（{msg}）"));
                 }
                 Err(_) => {
                     failed_usernames.push(format!("@{uname}（解析超时）"));
@@ -1065,7 +1177,14 @@ pub async fn update_lead_pool_item(
         Some(s) => Some(normalize_lead_status(s)?),
         None => None,
     };
-    let tag: Option<String> = req.tag.map(|s| s.trim().chars().take(40).collect());
+    let tag: Option<String> = req.tag.map(|s| {
+        s.trim()
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .take(40)
+            .collect()
+    });
     let note: Option<String> = req.note.map(|s| s.trim().chars().take(400).collect());
     let ok = state
         .storage
@@ -1120,7 +1239,14 @@ pub async fn batch_update_lead_pool(
         Some(s) => Some(normalize_lead_status(s)?),
         None => None,
     };
-    let tag: Option<String> = req.tag.map(|s| s.trim().chars().take(40).collect());
+    let tag: Option<String> = req.tag.map(|s| {
+        s.trim()
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .take(40)
+            .collect()
+    });
     if status.is_none() && tag.is_none() {
         return Err(AppError::bad_request("请至少指定新的跟进状态或分组标签"));
     }
@@ -1491,7 +1617,14 @@ pub async fn save_auto_reply_rule(
         "contacted" | "replied" | "converted" => req.auto_lead_status.trim().to_string(),
         _ => String::new(),
     };
-    let auto_lead_tag: String = req.auto_lead_tag.trim().chars().take(40).collect();
+    let auto_lead_tag: String = req
+        .auto_lead_tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .take(40)
+        .collect();
     let auto_assign_to: String = req.auto_assign_to.trim().chars().take(64).collect();
     let rule = AutoReplyRule {
         id: rule_id,
@@ -1611,13 +1744,24 @@ pub async fn reset_auto_reply_rule_stats_handler(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let rule_name = rid.and_then(|id| {
+        state
+            .storage
+            .list_auto_reply_rules()
+            .ok()
+            .and_then(|list| list.into_iter().find(|r| r.id == id))
+            .map(|r| r.name)
+    });
     let cleared = crate::tasks::workers::reset_auto_reply_rule_stats(&state.storage, rid);
     state.tasks.append_audit_log(
         "-",
         "清零自动回复规则统计",
         "成功",
         &match rid {
-            Some(id) => format!("规则 {id} 命中计数已清零"),
+            Some(id) => format!(
+                "规则「{}」命中计数已清零",
+                rule_name.unwrap_or_else(|| id.to_string())
+            ),
             None => format!("已清零全部 {cleared} 条规则命中统计"),
         },
         &principal.username,
@@ -1888,7 +2032,14 @@ pub async fn start_auto_reply_task(
             return Err(AppError::bad_request("值守时段格式无效，需为 HH:MM（如 22:00 ~ 08:30）"));
         }
     }
-    let standby_tag: String = req.standby_tag.trim().chars().take(40).collect();
+    let standby_tag: String = req
+        .standby_tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .take(40)
+        .collect();
     if !standby_tag.is_empty()
         && principal.is_account_scoped()
         && !principal
@@ -1908,7 +2059,14 @@ pub async fn start_auto_reply_task(
         reply_delay_max,
         skip_bots: req.skip_bots,
         auto_save_lead: req.auto_save_lead,
-        lead_tag: req.lead_tag.trim().chars().take(40).collect(),
+        lead_tag: req
+            .lead_tag
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .take(40)
+            .collect(),
         active_start,
         active_end,
         simulate_typing: req.simulate_typing,
@@ -2090,11 +2248,12 @@ pub async fn dedup_add_blacklist(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let found = state.storage.get_account(aid)?;
-            if let Some(ref acc) = found {
-                principal.ensure_account_access(acc)?;
-            }
-            found
+            let found = state
+                .storage
+                .get_account(aid)?
+                .ok_or_else(|| AppError::not_found("指定的解析账号不存在"))?;
+            principal.ensure_account_access(&found)?;
+            Some(found)
         } else {
             let scoped_accs: Vec<crate::models::AccountRecord> = state
                 .storage
@@ -2112,7 +2271,15 @@ pub async fn dedup_add_blacklist(
             let settings = state.storage.get_settings()?;
             match state.history_pool.acquire_task_session(&acc, &settings).await {
                 Ok(lease) => {
-                    for uname in usernames.into_iter().take(50) {
+                    let mut abort_reason: Option<String> = None;
+                    for (idx, uname) in usernames.into_iter().take(50).enumerate() {
+                        if abort_reason.is_some() {
+                            failed_usernames.push(format!("@{uname}"));
+                            continue;
+                        }
+                        if idx > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                        }
                         match tokio::time::timeout(
                             std::time::Duration::from_secs(12),
                             lease.client().resolve_username(&uname),
@@ -2129,11 +2296,29 @@ pub async fn dedup_add_blacklist(
                                     failed_usernames.push(format!("@{uname}"));
                                 }
                             }
+                            Ok(Err(e)) => {
+                                let msg = crate::error::safe_invocation_error(&e);
+                                if crate::error::is_auth_invalid_error(&e)
+                                    || crate::error::is_account_frozen_error(&e)
+                                {
+                                    lease.invalidate().await;
+                                    state
+                                        .tasks
+                                        .record_account_runtime_issue_from_note(&acc.id, &msg);
+                                    abort_reason = Some(msg);
+                                } else if crate::error::extract_wait_error(&e).is_some() {
+                                    abort_reason = Some(msg);
+                                }
+                                failed_usernames.push(format!("@{uname}"));
+                            }
                             _ => failed_usernames.push(format!("@{uname}")),
                         }
                     }
                 }
-                Err(_) => {
+                Err(e) => {
+                    state
+                        .tasks
+                        .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
                     failed_usernames.extend(usernames.into_iter().map(|u| format!("@{u}")));
                 }
             }

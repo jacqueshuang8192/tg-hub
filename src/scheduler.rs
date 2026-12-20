@@ -1389,7 +1389,14 @@ pub(crate) fn execute_scheduled_job(
                                 capture_only: false,
                                 simulate_typing: pl.simulate_typing,
                                 followup_mode: true,
-                                standby_tag: pl.standby_tag.trim().chars().take(40).collect(),
+                                standby_tag: pl
+                                    .standby_tag
+                                    .trim()
+                                    .trim_start_matches('#')
+                                    .trim()
+                                    .chars()
+                                    .take(40)
+                                    .collect(),
                             };
                             let name = format!("[定时追单] {} ({total}人)", job.name);
                             let tagged = tag_scheduled_payload(

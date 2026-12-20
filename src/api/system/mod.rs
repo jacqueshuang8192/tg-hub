@@ -417,7 +417,7 @@ pub(crate) fn task_allowed_for_principal(
         .config
         .get("standby_tag")
         .and_then(|v| v.as_str())
-        .map(str::trim)
+        .map(|s| s.trim().trim_start_matches('#').trim())
         .filter(|s| !s.is_empty())
     {
         if !tag_allowed(standby) {

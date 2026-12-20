@@ -55,6 +55,7 @@ pub async fn upload_image(
             };
 
             let fname = format!("broadcast_{}.{ext}", uuid::Uuid::new_v4());
+            let _ = std::fs::create_dir_all(&uploads_dir);
             let dest = uploads_dir.join(&fname);
             std::fs::write(&dest, &raw)?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
@@ -279,7 +280,14 @@ pub async fn create_task(
     } else {
         targets.len().saturating_mul(rounds as usize)
     };
-    let standby_tag: String = req.standby_tag.trim().chars().take(40).collect();
+    let standby_tag: String = req
+        .standby_tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .take(40)
+        .collect();
     if !standby_tag.is_empty()
         && principal.is_account_scoped()
         && !principal
@@ -369,13 +377,31 @@ pub async fn test_send_to_saved_messages(
 
     let settings = state.storage.get_settings()?;
     let preloaded = preload_content_images(&state.config.uploads_dir(), &req.content).await?;
-    let lease = state.tasks.acquire_account_session(&acc, &settings).await?;
+    let lease = match state.tasks.acquire_account_session(&acc, &settings).await {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
     let client = lease.client();
 
-    let me = tokio::time::timeout(std::time::Duration::from_secs(15), client.get_me())
-        .await
-        .map_err(|_| AppError::bad_request("读取账号自身会话超时"))?
-        .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
+    let me = match tokio::time::timeout(std::time::Duration::from_secs(15), client.get_me()).await {
+        Ok(Ok(u)) => u,
+        Ok(Err(e)) => {
+            let msg = crate::error::safe_invocation_error(&e);
+            if crate::error::is_auth_invalid_error(&e) || crate::error::is_account_frozen_error(&e) {
+                lease.invalidate().await;
+            }
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(AppError::bad_request(msg));
+        }
+        Err(_) => return Err(AppError::bad_request("读取账号自身会话超时")),
+    };
     let me_peer = me
         .to_ref()
         .await
@@ -411,89 +437,109 @@ pub async fn test_send_to_saved_messages(
     };
     let parse_mode = req.content.parse_mode.as_str();
 
-    match req.content.kind.as_str() {
-        "text" => {
-            let input = apply_message_options(
-                build_formatted_message(&rendered, parse_mode),
-                req.content.no_webpage,
-                req.content.silent,
-            );
-            tokio::time::timeout(
-                std::time::Duration::from_secs(20),
-                client.send_message(me_peer, input),
-            )
-            .await
-            .map_err(|_| AppError::bad_request("试投预览发送超时"))?
-            .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
-        }
-        "photo" => {
-            let (fname, bytes) = preloaded
-                .first()
-                .ok_or_else(|| AppError::bad_request("请先上传至少一张配图"))?;
-            tokio::time::timeout(
-                std::time::Duration::from_secs(45),
-                send_photo_with_cache(
-                    client,
-                    me_peer,
-                    &rendered,
-                    parse_mode,
-                    fname,
-                    bytes,
-                    None,
-                    None,
+    let send_res: AppResult<()> = async {
+        match req.content.kind.as_str() {
+            "text" => {
+                let input = apply_message_options(
+                    build_formatted_message(&rendered, parse_mode),
                     req.content.no_webpage,
                     req.content.silent,
-                ),
-            )
-            .await
-            .map_err(|_| AppError::bad_request("试投配图上传超时"))?
-            .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
-        }
-        "document" => {
-            let (fname, bytes) = preloaded
-                .first()
-                .ok_or_else(|| AppError::bad_request("请先上传视频或文档附件"))?;
-            tokio::time::timeout(
-                std::time::Duration::from_secs(60),
-                send_document_with_cache(
-                    client,
-                    me_peer,
-                    &rendered,
-                    parse_mode,
-                    fname,
-                    bytes,
-                    None,
-                    None,
-                    req.content.no_webpage,
-                    req.content.silent,
-                ),
-            )
-            .await
-            .map_err(|_| AppError::bad_request("试投附件上传超时"))?
-            .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
-        }
-        "forward" => {
-            let dummy_cancel = tokio_util::sync::CancellationToken::new();
-            let dialogs = load_dialog_map(client, &dummy_cancel)
+                );
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    client.send_message(me_peer, input),
+                )
                 .await
-                .unwrap_or_default();
-            let src = resolve_forward_source(client, &req.content.link, &dialogs).await?;
-            tokio::time::timeout(
-                std::time::Duration::from_secs(25),
-                forward_message_with_options(
-                    client,
-                    me_peer,
-                    &src,
-                    req.content.drop_author,
-                    None,
-                    req.content.silent,
-                ),
-            )
-            .await
-            .map_err(|_| AppError::bad_request("试投转发超时"))?
-            .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
+                .map_err(|_| AppError::bad_request("试投预览发送超时"))?
+                .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
+            }
+            "photo" => {
+                let (fname, bytes) = preloaded
+                    .first()
+                    .ok_or_else(|| AppError::bad_request("请先上传至少一张配图"))?;
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(45),
+                    send_photo_with_cache(
+                        client,
+                        me_peer,
+                        &rendered,
+                        parse_mode,
+                        fname,
+                        bytes,
+                        None,
+                        None,
+                        req.content.no_webpage,
+                        req.content.silent,
+                    ),
+                )
+                .await
+                .map_err(|_| AppError::bad_request("试投配图上传超时"))?
+                .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
+            }
+            "document" => {
+                let (fname, bytes) = preloaded
+                    .first()
+                    .ok_or_else(|| AppError::bad_request("请先上传视频或文档附件"))?;
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    send_document_with_cache(
+                        client,
+                        me_peer,
+                        &rendered,
+                        parse_mode,
+                        fname,
+                        bytes,
+                        None,
+                        None,
+                        req.content.no_webpage,
+                        req.content.silent,
+                    ),
+                )
+                .await
+                .map_err(|_| AppError::bad_request("试投附件上传超时"))?
+                .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
+            }
+            "forward" => {
+                let dummy_cancel = tokio_util::sync::CancellationToken::new();
+                let dialogs = load_dialog_map(client, &dummy_cancel)
+                    .await
+                    .unwrap_or_default();
+                let src = resolve_forward_source(client, &req.content.link, &dialogs).await?;
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(25),
+                    forward_message_with_options(
+                        client,
+                        me_peer,
+                        &src,
+                        req.content.drop_author,
+                        None,
+                        req.content.silent,
+                    ),
+                )
+                .await
+                .map_err(|_| AppError::bad_request("试投转发超时"))?
+                .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
+            }
+            _ => return Err(AppError::bad_request("不支持的消息内容类型")),
         }
-        _ => return Err(AppError::bad_request("不支持的消息内容类型")),
+        Ok(())
+    }
+    .await;
+    if let Err(e) = send_res {
+        let msg = e.to_string();
+        if matches!(
+            crate::tasks::classify_runtime_issue_from_note(&msg),
+            Some(
+                crate::tasks::AccountRuntimeIssue::AuthInvalid
+                    | crate::tasks::AccountRuntimeIssue::Frozen
+            )
+        ) {
+            lease.invalidate().await;
+        }
+        state
+            .tasks
+            .record_account_runtime_issue_from_note(&acc.id, &msg);
+        return Err(e);
     }
 
     state.tasks.append_audit_log(
