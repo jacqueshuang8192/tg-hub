@@ -3,7 +3,7 @@
  * 通用话术模板与 Spintax 随机预览工具栏：支持一键插入模板、保存新模板及实时生成随机展开示例。
  */
 import { computed, ref } from 'vue'
-import { BookmarkPlus, BookOpen, Shuffle, Sparkles, Trash2, X } from 'lucide-vue-next'
+import { BookmarkPlus, BookOpen, Download, Pencil, Shuffle, Sparkles, Trash2, Upload, X } from 'lucide-vue-next'
 import { api, type MessageTemplate } from '../api/client'
 import { askConfirm, refreshTemplates, store, toast } from '../stores/app'
 import AppSelect from './AppSelect.vue'
@@ -19,9 +19,18 @@ const emit = defineEmits<{
 
 const showSaveModal = ref(false)
 const showManageModal = ref(false)
+const editingTemplateId = ref<string | null>(null)
 const tplName = ref('')
 const tplCategory = ref<'all' | 'broadcast' | 'direct'>(props.category)
+const tplContent = ref('')
 const saving = ref(false)
+const importingTemplates = ref(false)
+const tplImportInput = ref<HTMLInputElement | null>(null)
+
+const isSupport = computed(() => store.role === 'support')
+function canModifyTemplate(t: MessageTemplate): boolean {
+  return !isSupport.value || t.category === 'direct'
+}
 
 const previewing = ref(false)
 const previews = ref<string[]>([])
@@ -50,27 +59,109 @@ function applyTemplate(id: string) {
 
 function openSave() {
   if (!props.modelValue.trim()) return toast('请先输入文案内容再保存为模板', 'error')
+  editingTemplateId.value = null
   tplName.value = ''
-  tplCategory.value = props.category
+  tplCategory.value = isSupport.value ? 'direct' : props.category
+  tplContent.value = props.modelValue
+  showSaveModal.value = true
+}
+
+function openEdit(tpl: MessageTemplate) {
+  editingTemplateId.value = tpl.id
+  tplName.value = tpl.name
+  tplCategory.value = isSupport.value ? 'direct' : tpl.category
+  tplContent.value = tpl.content
+  showManageModal.value = false
   showSaveModal.value = true
 }
 
 async function submitSave() {
   if (!tplName.value.trim()) return toast('请输入模板名称', 'error')
+  if (!tplContent.value.trim()) return toast('请填写模板文案内容', 'error')
   saving.value = true
   try {
     await api.saveTemplate({
+      id: editingTemplateId.value || undefined,
       name: tplName.value.trim(),
-      category: tplCategory.value,
-      content: props.modelValue,
+      category: isSupport.value ? 'direct' : tplCategory.value,
+      content: tplContent.value,
     })
     await refreshTemplates()
     showSaveModal.value = false
-    toast('话术模板已保存', 'success')
+    toast(editingTemplateId.value ? '话术模板已更新' : '话术模板已保存', 'success')
   } catch (e: any) {
     toast(e.message, 'error')
   } finally {
     saving.value = false
+  }
+}
+
+function exportTemplatesJson() {
+  if (store.templates.length === 0) return toast('暂无可导出的话术模板', 'info')
+  const payload = store.templates.map((t) => ({
+    name: t.name,
+    category: t.category,
+    content: t.content,
+  }))
+  const blob = new Blob([JSON.stringify(payload, null, 2) + '\n'], {
+    type: 'application/json;charset=utf-8',
+  })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `tg-templates-${Date.now()}.json`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+  toast(`已导出 ${payload.length} 套话术模板 JSON`, 'success')
+}
+
+async function onImportTemplatesJson(e: Event) {
+  const input = e.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  if (file.size > 1024 * 1024) {
+    toast('模板 JSON 文件请勿超过 1MB', 'error')
+    input.value = ''
+    return
+  }
+  importingTemplates.value = true
+  try {
+    const raw = await file.text()
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) {
+      throw new Error('JSON 根节点必须是模板数组 [{ name, category, content }]')
+    }
+    const items = parsed.slice(0, 50)
+    let imported = 0
+    let skipped = 0
+    for (const row of items) {
+      const name = String(row?.name ?? '').trim()
+      const content = String(row?.content ?? '').trim()
+      const rawCat = String(row?.category ?? 'all').trim()
+      if (!name || !content) {
+        skipped++
+        continue
+      }
+      const category: 'all' | 'broadcast' | 'direct' = isSupport.value
+        ? 'direct'
+        : rawCat === 'broadcast' || rawCat === 'direct' || rawCat === 'all'
+          ? rawCat
+          : 'all'
+      await api.saveTemplate({ name, category, content })
+      imported++
+    }
+    await refreshTemplates()
+    toast(
+      `已导入 ${imported} 套话术模板${skipped > 0 ? `（跳过无效 ${skipped} 条）` : ''}`,
+      imported > 0 ? 'success' : 'info',
+    )
+  } catch (err: any) {
+    toast(err?.message || '导入模板 JSON 失败', 'error')
+  } finally {
+    importingTemplates.value = false
+    input.value = ''
   }
 }
 
@@ -129,9 +220,9 @@ function insertExample() {
           存为模板
         </button>
         <button
-          v-if="store.templates.length > 0"
           type="button"
           class="btn btn-xs"
+          title="管理、编辑或批量导入导出话术模板 JSON"
           @click="showManageModal = true"
         >
           <BookOpen class="h-3 w-3" />
@@ -185,7 +276,7 @@ function insertExample() {
       </div>
     </div>
 
-    <!-- Save Template Modal -->
+    <!-- Save / Edit Template Modal -->
     <div
       v-if="showSaveModal"
       class="modal-backdrop"
@@ -194,17 +285,22 @@ function insertExample() {
       @click.self="showSaveModal = false"
     >
       <div class="modal-panel w-full max-w-md p-6">
-        <h3 class="text-[15px] font-semibold text-slate-900">保存为话术模板</h3>
-        <p class="mt-1 text-xs text-slate-500">保存到本地数据库后，可在群发与私信页面随时一键套用。</p>
+        <h3 class="text-[15px] font-semibold text-[var(--ink)]">
+          {{ editingTemplateId ? '编辑话术模板' : '保存为话术模板' }}
+        </h3>
+        <p class="mt-1 text-xs text-[var(--muted)]">
+          {{ editingTemplateId ? '修改后将即时同步至全部群发与私信模板选择器。' : '保存到本地数据库后，可在群发与私信页面随时一键套用。' }}
+        </p>
         <div class="mt-4 space-y-3">
           <div>
-            <label class="mb-1.5 block text-xs font-medium text-slate-600">模板名称</label>
+            <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">模板名称</label>
             <input v-model="tplName" class="input" placeholder="例如：新品推广开场白" @keyup.enter="submitSave" />
           </div>
           <div>
-            <label class="mb-1.5 block text-xs font-medium text-slate-600">适用范围</label>
+            <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">适用范围</label>
             <div class="segmented">
               <button
+                v-if="!isSupport"
                 type="button"
                 class="segmented-btn"
                 :class="{ 'segmented-btn-active': tplCategory === 'all' }"
@@ -213,6 +309,7 @@ function insertExample() {
                 通用
               </button>
               <button
+                v-if="!isSupport"
                 type="button"
                 class="segmented-btn"
                 :class="{ 'segmented-btn-active': tplCategory === 'broadcast' }"
@@ -230,11 +327,20 @@ function insertExample() {
               </button>
             </div>
           </div>
+          <div>
+            <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">模板文案内容</label>
+            <textarea
+              v-model="tplContent"
+              rows="4"
+              class="textarea text-xs"
+              placeholder="支持 {你好|您好} Spintax 随机词与 {{rand4}} 随机后缀"
+            ></textarea>
+          </div>
         </div>
         <div class="mt-5 flex justify-end gap-2">
           <button type="button" class="btn btn-sm" @click="showSaveModal = false">取消</button>
           <button type="button" class="btn btn-primary btn-sm" :disabled="saving" @click="submitSave">
-            {{ saving ? '保存中…' : '保存模板' }}
+            {{ saving ? '保存中…' : editingTemplateId ? '保存修改' : '保存模板' }}
           </button>
         </div>
       </div>
@@ -249,23 +355,52 @@ function insertExample() {
       @click.self="showManageModal = false"
     >
       <div class="modal-panel flex max-h-[80dvh] w-full max-w-lg flex-col overflow-hidden">
-        <div class="flex items-center justify-between border-b border-[var(--line-subtle)] px-5 py-4">
-          <h3 class="text-[15px] font-semibold text-slate-900">管理已存话术模板</h3>
-          <button type="button" class="btn btn-xs" @click="showManageModal = false">关闭</button>
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-5 py-4">
+          <h3 class="text-[15px] font-semibold text-[var(--ink)]">管理已存话术模板</h3>
+          <div class="flex items-center gap-1.5">
+            <input
+              ref="tplImportInput"
+              type="file"
+              accept=".json,application/json"
+              class="hidden"
+              @change="onImportTemplatesJson"
+            />
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="importingTemplates"
+              title="从团队共享的模板 JSON 文件批量导入"
+              @click="tplImportInput?.click()"
+            >
+              <Upload class="h-3 w-3" />
+              {{ importingTemplates ? '导入中…' : '导入 JSON' }}
+            </button>
+            <button
+              v-if="store.templates.length > 0"
+              type="button"
+              class="btn btn-xs"
+              title="将全部话术模板导出为 JSON 便于跨实例迁移或团队共享"
+              @click="exportTemplatesJson"
+            >
+              <Download class="h-3 w-3" />
+              导出 JSON
+            </button>
+            <button type="button" class="btn btn-xs" @click="showManageModal = false">关闭</button>
+          </div>
         </div>
-        <div class="flex-1 divide-y divide-slate-100 overflow-y-auto px-5">
-          <div v-if="store.templates.length === 0" class="py-10 text-center text-xs text-slate-400">
+        <div class="flex-1 divide-y divide-[var(--line-subtle)] overflow-y-auto px-5">
+          <div v-if="store.templates.length === 0" class="py-10 text-center text-xs text-[var(--muted)]">
             暂无已保存的模板
           </div>
           <div v-for="t in store.templates" :key="t.id" class="flex items-start justify-between gap-3 py-3">
             <div class="min-w-0 flex-1">
               <div class="flex items-center gap-2">
-                <span class="font-medium text-slate-900">{{ t.name }}</span>
+                <span class="font-medium text-[var(--ink)]">{{ t.name }}</span>
                 <span class="badge badge-gray">
                   {{ t.category === 'broadcast' ? '群发' : t.category === 'direct' ? '私信' : '通用' }}
                 </span>
               </div>
-              <p class="mt-1 line-clamp-2 whitespace-pre-wrap text-xs text-slate-500">{{ t.content }}</p>
+              <p class="mt-1 line-clamp-2 whitespace-pre-wrap text-xs text-[var(--muted)]">{{ t.content }}</p>
             </div>
             <div class="flex shrink-0 items-center gap-1.5">
               <button
@@ -281,7 +416,22 @@ function insertExample() {
               >
                 套用
               </button>
-              <button type="button" class="btn btn-danger btn-xs" @click="removeTemplate(t)">
+              <button
+                v-if="canModifyTemplate(t)"
+                type="button"
+                class="btn btn-xs"
+                title="编辑模板名称、分类或文案"
+                @click="openEdit(t)"
+              >
+                <Pencil class="h-3 w-3" />
+              </button>
+              <button
+                v-if="canModifyTemplate(t)"
+                type="button"
+                class="btn btn-danger btn-xs"
+                title="删除模板"
+                @click="removeTemplate(t)"
+              >
                 <Trash2 class="h-3 w-3" />
               </button>
             </div>

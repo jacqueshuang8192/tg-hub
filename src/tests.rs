@@ -8749,3 +8749,225 @@ async fn test_round41_digest_and_prometheus_warmup_rule_metrics() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round42_proxy_scoped_rbac_and_account_batch_audit() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::accounts::{BatchRemarkReq, BatchTagsReq, batch_update_remark, batch_update_tags};
+    use crate::api::system::proxies::{
+        UpdateProxyReq, delete_proxy, prune_failed_proxies, update_proxy,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, ProxyPoolEntry, ProxyType, SseEvent};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r42_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("tg_panel.sqlite3"),
+            tmp.join("detection_sent.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = now_str();
+    st.upsert_proxy_pool_entries(&[
+        ProxyPoolEntry {
+            id: "px_1".into(),
+            name: "1.1.1.1:1080".into(),
+            proxy_type: ProxyType::Socks5,
+            addr: "1.1.1.1".into(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+            status: "failed".into(),
+            latency_ms: 0,
+            last_checked_at: now.clone(),
+            last_error: "timeout".into(),
+            note: "US-ISP".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        ProxyPoolEntry {
+            id: "px_2".into(),
+            name: "2.2.2.2:1080".into(),
+            proxy_type: ProxyType::Socks5,
+            addr: "2.2.2.2".into(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+            status: "ok".into(),
+            latency_ms: 88,
+            last_checked_at: now.clone(),
+            last_error: String::new(),
+            note: "EU-ISP".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+    ])
+    .unwrap();
+    st.upsert_account(&AccountRecord {
+        id: "acc_r42".into(),
+        phone: "+44123456".into(),
+        session_path: String::new(),
+        json_path: String::new(),
+        fingerprint: "fp_r42".into(),
+        name: "R42".into(),
+        username: "r42u".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_note: String::new(),
+        restriction_checked_at: now.clone(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        is_master: false,
+        tags: vec!["欧洲".into(), "新号".into()],
+        created_at: now.clone(),
+        updated_at: now,
+    })
+    .unwrap();
+
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    let scoped_op = AuthPrincipal {
+        username: "op_eu".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["欧洲".into()],
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 1. 标签隔离运营员无权修改/删除/批量清理全局共享代理资产池
+    let err_upd = update_proxy(
+        State(state.clone()),
+        Extension(scoped_op.clone()),
+        Path("px_2".into()),
+        Json(UpdateProxyReq {
+            name: None,
+            note: Some("tampered".into()),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_upd.into_response().status(), StatusCode::FORBIDDEN);
+
+    let err_del = delete_proxy(
+        State(state.clone()),
+        Extension(scoped_op.clone()),
+        Path("px_2".into()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_del.into_response().status(), StatusCode::FORBIDDEN);
+
+    let err_prune = prune_failed_proxies(State(state.clone()), Extension(scoped_op.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(err_prune.into_response().status(), StatusCode::FORBIDDEN);
+    assert_eq!(st.list_proxy_pool().unwrap().len(), 2);
+
+    // 2. 超级管理员删除单条代理节点并落审计日志
+    let del_ok = delete_proxy(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path("px_2".into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(del_ok.0["ok"], true);
+    assert_eq!(st.list_proxy_pool().unwrap().len(), 1);
+
+    // 3. 批量修改账号标签流转与备注产生带操作人的审计日志
+    let tag_res = batch_update_tags(
+        State(state.clone()),
+        Extension(scoped_op.clone()),
+        Json(BatchTagsReq {
+            account_ids: vec!["acc_r42".into()],
+            mode: "replace".into(),
+            tags: vec!["主力".into()],
+            remove_tags: vec!["新号".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tag_res.0["updated"], 1);
+    let remark_res = batch_update_remark(
+        State(state.clone()),
+        Extension(scoped_op),
+        Json(BatchRemarkReq {
+            account_ids: vec!["acc_r42".into()],
+            remark: "欧盟一号组".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(remark_res.0["updated"], 1);
+
+    let logs = st.read_logs(50).unwrap();
+    assert!(logs.iter().any(|l| l.op == "删除代理节点" && l.operator == "admin" && l.note.contains("socks5://2.2.2.2:1080")));
+    assert!(logs.iter().any(|l| l.op == "批量更新账号标签" && l.operator == "op_eu" && l.note.contains("流转") && l.note.contains("主力")));
+    assert!(logs.iter().any(|l| l.op == "批量修改备注" && l.operator == "op_eu" && l.note.contains("欧盟一号组")));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

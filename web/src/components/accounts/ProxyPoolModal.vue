@@ -6,9 +6,9 @@
  * 按「最少绑号 + 最低延迟」均衡分配给已勾选账号，以及坏代理一键平滑故障迁移。
  */
 import { computed, ref, watch } from 'vue'
-import { Activity, ArrowRightLeft, Check, Download, FileSpreadsheet, Globe, Pencil, Plus, RefreshCw, Search, Trash2, X } from 'lucide-vue-next'
+import { Activity, ArrowRightLeft, Check, Download, FileSpreadsheet, Globe, Pencil, Plus, RefreshCw, Search, Trash2, Upload, X } from 'lucide-vue-next'
 import { api, type ProxyPoolItem, type ProxyType } from '../../api/client'
-import { askConfirm, toast } from '../../stores/app'
+import { askConfirm, store, toast } from '../../stores/app'
 import AppSelect from '../AppSelect.vue'
 
 const props = defineProps<{
@@ -31,16 +31,29 @@ const summary = ref({ total: 0, ok: 0, failed: 0, untested: 0 })
 const importLines = ref('')
 const importType = ref<ProxyType>('socks5')
 const importNote = ref('')
-const statusFilter = ref<'all' | 'ok' | 'failed' | 'untested'>('all')
+const statusFilter = ref<'all' | 'ok' | 'failed' | 'untested' | 'unbound' | 'overloaded'>('all')
 const searchQuery = ref('')
 const editingNoteId = ref<string | null>(null)
 const editingNoteDraft = ref('')
 const savingNote = ref(false)
+const proxyFileInput = ref<HTMLInputElement | null>(null)
+
+const isAccountScoped = computed(
+  () => store.role !== 'admin' && store.allowedTags.length > 0,
+)
+const unboundCount = computed(() => proxies.value.filter((p) => p.bound_accounts === 0).length)
+const overloadedCount = computed(() => proxies.value.filter((p) => p.bound_accounts >= 5).length)
 
 const filteredProxies = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
   return proxies.value.filter((p) => {
-    if (statusFilter.value !== 'all' && p.status !== statusFilter.value) return false
+    if (statusFilter.value === 'unbound') {
+      if (p.bound_accounts !== 0) return false
+    } else if (statusFilter.value === 'overloaded') {
+      if (p.bound_accounts < 5) return false
+    } else if (statusFilter.value !== 'all' && p.status !== statusFilter.value) {
+      return false
+    }
     if (!q) return true
     return (
       p.endpoint.toLowerCase().includes(q) ||
@@ -50,6 +63,38 @@ const filteredProxies = computed(() => {
     )
   })
 })
+
+function onLoadProxyFile(e: Event) {
+  const input = e.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  if (file.size > 2 * 1024 * 1024) {
+    toast('代理清单文件请勿超过 2MB', 'error')
+    input.value = ''
+    return
+  }
+  const reader = new FileReader()
+  reader.onload = () => {
+    const raw = String(reader.result || '')
+    const lines = raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('#'))
+    if (lines.length === 0) {
+      toast('文件中未检测到有效代理行', 'info')
+    } else {
+      const merged = [importLines.value.trim(), ...lines].filter(Boolean).join('\n')
+      importLines.value = merged
+      toast(`已从「${file.name}」载入 ${lines.length} 行代理，可确认后入库`, 'success')
+    }
+    input.value = ''
+  }
+  reader.onerror = () => {
+    toast('读取代理文件失败，请确认文件编码为 UTF-8', 'error')
+    input.value = ''
+  }
+  reader.readAsText(file)
+}
 
 function startEditNote(p: ProxyPoolItem) {
   editingNoteId.value = p.id
@@ -314,6 +359,16 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
             {{ testing ? '全池测速中…' : '全池并发测速' }}
           </button>
           <button
+            v-if="filteredProxies.length > 0 && filteredProxies.length < proxies.length"
+            class="btn btn-xs"
+            :disabled="testing"
+            title="仅对当前筛选/搜索命中的代理节点执行并发测速"
+            @click="testAll(filteredProxies.map((p) => p.id))"
+          >
+            <Activity class="h-3.5 w-3.5" />
+            测速当前筛选 ({{ filteredProxies.length }})
+          </button>
+          <button
             class="btn btn-xs"
             :disabled="assigning || selectedAccountIds.length === 0 || summary.total === 0"
             title="按最少绑号 + 最低延迟均衡分配健康代理给当前列表已勾选的账号"
@@ -331,7 +386,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
             {{ replacing ? '迁移中…' : `坏代理一键故障迁移 (${summary.failed})` }}
           </button>
           <button
-            v-if="summary.failed > 0"
+            v-if="summary.failed > 0 && !isAccountScoped"
             class="btn btn-xs"
             :disabled="pruning"
             title="批量删除状态为已失效且当前未绑任何账号的闲置代理"
@@ -370,13 +425,15 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
         v-if="summary.total > 0"
         class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] bg-[var(--surface)] px-6 py-2 text-xs"
       >
-        <div class="flex items-center gap-1 rounded-[6px] bg-[var(--surface-alt)] p-0.5">
+        <div class="flex flex-wrap items-center gap-1 rounded-[6px] bg-[var(--surface-alt)] p-0.5">
           <button
             v-for="tab in [
               { k: 'all', l: `全部 (${summary.total})` },
               { k: 'ok', l: `健康 (${summary.ok})` },
               { k: 'failed', l: `失效 (${summary.failed})` },
               { k: 'untested', l: `未测 (${summary.untested})` },
+              { k: 'unbound', l: `闲置 (${unboundCount})` },
+              ...(overloadedCount > 0 ? [{ k: 'overloaded', l: `高密度≥5 (${overloadedCount})` }] : []),
             ]"
             :key="tab.k"
             type="button"
@@ -405,7 +462,23 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
       <div v-if="showImport" class="space-y-2.5 border-b border-[var(--line-subtle)] bg-[var(--accent-soft)]/40 px-6 py-3.5 text-xs">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <span class="font-medium text-[var(--ink)]">每行一条代理（支持 `socks5://user:pass@ip:port` / `ip:port:user:pass` / `ip:port`）</span>
-          <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <input
+              ref="proxyFileInput"
+              type="file"
+              accept=".txt,.csv,text/plain,text/csv"
+              class="hidden"
+              @change="onLoadProxyFile"
+            />
+            <button
+              type="button"
+              class="btn btn-xs"
+              title="从本地 TXT/CSV 文件批量载入代理节点清单"
+              @click="proxyFileInput?.click()"
+            >
+              <Upload class="h-3 w-3" />
+              载入 TXT/CSV
+            </button>
             <input v-model="importNote" class="input !w-36 !bg-[var(--surface)] !py-1 !text-xs" placeholder="批次备注/地区…" />
             <AppSelect
               v-model="importType"
@@ -511,6 +584,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
                   <span v-if="p.note" class="text-[var(--ink-secondary)]">{{ p.note }}</span>
                   <span v-else class="text-[11px] opacity-55">无备注</span>
                   <button
+                    v-if="!isAccountScoped"
                     type="button"
                     class="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--muted)] opacity-60 transition hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] group-hover/note:opacity-100"
                     title="编辑节点备注（供应商/地区/到期日）"
@@ -533,7 +607,12 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
                     迁移
                   </button>
                   <button class="btn btn-xs" :disabled="testing" @click="testAll([p.id])">测速</button>
-                  <button class="btn btn-ghost btn-xs text-rose-600" @click="removeProxy(p)">
+                  <button
+                    v-if="!isAccountScoped"
+                    class="btn btn-ghost btn-xs text-rose-600"
+                    title="从代理池删除此节点"
+                    @click="removeProxy(p)"
+                  >
                     <Trash2 class="h-3 w-3" />
                   </button>
                 </div>

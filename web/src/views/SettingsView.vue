@@ -1037,7 +1037,7 @@ async function submitPasswordChange() {
 
         <div
           v-if="systemMetrics"
-          class="grid grid-cols-2 gap-2.5 sm:grid-cols-3"
+          class="grid grid-cols-2 gap-2.5 sm:grid-cols-4"
         >
           <div class="rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2.5">
             <div class="text-[11px] text-[var(--muted)]">运行时长 · 引擎</div>
@@ -1082,6 +1082,24 @@ async function submitPasswordChange() {
             </div>
             <div class="mt-0.5 tabular-nums text-[11px] text-[var(--muted)]">
               防重已发 {{ systemMetrics.dedup_sent }} · 已回复 {{ systemMetrics.leads_replied }}
+            </div>
+          </div>
+          <div class="rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2.5">
+            <div class="text-[11px] text-[var(--muted)]">自动回复与 AI 命中</div>
+            <div class="mt-1 tabular-nums text-sm font-semibold text-[var(--ink)]">
+              总命中 {{ systemMetrics.auto_reply_hits_total ?? 0 }} · AI {{ systemMetrics.auto_reply_ai_hits_total ?? 0 }}
+            </div>
+            <div class="mt-0.5 tabular-nums text-[11px] text-[var(--muted)]">
+              待回访 {{ systemMetrics.due_follow_ups ?? 0 }} · 待自毁 {{ systemMetrics.pending_auto_deletes ?? 0 }}
+            </div>
+          </div>
+          <div class="rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2.5">
+            <div class="text-[11px] text-[var(--muted)]">号池养号孵化</div>
+            <div class="mt-1 tabular-nums text-sm font-semibold text-[var(--ink)]">
+              已养 {{ systemMetrics.warmup_warmed_accounts ?? 0 }} 号 · {{ systemMetrics.warmup_runs_total ?? 0 }} 次
+            </div>
+            <div class="mt-0.5 text-[11px] text-[var(--muted)]">
+              自动毕业流转持续追踪中
             </div>
           </div>
           <div class="rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2.5">

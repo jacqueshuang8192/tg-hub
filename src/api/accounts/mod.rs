@@ -206,7 +206,7 @@ pub async fn update_connection(
     acc.connection = conn;
     acc.updated_at = now_str();
     state.storage.upsert_account(&acc)?;
-    state.history_pool.evict(&acc.id).await;
+    state.history_pool.force_evict(&acc.id).await;
     state.tasks.emit_account(&acc);
     Ok(Json(acc))
 }
@@ -257,7 +257,7 @@ pub async fn batch_update_connection(
                     acc.updated_at = now_str();
                     state.storage.upsert_account(&acc)?;
                     // 立即逐出历史聊天连接池中的旧连接，确保新代理配置马上生效
-                    state.history_pool.evict(&acc.id).await;
+                    state.history_pool.force_evict(&acc.id).await;
                     state.tasks.emit_account(&acc);
                     updated_accounts.push(acc);
                 }
@@ -288,7 +288,7 @@ pub async fn batch_update_connection(
                     acc.updated_at = now_str();
                     state.storage.upsert_account(&acc)?;
                     // 立即逐出历史聊天连接池中的旧连接，确保代理池分配结果马上生效
-                    state.history_pool.evict(&acc.id).await;
+                    state.history_pool.force_evict(&acc.id).await;
                     state.tasks.emit_account(&acc);
                     updated_accounts.push(acc);
                 }
@@ -343,6 +343,23 @@ pub async fn batch_update_remark(
             state.tasks.emit_account(&acc);
             updated += 1;
         }
+    }
+    if updated > 0 {
+        let preview: String = trimmed.chars().take(40).collect();
+        state.tasks.append_audit_log(
+            "-",
+            "批量修改备注",
+            "成功",
+            &format!(
+                "更新 {updated} 个账号备注{}",
+                if preview.is_empty() {
+                    "（已清空）".to_string()
+                } else {
+                    format!(" -> {preview}")
+                }
+            ),
+            &principal.username,
+        );
     }
     Ok(Json(json!({ "updated": updated })))
 }
@@ -499,6 +516,35 @@ pub async fn batch_update_tags(
         state.storage.upsert_account(&acc)?;
         state.tasks.emit_account(&acc);
         updated += 1;
+    }
+    if updated > 0 {
+        let mode_cn = match req.mode.as_str() {
+            "set" => "覆盖",
+            "remove" => "移除",
+            "replace" => "流转",
+            _ => "追加",
+        };
+        let add_str = normalize_tags(&req.tags).join(", ");
+        let rm_str = normalize_tags(&req.remove_tags).join(", ");
+        let detail = if req.mode == "replace" {
+            format!(
+                "批量{mode_cn} {updated} 个账号标签（移除 [{}] -> 追加 [{}]）",
+                if rm_str.is_empty() { "-" } else { &rm_str },
+                if add_str.is_empty() { "-" } else { &add_str }
+            )
+        } else {
+            format!(
+                "批量{mode_cn} {updated} 个账号标签 [{}]",
+                if add_str.is_empty() { "-" } else { &add_str }
+            )
+        };
+        state.tasks.append_audit_log(
+            "-",
+            "批量更新账号标签",
+            "成功",
+            &detail,
+            &principal.username,
+        );
     }
     Ok(Json(json!({ "updated": updated })))
 }

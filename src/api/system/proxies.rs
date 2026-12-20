@@ -231,13 +231,18 @@ pub struct UpdateProxyReq {
     pub note: Option<String>,
 }
 
-/// 在线更新代理节点的备注或自定义名称（如供应商、地区与到期日标注）。
+/// 在线更新代理节点的备注或自定义名称（如供应商、地区与到期日标注；标签隔离主体禁止改动全局共享代理池）。
 pub async fn update_proxy(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
     Json(req): Json<UpdateProxyReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "账号标签隔离模式下无权修改全局共享代理池节点备注",
+        ));
+    }
     let mut entry = state
         .storage
         .list_proxy_pool()?
@@ -273,12 +278,29 @@ pub async fn update_proxy(
 
 pub async fn delete_proxy(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "账号标签隔离模式下无权删除全局共享代理池节点",
+        ));
+    }
+    let existing = state.storage.get_proxy_pool_entry(&id)?;
     let removed = state.storage.delete_proxy_pool_entry(&id)?;
     if !removed {
         return Err(AppError::not_found("代理节点不存在"));
     }
+    let label = existing
+        .map(|p| p.endpoint_key())
+        .unwrap_or_else(|| id.clone());
+    state.tasks.append_audit_log(
+        "-",
+        "删除代理节点",
+        "成功",
+        &format!("已从代理池移除 {label}"),
+        &principal.username,
+    );
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -567,11 +589,16 @@ pub async fn replace_failed_proxies(
     })))
 }
 
-/// 批量清理状态为 `failed` 且当前未绑定任何账号的闲置失效代理节点（安全保护仍在使用的节点）。
+/// 批量清理状态为 `failed` 且当前未绑定任何账号的闲置失效代理节点（安全保护仍在使用的节点；标签隔离主体无权操作全局池）。
 pub async fn prune_failed_proxies(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "账号标签隔离模式下无权批量清理全局共享代理池",
+        ));
+    }
     let pool = state.storage.list_proxy_pool()?;
     let accounts = state.storage.list_accounts()?;
     let bound_counts = compute_proxy_bound_counts(&accounts);

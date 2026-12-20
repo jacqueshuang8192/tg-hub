@@ -341,6 +341,12 @@ export interface SystemMetricsSnapshot {
   leads_converted: number
   dedup_sent: number
   dedup_pending: number
+  due_follow_ups?: number
+  pending_auto_deletes?: number
+  auto_reply_hits_total?: number
+  auto_reply_ai_hits_total?: number
+  warmup_warmed_accounts?: number
+  warmup_runs_total?: number
   webhook_recent_ok: number
   webhook_recent_failed: number
 }
