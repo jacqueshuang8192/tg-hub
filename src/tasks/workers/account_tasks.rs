@@ -24,6 +24,10 @@ use super::{
     load_account_map,
 };
 
+fn lock_or_recover<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 // ---------- 1. Login Check ----------
 
 /// 执行批量登录状态体检任务：支持可控多号并发（1..=5），逐号连接 Telegram 并回写姓名、用户名与可用状态。
@@ -75,7 +79,7 @@ pub(super) async fn run_login_check(
                 let wait = if concurrency == 1 { interval } else { interval.min(3) };
                 if wait > 0
                     && !sleep_with_countdown(wait, &cancel, |rem| {
-                        let mut t = task_lock.lock().unwrap();
+                        let mut t = lock_or_recover(&task_lock);
                         t.countdown = if rem > 0 { format!("{rem} 秒") } else { String::new() };
                         mgr.emit_task_countdown(&t);
                     })
@@ -84,10 +88,10 @@ pub(super) async fn run_login_check(
                     return;
                 }
             }
-            let task_id = task_lock.lock().unwrap().id.clone();
-            let Some(mut acc) = acc_map.get(&aid).cloned() else {
+            let task_id = lock_or_recover(&task_lock).id.clone();
+            let Some(acc) = acc_map.get(&aid).cloned() else {
                 mgr.record_item(&task_id, &key, idx as i64, &aid, "登录检测", "失败", "账号已移除");
-                let mut t = task_lock.lock().unwrap();
+                let mut t = lock_or_recover(&task_lock);
                 mgr.recount_task_from_items(&mut t);
                 t.summary = format!("已检测 {} / {} 个账号", t.processed, t.total);
                 mgr.save_task_snapshot(&mut t);
@@ -98,21 +102,28 @@ pub(super) async fn run_login_check(
             mgr.record_item(&task_id, &key, idx as i64, &label, "登录检测", "执行中", "正在连接并验证登录");
             let res = check_account_login(&acc, &settings, &mgr.history_pool).await;
 
-            acc.status = res.status.clone();
+            // 回写前重读最新记录，避免并发体检覆盖用户在此期间修改的标签、备注或代理配置
+            let mut fresh_acc = mgr
+                .storage
+                .get_account(&aid)
+                .ok()
+                .flatten()
+                .unwrap_or(acc);
+            fresh_acc.status = res.status.clone();
             if res.valid {
-                acc.name = res.name;
-                acc.username = res.username;
-                acc.phone = res.phone;
-                acc.about = res.about;
+                fresh_acc.name = res.name;
+                fresh_acc.username = res.username;
+                fresh_acc.phone = res.phone;
+                fresh_acc.about = res.about;
             }
-            acc.updated_at = now_str();
-            let _ = mgr.storage.upsert_account(&acc);
-            mgr.emit_account(&acc);
+            fresh_acc.updated_at = now_str();
+            let _ = mgr.storage.upsert_account(&fresh_acc);
+            mgr.emit_account(&fresh_acc);
 
             let item_state = if res.valid { "成功" } else { "失败" };
             mgr.record_item(&task_id, &key, idx as i64, &label, "登录检测", item_state, &res.note);
-            mgr.append_log(&acc.phone, "检测登录", item_state, &res.note);
-            let mut t = task_lock.lock().unwrap();
+            mgr.append_log(&fresh_acc.phone, "检测登录", item_state, &res.note);
+            let mut t = lock_or_recover(&task_lock);
             mgr.recount_task_from_items(&mut t);
             t.summary = format!("已检测 {} / {} 个账号", t.processed, t.total);
             mgr.save_task_snapshot(&mut t);
@@ -123,7 +134,7 @@ pub(super) async fn run_login_check(
         let _ = h.await;
     }
 
-    let mut final_t = task_lock.lock().unwrap().clone();
+    let mut final_t = lock_or_recover(&task_lock).clone();
     mgr.recount_task_from_items(&mut final_t);
     if cancel.is_cancelled() {
         mgr.finish_worker(&mut final_t, "已停止", "登录检测已停止");
@@ -186,7 +197,7 @@ pub(super) async fn run_restriction_check(
                 let wait = if concurrency == 1 { interval } else { interval.min(4) };
                 if wait > 0
                     && !sleep_with_countdown(wait, &cancel, |rem| {
-                        let mut t = task_lock.lock().unwrap();
+                        let mut t = lock_or_recover(&task_lock);
                         t.countdown = if rem > 0 { format!("{rem} 秒") } else { String::new() };
                         mgr.emit_task_countdown(&t);
                     })
@@ -195,10 +206,10 @@ pub(super) async fn run_restriction_check(
                     return;
                 }
             }
-            let task_id = task_lock.lock().unwrap().id.clone();
-            let Some(mut acc) = acc_map.get(&aid).cloned() else {
+            let task_id = lock_or_recover(&task_lock).id.clone();
+            let Some(acc) = acc_map.get(&aid).cloned() else {
                 mgr.record_item(&task_id, &key, idx as i64, &aid, "@SpamBot", "失败", "账号已移除");
-                let mut t = task_lock.lock().unwrap();
+                let mut t = lock_or_recover(&task_lock);
                 mgr.recount_task_from_items(&mut t);
                 t.summary = format!("已检测 {} / {} 个账号", t.processed, t.total);
                 mgr.save_task_snapshot(&mut t);
@@ -209,23 +220,32 @@ pub(super) async fn run_restriction_check(
             mgr.record_item(&task_id, &key, idx as i64, &label, "@SpamBot", "执行中", "正在向 @SpamBot 查询状态");
             let res = check_account_restriction(&acc, &settings, &mgr.history_pool, &cancel).await;
 
-            if res.status != "已停止" {
-                acc.restriction_status = res.status.clone();
-                acc.restriction_checked_at = res.checked_at;
-                acc.restriction_note = res.note.clone();
-                acc.restriction_raw = res.raw;
-                acc.restriction_until = res.until;
+            let log_phone = if res.status != "已停止" {
+                let mut fresh_acc = mgr
+                    .storage
+                    .get_account(&aid)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(acc);
+                fresh_acc.restriction_status = res.status.clone();
+                fresh_acc.restriction_checked_at = res.checked_at;
+                fresh_acc.restriction_note = res.note.clone();
+                fresh_acc.restriction_raw = res.raw;
+                fresh_acc.restriction_until = res.until;
                 if res.status == "登录失效" {
-                    acc.status = "登录失效".into();
+                    fresh_acc.status = "登录失效".into();
                 }
-                acc.updated_at = now_str();
-                let _ = mgr.storage.upsert_account(&acc);
-                mgr.emit_account(&acc);
-            }
+                fresh_acc.updated_at = now_str();
+                let _ = mgr.storage.upsert_account(&fresh_acc);
+                mgr.emit_account(&fresh_acc);
+                fresh_acc.phone
+            } else {
+                acc.phone
+            };
 
             mgr.record_item(&task_id, &key, idx as i64, &label, "@SpamBot", &res.status, &res.note);
-            mgr.append_log(&acc.phone, "双向检测", &res.status, &res.note);
-            let mut t = task_lock.lock().unwrap();
+            mgr.append_log(&log_phone, "双向检测", &res.status, &res.note);
+            let mut t = lock_or_recover(&task_lock);
             mgr.recount_task_from_items(&mut t);
             t.summary = format!("已检测 {} / {} 个账号", t.processed, t.total);
             mgr.save_task_snapshot(&mut t);
@@ -236,7 +256,7 @@ pub(super) async fn run_restriction_check(
         let _ = h.await;
     }
 
-    let mut final_t = task_lock.lock().unwrap().clone();
+    let mut final_t = lock_or_recover(&task_lock).clone();
     mgr.recount_task_from_items(&mut final_t);
     if cancel.is_cancelled() {
         mgr.finish_worker(&mut final_t, "已停止", "双向检测已停止，已完成结果保留");
@@ -402,7 +422,7 @@ pub(super) async fn run_proxy_check(
                 if res.ok { "" } else { &res.message },
             );
 
-            let task_id = task_lock.lock().unwrap().id.clone();
+            let task_id = lock_or_recover(&task_lock).id.clone();
             let key = format!("px:{}", p.id);
             let target_label = p.endpoint_key();
             let state = if res.ok { "成功" } else { "失败" };
@@ -413,7 +433,7 @@ pub(super) async fn run_proxy_check(
             };
             mgr.record_item(&task_id, &key, idx as i64, "代理池", &target_label, state, &note);
             {
-                let mut t = task_lock.lock().unwrap();
+                let mut t = lock_or_recover(&task_lock);
                 mgr.recount_task_from_items(&mut t);
                 t.summary = format!(
                     "已测速 {} / {}（可用 {}，失效 {}）",
@@ -439,7 +459,7 @@ pub(super) async fn run_proxy_check(
         }
     }
 
-    *task = task_lock.lock().unwrap().clone();
+    *task = lock_or_recover(&task_lock).clone();
     if cancel.is_cancelled() {
         mgr.finish_worker(task, "已停止", "代理池巡检已手动停止");
         return;
@@ -459,7 +479,7 @@ pub(super) async fn run_proxy_check(
         let mut load_map = compute_proxy_bound_counts(&accounts);
         let now = now_str();
 
-        for mut acc in accounts {
+        for acc in accounts {
             let Some(cur_ep) = account_proxy_endpoint_key(&acc.connection) else {
                 continue;
             };
@@ -472,7 +492,13 @@ pub(super) async fn run_proxy_check(
                     *cnt = cnt.saturating_sub(1);
                 }
                 *load_map.entry(next_ep.clone()).or_insert(0) += 1;
-                acc.connection = AccountConnection {
+                let mut fresh_acc = mgr
+                    .storage
+                    .get_account(&acc.id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(acc);
+                fresh_acc.connection = AccountConnection {
                     mode: ConnectionMode::Proxy,
                     proxy_type: best.proxy_type,
                     addr: best.addr.clone(),
@@ -481,14 +507,14 @@ pub(super) async fn run_proxy_check(
                     password: best.password.clone(),
                     password_required: false,
                 };
-                acc.updated_at = now.clone();
-                if mgr.storage.upsert_account(&acc).is_ok() {
-                    mgr.invalidate_account_session(&acc.id).await;
-                    mgr.emit_account(&acc);
+                fresh_acc.updated_at = now.clone();
+                if mgr.storage.upsert_account(&fresh_acc).is_ok() {
+                    mgr.invalidate_account_session(&fresh_acc.id).await;
+                    mgr.emit_account(&fresh_acc);
                     switched_accounts += 1;
-                    switch_details.push(format!("{} → {}", acc.display_label(), next_ep));
+                    switch_details.push(format!("{} → {}", fresh_acc.display_label(), next_ep));
                     mgr.append_log(
-                        &acc.phone,
+                        &fresh_acc.phone,
                         "代理自动故障切换",
                         "成功",
                         &format!("失效代理 {cur_ep} 已自动切换至健康节点 {next_ep}"),
@@ -615,10 +641,10 @@ pub(super) async fn run_security_harden(
             if skip_arc.contains(&key) {
                 return;
             }
-            let task_id = task_lock.lock().unwrap().id.clone();
+            let task_id = lock_or_recover(&task_lock).id.clone();
             let Some(acc) = acc_map.get(&aid) else {
                 mgr.record_item(&task_id, &key, idx as i64, &aid, "安全加固", "失败", "账号已移除");
-                let mut t = task_lock.lock().unwrap();
+                let mut t = lock_or_recover(&task_lock);
                 mgr.recount_task_from_items(&mut t);
                 mgr.save_task_snapshot(&mut t);
                 return;
@@ -651,9 +677,6 @@ pub(super) async fn run_security_harden(
                         let msg = e.to_string();
                         mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
                         let issue = crate::tasks::classify_runtime_issue_from_note(&msg);
-                        if issue == Some(crate::tasks::AccountRuntimeIssue::AuthInvalid) {
-                            mgr.invalidate_account_session(&acc.id).await;
-                        }
                         if matches!(
                             issue,
                             Some(
@@ -661,6 +684,7 @@ pub(super) async fn run_security_harden(
                                     | crate::tasks::AccountRuntimeIssue::Frozen
                             )
                         ) {
+                            mgr.invalidate_account_session(&acc.id).await;
                             account_fatal = true;
                         }
                         err_parts.push(msg);
@@ -675,9 +699,6 @@ pub(super) async fn run_security_harden(
                         let msg = e.to_string();
                         mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
                         let issue = crate::tasks::classify_runtime_issue_from_note(&msg);
-                        if issue == Some(crate::tasks::AccountRuntimeIssue::AuthInvalid) {
-                            mgr.invalidate_account_session(&acc.id).await;
-                        }
                         if matches!(
                             issue,
                             Some(
@@ -685,6 +706,7 @@ pub(super) async fn run_security_harden(
                                     | crate::tasks::AccountRuntimeIssue::Frozen
                             )
                         ) {
+                            mgr.invalidate_account_session(&acc.id).await;
                             account_fatal = true;
                         }
                         err_parts.push(format!("踢设备失败: {msg}"));
@@ -708,9 +730,13 @@ pub(super) async fn run_security_harden(
                         Err(e) => {
                             let msg = e.to_string();
                             mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
-                            if crate::tasks::classify_runtime_issue_from_note(&msg)
-                                == Some(crate::tasks::AccountRuntimeIssue::AuthInvalid)
-                            {
+                            if matches!(
+                                crate::tasks::classify_runtime_issue_from_note(&msg),
+                                Some(
+                                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                        | crate::tasks::AccountRuntimeIssue::Frozen
+                                )
+                            ) {
                                 mgr.invalidate_account_session(&acc.id).await;
                             }
                             err_parts.push(format!("2FA 失败: {msg}"));
@@ -733,7 +759,7 @@ pub(super) async fn run_security_harden(
             mgr.record_item(&task_id, &key, idx as i64, &label, "安全加固", state, &note);
             mgr.append_log(&acc.phone, "批量安全加固", state, &note);
             {
-                let mut t = task_lock.lock().unwrap();
+                let mut t = lock_or_recover(&task_lock);
                 mgr.recount_task_from_items(&mut t);
                 t.summary = format!(
                     "已加固 {} / {}（成功 {}，失败 {}）",
@@ -757,7 +783,7 @@ pub(super) async fn run_security_harden(
         mgr.remove_ephemeral_twofa_secret(tok);
     }
 
-    *task = task_lock.lock().unwrap().clone();
+    *task = lock_or_recover(&task_lock).clone();
     mgr.recount_task_from_items(task);
     if cancel.is_cancelled() {
         mgr.finish_worker(task, "已停止", "批量安全加固已停止，已完成的账号策略仍生效");

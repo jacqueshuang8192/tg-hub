@@ -13500,3 +13500,25 @@ fn test_round73_direct_list_target_parser() {
     assert_eq!(parse_direct_list_target("   \u{feff}  "), None);
     assert_eq!(parse_direct_list_target("https://t.me/"), None);
 }
+
+#[test]
+fn test_round74_invite_username_parser() {
+    use crate::tasks::workers::extract_clean_username;
+
+    assert_eq!(
+        extract_clean_username("\u{feff}HTTPS://WWW.TELEGRAM.DOG/vip_user?x=1").as_deref(),
+        Some("vip_user")
+    );
+    assert_eq!(
+        extract_clean_username("http://telegram.me/news").as_deref(),
+        Some("news")
+    );
+    assert_eq!(
+        extract_clean_username("\u{200b}@Alice_01").as_deref(),
+        Some("Alice_01")
+    );
+    // 拒绝纯数字 ID 与非字母开头的非法用户名
+    assert_eq!(extract_clean_username("123456789"), None);
+    assert_eq!(extract_clean_username("_badstart"), None);
+    assert_eq!(extract_clean_username("abc"), None);
+}

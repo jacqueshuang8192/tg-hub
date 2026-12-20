@@ -20,7 +20,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{extract_wait_error, is_auth_invalid_error, safe_invocation_error};
+use crate::error::{
+    extract_wait_error, is_account_frozen_error, is_auth_invalid_error, safe_invocation_error,
+};
 use crate::models::{AccountRecord, TaskRecord};
 use crate::tasks::TaskManager;
 use crate::telegram::group_ops::load_dialog_map;
@@ -29,6 +31,10 @@ use crate::telegram::limiter::{pick_interval, sleep_with_countdown};
 use crate::telegram::parser::render_spintax;
 
 use super::load_account_map;
+
+fn lock_or_recover<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// 自动化养号任务配置（全部新增字段均提供 `serde(default)` 以 100% 向后兼容已有定时任务配置）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -411,7 +417,7 @@ pub(super) async fn run_warmup(
                 };
                 if stagger > 0
                     && !sleep_with_countdown(stagger, &cancel, |rem| {
-                        let mut t = task_lock.lock().unwrap();
+                        let mut t = lock_or_recover(&task_lock);
                         t.countdown = format!("切换养号账号 · {rem}s");
                         mgr.emit_task_countdown(&t);
                     })
@@ -421,10 +427,10 @@ pub(super) async fn run_warmup(
                 }
             }
 
-            let task_id = task_lock.lock().unwrap().id.clone();
+            let task_id = lock_or_recover(&task_lock).id.clone();
             let Some(acc) = acc_map.get(&aid) else {
                 mgr.record_item(&task_id, &key, idx as i64, &aid, "养号保活", "失败", "账号不存在");
-                let mut t = task_lock.lock().unwrap();
+                let mut t = lock_or_recover(&task_lock);
                 mgr.recount_task_from_items(&mut t);
                 mgr.save_task_snapshot(&mut t);
                 return;
@@ -441,7 +447,7 @@ pub(super) async fn run_warmup(
                     let msg = format!("连接/鉴权失败: {err_str}");
                     mgr.record_item(&task_id, &key, idx as i64, &label, "养号保活", "失败", &msg);
                     mgr.append_log(&acc.phone, "自动养号", "失败", &msg);
-                    let mut t = task_lock.lock().unwrap();
+                    let mut t = lock_or_recover(&task_lock);
                     mgr.recount_task_from_items(&mut t);
                     mgr.save_task_snapshot(&mut t);
                     return;
@@ -450,9 +456,7 @@ pub(super) async fn run_warmup(
             let client = lease.client().clone();
 
             if !acc.username.trim().is_empty() {
-                discovered_usernames
-                    .lock()
-                    .unwrap()
+                lock_or_recover(&discovered_usernames)
                     .insert(acc.id.clone(), acc.username.trim().trim_start_matches('@').to_string());
             } else if cfg_arc.enable_p2p_chat {
                 if let Ok(Ok(me)) =
@@ -460,9 +464,7 @@ pub(super) async fn run_warmup(
                 {
                     if let Some(u) = me.username() {
                         if !u.trim().is_empty() {
-                            discovered_usernames
-                                .lock()
-                                .unwrap()
+                            lock_or_recover(&discovered_usernames)
                                 .insert(acc.id.clone(), u.trim().to_string());
                         }
                     }
@@ -498,10 +500,10 @@ pub(super) async fn run_warmup(
                     Ok(Ok(Some(p))) => p.to_ref().await.ok().flatten(),
                     Ok(Err(e)) => {
                         let msg = safe_invocation_error(&e);
-                        if is_auth_invalid_error(&e) {
+                        if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                             lease.invalidate().await;
                             mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
-                            discovered_usernames.lock().unwrap().remove(&acc.id);
+                            lock_or_recover(&discovered_usernames).remove(&acc.id);
                             hit_auth_invalid = true;
                             hit_flood_wait = true;
                         } else if let Some(wk) = extract_wait_error(&e) {
@@ -558,11 +560,11 @@ pub(super) async fn run_warmup(
                     match tokio::time::timeout(Duration::from_secs(12), client.invoke(&req)).await {
                         Ok(Ok(_)) => react_ok += 1,
                         Ok(Err(e)) => {
-                            if is_auth_invalid_error(&e) {
+                            if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                                 let msg = safe_invocation_error(&e);
                                 lease.invalidate().await;
                                 mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
-                                discovered_usernames.lock().unwrap().remove(&acc.id);
+                                lock_or_recover(&discovered_usernames).remove(&acc.id);
                                 hit_auth_invalid = true;
                                 hit_flood_wait = true;
                                 notes.push(format!("@{uname}: {msg}"));
@@ -579,7 +581,7 @@ pub(super) async fn run_warmup(
                     let wait = pick_interval(cfg_arc.action_interval_min, Some(cfg_arc.action_interval_max));
                     if wait > 0
                         && !sleep_with_countdown(wait, &cancel, |rem| {
-                            let mut t = task_lock.lock().unwrap();
+                            let mut t = lock_or_recover(&task_lock);
                             t.countdown = format!("{} · 养号浏览间隔 {rem}s", acc.phone);
                             mgr.emit_task_countdown(&t);
                         })
@@ -633,7 +635,7 @@ pub(super) async fn run_warmup(
                     "未完成",
                     "养号已手动停止，可后续断点续跑",
                 );
-                let mut t = task_lock.lock().unwrap();
+                let mut t = lock_or_recover(&task_lock);
                 mgr.recount_task_from_items(&mut t);
                 mgr.save_task_snapshot(&mut t);
                 return;
@@ -660,11 +662,11 @@ pub(super) async fn run_warmup(
                         {
                             Ok(Ok(_)) => note_ok = true,
                             Ok(Err(e)) => {
-                                if is_auth_invalid_error(&e) {
+                                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                                     let msg = safe_invocation_error(&e);
                                     lease.invalidate().await;
                                     mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
-                                    discovered_usernames.lock().unwrap().remove(&acc.id);
+                                    lock_or_recover(&discovered_usernames).remove(&acc.id);
                                     hit_auth_invalid = true;
                                     notes.push(format!("收藏夹: {msg}"));
                                 } else if let Some(wk) = extract_wait_error(&e) {
@@ -687,7 +689,7 @@ pub(super) async fn run_warmup(
                     "未完成",
                     "养号已手动停止，可后续断点续跑",
                 );
-                let mut t = task_lock.lock().unwrap();
+                let mut t = lock_or_recover(&task_lock);
                 mgr.recount_task_from_items(&mut t);
                 mgr.save_task_snapshot(&mut t);
                 return;
@@ -760,7 +762,7 @@ pub(super) async fn run_warmup(
                 mgr.append_log(&acc.phone, "自动养号", "失败", &err_note);
             }
 
-            let mut t = task_lock.lock().unwrap();
+            let mut t = lock_or_recover(&task_lock);
             mgr.recount_task_from_items(&mut t);
             t.summary = format!(
                 "养号进度 {}/{} · 成功 {} · 失败 {}",
@@ -776,9 +778,7 @@ pub(super) async fn run_warmup(
 
     // 4. 账号池内互聊养号阶段（P2P Warmup）：随机两两配对，A 带打字态发问候 → B 读消息带打字态回复 → A 标已读
     if cfg.enable_p2p_chat && !cancel.is_cancelled() {
-        let eligible: Vec<(String, String)> = discovered_usernames
-            .lock()
-            .unwrap()
+        let eligible: Vec<(String, String)> = lock_or_recover(&discovered_usernames)
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
@@ -789,7 +789,7 @@ pub(super) async fn run_warmup(
             cfg.p2p_messages.clone()
         };
         let base_seq = account_ids.len() as i64;
-        let task_id = task_lock.lock().unwrap().id.clone();
+        let task_id = lock_or_recover(&task_lock).id.clone();
 
         for (p_idx, ((aid_a, uname_a), (aid_b, uname_b))) in pairs.into_iter().enumerate() {
             if cancel.is_cancelled() {
@@ -825,7 +825,7 @@ pub(super) async fn run_warmup(
                     "失败",
                     "配对账号连接失败，跳过本组互聊",
                 );
-                let mut t = task_lock.lock().unwrap();
+                let mut t = lock_or_recover(&task_lock);
                 mgr.recount_task_from_items(&mut t);
                 mgr.save_task_snapshot(&mut t);
                 continue;
@@ -866,7 +866,7 @@ pub(super) async fn run_warmup(
                         Ok(Ok(_)) => exchanged += 1,
                         Ok(Err(e)) => {
                             let err_msg = safe_invocation_error(&e);
-                            if is_auth_invalid_error(&e) {
+                            if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                                 lease_a.invalidate().await;
                                 mgr.record_account_runtime_issue_from_note(&acc_a.id, &err_msg);
                             } else if let Some(wk) = extract_wait_error(&e) {
@@ -907,25 +907,35 @@ pub(super) async fn run_warmup(
                             _ = tokio::time::sleep(Duration::from_millis(typing_ms)) => {}
                         }
                         let msg_b = render_spintax(&p2p_pool[rand::rng().random_range(0..p2p_pool.len())]);
-                        if tokio::time::timeout(
+                        match tokio::time::timeout(
                             Duration::from_secs(15),
                             client_b.send_message(ref_a, InputMessage::new().text(msg_b)),
                         )
                         .await
-                        .map(|r| r.is_ok())
-                        .unwrap_or(false)
                         {
-                            exchanged += 1;
-                            if let Ok(Ok(Some(pb))) = tokio::time::timeout(
-                                Duration::from_secs(10),
-                                client_a.resolve_username(&uname_b),
-                            )
-                            .await
-                            {
-                                if let Ok(Some(rb)) = pb.to_ref().await {
-                                    let _ = mark_dialog_read(&client_a, rb).await;
+                            Ok(Ok(_)) => {
+                                exchanged += 1;
+                                if let Ok(Ok(Some(pb))) = tokio::time::timeout(
+                                    Duration::from_secs(10),
+                                    client_a.resolve_username(&uname_b),
+                                )
+                                .await
+                                {
+                                    if let Ok(Some(rb)) = pb.to_ref().await {
+                                        let _ = mark_dialog_read(&client_a, rb).await;
+                                    }
                                 }
                             }
+                            Ok(Err(e)) => {
+                                let err_msg = safe_invocation_error(&e);
+                                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                                    lease_b.invalidate().await;
+                                    mgr.record_account_runtime_issue_from_note(&acc_b.id, &err_msg);
+                                } else if let Some(wk) = extract_wait_error(&e) {
+                                    mgr.limiter.defer(&acc_b.id, &uname_a, wk);
+                                }
+                            }
+                            Err(_) => {}
                         }
                     }
                 }
@@ -959,7 +969,7 @@ pub(super) async fn run_warmup(
                     &note,
                 );
             }
-            let mut t = task_lock.lock().unwrap();
+            let mut t = lock_or_recover(&task_lock);
             mgr.recount_task_from_items(&mut t);
             t.summary = format!(
                 "养号进度 {}/{} · 成功 {} · 失败 {}",
@@ -969,7 +979,7 @@ pub(super) async fn run_warmup(
         }
     }
 
-    let mut final_t = task_lock.lock().unwrap().clone();
+    let mut final_t = lock_or_recover(&task_lock).clone();
     mgr.recount_task_from_items(&mut final_t);
     let status = if cancel.is_cancelled() {
         "已停止"

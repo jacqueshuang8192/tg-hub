@@ -58,16 +58,50 @@ fn default_invite_daily_limit() -> usize {
     20
 }
 
-fn extract_clean_username(raw: &str) -> Option<String> {
-    let mut s = raw.trim();
-    for p in ["https://t.me/", "http://t.me/", "t.me/", "@"] {
-        if let Some(rest) = s.strip_prefix(p) {
-            s = rest;
+pub(crate) fn extract_clean_username(raw: &str) -> Option<String> {
+    let mut s = raw
+        .trim()
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}'
+            )
+        })
+        .trim();
+    fn strip_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+        let head = input.get(..prefix.len())?;
+        if head.eq_ignore_ascii_case(prefix) {
+            Some(&input[prefix.len()..])
+        } else {
+            None
         }
     }
-    let clean = s.split(['/', '?', '#']).next().unwrap_or("").trim();
-    if clean.len() >= 4
-        && clean.len() <= 32
+    for p in ["https://", "http://"] {
+        if let Some(rest) = strip_ci(s, p) {
+            s = rest;
+            break;
+        }
+    }
+    if let Some(rest) = strip_ci(s, "www.") {
+        s = rest;
+    }
+    for dom in ["t.me/", "telegram.me/", "telegram.dog/"] {
+        if let Some(rest) = strip_ci(s, dom) {
+            s = rest;
+            break;
+        }
+    }
+    s = s.trim_start_matches('@');
+    let clean = s
+        .split(['/', '?', '#', ',', ' ', '\t'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let Some(first) = clean.bytes().next() else {
+        return None;
+    };
+    if (4..=32).contains(&clean.len())
+        && first.is_ascii_alphabetic()
         && clean.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
         Some(clean.to_string())
@@ -138,10 +172,24 @@ pub(super) async fn run_invite_group(
             }
         };
         let target_peer = if let Some(gid) = group_id_opt {
-            load_dialog_map(lease.client(), cancel)
-                .await
-                .ok()
-                .and_then(|m| m.get(&gid).map(|(_, p)| *p))
+            match load_dialog_map(lease.client(), cancel).await {
+                Ok(m) => m.get(&gid).map(|(_, p)| *p),
+                Err(e) => {
+                    let err_str = e.to_string();
+                    mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
+                    if matches!(
+                        crate::tasks::classify_runtime_issue_from_note(&err_str),
+                        Some(
+                            crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                | crate::tasks::AccountRuntimeIssue::Frozen
+                        )
+                    ) {
+                        lease.invalidate().await;
+                    }
+                    mgr.append_log(&acc.phone, "批量拉人进群", "失败", &err_str);
+                    continue;
+                }
+            }
         } else if let Some(ref uname) = group_uname_opt {
             match tokio::time::timeout(
                 Duration::from_secs(15),
@@ -150,6 +198,15 @@ pub(super) async fn run_invite_group(
             .await
             {
                 Ok(Ok(Some(peer))) => peer.to_ref().await.ok().flatten(),
+                Ok(Err(e)) => {
+                    let err_str = safe_invocation_error(&e);
+                    mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
+                    if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                        lease.invalidate().await;
+                    }
+                    mgr.append_log(&acc.phone, "批量拉人进群", "失败", &err_str);
+                    continue;
+                }
                 _ => None,
             }
         } else {
@@ -182,6 +239,10 @@ pub(super) async fn run_invite_group(
         });
     }
 
+    if cancel.is_cancelled() {
+        mgr.finish_worker(task, "已停止", "批量拉人进群在初始化阶段已手动停止");
+        return;
+    }
     if pool.is_empty() {
         mgr.finish_worker(
             task,
@@ -246,14 +307,32 @@ pub(super) async fn run_invite_group(
         }
 
         let Some(pidx) = chosen_idx else {
-            mgr.finish_worker(
-                task,
-                "已达每日上限",
-                &format!(
-                    "所有操作号均已达今日拉人上限或受限隔离：成功 {} / 失败 {} / 跳过 {}",
-                    task.succeeded, task.failed, task.skipped
-                ),
-            );
+            let any_daily_capped = pool.iter().any(|s| s.retired.is_none());
+            if any_daily_capped {
+                mgr.finish_worker(
+                    task,
+                    "已达每日上限",
+                    &format!(
+                        "所有存活操作号均已达今日拉人上限：成功 {} / 失败 {} / 跳过 {}",
+                        task.succeeded, task.failed, task.skipped
+                    ),
+                );
+            } else {
+                let first_reason = pool
+                    .iter()
+                    .filter_map(|s| s.retired.as_deref())
+                    .next()
+                    .unwrap_or("所有操作号均已受限或掉线");
+                let stop_st = super::broadcast_tasks::classify_broadcast_stop_status(first_reason);
+                mgr.finish_worker(
+                    task,
+                    stop_st,
+                    &format!(
+                        "所有操作号均已受限隔离（{first_reason}）：成功 {} / 失败 {} / 跳过 {}",
+                        task.succeeded, task.failed, task.skipped
+                    ),
+                );
+            }
             return;
         };
 
@@ -291,7 +370,7 @@ pub(super) async fn run_invite_group(
                 let note = safe_invocation_error(&e);
                 mgr.record_item(&task.id, &item_key, seq, &slot.label, raw_target, "失败", &note);
                 mgr.record_account_runtime_issue_from_note(&slot.account_id, &note);
-                if is_auth_invalid_error(&e) {
+                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                     slot.lease.invalidate().await;
                 }
                 if is_auth_invalid_error(&e) || is_account_frozen_error(&e) || is_peer_flood_error(&e) {
@@ -451,7 +530,7 @@ pub(super) async fn run_invite_group(
                         &note,
                     );
                     mgr.append_log(&slot.phone, "批量拉人进群", "失败", &note);
-                    if is_auth_invalid_error(&e) {
+                    if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                         slot.lease.invalidate().await;
                     }
                     if is_peer_flood_error(&e)
@@ -625,6 +704,7 @@ pub(super) async fn run_post_engage(
         };
         let client = lease.client();
 
+        let mut resolve_err_note: Option<String> = None;
         let (peer_ref_opt, msg_id) = match &parsed_src {
             MessageSource::Username { username, msg_id } => {
                 let pr = match tokio::time::timeout(
@@ -634,6 +714,15 @@ pub(super) async fn run_post_engage(
                 .await
                 {
                     Ok(Ok(Some(peer))) => peer.to_ref().await.ok().flatten(),
+                    Ok(Err(e)) => {
+                        let err_str = safe_invocation_error(&e);
+                        mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
+                        if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                            lease.invalidate().await;
+                        }
+                        resolve_err_note = Some(err_str);
+                        None
+                    }
                     _ => None,
                 };
                 (pr, *msg_id)
@@ -643,10 +732,24 @@ pub(super) async fn run_post_engage(
                 msg_id,
             } => {
                 let bot_id = -(1_000_000_000_000i64 + bare_channel_id);
-                let pr = load_dialog_map(client, cancel)
-                    .await
-                    .ok()
-                    .and_then(|m| m.get(&bot_id).map(|(_, p)| *p));
+                let pr = match load_dialog_map(client, cancel).await {
+                    Ok(m) => m.get(&bot_id).map(|(_, p)| *p),
+                    Err(e) => {
+                        let err_str = e.to_string();
+                        mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
+                        if matches!(
+                            crate::tasks::classify_runtime_issue_from_note(&err_str),
+                            Some(
+                                crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                    | crate::tasks::AccountRuntimeIssue::Frozen
+                            )
+                        ) {
+                            lease.invalidate().await;
+                        }
+                        resolve_err_note = Some(err_str);
+                        None
+                    }
+                };
                 (pr, *msg_id)
             }
         };
@@ -655,6 +758,8 @@ pub(super) async fn run_post_engage(
             seq += 1;
             task.processed += 1;
             task.failed += 1;
+            let err_note = resolve_err_note
+                .unwrap_or_else(|| "无法解析目标频道（私有频道请确保该账号已加入）".to_string());
             mgr.record_item(
                 &task.id,
                 &item_key,
@@ -662,7 +767,7 @@ pub(super) async fn run_post_engage(
                 &label,
                 &cfg.post_link,
                 "失败",
-                "无法解析目标频道（私有频道请确保该账号已加入）",
+                &err_note,
             );
             mgr.save_task_snapshot(task);
             continue;
@@ -670,6 +775,7 @@ pub(super) async fn run_post_engage(
 
         let mut actions_done: Vec<String> = Vec::new();
         let mut errors: Vec<String> = Vec::new();
+        let mut account_fatal = false;
 
         // 1. 刷阅读量
         if cfg.increment_view {
@@ -680,13 +786,18 @@ pub(super) async fn run_post_engage(
             };
             match tokio::time::timeout(Duration::from_secs(12), client.invoke(&req)).await {
                 Ok(Ok(_)) => actions_done.push("浏览+1".into()),
-                Ok(Err(e)) => errors.push(format!("浏览失败:{}", safe_invocation_error(&e))),
+                Ok(Err(e)) => {
+                    if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                        account_fatal = true;
+                    }
+                    errors.push(format!("浏览失败:{}", safe_invocation_error(&e)));
+                }
                 Err(_) => errors.push("浏览超时".into()),
             }
         }
 
         // 2. Emoji 表情反应
-        if cfg.send_reaction && !emojis.is_empty() {
+        if !account_fatal && cfg.send_reaction && !emojis.is_empty() {
             let roll: u8 = rand::rng().random_range(0..100);
             if roll < cfg.reaction_probability.min(100) {
                 let emo = emojis[rand::rng().random_range(0..emojis.len())].clone();
@@ -701,56 +812,68 @@ pub(super) async fn run_post_engage(
                 };
                 match tokio::time::timeout(Duration::from_secs(12), client.invoke(&req)).await {
                     Ok(Ok(_)) => actions_done.push(format!("反应 {emo}")),
-                    Ok(Err(e)) => errors.push(format!("反应失败:{}", safe_invocation_error(&e))),
+                    Ok(Err(e)) => {
+                        if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                            account_fatal = true;
+                        }
+                        errors.push(format!("反应失败:{}", safe_invocation_error(&e)));
+                    }
                     Err(_) => errors.push("反应超时".into()),
                 }
             }
         }
 
         // 3. 投票参与
-        if let Some(opt_idx) = cfg.vote_option_index {
-            if let Ok(Ok(msgs)) = tokio::time::timeout(
-                Duration::from_secs(12),
-                client.get_messages_by_id(peer_ref, &[msg_id]),
-            )
-            .await
-            {
-                if let Some(Some(m)) = msgs.into_iter().next() {
-                    let poll_opt_bytes = match &m.raw {
-                        tl::enums::Message::Message(mm) => match &mm.media {
-                            Some(tl::enums::MessageMedia::Poll(mp)) => match &mp.poll {
-                                tl::enums::Poll::Poll(p) => p.answers.get(opt_idx).and_then(|ans| {
-                                    match ans {
-                                        tl::enums::PollAnswer::Answer(a) => Some(a.option.clone()),
-                                        _ => None,
-                                    }
-                                }),
+        if !account_fatal {
+            if let Some(opt_idx) = cfg.vote_option_index {
+                if let Ok(Ok(msgs)) = tokio::time::timeout(
+                    Duration::from_secs(12),
+                    client.get_messages_by_id(peer_ref, &[msg_id]),
+                )
+                .await
+                {
+                    if let Some(Some(m)) = msgs.into_iter().next() {
+                        let poll_opt_bytes = match &m.raw {
+                            tl::enums::Message::Message(mm) => match &mm.media {
+                                Some(tl::enums::MessageMedia::Poll(mp)) => match &mp.poll {
+                                    tl::enums::Poll::Poll(p) => p.answers.get(opt_idx).and_then(|ans| {
+                                        match ans {
+                                            tl::enums::PollAnswer::Answer(a) => Some(a.option.clone()),
+                                            _ => None,
+                                        }
+                                    }),
+                                },
+                                _ => None,
                             },
                             _ => None,
-                        },
-                        _ => None,
-                    };
-                    if let Some(opt_bytes) = poll_opt_bytes {
-                        let req = tl::functions::messages::SendVote {
-                            peer: peer_ref.into(),
-                            msg_id,
-                            options: vec![opt_bytes],
                         };
-                        match tokio::time::timeout(Duration::from_secs(12), client.invoke(&req)).await
-                        {
-                            Ok(Ok(_)) => actions_done.push(format!("投票 #{}", opt_idx + 1)),
-                            Ok(Err(e)) => errors.push(format!("投票失败:{}", safe_invocation_error(&e))),
-                            Err(_) => errors.push("投票超时".into()),
+                        if let Some(opt_bytes) = poll_opt_bytes {
+                            let req = tl::functions::messages::SendVote {
+                                peer: peer_ref.into(),
+                                msg_id,
+                                options: vec![opt_bytes],
+                            };
+                            match tokio::time::timeout(Duration::from_secs(12), client.invoke(&req)).await
+                            {
+                                Ok(Ok(_)) => actions_done.push(format!("投票 #{}", opt_idx + 1)),
+                                Ok(Err(e)) => {
+                                    if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                                        account_fatal = true;
+                                    }
+                                    errors.push(format!("投票失败:{}", safe_invocation_error(&e)));
+                                }
+                                Err(_) => errors.push("投票超时".into()),
+                            }
+                        } else {
+                            errors.push("该帖不是投票或选项索引越界".into());
                         }
-                    } else {
-                        errors.push("该帖不是投票或选项索引越界".into());
                     }
                 }
             }
         }
 
         // 4. 关联讨论区评论（氛围组）
-        if cfg.enable_comment && !comments.is_empty() {
+        if !account_fatal && cfg.enable_comment && !comments.is_empty() {
             let comment_tpl = &comments[idx % comments.len()];
             let rendered_comment = render_spintax(comment_tpl);
             if !rendered_comment.trim().is_empty() {
@@ -822,16 +945,20 @@ pub(super) async fn run_post_engage(
         } else {
             task.failed += 1;
         }
-        let mut any_auth_invalid = false;
+        let mut any_invalidate = account_fatal;
         for err in &errors {
             mgr.record_account_runtime_issue_from_note(&acc.id, err);
-            if crate::tasks::classify_runtime_issue_from_note(err)
-                == Some(crate::tasks::AccountRuntimeIssue::AuthInvalid)
-            {
-                any_auth_invalid = true;
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(err),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                any_invalidate = true;
             }
         }
-        if any_auth_invalid {
+        if any_invalidate {
             lease.invalidate().await;
         }
         mgr.record_item(
@@ -938,7 +1065,7 @@ pub(super) async fn run_spam_appeal(
         if skip_keys.contains(&item_key) {
             continue;
         }
-        let Some(mut acc) = acc_map.get(aid).cloned() else {
+        let Some(acc) = acc_map.get(aid).cloned() else {
             continue;
         };
         let label = acc.display_label();
@@ -968,7 +1095,7 @@ pub(super) async fn run_spam_appeal(
             Ok(Err(e)) => {
                 let err_str = safe_invocation_error(&e);
                 mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
-                if is_auth_invalid_error(&e) {
+                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                     lease.invalidate().await;
                 }
                 resolve_err_note = Some(err_str);
@@ -988,18 +1115,21 @@ pub(super) async fn run_spam_appeal(
 
         let send_and_wait = |text: String| async move {
             if cancel.is_cancelled() {
-                return None;
+                return Ok(None);
             }
-            let sent = tokio::time::timeout(
+            let sent = match tokio::time::timeout(
                 Duration::from_secs(12),
                 client.send_message(bot_ref, text),
             )
             .await
-            .ok()?
-            .ok()?;
+            {
+                Ok(Ok(m)) => m,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Ok(None),
+            };
             let sent_id = sent.id();
             tokio::select! {
-                _ = cancel.cancelled() => return None,
+                _ = cancel.cancelled() => return Ok(None),
                 _ = tokio::time::sleep(Duration::from_millis(2200)) => {}
             }
             let mut iter = client.iter_messages(bot_ref).limit(3);
@@ -1007,25 +1137,46 @@ pub(super) async fn run_spam_appeal(
                 tokio::time::timeout(Duration::from_secs(8), iter.next()).await
             {
                 if !m.outgoing() && m.id() > sent_id {
-                    return Some(m.text().to_string());
+                    return Ok(Some(m.text().to_string()));
                 }
             }
-            None
+            Ok(None)
         };
 
-        let first_reply = send_and_wait("/start".to_string()).await.unwrap_or_default();
+        let first_reply = match send_and_wait("/start".to_string()).await {
+            Ok(r) => r.unwrap_or_default(),
+            Err(e) => {
+                let err_str = safe_invocation_error(&e);
+                mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
+                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                    lease.invalidate().await;
+                }
+                seq += 1;
+                task.processed += 1;
+                task.failed += 1;
+                mgr.record_item(&task.id, &item_key, seq, &label, "@SpamBot", "失败", &err_str);
+                mgr.save_task_snapshot(task);
+                continue;
+            }
+        };
         let (r_status, r_note, r_until) = classify_spambot_reply_detailed(&first_reply);
         seq += 1;
         task.processed += 1;
 
         if r_status == "正常" {
-            acc.restriction_status = r_status;
-            acc.restriction_note = r_note.clone();
-            acc.restriction_until = r_until;
-            acc.restriction_checked_at = now_str();
-            acc.updated_at = now_str();
-            let _ = mgr.storage.upsert_account(&acc);
-            mgr.emit(crate::models::SseEvent::AccountUpdated(Box::new(acc.clone())));
+            let mut fresh_acc = mgr
+                .storage
+                .get_account(&acc.id)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| acc.clone());
+            fresh_acc.restriction_status = r_status;
+            fresh_acc.restriction_note = r_note.clone();
+            fresh_acc.restriction_until = r_until;
+            fresh_acc.restriction_checked_at = now_str();
+            fresh_acc.updated_at = now_str();
+            let _ = mgr.storage.upsert_account(&fresh_acc);
+            mgr.emit(crate::models::SseEvent::AccountUpdated(Box::new(fresh_acc)));
             task.skipped += 1;
             mgr.record_item(&task.id, &item_key, seq, &label, "@SpamBot", "跳过", "账号当前无任何限制，无需申诉");
         } else if first_reply.trim().is_empty() {
@@ -1033,12 +1184,20 @@ pub(super) async fn run_spam_appeal(
             mgr.record_item(&task.id, &item_key, seq, &label, "@SpamBot", "失败", "未收到 @SpamBot 回复");
         } else {
             // 依次走标准申诉问答分支
-            let step1 = send_and_wait("This is a mistake".to_string()).await.unwrap_or_default();
+            let step1 = send_and_wait("This is a mistake".to_string())
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default();
             let step2 = if step1.to_ascii_lowercase().contains("yes")
                 || step1.to_ascii_lowercase().contains("sure")
                 || step1.to_ascii_lowercase().contains("complaint")
             {
-                send_and_wait("Yes".to_string()).await.unwrap_or_default()
+                send_and_wait("Yes".to_string())
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
             } else {
                 step1.clone()
             };
@@ -1048,11 +1207,17 @@ pub(super) async fn run_spam_appeal(
             {
                 send_and_wait("No! Never did any of this!".to_string())
                     .await
+                    .ok()
+                    .flatten()
                     .unwrap_or_default()
             } else {
                 step2.clone()
             };
-            let final_reply = send_and_wait(appeal_body.clone()).await.unwrap_or(step3);
+            let final_reply = send_and_wait(appeal_body.clone())
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(step3);
             let snippet: String = final_reply
                 .replace('\n', " ")
                 .trim()
@@ -1174,70 +1339,88 @@ pub(super) async fn run_clean_dialogs(
 
         let mut to_clean: Vec<PeerRef> = Vec::new();
         let mut iter = client.iter_dialogs();
-        while let Ok(Ok(Some(dialog))) =
-            tokio::time::timeout(Duration::from_secs(15), iter.next()).await
-        {
+        let mut fatal_clean_err: Option<String> = None;
+        loop {
             if cancel.is_cancelled() || to_clean.len() >= max_per_acc {
                 break;
             }
-            let Peer::User(u) = dialog.peer() else {
-                continue;
-            };
-            let uid = u.id().bare_id();
-            // 始终保护 Telegram 官方通知 777000、收藏夹（self）与 SpamBot
-            if uid == Some(777_000)
-                || u.is_self()
-                || u.username().is_some_and(|n| n.eq_ignore_ascii_case("spambot"))
-            {
-                continue;
-            }
-            let matched = match cfg.scope.as_str() {
-                "deleted_users" => u.deleted(),
-                "bots_only" => u.is_bot(),
-                "private_all" => true,
-                _ => u.deleted(),
-            };
-            if matched {
-                if let Ok(Some(pr)) = dialog.peer().to_ref().await {
-                    to_clean.push(pr);
+            match tokio::time::timeout(Duration::from_secs(15), iter.next()).await {
+                Ok(Ok(Some(dialog))) => {
+                    let Peer::User(u) = dialog.peer() else {
+                        continue;
+                    };
+                    let uid = u.id().bare_id();
+                    // 始终保护 Telegram 官方通知 777000、收藏夹（self）与 SpamBot
+                    if uid == Some(777_000)
+                        || u.is_self()
+                        || u.username().is_some_and(|n| n.eq_ignore_ascii_case("spambot"))
+                    {
+                        continue;
+                    }
+                    let matched = match cfg.scope.as_str() {
+                        "deleted_users" => u.deleted(),
+                        "bots_only" => u.is_bot(),
+                        "private_all" => true,
+                        _ => u.deleted(),
+                    };
+                    if matched {
+                        if let Ok(Some(pr)) = dialog.peer().to_ref().await {
+                            to_clean.push(pr);
+                        }
+                    }
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
+                    let err_str = safe_invocation_error(&e);
+                    mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
+                    if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                        lease.invalidate().await;
+                    }
+                    fatal_clean_err = Some(format!("拉取对话列表失败：{err_str}"));
+                    break;
+                }
+                Err(_) => {
+                    if to_clean.is_empty() {
+                        fatal_clean_err = Some("拉取对话列表超时（15s）".to_string());
+                    }
+                    break;
                 }
             }
         }
 
         let mut cleaned = 0usize;
         let mut clean_errs = 0usize;
-        let mut fatal_clean_err: Option<String> = None;
-        for pref in to_clean {
-            if cancel.is_cancelled() {
-                break;
-            }
-            let req = tl::functions::messages::DeleteHistory {
-                just_clear: false,
-                revoke: cfg.revoke,
-                peer: pref.into(),
-                max_id: 0,
-                min_date: None,
-                max_date: None,
-            };
-            match tokio::time::timeout(Duration::from_secs(12), client.invoke(&req)).await {
-                Ok(Ok(_)) => cleaned += 1,
-                Ok(Err(e)) => {
-                    clean_errs += 1;
-                    let err_str = safe_invocation_error(&e);
-                    mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
-                    if is_auth_invalid_error(&e) {
-                        lease.invalidate().await;
-                    }
-                    if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
-                        fatal_clean_err = Some(err_str);
-                        break;
-                    }
+        if fatal_clean_err.is_none() {
+            for pref in to_clean {
+                if cancel.is_cancelled() {
+                    break;
                 }
-                Err(_) => clean_errs += 1,
-            }
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_millis(350)) => {}
+                let req = tl::functions::messages::DeleteHistory {
+                    just_clear: false,
+                    revoke: cfg.revoke,
+                    peer: pref.into(),
+                    max_id: 0,
+                    min_date: None,
+                    max_date: None,
+                };
+                match tokio::time::timeout(Duration::from_secs(12), client.invoke(&req)).await {
+                    Ok(Ok(_)) => cleaned += 1,
+                    Ok(Err(e)) => {
+                        clean_errs += 1;
+                        let err_str = safe_invocation_error(&e);
+                        mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
+                        if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                            lease.invalidate().await;
+                            fatal_clean_err = Some(err_str);
+                            break;
+                        }
+                    }
+                    Err(_) => clean_errs += 1,
+                }
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(350)) => {}
+                }
             }
         }
 

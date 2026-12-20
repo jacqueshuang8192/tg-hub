@@ -35,6 +35,8 @@ pub(crate) use direct_tasks::parse_direct_list_target;
 pub use growth_ops_tasks::{
     CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig, SpamAppealTaskConfig,
 };
+#[cfg(test)]
+pub(crate) use growth_ops_tasks::extract_clean_username;
 pub use relay_tasks::{
     ChannelRelayTaskConfig, TextReplacementRule, apply_relay_text_pipeline,
     should_skip_relay_content,

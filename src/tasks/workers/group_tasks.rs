@@ -22,6 +22,10 @@ use super::{
     load_account_map,
 };
 
+fn lock_or_recover<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 // ---------- 5. Bulk Join Groups ----------
 
 /// 执行批量加群任务：支持公开用户名、私有邀请链接与共享文件夹，支持可控多号并发（1..=5）、
@@ -89,7 +93,7 @@ pub(super) async fn run_join_groups(
                 };
                 if stagger > 0
                     && !sleep_with_countdown(stagger, &cancel, |rem| {
-                        let mut t = task_lock.lock().unwrap();
+                        let mut t = lock_or_recover(&task_lock);
                         t.countdown = if rem > 0 {
                             format!("切换账号 {rem} 秒")
                         } else {
@@ -103,7 +107,7 @@ pub(super) async fn run_join_groups(
                 }
             }
 
-            let task_id = task_lock.lock().unwrap().id.clone();
+            let task_id = lock_or_recover(&task_lock).id.clone();
             let Some(acc) = acc_map.get(&aid) else {
                 for target in &cfg_arc.targets {
                     let key = format!("join:{aid}:{}", target.link);
@@ -112,7 +116,7 @@ pub(super) async fn run_join_groups(
                         mgr.record_item(&task_id, &key, seq, &aid, &target.label, "失败", "账号已移除");
                     }
                 }
-                let mut t = task_lock.lock().unwrap();
+                let mut t = lock_or_recover(&task_lock);
                 mgr.recount_task_from_items(&mut t);
                 t.summary = format!("已处理 {} / {}", t.processed, t.total);
                 mgr.save_task_snapshot(&mut t);
@@ -161,7 +165,7 @@ pub(super) async fn run_join_groups(
                     let key = format!("join:{aid}:{}", tgt.link);
                     mgr.record_item(&task_id, &key, seq, &label, &tgt.label, "跳过", &cap_note);
                 }
-                let mut t = task_lock.lock().unwrap();
+                let mut t = lock_or_recover(&task_lock);
                 mgr.recount_task_from_items(&mut t);
                 t.summary = format!("已处理 {} / {}", t.processed, t.total);
                 mgr.save_task_snapshot(&mut t);
@@ -179,7 +183,7 @@ pub(super) async fn run_join_groups(
                         mgr.record_item(&task_id, &key, seq, &label, &tgt.label, "失败", &msg);
                         mgr.append_log(&acc.phone, &format!("加群 · {}", tgt.label), "失败", &msg);
                     }
-                    let mut t = task_lock.lock().unwrap();
+                    let mut t = lock_or_recover(&task_lock);
                     mgr.recount_task_from_items(&mut t);
                     t.summary = format!("已处理 {} / {}", t.processed, t.total);
                     mgr.save_task_snapshot(&mut t);
@@ -214,7 +218,7 @@ pub(super) async fn run_join_groups(
                             let rkey = format!("join:{aid}:{}", rem_t.link);
                             mgr.record_item(&task_id, &rkey, rseq, &label, &rem_t.label, "跳过", &cap_note);
                         }
-                        let mut t = task_lock.lock().unwrap();
+                        let mut t = lock_or_recover(&task_lock);
                         mgr.recount_task_from_items(&mut t);
                         t.summary = format!("已处理 {} / {}", t.processed, t.total);
                         mgr.save_task_snapshot(&mut t);
@@ -235,7 +239,7 @@ pub(super) async fn run_join_groups(
                     &cancel,
                     |wait_state, rem| {
                         if rem > 0 {
-                            let mut t = task_lock.lock().unwrap();
+                            let mut t = lock_or_recover(&task_lock);
                             t.countdown = format!("{wait_state} {rem} 秒");
                             t.hold_until = Utc::now().timestamp() as f64 + rem as f64;
                             let msg = format!("{wait_state}，剩余 {rem} 秒，到时自动继续");
@@ -257,7 +261,7 @@ pub(super) async fn run_join_groups(
                 }
 
                 {
-                    let mut t = task_lock.lock().unwrap();
+                    let mut t = lock_or_recover(&task_lock);
                     t.hold_until = 0.0;
                 }
                 if state == "成功" {
@@ -282,14 +286,17 @@ pub(super) async fn run_join_groups(
                     }
                 } else if state == "失败" {
                     mgr.record_account_runtime_issue_from_note(&acc.id, &note);
-                    if classify_runtime_issue_from_note(&note) == Some(AccountRuntimeIssue::AuthInvalid) {
+                    if matches!(
+                        classify_runtime_issue_from_note(&note),
+                        Some(AccountRuntimeIssue::AuthInvalid | AccountRuntimeIssue::Frozen)
+                    ) {
                         lease.invalidate().await;
                     }
                 }
                 mgr.record_item(&task_id, &key, seq, &label, &target.label, &state, &note);
                 mgr.append_log(&acc.phone, &format!("加群 · {}", target.label), &state, &note);
                 {
-                    let mut t = task_lock.lock().unwrap();
+                    let mut t = lock_or_recover(&task_lock);
                     mgr.recount_task_from_items(&mut t);
                     t.summary = format!("已处理 {} / {}", t.processed, t.total);
                     mgr.save_task_snapshot(&mut t);
@@ -313,7 +320,7 @@ pub(super) async fn run_join_groups(
                             &format!("该账号已提前停止后续加群：{note}"),
                         );
                     }
-                    let mut t = task_lock.lock().unwrap();
+                    let mut t = lock_or_recover(&task_lock);
                     mgr.recount_task_from_items(&mut t);
                     t.summary = format!("已处理 {} / {}", t.processed, t.total);
                     mgr.save_task_snapshot(&mut t);
@@ -324,7 +331,7 @@ pub(super) async fn run_join_groups(
                     let wait_secs = pick_interval(cfg_arc.group_interval, cfg_arc.group_interval_max);
                     if wait_secs > 0
                         && !sleep_with_countdown(wait_secs, &cancel, |rem| {
-                            let mut t = task_lock.lock().unwrap();
+                            let mut t = lock_or_recover(&task_lock);
                             t.countdown = if rem > 0 {
                                 format!("下次加群 {rem} 秒")
                             } else {
@@ -356,7 +363,7 @@ pub(super) async fn run_join_groups(
         let _ = h.await;
     }
 
-    let mut final_t = task_lock.lock().unwrap().clone();
+    let mut final_t = lock_or_recover(&task_lock).clone();
     mgr.recount_task_from_items(&mut final_t);
     if cancel.is_cancelled() {
         mgr.finish_worker(
@@ -470,7 +477,10 @@ pub(super) async fn run_leave_groups(
             Err(e) => {
                 let msg = e.to_string();
                 mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
-                if classify_runtime_issue_from_note(&msg) == Some(AccountRuntimeIssue::AuthInvalid) {
+                if matches!(
+                    classify_runtime_issue_from_note(&msg),
+                    Some(AccountRuntimeIssue::AuthInvalid | AccountRuntimeIssue::Frozen)
+                ) {
                     lease.invalidate().await;
                 }
                 for (idx, t) in items {
@@ -596,13 +606,11 @@ pub(super) async fn run_leave_groups(
             } else if state == "失败" {
                 mgr.record_account_runtime_issue_from_note(&acc.id, &note);
                 let issue = classify_runtime_issue_from_note(&note);
-                if issue == Some(AccountRuntimeIssue::AuthInvalid) {
-                    lease.invalidate().await;
-                }
                 if matches!(
                     issue,
                     Some(AccountRuntimeIssue::AuthInvalid | AccountRuntimeIssue::Frozen)
                 ) {
+                    lease.invalidate().await;
                     account_fatal_leave = true;
                 }
             }
@@ -736,7 +744,14 @@ pub(super) async fn run_mute_archive(mgr: &TaskManager, task: &mut TaskRecord, c
         Err(e) => {
             let msg = e.to_string();
             mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
-            mgr.finish_worker(task, "异常结束", &msg);
+            if matches!(
+                classify_runtime_issue_from_note(&msg),
+                Some(AccountRuntimeIssue::AuthInvalid | AccountRuntimeIssue::Frozen)
+            ) {
+                mgr.invalidate_account_session(&acc.id).await;
+            }
+            let st = super::broadcast_tasks::classify_broadcast_stop_status(&msg);
+            mgr.finish_worker(task, st, &msg);
         }
     }
 }
@@ -810,7 +825,7 @@ pub(super) async fn run_sync_groups(
                 let stagger = if concurrency == 1 { interval } else { interval.min(5) };
                 if stagger > 0
                     && !sleep_with_countdown(stagger, &cancel, |rem| {
-                        let mut t = task_lock.lock().unwrap();
+                        let mut t = lock_or_recover(&task_lock);
                         t.countdown = if rem > 0 {
                             format!("切换账号 {rem} 秒")
                         } else {
@@ -824,11 +839,11 @@ pub(super) async fn run_sync_groups(
                 }
             }
 
-            let task_id = task_lock.lock().unwrap().id.clone();
+            let task_id = lock_or_recover(&task_lock).id.clone();
             let seq = seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
             let Some(acc) = acc_map.get(&aid) else {
                 mgr.record_item(&task_id, &item_key, seq, &aid, "已加群缓存", "失败", "账号已移除");
-                let mut t = task_lock.lock().unwrap();
+                let mut t = lock_or_recover(&task_lock);
                 mgr.recount_task_from_items(&mut t);
                 t.summary = format!("已同步 {} / {}", t.processed, t.total);
                 mgr.save_task_snapshot(&mut t);
@@ -840,9 +855,10 @@ pub(super) async fn run_sync_groups(
                     Ok(v) => Ok(v),
                     Err(e) => {
                         let msg = e.to_string();
-                        if classify_runtime_issue_from_note(&msg)
-                            == Some(AccountRuntimeIssue::AuthInvalid)
-                        {
+                        if matches!(
+                            classify_runtime_issue_from_note(&msg),
+                            Some(AccountRuntimeIssue::AuthInvalid | AccountRuntimeIssue::Frozen)
+                        ) {
                             lease.invalidate().await;
                         }
                         Err(msg)
@@ -866,7 +882,7 @@ pub(super) async fn run_sync_groups(
                     mgr.append_log(&acc.phone, "同步已加群缓存", "失败", &err_msg);
                 }
             }
-            let mut t = task_lock.lock().unwrap();
+            let mut t = lock_or_recover(&task_lock);
             mgr.recount_task_from_items(&mut t);
             t.summary = format!(
                 "已同步 {} / {}（成功 {} · 失败 {}）",
@@ -880,7 +896,7 @@ pub(super) async fn run_sync_groups(
         let _ = h.await;
     }
 
-    *task = task_lock.lock().unwrap().clone();
+    *task = lock_or_recover(&task_lock).clone();
     task.countdown.clear();
     mgr.recount_task_from_items(task);
     let status = if cancel.is_cancelled() {
