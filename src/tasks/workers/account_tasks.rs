@@ -102,27 +102,26 @@ pub(super) async fn run_login_check(
             mgr.record_item(&task_id, &key, idx as i64, &label, "登录检测", "执行中", "正在连接并验证登录");
             let res = check_account_login(&acc, &settings, &mgr.history_pool).await;
 
-            // 回写前重读最新记录，避免并发体检覆盖用户在此期间修改的标签、备注或代理配置
-            let mut fresh_acc = mgr
-                .storage
-                .get_account(&aid)
-                .ok()
-                .flatten()
-                .unwrap_or(acc);
-            fresh_acc.status = res.status.clone();
-            if res.valid {
-                fresh_acc.name = res.name;
-                fresh_acc.username = res.username;
-                fresh_acc.phone = res.phone;
-                fresh_acc.about = res.about;
-            }
-            fresh_acc.updated_at = now_str();
-            let _ = mgr.storage.upsert_account(&fresh_acc);
-            mgr.emit_account(&fresh_acc);
+            // 回写前重读最新记录：若体检期间账号已被用户删除，绝不通过 upsert 将僵尸记录复活回库
+            let log_phone = if let Ok(Some(mut fresh_acc)) = mgr.storage.get_account(&aid) {
+                fresh_acc.status = res.status.clone();
+                if res.valid {
+                    fresh_acc.name = res.name;
+                    fresh_acc.username = res.username;
+                    fresh_acc.phone = res.phone;
+                    fresh_acc.about = res.about;
+                }
+                fresh_acc.updated_at = now_str();
+                let _ = mgr.storage.upsert_account(&fresh_acc);
+                mgr.emit_account(&fresh_acc);
+                fresh_acc.phone
+            } else {
+                acc.phone
+            };
 
             let item_state = if res.valid { "成功" } else { "失败" };
             mgr.record_item(&task_id, &key, idx as i64, &label, "登录检测", item_state, &res.note);
-            mgr.append_log(&fresh_acc.phone, "检测登录", item_state, &res.note);
+            mgr.append_log(&log_phone, "检测登录", item_state, &res.note);
             let mut t = lock_or_recover(&task_lock);
             mgr.recount_task_from_items(&mut t);
             t.summary = format!("已检测 {} / {} 个账号", t.processed, t.total);
@@ -221,26 +220,24 @@ pub(super) async fn run_restriction_check(
             let res = check_account_restriction(&acc, &settings, &mgr.history_pool, &cancel).await;
 
             let log_phone = if res.status != "已停止" {
-                let mut fresh_acc = mgr
-                    .storage
-                    .get_account(&aid)
-                    .ok()
-                    .flatten()
-                    .unwrap_or(acc);
-                fresh_acc.restriction_status = res.status.clone();
-                fresh_acc.restriction_checked_at = res.checked_at;
-                fresh_acc.restriction_note = res.note.clone();
-                fresh_acc.restriction_raw = res.raw;
-                fresh_acc.restriction_until = res.until;
-                if res.status == "登录失效" {
-                    fresh_acc.status = "登录失效".into();
-                } else if res.status == "疑似冻结" {
-                    fresh_acc.status = "疑似冻结".into();
+                if let Ok(Some(mut fresh_acc)) = mgr.storage.get_account(&aid) {
+                    fresh_acc.restriction_status = res.status.clone();
+                    fresh_acc.restriction_checked_at = res.checked_at;
+                    fresh_acc.restriction_note = res.note.clone();
+                    fresh_acc.restriction_raw = res.raw;
+                    fresh_acc.restriction_until = res.until;
+                    if res.status == "登录失效" {
+                        fresh_acc.status = "登录失效".into();
+                    } else if res.status == "疑似冻结" {
+                        fresh_acc.status = "疑似冻结".into();
+                    }
+                    fresh_acc.updated_at = now_str();
+                    let _ = mgr.storage.upsert_account(&fresh_acc);
+                    mgr.emit_account(&fresh_acc);
+                    fresh_acc.phone
+                } else {
+                    acc.phone
                 }
-                fresh_acc.updated_at = now_str();
-                let _ = mgr.storage.upsert_account(&fresh_acc);
-                mgr.emit_account(&fresh_acc);
-                fresh_acc.phone
             } else {
                 acc.phone
             };
@@ -490,16 +487,13 @@ pub(super) async fn run_proxy_check(
             }
             if let Some(best) = pick_least_loaded_proxy(&healthy, &load_map) {
                 let next_ep = best.endpoint_key();
+                let Ok(Some(mut fresh_acc)) = mgr.storage.get_account(&acc.id) else {
+                    continue;
+                };
                 if let Some(cnt) = load_map.get_mut(&cur_ep) {
                     *cnt = cnt.saturating_sub(1);
                 }
                 *load_map.entry(next_ep.clone()).or_insert(0) += 1;
-                let mut fresh_acc = mgr
-                    .storage
-                    .get_account(&acc.id)
-                    .ok()
-                    .flatten()
-                    .unwrap_or(acc);
                 fresh_acc.connection = AccountConnection {
                     mode: ConnectionMode::Proxy,
                     proxy_type: best.proxy_type,
@@ -657,6 +651,7 @@ pub(super) async fn run_security_harden(
             let mut ok_parts: Vec<String> = Vec::new();
             let mut err_parts: Vec<String> = Vec::new();
             let mut account_fatal = false;
+            let mut cancelled_mid_account = false;
 
             if cfg_arc.hide_phone
                 || cfg_arc.restrict_group_invite
@@ -694,30 +689,36 @@ pub(super) async fn run_security_harden(
                 }
             }
 
-            if !account_fatal && !cancel.is_cancelled() && cfg_arc.kick_other_devices {
-                match kick_account_devices(acc, &settings, &mgr.history_pool, None).await {
-                    Ok(()) => ok_parts.push("踢出其他设备".to_string()),
-                    Err(e) => {
-                        let msg = e.to_string();
-                        mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
-                        let issue = crate::tasks::classify_runtime_issue_from_note(&msg);
-                        if matches!(
-                            issue,
-                            Some(
-                                crate::tasks::AccountRuntimeIssue::AuthInvalid
-                                    | crate::tasks::AccountRuntimeIssue::Frozen
-                            )
-                        ) {
-                            mgr.invalidate_account_session(&acc.id).await;
-                            account_fatal = true;
+            if !account_fatal && cfg_arc.kick_other_devices {
+                if cancel.is_cancelled() {
+                    cancelled_mid_account = true;
+                } else {
+                    match kick_account_devices(acc, &settings, &mgr.history_pool, None).await {
+                        Ok(()) => ok_parts.push("踢出其他设备".to_string()),
+                        Err(e) => {
+                            let msg = e.to_string();
+                            mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
+                            let issue = crate::tasks::classify_runtime_issue_from_note(&msg);
+                            if matches!(
+                                issue,
+                                Some(
+                                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                        | crate::tasks::AccountRuntimeIssue::Frozen
+                                )
+                            ) {
+                                mgr.invalidate_account_session(&acc.id).await;
+                                account_fatal = true;
+                            }
+                            err_parts.push(format!("踢设备失败: {msg}"));
                         }
-                        err_parts.push(format!("踢设备失败: {msg}"));
                     }
                 }
             }
 
-            if !account_fatal && !cancel.is_cancelled() && cfg_arc.set_twofa {
-                if let Some((ref cur_pw, ref new_pw)) = *creds_arc {
+            if !account_fatal && !cancelled_mid_account && cfg_arc.set_twofa {
+                if cancel.is_cancelled() {
+                    cancelled_mid_account = true;
+                } else if let Some((ref cur_pw, ref new_pw)) = *creds_arc {
                     match update_twofa_password(
                         acc,
                         &settings,
@@ -747,7 +748,16 @@ pub(super) async fn run_security_harden(
                 }
             }
 
-            let (state, note) = if err_parts.is_empty() {
+            let (state, note) = if cancelled_mid_account {
+                (
+                    "未完成",
+                    if ok_parts.is_empty() {
+                        "已手动停止，未执行后续加固步骤".to_string()
+                    } else {
+                        format!("已手动停止（已完成：{}，后续步骤未执行）", ok_parts.join("、"))
+                    },
+                )
+            } else if err_parts.is_empty() {
                 ("成功", format!("已完成：{}", ok_parts.join("、")))
             } else if ok_parts.is_empty() {
                 ("失败", err_parts.join("；"))

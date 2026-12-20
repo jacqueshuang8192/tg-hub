@@ -71,6 +71,17 @@ pub(super) async fn run_profile_edit(
                 return;
             }
         };
+        match tokio::fs::metadata(&safe_path).await {
+            Ok(meta) if meta.len() == 0 || meta.len() > 25 * 1024 * 1024 => {
+                mgr.finish_worker(task, "异常结束", "头像文件为空或超过 25 MB 上限");
+                return;
+            }
+            Err(e) => {
+                mgr.finish_worker(task, "异常结束", &format!("无法读取头像文件信息: {e}"));
+                return;
+            }
+            Ok(_) => {}
+        }
         match tokio::fs::read(&safe_path).await {
             Ok(raw) => {
                 // 将头像居中裁剪与 JPEG 编码卸载至阻塞线程池，避免批量头像池预处理卡顿异步工作线程
@@ -195,17 +206,18 @@ pub(super) async fn run_profile_edit(
         .await;
 
         if let Some(u) = updated {
-            // 回写前重新拉取最新账号记录，避免覆盖执行期间写入的运行时风控状态（登录失效/受限）或并发修改的标签/备注
-            let mut fresh = mgr.storage.get_account(&acc.id).ok().flatten().unwrap_or(acc);
-            fresh.name = u.name;
-            fresh.username = u.username;
-            fresh.about = u.about;
-            if !matches!(fresh.status.as_str(), "登录失效" | "疑似冻结") {
-                fresh.status = u.status;
+            // 回写前重新拉取最新账号记录；若期间账号已被删除则绝不复活写回
+            if let Ok(Some(mut fresh)) = mgr.storage.get_account(&acc.id) {
+                fresh.name = u.name;
+                fresh.username = u.username;
+                fresh.about = u.about;
+                if !matches!(fresh.status.as_str(), "登录失效" | "疑似冻结") {
+                    fresh.status = u.status;
+                }
+                fresh.updated_at = now_str();
+                let _ = mgr.storage.upsert_account(&fresh);
+                mgr.emit_account(&fresh);
             }
-            fresh.updated_at = now_str();
-            let _ = mgr.storage.upsert_account(&fresh);
-            mgr.emit_account(&fresh);
         }
 
         let summary_state = if any_failed { "失败" } else { "成功" };

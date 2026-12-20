@@ -197,7 +197,11 @@ pub(super) async fn run_invite_group(
             )
             .await
             {
-                Ok(Ok(Some(peer))) => peer.to_ref().await.ok().flatten(),
+                Ok(Ok(Some(peer))) => tokio::time::timeout(Duration::from_secs(10), peer.to_ref())
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .flatten(),
                 Ok(Err(e)) => {
                     let err_str = safe_invocation_error(&e);
                     mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
@@ -361,7 +365,11 @@ pub(super) async fn run_invite_group(
         )
         .await
         {
-            Ok(Ok(Some(Peer::User(u)))) => u.to_ref().await.ok().flatten(),
+            Ok(Ok(Some(Peer::User(u)))) => tokio::time::timeout(Duration::from_secs(10), u.to_ref())
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten(),
             Ok(Ok(_)) => None,
             Ok(Err(e)) => {
                 seq += 1;
@@ -635,6 +643,42 @@ fn default_engage_interval() -> u64 {
     5
 }
 
+/// 从 `messages.getDiscussionMessage` 响应中精准解析关联讨论组 `PeerRef` 与线程顶帖 `msg_id`：
+/// 严格按 `dm.messages[0].peer_id` 匹配对应讨论群（避免误选 `dm.chats` 中排在前面的源广播频道），且拒绝缺失 `access_hash` 的频道。
+pub(crate) fn resolve_discussion_target(
+    dm: &tl::types::messages::DiscussionMessage,
+) -> Option<(PeerRef, i32)> {
+    let (reply_id, target_peer) = dm.messages.first().and_then(|m| match m {
+        tl::enums::Message::Message(mm) => Some((mm.id, &mm.peer_id)),
+        _ => None,
+    })?;
+    let peer_ref = match target_peer {
+        tl::enums::Peer::Channel(pc) => dm.chats.iter().find_map(|c| match c {
+            tl::enums::Chat::Channel(ch) if ch.id == pc.channel_id => {
+                let ah = ch.access_hash?;
+                let id = grammers_session::types::PeerId::channel(ch.id)?;
+                Some(PeerRef {
+                    id,
+                    auth: grammers_session::types::PeerAuth::from_hash(ah),
+                })
+            }
+            _ => None,
+        }),
+        tl::enums::Peer::Chat(pc) => dm.chats.iter().find_map(|c| match c {
+            tl::enums::Chat::Chat(ch) if ch.id == pc.chat_id => {
+                let id = grammers_session::types::PeerId::chat(ch.id)?;
+                Some(PeerRef {
+                    id,
+                    auth: grammers_session::types::PeerAuth::default(),
+                })
+            }
+            _ => None,
+        }),
+        _ => None,
+    }?;
+    Some((peer_ref, reply_id))
+}
+
 pub(super) async fn run_post_engage(
     mgr: &Arc<TaskManager>,
     task: &mut TaskRecord,
@@ -685,6 +729,11 @@ pub(super) async fn run_post_engage(
             continue;
         }
         let Some(acc) = acc_map.get(aid) else {
+            seq += 1;
+            task.processed += 1;
+            task.failed += 1;
+            mgr.record_item(&task.id, &item_key, seq, aid, &cfg.post_link, "失败", "账号已移除");
+            mgr.save_task_snapshot(task);
             continue;
         };
         let label = acc.display_label();
@@ -713,7 +762,11 @@ pub(super) async fn run_post_engage(
                 )
                 .await
                 {
-                    Ok(Ok(Some(peer))) => peer.to_ref().await.ok().flatten(),
+                    Ok(Ok(Some(peer))) => tokio::time::timeout(Duration::from_secs(10), peer.to_ref())
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .flatten(),
                     Ok(Err(e)) => {
                         let err_str = safe_invocation_error(&e);
                         mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
@@ -883,28 +936,7 @@ pub(super) async fn run_post_engage(
                 };
                 match tokio::time::timeout(Duration::from_secs(15), client.invoke(&disc_req)).await {
                     Ok(Ok(tl::enums::messages::DiscussionMessage::Message(dm))) => {
-                        let top_disc_msg_id = dm.messages.first().and_then(|m| match m {
-                            tl::enums::Message::Message(mm) => Some(mm.id),
-                            _ => None,
-                        });
-                        let disc_peer_ref = dm.chats.iter().find_map(|c| match c {
-                            tl::enums::Chat::Channel(ch) => {
-                                grammers_session::types::PeerId::channel(ch.id).map(|id| PeerRef {
-                                    id,
-                                    auth: grammers_session::types::PeerAuth::from_hash(
-                                        ch.access_hash.unwrap_or(0),
-                                    ),
-                                })
-                            }
-                            tl::enums::Chat::Chat(ch) => {
-                                grammers_session::types::PeerId::chat(ch.id).map(|id| PeerRef {
-                                    id,
-                                    auth: grammers_session::types::PeerAuth::default(),
-                                })
-                            }
-                            _ => None,
-                        });
-                        if let (Some(dp), Some(reply_id)) = (disc_peer_ref, top_disc_msg_id) {
+                        if let Some((dp, reply_id)) = resolve_discussion_target(&dm) {
                             let input = grammers_client::message::InputMessage::new()
                                 .text(&rendered_comment)
                                 .reply_to(Some(reply_id));
@@ -1066,6 +1098,11 @@ pub(super) async fn run_spam_appeal(
             continue;
         }
         let Some(acc) = acc_map.get(aid).cloned() else {
+            seq += 1;
+            task.processed += 1;
+            task.failed += 1;
+            mgr.record_item(&task.id, &item_key, seq, aid, "@SpamBot", "失败", "账号已移除");
+            mgr.save_task_snapshot(task);
             continue;
         };
         let label = acc.display_label();
@@ -1091,7 +1128,11 @@ pub(super) async fn run_spam_appeal(
         )
         .await
         {
-            Ok(Ok(Some(p))) => p.to_ref().await.ok().flatten(),
+            Ok(Ok(Some(p))) => tokio::time::timeout(Duration::from_secs(10), p.to_ref())
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten(),
             Ok(Err(e)) => {
                 let err_str = safe_invocation_error(&e);
                 mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
@@ -1164,19 +1205,15 @@ pub(super) async fn run_spam_appeal(
         task.processed += 1;
 
         if r_status == "正常" {
-            let mut fresh_acc = mgr
-                .storage
-                .get_account(&acc.id)
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| acc.clone());
-            fresh_acc.restriction_status = r_status;
-            fresh_acc.restriction_note = r_note.clone();
-            fresh_acc.restriction_until = r_until;
-            fresh_acc.restriction_checked_at = now_str();
-            fresh_acc.updated_at = now_str();
-            let _ = mgr.storage.upsert_account(&fresh_acc);
-            mgr.emit(crate::models::SseEvent::AccountUpdated(Box::new(fresh_acc)));
+            if let Ok(Some(mut fresh_acc)) = mgr.storage.get_account(&acc.id) {
+                fresh_acc.restriction_status = r_status;
+                fresh_acc.restriction_note = r_note.clone();
+                fresh_acc.restriction_until = r_until;
+                fresh_acc.restriction_checked_at = now_str();
+                fresh_acc.updated_at = now_str();
+                let _ = mgr.storage.upsert_account(&fresh_acc);
+                mgr.emit(crate::models::SseEvent::AccountUpdated(Box::new(fresh_acc)));
+            }
             task.skipped += 1;
             mgr.record_item(&task.id, &item_key, seq, &label, "@SpamBot", "跳过", "账号当前无任何限制，无需申诉");
         } else if first_reply.trim().is_empty() {
@@ -1318,6 +1355,11 @@ pub(super) async fn run_clean_dialogs(
             continue;
         }
         let Some(acc) = acc_map.get(aid) else {
+            seq += 1;
+            task.processed += 1;
+            task.failed += 1;
+            mgr.record_item(&task.id, &item_key, seq, aid, &cfg.scope, "失败", "账号已移除");
+            mgr.save_task_snapshot(task);
             continue;
         };
         let label = acc.display_label();
@@ -1364,7 +1406,10 @@ pub(super) async fn run_clean_dialogs(
                         _ => u.deleted(),
                     };
                     if matched {
-                        if let Ok(Some(pr)) = dialog.peer().to_ref().await {
+                        if let Ok(Ok(Some(pr))) =
+                            tokio::time::timeout(Duration::from_secs(10), dialog.peer().to_ref())
+                                .await
+                        {
                             to_clean.push(pr);
                         }
                     }
@@ -1431,6 +1476,9 @@ pub(super) async fn run_clean_dialogs(
             let note = format!("已清理 {cleaned} 个后账号异常中止：{fatal_msg}");
             mgr.record_item(&task.id, &item_key, seq, &label, &cfg.scope, "失败", &note);
             mgr.append_log(&acc.phone, "回收号清理会话", "失败", &note);
+        } else if cancel.is_cancelled() {
+            let note = format!("已手动停止（本次已清理 {cleaned} 个对话，可后续断点续跑）");
+            mgr.record_item(&task.id, &item_key, seq, &label, &cfg.scope, "未完成", &note);
         } else {
             task.succeeded += 1;
             let note = format!(

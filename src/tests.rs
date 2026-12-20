@@ -16378,3 +16378,161 @@ fn test_round92_ssrf_ipv4_compat_api_key_touch_throttle_and_ai_variants_fence() 
     assert!(should_touch_api_key_last_used(&kid));
     assert!(!should_touch_api_key_last_used(&kid));
 }
+
+#[test]
+fn test_round93_discussion_target_matching_and_no_zero_access_hash() {
+    use grammers_tl_types as tl;
+
+    use crate::tasks::workers::resolve_discussion_target;
+
+    let make_channel = |id: i64, broadcast: bool, access_hash: Option<i64>| {
+        tl::enums::Chat::Channel(tl::types::Channel {
+            creator: false,
+            left: false,
+            broadcast,
+            verified: false,
+            megagroup: !broadcast,
+            restricted: false,
+            signatures: false,
+            min: false,
+            scam: false,
+            has_link: false,
+            has_geo: false,
+            slowmode_enabled: false,
+            call_active: false,
+            call_not_empty: false,
+            fake: false,
+            gigagroup: false,
+            noforwards: false,
+            join_to_send: false,
+            join_request: false,
+            forum: false,
+            stories_hidden: false,
+            stories_hidden_min: false,
+            stories_unavailable: false,
+            signature_profiles: false,
+            autotranslation: false,
+            broadcast_messages_allowed: false,
+            monoforum: false,
+            forum_tabs: false,
+            in_news: false,
+            forum_sidebar: false,
+            id,
+            access_hash,
+            title: format!("ch_{id}"),
+            username: None,
+            photo: tl::enums::ChatPhoto::Empty,
+            date: 0,
+            restriction_reason: None,
+            admin_rights: None,
+            banned_rights: None,
+            default_banned_rights: None,
+            participants_count: None,
+            usernames: None,
+            stories_max_id: None,
+            color: None,
+            profile_color: None,
+            emoji_status: None,
+            level: None,
+            subscription_until_date: None,
+            bot_verification_icon: None,
+            send_paid_messages_stars: None,
+            linked_monoforum_id: None,
+            linked_community_id: None,
+            pinned_msg_id: None,
+        })
+    };
+
+    let make_msg = |id: i32, peer_id: tl::enums::Peer| {
+        tl::enums::Message::Message(tl::types::Message {
+            out: false,
+            mentioned: false,
+            media_unread: false,
+            silent: false,
+            post: false,
+            from_scheduled: false,
+            legacy: false,
+            edit_hide: false,
+            pinned: false,
+            noforwards: false,
+            invert_media: false,
+            offline: false,
+            video_processing_pending: false,
+            paid_suggested_post_stars: false,
+            paid_suggested_post_ton: false,
+            guestchat_via_from: None,
+            rich_message: None,
+            id,
+            from_id: None,
+            from_boosts_applied: None,
+            peer_id,
+            saved_peer_id: None,
+            fwd_from: None,
+            via_bot_id: None,
+            via_business_bot_id: None,
+            reply_to: None,
+            date: 0,
+            message: String::new(),
+            media: None,
+            reply_markup: None,
+            entities: None,
+            views: None,
+            forwards: None,
+            replies: None,
+            edit_date: None,
+            post_author: None,
+            grouped_id: None,
+            reactions: None,
+            restriction_reason: None,
+            ttl_period: None,
+            quick_reply_shortcut_id: None,
+            effect: None,
+            factcheck: None,
+            report_delivery_until_date: None,
+            paid_message_stars: None,
+            suggested_post: None,
+            schedule_repeat_period: None,
+            summary_from_language: None,
+            from_rank: None,
+        })
+    };
+
+    // 1. 源广播频道（id=100）排在前面，关联讨论群（id=200）排在后面，必须精准匹配到讨论群 200
+    let dm = tl::types::messages::DiscussionMessage {
+        messages: vec![make_msg(
+            999,
+            tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: 200 }),
+        )],
+        max_id: None,
+        read_inbox_max_id: None,
+        read_outbox_max_id: None,
+        unread_count: 0,
+        chats: vec![
+            make_channel(100, true, Some(111)),
+            make_channel(200, false, Some(777)),
+        ],
+        users: vec![],
+    };
+    let (peer_ref, reply_id) = resolve_discussion_target(&dm).expect("must resolve discussion group");
+    assert_eq!(reply_id, 999);
+    assert_eq!(peer_ref.id.bare_id(), Some(200));
+    assert_eq!(peer_ref.auth, grammers_session::types::PeerAuth::from_hash(777));
+
+    // 2. 若匹配到的讨论群缺少 access_hash，返回 None 而不是构造 access_hash=0
+    let dm_no_hash = tl::types::messages::DiscussionMessage {
+        messages: vec![make_msg(
+            999,
+            tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: 200 }),
+        )],
+        max_id: None,
+        read_inbox_max_id: None,
+        read_outbox_max_id: None,
+        unread_count: 0,
+        chats: vec![
+            make_channel(100, true, Some(111)),
+            make_channel(200, false, None),
+        ],
+        users: vec![],
+    };
+    assert!(resolve_discussion_target(&dm_no_hash).is_none());
+}
