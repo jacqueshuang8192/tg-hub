@@ -120,7 +120,7 @@ pub async fn create_user(
     } else {
         format!("限标签 [{}]", user.allowed_tags.join(","))
     };
-    let _ = state.storage.append_log_with_operator(
+    state.tasks.append_audit_log(
         "-",
         "创建子账号",
         "成功",
@@ -150,6 +150,19 @@ pub async fn update_user(
         .storage
         .get_panel_user(&id)?
         .ok_or_else(|| AppError::not_found("子账号不存在"))?;
+
+    let is_self_sub_admin =
+        !principal.is_primary_admin && user.username.eq_ignore_ascii_case(&principal.username);
+    if is_self_sub_admin {
+        if req.enabled == Some(false) {
+            return Err(AppError::bad_request("不能禁用当前正在登录的管理员账号"));
+        }
+        if let Some(ref role_raw) = req.role {
+            if validate_role(role_raw)? != "admin" {
+                return Err(AppError::bad_request("不能降级当前正在登录的管理员角色"));
+            }
+        }
+    }
 
     let mut need_revoke = false;
     if let Some(ref role_raw) = req.role {
@@ -198,7 +211,7 @@ pub async fn update_user(
     }
     user.updated_at = now_str();
     state.storage.upsert_panel_user(&user)?;
-    let _ = state.storage.append_log_with_operator(
+    state.tasks.append_audit_log(
         "-",
         "更新子账号",
         "成功",
@@ -213,17 +226,22 @@ pub async fn update_user(
     Ok(Json(user))
 }
 
-/// 删除子账号。
+/// 删除子账号（防误删当前登录的副管理员自身）。
 pub async fn delete_user(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
     let existing = state.storage.get_panel_user(&id)?;
+    if let Some(ref u) = existing {
+        if !principal.is_primary_admin && u.username.eq_ignore_ascii_case(&principal.username) {
+            return Err(AppError::bad_request("不能删除当前正在登录的管理员账号"));
+        }
+    }
     let ok = state.storage.delete_panel_user(&id)?;
     if ok {
         if let Some(u) = existing {
-            let _ = state.storage.append_log_with_operator(
+            state.tasks.append_audit_log(
                 "-",
                 "删除子账号",
                 "成功",

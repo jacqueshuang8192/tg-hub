@@ -121,7 +121,7 @@ pub async fn save_settings(
         if let Ok(accounts) = state.storage.list_accounts() {
             for acc in accounts {
                 if acc.connection.mode == ConnectionMode::Global {
-                    state.history_pool.evict(&acc.id).await;
+                    state.history_pool.force_evict(&acc.id).await;
                 }
             }
         }
@@ -295,15 +295,24 @@ pub async fn list_event_webhook_logs() -> AppResult<Json<Vec<crate::notify::Webh
     Ok(Json(crate::notify::list_webhook_deliveries()))
 }
 
-/// 一键重放指定的历史出站 JSON 业务事件至当前配置的 Webhook URL。
+/// 一键重放指定的历史出站 JSON 业务事件至当前配置的 Webhook URL，并写入操作人审计日志。
 pub async fn replay_event_webhook_log(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
     let rec = crate::notify::get_webhook_delivery(&id)
         .ok_or_else(|| AppError::not_found("该 Webhook 投递记录不存在或已过期滚动清除"))?;
+    let event_name = rec.event.clone();
     let settings = state.storage.get_settings()?;
     let msg = crate::notify::send_business_event_webhook(&settings, &rec.event, rec.data).await?;
+    state.tasks.append_audit_log(
+        "-",
+        "重放业务事件 Webhook",
+        "成功",
+        &format!("事件 {event_name} ({id}) -> {msg}"),
+        &principal.username,
+    );
     Ok(Json(json!({ "ok": true, "message": msg })))
 }
 

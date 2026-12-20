@@ -9752,3 +9752,175 @@ fn test_round46_auto_delete_retry_backoff_and_flexible_silent_timestamps() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round47_admin_self_lockout_guard_and_realtime_user_audit() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::system::users::{
+        CreateUserReq, UpdateUserReq, create_user, delete_user, update_user,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::SseEvent;
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r47_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, mut sse_rx) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let primary_admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 1. 主管理员创建副管理员，验证实时推送 LogAdded SSE 事件
+    let sub = create_user(
+        State(state.clone()),
+        Extension(primary_admin.clone()),
+        Json(CreateUserReq {
+            username: "sub_admin".into(),
+            password: "strong_password_47".into(),
+            role: "admin".into(),
+            remark: "值班副管".into(),
+            allowed_tags: vec![],
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    let ev = sse_rx.try_recv().unwrap();
+    match ev {
+        SseEvent::LogAdded(entry) => {
+            assert_eq!(entry.op, "创建子账号");
+            assert_eq!(entry.operator, "admin");
+        }
+        other => panic!("expected LogAdded SSE event, got {other:?}"),
+    }
+
+    // 2. 副管理员不能禁用、降级或删除自身登录账号
+    let sub_principal = AuthPrincipal {
+        username: "sub_admin".into(),
+        role: "admin".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let err_disable = update_user(
+        State(state.clone()),
+        Extension(sub_principal.clone()),
+        Path(sub.id.clone()),
+        Json(UpdateUserReq {
+            role: None,
+            enabled: Some(false),
+            remark: None,
+            password: None,
+            allowed_tags: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_disable.into_response().status(), StatusCode::BAD_REQUEST);
+
+    let err_demote = update_user(
+        State(state.clone()),
+        Extension(sub_principal.clone()),
+        Path(sub.id.clone()),
+        Json(UpdateUserReq {
+            role: Some("operator".into()),
+            enabled: None,
+            remark: None,
+            password: None,
+            allowed_tags: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_demote.into_response().status(), StatusCode::BAD_REQUEST);
+
+    let err_delete_self = delete_user(
+        State(state.clone()),
+        Extension(sub_principal),
+        Path(sub.id.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err_delete_self.into_response().status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 3. 主管理员可以正常删除副管理员并推送 SSE 审计事件
+    let del_ok = delete_user(
+        State(state.clone()),
+        Extension(primary_admin),
+        Path(sub.id),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(del_ok["ok"], true);
+    let ev2 = sse_rx.try_recv().unwrap();
+    match ev2 {
+        SseEvent::LogAdded(entry) => {
+            assert_eq!(entry.op, "删除子账号");
+            assert_eq!(entry.note, "sub_admin");
+        }
+        other => panic!("expected LogAdded SSE event for delete_user, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

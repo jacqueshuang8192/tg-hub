@@ -79,15 +79,43 @@ const items = computed<PaletteEntry[]>(() => {
     })
   }
 
-  // 定时计划快搜
-  for (const j of store.schedules.slice(0, 6)) {
+  const canOpenTasks = props.navItems.some((n) => n.key === 'tasks')
+
+  // 定时计划快搜（仅限有权访问定时计划页的角色）
+  if (canOpenTasks) {
+    for (const j of store.schedules.slice(0, 6)) {
+      list.push({
+        id: `sched:${j.id}`,
+        group: '定时计划',
+        title: j.name,
+        desc: `${j.enabled ? '已启用' : '已暂停'} · ${j.schedule_kind === 'daily' ? `每日 ${j.daily_time}` : j.run_at}`,
+        run: () => emit('select-tab', 'tasks'),
+      })
+    }
+  }
+
+  // 自动回复规则快搜（admin / operator / support 均可检索直达）
+  for (const r of store.autoReplyRules.slice(0, 8)) {
     list.push({
-      id: `sched:${j.id}`,
-      group: '定时计划',
-      title: j.name,
-      desc: `${j.enabled ? '已启用' : '已暂停'} · ${j.schedule_kind === 'daily' ? `每日 ${j.daily_time}` : j.run_at}`,
-      run: () => emit('select-tab', 'tasks'),
+      id: `ar:${r.id}`,
+      group: '自动回复规则',
+      title: `P${r.priority} · ${r.name}`,
+      desc: `${r.enabled ? '已启用' : '已停用'} · ${r.ai_enabled ? 'AI 智能' : r.match_mode === 'regex' ? '正则' : r.match_mode === 'any' ? '兜底欢迎语' : '关键词'} · 命中 ${r.hit_count || 0} 次`,
+      run: () => emit('select-tab', 'auto_reply'),
     })
+  }
+
+  // 群发目标组预设快搜
+  if (store.role !== 'support') {
+    for (const p of store.presets.slice(0, 6)) {
+      list.push({
+        id: `preset:${p.id}`,
+        group: '群发目标预设',
+        title: p.name,
+        desc: `包含 ${p.targets.length} 个预设群组/频道目标，点击前往批量群发`,
+        run: () => emit('select-tab', 'broadcast'),
+      })
+    }
   }
 
   // 高频子模块直达
@@ -245,7 +273,7 @@ function onKeydown(e: KeyboardEvent) {
             ref="inputRef"
             v-model="query"
             class="w-full bg-transparent text-[14px] text-[var(--ink)] outline-none placeholder:text-[var(--muted)]"
-            placeholder="搜索功能页面、账号手机号、#分组标签或快捷指令…"
+            placeholder="搜索功能页面、自动回复规则、预设、账号或 #分组标签…"
             @input="activeIdx = 0"
             @keydown="onKeydown"
           />
