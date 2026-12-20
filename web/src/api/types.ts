@@ -345,6 +345,7 @@ export interface SystemMetricsSnapshot {
   pending_auto_deletes?: number
   auto_reply_hits_total?: number
   auto_reply_ai_hits_total?: number
+  auto_reply_group_hits_total?: number
   warmup_warmed_accounts?: number
   warmup_runs_total?: number
   webhook_recent_ok: number

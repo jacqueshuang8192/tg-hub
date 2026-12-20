@@ -680,25 +680,44 @@ const isSupportRole = computed(() => store.role === 'support')
       <div class="card flex flex-col p-5 lg:col-span-5">
         <div class="mb-4 flex items-center justify-between">
           <h3 class="text-[15px] font-bold tracking-[-0.02em] text-[var(--ink)]">最近任务动态</h3>
-          <button type="button" class="btn btn-xs" @click="emit('navigate', 'tasks')">全部任务</button>
+          <button
+            type="button"
+            class="btn btn-xs"
+            @click="emit('navigate', isSupportRole ? 'auto_reply' : 'tasks')"
+          >
+            {{ isSupportRole ? '自动回复' : '全部任务' }}
+          </button>
         </div>
 
         <div
           v-if="recentTasks.length === 0"
           class="flex flex-1 flex-col items-start justify-between rounded-[11px] border border-dashed border-[var(--line)] bg-[var(--surface-alt)] p-5"
         >
-          <div>
-            <div class="text-[14px] font-semibold text-[var(--ink)]">尚无任务记录</div>
-            <p class="mt-1.5 text-[12.5px] leading-relaxed text-[var(--muted)]">
-              前往「账号管理」使用原生二维码扫码登录，或批量导入
-              <code class="mono rounded bg-[var(--surface)] px-1.5 py-0.5 text-[11.5px] text-[var(--ink)]">.session + .json</code>
-              / <code class="mono rounded bg-[var(--surface)] px-1.5 py-0.5 text-[11.5px] text-[var(--ink)]">tdata.zip</code>
-              ，即可开启自动化调度。
-            </p>
-          </div>
-          <button type="button" class="btn btn-primary btn-sm mt-5" @click="emit('navigate', 'accounts')">
-            立即接入账号
-          </button>
+          <template v-if="isSupportRole">
+            <div>
+              <div class="text-[14px] font-semibold text-[var(--ink)]">暂无自动回复值守记录</div>
+              <p class="mt-1.5 text-[12.5px] leading-relaxed text-[var(--muted)]">
+                前往「聚合收件箱」统一接待各账号私域消息，或在「自动回复」启用 AI 拟人客服自动应答。
+              </p>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm mt-5" @click="emit('navigate', 'history')">
+              进入聚合收件箱
+            </button>
+          </template>
+          <template v-else>
+            <div>
+              <div class="text-[14px] font-semibold text-[var(--ink)]">尚无任务记录</div>
+              <p class="mt-1.5 text-[12.5px] leading-relaxed text-[var(--muted)]">
+                前往「账号管理」使用原生二维码扫码登录，或批量导入
+                <code class="mono rounded bg-[var(--surface)] px-1.5 py-0.5 text-[11.5px] text-[var(--ink)]">.session + .json</code>
+                / <code class="mono rounded bg-[var(--surface)] px-1.5 py-0.5 text-[11.5px] text-[var(--ink)]">tdata.zip</code>
+                ，即可开启自动化调度。
+              </p>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm mt-5" @click="emit('navigate', 'accounts')">
+              立即接入账号
+            </button>
+          </template>
         </div>
 
         <div v-else class="space-y-2">

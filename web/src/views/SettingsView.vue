@@ -1071,7 +1071,10 @@ async function submitPasswordChange() {
             <div class="mt-1 tabular-nums text-sm font-semibold text-[var(--ink)]">
               健康 {{ systemMetrics.proxies_ok }} / {{ systemMetrics.proxies_total }}
             </div>
-            <div class="mt-0.5 tabular-nums text-[11px]" :class="systemMetrics.proxies_failed > 0 ? 'text-rose-600' : 'text-[var(--muted)]'">
+            <div
+              class="mt-0.5 tabular-nums text-[11px]"
+              :class="systemMetrics.proxies_failed > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-[var(--muted)]'"
+            >
               已失效 {{ systemMetrics.proxies_failed }} 条
             </div>
           </div>
@@ -1087,7 +1090,7 @@ async function submitPasswordChange() {
           <div class="rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2.5">
             <div class="text-[11px] text-[var(--muted)]">自动回复与 AI 命中</div>
             <div class="mt-1 tabular-nums text-sm font-semibold text-[var(--ink)]">
-              总命中 {{ systemMetrics.auto_reply_hits_total ?? 0 }} · AI {{ systemMetrics.auto_reply_ai_hits_total ?? 0 }}
+              总命中 {{ systemMetrics.auto_reply_hits_total ?? 0 }} · AI {{ systemMetrics.auto_reply_ai_hits_total ?? 0 }} · 群 {{ systemMetrics.auto_reply_group_hits_total ?? 0 }}
             </div>
             <div class="mt-0.5 tabular-nums text-[11px] text-[var(--muted)]">
               待回访 {{ systemMetrics.due_follow_ups ?? 0 }} · 待自毁 {{ systemMetrics.pending_auto_deletes ?? 0 }}

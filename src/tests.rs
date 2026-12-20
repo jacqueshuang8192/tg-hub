@@ -5542,6 +5542,7 @@ fn test_round23_scoped_rbac_next_run_and_metrics() {
         group_annotations_total: 14,
         auto_reply_hits_total: 42,
         auto_reply_ai_hits_total: 19,
+        auto_reply_group_hits_total: 7,
         warmup_warmed_accounts: 8,
         warmup_runs_total: 27,
     };
@@ -12133,6 +12134,216 @@ async fn test_round61_direct_alt_text_bounds_tag_hash_normalization_and_readable
     .await
     .unwrap_err();
     assert_eq!(missing_err.into_response().status(), StatusCode::NOT_FOUND);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round62_atomic_backup_log_export_audit_and_metrics_group_hits() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::extract::{Extension, Query, State};
+    use axum::response::IntoResponse;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::system::logs_backup::{
+        LogsQuery, MetricsQuery, create_and_prune_local_backup, export_logs, export_logs_csv,
+        system_metrics,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AutoReplyRule, SseEvent};
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::record_auto_reply_rule_hit;
+    use crate::{HistoryClientPool, PhoneLoginManager};
+
+    let tmp = std::env::temp_dir().join(format!("tg-hub-r62-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(tmp.join("uploads")).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "r62-jwt-secret".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.db"),
+            tmp.join("dedup.db"),
+            tmp.join("logs.jsonl"),
+        )
+        .unwrap(),
+    );
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg.clone(),
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "audit-admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: Vec::new(),
+    };
+
+    // 1. 同一秒内连续创建两份本地备份：不互相覆盖、原子落盘且无残留 .tmp 文件
+    let b1 = create_and_prune_local_backup(&storage, &cfg, "r62-snap", 5).unwrap();
+    let b2 = create_and_prune_local_backup(&storage, &cfg, "r62-snap", 5).unwrap();
+    assert_ne!(b1.filename, b2.filename);
+    assert!(b1.size_bytes > 0 && b2.size_bytes > 0);
+    let entries: Vec<String> = std::fs::read_dir(cfg.backups_dir())
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    assert!(entries.iter().any(|n| n == &b1.filename));
+    assert!(entries.iter().any(|n| n == &b2.filename));
+    assert!(
+        entries.iter().all(|n| !n.ends_with(".tmp")),
+        "atomic backup must not leave .tmp files: {entries:?}"
+    );
+
+    // 2. JSON / CSV 日志导出均写入审计日志且附带操作人与格式明细
+    storage
+        .append_log_with_operator("+8613800001111", "测试操作", "成功", "初始样例日志", "alice")
+        .unwrap();
+    let empty_q = LogsQuery {
+        limit: None,
+        phone: None,
+        state: None,
+        operator: None,
+        date_from: None,
+        date_to: None,
+        q: None,
+    };
+    let json_resp = export_logs(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Query(LogsQuery {
+            limit: None,
+            phone: None,
+            state: None,
+            operator: None,
+            date_from: None,
+            date_to: None,
+            q: None,
+        }),
+    )
+    .await
+    .unwrap()
+    .into_response();
+    let json_body = String::from_utf8(
+        axum::body::to_bytes(json_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(json_body.contains("初始样例日志"));
+
+    let csv_resp = export_logs_csv(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Query(empty_q),
+    )
+    .await
+    .unwrap()
+    .into_response();
+    let csv_body = String::from_utf8(
+        axum::body::to_bytes(csv_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(csv_body.contains("初始样例日志"));
+
+    let logs = storage.read_logs(20).unwrap();
+    assert!(logs.iter().any(|l| {
+        l.op == "导出操作日志" && l.operator == "audit-admin" && l.note.contains("格式：JSON")
+    }));
+    assert!(logs.iter().any(|l| {
+        l.op == "导出操作日志" && l.operator == "audit-admin" && l.note.contains("格式：CSV")
+    }));
+
+    // 3. system_metrics 暴露 kind="group" 并自动过滤历史孤儿规则统计
+    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let live_rule = AutoReplyRule {
+        id: "r62-live-rule".into(),
+        name: "在线群答疑规则".into(),
+        enabled: true,
+        priority: 10,
+        match_mode: "contains".into(),
+        keywords: vec!["报价".into()],
+        exclude_keywords: vec![],
+        reply_text: "请私信".into(),
+        parse_mode: "plain".into(),
+        image_path: None,
+        file_path: None,
+        no_webpage: false,
+        notify_on_hit: false,
+        cooldown_minutes: 1,
+        ai_enabled: true,
+        ai_prompt: String::new(),
+        auto_lead_tag: String::new(),
+        auto_lead_status: String::new(),
+        auto_assign_to: String::new(),
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    storage.upsert_auto_reply_rule(&live_rule).unwrap();
+    record_auto_reply_rule_hit(&storage, &live_rule.id, true, true);
+    record_auto_reply_rule_hit(&storage, &live_rule.id, false, true);
+    // 写入一条不存在规则的孤儿统计（模拟旧版本遗留数据）
+    record_auto_reply_rule_hit(&storage, "r62-orphan-deleted-rule", true, true);
+
+    let prom_resp = system_metrics(
+        State(state),
+        Query(MetricsQuery {
+            format: Some("prometheus".into()),
+        }),
+    )
+    .await
+    .unwrap();
+    let prom_text = String::from_utf8(
+        axum::body::to_bytes(prom_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(prom_text.contains("tghub_auto_reply_hits_total{kind=\"all\"} 2"));
+    assert!(prom_text.contains("tghub_auto_reply_hits_total{kind=\"ai\"} 1"));
+    assert!(prom_text.contains("tghub_auto_reply_hits_total{kind=\"group\"} 2"));
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

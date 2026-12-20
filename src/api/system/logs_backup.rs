@@ -118,13 +118,25 @@ pub async fn export_logs(
 ) -> AppResult<impl IntoResponse> {
     let filter = to_log_filter(&q);
     let storage = state.storage.clone();
-    let body = tokio::task::spawn_blocking(move || -> AppResult<String> {
+    let principal_for_query = principal.clone();
+    let (body, exported_count) = tokio::task::spawn_blocking(move || -> AppResult<(String, usize)> {
         let raw = storage.query_logs(&filter, 50_000)?;
-        let logs = filter_logs_for_principal(&storage, &principal, raw);
-        Ok(serde_json::to_string_pretty(&logs).unwrap_or_else(|_| "[]".into()))
+        let logs = filter_logs_for_principal(&storage, &principal_for_query, raw);
+        let count = logs.len();
+        Ok((
+            serde_json::to_string_pretty(&logs).unwrap_or_else(|_| "[]".into()),
+            count,
+        ))
     })
     .await
     .map_err(|e| AppError::internal(format!("导出 JSON 日志线程异常: {e}")))??;
+    state.tasks.append_audit_log(
+        "-",
+        "导出操作日志",
+        "成功",
+        &format!("格式：JSON，导出 {} 条", exported_count),
+        &principal.username,
+    );
     Ok((
         [
             (header::CONTENT_TYPE, "application/json; charset=utf-8"),
@@ -145,13 +157,22 @@ pub async fn export_logs_csv(
 ) -> AppResult<impl IntoResponse> {
     let filter = to_log_filter(&q);
     let storage = state.storage.clone();
-    let csv = tokio::task::spawn_blocking(move || -> AppResult<String> {
+    let principal_for_query = principal.clone();
+    let (csv, exported_count) = tokio::task::spawn_blocking(move || -> AppResult<(String, usize)> {
         let raw = storage.query_logs(&filter, 50_000)?;
-        let logs = filter_logs_for_principal(&storage, &principal, raw);
-        Ok(format_logs_as_csv(&logs))
+        let logs = filter_logs_for_principal(&storage, &principal_for_query, raw);
+        let count = logs.len();
+        Ok((format_logs_as_csv(&logs), count))
     })
     .await
     .map_err(|e| AppError::internal(format!("导出 CSV 日志线程异常: {e}")))??;
+    state.tasks.append_audit_log(
+        "-",
+        "导出操作日志",
+        "成功",
+        &format!("格式：CSV，导出 {} 条", exported_count),
+        &principal.username,
+    );
     Ok((
         [
             (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
@@ -440,9 +461,29 @@ pub fn create_and_prune_local_backup(
     let bytes = storage.build_backup_zip_for_config(cfg)?;
     let engine_tag = if storage.is_mysql() { "mysql" } else { "sqlite" };
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let filename = format!("{prefix}-{engine_tag}-{stamp}.zip");
-    let dest = dir.join(&filename);
-    std::fs::write(&dest, &bytes)?;
+    let mut filename = format!("{prefix}-{engine_tag}-{stamp}.zip");
+    let mut dest = dir.join(&filename);
+    if dest.exists() {
+        for seq in 1..=99u32 {
+            let candidate = format!("{prefix}-{engine_tag}-{stamp}-{seq:02}.zip");
+            let cand_path = dir.join(&candidate);
+            if !cand_path.exists() {
+                filename = candidate;
+                dest = cand_path;
+                break;
+            }
+        }
+    }
+    // 原子落盘：先写同目录隐藏临时文件再 rename，避免并发下载或中途宕机暴露半截损坏 ZIP
+    let tmp_path = dir.join(format!(".{filename}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    if let Err(e) = std::fs::write(&tmp_path, &bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, &dest) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
     let size_bytes = bytes.len() as u64;
 
     // 滚动裁剪：仅保留最新的 keep_latest 份 .zip 快照
@@ -715,6 +756,7 @@ pub struct SystemMetricsSnapshot {
     pub group_annotations_total: usize,
     pub auto_reply_hits_total: u64,
     pub auto_reply_ai_hits_total: u64,
+    pub auto_reply_group_hits_total: u64,
     pub warmup_warmed_accounts: usize,
     pub warmup_runs_total: u64,
 }
@@ -774,6 +816,7 @@ pub(crate) fn format_prometheus_metrics(m: &SystemMetricsSnapshot) -> String {
          # TYPE tghub_auto_reply_hits_total counter\n\
          tghub_auto_reply_hits_total{{kind=\"all\"}} {}\n\
          tghub_auto_reply_hits_total{{kind=\"ai\"}} {}\n\
+         tghub_auto_reply_hits_total{{kind=\"group\"}} {}\n\
          # HELP tghub_warmup_accounts_warmed Accounts with at least one successful warmup run.\n\
          # TYPE tghub_warmup_accounts_warmed gauge\n\
          tghub_warmup_accounts_warmed {}\n\
@@ -808,6 +851,7 @@ pub(crate) fn format_prometheus_metrics(m: &SystemMetricsSnapshot) -> String {
         m.group_annotations_total,
         m.auto_reply_hits_total,
         m.auto_reply_ai_hits_total,
+        m.auto_reply_group_hits_total,
         m.warmup_warmed_accounts,
         m.warmup_runs_total,
     )
@@ -862,10 +906,10 @@ pub async fn system_metrics(
         )
         .len();
         let pending_auto_deletes = crate::scheduler::pending_auto_delete_count(&storage);
-        let auto_reply_rules_enabled = storage
-            .list_auto_reply_rules()
-            .map(|v| v.into_iter().filter(|r| r.enabled).count())
-            .unwrap_or(0);
+        let auto_reply_rules = storage.list_auto_reply_rules().unwrap_or_default();
+        let auto_reply_rules_enabled = auto_reply_rules.iter().filter(|r| r.enabled).count();
+        let valid_rule_ids: std::collections::HashSet<&str> =
+            auto_reply_rules.iter().map(|r| r.id.as_str()).collect();
         let kb_entries_enabled = storage
             .list_kb_entries()
             .map(|v| v.into_iter().filter(|k| k.enabled).count())
@@ -876,8 +920,17 @@ pub async fn system_metrics(
             .map(|v| v.len())
             .unwrap_or(0);
         let ar_stats = crate::tasks::workers::load_auto_reply_rule_stats(&storage);
-        let auto_reply_hits_total: u64 = ar_stats.values().map(|s| s.hit_count).sum();
-        let auto_reply_ai_hits_total: u64 = ar_stats.values().map(|s| s.ai_hit_count).sum();
+        let (auto_reply_hits_total, auto_reply_ai_hits_total, auto_reply_group_hits_total) =
+            ar_stats
+                .iter()
+                .filter(|(rid, _)| valid_rule_ids.contains(rid.as_str()))
+                .fold((0u64, 0u64, 0u64), |acc, (_, s)| {
+                    (
+                        acc.0.saturating_add(s.hit_count),
+                        acc.1.saturating_add(s.ai_hit_count),
+                        acc.2.saturating_add(s.group_hit_count),
+                    )
+                });
         let wu_map = storage.list_warmup_runs();
         let warmup_warmed_accounts = accounts
             .iter()
@@ -923,6 +976,7 @@ pub async fn system_metrics(
             group_annotations_total,
             auto_reply_hits_total,
             auto_reply_ai_hits_total,
+            auto_reply_group_hits_total,
             warmup_warmed_accounts,
             warmup_runs_total,
         })
