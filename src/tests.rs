@@ -10900,3 +10900,93 @@ fn test_round55_warmup_success_and_graduation_guard() {
     // 5. 未开启 P2P 且 0 动作完成，必须记失败
     assert!(!should_count_warmup_account_success(0, false, false, false));
 }
+
+#[test]
+fn test_round56_fatal_autoreply_classifier_and_settings_restore_bounds() {
+    use std::io::{Cursor, Write};
+
+    use grammers_mtsender::{InvocationError, RpcError};
+    use zip::write::SimpleFileOptions;
+
+    use crate::models::AppSettings;
+    use crate::storage::Storage;
+    use crate::tasks::workers::is_fatal_auto_reply_error;
+
+    let mk_rpc = |code: i32, name: &str| {
+        InvocationError::Rpc(RpcError {
+            code,
+            name: name.to_string(),
+            value: None,
+            caused_by: None,
+        })
+    };
+
+    // 1. 7×24 自动回复致命错误分类器必须完整覆盖冻结、会话过期、密钥失效与 PEER_FLOOD
+    for (code, name) in [
+        (420, "FROZEN_METHOD_INVALID"),
+        (401, "SESSION_EXPIRED"),
+        (401, "SESSION_REVOKED"),
+        (401, "AUTH_KEY_INVALID"),
+        (401, "AUTH_KEY_PERM_EMPTY"),
+        (401, "AUTH_KEY_UNREGISTERED"),
+        (401, "USER_DEACTIVATED_BAN"),
+        (400, "PEER_FLOOD"),
+    ] {
+        assert!(
+            is_fatal_auto_reply_error(&mk_rpc(code, name)),
+            "expected fatal classification for {name}"
+        );
+    }
+    // 普通瞬态限流或单用户隐私拒收不应误触发全号熔断隔离
+    for (code, name) in [(420, "FLOOD_WAIT"), (403, "USER_PRIVACY_RESTRICTED")] {
+        assert!(
+            !is_fatal_auto_reply_error(&mk_rpc(code, name)),
+            "must NOT fatally isolate account on {name}"
+        );
+    }
+
+    // 2. 备份恢复设置清理必须修正越界护栏参数与非法 HH:MM 调度时间
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r56_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("tg_panel.sqlite3"),
+        tmp.join("detection_sent.sqlite3"),
+        tmp.join("tasks.jsonl"),
+    )
+    .unwrap();
+
+    let mut bad = AppSettings::default();
+    bad.auto_backup_time = "not-a-time".into();
+    bad.daily_digest_time = "99:99".into();
+    bad.global_daily_direct_limit = 999_999;
+    bad.global_daily_broadcast_limit = 500_000;
+    bad.global_daily_join_limit = 200_000;
+    bad.global_daily_invite_limit = 300_000;
+    bad.new_account_protect_days = 9999;
+    bad.new_account_quota_percent = 3;
+
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut cursor);
+        let opts = SimpleFileOptions::default();
+        zw.start_file("settings.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&bad).unwrap()).unwrap();
+        zw.finish().unwrap();
+    }
+    let rep = st
+        .restore_from_backup_zip_safe(&cursor.into_inner(), Some(&tmp), "admin")
+        .unwrap();
+    assert_eq!(rep.settings, 1);
+
+    let restored = st.get_settings().unwrap();
+    assert_eq!(restored.auto_backup_time, "03:30");
+    assert_eq!(restored.daily_digest_time, "21:00");
+    assert_eq!(restored.global_daily_direct_limit, 100_000);
+    assert_eq!(restored.global_daily_broadcast_limit, 100_000);
+    assert_eq!(restored.global_daily_join_limit, 100_000);
+    assert_eq!(restored.global_daily_invite_limit, 100_000);
+    assert_eq!(restored.new_account_protect_days, 365);
+    assert_eq!(restored.new_account_quota_percent, 10);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -472,7 +472,7 @@ pub(super) async fn run_channel_relay(
     mgr.save_task_snapshot(task);
 
     let poll_secs = cfg.poll_interval_secs.max(5);
-    let mut seq = task.processed as i64;
+    let mut seq = super::next_task_item_seq_base(mgr, &task.id, task.processed);
     let mut reader_fail_streak: u32 = 0;
 
     loop {
@@ -985,22 +985,35 @@ pub(super) async fn run_channel_relay(
                                 "失败",
                                 &format!("{tgt_label} · {err_note}"),
                             );
-                            // 7×24 热备发布号接管：发布账号触发掉线/封号/受限时自动拉起热备标签池中的健康号顶替
-                            if crate::tasks::classify_runtime_issue_from_note(&err_note).is_some() {
+                            // 发布账号触发掉线/封号/受限时立即驱逐失效租约；若配置了热备标签池则级联顺延挑选健康号顶替
+                            if let Some(issue) = crate::tasks::classify_runtime_issue_from_note(&err_note) {
                                 mgr.record_account_runtime_issue_from_note(&tgt.account_id, &err_note);
-                                if !same_account && !cfg.standby_tag.trim().is_empty() {
-                                    if let Some(old_lease) = target_leases.remove(&tgt.account_id) {
-                                        old_lease.invalidate().await;
+                                if !same_account {
+                                    if matches!(
+                                        issue,
+                                        crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                            | crate::tasks::AccountRuntimeIssue::Frozen
+                                    ) || !cfg.standby_tag.trim().is_empty()
+                                    {
+                                        if let Some(old_lease) = target_leases.remove(&tgt.account_id) {
+                                            old_lease.invalidate().await;
+                                        }
                                     }
-                                    if let Some(standby_acc) = super::pick_standby_account(
-                                        &mgr.storage,
-                                        &cfg.standby_tag,
-                                        &used_relay_ids,
-                                    ) {
-                                        used_relay_ids.insert(standby_acc.id.clone());
-                                        if let Ok(new_lease) =
-                                            mgr.acquire_account_session(&standby_acc, &cur_settings).await
-                                        {
+                                    if !cfg.standby_tag.trim().is_empty() {
+                                        while let Some(standby_acc) = super::pick_standby_account(
+                                            &mgr.storage,
+                                            &cfg.standby_tag,
+                                            &used_relay_ids,
+                                        ) {
+                                            if cancel.is_cancelled() {
+                                                break;
+                                            }
+                                            used_relay_ids.insert(standby_acc.id.clone());
+                                            let Ok(new_lease) =
+                                                mgr.acquire_account_session(&standby_acc, &cur_settings).await
+                                            else {
+                                                continue;
+                                            };
                                             let dm = load_dialog_map(new_lease.client(), cancel)
                                                 .await
                                                 .unwrap_or_default();
@@ -1010,32 +1023,34 @@ pub(super) async fn run_channel_relay(
                                                 .or_else(|| {
                                                     peer_ref_from_parts(tgt.group_id, tgt.access_hash)
                                                 });
-                                            if let Some(np) = new_peer {
-                                                let old_lbl = tgt.account_label.clone();
-                                                let new_lbl = standby_acc.display_label();
-                                                let new_phone = standby_acc.phone.clone();
-                                                tgt.account_id = standby_acc.id.clone();
-                                                tgt.account_label = new_lbl.clone();
-                                                *tgt_peer = np;
-                                                target_leases.insert(standby_acc.id.clone(), new_lease);
-                                                accounts.insert(standby_acc.id.clone(), standby_acc);
-                                                let fo_note = format!(
-                                                    "发布号 {old_lbl} 异常，热备池「#{}」已自动切换 {new_lbl} 接管目标「{}」",
-                                                    cfg.standby_tag.trim(),
-                                                    tgt.group_title
-                                                );
-                                                mgr.append_log(
-                                                    &new_phone,
-                                                    "频道搬运热备切换",
-                                                    "成功",
-                                                    &fo_note,
-                                                );
-                                                mgr.notify_alert(
-                                                    "account_error",
-                                                    format!("频道搬运热备已接管 ({new_lbl})"),
-                                                    fo_note,
-                                                );
-                                            }
+                                            let Some(np) = new_peer else {
+                                                continue;
+                                            };
+                                            let old_lbl = tgt.account_label.clone();
+                                            let new_lbl = standby_acc.display_label();
+                                            let new_phone = standby_acc.phone.clone();
+                                            tgt.account_id = standby_acc.id.clone();
+                                            tgt.account_label = new_lbl.clone();
+                                            *tgt_peer = np;
+                                            target_leases.insert(standby_acc.id.clone(), new_lease);
+                                            accounts.insert(standby_acc.id.clone(), standby_acc);
+                                            let fo_note = format!(
+                                                "发布号 {old_lbl} 异常，热备池「#{}」已自动切换 {new_lbl} 接管目标「{}」",
+                                                cfg.standby_tag.trim(),
+                                                tgt.group_title
+                                            );
+                                            mgr.append_log(
+                                                &new_phone,
+                                                "频道搬运热备切换",
+                                                "成功",
+                                                &fo_note,
+                                            );
+                                            mgr.notify_alert(
+                                                "account_error",
+                                                format!("频道搬运热备已接管 ({new_lbl})"),
+                                                fo_note,
+                                            );
+                                            break;
                                         }
                                     }
                                 }
@@ -1189,6 +1204,7 @@ pub(super) async fn run_channel_relay(
         task.countdown.clear();
     }
 
+    mgr.recount_task_from_items(task);
     mgr.finish_worker(
         task,
         "已停止",

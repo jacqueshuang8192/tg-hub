@@ -971,6 +971,18 @@ impl Storage {
             }
         }
         settings.auto_backup_keep = settings.auto_backup_keep.clamp(1, 30);
+        if chrono::NaiveTime::parse_from_str(settings.auto_backup_time.trim(), "%H:%M").is_err() {
+            settings.auto_backup_time = "03:30".into();
+        }
+        if chrono::NaiveTime::parse_from_str(settings.daily_digest_time.trim(), "%H:%M").is_err() {
+            settings.daily_digest_time = "21:00".into();
+        }
+        settings.global_daily_direct_limit = settings.global_daily_direct_limit.min(100_000);
+        settings.global_daily_broadcast_limit = settings.global_daily_broadcast_limit.min(100_000);
+        settings.global_daily_join_limit = settings.global_daily_join_limit.min(100_000);
+        settings.global_daily_invite_limit = settings.global_daily_invite_limit.min(100_000);
+        settings.new_account_protect_days = settings.new_account_protect_days.min(365);
+        settings.new_account_quota_percent = settings.new_account_quota_percent.clamp(10, 100);
         if crate::notify::validate_webhook_url(&settings.translate_api_url).is_err() {
             settings.translate_api_url = "https://api.openai.com/v1/chat/completions".into();
             settings.translate_enabled = false;

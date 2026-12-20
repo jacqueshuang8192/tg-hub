@@ -22,7 +22,9 @@ pub use auto_reply_tasks::{
     reset_auto_reply_rule_stats,
 };
 #[cfg(test)]
-pub(crate) use auto_reply_tasks::{apply_rule_crm_and_assign_actions, record_auto_reply_rule_hit};
+pub(crate) use auto_reply_tasks::{
+    apply_rule_crm_and_assign_actions, is_fatal_auto_reply_error, record_auto_reply_rule_hit,
+};
 #[cfg(test)]
 pub(crate) use broadcast_tasks::{is_broadcast_round_fully_skipped, is_target_assigned_in_round};
 pub use growth_ops_tasks::{

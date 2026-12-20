@@ -167,22 +167,11 @@ pub(crate) fn apply_rule_crm_and_assign_actions(
     actions.join(" / ")
 }
 
-/// 判断 Telegram 错误是否属于致命账号受限/掉线，需要立刻隔离当前监听账号。
-fn is_fatal_auto_reply_error(err: &grammers_mtsender::InvocationError) -> bool {
-    match err {
-        grammers_mtsender::InvocationError::Rpc(rpc) => {
-            matches!(
-                rpc.name.as_str(),
-                "PEER_FLOOD"
-                    | "USER_DEACTIVATED"
-                    | "USER_DEACTIVATED_BAN"
-                    | "AUTH_KEY_UNREGISTERED"
-                    | "AUTH_KEY_DUPLICATED"
-                    | "SESSION_REVOKED"
-            )
-        }
-        _ => false,
-    }
+/// 判断 Telegram 错误是否属于致命账号受限/掉线，需要立刻隔离当前监听账号（统一复用错误分类器，涵盖冻结、会话过期与 PEER_FLOOD）。
+pub(crate) fn is_fatal_auto_reply_error(err: &grammers_mtsender::InvocationError) -> bool {
+    crate::error::is_auth_invalid_error(err)
+        || crate::error::is_account_frozen_error(err)
+        || crate::error::is_peer_flood_error(err)
 }
 
 /// 群聊自动答疑安全匹配器：为防群内刷屏骚扰，群聊场景下自动跳过 `match_mode == "any"`（兜底欢迎语）规则，
@@ -1096,7 +1085,7 @@ pub(super) async fn run_auto_reply(
                     format!("{sender_name} (@{sender_uname})")
                 };
                 task.processed += 1;
-                task.total = task.processed;
+                task.total = task.total.max(task.processed);
 
                 match send_res {
                     Ok(()) => {
@@ -1655,7 +1644,7 @@ pub(super) async fn run_auto_reply(
 
                         item_seq += 1;
                         task.processed += 1;
-                        task.total = task.processed;
+                        task.total = task.total.max(task.processed);
                         let target_label = format!("[群] {} · {}", gt.group_title, s_name);
                         match send_res {
                             Ok(()) => {
@@ -1828,81 +1817,85 @@ pub(super) async fn run_auto_reply(
                 if cancel.is_cancelled() {
                     break;
                 }
-                let Some(standby_acc) =
+                while let Some(standby_acc) =
                     super::pick_standby_account(&mgr.storage, &cfg.standby_tag, &used_account_ids)
-                else {
-                    break;
-                };
-                used_account_ids.insert(standby_acc.id.clone());
-                let standby_label = standby_acc.display_label();
-                let mut rebound_groups: Vec<BroadcastTarget> = dead_groups
-                    .into_iter()
-                    .map(|mut gt| {
-                        gt.account_id = standby_acc.id.clone();
-                        gt.account_label = standby_label.clone();
-                        // 清除旧号的 access_hash，迫使新号按自身已加群对话解析真实 PeerRef
-                        gt.access_hash = None;
-                        gt
-                    })
-                    .collect();
-                for gt in &cfg.group_targets {
-                    if gt.account_id == standby_acc.id
-                        && !rebound_groups.iter().any(|x| x.group_id == gt.group_id)
-                    {
-                        rebound_groups.push(gt.clone());
+                {
+                    if cancel.is_cancelled() {
+                        break;
                     }
-                }
-                match open_auto_reply_session(mgr, &standby_acc, &cur_settings, &rebound_groups).await {
-                    Ok(new_sess) => {
-                        let new_label = new_sess.label.clone();
-                        let new_phone = new_sess.phone.clone();
-                        let inherited_groups = new_sess.group_peers.len();
-                        sessions.push(new_sess);
-                        active_sessions += 1;
-                        item_seq += 1;
-                        let grp_suffix = if inherited_groups > 0 {
-                            format!("（已同步接管 {inherited_groups} 个答疑群）")
-                        } else {
-                            String::new()
-                        };
-                        let note = format!(
-                            "原号 {dead_label} 异常隔离，热备池「#{}」已自动拉起 {new_label} 接管监听{grp_suffix}",
-                            cfg.standby_tag.trim()
-                        );
-                        mgr.record_item(
-                            &task.id,
-                            &format!("ar:failover:{}:{}", standby_acc.id, item_seq),
-                            item_seq,
-                            &new_label,
-                            "热备自动接管",
-                            "成功",
-                            &note,
-                        );
-                        mgr.append_log(&new_phone, "自动回复热备切换", "成功", &note);
-                        emit_alert_async(
-                            Arc::clone(&mgr.storage),
-                            "account_error",
-                            format!("自动回复热备账号已接管 ({new_label})"),
-                            note,
-                        );
-                        task.summary = format!(
-                            "监听 {} 号 · 已回复 {} · 冷却跳过 {} · 失败 {}（当前 {} 条启用规则）",
-                            active_sessions,
-                            task.succeeded,
-                            task.skipped,
-                            task.failed,
-                            rules.len()
-                        );
-                        mgr.save_task_snapshot(task);
+                    used_account_ids.insert(standby_acc.id.clone());
+                    let standby_label = standby_acc.display_label();
+                    let mut rebound_groups: Vec<BroadcastTarget> = dead_groups
+                        .iter()
+                        .cloned()
+                        .map(|mut gt| {
+                            gt.account_id = standby_acc.id.clone();
+                            gt.account_label = standby_label.clone();
+                            // 清除旧号的 access_hash，迫使新号按自身已加群对话解析真实 PeerRef
+                            gt.access_hash = None;
+                            gt
+                        })
+                        .collect();
+                    for gt in &cfg.group_targets {
+                        if gt.account_id == standby_acc.id
+                            && !rebound_groups.iter().any(|x| x.group_id == gt.group_id)
+                        {
+                            rebound_groups.push(gt.clone());
+                        }
                     }
-                    Err(err_str) => {
-                        mgr.record_account_runtime_issue_from_note(&standby_acc.id, &err_str);
-                        mgr.append_log(
-                            &standby_acc.phone,
-                            "自动回复热备切换",
-                            "失败",
-                            &format!("热备号连接失败：{err_str}"),
-                        );
+                    match open_auto_reply_session(mgr, &standby_acc, &cur_settings, &rebound_groups).await {
+                        Ok(new_sess) => {
+                            let new_label = new_sess.label.clone();
+                            let new_phone = new_sess.phone.clone();
+                            let inherited_groups = new_sess.group_peers.len();
+                            sessions.push(new_sess);
+                            active_sessions += 1;
+                            item_seq += 1;
+                            let grp_suffix = if inherited_groups > 0 {
+                                format!("（已同步接管 {inherited_groups} 个答疑群）")
+                            } else {
+                                String::new()
+                            };
+                            let note = format!(
+                                "原号 {dead_label} 异常隔离，热备池「#{}」已自动拉起 {new_label} 接管监听{grp_suffix}",
+                                cfg.standby_tag.trim()
+                            );
+                            mgr.record_item(
+                                &task.id,
+                                &format!("ar:failover:{}:{}", standby_acc.id, item_seq),
+                                item_seq,
+                                &new_label,
+                                "热备自动接管",
+                                "成功",
+                                &note,
+                            );
+                            mgr.append_log(&new_phone, "自动回复热备切换", "成功", &note);
+                            emit_alert_async(
+                                Arc::clone(&mgr.storage),
+                                "account_error",
+                                format!("自动回复热备账号已接管 ({new_label})"),
+                                note,
+                            );
+                            task.summary = format!(
+                                "监听 {} 号 · 已回复 {} · 冷却跳过 {} · 失败 {}（当前 {} 条启用规则）",
+                                active_sessions,
+                                task.succeeded,
+                                task.skipped,
+                                task.failed,
+                                rules.len()
+                            );
+                            mgr.save_task_snapshot(task);
+                            break;
+                        }
+                        Err(err_str) => {
+                            mgr.record_account_runtime_issue_from_note(&standby_acc.id, &err_str);
+                            mgr.append_log(
+                                &standby_acc.phone,
+                                "自动回复热备切换",
+                                "失败",
+                                &format!("热备号连接失败，继续顺延尝试下一健康备用号：{err_str}"),
+                            );
+                        }
                     }
                 }
             }
