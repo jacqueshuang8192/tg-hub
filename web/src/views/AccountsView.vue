@@ -151,6 +151,7 @@ const importConn = ref<AccountConnection>({
   password: '',
   password_required: false,
 })
+const importAutoAssignProxy = ref(false)
 const importing = ref(false)
 
 // Batch Proxy Speed Test modal
@@ -575,7 +576,13 @@ async function doImport() {
   importing.value = true
   importErrors.value = []
   try {
-    let res: { added: number; skipped: number; errors: string[]; accounts: AccountRecord[] }
+    let res: {
+      added: number
+      skipped: number
+      errors: string[]
+      accounts: AccountRecord[]
+      auto_assigned_proxies?: number
+    }
     if (importTab.value === 'string') {
       if (!importStringText.value.trim()) {
         toast('请粘贴至少一条 Telethon StringSession', 'error')
@@ -590,6 +597,7 @@ async function doImport() {
         remark: importRemark.value.trim(),
         tags: parsedTags,
         connection: importConn.value,
+        auto_assign_proxy: importAutoAssignProxy.value,
       })
     } else {
       if (importFiles.value.length === 0) {
@@ -601,12 +609,17 @@ async function doImport() {
       if (importTagsText.value.trim()) fd.append('tags', importTagsText.value.trim())
       if (importPasscode.value) fd.append('passcode', importPasscode.value)
       fd.append('connection', JSON.stringify(importConn.value))
+      if (importAutoAssignProxy.value) fd.append('auto_assign_proxy', '1')
       for (const f of importFiles.value) {
         fd.append('files', f, f.name)
       }
       res = await api.importAccounts(fd)
     }
-    const msg = `新增 ${res.added} 个账号，跳过重复 ${res.skipped} 个${res.errors.length ? `，异常 ${res.errors.length} 个` : ''}`
+    const proxyHint =
+      res.auto_assigned_proxies && res.auto_assigned_proxies > 0
+        ? `，已从代理池自动绑定 ${res.auto_assigned_proxies} 个节点`
+        : ''
+    const msg = `新增 ${res.added} 个账号，跳过重复 ${res.skipped} 个${proxyHint}${res.errors.length ? `，异常 ${res.errors.length} 个` : ''}`
     toast(msg, res.errors.length > 0 ? 'info' : 'success')
     if (res.errors.length > 0) {
       importErrors.value = res.errors
@@ -1481,6 +1494,13 @@ async function runMuteArchive(saveExcl: boolean) {
             <input v-model="importConn.username" class="input" placeholder="用户名（可选）" />
             <input v-model="importConn.password" type="password" class="input" placeholder="密码（可选）" />
           </div>
+
+          <label
+            class="flex cursor-pointer items-center gap-2 rounded-[6px] bg-[var(--surface-alt)] px-3 py-2 text-xs text-[var(--ink-secondary)]"
+          >
+            <input v-model="importAutoAssignProxy" type="checkbox" />
+            <span>导入后自动从代理资产池均衡分配健康节点（优先最少绑号 + 低延迟，池空时自动跳过）</span>
+          </label>
         </div>
 
         <div class="mt-6 flex justify-end gap-2">

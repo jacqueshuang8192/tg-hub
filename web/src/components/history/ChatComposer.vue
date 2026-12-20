@@ -6,14 +6,26 @@
  * 快捷话术模板插入以及只读对话（如 777000 官方通知或无权限频道）提示。
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { BookText, FileText, ImagePlus, Languages, Paperclip, Send, Sparkles, X } from 'lucide-vue-next'
+import {
+  BookText,
+  FileText,
+  ImagePlus,
+  Languages,
+  Paperclip,
+  Plus,
+  Send,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-vue-next'
 import {
   api,
   type ChatMessageItem,
   type DialogNoteRecord,
   type DialogSummary,
+  type MessageTemplate,
 } from '../../api/client'
-import { store, toast } from '../../stores/app'
+import { refreshTemplates, store, toast } from '../../stores/app'
 import AppSelect from '../AppSelect.vue'
 
 const props = defineProps<{
@@ -43,6 +55,43 @@ const pendingAsFile = ref(false)
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const docInputRef = ref<HTMLInputElement | null>(null)
 const showQuickTemplates = ref(false)
+const showAddQuickTpl = ref(false)
+const newQuickTplName = ref('')
+const newQuickTplContent = ref('')
+const savingQuickTpl = ref(false)
+
+function canDeleteTemplate(tpl: MessageTemplate): boolean {
+  return store.role !== 'support' || tpl.category === 'direct'
+}
+
+async function createQuickTemplate() {
+  const name = newQuickTplName.value.trim()
+  const content = newQuickTplContent.value.trim()
+  if (!name || !content) return toast('请填写快捷话术名称与内容', 'error')
+  savingQuickTpl.value = true
+  try {
+    await api.saveTemplate({ name, category: 'direct', content })
+    await refreshTemplates()
+    newQuickTplName.value = ''
+    newQuickTplContent.value = ''
+    showAddQuickTpl.value = false
+    toast(`快捷话术「/${name}」已保存`, 'success')
+  } catch (e: any) {
+    toast(e.message || '保存快捷话术失败', 'error')
+  } finally {
+    savingQuickTpl.value = false
+  }
+}
+
+async function removeQuickTemplate(tpl: MessageTemplate) {
+  try {
+    await api.deleteTemplate(tpl.id)
+    await refreshTemplates()
+    toast(`已删除话术「${tpl.name}」`, 'info')
+  } catch (e: any) {
+    toast(e.message || '删除快捷话术失败', 'error')
+  }
+}
 const sending = ref(false)
 const dragOver = ref(false)
 const translateTargetLang = ref('en')
@@ -396,30 +445,81 @@ onBeforeUnmount(() => {
     <!-- 快捷话术模板弹出面板 -->
     <div
       v-if="showQuickTemplates"
-      class="mb-2 max-h-36 overflow-y-auto rounded-[5px] bg-[var(--surface-alt)] p-2"
+      class="mb-2 max-h-60 space-y-2 overflow-y-auto rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-2.5"
     >
-      <div class="mb-1.5 flex items-center justify-between px-1 text-[11px] font-semibold text-[var(--muted)]">
-        <span>快捷话术模板（点击填入）</span>
-        <button type="button" @click="showQuickTemplates = false"><X class="h-3 w-3" /></button>
+      <div class="flex items-center justify-between px-0.5 text-[11px] font-semibold text-[var(--muted)]">
+        <span>快捷话术模板（点击填入，输入框键入 / 亦可速查）</span>
+        <div class="flex items-center gap-2">
+          <button
+            type="button"
+            class="inline-flex cursor-pointer items-center gap-0.5 font-medium text-[var(--accent)] hover:underline"
+            @click="showAddQuickTpl = !showAddQuickTpl"
+          >
+            <Plus class="h-3 w-3" />
+            {{ showAddQuickTpl ? '收起新建' : '新增快捷话术' }}
+          </button>
+          <button type="button" @click="showQuickTemplates = false"><X class="h-3 w-3" /></button>
+        </div>
+      </div>
+      <div
+        v-if="showAddQuickTpl"
+        class="space-y-1.5 rounded-[5px] border border-[var(--line-subtle)] bg-[var(--surface)] p-2 text-xs"
+      >
+        <input
+          v-model="newQuickTplName"
+          class="input !py-1 !text-xs"
+          placeholder="话术简名（如：付款方式 / 售后说明，支持 / 匹配）"
+        />
+        <textarea
+          v-model="newQuickTplContent"
+          rows="2"
+          class="textarea !py-1.5 !text-xs"
+          placeholder="输入完整客服快捷回复正文…"
+        ></textarea>
+        <div class="flex justify-end gap-1.5">
+          <button type="button" class="btn btn-xs" @click="showAddQuickTpl = false">取消</button>
+          <button
+            type="button"
+            class="btn btn-primary btn-xs"
+            :disabled="savingQuickTpl || !newQuickTplName.trim() || !newQuickTplContent.trim()"
+            @click="createQuickTemplate"
+          >
+            {{ savingQuickTpl ? '保存中…' : '保存私聊话术' }}
+          </button>
+        </div>
       </div>
       <div v-if="store.templates.length === 0" class="px-1 py-2 text-xs text-[var(--muted)]">
-        暂无已保存模板，可在「批量群发 / 单发」文案栏保存常用回复。
+        暂无已保存模板，可点击右上角「新增快捷话术」立即创建。
       </div>
       <div v-else class="flex flex-wrap gap-1.5">
-        <button
+        <div
           v-for="tpl in store.templates"
           :key="tpl.id"
-          type="button"
-          class="btn btn-xs !bg-[var(--surface)]"
-          @click="
-            () => {
-              replyText = replyText ? `${replyText}\n${tpl.content}` : tpl.content
-              showQuickTemplates = false
-            }
-          "
+          class="inline-flex items-center overflow-hidden rounded-[5px] border border-[var(--line-subtle)] bg-[var(--surface)]"
         >
-          {{ tpl.name }}
-        </button>
+          <button
+            type="button"
+            class="cursor-pointer px-2 py-1 text-[11.5px] font-medium text-[var(--ink)] hover:bg-[var(--surface-hover)]"
+            :title="tpl.content"
+            @click="
+              () => {
+                replyText = replyText ? `${replyText}\n${tpl.content}` : tpl.content
+                showQuickTemplates = false
+              }
+            "
+          >
+            /{{ tpl.name }}
+          </button>
+          <button
+            v-if="canDeleteTemplate(tpl)"
+            type="button"
+            class="cursor-pointer border-l border-[var(--line-subtle)] px-1.5 py-1 text-[var(--muted)] hover:bg-rose-500/10 hover:text-rose-600"
+            title="删除该快捷话术"
+            @click.stop="removeQuickTemplate(tpl)"
+          >
+            <Trash2 class="h-2.5 w-2.5" />
+          </button>
+        </div>
       </div>
     </div>
 

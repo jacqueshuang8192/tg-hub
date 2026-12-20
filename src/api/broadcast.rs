@@ -174,6 +174,9 @@ pub struct CreateBroadcastReq {
     /// 单号每日群发上限（0 表示不限制）
     #[serde(default)]
     pub daily_limit_per_account: usize,
+    /// 可选 7×24 异常掉号热备替补标签池
+    #[serde(default)]
+    pub standby_tag: String,
 }
 
 pub async fn create_task(
@@ -266,6 +269,18 @@ pub async fn create_task(
     } else {
         targets.len().saturating_mul(rounds as usize)
     };
+    let standby_tag: String = req.standby_tag.trim().chars().take(40).collect();
+    if !standby_tag.is_empty()
+        && principal.is_account_scoped()
+        && !principal
+            .allowed_tags
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(&standby_tag))
+    {
+        return Err(AppError::forbidden(format!(
+            "当前账号无权绑定未授权的热备标签池「#{standby_tag}」"
+        )));
+    }
     let cfg = BroadcastTaskConfig {
         targets,
         content: req.content,
@@ -284,6 +299,7 @@ pub async fn create_task(
         dedup_group_across_accounts: req.dedup_group_across_accounts,
         auto_delete_after_secs: req.auto_delete_after_secs.min(86_400),
         daily_limit_per_account: req.daily_limit_per_account.min(100_000),
+        standby_tag,
     };
     let name = req
         .name

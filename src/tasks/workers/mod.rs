@@ -213,6 +213,9 @@ pub struct BroadcastTaskConfig {
     /// 单号每日群发上限（0 表示不限制，依托持久化 `account_daily_quotas` 跨任务统计）
     #[serde(default)]
     pub daily_limit_per_account: usize,
+    /// 可选 7×24 异常掉号热备替补标签池：多轮群发某账号熔断隔离时，下轮自动从该标签拉起健康号接管其目标
+    #[serde(default)]
+    pub standby_tag: String,
 }
 
 /// 批量单发 / 发言者监控私发 / 关键词触发私发任务配置。

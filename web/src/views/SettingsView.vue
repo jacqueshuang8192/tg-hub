@@ -170,12 +170,23 @@ curl -s -X POST "${base}/api/kb/test" \\
   -H "X-API-Key: tghub_YOUR_API_KEY" \\
   -d '{"query":"你们套餐怎么收费，支持USDT吗？","with_ai":true}'
 
-# 4. 通过 Bearer 令牌订阅 SSE 实时事件流
+# 4. 查询跨账号群组资产库（自动受标签隔离约束）
+curl -s "${base}/api/groups/directory" \\
+  -H "X-API-Key: tghub_YOUR_API_KEY"
+
+# 5. Prometheus / Grafana / Uptime Kuma 监控指标抓取
+curl -s "${base}/api/system/metrics?format=prometheus" \\
+  -H "X-API-Key: tghub_YOUR_API_KEY"
+
+# 6. 通过 Bearer 令牌订阅 SSE 实时事件流
 curl -N "${base}/api/events" \\
   -H "Authorization: Bearer tghub_YOUR_API_KEY"`
 })
 
-const webhookVerifyGuide = `# Node.js (Express / n8n Code Node) 校验 X-TGHub-Signature-256
+const webhookVerifyGuide = `# 支持的全部 6 类出站 JSON 业务事件：
+# inbound_dm | lead_created | lead_status_changed | task_finished | account_error | follow_up_due
+
+# Node.js (Express / n8n Code Node) 校验 X-TGHub-Signature-256
 const crypto = require('crypto');
 
 function verifyTgHubSignature(rawBodyBuffer, signatureHeader, secret) {

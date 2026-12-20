@@ -40,6 +40,64 @@ pub(crate) fn compute_proxy_bound_counts(accounts: &[crate::models::AccountRecor
     map
 }
 
+/// 同步为新导入的一批账号从代理资产池均衡分配负载最轻的健康代理（优先 `status == "ok"`，回退非 `failed`）。
+///
+/// 若代理池为空或全部失效则直接返回 `0` 不阻断账号导入主流程。
+pub fn assign_least_loaded_proxies_sync(
+    storage: &crate::storage::Storage,
+    tasks: &crate::tasks::TaskManager,
+    accounts: &mut [crate::models::AccountRecord],
+) -> usize {
+    if accounts.is_empty() {
+        return 0;
+    }
+    let Ok(pool) = storage.list_proxy_pool() else {
+        return 0;
+    };
+    let ok_only: Vec<ProxyPoolEntry> = pool
+        .iter()
+        .filter(|p| p.status == "ok")
+        .cloned()
+        .collect();
+    let healthy: Vec<ProxyPoolEntry> = if ok_only.is_empty() {
+        pool.into_iter().filter(|p| p.status != "failed").collect()
+    } else {
+        ok_only
+    };
+    if healthy.is_empty() {
+        return 0;
+    }
+    let all_accounts = storage.list_accounts().unwrap_or_default();
+    let mut bound_counts = compute_proxy_bound_counts(&all_accounts);
+    let mut assigned = 0usize;
+    for acc in accounts.iter_mut() {
+        if let Some(old_ep) = account_proxy_endpoint_key(&acc.connection) {
+            if let Some(c) = bound_counts.get_mut(&old_ep) {
+                *c = c.saturating_sub(1);
+            }
+        }
+        let Some(chosen) = pick_least_loaded_proxy(&healthy, &bound_counts) else {
+            break;
+        };
+        acc.connection = AccountConnection {
+            mode: ConnectionMode::Proxy,
+            proxy_type: chosen.proxy_type,
+            addr: chosen.addr.clone(),
+            port: chosen.port,
+            username: chosen.username.clone(),
+            password: chosen.password.clone(),
+            password_required: false,
+        };
+        acc.updated_at = now_str();
+        if storage.upsert_account(acc).is_ok() {
+            tasks.emit_account(acc);
+            *bound_counts.entry(chosen.endpoint_key()).or_insert(0) += 1;
+            assigned += 1;
+        }
+    }
+    assigned
+}
+
 /// 列出持久化代理资产库（附带每个节点当前绑定的账号数，且屏蔽明文密码防前端/日志泄露）。
 pub async fn list_proxies(State(state): State<AppState>) -> AppResult<Json<serde_json::Value>> {
     let proxies = state.storage.list_proxy_pool()?;

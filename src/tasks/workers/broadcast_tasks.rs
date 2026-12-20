@@ -177,7 +177,7 @@ pub(super) async fn run_broadcast(
     skip_keys: &HashSet<String>,
     cancel: &CancellationToken,
 ) {
-    let cfg: BroadcastTaskConfig = match serde_json::from_value(task.config.clone()) {
+    let mut cfg: BroadcastTaskConfig = match serde_json::from_value(task.config.clone()) {
         Ok(c) => c,
         Err(e) => {
             mgr.finish_worker(task, "异常结束", &format!("任务配置损坏: {e}"));
@@ -193,7 +193,8 @@ pub(super) async fn run_broadcast(
     };
 
     let settings = Arc::new(mgr.storage.get_settings().unwrap_or_default());
-    let acc_map = Arc::new(load_account_map(mgr));
+    let mut acc_map_mut = load_account_map(mgr);
+    let mut acc_map = Arc::new(acc_map_mut.clone());
     let per_round = cfg.targets.len();
     task.total = if cfg.rounds == 0 {
         per_round
@@ -213,6 +214,8 @@ pub(super) async fn run_broadcast(
             account_groups.push((target.account_id.clone(), vec![(t_idx, target.clone())]));
         }
     }
+    let mut used_account_ids: HashSet<String> =
+        account_groups.iter().map(|(aid, _)| aid.clone()).collect();
     let total_accounts = account_groups.len();
     let concurrency = cfg.concurrency.clamp(1, 5).min(total_accounts.max(1));
 
@@ -227,7 +230,7 @@ pub(super) async fn run_broadcast(
     let sessions: Arc<AsyncMutex<HashMap<String, Arc<AsyncMutex<AccountBroadcastSession>>>>> =
         Arc::new(AsyncMutex::new(HashMap::new()));
     let text_pool = Arc::new(build_broadcast_text_pool(&cfg));
-    let cfg_arc = Arc::new(cfg.clone());
+    let mut cfg_arc = Arc::new(cfg.clone());
     let skip_arc = Arc::new(skip_keys.clone());
 
     let mut round: u32 = 1;
@@ -1260,6 +1263,81 @@ pub(super) async fn run_broadcast(
             mgr.finish_worker(&mut t, "已停止", "群发任务已手动停止");
             *task = t;
             return;
+        }
+
+        // 7×24 热备池自动接管：多轮/循环群发中若本轮有账号熔断隔离，自动拉起健康热备号接管其后续轮次目标
+        let has_future_rounds = cfg.rounds == 0 || round < cfg.rounds;
+        if has_future_rounds && !cfg.standby_tag.trim().is_empty() {
+            let dead_snapshot: Vec<(String, String)> = dead_accounts
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let mut rebound_any = false;
+            for (dead_aid, dead_reason) in dead_snapshot {
+                let Some(slot_pos) = account_groups.iter().position(|(aid, _)| aid == &dead_aid)
+                else {
+                    continue;
+                };
+                let Some(standby_acc) =
+                    super::pick_standby_account(&mgr.storage, &cfg.standby_tag, &used_account_ids)
+                else {
+                    break;
+                };
+                let dead_label = acc_map_mut
+                    .get(&dead_aid)
+                    .map(|a| a.display_label())
+                    .unwrap_or_else(|| dead_aid.clone());
+                let standby_id = standby_acc.id.clone();
+                let standby_label = standby_acc.display_label();
+                let standby_phone = standby_acc.phone.clone();
+                used_account_ids.insert(standby_id.clone());
+                acc_map_mut.insert(standby_id.clone(), standby_acc);
+
+                let (slot_aid, slot_targets) = &mut account_groups[slot_pos];
+                *slot_aid = standby_id.clone();
+                let target_cnt = slot_targets.len();
+                for (t_idx, tgt) in slot_targets.iter_mut() {
+                    tgt.account_id = standby_id.clone();
+                    tgt.account_label = standby_label.clone();
+                    tgt.access_hash = None;
+                    if let Some(cfg_tgt) = cfg.targets.get_mut(*t_idx) {
+                        cfg_tgt.account_id = standby_id.clone();
+                        cfg_tgt.account_label = standby_label.clone();
+                        cfg_tgt.access_hash = None;
+                    }
+                }
+                dead_accounts.lock().unwrap().remove(&dead_aid);
+                sessions.lock().await.remove(&dead_aid);
+                rebound_any = true;
+
+                let note = format!(
+                    "原号 {dead_label} 熔断（{dead_reason}），热备池「#{}」已自动拉起 {standby_label} 接管其 {target_cnt} 个群组的后续轮次",
+                    cfg.standby_tag.trim()
+                );
+                let tid = task_lock.lock().unwrap().id.clone();
+                let failover_seq = ((round as usize) * per_round + slot_pos + 1) as i64;
+                mgr.record_item(
+                    &tid,
+                    &format!("bc:failover:r{round}:{standby_id}"),
+                    failover_seq,
+                    &standby_label,
+                    "热备自动接管",
+                    "成功",
+                    &note,
+                );
+                mgr.append_log(&standby_phone, "群发热备切换", "成功", &note);
+                mgr.notify_alert(
+                    "account_error",
+                    format!("群发热备账号已接管 ({standby_label})"),
+                    note,
+                );
+            }
+            if rebound_any {
+                acc_map = Arc::new(acc_map_mut.clone());
+                cfg_arc = Arc::new(cfg.clone());
+            }
         }
 
         // Check if ALL accounts failed/isolated or ALL targets permanently excluded

@@ -87,6 +87,25 @@ const autoDeleteAfterSecs = ref<number>(
 const dailyLimitPerAccount = ref<number>(
   typeof initialDraft.dailyLimitPerAccount === 'number' ? initialDraft.dailyLimitPerAccount : 0,
 )
+const standbyTag = ref<string>(
+  typeof initialDraft.standbyTag === 'string' ? initialDraft.standbyTag : '',
+)
+const standbyTagOptions = computed(() => {
+  const counts = new Map<string, number>()
+  for (const a of store.accounts) {
+    if (a.status !== '可用') continue
+    for (const tg of a.tags || []) {
+      const clean = tg.trim()
+      if (clean) counts.set(clean, (counts.get(clean) || 0) + 1)
+    }
+  }
+  return [
+    { value: '', label: '不启用热备接管' },
+    ...Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([tg, cnt]) => ({ value: tg, label: `热备池 #${tg} (${cnt} 可用号)` })),
+  ]
+})
 const altTextsRaw = ref<string>(
   typeof initialDraft.altTextsRaw === 'string' ? initialDraft.altTextsRaw : '',
 )
@@ -136,6 +155,7 @@ function clearBroadcastDraft() {
     dedupGroupAcrossAccounts.value = false
     autoDeleteAfterSecs.value = 0
     dailyLimitPerAccount.value = 0
+    standbyTag.value = ''
   })
 }
 
@@ -173,6 +193,7 @@ watch(
     dedupGroupAcrossAccounts,
     autoDeleteAfterSecs,
     dailyLimitPerAccount,
+    standbyTag,
   ],
   () => {
     if (draftCtrl.isSuppressed()) return
@@ -201,6 +222,7 @@ watch(
       dedupGroupAcrossAccounts: dedupGroupAcrossAccounts.value,
       autoDeleteAfterSecs: autoDeleteAfterSecs.value,
       dailyLimitPerAccount: dailyLimitPerAccount.value,
+      standbyTag: standbyTag.value,
     })
   },
   { deep: true },
@@ -350,6 +372,7 @@ function buildBroadcastPayload() {
     dedup_group_across_accounts: dedupGroupAcrossAccounts.value,
     auto_delete_after_secs: Math.max(0, Math.min(86400, Number(autoDeleteAfterSecs.value) || 0)),
     daily_limit_per_account: Math.max(0, Number(dailyLimitPerAccount.value) || 0),
+    standby_tag: standbyTag.value,
   }
 }
 
@@ -381,6 +404,7 @@ async function createTask() {
     extraFlags.push(`发后 ${Math.round(payload.auto_delete_after_secs / 60)} 分钟定时自毁`)
   }
   if (payload.daily_limit_per_account > 0) extraFlags.push(`单号日上限 ${payload.daily_limit_per_account} 条`)
+  if (payload.standby_tag) extraFlags.push(`热备池 #${payload.standby_tag}`)
   if (payload.alt_texts.length > 0) extraFlags.push(`多文案轮播 ${payload.alt_texts.length + 1} 套`)
   const ok = await askConfirm({
     title: '确认创建并启动批量群发',
@@ -918,6 +942,13 @@ async function del(id: string) {
               class="input tabular-nums !w-20 !py-1 !text-xs"
             />
             <span class="text-slate-400">条（0=不限）</span>
+          </label>
+          <label
+            class="flex items-center gap-1.5"
+            title="多轮/循环群发遇到某账号封禁或受限熔断时，下轮自动从热备标签池拉起未用健康号接管其群组"
+          >
+            <span>掉号热备池</span>
+            <AppSelect v-model="standbyTag" :options="standbyTagOptions" size="xs" fit />
           </label>
           <label
             class="flex items-center gap-1.5"

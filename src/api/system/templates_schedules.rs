@@ -34,8 +34,19 @@ fn default_tpl_cat() -> String {
     "all".to_string()
 }
 
+/// 校验角色对话术模板分类的写权限：`support` 角色仅允许新增/编辑/删除私聊快捷话术（`direct`），禁止改动群发/通用模板。
+pub fn validate_template_access_for_role(role: &str, category: &str) -> AppResult<()> {
+    if role == "support" && category != "direct" {
+        return Err(AppError::forbidden(
+            "仅客服回复角色仅允许新增或维护私聊快捷话术（direct），无权改动群发或全局模板",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn save_template(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<SaveTemplateReq>,
 ) -> AppResult<Json<MessageTemplate>> {
     let name = req.name.trim();
@@ -47,8 +58,15 @@ pub async fn save_template(
     }
     let category = match req.category.as_str() {
         "broadcast" | "direct" | "all" => req.category.clone(),
-        _ => "all".to_string(),
+        _ => {
+            if principal.role == "support" {
+                "direct".to_string()
+            } else {
+                "all".to_string()
+            }
+        }
     };
+    validate_template_access_for_role(&principal.role, &category)?;
     let now = now_str();
     let tpl_id = req
         .id
@@ -57,12 +75,16 @@ pub async fn save_template(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    // 编辑已有模板时保留原创建时间
-    let created_at = state
+    // 编辑已有模板时校验原分类权限并保留原创建时间
+    let existing = state
         .storage
         .list_templates()
         .ok()
-        .and_then(|list| list.into_iter().find(|t| t.id == tpl_id))
+        .and_then(|list| list.into_iter().find(|t| t.id == tpl_id));
+    if let Some(ref prev) = existing {
+        validate_template_access_for_role(&principal.role, &prev.category)?;
+    }
+    let created_at = existing
         .map(|t| t.created_at)
         .unwrap_or_else(|| now.clone());
     let tpl = MessageTemplate {
@@ -79,8 +101,16 @@ pub async fn save_template(
 
 pub async fn delete_template(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
+    let existing = state
+        .storage
+        .list_templates()?
+        .into_iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| AppError::not_found("模板不存在"))?;
+    validate_template_access_for_role(&principal.role, &existing.category)?;
     let ok = state.storage.delete_template(&id)?;
     if !ok {
         return Err(AppError::not_found("模板不存在"));
@@ -210,7 +240,19 @@ pub(crate) fn schedule_allowed_for_principal(
             .iter()
             .any(|allowed| allowed.eq_ignore_ascii_case(tag))
     });
-    ids_ok && tags_ok
+    let standby_ok = payload
+        .get("standby_tag")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|st| {
+            principal
+                .allowed_tags
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(st))
+        })
+        .unwrap_or(true);
+    ids_ok && tags_ok && standby_ok
 }
 
 pub async fn list_presets(

@@ -66,6 +66,8 @@ pub struct ImportSummary {
     pub skipped: usize,
     pub errors: Vec<String>,
     pub accounts: Vec<AccountRecord>,
+    #[serde(default)]
+    pub auto_assigned_proxies: usize,
 }
 
 /// Multipart 批量导入 `.session` + `.json` 文件对或 `.zip`（含 `tdata`）压缩包。
@@ -80,6 +82,7 @@ pub async fn import_accounts(
     let mut import_tags: Vec<String> = Vec::new();
     let mut tdata_passcode = String::new();
     let mut connection = AccountConnection::default();
+    let mut auto_assign_proxy = false;
     let mut raw_uploads: Vec<(String, Vec<u8>)> = Vec::new();
 
     while let Some(field) = multipart
@@ -111,6 +114,13 @@ pub async fn import_accounts(
                 if let Ok(parsed) = serde_json::from_str::<AccountConnection>(&txt) {
                     connection = parsed;
                 }
+            }
+            continue;
+        }
+        if name == "auto_assign_proxy" {
+            if let Ok(txt) = field.text().await {
+                let low = txt.trim().to_ascii_lowercase();
+                auto_assign_proxy = matches!(low.as_str(), "1" | "true" | "yes" | "on");
             }
             continue;
         }
@@ -482,23 +492,39 @@ pub async fn import_accounts(
             }
         }
 
+        let auto_assigned_proxies = if auto_assign_proxy && !new_accounts.is_empty() {
+            crate::api::system::proxies::assign_least_loaded_proxies_sync(
+                &storage,
+                &tasks,
+                &mut new_accounts,
+            )
+        } else {
+            0
+        };
+
         Ok(ImportSummary {
             added,
             skipped,
             errors,
             accounts: new_accounts,
+            auto_assigned_proxies,
         })
     })
     .await
     .map_err(|e| AppError::internal(format!("导入账号工作线程异常: {e}")))??;
 
     if summary.added > 0 {
+        let proxy_note = if summary.auto_assigned_proxies > 0 {
+            format!("，自动均衡绑定代理 {} 个", summary.auto_assigned_proxies)
+        } else {
+            String::new()
+        };
         state.tasks.append_audit_log(
             "-",
             "批量导入协议号",
             "成功",
             &format!(
-                "新增 {} 个，跳过重复 {} 个，失败 {} 个",
+                "新增 {} 个，跳过重复 {} 个，失败 {} 个{proxy_note}",
                 summary.added,
                 summary.skipped,
                 summary.errors.len()
@@ -521,6 +547,9 @@ pub struct ImportStringSessionReq {
     #[serde(default)]
     pub tags: Vec<String>,
     pub connection: Option<AccountConnection>,
+    /// 导入完成后自动从持久化代理池按最少绑号 + 低延迟分配健康代理
+    #[serde(default)]
+    pub auto_assign_proxy: bool,
 }
 
 /// 批量导入 Telethon v1 StringSession（所有 SQLite 会话落盘卸载至阻塞线程池并记录审计日志）。
@@ -555,6 +584,7 @@ pub async fn import_string_sessions(
     let req_api_hash = req.api_hash.unwrap_or_default().trim().to_string();
     let remark_clean: String = req.remark.trim().chars().take(100).collect();
     let import_tags = sanitize_import_tags(&req.tags);
+    let auto_assign_proxy = req.auto_assign_proxy;
     let sessions_dir = state.config.sessions_dir();
     let storage = state.storage.clone();
     let tasks = state.tasks.clone();
@@ -655,23 +685,39 @@ pub async fn import_string_sessions(
             }
         }
 
+        let auto_assigned_proxies = if auto_assign_proxy && !new_accounts.is_empty() {
+            crate::api::system::proxies::assign_least_loaded_proxies_sync(
+                &storage,
+                &tasks,
+                &mut new_accounts,
+            )
+        } else {
+            0
+        };
+
         Ok(ImportSummary {
             added,
             skipped,
             errors,
             accounts: new_accounts,
+            auto_assigned_proxies,
         })
     })
     .await
     .map_err(|e| AppError::internal(format!("导入 StringSession 线程异常: {e}")))??;
 
     if summary.added > 0 {
+        let proxy_note = if summary.auto_assigned_proxies > 0 {
+            format!("，自动均衡绑定代理 {} 个", summary.auto_assigned_proxies)
+        } else {
+            String::new()
+        };
         state.tasks.append_audit_log(
             "-",
             "导入 StringSession",
             "成功",
             &format!(
-                "新增 {} 个，跳过重复 {} 个，失败 {} 个",
+                "新增 {} 个，跳过重复 {} 个，失败 {} 个{proxy_note}",
                 summary.added,
                 summary.skipped,
                 summary.errors.len()

@@ -423,10 +423,13 @@ export const api = {
   // Accounts
   listAccounts: () => request<AccountRecord[]>('/api/accounts'),
   importAccounts: (form: FormData) =>
-    request<{ added: number; skipped: number; errors: string[]; accounts: AccountRecord[] }>(
-      '/api/accounts/import',
-      { method: 'POST', body: form },
-    ),
+    request<{
+      added: number
+      skipped: number
+      errors: string[]
+      accounts: AccountRecord[]
+      auto_assigned_proxies?: number
+    }>('/api/accounts/import', { method: 'POST', body: form }),
   importStringSessions: (payload: {
     sessions_text: string
     api_id?: number | null
@@ -434,11 +437,15 @@ export const api = {
     remark?: string
     tags?: string[]
     connection?: AccountConnection
+    auto_assign_proxy?: boolean
   }) =>
-    request<{ added: number; skipped: number; errors: string[]; accounts: AccountRecord[] }>(
-      '/api/accounts/import-string',
-      { method: 'POST', body: JSON.stringify(payload) },
-    ),
+    request<{
+      added: number
+      skipped: number
+      errors: string[]
+      accounts: AccountRecord[]
+      auto_assigned_proxies?: number
+    }>('/api/accounts/import-string', { method: 'POST', body: JSON.stringify(payload) }),
   exportStringSessions: (ids: string[]) =>
     request<{
       count: number
@@ -1154,6 +1161,7 @@ export const api = {
     dedup_group_across_accounts?: boolean
     auto_delete_after_secs?: number
     daily_limit_per_account?: number
+    standby_tag?: string
   }) =>
     request<TaskRecord>('/api/broadcast/tasks', { method: 'POST', body: JSON.stringify(payload) }),
 

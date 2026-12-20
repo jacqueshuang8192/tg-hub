@@ -6582,3 +6582,129 @@ fn test_round30_durable_auto_delete_and_scoped_rbac_closure() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round31_auto_proxy_import_broadcast_standby_and_support_templates() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use crate::api::system::proxies::assign_least_loaded_proxies_sync;
+    use crate::api::system::templates_schedules::{
+        schedule_allowed_for_principal, validate_template_access_for_role,
+    };
+    use crate::auth::{AuthPrincipal, role_allows_route};
+    use crate::models::{
+        AccountConnection, AccountRecord, ConnectionMode, ProxyPoolEntry, ProxyType,
+    };
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r31_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("tg_panel.sqlite3"),
+            tmp.join("detection_sent.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let (sse_tx, _sse_rx) = tokio::sync::broadcast::channel(16);
+    let tasks = TaskManager::new(Arc::clone(&st), tmp.join("uploads"), history_pool, sse_tx);
+    let now = now_str();
+
+    // 1. 项 D1：导入账号自动从代理池按最少绑号 + 低延迟均衡分配（跳过 failed 代理）
+    let mk_proxy = |id: &str, addr: &str, port: u16, status: &str, lat: u64| ProxyPoolEntry {
+        id: id.into(),
+        name: id.into(),
+        proxy_type: ProxyType::Socks5,
+        addr: addr.into(),
+        port,
+        username: String::new(),
+        password: String::new(),
+        status: status.into(),
+        latency_ms: lat,
+        last_checked_at: now.clone(),
+        last_error: String::new(),
+        note: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_proxy_pool_entries(&[
+        mk_proxy("p_bad", "10.0.0.1", 1080, "failed", 0),
+        mk_proxy("p_fast", "10.0.0.2", 1080, "ok", 35),
+        mk_proxy("p_slow", "10.0.0.3", 1080, "ok", 90),
+    ])
+    .unwrap();
+
+    let mk_acc = |id: &str| AccountRecord {
+        id: id.into(),
+        session_path: format!("/tmp/{id}.session"),
+        json_path: String::new(),
+        phone: format!("+1000{id}"),
+        fingerprint: id.into(),
+        name: id.into(),
+        username: id.into(),
+        status: "未检测".into(),
+        about: None,
+        restriction_status: "未检测".into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        is_master: false,
+        tags: vec!["新号".into()],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let mut imported = vec![mk_acc("imp_1"), mk_acc("imp_2")];
+    for a in &imported {
+        st.upsert_account(a).unwrap();
+    }
+    let assigned = assign_least_loaded_proxies_sync(&st, &tasks, &mut imported);
+    assert_eq!(assigned, 2);
+    assert_eq!(imported[0].connection.mode, ConnectionMode::Proxy);
+    assert_eq!(imported[1].connection.mode, ConnectionMode::Proxy);
+    assert_eq!(imported[0].connection.addr, "10.0.0.2");
+    assert_eq!(imported[1].connection.addr, "10.0.0.3");
+    assert_eq!(st.get_account("imp_1").unwrap().unwrap().connection.addr, "10.0.0.2");
+    assert_eq!(st.get_account("imp_2").unwrap().unwrap().connection.addr, "10.0.0.3");
+
+    // 2. 项 D2：定时群发载荷中的 standby_tag 受标签隔离 RBAC 校验保护
+    let scoped = AuthPrincipal {
+        username: "op1".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["主力".into()],
+    };
+    let allowed_ids = HashSet::from(["acc1".to_string()]);
+    let ok_bc = serde_json::json!({
+        "targets": [{ "account_id": "acc1", "group_id": -1001 }],
+        "standby_tag": "主力"
+    });
+    let bad_bc = serde_json::json!({
+        "targets": [{ "account_id": "acc1", "group_id": -1001 }],
+        "standby_tag": "越权热备"
+    });
+    assert!(schedule_allowed_for_principal("broadcast", &ok_bc, &scoped, &allowed_ids));
+    assert!(!schedule_allowed_for_principal("broadcast", &bad_bc, &scoped, &allowed_ids));
+
+    // 3. 项 E：support 角色私聊快捷话术（direct）维护放行，严格拦截群发/全局模板篡改
+    assert!(role_allows_route("support", "GET", "/api/templates"));
+    assert!(role_allows_route("support", "POST", "/api/templates"));
+    assert!(role_allows_route("support", "DELETE", "/api/templates/t-1"));
+    assert!(!role_allows_route("support", "POST", "/api/templates/ai-variants"));
+    assert!(validate_template_access_for_role("support", "direct").is_ok());
+    assert!(validate_template_access_for_role("support", "broadcast").is_err());
+    assert!(validate_template_access_for_role("support", "all").is_err());
+    assert!(validate_template_access_for_role("operator", "broadcast").is_ok());
+    assert!(validate_template_access_for_role("admin", "all").is_ok());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
