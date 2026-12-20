@@ -561,6 +561,7 @@ export interface LeadPoolEntry {
   note: string
   follow_up_count?: number
   last_contacted_at?: string
+  last_variant?: string
   created_at: string
   updated_at: string
 }
@@ -582,6 +583,7 @@ export interface DialogNoteRecord {
   assignee: string
   note: string
   status: 'open' | 'following' | 'resolved'
+  follow_up_at?: string
   updated_at: string
 }
 
@@ -746,6 +748,15 @@ export interface SourceRoiRow {
   conversion_rate_pct: number
 }
 
+export interface VariantRoiRow {
+  variant: string
+  contacted: number
+  replied: number
+  converted: number
+  reply_rate_pct: number
+  conversion_rate_pct: number
+}
+
 export interface OperatorWorkloadRow {
   operator: string
   replies: number
@@ -787,6 +798,7 @@ export interface DashboardData {
   today_quotas?: AccountDailyQuotaSummary[]
   dead_groups?: DeadGroupDiagnostic[]
   source_roi?: SourceRoiRow[]
+  variant_roi?: VariantRoiRow[]
   operator_workload?: OperatorWorkloadRow[]
   failure_reasons?: FailureReasonRow[]
   proxy_overloads?: ProxyOverloadRow[]

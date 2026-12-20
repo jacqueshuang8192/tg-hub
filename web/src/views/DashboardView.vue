@@ -51,6 +51,7 @@ const proxyPoolSummary = computed(() => store.dashboard?.proxy_pool_summary || n
 const todayQuotas = computed(() => store.dashboard?.today_quotas || [])
 const proxyOverloads = computed(() => store.dashboard?.proxy_overloads || [])
 const sourceRoi = computed(() => store.dashboard?.source_roi || [])
+const variantRoi = computed(() => store.dashboard?.variant_roi || [])
 const operatorWorkload = computed(() => store.dashboard?.operator_workload || [])
 const failureReasons = computed(() => store.dashboard?.failure_reasons || [])
 const todayQuotaTotals = computed(() => {
@@ -987,10 +988,10 @@ const isSupportRole = computed(() => store.role === 'support')
       </div>
     </section>
 
-    <!-- Band 6: 深度运营复盘（来源群组转化 ROI + 失败根因分类 + 团队客服工作量） -->
-    <section class="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
+    <!-- Band 6A: 转化归因双榜（来源群组 ROI 排行 + 话术 A/B 变体归因榜） -->
+    <section v-if="!isSupportRole" class="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
       <!-- 6 列：来源群组转化 ROI 排行 -->
-      <div v-if="!isSupportRole" class="card flex flex-col p-5 lg:col-span-6">
+      <div class="card flex flex-col p-5 lg:col-span-6">
         <div class="mb-3.5 flex items-center justify-between gap-2">
           <div class="flex items-center gap-1.5">
             <TrendingUp class="h-4 w-4 text-[var(--accent)]" />
@@ -1037,8 +1038,61 @@ const isSupportRole = computed(() => store.role === 'support')
         </div>
       </div>
 
-      <!-- 3 列：失败根因分类归因 -->
-      <div class="card flex flex-col p-5" :class="isSupportRole ? 'lg:col-span-6' : 'lg:col-span-3'">
+      <!-- 6 列：话术 A/B 变体转化归因榜 -->
+      <div class="card flex flex-col p-5 lg:col-span-6">
+        <div class="mb-3.5 flex items-center justify-between gap-2">
+          <div class="flex items-center gap-1.5">
+            <Sparkles class="h-4 w-4 text-violet-600 dark:text-violet-400" />
+            <h3 class="text-[14.5px] font-bold tracking-[-0.02em] text-[var(--ink)]">话术 A/B 转化归因榜</h3>
+          </div>
+          <button type="button" class="btn btn-xs" @click="emit('navigate', 'direct_list')">去测新话术</button>
+        </div>
+
+        <div
+          v-if="variantRoi.length === 0"
+          class="flex flex-1 flex-col items-center justify-center rounded-[11px] border border-dashed border-[var(--line)] bg-[var(--surface-alt)] p-6 text-center text-xs text-[var(--muted)]"
+        >
+          <p class="font-semibold text-[var(--ink)]">暂无话术变体归因样本</p>
+          <p class="mt-1 text-[11.5px]">
+            私信触达启用多文案轮播（主文案 + 变体 #2/#3）后，系统将自动追踪每套话术的回复率与成交率排行
+          </p>
+        </div>
+        <div v-else class="space-y-1.5">
+          <div
+            v-for="row in variantRoi.slice(0, 6)"
+            :key="row.variant"
+            class="rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3.5 py-2.5 text-xs"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <span class="truncate font-semibold text-[var(--ink)]" :title="row.variant">
+                {{ row.variant }}
+              </span>
+              <div class="flex shrink-0 items-center gap-2 tabular-nums">
+                <span class="text-[var(--muted)]">触达 {{ row.contacted }}</span>
+                <span class="text-amber-600 dark:text-amber-400">回复 {{ row.reply_rate_pct.toFixed(1) }}%</span>
+                <span class="badge badge-green">转化 {{ row.conversion_rate_pct.toFixed(1) }}%</span>
+              </div>
+            </div>
+            <div class="mt-2 flex items-center gap-2">
+              <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--surface)]">
+                <div
+                  class="h-full rounded-full bg-violet-500 transition-all duration-300"
+                  :style="{ width: `${Math.min(100, Math.round(row.reply_rate_pct))}%` }"
+                ></div>
+              </div>
+              <span class="shrink-0 tabular-nums text-[10.5px] text-[var(--muted)]">
+                回复 {{ row.replied }} · 成交 {{ row.converted }}
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Band 6B: 失败根因归因 + 团队客服工作量 -->
+    <section class="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
+      <!-- 6 列：失败根因分类归因 -->
+      <div class="card flex flex-col p-5 lg:col-span-6">
         <div class="mb-3.5 flex items-baseline justify-between gap-2">
           <div class="flex items-center gap-1.5">
             <Activity class="h-4 w-4 text-rose-600 dark:text-rose-400" />
@@ -1076,8 +1130,8 @@ const isSupportRole = computed(() => store.role === 'support')
         </div>
       </div>
 
-      <!-- 3 列：团队客服工作量 -->
-      <div class="card flex flex-col p-5" :class="isSupportRole ? 'lg:col-span-6' : 'lg:col-span-3'">
+      <!-- 6 列：团队客服工作量 -->
+      <div class="card flex flex-col p-5 lg:col-span-6">
         <div class="mb-3.5 flex items-baseline justify-between gap-2">
           <div class="flex items-center gap-1.5">
             <UserCheck class="h-4 w-4 text-[var(--accent)]" />

@@ -322,6 +322,7 @@ impl MysqlStore {
                 note VARCHAR(512) NOT NULL DEFAULT '',
                 follow_up_count INT NOT NULL DEFAULT 0,
                 last_contacted_at VARCHAR(32) NOT NULL DEFAULT '',
+                last_variant VARCHAR(128) NOT NULL DEFAULT '',
                 created_at VARCHAR(32) NOT NULL,
                 updated_at VARCHAR(32) NOT NULL,
                 KEY idx_lead_pool_tag (tag),
@@ -334,6 +335,7 @@ impl MysqlStore {
                 assignee VARCHAR(64) NOT NULL DEFAULT '',
                 note VARCHAR(512) NOT NULL DEFAULT '',
                 status VARCHAR(32) NOT NULL DEFAULT 'open',
+                follow_up_at VARCHAR(32) NOT NULL DEFAULT '',
                 updated_at VARCHAR(32) NOT NULL,
                 PRIMARY KEY (account_id, dialog_id),
                 KEY idx_dialog_notes_updated (updated_at)
@@ -448,6 +450,12 @@ impl MysqlStore {
         );
         let _ = conn.query_drop(
             "ALTER TABLE lead_pool ADD COLUMN last_contacted_at VARCHAR(32) NOT NULL DEFAULT ''",
+        );
+        let _ = conn.query_drop(
+            "ALTER TABLE lead_pool ADD COLUMN last_variant VARCHAR(128) NOT NULL DEFAULT ''",
+        );
+        let _ = conn.query_drop(
+            "ALTER TABLE dialog_notes ADD COLUMN follow_up_at VARCHAR(32) NOT NULL DEFAULT ''",
         );
         let _ = conn.query_drop("ALTER TABLE lead_pool ADD KEY idx_lead_pool_status (status)");
         Ok(())
@@ -1772,8 +1780,8 @@ impl MysqlStore {
             let stmt = tx.prep(
                 "INSERT INTO lead_pool(
                     user_id, username, name, phone, source_group, source, last_seen_label,
-                    is_premium, tag, status, note, follow_up_count, last_contacted_at, created_at, updated_at
-                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    is_premium, tag, status, note, follow_up_count, last_contacted_at, last_variant, created_at, updated_at
+                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                  ON DUPLICATE KEY UPDATE
                     username = IF(VALUES(username) != '', VALUES(username), username),
                     name = IF(VALUES(name) != '', VALUES(name), name),
@@ -1787,6 +1795,7 @@ impl MysqlStore {
                     note = IF(VALUES(note) != '', VALUES(note), note),
                     follow_up_count = GREATEST(COALESCE(follow_up_count, 0), VALUES(follow_up_count)),
                     last_contacted_at = IF(VALUES(last_contacted_at) != '', VALUES(last_contacted_at), COALESCE(last_contacted_at, '')),
+                    last_variant = IF(VALUES(last_variant) != '', VALUES(last_variant), COALESCE(last_variant, '')),
                     updated_at = VALUES(updated_at)",
             )?;
             for e in chunk {
@@ -1812,6 +1821,7 @@ impl MysqlStore {
                     e.note.clone().into(),
                     (e.follow_up_count as i64).into(),
                     e.last_contacted_at.clone().into(),
+                    e.last_variant.clone().into(),
                     e.created_at.clone().into(),
                     e.updated_at.clone().into(),
                 ];
@@ -1833,7 +1843,7 @@ impl MysqlStore {
         let mut sql = String::from(
             "SELECT user_id, username, name, phone, source_group, source, last_seen_label,
                     is_premium, tag, status, note, created_at, updated_at,
-                    COALESCE(follow_up_count, 0), COALESCE(last_contacted_at, '')
+                    COALESCE(follow_up_count, 0), COALESCE(last_contacted_at, ''), COALESCE(last_variant, '')
              FROM lead_pool WHERE 1=1",
         );
         let mut params: Vec<Value> = Vec::new();
@@ -1931,34 +1941,44 @@ impl MysqlStore {
         let row: Option<Row> = conn.exec_first(
             "SELECT user_id, username, name, phone, source_group, source, last_seen_label,
                     is_premium, tag, status, note, created_at, updated_at,
-                    COALESCE(follow_up_count, 0), COALESCE(last_contacted_at, '')
+                    COALESCE(follow_up_count, 0), COALESCE(last_contacted_at, ''), COALESCE(last_variant, '')
              FROM lead_pool WHERE user_id = ?",
             (user_id,),
         )?;
         Ok(row.map(map_lead_pool_row))
     }
 
-    pub fn record_lead_contacted(&self, user_id: i64, is_followup: bool) -> AppResult<bool> {
+    pub fn record_lead_contacted_with_variant(
+        &self,
+        user_id: i64,
+        is_followup: bool,
+        variant: Option<&str>,
+    ) -> AppResult<bool> {
         if user_id <= 0 {
             return Ok(false);
         }
         let mut conn = self.conn()?;
         let now = now_str();
+        let clean_variant: String = variant
+            .map(|s| s.trim().chars().take(80).collect())
+            .unwrap_or_default();
         let sql = if is_followup {
             "UPDATE lead_pool
              SET status = IF(status = 'new', 'contacted', status),
                  follow_up_count = COALESCE(follow_up_count, 0) + 1,
                  last_contacted_at = ?,
+                 last_variant = IF(? != '', ?, COALESCE(last_variant, '')),
                  updated_at = ?
              WHERE user_id = ?"
         } else {
             "UPDATE lead_pool
              SET status = IF(status = 'new', 'contacted', status),
                  last_contacted_at = ?,
+                 last_variant = IF(? != '', ?, COALESCE(last_variant, '')),
                  updated_at = ?
              WHERE user_id = ?"
         };
-        conn.exec_drop(sql, (&now, &now, user_id))?;
+        conn.exec_drop(sql, (&now, &clean_variant, &clean_variant, &now, user_id))?;
         Ok(conn.affected_rows() > 0)
     }
 
@@ -2046,7 +2066,7 @@ impl MysqlStore {
         let rows: Vec<DialogNoteRecord> =
             if let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
                 conn.exec_map(
-                    "SELECT account_id, dialog_id, assignee, note, status, updated_at
+                    "SELECT account_id, dialog_id, assignee, note, status, follow_up_at, updated_at
                      FROM dialog_notes WHERE account_id = ? ORDER BY updated_at DESC LIMIT 2000",
                     (aid,),
                     |mut r: Row| DialogNoteRecord {
@@ -2055,12 +2075,13 @@ impl MysqlStore {
                         assignee: col_str(&mut r, 2),
                         note: col_str(&mut r, 3),
                         status: col_str(&mut r, 4),
-                        updated_at: col_str(&mut r, 5),
+                        follow_up_at: col_str(&mut r, 5),
+                        updated_at: col_str(&mut r, 6),
                     },
                 )?
             } else {
                 conn.query_map(
-                    "SELECT account_id, dialog_id, assignee, note, status, updated_at
+                    "SELECT account_id, dialog_id, assignee, note, status, follow_up_at, updated_at
                      FROM dialog_notes ORDER BY updated_at DESC LIMIT 5000",
                     |mut r: Row| DialogNoteRecord {
                         account_id: col_str(&mut r, 0),
@@ -2068,7 +2089,8 @@ impl MysqlStore {
                         assignee: col_str(&mut r, 2),
                         note: col_str(&mut r, 3),
                         status: col_str(&mut r, 4),
-                        updated_at: col_str(&mut r, 5),
+                        follow_up_at: col_str(&mut r, 5),
+                        updated_at: col_str(&mut r, 6),
                     },
                 )?
             };
@@ -2082,7 +2104,7 @@ impl MysqlStore {
     ) -> AppResult<Option<DialogNoteRecord>> {
         let mut conn = self.conn()?;
         let row: Option<Row> = conn.exec_first(
-            "SELECT account_id, dialog_id, assignee, note, status, updated_at
+            "SELECT account_id, dialog_id, assignee, note, status, follow_up_at, updated_at
              FROM dialog_notes WHERE account_id = ? AND dialog_id = ?",
             (account_id, dialog_id),
         )?;
@@ -2092,19 +2114,21 @@ impl MysqlStore {
             assignee: col_str(&mut r, 2),
             note: col_str(&mut r, 3),
             status: col_str(&mut r, 4),
-            updated_at: col_str(&mut r, 5),
+            follow_up_at: col_str(&mut r, 5),
+            updated_at: col_str(&mut r, 6),
         }))
     }
 
     pub fn upsert_dialog_note(&self, rec: &DialogNoteRecord) -> AppResult<()> {
         let mut conn = self.conn()?;
         conn.exec_drop(
-            "INSERT INTO dialog_notes(account_id, dialog_id, assignee, note, status, updated_at)
-             VALUES(?, ?, ?, ?, ?, ?)
+            "INSERT INTO dialog_notes(account_id, dialog_id, assignee, note, status, follow_up_at, updated_at)
+             VALUES(?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
                 assignee = VALUES(assignee),
                 note = VALUES(note),
                 status = VALUES(status),
+                follow_up_at = VALUES(follow_up_at),
                 updated_at = VALUES(updated_at)",
             (
                 &rec.account_id,
@@ -2112,6 +2136,7 @@ impl MysqlStore {
                 &rec.assignee,
                 &rec.note,
                 &rec.status,
+                &rec.follow_up_at,
                 &rec.updated_at,
             ),
         )?;
@@ -3001,6 +3026,7 @@ fn map_lead_pool_row(mut r: Row) -> LeadPoolEntry {
     let status = col_str(&mut r, 9);
     let follow_up_count = col_i64(&mut r, 13).max(0) as u32;
     let last_contacted_at = col_str(&mut r, 14);
+    let last_variant = col_str(&mut r, 15);
     LeadPoolEntry {
         user_id: col_i64(&mut r, 0),
         username: col_str(&mut r, 1),
@@ -3019,6 +3045,7 @@ fn map_lead_pool_row(mut r: Row) -> LeadPoolEntry {
         note: col_str(&mut r, 10),
         follow_up_count,
         last_contacted_at,
+        last_variant,
         created_at: col_str(&mut r, 11),
         updated_at: col_str(&mut r, 12),
     }

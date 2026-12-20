@@ -963,6 +963,7 @@ pub(crate) fn execute_scheduled_job(
                                 capture_only: false,
                                 simulate_typing: pl.simulate_typing,
                                 followup_mode: true,
+                                standby_tag: String::new(),
                             };
                             let name = format!("[定时追单] {} ({total}人)", job.name);
                             let tagged = tag_scheduled_payload(

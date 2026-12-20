@@ -63,6 +63,23 @@ const senderPoolIds = ref<string[]>(
 const dailyLimitPerAccount = ref<number>(
   typeof initDraft.dailyLimitPerAccount === 'number' ? initDraft.dailyLimitPerAccount : 0,
 )
+const standbyTag = ref<string>(typeof initDraft.standbyTag === 'string' ? initDraft.standbyTag : '')
+const standbyTagOptions = computed(() => {
+  const counts = new Map<string, number>()
+  for (const a of store.accounts) {
+    if (a.status !== '可用') continue
+    for (const tg of a.tags || []) {
+      const clean = tg.trim()
+      if (clean) counts.set(clean, (counts.get(clean) || 0) + 1)
+    }
+  }
+  return [
+    { value: '', label: '不启用热备池' },
+    ...Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([tg, cnt]) => ({ value: tg, label: `热备池 #${tg} (${cnt} 可用号)` })),
+  ]
+})
 const taskName = ref<string>(typeof initDraft.taskName === 'string' ? initDraft.taskName : '')
 const contentMode = ref<'text' | 'photo' | 'document' | 'forward'>(
   initDraft.contentMode === 'photo' ||
@@ -570,6 +587,7 @@ async function submit() {
       capture_only: isCaptureOnly,
       simulate_typing: simulateTyping.value,
       followup_mode: props.mode === 'list' && followupMode.value,
+      standby_tag: standbyTag.value,
     })
     draftCtrl.runSilently(() => {
       taskName.value = ''
@@ -808,6 +826,19 @@ async function del(id: string) {
           >
             {{ accountLabel(a) }}
           </button>
+        </div>
+        <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)]/70 pt-2">
+          <span class="text-[11.5px] text-[var(--muted)]">
+            掉号热备替补池（当发送号永久受限/掉线时自动从指定标签拉起健康号顶替入池）
+          </span>
+          <AppSelect
+            v-model="standbyTag"
+            :options="standbyTagOptions"
+            size="xs"
+            fit
+            align="right"
+            :menu-min-width="190"
+          />
         </div>
       </div>
 

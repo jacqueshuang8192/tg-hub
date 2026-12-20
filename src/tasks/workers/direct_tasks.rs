@@ -215,6 +215,7 @@ pub(super) async fn run_direct(
 
     // Initialize sender pool entries
     let mut sender_pool: Vec<SenderPoolEntry> = Vec::new();
+    let mut used_sender_ids: HashSet<String> = HashSet::new();
     for sid in unique_sender_ids {
         let same = sid == cfg.reader_account_id;
         let Some(acc) = (if same {
@@ -224,6 +225,7 @@ pub(super) async fn run_direct(
         }) else {
             continue;
         };
+        used_sender_ids.insert(acc.id.clone());
         let initial_sent = today_quotas
             .get(&acc.id)
             .map(|q| q.direct_sent)
@@ -672,6 +674,7 @@ pub(super) async fn run_direct(
                 note: lead_note,
                 follow_up_count: 0,
                 last_contacted_at: String::new(),
+                last_variant: String::new(),
                 created_at: now_ts_str.clone(),
                 updated_at: now_ts_str,
             }]);
@@ -1118,12 +1121,27 @@ pub(super) async fn run_direct(
             );
 
             let target_key = format!("dm:{}", rec.user_id);
-            let text_override: Option<&str> = if text_pool.len() > 1 {
-                text_pool
-                    .get((seq as usize).saturating_sub(1) % text_pool.len())
-                    .map(String::as_str)
+            let campaign_prefix: String = task.name.trim().chars().take(24).collect();
+            let (text_override, variant_label): (Option<&str>, String) = if text_pool.len() > 1 {
+                let v_idx = (seq as usize).saturating_sub(1) % text_pool.len();
+                let v_tag = if v_idx == 0 {
+                    "主文案".to_string()
+                } else {
+                    format!("变体 #{}", v_idx + 1)
+                };
+                let lbl = if campaign_prefix.is_empty() {
+                    v_tag
+                } else {
+                    format!("{campaign_prefix} · {v_tag}")
+                };
+                (text_pool.get(v_idx).map(String::as_str), lbl)
             } else {
-                None
+                let lbl = if campaign_prefix.is_empty() {
+                    "主文案".to_string()
+                } else {
+                    format!("{campaign_prefix} · 主文案")
+                };
+                (None, lbl)
             };
             let outcome = {
                 let entry = &mut sender_pool[s_idx];
@@ -1170,10 +1188,12 @@ pub(super) async fn run_direct(
                     if use_ledger && !cfg.followup_mode {
                         let _ = mgr.storage.dedup_mark_sent(rec.user_id);
                     }
-                    // 若该用户在本地线索池中，记录触达时间、自动推进 new -> contacted，追单模式同步累加 follow_up_count
-                    let _ = mgr
-                        .storage
-                        .record_lead_contacted(rec.user_id, cfg.followup_mode);
+                    // 若该用户在本地线索池中，记录触达时间、本次命中的话术变体归因并自动推进 new -> contacted（追单模式累加 follow_up_count）
+                    let _ = mgr.storage.record_lead_contacted_with_variant(
+                        rec.user_id,
+                        cfg.followup_mode,
+                        Some(&variant_label),
+                    );
                     let final_note = if cfg.followup_mode {
                         format!("[二次追单] {note}")
                     } else {
@@ -1255,6 +1275,46 @@ pub(super) async fn run_direct(
                     if !sender_pool[s_idx].same_as_reader {
                         sender_pool[s_idx].lease = None;
                         sender_pool[s_idx].client = None;
+                    }
+                    // 7×24 热备发送池自动顶替：若配置了热备标签池，拉起新健康号无缝加入发送池接续投递
+                    if !cfg.standby_tag.trim().is_empty() {
+                        if let Some(standby_acc) = super::pick_standby_account(
+                            &mgr.storage,
+                            &cfg.standby_tag,
+                            &used_sender_ids,
+                        ) {
+                            used_sender_ids.insert(standby_acc.id.clone());
+                            let standby_label = standby_acc.display_label();
+                            let standby_phone = standby_acc.phone.clone();
+                            let standby_sent = mgr
+                                .storage
+                                .get_daily_quotas_for_day(&cur_day)
+                                .ok()
+                                .and_then(|m| m.get(&standby_acc.id).map(|q| q.direct_sent))
+                                .unwrap_or(0);
+                            sender_pool.push(SenderPoolEntry {
+                                account: standby_acc,
+                                same_as_reader: false,
+                                lease: None,
+                                client: None,
+                                uid: 0,
+                                forward_src: None,
+                                photo_cache: HashMap::new(),
+                                sent_today: standby_sent,
+                                sent_day: cur_day.clone(),
+                                retire_state: SenderRetireState::Active,
+                            });
+                            let fo_note = format!(
+                                "原发送号 {sender_label} 异常隔离，热备池「#{}」已自动顶替加入 {standby_label}",
+                                cfg.standby_tag.trim()
+                            );
+                            mgr.append_log(&standby_phone, "单发号池热备切换", "成功", &fo_note);
+                            mgr.notify_alert(
+                                "account_error",
+                                format!("私信发送池热备已顶替 ({standby_label})"),
+                                fo_note,
+                            );
+                        }
                     }
                     let remaining_recoverable = sender_pool
                         .iter()

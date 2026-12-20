@@ -226,6 +226,7 @@ impl SqliteStore {
                  note TEXT NOT NULL DEFAULT '',
                  follow_up_count INTEGER NOT NULL DEFAULT 0,
                  last_contacted_at TEXT NOT NULL DEFAULT '',
+                 last_variant TEXT NOT NULL DEFAULT '',
                  created_at TEXT NOT NULL,
                  updated_at TEXT NOT NULL
              );
@@ -238,6 +239,7 @@ impl SqliteStore {
                  assignee TEXT NOT NULL DEFAULT '',
                  note TEXT NOT NULL DEFAULT '',
                  status TEXT NOT NULL DEFAULT 'open',
+                 follow_up_at TEXT NOT NULL DEFAULT '',
                  updated_at TEXT NOT NULL,
                  PRIMARY KEY (account_id, dialog_id)
              );
@@ -366,6 +368,14 @@ impl SqliteStore {
         );
         let _ = conn.execute(
             "ALTER TABLE lead_pool ADD COLUMN status TEXT NOT NULL DEFAULT 'new'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE lead_pool ADD COLUMN last_variant TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE dialog_notes ADD COLUMN follow_up_at TEXT NOT NULL DEFAULT ''",
             [],
         );
         let _ = conn.execute(
@@ -759,41 +769,58 @@ impl SqliteStore {
 
             if table_exists("lead_pool") {
                 let mut has_crm_cols = false;
+                let mut has_followup_cols = false;
+                let mut has_variant_col = false;
                 if let Ok(mut p) = conn.prepare("PRAGMA table_info(lead_pool)") {
                     if let Ok(cols) = p.query_map([], |r| r.get::<_, String>(1)) {
                         for c in cols.flatten() {
                             if c == "status" {
                                 has_crm_cols = true;
+                            } else if c == "last_contacted_at" {
+                                has_followup_cols = true;
+                            } else if c == "last_variant" {
+                                has_variant_col = true;
                             }
                         }
                     }
                 }
-                if has_crm_cols {
-                    let mut stmt = conn.prepare(
-                        "SELECT user_id, username, name, phone, source_group, source, last_seen_label,
-                                is_premium, tag, status, note, created_at, updated_at
-                         FROM lead_pool ORDER BY updated_at DESC",
-                    )?;
-                    for row in stmt.query_map([], map_lead_pool_row)? {
-                        snap.lead_pool.push(row?);
-                    }
+                let sql = if has_crm_cols && has_followup_cols && has_variant_col {
+                    "SELECT user_id, username, name, phone, source_group, source, last_seen_label,
+                            is_premium, tag, status, note, created_at, updated_at,
+                            COALESCE(follow_up_count, 0), COALESCE(last_contacted_at, ''), COALESCE(last_variant, '')
+                     FROM lead_pool ORDER BY updated_at DESC"
+                } else if has_crm_cols && has_followup_cols {
+                    "SELECT user_id, username, name, phone, source_group, source, last_seen_label,
+                            is_premium, tag, status, note, created_at, updated_at,
+                            COALESCE(follow_up_count, 0), COALESCE(last_contacted_at, ''), ''
+                     FROM lead_pool ORDER BY updated_at DESC"
+                } else if has_crm_cols {
+                    "SELECT user_id, username, name, phone, source_group, source, last_seen_label,
+                            is_premium, tag, status, note, created_at, updated_at, 0, '', ''
+                     FROM lead_pool ORDER BY updated_at DESC"
                 } else {
-                    let mut stmt = conn.prepare(
-                        "SELECT user_id, username, name, phone, source_group, source, last_seen_label,
-                                is_premium, tag, 'new', '', created_at, updated_at
-                         FROM lead_pool ORDER BY updated_at DESC",
-                    )?;
-                    for row in stmt.query_map([], map_lead_pool_row)? {
-                        snap.lead_pool.push(row?);
-                    }
+                    "SELECT user_id, username, name, phone, source_group, source, last_seen_label,
+                            is_premium, tag, 'new', '', created_at, updated_at, 0, '', ''
+                     FROM lead_pool ORDER BY updated_at DESC"
+                };
+                let mut stmt = conn.prepare(sql)?;
+                for row in stmt.query_map([], map_lead_pool_row)? {
+                    snap.lead_pool.push(row?);
                 }
             }
 
             if table_exists("dialog_notes") {
-                let mut stmt = conn.prepare(
-                    "SELECT account_id, dialog_id, assignee, note, status, updated_at
-                     FROM dialog_notes ORDER BY updated_at DESC",
-                )?;
+                let has_follow_up = conn
+                    .prepare("SELECT follow_up_at FROM dialog_notes LIMIT 1")
+                    .is_ok();
+                let sql = if has_follow_up {
+                    "SELECT account_id, dialog_id, assignee, note, status, follow_up_at, updated_at
+                     FROM dialog_notes ORDER BY updated_at DESC"
+                } else {
+                    "SELECT account_id, dialog_id, assignee, note, status, '', updated_at
+                     FROM dialog_notes ORDER BY updated_at DESC"
+                };
+                let mut stmt = conn.prepare(sql)?;
                 for row in stmt.query_map([], |r| {
                     Ok(DialogNoteRecord {
                         account_id: r.get(0)?,
@@ -801,7 +828,8 @@ impl SqliteStore {
                         assignee: r.get(2)?,
                         note: r.get(3)?,
                         status: r.get(4)?,
-                        updated_at: r.get(5)?,
+                        follow_up_at: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                        updated_at: r.get(6)?,
                     })
                 })? {
                     snap.dialog_notes.push(row?);
@@ -2114,8 +2142,8 @@ impl SqliteStore {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO lead_pool(
                     user_id, username, name, phone, source_group, source, last_seen_label,
-                    is_premium, tag, status, note, follow_up_count, last_contacted_at, created_at, updated_at
-                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+                    is_premium, tag, status, note, follow_up_count, last_contacted_at, last_variant, created_at, updated_at
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
                  ON CONFLICT(user_id) DO UPDATE SET
                     username = CASE WHEN excluded.username != '' THEN excluded.username ELSE lead_pool.username END,
                     name = CASE WHEN excluded.name != '' THEN excluded.name ELSE lead_pool.name END,
@@ -2129,6 +2157,7 @@ impl SqliteStore {
                     note = CASE WHEN excluded.note != '' THEN excluded.note ELSE lead_pool.note END,
                     follow_up_count = MAX(COALESCE(lead_pool.follow_up_count, 0), excluded.follow_up_count),
                     last_contacted_at = CASE WHEN excluded.last_contacted_at != '' THEN excluded.last_contacted_at ELSE COALESCE(lead_pool.last_contacted_at, '') END,
+                    last_variant = CASE WHEN excluded.last_variant != '' THEN excluded.last_variant ELSE COALESCE(lead_pool.last_variant, '') END,
                     updated_at = excluded.updated_at",
             )?;
             for e in entries {
@@ -2154,6 +2183,7 @@ impl SqliteStore {
                     e.note,
                     e.follow_up_count as i64,
                     e.last_contacted_at,
+                    e.last_variant,
                     e.created_at,
                     e.updated_at,
                 ])?;
@@ -2179,7 +2209,7 @@ impl SqliteStore {
         let mut sql = String::from(
             "SELECT user_id, username, name, phone, source_group, source, last_seen_label,
                     is_premium, tag, status, note, created_at, updated_at,
-                    COALESCE(follow_up_count, 0), COALESCE(last_contacted_at, '')
+                    COALESCE(follow_up_count, 0), COALESCE(last_contacted_at, ''), COALESCE(last_variant, '')
              FROM lead_pool WHERE 1=1",
         );
         let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
@@ -2283,7 +2313,7 @@ impl SqliteStore {
             .query_row(
                 "SELECT user_id, username, name, phone, source_group, source, last_seen_label,
                         is_premium, tag, status, note, created_at, updated_at,
-                        COALESCE(follow_up_count, 0), COALESCE(last_contacted_at, '')
+                        COALESCE(follow_up_count, 0), COALESCE(last_contacted_at, ''), COALESCE(last_variant, '')
                  FROM lead_pool WHERE user_id = ?1",
                 params![user_id],
                 map_lead_pool_row,
@@ -2292,28 +2322,38 @@ impl SqliteStore {
         Ok(res)
     }
 
-    /// 记录私信触达 / 二次追单成功：更新 `last_contacted_at`，必要时推进 `new -> contacted` 并累加 `follow_up_count`。
-    pub fn record_lead_contacted(&self, user_id: i64, is_followup: bool) -> AppResult<bool> {
+    /// 记录私信触达 / 二次追单成功：更新 `last_contacted_at` 及可选话术变体归因 `last_variant`，必要时推进 `new -> contacted` 并累加 `follow_up_count`。
+    pub fn record_lead_contacted_with_variant(
+        &self,
+        user_id: i64,
+        is_followup: bool,
+        variant: Option<&str>,
+    ) -> AppResult<bool> {
         if user_id <= 0 {
             return Ok(false);
         }
         let conn = self.db.lock().unwrap();
         let now = now_str();
+        let clean_variant: String = variant
+            .map(|s| s.trim().chars().take(80).collect())
+            .unwrap_or_default();
         let sql = if is_followup {
             "UPDATE lead_pool
              SET status = CASE WHEN status = 'new' THEN 'contacted' ELSE status END,
                  follow_up_count = COALESCE(follow_up_count, 0) + 1,
                  last_contacted_at = ?1,
+                 last_variant = CASE WHEN ?2 != '' THEN ?2 ELSE COALESCE(last_variant, '') END,
                  updated_at = ?1
-             WHERE user_id = ?2"
+             WHERE user_id = ?3"
         } else {
             "UPDATE lead_pool
              SET status = CASE WHEN status = 'new' THEN 'contacted' ELSE status END,
                  last_contacted_at = ?1,
+                 last_variant = CASE WHEN ?2 != '' THEN ?2 ELSE COALESCE(last_variant, '') END,
                  updated_at = ?1
-             WHERE user_id = ?2"
+             WHERE user_id = ?3"
         };
-        let n = conn.execute(sql, params![now, user_id])?;
+        let n = conn.execute(sql, params![now, clean_variant, user_id])?;
         Ok(n > 0)
     }
 
@@ -2396,7 +2436,7 @@ impl SqliteStore {
         let mut out = Vec::new();
         if let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
             let mut stmt = conn.prepare(
-                "SELECT account_id, dialog_id, assignee, note, status, updated_at
+                "SELECT account_id, dialog_id, assignee, note, status, follow_up_at, updated_at
                  FROM dialog_notes WHERE account_id = ?1 ORDER BY updated_at DESC LIMIT 2000",
             )?;
             for row in stmt.query_map(params![aid], |r| {
@@ -2406,14 +2446,15 @@ impl SqliteStore {
                     assignee: r.get(2)?,
                     note: r.get(3)?,
                     status: r.get(4)?,
-                    updated_at: r.get(5)?,
+                    follow_up_at: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    updated_at: r.get(6)?,
                 })
             })? {
                 out.push(row?);
             }
         } else {
             let mut stmt = conn.prepare(
-                "SELECT account_id, dialog_id, assignee, note, status, updated_at
+                "SELECT account_id, dialog_id, assignee, note, status, follow_up_at, updated_at
                  FROM dialog_notes ORDER BY updated_at DESC LIMIT 5000",
             )?;
             for row in stmt.query_map([], |r| {
@@ -2423,7 +2464,8 @@ impl SqliteStore {
                     assignee: r.get(2)?,
                     note: r.get(3)?,
                     status: r.get(4)?,
-                    updated_at: r.get(5)?,
+                    follow_up_at: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    updated_at: r.get(6)?,
                 })
             })? {
                 out.push(row?);
@@ -2440,7 +2482,7 @@ impl SqliteStore {
         let conn = self.db.lock().unwrap();
         let res = conn
             .query_row(
-                "SELECT account_id, dialog_id, assignee, note, status, updated_at
+                "SELECT account_id, dialog_id, assignee, note, status, follow_up_at, updated_at
                  FROM dialog_notes WHERE account_id = ?1 AND dialog_id = ?2",
                 params![account_id, dialog_id],
                 |r| {
@@ -2450,7 +2492,8 @@ impl SqliteStore {
                         assignee: r.get(2)?,
                         note: r.get(3)?,
                         status: r.get(4)?,
-                        updated_at: r.get(5)?,
+                        follow_up_at: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                        updated_at: r.get(6)?,
                     })
                 },
             )
@@ -2461,12 +2504,13 @@ impl SqliteStore {
     pub fn upsert_dialog_note(&self, rec: &DialogNoteRecord) -> AppResult<()> {
         let conn = self.db.lock().unwrap();
         conn.execute(
-            "INSERT INTO dialog_notes(account_id, dialog_id, assignee, note, status, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO dialog_notes(account_id, dialog_id, assignee, note, status, follow_up_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(account_id, dialog_id) DO UPDATE SET
                 assignee = excluded.assignee,
                 note = excluded.note,
                 status = excluded.status,
+                follow_up_at = excluded.follow_up_at,
                 updated_at = excluded.updated_at",
             params![
                 rec.account_id,
@@ -2474,6 +2518,7 @@ impl SqliteStore {
                 rec.assignee,
                 rec.note,
                 rec.status,
+                rec.follow_up_at,
                 rec.updated_at,
             ],
         )?;
@@ -3157,6 +3202,7 @@ fn map_lead_pool_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LeadPoolEntry> {
     let status: String = r.get(9)?;
     let follow_up_count: i64 = r.get(13).unwrap_or(0);
     let last_contacted_at: String = r.get(14).unwrap_or_default();
+    let last_variant: String = r.get(15).unwrap_or_default();
     Ok(LeadPoolEntry {
         user_id: r.get(0)?,
         username: r.get(1)?,
@@ -3175,6 +3221,7 @@ fn map_lead_pool_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LeadPoolEntry> {
         note: r.get(10)?,
         follow_up_count: follow_up_count.max(0) as u32,
         last_contacted_at,
+        last_variant,
         created_at: r.get(11)?,
         updated_at: r.get(12)?,
     })

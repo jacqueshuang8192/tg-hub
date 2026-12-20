@@ -679,6 +679,47 @@ fn test_mysql_storage_full_roundtrip() {
     assert_eq!(toggled.auto_assign_to, "__round_robin__");
     assert_eq!(st.list_auto_reply_rules().unwrap().len(), 1);
     assert!(st.delete_auto_reply_rule("mysql_ar_1").unwrap());
+    // MySQL 校验 DialogNoteRecord.follow_up_at 与 LeadPoolEntry.last_variant 读写闭环
+    st.upsert_dialog_note(&crate::models::DialogNoteRecord {
+        account_id: "mysql_acc_1".into(),
+        dialog_id: 55101,
+        assignee: "admin".into(),
+        note: "MySQL 回访跟进".into(),
+        status: "following".into(),
+        follow_up_at: "2026-12-31 10:30".into(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    let loaded_dn = st.get_dialog_note("mysql_acc_1", 55101).unwrap().unwrap();
+    assert_eq!(loaded_dn.follow_up_at, "2026-12-31 10:30");
+    st.upsert_leads(&[crate::models::LeadPoolEntry {
+        user_id: 55101,
+        username: "mysql_lead".into(),
+        name: "MySQL Lead".into(),
+        phone: String::new(),
+        source_group: "测试群".into(),
+        source: "member".into(),
+        last_seen_label: "在线".into(),
+        is_premium: false,
+        tag: "VIP".into(),
+        status: "new".into(),
+        note: String::new(),
+        follow_up_count: 0,
+        last_contacted_at: String::new(),
+        last_variant: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    }])
+    .unwrap();
+    assert!(
+        st.record_lead_contacted_with_variant(55101, false, Some("新品活动 · 变体 #2"))
+            .unwrap()
+    );
+    let loaded_lead = st.get_lead_by_user_id(55101).unwrap().unwrap();
+    assert_eq!(loaded_lead.last_variant, "新品活动 · 变体 #2");
+    assert_eq!(loaded_lead.status, "contacted");
+    assert!(st.delete_dialog_note("mysql_acc_1", 55101).unwrap());
+    assert_eq!(st.delete_leads(&[55101]).unwrap(), 1);
     assert!(
         st.find_account_by_phone_or_path("+8613900001111", "/nonexistent")
             .unwrap()
@@ -3674,6 +3715,7 @@ fn test_round14_plan_b_protocol_and_business_upgrades() {
             note: String::new(),
             follow_up_count: 0,
             last_contacted_at: String::new(),
+            last_variant: String::new(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -3691,6 +3733,7 @@ fn test_round14_plan_b_protocol_and_business_upgrades() {
             note: String::new(),
             follow_up_count: 0,
             last_contacted_at: String::new(),
+            last_variant: String::new(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -3924,6 +3967,7 @@ fn test_round15_stage_abc_business_suite() {
             note: String::new(),
             follow_up_count: 0,
             last_contacted_at: String::new(),
+            last_variant: String::new(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -3941,6 +3985,7 @@ fn test_round15_stage_abc_business_suite() {
             note: String::new(),
             follow_up_count: 0,
             last_contacted_at: String::new(),
+            last_variant: String::new(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -3958,6 +4003,7 @@ fn test_round15_stage_abc_business_suite() {
             note: String::new(),
             follow_up_count: 0,
             last_contacted_at: String::new(),
+            last_variant: String::new(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -4003,6 +4049,7 @@ fn test_round15_stage_abc_business_suite() {
         assignee: "support01".into(),
         note: "需要发英文报价单".into(),
         status: "following".into(),
+        follow_up_at: String::new(),
         updated_at: now.clone(),
     };
     st.upsert_dialog_note(&dn).unwrap();
@@ -4288,6 +4335,7 @@ fn test_round16_ha_security_and_crm_suite() {
         assignee: "kf1".into(),
         note: "高意向".into(),
         status: "following".into(),
+        follow_up_at: String::new(),
         updated_at: now.clone(),
     };
     let px = ProxyPoolEntry {
@@ -4434,6 +4482,7 @@ fn test_round16_ha_security_and_crm_suite() {
         note: "已成交".into(),
         follow_up_count: 0,
         last_contacted_at: String::new(),
+        last_variant: String::new(),
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -4452,6 +4501,7 @@ fn test_round16_ha_security_and_crm_suite() {
         note: String::new(),
         follow_up_count: 0,
         last_contacted_at: String::new(),
+        last_variant: String::new(),
         created_at: now.clone(),
         updated_at: now,
     };
@@ -4836,6 +4886,7 @@ fn test_round19_enterprise_ops_suite() {
             note: String::new(),
             follow_up_count: 0,
             last_contacted_at: String::new(),
+            last_variant: String::new(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -4853,6 +4904,7 @@ fn test_round19_enterprise_ops_suite() {
             note: "已付款".into(),
             follow_up_count: 0,
             last_contacted_at: String::new(),
+            last_variant: String::new(),
             created_at: now.clone(),
             updated_at: now.clone(),
         },
@@ -4879,6 +4931,7 @@ fn test_round19_enterprise_ops_suite() {
         assignee: "eu_support".into(),
         note: "等待报价确认".into(),
         status: "following".into(),
+        follow_up_at: String::new(),
         updated_at: now.clone(),
     })
     .unwrap();
@@ -5112,6 +5165,7 @@ fn test_round20_abc_full_suite() {
             note: String::new(),
             follow_up_count: 0,
             last_contacted_at: old_ts.clone(),
+            last_variant: String::new(),
             created_at: old_ts.clone(),
             updated_at: old_ts.clone(),
         },
@@ -5129,6 +5183,7 @@ fn test_round20_abc_full_suite() {
             note: String::new(),
             follow_up_count: 0,
             last_contacted_at: fresh_ts.clone(),
+            last_variant: String::new(),
             created_at: fresh_ts.clone(),
             updated_at: fresh_ts.clone(),
         },
@@ -5146,6 +5201,7 @@ fn test_round20_abc_full_suite() {
             note: String::new(),
             follow_up_count: 0,
             last_contacted_at: old_ts.clone(),
+            last_variant: String::new(),
             created_at: old_ts.clone(),
             updated_at: old_ts,
         },
@@ -5792,6 +5848,7 @@ fn test_round26_broadcast_anticollision_group_dir_and_ar_crm() {
         assignee: "cs_alice".into(),
         note: "已有历史备注".into(),
         status: "following".into(),
+        follow_up_at: String::new(),
         updated_at: now.clone(),
     })
     .unwrap();
@@ -5802,6 +5859,7 @@ fn test_round26_broadcast_anticollision_group_dir_and_ar_crm() {
         assignee: String::new(),
         note: "老客户，询价过两次".into(),
         status: "open".into(),
+        follow_up_at: String::new(),
         updated_at: now.clone(),
     })
     .unwrap();
@@ -5868,6 +5926,7 @@ fn test_round26_broadcast_anticollision_group_dir_and_ar_crm() {
         note: String::new(),
         follow_up_count: 1,
         last_contacted_at: now.clone(),
+        last_variant: String::new(),
         created_at: now.clone(),
         updated_at: now.clone(),
     }])
@@ -5880,6 +5939,178 @@ fn test_round26_broadcast_anticollision_group_dir_and_ar_crm() {
     assert!(role_allows_route("operator", "PUT", "/api/groups/directory/-100888/meta"));
     assert!(role_allows_route("operator", "POST", "/api/groups/directory/batch-tags"));
     assert!(!role_allows_route("support", "GET", "/api/groups/directory"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&tmp2);
+}
+
+#[test]
+fn test_round27_inbox_sla_variant_roi_and_standby_failover() {
+    use std::collections::HashSet;
+    use crate::auth::role_allows_route;
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, DialogNoteRecord, LeadPoolEntry,
+    };
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::workers::pick_standby_account;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r27_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("tg_panel.sqlite3"),
+        tmp.join("detection_sent.sqlite3"),
+        tmp.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let now = now_str();
+
+    // 1. 项 B：对话回访提醒（follow_up_at）SQLite 持久化、ZIP 备份还原与收件箱均衡派单 RBAC
+    st.upsert_dialog_note(&DialogNoteRecord {
+        account_id: "acc_1".into(),
+        dialog_id: 88001,
+        assignee: "cs_alice".into(),
+        note: "客户说下午两点再确认方案".into(),
+        status: "following".into(),
+        follow_up_at: "2026-12-20 14:00".into(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    let dn = st.get_dialog_note("acc_1", 88001).unwrap().unwrap();
+    assert_eq!(dn.follow_up_at, "2026-12-20 14:00");
+
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let zip_bytes = st.build_backup_zip_for_config(&cfg).unwrap();
+    let tmp2 = std::env::temp_dir().join(format!("tg_panel_r27_res_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp2).unwrap();
+    let st2 = Storage::open(
+        tmp2.join("tg_panel.sqlite3"),
+        tmp2.join("detection_sent.sqlite3"),
+        tmp2.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let rep = st2.restore_from_backup_zip(&zip_bytes).unwrap();
+    assert_eq!(rep.dialog_notes, 1);
+    assert_eq!(
+        st2.get_dialog_note("acc_1", 88001).unwrap().unwrap().follow_up_at,
+        "2026-12-20 14:00"
+    );
+    assert!(role_allows_route("support", "POST", "/api/inbox/auto-assign"));
+    assert!(role_allows_route("operator", "POST", "/api/inbox/auto-assign"));
+    assert!(role_allows_route("admin", "POST", "/api/inbox/auto-assign"));
+
+    // 2. 项 E1：话术 A/B 变体归因落库与 Dashboard variant_roi 转化率排行
+    let mk_lead = |uid: i64, status: &str| LeadPoolEntry {
+        user_id: uid,
+        username: format!("u_{uid}"),
+        name: format!("User {uid}"),
+        phone: String::new(),
+        source_group: "主群".into(),
+        source: "member".into(),
+        last_seen_label: "在线".into(),
+        is_premium: false,
+        tag: "大促".into(),
+        status: status.into(),
+        note: String::new(),
+        follow_up_count: 0,
+        last_contacted_at: String::new(),
+        last_variant: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_leads(&[
+        mk_lead(99001, "new"),
+        mk_lead(99002, "new"),
+        mk_lead(99003, "new"),
+        mk_lead(99004, "new"),
+    ])
+    .unwrap();
+    // 变体 #1 触达 2 人：0 成交 1 回复；变体 #2 触达 2 人：1 成交 1 回复（回复率 100%，转化率 50%，应排第一）
+    st.record_lead_contacted_with_variant(99001, false, Some("大促 · 主文案"))
+        .unwrap();
+    st.record_lead_contacted_with_variant(99002, false, Some("大促 · 主文案"))
+        .unwrap();
+    st.update_lead_crm(99002, Some("replied"), None, None).unwrap();
+
+    st.record_lead_contacted_with_variant(99003, false, Some("大促 · 变体 #2"))
+        .unwrap();
+    st.record_lead_contacted_with_variant(99004, false, Some("大促 · 变体 #2"))
+        .unwrap();
+    st.update_lead_crm(99003, Some("converted"), None, None).unwrap();
+    st.update_lead_crm(99004, Some("replied"), None, None).unwrap();
+
+    let analytics = st.compute_dashboard_analytics(7, &[], &[]).unwrap();
+    assert_eq!(analytics.variant_roi.len(), 2);
+    assert_eq!(analytics.variant_roi[0].variant, "大促 · 变体 #2");
+    assert_eq!(analytics.variant_roi[0].contacted, 2);
+    assert_eq!(analytics.variant_roi[0].replied, 2);
+    assert_eq!(analytics.variant_roi[0].converted, 1);
+    assert!((analytics.variant_roi[0].reply_rate_pct - 100.0).abs() < 0.1);
+    assert!((analytics.variant_roi[0].conversion_rate_pct - 50.0).abs() < 0.1);
+    assert_eq!(analytics.variant_roi[1].variant, "大促 · 主文案");
+    assert_eq!(analytics.variant_roi[1].replied, 1);
+    assert_eq!(analytics.variant_roi[1].converted, 0);
+
+    // 3. 项 E2：7×24 热备池账号筛选（仅选可用且未受限、标签匹配忽略大小写且未在本任务使用过）
+    let mk_acc = |id: &str, status: &str, restriction: &str, tags: Vec<&str>, created: &str| {
+        AccountRecord {
+            id: id.into(),
+            session_path: format!("/tmp/{id}.session"),
+            json_path: String::new(),
+            phone: format!("+1000{id}"),
+            fingerprint: id.into(),
+            name: id.into(),
+            username: id.into(),
+            status: status.into(),
+            about: None,
+            restriction_status: restriction.into(),
+            restriction_checked_at: String::new(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            connection: AccountConnection::default(),
+            remark: String::new(),
+            is_master: false,
+            tags: tags.into_iter().map(String::from).collect(),
+            created_at: created.into(),
+            updated_at: created.into(),
+        }
+    };
+    // 不可用、受限、已使用、标签不匹配均应跳过，精准挑中 sb_ok_1，再排除后挑中 sb_ok_2
+    st.upsert_account(&mk_acc("sb_dead", "登录失效", "正常", vec!["standby"], "2026-01-01 00:00:00"))
+        .unwrap();
+    st.upsert_account(&mk_acc("sb_spam", "可用", "双向受限", vec!["standby"], "2026-01-02 00:00:00"))
+        .unwrap();
+    st.upsert_account(&mk_acc("sb_other", "可用", "正常", vec!["other"], "2026-01-03 00:00:00"))
+        .unwrap();
+    st.upsert_account(&mk_acc("sb_used", "可用", "正常", vec!["Standby"], "2026-01-04 00:00:00"))
+        .unwrap();
+    st.upsert_account(&mk_acc("sb_ok_1", "可用", "正常", vec!["STANDBY"], "2026-01-05 00:00:00"))
+        .unwrap();
+    st.upsert_account(&mk_acc("sb_ok_2", "可用", "正常", vec!["standby"], "2026-01-06 00:00:00"))
+        .unwrap();
+
+    let mut used = HashSet::from(["sb_used".to_string()]);
+    let first = pick_standby_account(&st, "standby", &used).unwrap();
+    assert_eq!(first.id, "sb_ok_1");
+    used.insert(first.id);
+    let second = pick_standby_account(&st, "standby", &used).unwrap();
+    assert_eq!(second.id, "sb_ok_2");
+    used.insert(second.id);
+    assert!(pick_standby_account(&st, "standby", &used).is_none());
 
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&tmp2);

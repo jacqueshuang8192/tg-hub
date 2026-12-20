@@ -42,7 +42,25 @@ const appendFooter = ref('')
 
 const aiRewrite = ref(false)
 const aiPrompt = ref('')
+const standbyTag = ref('')
 const launching = ref(false)
+
+const standbyTagOptions = computed(() => {
+  const counts = new Map<string, number>()
+  for (const a of store.accounts) {
+    if (a.status !== '可用') continue
+    for (const tg of a.tags || []) {
+      const clean = tg.trim()
+      if (clean) counts.set(clean, (counts.get(clean) || 0) + 1)
+    }
+  }
+  return [
+    { value: '', label: '不启用热备接管' },
+    ...Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([tg, cnt]) => ({ value: tg, label: `热备池 #${tg} (${cnt} 可用号)` })),
+  ]
+})
 
 // 可复用搬运方案预设
 const presets = ref<RelayPreset[]>([])
@@ -288,6 +306,7 @@ async function startRelay() {
       silent: silent.value,
       active_start: activeStart.value.trim() || null,
       active_end: activeEnd.value.trim() || null,
+      standby_tag: standbyTag.value,
     })
     toast('7×24 频道实时搬运任务已启动（已记录最新水位）', 'success')
     store.detailTaskId = task.id
@@ -536,6 +555,20 @@ async function del(id: string) {
               placeholder="例如：将英文快讯精准翻译为简练中文财经播报，保留所有数字和币种符号"
             />
           </div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)]/70 pt-2.5">
+          <span class="text-[11.5px] text-[var(--muted)]">
+            发布号掉线热备标签池（跨号发布账号失效时自动从热备池拉起健康号接管目标发布）
+          </span>
+          <AppSelect
+            v-model="standbyTag"
+            :options="standbyTagOptions"
+            size="xs"
+            fit
+            align="right"
+            :menu-min-width="190"
+          />
         </div>
       </div>
 

@@ -8,8 +8,10 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
+  ArrowUpDown,
   Bell,
   Bookmark,
+  Clock,
   Copy,
   Inbox,
   KeyRound,
@@ -17,6 +19,7 @@ import {
   RefreshCw,
   Search,
   Shield,
+  Shuffle,
   UserCheck,
   UserPlus,
 } from 'lucide-vue-next'
@@ -58,6 +61,7 @@ const emit = defineEmits<{
   (e: 'select-dialog', dialog: DialogSummary): void
   (e: 'select-inbox-item', item: UnifiedInboxItem): void
   (e: 'dialog-resolved', dialog: DialogSummary): void
+  (e: 'notes-updated', notes: DialogNoteRecord[]): void
 }>()
 
 const dialogFilter = ref<DialogFilter>('all')
@@ -74,7 +78,11 @@ const inboxError = ref('')
 const inboxUnreadOnly = ref(false)
 const inboxPrivateOnly = ref(true)
 const inboxTagFilter = ref('')
-const inboxClaimFilter = ref<'all' | 'unread' | 'unclaimed' | 'mine'>('all')
+const inboxClaimFilter = ref<'all' | 'unread' | 'unclaimed' | 'mine' | 'followup'>('all')
+const inboxSortMode = ref<'newest' | 'sla_wait'>('newest')
+const autoAssigning = ref(false)
+const nowEpochSec = ref(Math.floor(Date.now() / 1000))
+let slaTickTimer: ReturnType<typeof setInterval> | null = null
 const inboxPollSecs = ref<number>(readStoredPollSecs())
 const inboxAutoPoll = computed(() => inboxPollSecs.value > 0)
 const inboxSoundEnabled = ref<boolean>(readStoredBool('tg_inbox_sound', false))
@@ -165,6 +173,43 @@ function noteForDialog(accountId: string, dialogId: number): DialogNoteRecord | 
   return props.dialogNotesMap?.[`${accountId}:${dialogId}`]
 }
 
+function parseFollowUpEpoch(raw?: string): number | null {
+  const s = (raw || '').trim()
+  if (!s) return null
+  const normalized = s.includes('T') ? s : s.replace(' ', 'T')
+  const ms = Date.parse(normalized)
+  return Number.isNaN(ms) ? null : Math.floor(ms / 1000)
+}
+
+function isFollowUpDue(raw?: string): boolean {
+  const ts = parseFollowUpEpoch(raw)
+  return ts !== null && ts <= nowEpochSec.value
+}
+
+function shortFollowUpLabel(raw?: string): string {
+  const s = (raw || '').trim().replace('T', ' ')
+  return s.length >= 16 ? s.slice(5, 16) : s
+}
+
+function slaWaitInfo(item: UnifiedInboxItem): {
+  mins: number
+  label: string
+  level: 'critical' | 'warn' | 'none'
+} {
+  if (item.unread_count <= 0 || item.last_message_ts <= 0 || item.is_official) {
+    return { mins: 0, label: '', level: 'none' }
+  }
+  const mins = Math.max(0, Math.floor((nowEpochSec.value - item.last_message_ts) / 60))
+  const label =
+    mins >= 120
+      ? `${Math.floor(mins / 60)}h+`
+      : mins >= 60
+        ? `${Math.floor(mins / 60)}h${mins % 60}m`
+        : `${mins}m`
+  const level = mins >= 30 ? 'critical' : mins >= 10 ? 'warn' : 'none'
+  return { mins, label, level }
+}
+
 const dialogFilterTabs = computed<{ key: DialogFilter; label: string; count: number }[]>(() => [
   { key: 'all', label: '全部', count: props.dialogCounts.all },
   { key: 'private', label: '私聊', count: props.dialogCounts.private },
@@ -193,26 +238,33 @@ const inboxClaimCounts = computed(() => {
   let unread = 0
   let unclaimed = 0
   let mine = 0
+  let followup = 0
+  let slaCritical = 0
   const me = store.username || ''
   for (const item of inboxItems.value) {
     if (item.unread_count > 0 || item.otp_code) unread += 1
-    const assignee = noteForDialog(item.account_id, item.dialog_id)?.assignee || ''
+    const dn = noteForDialog(item.account_id, item.dialog_id)
+    const assignee = dn?.assignee || ''
     if (!assignee) unclaimed += 1
     else if (me && assignee === me) mine += 1
+    if (dn?.follow_up_at?.trim()) followup += 1
+    if (slaWaitInfo(item).level === 'critical') slaCritical += 1
   }
-  return { all: inboxItems.value.length, unread, unclaimed, mine }
+  return { all: inboxItems.value.length, unread, unclaimed, mine, followup, slaCritical }
 })
 
 const filteredInbox = computed(() => {
   const q = inboxSearch.value.trim().toLowerCase()
   const me = store.username || ''
-  return inboxItems.value.filter((item) => {
-    const assignee = noteForDialog(item.account_id, item.dialog_id)?.assignee || ''
+  const list = inboxItems.value.filter((item) => {
+    const dn = noteForDialog(item.account_id, item.dialog_id)
+    const assignee = dn?.assignee || ''
     if (inboxClaimFilter.value === 'unread' && item.unread_count === 0 && !item.otp_code) {
       return false
     }
     if (inboxClaimFilter.value === 'unclaimed' && assignee) return false
     if (inboxClaimFilter.value === 'mine' && (!me || assignee !== me)) return false
+    if (inboxClaimFilter.value === 'followup' && !dn?.follow_up_at?.trim()) return false
     if (!q) return true
     return (
       item.title.toLowerCase().includes(q) ||
@@ -221,10 +273,61 @@ const filteredInbox = computed(() => {
       item.account_label.toLowerCase().includes(q) ||
       item.last_message_text.toLowerCase().includes(q) ||
       assignee.toLowerCase().includes(q) ||
+      (dn?.note || '').toLowerCase().includes(q) ||
       (item.otp_code && item.otp_code.includes(q))
     )
   })
+  if (inboxSortMode.value === 'sla_wait') {
+    return [...list].sort((a, b) => {
+      const dnA = noteForDialog(a.account_id, a.dialog_id)
+      const dnB = noteForDialog(b.account_id, b.dialog_id)
+      const dueA = isFollowUpDue(dnA?.follow_up_at) ? 1 : 0
+      const dueB = isFollowUpDue(dnB?.follow_up_at) ? 1 : 0
+      if (dueA !== dueB) return dueB - dueA
+      const unreadA = a.unread_count > 0 && !a.is_official ? 1 : 0
+      const unreadB = b.unread_count > 0 && !b.is_official ? 1 : 0
+      if (unreadA !== unreadB) return unreadB - unreadA
+      if (unreadA === 1) {
+        // 未读客户按等待最久（last_message_ts 越小）优先置顶
+        return (a.last_message_ts || 0) - (b.last_message_ts || 0)
+      }
+      return (b.last_message_ts || 0) - (a.last_message_ts || 0)
+    })
+  }
+  return list
 })
+
+async function runRoundRobinAutoAssign() {
+  if (autoAssigning.value) return
+  const targets = filteredInbox.value
+    .filter((it) => !noteForDialog(it.account_id, it.dialog_id)?.assignee)
+    .slice(0, 200)
+    .map((it) => ({ account_id: it.account_id, dialog_id: it.dialog_id }))
+  if (targets.length === 0) {
+    toast('当前列表下没有待认领对话可派单', 'info')
+    return
+  }
+  autoAssigning.value = true
+  try {
+    const res = await api.autoAssignInbox({ items: targets })
+    if (res.updated_notes?.length) {
+      emit('notes-updated', res.updated_notes)
+    }
+    const detail = Object.entries(res.breakdown || {})
+      .map(([agent, cnt]) => `@${agent}×${cnt}`)
+      .join('、')
+    toast(
+      res.assigned > 0
+        ? `已均衡派发 ${res.assigned} 条待认领对话${detail ? `（${detail}）` : ''}`
+        : '所有对话已被认领，无需派单',
+      'success',
+    )
+  } catch (e: any) {
+    toast(e.message || '一键均衡派单失败', 'error')
+  } finally {
+    autoAssigning.value = false
+  }
+}
 
 let inboxPendingReload = false
 
@@ -349,12 +452,19 @@ onMounted(() => {
     loadUnifiedInbox(false)
   }
   restartInboxPollTimer()
+  slaTickTimer = setInterval(() => {
+    nowEpochSec.value = Math.floor(Date.now() / 1000)
+  }, 30_000)
 })
 
 onBeforeUnmount(() => {
   if (inboxPollTimer) {
     clearInterval(inboxPollTimer)
     inboxPollTimer = null
+  }
+  if (slaTickTimer) {
+    clearInterval(slaTickTimer)
+    slaTickTimer = null
   }
   syncDocumentTitleUnread(0)
 })
@@ -605,14 +715,15 @@ async function startNewChatByUsername() {
           </div>
         </div>
 
-        <!-- 多客服协作快捷过滤 Tab：全部 / 未读 / 待认领 / 我认领 -->
-        <div class="grid grid-cols-4 gap-1 rounded-[6px] bg-[var(--surface-alt)] p-1">
+        <!-- 多客服协作快捷过滤 Tab：全部 / 未读 / 待认领 / 我认领 / 待回访 -->
+        <div class="grid grid-cols-5 gap-1 rounded-[6px] bg-[var(--surface-alt)] p-1">
           <button
             v-for="tab in [
               { k: 'all', l: '全部', c: inboxClaimCounts.all },
               { k: 'unread', l: '未读', c: inboxClaimCounts.unread },
               { k: 'unclaimed', l: '待认领', c: inboxClaimCounts.unclaimed },
               { k: 'mine', l: '我认领', c: inboxClaimCounts.mine },
+              { k: 'followup', l: '待回访', c: inboxClaimCounts.followup },
             ]"
             :key="tab.k"
             type="button"
@@ -626,6 +737,40 @@ async function startNewChatByUsername() {
           >
             <span class="text-[11px] font-semibold leading-tight">{{ tab.l }}</span>
             <span class="tabular-nums mt-0.5 text-[10px] leading-none opacity-75">{{ tab.c }}</span>
+          </button>
+        </div>
+
+        <!-- SLA 等待排序切换 & 一键均衡轮询派单 -->
+        <div class="flex flex-wrap items-center justify-between gap-1.5">
+          <button
+            type="button"
+            class="btn btn-xs"
+            :class="
+              inboxSortMode === 'sla_wait'
+                ? '!bg-amber-100 !text-amber-800 dark:!bg-amber-500/20 dark:!text-amber-200'
+                : ''
+            "
+            title="开启后将回访到期及等待最久的未读客户自动置顶（SLA 超时优先响应）"
+            @click="inboxSortMode = inboxSortMode === 'sla_wait' ? 'newest' : 'sla_wait'"
+          >
+            <ArrowUpDown class="h-3 w-3" />
+            {{ inboxSortMode === 'sla_wait' ? '等待最久优先' : '最新消息排序' }}
+            <span
+              v-if="inboxClaimCounts.slaCritical > 0"
+              class="ml-0.5 rounded-[3px] bg-rose-600 px-1 py-0 text-[9.5px] font-semibold text-white tabular-nums"
+            >
+              {{ inboxClaimCounts.slaCritical }} 超时
+            </span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-xs"
+            :disabled="autoAssigning || inboxClaimCounts.unclaimed === 0"
+            title="将当前列表中的未认领会话按最轻负载自动均衡派发给团队活跃客服"
+            @click="runRoundRobinAutoAssign"
+          >
+            <Shuffle class="h-3 w-3" />
+            {{ autoAssigning ? '派单中…' : `一键均衡派单 (${inboxClaimCounts.unclaimed})` }}
           </button>
         </div>
 
@@ -712,6 +857,22 @@ async function startNewChatByUsername() {
                 <span v-if="d.last_message_text" class="truncate">· {{ d.last_message_text }}</span>
               </div>
               <span
+                v-if="noteForDialog(selectedAccountId, d.dialog_id)?.follow_up_at"
+                class="tabular-nums shrink-0 rounded-[4px] px-1.5 py-0.5 text-[10px] font-semibold leading-none"
+                :class="
+                  isFollowUpDue(noteForDialog(selectedAccountId, d.dialog_id)?.follow_up_at)
+                    ? 'bg-rose-600 text-white'
+                    : 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                "
+                :title="`回访提醒：${noteForDialog(selectedAccountId, d.dialog_id)?.follow_up_at}`"
+              >
+                <Clock class="mr-0.5 inline h-2.5 w-2.5" />{{
+                  isFollowUpDue(noteForDialog(selectedAccountId, d.dialog_id)?.follow_up_at)
+                    ? '回访到期'
+                    : shortFollowUpLabel(noteForDialog(selectedAccountId, d.dialog_id)?.follow_up_at)
+                }}
+              </span>
+              <span
                 v-if="d.unread_count > 0"
                 class="tabular-nums shrink-0 rounded-[4px] bg-[var(--accent)] px-1.5 py-0.5 text-[10.5px] font-semibold leading-none text-white"
               >
@@ -782,7 +943,7 @@ async function startNewChatByUsername() {
               </span>
             </div>
 
-            <div class="mt-0.5 flex items-center gap-1.5 text-[10.5px] opacity-75">
+            <div class="mt-0.5 flex flex-wrap items-center gap-1 text-[10.5px] opacity-85">
               <span class="mono truncate rounded-[3px] bg-black/8 px-1.5 py-0.5 dark:bg-white/10">
                 {{ item.account_label }}
               </span>
@@ -792,6 +953,36 @@ async function startNewChatByUsername() {
               >
                 <UserCheck class="h-2.5 w-2.5" />
                 {{ noteForDialog(item.account_id, item.dialog_id)?.assignee }}
+              </span>
+              <span
+                v-if="slaWaitInfo(item).level !== 'none'"
+                class="inline-flex shrink-0 items-center gap-0.5 rounded-[3px] px-1.5 py-0.5 text-[10px] font-semibold tabular-nums"
+                :class="
+                  slaWaitInfo(item).level === 'critical'
+                    ? 'animate-pulse bg-rose-600 text-white'
+                    : 'bg-amber-500/20 text-amber-800 dark:text-amber-200'
+                "
+                :title="`客户未读消息已等待 ${slaWaitInfo(item).mins} 分钟`"
+              >
+                <Clock class="h-2.5 w-2.5" />
+                等 {{ slaWaitInfo(item).label }}
+              </span>
+              <span
+                v-if="noteForDialog(item.account_id, item.dialog_id)?.follow_up_at"
+                class="inline-flex shrink-0 items-center gap-0.5 rounded-[3px] px-1.5 py-0.5 text-[10px] font-semibold tabular-nums"
+                :class="
+                  isFollowUpDue(noteForDialog(item.account_id, item.dialog_id)?.follow_up_at)
+                    ? 'bg-rose-600 text-white'
+                    : 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                "
+                :title="`回访提醒：${noteForDialog(item.account_id, item.dialog_id)?.follow_up_at}`"
+              >
+                <Clock class="h-2.5 w-2.5" />
+                {{
+                  isFollowUpDue(noteForDialog(item.account_id, item.dialog_id)?.follow_up_at)
+                    ? '回访到期'
+                    : shortFollowUpLabel(noteForDialog(item.account_id, item.dialog_id)?.follow_up_at)
+                }}
               </span>
               <span
                 v-if="item.unread_count > 0"

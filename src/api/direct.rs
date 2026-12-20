@@ -92,6 +92,9 @@ pub struct CreateDirectReq {
     /// 受控二次追单模式（Follow-up）：跳过一次性已发防重锁，但仍拦截黑名单与已回复/已转化/已忽略客户
     #[serde(default)]
     pub followup_mode: bool,
+    /// 可选 7×24 热备替补标签池：发送号永久受限/掉线时自动从该标签拉起新健康号顶替入池
+    #[serde(default)]
+    pub standby_tag: String,
 }
 
 fn default_match_mode() -> String {
@@ -301,6 +304,18 @@ pub async fn create_task(
         .filter(|s| !s.is_empty())
         .take(20)
         .collect();
+    let standby_tag: String = req.standby_tag.trim().chars().take(40).collect();
+    if !standby_tag.is_empty()
+        && principal.is_account_scoped()
+        && !principal
+            .allowed_tags
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(&standby_tag))
+    {
+        return Err(AppError::forbidden(format!(
+            "当前账号无权绑定未授权的热备标签池「#{standby_tag}」"
+        )));
+    }
     let cfg = DirectTaskConfig {
         reader_account_id: req.reader_account_id,
         sender_account_id: sender_id,
@@ -327,6 +342,7 @@ pub async fn create_task(
         capture_only: req.capture_only,
         simulate_typing: req.simulate_typing,
         followup_mode: req.followup_mode && kind == TaskKind::DirectList,
+        standby_tag,
     };
 
     let task = state.tasks.start_task(
@@ -521,6 +537,7 @@ pub async fn scrape_leads(
                 note: String::new(),
                 follow_up_count: 0,
                 last_contacted_at: String::new(),
+                last_variant: String::new(),
                 created_at: now.clone(),
                 updated_at: now.clone(),
             })
@@ -645,6 +662,7 @@ pub async fn save_lead_pool(
             note: String::new(),
             follow_up_count: 0,
             last_contacted_at: String::new(),
+            last_variant: String::new(),
             created_at: now.clone(),
             updated_at: now.clone(),
         })
@@ -822,6 +840,7 @@ pub async fn import_lead_pool(
                 note: note_clean.clone(),
                 follow_up_count: 0,
                 last_contacted_at: String::new(),
+                last_variant: String::new(),
                 created_at: now.clone(),
                 updated_at: now.clone(),
             });
@@ -911,6 +930,7 @@ pub async fn import_lead_pool(
                                 note: note_clean.clone(),
                                 follow_up_count: 0,
                                 last_contacted_at: String::new(),
+                                last_variant: String::new(),
                                 created_at: now.clone(),
                                 updated_at: now.clone(),
                             });
@@ -1374,6 +1394,8 @@ pub struct StartAutoReplyTaskReq {
     pub active_end: Option<String>,
     #[serde(default = "default_true_direct")]
     pub simulate_typing: bool,
+    #[serde(default)]
+    pub standby_tag: String,
 }
 
 fn default_ar_poll() -> u64 {
@@ -1437,6 +1459,18 @@ pub async fn start_auto_reply_task(
             return Err(AppError::bad_request("值守时段格式无效，需为 HH:MM（如 22:00 ~ 08:30）"));
         }
     }
+    let standby_tag: String = req.standby_tag.trim().chars().take(40).collect();
+    if !standby_tag.is_empty()
+        && principal.is_account_scoped()
+        && !principal
+            .allowed_tags
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(&standby_tag))
+    {
+        return Err(AppError::forbidden(format!(
+            "当前账号无权绑定未授权的热备标签池「#{standby_tag}」"
+        )));
+    }
     let cfg = AutoReplyTaskConfig {
         account_ids,
         rule_ids: req.rule_ids,
@@ -1449,6 +1483,7 @@ pub async fn start_auto_reply_task(
         active_start,
         active_end,
         simulate_typing: req.simulate_typing,
+        standby_tag,
     };
     let acc_count = cfg.account_ids.len();
     let task = state.tasks.start_task(

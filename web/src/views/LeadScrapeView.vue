@@ -1309,6 +1309,13 @@ function activityBadgeClass(label?: string): string {
                     >
                       已追单 {{ e.follow_up_count }} 次
                     </span>
+                    <span
+                      v-if="e.last_variant"
+                      class="badge !bg-violet-500/12 !text-violet-700 dark:!text-violet-300 !px-1.5 !py-0 !text-[10px] max-w-[140px] truncate"
+                      :title="`最近触达话术变体：${e.last_variant}`"
+                    >
+                      {{ e.last_variant }}
+                    </span>
                   </div>
                 </td>
                 <td>

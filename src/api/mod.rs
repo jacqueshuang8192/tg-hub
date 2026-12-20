@@ -212,6 +212,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/inbox/quick-lead", post(history::quick_save_inbox_lead))
         .route("/inbox/lead/{user_id}", get(history::get_inbox_lead))
         .route("/inbox/agents", get(history::list_inbox_agents))
+        .route("/inbox/auto-assign", post(history::auto_assign_inbox_dialogs))
         .route("/inbox/quick-blacklist", post(history::quick_blacklist_inbox_user))
         .route("/inbox/translate", post(history::translate_inbox_text))
         .route("/inbox/ai-draft", post(history::ai_draft_inbox_reply))

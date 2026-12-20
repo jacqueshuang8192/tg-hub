@@ -716,9 +716,23 @@ export const api = {
     assignee: string
     note: string
     status?: 'open' | 'following' | 'resolved'
+    follow_up_at?: string
   }) =>
     request<DialogNoteRecord>('/api/inbox/notes', {
       method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  autoAssignInbox: (payload: {
+    items: { account_id: string; dialog_id: number }[]
+    agent_usernames?: string[]
+  }) =>
+    request<{
+      assigned: number
+      skipped: number
+      updated_notes: DialogNoteRecord[]
+      breakdown: Record<string, number>
+    }>('/api/inbox/auto-assign', {
+      method: 'POST',
       body: JSON.stringify(payload),
     }),
   deleteInboxNote: (account_id: string, dialog_id: number) =>
@@ -1079,6 +1093,7 @@ export const api = {
     silent?: boolean
     active_start?: string | null
     active_end?: string | null
+    standby_tag?: string
   }) =>
     request<TaskRecord>('/api/relay/tasks', { method: 'POST', body: JSON.stringify(payload) }),
   previewRelayPipeline: (payload: {
@@ -1164,6 +1179,7 @@ export const api = {
     capture_only?: boolean
     simulate_typing?: boolean
     followup_mode?: boolean
+    standby_tag?: string
   }) =>
     request<TaskRecord>('/api/direct/tasks', { method: 'POST', body: JSON.stringify(payload) }),
   scrapeLeads: (payload: {
@@ -1316,6 +1332,7 @@ export const api = {
     active_start?: string | null
     active_end?: string | null
     simulate_typing?: boolean
+    standby_tag?: string
   }) =>
     request<TaskRecord>('/api/auto-reply/tasks', {
       method: 'POST',

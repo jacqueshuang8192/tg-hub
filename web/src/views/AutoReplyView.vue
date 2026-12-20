@@ -116,7 +116,25 @@ const autoLeadTag = ref('主动咨询')
 const dutyStart = ref('')
 const dutyEnd = ref('')
 const simulateTyping = ref(true)
+const standbyTag = ref('')
 const startingTask = ref(false)
+
+const standbyTagOptions = computed(() => {
+  const counts = new Map<string, number>()
+  for (const a of store.accounts) {
+    if (a.status !== '可用') continue
+    for (const tg of a.tags || []) {
+      const clean = tg.trim()
+      if (clean) counts.set(clean, (counts.get(clean) || 0) + 1)
+    }
+  }
+  return [
+    { value: '', label: '不启用热备接管' },
+    ...Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([tg, cnt]) => ({ value: tg, label: `热备池 #${tg} (${cnt} 可用号)` })),
+  ]
+})
 
 const autoReplyTasks = computed(() => store.tasks.filter((t) => t.kind === 'auto_reply'))
 const enabledRuleCount = computed(() => store.autoReplyRules.filter((r) => r.enabled).length)
@@ -468,6 +486,7 @@ async function startWatcherTask() {
       active_start: dutyStart.value.trim() || null,
       active_end: dutyEnd.value.trim() || null,
       simulate_typing: simulateTyping.value,
+      standby_tag: standbyTag.value,
     })
     toast(`已启动私聊自动回复监听（${ids.length} 个账号）`, 'success')
     taskName.value = ''
@@ -1051,6 +1070,18 @@ function crmStatusLabel(st?: string): string {
               placeholder="主动咨询"
             />
           </div>
+        </div>
+
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+            7×24 异常掉号热备替补标签池（选填）
+          </label>
+          <AppSelect
+            v-model="standbyTag"
+            :options="standbyTagOptions"
+            size="sm"
+            title="监听号发生封号/受限/掉线隔离时，自动从该标签拉起未用健康号无缝接管并推送告警"
+          />
         </div>
 
         <button

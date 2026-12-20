@@ -86,6 +86,7 @@ pub(crate) fn apply_rule_crm_and_assign_actions(
                 note: String::new(),
                 follow_up_count: 0,
                 last_contacted_at: String::new(),
+                last_variant: String::new(),
                 created_at: now_s.clone(),
                 updated_at: now_s,
             }]);
@@ -149,6 +150,10 @@ pub(crate) fn apply_rule_crm_and_assign_actions(
                         .map(|r| r.note.clone())
                         .unwrap_or_default(),
                     status: "following".to_string(),
+                    follow_up_at: existing
+                        .as_ref()
+                        .map(|r| r.follow_up_at.clone())
+                        .unwrap_or_default(),
                     updated_at: now_str(),
                 };
                 if storage.upsert_dialog_note(&rec).is_ok() {
@@ -213,6 +218,9 @@ pub struct AutoReplyTaskConfig {
     /// 回复前发送「正在输入」状态提升拟真度（默认 true）
     #[serde(default = "default_true_ar")]
     pub simulate_typing: bool,
+    /// 可选 7×24 热备替补标签池：当监听号发生掉线/封号/PEER_FLOOD 隔离时，自动从该标签拉起新健康号无缝接管
+    #[serde(default)]
+    pub standby_tag: String,
 }
 
 fn default_poll_10() -> u64 {
@@ -238,6 +246,46 @@ struct AutoReplySession {
     retired_reason: Option<String>,
 }
 
+/// 建立单个自动回复监听会话并初始化各私聊高水位消息 ID（避免误回复接入前的历史旧私信）。
+async fn open_auto_reply_session(
+    mgr: &TaskManager,
+    acc: &crate::models::AccountRecord,
+    settings: &crate::models::AppSettings,
+) -> Result<AutoReplySession, String> {
+    let lease = mgr
+        .acquire_account_session(acc, settings)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut last_seen = HashMap::new();
+    let mut iter = lease.client().iter_dialogs();
+    let mut scanned = 0usize;
+    while scanned < 120 {
+        match tokio::time::timeout(Duration::from_secs(15), iter.next()).await {
+            Ok(Ok(Some(d))) => {
+                scanned += 1;
+                if let Peer::User(u) = d.peer() {
+                    if let Some(uid) = u.id().bare_id() {
+                        if let Some(m) = d.last_message {
+                            last_seen.insert(uid, m.id());
+                        }
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    Ok(AutoReplySession {
+        account_id: acc.id.clone(),
+        phone: acc.phone.clone(),
+        label: acc.display_label(),
+        lease: Some(lease),
+        last_seen,
+        photo_cache: HashMap::new(),
+        consecutive_errors: 0,
+        retired_reason: None,
+    })
+}
+
 /// 运行多账号私聊关键词自动回复后台监听循环。
 pub(super) async fn run_auto_reply(
     mgr: &Arc<TaskManager>,
@@ -259,6 +307,7 @@ pub(super) async fn run_auto_reply(
     let settings = mgr.storage.get_settings().unwrap_or_default();
     let mut sessions: Vec<AutoReplySession> = Vec::new();
     let mut connect_errors: Vec<String> = Vec::new();
+    let mut used_account_ids: HashSet<String> = cfg.account_ids.iter().cloned().collect();
 
     for aid in &cfg.account_ids {
         if cancel.is_cancelled() {
@@ -267,40 +316,9 @@ pub(super) async fn run_auto_reply(
         let Some(acc) = mgr.storage.get_account(aid).ok().flatten() else {
             continue;
         };
-        match mgr.acquire_account_session(&acc, &settings).await {
-            Ok(lease) => {
-                // 初始化各私聊高水位消息 ID，确保不会误回复启动前的旧私信
-                let mut last_seen = HashMap::new();
-                let mut iter = lease.client().iter_dialogs();
-                let mut scanned = 0usize;
-                while scanned < 120 {
-                    match tokio::time::timeout(Duration::from_secs(15), iter.next()).await {
-                        Ok(Ok(Some(d))) => {
-                            scanned += 1;
-                            if let Peer::User(u) = d.peer() {
-                                if let Some(uid) = u.id().bare_id() {
-                                    if let Some(m) = d.last_message {
-                                        last_seen.insert(uid, m.id());
-                                    }
-                                }
-                            }
-                        }
-                        _ => break,
-                    }
-                }
-                sessions.push(AutoReplySession {
-                    account_id: acc.id.clone(),
-                    phone: acc.phone.clone(),
-                    label: acc.display_label(),
-                    lease: Some(lease),
-                    last_seen,
-                    photo_cache: HashMap::new(),
-                    consecutive_errors: 0,
-                    retired_reason: None,
-                });
-            }
-            Err(e) => {
-                let err_str = e.to_string();
+        match open_auto_reply_session(mgr, &acc, &settings).await {
+            Ok(s) => sessions.push(s),
+            Err(err_str) => {
                 mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
                 connect_errors.push(format!("{}: 连接/鉴权失败 ({err_str})", acc.phone));
             }
@@ -354,6 +372,7 @@ pub(super) async fn run_auto_reply(
         }
 
         let mut active_sessions = 0usize;
+        let mut standby_replacements_needed: Vec<String> = Vec::new();
         for sess in sessions.iter_mut() {
             if cancel.is_cancelled()
                 || sess.consecutive_errors >= 8
@@ -512,6 +531,7 @@ pub(super) async fn run_auto_reply(
                         "失败",
                         "连续 8 次拉取私聊失败，已自动隔离并断开该监听账号",
                     );
+                    standby_replacements_needed.push(sess.label.clone());
                 }
                 continue;
             }
@@ -553,6 +573,7 @@ pub(super) async fn run_auto_reply(
                         note: String::new(),
                         follow_up_count: 0,
                         last_contacted_at: String::new(),
+                        last_variant: String::new(),
                         created_at: now_ts_str.clone(),
                         updated_at: now_ts_str,
                     }]);
@@ -987,6 +1008,7 @@ pub(super) async fn run_auto_reply(
                             }
                             sess.retired_reason = Some(fatal.clone());
                             active_sessions = active_sessions.saturating_sub(1);
+                            standby_replacements_needed.push(sess.label.clone());
                             emit_alert_async(
                                 Arc::clone(&mgr.storage),
                                 "account_error",
@@ -1015,6 +1037,69 @@ pub(super) async fn run_auto_reply(
                     rules.len()
                 );
                 mgr.save_task_snapshot(task);
+            }
+        }
+
+        // 7×24 热备池自动接管：若有监听账号因异常隔离且配置了热备标签池，立即拉起健康替补号无缝接入
+        if !standby_replacements_needed.is_empty() && !cfg.standby_tag.trim().is_empty() {
+            let cur_settings = mgr.storage.get_settings().unwrap_or_default();
+            for dead_label in standby_replacements_needed {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let Some(standby_acc) =
+                    super::pick_standby_account(&mgr.storage, &cfg.standby_tag, &used_account_ids)
+                else {
+                    break;
+                };
+                used_account_ids.insert(standby_acc.id.clone());
+                match open_auto_reply_session(mgr, &standby_acc, &cur_settings).await {
+                    Ok(new_sess) => {
+                        let new_label = new_sess.label.clone();
+                        let new_phone = new_sess.phone.clone();
+                        sessions.push(new_sess);
+                        active_sessions += 1;
+                        item_seq += 1;
+                        let note = format!(
+                            "原号 {dead_label} 异常隔离，热备池「#{}」已自动拉起 {new_label} 接管监听",
+                            cfg.standby_tag.trim()
+                        );
+                        mgr.record_item(
+                            &task.id,
+                            &format!("ar:failover:{}:{}", standby_acc.id, item_seq),
+                            item_seq,
+                            &new_label,
+                            "热备自动接管",
+                            "成功",
+                            &note,
+                        );
+                        mgr.append_log(&new_phone, "自动回复热备切换", "成功", &note);
+                        emit_alert_async(
+                            Arc::clone(&mgr.storage),
+                            "account_error",
+                            format!("自动回复热备账号已接管 ({new_label})"),
+                            note,
+                        );
+                        task.summary = format!(
+                            "监听 {} 号 · 已回复 {} · 冷却跳过 {} · 失败 {}（当前 {} 条启用规则）",
+                            active_sessions,
+                            task.succeeded,
+                            task.skipped,
+                            task.failed,
+                            rules.len()
+                        );
+                        mgr.save_task_snapshot(task);
+                    }
+                    Err(err_str) => {
+                        mgr.record_account_runtime_issue_from_note(&standby_acc.id, &err_str);
+                        mgr.append_log(
+                            &standby_acc.phone,
+                            "自动回复热备切换",
+                            "失败",
+                            &format!("热备号连接失败：{err_str}"),
+                        );
+                    }
+                }
             }
         }
 

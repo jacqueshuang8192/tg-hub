@@ -1621,10 +1621,20 @@ impl Storage {
         }
     }
 
+    #[allow(dead_code)]
     pub fn record_lead_contacted(&self, user_id: i64, is_followup: bool) -> AppResult<bool> {
+        self.record_lead_contacted_with_variant(user_id, is_followup, None)
+    }
+
+    pub fn record_lead_contacted_with_variant(
+        &self,
+        user_id: i64,
+        is_followup: bool,
+        variant: Option<&str>,
+    ) -> AppResult<bool> {
         match &self.backend {
-            DbBackend::Sqlite(s) => s.record_lead_contacted(user_id, is_followup),
-            DbBackend::Mysql(m) => m.record_lead_contacted(user_id, is_followup),
+            DbBackend::Sqlite(s) => s.record_lead_contacted_with_variant(user_id, is_followup, variant),
+            DbBackend::Mysql(m) => m.record_lead_contacted_with_variant(user_id, is_followup, variant),
         }
     }
 
@@ -2349,8 +2359,9 @@ impl Storage {
         dead_groups.sort_by(|a, b| b.fail_count.cmp(&a.fail_count));
         dead_groups.truncate(20);
 
-        // 1. 来源群组 / 渠道转化 ROI 排行
+        // 1. 来源群组 / 渠道转化 ROI 排行 + 话术 A/B 变体转化归因排行
         let mut by_source: HashMap<String, (usize, usize, usize, usize)> = HashMap::new();
+        let mut by_variant: HashMap<String, (usize, usize, usize)> = HashMap::new(); // (contacted, replied, converted)
         if let Ok(leads) = self.list_leads(None, None, None, 20_000) {
             for lead in leads {
                 let src = if !lead.source_group.trim().is_empty() {
@@ -2368,8 +2379,51 @@ impl Storage {
                     "converted" => slot.3 += 1,
                     _ => {}
                 }
+                let var = lead.last_variant.trim();
+                if !var.is_empty() {
+                    let vslot = by_variant.entry(var.to_string()).or_insert((0, 0, 0));
+                    match lead.status.as_str() {
+                        "contacted" => vslot.0 += 1,
+                        "replied" => vslot.1 += 1,
+                        "converted" => vslot.2 += 1,
+                        _ => vslot.0 += 1,
+                    }
+                }
             }
         }
+        let mut variant_roi: Vec<crate::models::VariantRoiRow> = by_variant
+            .into_iter()
+            .map(|(variant, (contacted, replied, converted))| {
+                let reached = contacted + replied + converted;
+                let responded = replied + converted;
+                let reply_rate_pct = if reached > 0 {
+                    ((responded as f64 / reached as f64) * 1000.0).round() / 10.0
+                } else {
+                    0.0
+                };
+                let conversion_rate_pct = if reached > 0 {
+                    ((converted as f64 / reached as f64) * 1000.0).round() / 10.0
+                } else {
+                    0.0
+                };
+                crate::models::VariantRoiRow {
+                    variant,
+                    contacted: reached,
+                    replied: responded,
+                    converted,
+                    reply_rate_pct,
+                    conversion_rate_pct,
+                }
+            })
+            .collect();
+        variant_roi.sort_by(|a, b| {
+            b.converted
+                .cmp(&a.converted)
+                .then_with(|| b.replied.cmp(&a.replied))
+                .then_with(|| b.contacted.cmp(&a.contacted))
+                .then_with(|| a.variant.cmp(&b.variant))
+        });
+        variant_roi.truncate(10);
         let mut source_roi: Vec<SourceRoiRow> = by_source
             .into_iter()
             .map(|(source_group, (total, contacted, replied, converted))| {
@@ -2530,6 +2584,7 @@ impl Storage {
             today_quotas,
             dead_groups,
             source_roi,
+            variant_roi,
             operator_workload,
             failure_reasons,
             proxy_overloads,
@@ -2548,6 +2603,7 @@ pub struct DashboardAnalytics {
     pub today_quotas: Vec<AccountDailyQuotaSummary>,
     pub dead_groups: Vec<DeadGroupDiagnostic>,
     pub source_roi: Vec<SourceRoiRow>,
+    pub variant_roi: Vec<crate::models::VariantRoiRow>,
     pub operator_workload: Vec<OperatorWorkloadRow>,
     pub failure_reasons: Vec<FailureReasonRow>,
     pub proxy_overloads: Vec<ProxyOverloadRow>,

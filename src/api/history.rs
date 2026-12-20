@@ -65,6 +65,10 @@ fn auto_claim_and_advance_crm(
                         }
                     })
                     .unwrap_or_else(|| "following".to_string()),
+                follow_up_at: existing
+                    .as_ref()
+                    .map(|d| d.follow_up_at.clone())
+                    .unwrap_or_default(),
                 updated_at: crate::storage::now_str(),
             };
             if state.storage.upsert_dialog_note(&rec).is_ok() {
@@ -1179,6 +1183,9 @@ pub struct SaveInboxNoteReq {
     pub note: String,
     #[serde(default)]
     pub status: String,
+    /// 可选回访提醒时间（`None` 表示保留原值，`Some("")` 表示清除提醒，`Some("YYYY-MM-DD HH:MM")` 设置提醒）
+    #[serde(default)]
+    pub follow_up_at: Option<String>,
 }
 
 pub async fn save_inbox_note(
@@ -1193,12 +1200,10 @@ pub async fn save_inbox_note(
     if let Some(acc) = state.storage.get_account(aid)? {
         principal.ensure_account_access(&acc)?;
     }
-    let prev_assignee = state
-        .storage
-        .get_dialog_note(aid, req.dialog_id)
-        .ok()
-        .flatten()
-        .map(|d| d.assignee)
+    let existing = state.storage.get_dialog_note(aid, req.dialog_id).ok().flatten();
+    let prev_assignee = existing
+        .as_ref()
+        .map(|d| d.assignee.clone())
         .unwrap_or_default();
     let assignee: String = if req.assignee.trim() == "__self__" {
         principal.username.clone()
@@ -1210,12 +1215,20 @@ pub async fn save_inbox_note(
         "resolved" => "resolved",
         _ => "open",
     };
+    let follow_up_at: String = match req.follow_up_at {
+        Some(raw) => raw.trim().replace('T', " ").chars().take(32).collect(),
+        None => existing
+            .as_ref()
+            .map(|d| d.follow_up_at.clone())
+            .unwrap_or_default(),
+    };
     let rec = crate::models::DialogNoteRecord {
         account_id: aid.to_string(),
         dialog_id: req.dialog_id,
         assignee: assignee.clone(),
         note: req.note.trim().chars().take(480).collect(),
         status: status.to_string(),
+        follow_up_at,
         updated_at: crate::storage::now_str(),
     };
     state.storage.upsert_dialog_note(&rec)?;
@@ -1229,6 +1242,115 @@ pub async fn save_inbox_note(
         );
     }
     Ok(Json(rec))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AutoAssignItem {
+    pub account_id: String,
+    pub dialog_id: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AutoAssignInboxReq {
+    pub items: Vec<AutoAssignItem>,
+    /// 可选指定参与轮询的坐席用户名列表（留空自动取活跃 support/operator，若无则兜底主管理员）
+    #[serde(default)]
+    pub agent_usernames: Vec<String>,
+}
+
+/// 聚合收件箱一键均衡轮询派单（Round-Robin / 最轻负载优先）：
+/// - 仅对未认领会话（`assignee == ""`）执行分配，绝不覆盖同事已认领的活跃对话；
+/// - 严格校验账号分组 RBAC，保留原有备注与回访提醒，返回派单明细与按坐席汇总统计。
+pub async fn auto_assign_inbox_dialogs(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<AutoAssignInboxReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.items.is_empty() {
+        return Err(AppError::bad_request("请至少传入一条待派单对话"));
+    }
+    if req.items.len() > 200 {
+        return Err(AppError::bad_request("单次最多批量派单 200 条对话"));
+    }
+
+    let explicit_agents: Vec<String> = req
+        .agent_usernames
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let explicit_slice = if explicit_agents.is_empty() {
+        None
+    } else {
+        Some(explicit_agents.as_slice())
+    };
+
+    let mut assigned = 0usize;
+    let mut skipped = 0usize;
+    let mut updated_notes: Vec<crate::models::DialogNoteRecord> = Vec::new();
+    let mut breakdown: HashMap<String, usize> = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for item in &req.items {
+        let aid = item.account_id.trim();
+        if aid.is_empty() || item.dialog_id == 0 || !seen.insert((aid.to_string(), item.dialog_id))
+        {
+            continue;
+        }
+        if let Some(acc) = state.storage.get_account(aid)? {
+            principal.ensure_account_access(&acc)?;
+        }
+        let existing = state.storage.get_dialog_note(aid, item.dialog_id).ok().flatten();
+        if existing
+            .as_ref()
+            .is_some_and(|dn| !dn.assignee.trim().is_empty())
+        {
+            skipped += 1;
+            continue;
+        }
+        let Some(agent) = state
+            .storage
+            .pick_least_loaded_agent(explicit_slice, Some(&state.config.admin_username))
+        else {
+            return Err(AppError::bad_request("未找到可参与均衡派单的活跃客服或管理员账号"));
+        };
+        let rec = crate::models::DialogNoteRecord {
+            account_id: aid.to_string(),
+            dialog_id: item.dialog_id,
+            assignee: agent.clone(),
+            note: existing
+                .as_ref()
+                .map(|d| d.note.clone())
+                .unwrap_or_default(),
+            status: "following".to_string(),
+            follow_up_at: existing
+                .as_ref()
+                .map(|d| d.follow_up_at.clone())
+                .unwrap_or_default(),
+            updated_at: crate::storage::now_str(),
+        };
+        state.storage.upsert_dialog_note(&rec)?;
+        assigned += 1;
+        *breakdown.entry(agent).or_insert(0) += 1;
+        updated_notes.push(rec);
+    }
+
+    if assigned > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "收件箱一键均衡派单",
+            "成功",
+            &format!("已派发 {assigned} 条未认领对话（跳过已认领 {skipped} 条）"),
+            &principal.username,
+        );
+    }
+
+    Ok(Json(json!({
+        "assigned": assigned,
+        "skipped": skipped,
+        "updated_notes": updated_notes,
+        "breakdown": breakdown,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1332,6 +1454,7 @@ pub async fn quick_save_inbox_lead(
         note: req.note.trim().chars().take(400).collect(),
         follow_up_count: 0,
         last_contacted_at: String::new(),
+        last_variant: String::new(),
         created_at: now.clone(),
         updated_at: now,
     };

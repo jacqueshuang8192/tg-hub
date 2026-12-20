@@ -12,6 +12,7 @@ import {
   Bookmark,
   CheckCircle2,
   ChevronUp,
+  Clock,
   Copy,
   CornerUpLeft,
   Database,
@@ -107,6 +108,7 @@ const activeLead = ref<LeadPoolEntry | null>(null)
 const loadingActiveLead = ref(false)
 const showCrmBar = ref(false)
 const crmNoteDraft = ref('')
+const crmFollowUpDraft = ref('')
 const crmSaving = ref(false)
 const editingMsg = ref<ChatMessageItem | null>(null)
 const editingMsgText = ref('')
@@ -185,10 +187,78 @@ async function loadActiveLead(userId: number | null) {
   }
 }
 
+function onNotesUpdated(notes: DialogNoteRecord[]) {
+  const next = { ...dialogNotesMap.value }
+  for (const r of notes) {
+    next[`${r.account_id}:${r.dialog_id}`] = r
+  }
+  dialogNotesMap.value = next
+}
+
+function toLocalDatetimeInputValue(raw?: string): string {
+  const s = (raw || '').trim()
+  if (!s) return ''
+  return s.replace(' ', 'T').slice(0, 16)
+}
+
+function formatLocalDateTime(dt: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`
+}
+
+function isFollowUpOverdue(raw?: string): boolean {
+  const s = (raw || '').trim()
+  if (!s) return false
+  const ms = Date.parse(s.includes('T') ? s : s.replace(' ', 'T'))
+  return !Number.isNaN(ms) && ms <= Date.now()
+}
+
+async function saveDialogFollowUp(value: string) {
+  if (!selectedAccountId.value || !activeDialog.value || crmSaving.value) return
+  crmSaving.value = true
+  try {
+    const cur = activeDialogNote.value
+    const cleaned = value.trim().replace('T', ' ').slice(0, 16)
+    const saved = await api.saveInboxNote({
+      account_id: selectedAccountId.value,
+      dialog_id: activeDialog.value.dialog_id,
+      assignee: cur?.assignee || '__self__',
+      note: crmNoteDraft.value.trim() || cur?.note || '',
+      status: cur?.status || 'following',
+      follow_up_at: cleaned,
+    })
+    dialogNotesMap.value[`${saved.account_id}:${saved.dialog_id}`] = saved
+    crmFollowUpDraft.value = toLocalDatetimeInputValue(saved.follow_up_at)
+    toast(cleaned ? `已设定回访提醒：${cleaned}` : '已清除该对话回访提醒', 'success')
+  } catch (e: any) {
+    toast(e.message || '保存回访提醒失败', 'error')
+  } finally {
+    crmSaving.value = false
+  }
+}
+
+function applyQuickFollowUp(preset: '2h' | 'tomorrow10' | '24h' | 'clear') {
+  if (preset === 'clear') {
+    void saveDialogFollowUp('')
+    return
+  }
+  const dt = new Date()
+  if (preset === '2h') {
+    dt.setTime(dt.getTime() + 2 * 3600 * 1000)
+  } else if (preset === '24h') {
+    dt.setTime(dt.getTime() + 24 * 3600 * 1000)
+  } else {
+    dt.setDate(dt.getDate() + 1)
+    dt.setHours(10, 0, 0, 0)
+  }
+  void saveDialogFollowUp(formatLocalDateTime(dt))
+}
+
 watch(
   () => `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}`,
   () => {
     crmNoteDraft.value = activeDialogNote.value?.note || ''
+    crmFollowUpDraft.value = toLocalDatetimeInputValue(activeDialogNote.value?.follow_up_at)
     if (isPrivateCustomerDialog.value && activeDialog.value) {
       loadActiveLead(activeDialog.value.dialog_id)
     } else {
@@ -273,6 +343,7 @@ async function clearDialogCrmNote() {
     await api.deleteInboxNote(selectedAccountId.value, activeDialog.value.dialog_id)
     delete dialogNotesMap.value[`${selectedAccountId.value}:${activeDialog.value.dialog_id}`]
     crmNoteDraft.value = ''
+    crmFollowUpDraft.value = ''
     toast('已清空该会话的协同备注与认领记录', 'info')
   } catch (e: any) {
     toast(e.message || '清空备注失败', 'error')
@@ -1009,6 +1080,7 @@ onBeforeUnmount(() => {
       @select-dialog="openDialog"
       @select-inbox-item="openInboxItem"
       @dialog-resolved="onDialogResolved"
+      @notes-updated="onNotesUpdated"
     />
 
     <!-- Right Column: Recessed Chat Window + Inline Images + Collapsible Search + Composer -->
@@ -1054,6 +1126,22 @@ onBeforeUnmount(() => {
                 <span class="mono">ID {{ activeDialog.dialog_id }}</span>
                 <span v-if="activeDialog.phone" class="mono">· {{ activeDialog.phone }}</span>
                 <span class="tabular-nums">· {{ messages.length }} 条消息</span>
+                <span
+                  v-if="activeDialogNote?.follow_up_at"
+                  class="inline-flex items-center gap-1 rounded-[4px] px-1.5 py-0.5 text-[10.5px] font-semibold tabular-nums"
+                  :class="
+                    isFollowUpOverdue(activeDialogNote.follow_up_at)
+                      ? 'bg-rose-600 text-white'
+                      : 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                  "
+                >
+                  <Clock class="h-2.5 w-2.5" />
+                  {{
+                    isFollowUpOverdue(activeDialogNote.follow_up_at)
+                      ? `回访已到期 (${activeDialogNote.follow_up_at})`
+                      : `回访 ${activeDialogNote.follow_up_at}`
+                  }}
+                </span>
               </div>
             </div>
           </div>
@@ -1236,46 +1324,85 @@ onBeforeUnmount(() => {
           </p>
         </div>
 
-        <!-- 客服协同备注 & 快捷 CRM 建档栏 -->
+        <!-- 客服协同备注、定时回访提醒 & 快捷 CRM 建档栏 -->
         <div
           v-if="showCrmBar"
-          class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-4 py-2 text-xs"
+          class="space-y-2 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-4 py-2 text-xs"
         >
-          <div class="flex min-w-[220px] flex-1 items-center gap-1.5">
-            <input
-              v-model="crmNoteDraft"
-              class="input flex-1 !bg-[var(--surface)] !py-1 !text-xs"
-              placeholder="输入客户跟进备注（所有客服可见）…"
-              @keyup.enter="saveDialogCrmNote"
-            />
-            <button class="btn btn-primary btn-xs shrink-0" :disabled="crmSaving" @click="saveDialogCrmNote">
-              存备注
-            </button>
-            <button
-              v-if="activeDialogNote"
-              class="btn btn-ghost btn-xs shrink-0 text-rose-600"
-              :disabled="crmSaving"
-              title="删除该会话的协同备注与跟进认领记录"
-              @click="clearDialogCrmNote"
-            >
-              清空备注
-            </button>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex min-w-[220px] flex-1 items-center gap-1.5">
+              <input
+                v-model="crmNoteDraft"
+                class="input flex-1 !bg-[var(--surface)] !py-1 !text-xs"
+                placeholder="输入客户跟进备注（所有客服可见）…"
+                @keyup.enter="saveDialogCrmNote"
+              />
+              <button class="btn btn-primary btn-xs shrink-0" :disabled="crmSaving" @click="saveDialogCrmNote">
+                存备注
+              </button>
+              <button
+                v-if="activeDialogNote"
+                class="btn btn-ghost btn-xs shrink-0 text-rose-600"
+                :disabled="crmSaving"
+                title="删除该会话的协同备注与跟进认领记录"
+                @click="clearDialogCrmNote"
+              >
+                清空备注
+              </button>
+            </div>
+            <div v-if="isPrivateCustomerDialog" class="flex flex-wrap items-center gap-1.5">
+              <button class="btn btn-xs" @click="quickSaveCustomerToPool('replied')">
+                <Database class="h-3 w-3" />
+                入线索池
+              </button>
+              <button
+                class="btn btn-xs !bg-[#dcf2e7] !text-[#0a6b48] dark:!bg-emerald-500/20 dark:!text-emerald-200"
+                @click="quickSaveCustomerToPool('converted')"
+              >
+                <CheckCircle2 class="h-3 w-3" />
+                标已转化
+              </button>
+              <button class="btn btn-danger btn-xs" @click="quickBlacklistCustomer">
+                <Ban class="h-3 w-3" />
+                拉黑防重
+              </button>
+            </div>
           </div>
-          <div v-if="isPrivateCustomerDialog" class="flex flex-wrap items-center gap-1.5">
-            <button class="btn btn-xs" @click="quickSaveCustomerToPool('replied')">
-              <Database class="h-3 w-3" />
-              入线索池
+          <div class="flex flex-wrap items-center gap-1.5 border-t border-[var(--line-subtle)]/70 pt-1.5">
+            <span class="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--muted)]">
+              <Clock class="h-3 w-3" />
+              回访提醒
+            </span>
+            <button type="button" class="btn btn-xs" :disabled="crmSaving" @click="applyQuickFollowUp('2h')">
+              +2 小时
+            </button>
+            <button type="button" class="btn btn-xs" :disabled="crmSaving" @click="applyQuickFollowUp('tomorrow10')">
+              明早 10:00
+            </button>
+            <button type="button" class="btn btn-xs" :disabled="crmSaving" @click="applyQuickFollowUp('24h')">
+              24 小时后
+            </button>
+            <input
+              v-model="crmFollowUpDraft"
+              type="datetime-local"
+              class="input !w-auto !bg-[var(--surface)] !py-0.5 !text-[11.5px]"
+            />
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="crmSaving || !crmFollowUpDraft"
+              @click="saveDialogFollowUp(crmFollowUpDraft)"
+            >
+              设提醒
             </button>
             <button
-              class="btn btn-xs !bg-[#dcf2e7] !text-[#0a6b48] dark:!bg-emerald-500/20 dark:!text-emerald-200"
-              @click="quickSaveCustomerToPool('converted')"
+              v-if="activeDialogNote?.follow_up_at"
+              type="button"
+              class="btn btn-ghost btn-xs text-rose-600"
+              :disabled="crmSaving"
+              @click="applyQuickFollowUp('clear')"
             >
-              <CheckCircle2 class="h-3 w-3" />
-              标已转化
-            </button>
-            <button class="btn btn-danger btn-xs" @click="quickBlacklistCustomer">
-              <Ban class="h-3 w-3" />
-              拉黑防重
+              清除提醒
             </button>
           </div>
         </div>

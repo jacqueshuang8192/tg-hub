@@ -267,6 +267,9 @@ pub struct DirectTaskConfig {
     /// 受控二次追单模式（Follow-up）：跳过一次性已发防重锁，但仍严格拦截黑名单以及 CRM 中已回复/已转化/已忽略的客户，成功发送后自动递增 `follow_up_count`
     #[serde(default)]
     pub followup_mode: bool,
+    /// 可选 7×24 热备替补标签池：当发送账号发生永久受限/掉线隔离时，自动从该标签下挑选健康未用账号顶替入池
+    #[serde(default)]
+    pub standby_tag: String,
 }
 
 fn default_slowmode_skip_secs() -> u64 {
@@ -369,4 +372,29 @@ pub(super) fn load_account_map(mgr: &TaskManager) -> HashMap<String, AccountReco
         .into_iter()
         .map(|a| (a.id.clone(), a))
         .collect()
+}
+
+/// 从指定热备标签池中挑选一个尚未在本任务使用过、登录正常且未受限的健康替补账号（用于 7×24 监听/发信/搬运故障自动接管）。
+pub(crate) fn pick_standby_account(
+    storage: &crate::storage::Storage,
+    standby_tag: &str,
+    exclude_ids: &HashSet<String>,
+) -> Option<AccountRecord> {
+    let want = standby_tag.trim();
+    if want.is_empty() {
+        return None;
+    }
+    let mut candidates: Vec<AccountRecord> = storage
+        .list_accounts()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|acc| {
+            !exclude_ids.contains(&acc.id)
+                && acc.status == "可用"
+                && !matches!(acc.restriction_status.as_str(), "双向受限" | "永久受限")
+                && acc.tags.iter().any(|t| t.trim().eq_ignore_ascii_case(want))
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+    candidates.into_iter().next()
 }

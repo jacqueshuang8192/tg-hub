@@ -282,6 +282,8 @@ pub struct CreateRelayReq {
     pub active_start: Option<String>,
     #[serde(default)]
     pub active_end: Option<String>,
+    #[serde(default)]
+    pub standby_tag: String,
 }
 
 fn default_poll_15() -> u64 {
@@ -327,6 +329,18 @@ pub async fn create_relay_task(
         return Err(AppError::bad_request("活跃时段需同时填写开始和结束时间"));
     }
 
+    let standby_tag: String = req.standby_tag.trim().chars().take(40).collect();
+    if !standby_tag.is_empty()
+        && principal.is_account_scoped()
+        && !principal
+            .allowed_tags
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(&standby_tag))
+    {
+        return Err(AppError::forbidden(format!(
+            "当前账号无权绑定未授权的热备标签池「#{standby_tag}」"
+        )));
+    }
     let src_cnt = sources.len();
     let tgt_cnt = targets.len();
     let cfg = ChannelRelayTaskConfig {
@@ -364,6 +378,7 @@ pub async fn create_relay_task(
         silent: req.silent,
         active_start,
         active_end,
+        standby_tag,
     };
     let name = req
         .name

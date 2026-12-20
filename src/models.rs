@@ -1165,6 +1165,9 @@ pub struct LeadPoolEntry {
     /// 最近一次私信触达/追单时间（`YYYY-MM-DD HH:MM:SS`，用于沉默线索筛选）
     #[serde(default)]
     pub last_contacted_at: String,
+    /// 最近一次私信触达所命中的话术 A/B 变体标识（如 `"新品推广 · 变体 #2"`，用于转化归因排行）
+    #[serde(default)]
+    pub last_variant: String,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -1182,7 +1185,7 @@ pub struct LeadFunnelStats {
     pub conversion_rate_pct: f64,
 }
 
-/// 客服聚合收件箱对话认领与跟进备注记录（防多客服同时抢答同一客户）。
+/// 客服聚合收件箱对话认领与跟进备注记录（防多客服同时抢答同一客户，支持回访提醒时间）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DialogNoteRecord {
     pub account_id: String,
@@ -1194,6 +1197,9 @@ pub struct DialogNoteRecord {
     /// `"open"` | `"following"` | `"resolved"`
     #[serde(default)]
     pub status: String,
+    /// 可选回访提醒时间（本地格式 `"YYYY-MM-DD HH:MM"`，留空表示无回访提醒）
+    #[serde(default)]
+    pub follow_up_at: String,
     pub updated_at: String,
 }
 
@@ -1297,6 +1303,17 @@ pub struct DeadGroupDiagnostic {
 pub struct SourceRoiRow {
     pub source_group: String,
     pub total: usize,
+    pub contacted: usize,
+    pub replied: usize,
+    pub converted: usize,
+    pub reply_rate_pct: f64,
+    pub conversion_rate_pct: f64,
+}
+
+/// 话术 A/B 变体转化归因排行统计行（量化哪一版私信话术回复率与成单率最高）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VariantRoiRow {
+    pub variant: String,
     pub contacted: usize,
     pub replied: usize,
     pub converted: usize,

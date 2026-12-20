@@ -163,6 +163,7 @@ pub async fn dashboard_handler(
             "today_quotas": analytics.today_quotas,
             "dead_groups": analytics.dead_groups,
             "source_roi": if is_support { Vec::new() } else { analytics.source_roi },
+            "variant_roi": if is_support { Vec::new() } else { analytics.variant_roi },
             "operator_workload": analytics.operator_workload,
             "failure_reasons": if is_support { Vec::new() } else { analytics.failure_reasons },
             "proxy_overloads": if is_support { Vec::new() } else { analytics.proxy_overloads },
