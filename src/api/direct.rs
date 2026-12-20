@@ -592,20 +592,22 @@ pub struct LeadPoolQuery {
     pub max_followups: Option<u32>,
 }
 
-pub async fn list_lead_pool(
-    State(state): State<AppState>,
-    Query(q): Query<LeadPoolQuery>,
-) -> AppResult<Json<serde_json::Value>> {
+/// 统一 CRM 线索池筛选器（供列表接口与 CSV 导出接口共享，保证 `silent_hours` / `max_followups` / `exclude_dedup` 100% 口径一致）。
+pub(crate) fn filter_lead_pool_entries(
+    storage: &crate::storage::Storage,
+    q: &LeadPoolQuery,
+    default_limit: usize,
+) -> AppResult<Vec<LeadPoolEntry>> {
     let effective_status = if q.silent_hours.unwrap_or(0) > 0 {
         Some("contacted")
     } else {
         q.status.as_deref()
     };
-    let mut entries = state.storage.list_leads(
+    let mut entries = storage.list_leads(
         q.tag.as_deref(),
         effective_status,
         q.q.as_deref(),
-        q.limit.unwrap_or(500),
+        q.limit.unwrap_or(default_limit),
     )?;
     if let Some(hours) = q.silent_hours.filter(|&h| h > 0) {
         let cutoff = chrono::Local::now().naive_local() - chrono::Duration::hours(hours as i64);
@@ -613,7 +615,7 @@ pub async fn list_lead_pool(
             if e.status != "contacted" {
                 return false;
             }
-            if state.storage.dedup_is_blacklisted(e.user_id).unwrap_or(false) {
+            if storage.dedup_is_blacklisted(e.user_id).unwrap_or(false) {
                 return false;
             }
             let ts_raw = if !e.last_contacted_at.trim().is_empty() {
@@ -630,8 +632,16 @@ pub async fn list_lead_pool(
         entries.retain(|e| e.follow_up_count <= max_fu);
     }
     if q.exclude_dedup {
-        entries.retain(|e| !state.storage.dedup_contains(e.user_id).unwrap_or(false));
+        entries.retain(|e| !storage.dedup_contains(e.user_id).unwrap_or(false));
     }
+    Ok(entries)
+}
+
+pub async fn list_lead_pool(
+    State(state): State<AppState>,
+    Query(q): Query<LeadPoolQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    let entries = filter_lead_pool_entries(&state.storage, &q, 500)?;
     let funnel = state.storage.lead_funnel_stats()?;
     Ok(Json(json!({
         "entries": entries,
@@ -1087,6 +1097,7 @@ pub struct BatchUpdateLeadCrmReq {
 
 pub async fn batch_update_lead_pool(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchUpdateLeadCrmReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     if req.user_ids.is_empty() {
@@ -1104,6 +1115,34 @@ pub async fn batch_update_lead_pool(
         .storage
         .batch_update_leads_crm(&req.user_ids, status, tag.as_deref())?;
     let funnel = state.storage.lead_funnel_stats()?;
+    if updated > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "批量更新线索 CRM",
+            "成功",
+            &format!(
+                "更新 {} 条线索（状态={}，标签={}）",
+                updated,
+                status.unwrap_or("不变"),
+                tag.as_deref().unwrap_or("不变")
+            ),
+            &principal.username,
+        );
+        if let Some(st) = status {
+            crate::notify::emit_business_event_async(
+                state.storage.clone(),
+                "lead_status_changed",
+                json!({
+                    "batch": true,
+                    "count": updated,
+                    "user_ids": req.user_ids.iter().take(200).copied().collect::<Vec<_>>(),
+                    "status": st,
+                    "tag": tag,
+                    "operator": principal.username,
+                }),
+            );
+        }
+    }
     Ok(Json(json!({ "updated": updated, "funnel": funnel })))
 }
 
@@ -1114,10 +1153,20 @@ pub struct DeleteLeadPoolReq {
 
 pub async fn delete_lead_pool(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<DeleteLeadPoolReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     let removed = state.storage.delete_leads(&req.user_ids)?;
     let total = state.storage.count_leads()?;
+    if removed > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "移除线索池记录",
+            "成功",
+            &format!("已移除 {removed} 条线索（剩余 {total} 条）"),
+            &principal.username,
+        );
+    }
     Ok(Json(json!({ "removed": removed, "total": total })))
 }
 
@@ -1153,15 +1202,12 @@ pub async fn export_lead_pool_csv(
     Query(q): Query<LeadPoolQuery>,
 ) -> AppResult<impl IntoResponse> {
     let storage = state.storage.clone();
-    let tag = q.tag;
-    let status = q.status;
-    let kw = q.q;
     let csv = tokio::task::spawn_blocking(move || -> AppResult<String> {
-        let rows = storage.list_leads(tag.as_deref(), status.as_deref(), kw.as_deref(), 50_000)?;
-        let mut out = String::from("\u{feff}user_id,username,name,phone,source_group,source,activity,premium,tag,status,note,updated_at\n");
+        let rows = filter_lead_pool_entries(&storage, &q, 50_000)?;
+        let mut out = String::from("\u{feff}user_id,username,name,phone,source_group,source,activity,premium,tag,status,follow_up_count,last_contacted_at,last_variant,note,updated_at\n");
         for r in rows {
             out.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
                 r.user_id,
                 csv_escape_cell(&r.username),
                 csv_escape_cell(&r.name),
@@ -1172,6 +1218,9 @@ pub async fn export_lead_pool_csv(
                 if r.is_premium { "yes" } else { "no" },
                 csv_escape_cell(&r.tag),
                 csv_escape_cell(&r.status),
+                r.follow_up_count,
+                csv_escape_cell(&r.last_contacted_at),
+                csv_escape_cell(&r.last_variant),
                 csv_escape_cell(&r.note),
                 csv_escape_cell(&r.updated_at),
             ));

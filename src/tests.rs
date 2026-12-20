@@ -8195,3 +8195,258 @@ async fn test_round38_scoped_import_export_and_phone_login_rbac() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round39_crm_export_parity_batch_audit_and_archive_guard() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, Query, State};
+    use axum::response::IntoResponse;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::accounts::security_groups::{MuteArchiveReq, start_mute_archive};
+    use crate::api::direct::{
+        BatchUpdateLeadCrmReq, DeleteLeadPoolReq, LeadPoolQuery, batch_update_lead_pool,
+        delete_lead_pool, export_lead_pool_csv, filter_lead_pool_entries,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, LeadPoolEntry, SseEvent};
+    use crate::storage::{LogFilter, Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r39_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_jwt_secret_key".into(),
+        cookie_secure: false,
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let now = now_str();
+    let old_ts = (chrono::Local::now() - chrono::Duration::hours(72))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let recent_ts = (chrono::Local::now() - chrono::Duration::hours(2))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+
+    // 插入 3 条线索：1 条沉默 72h（已追 1 次，带变体 #2）、1 条沉默 72h（已追 3 次）、1 条仅 2h 前联系
+    st.upsert_leads(&[
+        LeadPoolEntry {
+            user_id: 9001,
+            username: "silent_hit".into(),
+            name: "Silent Hit".into(),
+            phone: String::new(),
+            source_group: "VIP群".into(),
+            source: "active".into(),
+            last_seen_label: "近期".into(),
+            is_premium: true,
+            tag: "美区".into(),
+            status: "contacted".into(),
+            note: "待追单".into(),
+            follow_up_count: 1,
+            last_contacted_at: old_ts.clone(),
+            last_variant: "方案A · 变体 #2".into(),
+            created_at: old_ts.clone(),
+            updated_at: old_ts.clone(),
+        },
+        LeadPoolEntry {
+            user_id: 9002,
+            username: "silent_capped".into(),
+            name: "Silent Capped".into(),
+            phone: String::new(),
+            source_group: "VIP群".into(),
+            source: "active".into(),
+            last_seen_label: "近期".into(),
+            is_premium: false,
+            tag: "美区".into(),
+            status: "contacted".into(),
+            note: String::new(),
+            follow_up_count: 3,
+            last_contacted_at: old_ts.clone(),
+            last_variant: String::new(),
+            created_at: old_ts.clone(),
+            updated_at: old_ts,
+        },
+        LeadPoolEntry {
+            user_id: 9003,
+            username: "fresh_contact".into(),
+            name: "Fresh".into(),
+            phone: String::new(),
+            source_group: "VIP群".into(),
+            source: "active".into(),
+            last_seen_label: "近期".into(),
+            is_premium: false,
+            tag: "美区".into(),
+            status: "contacted".into(),
+            note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: recent_ts.clone(),
+            last_variant: String::new(),
+            created_at: recent_ts.clone(),
+            updated_at: recent_ts,
+        },
+    ])
+    .unwrap();
+
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    // 1. 列表筛选与 CSV 导出严格对齐 silent_hours=48 & max_followups=1，且 CSV 包含 follow_up_count / last_contacted_at / last_variant
+    let q_list = LeadPoolQuery {
+        tag: Some("美区".into()),
+        status: None,
+        q: None,
+        limit: Some(100),
+        exclude_dedup: false,
+        silent_hours: Some(48),
+        max_followups: Some(1),
+    };
+    let filtered = filter_lead_pool_entries(&st, &q_list, 100).unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].user_id, 9001);
+
+    let csv_resp = export_lead_pool_csv(
+        State(state.clone()),
+        Query(LeadPoolQuery {
+            tag: Some("美区".into()),
+            status: None,
+            q: None,
+            limit: None,
+            exclude_dedup: false,
+            silent_hours: Some(48),
+            max_followups: Some(1),
+        }),
+    )
+    .await
+    .unwrap()
+    .into_response();
+    let csv_bytes = axum::body::to_bytes(csv_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let csv_text = String::from_utf8(csv_bytes.to_vec()).unwrap();
+    assert!(csv_text.contains("follow_up_count,last_contacted_at,last_variant"));
+    assert!(csv_text.contains("9001,silent_hit"));
+    assert!(csv_text.contains("方案A · 变体 #2"));
+    assert!(!csv_text.contains("9002,silent_capped"));
+    assert!(!csv_text.contains("9003,fresh_contact"));
+
+    // 2. 批量改态与删除线索记录写入带操作人身份的审计日志
+    let op = AuthPrincipal {
+        username: "op_crm".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let Json(upd) = batch_update_lead_pool(
+        State(state.clone()),
+        Extension(op.clone()),
+        Json(BatchUpdateLeadCrmReq {
+            user_ids: vec![9001],
+            status: Some("converted".into()),
+            tag: Some("VIP成单".into()),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(upd["updated"], 1);
+    let Json(del) = delete_lead_pool(
+        State(state.clone()),
+        Extension(op.clone()),
+        Json(DeleteLeadPoolReq {
+            user_ids: vec![9003],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(del["removed"], 1);
+    let op_logs = st
+        .query_logs(
+            &LogFilter {
+                operator: Some("op_crm".into()),
+                ..Default::default()
+            },
+            20,
+        )
+        .unwrap();
+    assert!(op_logs.iter().any(|l| l.op == "批量更新线索 CRM"));
+    assert!(op_logs.iter().any(|l| l.op == "移除线索池记录"));
+
+    // 3. start_mute_archive 禁止非超级管理员修改全局 archive_exclusions
+    st.upsert_account(&AccountRecord {
+        id: "acc_r39".into(),
+        phone: "+15553939393".into(),
+        session_path: "acc_r39.session".into(),
+        json_path: "acc_r39.json".into(),
+        fingerprint: "acc_r39".into(),
+        name: "R39".into(),
+        username: "r39".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_note: String::new(),
+        restriction_checked_at: now.clone(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        is_master: false,
+        tags: vec![],
+        created_at: now.clone(),
+        updated_at: now,
+    })
+    .unwrap();
+    let res = start_mute_archive(
+        State(state),
+        Extension(op),
+        Path("acc_r39".into()),
+        Json(MuteArchiveReq {
+            exclusions: Some(vec!["hacked".into()]),
+            save_exclusions: true,
+        }),
+    )
+    .await;
+    assert!(res.is_err());
+    assert!(!st.get_settings().unwrap().archive_exclusions.contains(&"hacked".to_string()));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

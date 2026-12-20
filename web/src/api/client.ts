@@ -1394,11 +1394,23 @@ export const api = {
       body: JSON.stringify({ user_ids }),
     }),
   clearLeadPool: () => request<{ cleared: number }>('/api/direct/leads', { method: 'DELETE' }),
-  buildLeadPoolExportUrl: (params?: { tag?: string; status?: string; q?: string }) => {
+  buildLeadPoolExportUrl: (params?: {
+    tag?: string
+    status?: string
+    q?: string
+    exclude_dedup?: boolean
+    silent_hours?: number
+    max_followups?: number
+  }) => {
     const qs = new URLSearchParams()
     if (params?.tag?.trim()) qs.set('tag', params.tag.trim())
     if (params?.status?.trim() && params.status !== 'all') qs.set('status', params.status.trim())
     if (params?.q?.trim()) qs.set('q', params.q.trim())
+    if (params?.exclude_dedup) qs.set('exclude_dedup', 'true')
+    if (params?.silent_hours && params.silent_hours > 0) qs.set('silent_hours', String(params.silent_hours))
+    if (params?.max_followups !== undefined && params.max_followups >= 0 && params.silent_hours && params.silent_hours > 0) {
+      qs.set('max_followups', String(params.max_followups))
+    }
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
     return `/api/direct/leads/export${suffix}`
   },

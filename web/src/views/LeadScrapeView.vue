@@ -28,7 +28,6 @@ import {
   UserPlus,
 } from 'lucide-vue-next'
 import {
-  accountLabel,
   api,
   type BroadcastTarget,
   type LeadCrmStatus,
@@ -38,9 +37,10 @@ import {
   type ScrapeStats,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
-import MessageTemplateBar from '../components/MessageTemplateBar.vue'
 import TargetPickerModal from '../components/TargetPickerModal.vue'
-import { askConfirm, refreshSchedules, store, toast } from '../stores/app'
+import LeadFollowupScheduleModal from '../components/leads/LeadFollowupScheduleModal.vue'
+import LeadImportModal from '../components/leads/LeadImportModal.vue'
+import { askConfirm, store, toast } from '../stores/app'
 
 const emit = defineEmits<{ (e: 'navigate', tab: string): void }>()
 
@@ -97,176 +97,22 @@ const editingNoteLead = ref<LeadPoolEntry | null>(null)
 const editingNoteDraft = ref('')
 const editingTagDraft = ref('')
 
-// 外部客户名单批量导入弹窗状态
+// 外部客户名单批量导入 & 定时自动追单弹窗显隐状态（主体逻辑已拆分至 leads/ 子组件）
 const showImportModal = ref(false)
-const importText = ref('')
-const importAccountId = ref('')
-const importTag = ref('外部导入')
-const importNote = ref('')
-const importingLeads = ref(false)
-const importFailedList = ref<string[]>([])
-const healthyAccounts = computed(() => store.accounts.filter((a) => a.status !== '登录失效'))
-
-// 定时自动追单计划弹窗状态（lead_followup）
 const showFollowupSched = ref(false)
-const fuName = ref('每日沉默线索自动追单')
-const fuKind = ref<'daily' | 'once'>('daily')
-const fuDailyTime = ref('10:30')
-const fuRunAt = ref('')
-const fuJitter = ref(15)
-const fuWeekdays = ref<number[]>([])
-const fuSilentHours = ref(48)
-const fuMaxFollowups = ref(1)
-const fuTagFilter = ref('')
-const fuMaxLeads = ref(80)
-const fuAccountTags = ref<Set<string>>(new Set())
-const fuDailyLimit = ref(20)
-const fuInterval = ref(20)
-const fuIntervalMax = ref<number | string>(40)
-const fuParseMode = ref<'plain' | 'markdown' | 'html'>('plain')
-const fuText = ref('')
-const fuSimulateTyping = ref(true)
-const fuStandbyTag = ref('')
-const fuSaving = ref(false)
-
-const WEEKDAY_LABELS: Record<number, string> = { 1: '一', 2: '二', 3: '三', 4: '四', 5: '五', 6: '六', 7: '日' }
-const availableAccountTags = computed(() => {
-  const s = new Set<string>()
-  for (const a of store.accounts) {
-    for (const t of a.tags || []) s.add(t)
-  }
-  return Array.from(s).sort()
-})
 
 function openFollowupSchedModal() {
-  fuTagFilter.value = poolTagFilter.value.trim()
-  fuSilentHours.value = poolSilentHours.value > 0 ? poolSilentHours.value : 48
-  fuMaxFollowups.value = poolMaxFollowups.value >= 0 ? poolMaxFollowups.value : 1
-  if (!fuRunAt.value) {
-    const next = new Date(Date.now() + 30 * 60000)
-    const pad = (n: number) => String(n).padStart(2, '0')
-    fuRunAt.value = `${next.getFullYear()}-${pad(next.getMonth() + 1)}-${pad(next.getDate())}T${pad(next.getHours())}:${pad(next.getMinutes())}`
-  }
   showFollowupSched.value = true
 }
 
-function toggleFuWeekday(d: number) {
-  const idx = fuWeekdays.value.indexOf(d)
-  if (idx >= 0) fuWeekdays.value.splice(idx, 1)
-  else fuWeekdays.value.push(d)
-  fuWeekdays.value.sort((a, b) => a - b)
-}
-
-function toggleFuAccountTag(tag: string) {
-  const next = new Set(fuAccountTags.value)
-  if (next.has(tag)) next.delete(tag)
-  else next.add(tag)
-  fuAccountTags.value = next
-}
-
-async function submitFollowupSchedule() {
-  if (!fuName.value.trim()) return toast('请填写追单计划名称', 'error')
-  if (!fuText.value.trim()) return toast('请填写沉默追单唤醒话术', 'error')
-  fuSaving.value = true
-  try {
-    const maxIntervalVal =
-      fuIntervalMax.value === '' || fuIntervalMax.value === null
-        ? null
-        : Number(fuIntervalMax.value)
-    await api.saveSchedule({
-      name: fuName.value.trim(),
-      job_type: 'lead_followup',
-      schedule_kind: fuKind.value,
-      daily_time: fuKind.value === 'daily' ? fuDailyTime.value : '',
-      run_at: fuKind.value === 'once' ? fuRunAt.value.replace('T', ' ') : '',
-      enabled: true,
-      payload: {
-        silent_hours: Math.max(1, Number(fuSilentHours.value) || 48),
-        max_followups: Math.max(0, Number(fuMaxFollowups.value) || 0),
-        tag_filter: fuTagFilter.value.trim(),
-        max_leads_per_run: Math.max(1, Math.min(1000, Number(fuMaxLeads.value) || 80)),
-        sender_account_ids: [],
-        account_tags: Array.from(fuAccountTags.value),
-        daily_limit_per_account: Math.max(0, Number(fuDailyLimit.value) || 0),
-        content: {
-          kind: 'text',
-          text: fuText.value.trim(),
-          link: '',
-          parse_mode: fuParseMode.value,
-          no_webpage: false,
-          silent: false,
-        },
-        alt_texts: [],
-        interval: Math.max(1, Number(fuInterval.value) || 20),
-        interval_max: maxIntervalVal && maxIntervalVal > 0 ? maxIntervalVal : null,
-        simulate_typing: fuSimulateTyping.value,
-        standby_tag: fuStandbyTag.value,
-        jitter_minutes: fuKind.value === 'daily' ? Math.max(0, Math.min(180, Number(fuJitter.value) || 0)) : 0,
-        weekdays: fuKind.value === 'daily' ? [...fuWeekdays.value] : [],
-      },
-    })
-    await refreshSchedules()
-    showFollowupSched.value = false
-    toast('全自动定时沉默追单计划已创建，可在「任务恢复与定时」随时启停或试跑', 'success')
-  } catch (e: any) {
-    toast(e.message || '保存追单计划失败', 'error')
-  } finally {
-    fuSaving.value = false
-  }
-}
-
 function openImportModal() {
-  importFailedList.value = []
-  if (!importAccountId.value && healthyAccounts.value.length > 0) {
-    importAccountId.value = healthyAccounts.value[0].id
-  }
   showImportModal.value = true
 }
 
-function onLoadImportFile(e: Event) {
-  const f = (e.target as HTMLInputElement).files?.[0]
-  if (!f) return
-  const reader = new FileReader()
-  reader.onload = () => {
-    const content = typeof reader.result === 'string' ? reader.result : ''
-    importText.value = importText.value.trim() ? `${importText.value.trim()}\n${content}` : content
-    toast(`已载入文件 ${f.name}`, 'info')
-  }
-  reader.readAsText(f)
-  ;(e.target as HTMLInputElement).value = ''
-}
-
-async function submitImportLeads() {
-  if (importingLeads.value) return
-  if (!importText.value.trim()) return toast('请粘贴或上传包含 @用户名 / 用户 ID 的外部名单', 'error')
-  importingLeads.value = true
-  importFailedList.value = []
-  try {
-    const res = await api.importLeadPool({
-      text: importText.value,
-      account_id: importAccountId.value || undefined,
-      tag: importTag.value.trim(),
-      note: importNote.value.trim(),
-    })
-    if (res.funnel) funnel.value = res.funnel
-    poolTotal.value = res.total
-    importFailedList.value = res.failed_usernames || []
-    toast(
-      `外部名单入池完成：成功 ${res.imported} 条（解析 @用户名 ${res.resolved_usernames}，直接 ID ${res.direct_ids}${
-        res.failed_usernames.length > 0 ? `，失败 ${res.failed_usernames.length}` : ''
-      }）`,
-      res.imported > 0 ? 'success' : 'info',
-    )
-    await loadLeadPool(true)
-    if (res.failed_usernames.length === 0) {
-      importText.value = ''
-      showImportModal.value = false
-    }
-  } catch (e: any) {
-    toast(e.message || '导入外部线索失败', 'error')
-  } finally {
-    importingLeads.value = false
-  }
+function onLeadsImported(payload: { funnel?: LeadFunnelStats; total: number }) {
+  if (payload.funnel) funnel.value = payload.funnel
+  poolTotal.value = payload.total
+  void loadLeadPool(true)
 }
 
 const CRM_STATUS_OPTIONS: { value: LeadCrmStatus; label: string; badge: string }[] = [
@@ -642,6 +488,9 @@ function exportPoolCsv() {
     tag: poolTagFilter.value.trim() || undefined,
     status: poolStatusFilter.value,
     q: poolSearch.value.trim() || undefined,
+    exclude_dedup: poolExcludeDedup.value || undefined,
+    silent_hours: poolSilentHours.value > 0 ? poolSilentHours.value : undefined,
+    max_followups: poolSilentHours.value > 0 ? poolMaxFollowups.value : undefined,
   })
   window.open(url, '_blank', 'noopener,noreferrer')
 }
@@ -1381,258 +1230,19 @@ function activityBadgeClass(label?: string): string {
       </div>
     </template>
 
-    <!-- 定时自动追单计划弹窗（CRM 沉默线索无人值守唤醒） -->
-    <div
-      v-if="showFollowupSched"
-      class="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      @click.self="showFollowupSched = false"
-    >
-      <div class="modal-panel max-h-[90dvh] w-full max-w-xl space-y-3.5 overflow-y-auto p-6">
-        <div>
-          <h3 class="flex items-center gap-1.5 text-[15.5px] font-semibold text-[var(--ink)]">
-            <CalendarClock class="h-4.5 w-4.5 text-[var(--accent)]" />
-            新建 CRM 沉默线索定时自动追单计划
-          </h3>
-          <p class="mt-0.5 text-xs text-[var(--muted)]">
-            到期自动查询「已私信且沉默超阈值」客户并轮询健康号发起二次唤醒，强制排除黑名单及已回复/已转化客户，并自动累计追单次数。
-          </p>
-        </div>
-
-        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div>
-            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">计划名称</label>
-            <input v-model="fuName" class="input text-xs" />
-          </div>
-          <div>
-            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">触发方式</label>
-            <AppSelect
-              v-model="fuKind"
-              :options="[
-                { value: 'daily', label: '每日定时执行' },
-                { value: 'once', label: '单次定时执行' },
-              ]"
-            />
-          </div>
-        </div>
-
-        <div v-if="fuKind === 'daily'" class="space-y-2">
-          <div class="grid grid-cols-2 gap-3">
-            <div>
-              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">每日执行时刻</label>
-              <input v-model="fuDailyTime" type="time" class="input tabular-nums text-xs" />
-            </div>
-            <div>
-              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">随机抖动（±分）</label>
-              <input v-model.number="fuJitter" type="number" min="0" max="180" class="input tabular-nums text-xs" />
-            </div>
-          </div>
-          <div class="flex flex-wrap items-center gap-1.5 text-xs">
-            <span class="text-[var(--muted)]">执行星期（不选=每天）：</span>
-            <button
-              v-for="d in [1, 2, 3, 4, 5, 6, 7]"
-              :key="d"
-              type="button"
-              class="btn btn-xs !px-2"
-              :class="fuWeekdays.includes(d) ? '!bg-[var(--ink-field)] !text-[var(--ink-field-text)]' : ''"
-              @click="toggleFuWeekday(d)"
-            >
-              周{{ WEEKDAY_LABELS[d] }}
-            </button>
-          </div>
-        </div>
-        <div v-else>
-          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">单次执行时间</label>
-          <input v-model="fuRunAt" type="datetime-local" class="input tabular-nums text-xs" />
-        </div>
-
-        <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          <div>
-            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">沉默阈值</label>
-            <AppSelect
-              v-model="fuSilentHours"
-              :options="[
-                { value: 24, label: '> 24 小时' },
-                { value: 48, label: '> 48 小时' },
-                { value: 72, label: '> 72 小时' },
-                { value: 168, label: '> 7 天' },
-              ]"
-            />
-          </div>
-          <div>
-            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">允许已追次数</label>
-            <AppSelect
-              v-model="fuMaxFollowups"
-              :options="[
-                { value: 0, label: '仅 0 次（首追）' },
-                { value: 1, label: '≤ 1 次' },
-                { value: 2, label: '≤ 2 次' },
-                { value: 3, label: '≤ 3 次' },
-              ]"
-            />
-          </div>
-          <div>
-            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">线索标签筛选</label>
-            <input v-model="fuTagFilter" class="input text-xs" placeholder="留空不限标签" />
-          </div>
-          <div>
-            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">单次上限人数</label>
-            <input v-model.number="fuMaxLeads" type="number" min="1" max="1000" class="input tabular-nums text-xs" />
-          </div>
-        </div>
-
-        <div class="grid grid-cols-3 gap-2.5">
-          <div>
-            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">单号日上限(0=全局)</label>
-            <input v-model.number="fuDailyLimit" type="number" min="0" max="1000" class="input tabular-nums text-xs" />
-          </div>
-          <div>
-            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">间隔下限(秒)</label>
-            <input v-model.number="fuInterval" type="number" min="1" max="3600" class="input tabular-nums text-xs" />
-          </div>
-          <div>
-            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">随机上限(秒)</label>
-            <input v-model="fuIntervalMax" type="number" min="1" max="3600" class="input tabular-nums text-xs" placeholder="40" />
-          </div>
-        </div>
-
-        <div v-if="availableAccountTags.length > 0" class="space-y-1">
-          <label class="block text-xs font-medium text-[var(--ink-secondary)]">
-            按账号标签动态匹配发送号池（不选=自动轮询全部健康账号）
-          </label>
-          <div class="flex flex-wrap gap-1.5">
-            <button
-              v-for="tg in availableAccountTags"
-              :key="tg"
-              type="button"
-              class="btn btn-xs"
-              :class="fuAccountTags.has(tg) ? '!bg-[var(--accent)] !text-white' : ''"
-              @click="toggleFuAccountTag(tg)"
-            >
-              #{{ tg }}
-            </button>
-          </div>
-        </div>
-
-        <div class="space-y-1.5">
-          <div class="flex items-center justify-between">
-            <label class="text-xs font-medium text-[var(--ink-secondary)]">
-              二次唤醒追单话术（支持 Spintax 与 <code v-pre>{{name}}</code> / <code v-pre>{{username}}</code>）
-            </label>
-            <AppSelect
-              v-model="fuParseMode"
-              :options="[
-                { value: 'plain', label: '纯文本' },
-                { value: 'markdown', label: 'Markdown' },
-                { value: 'html', label: 'HTML' },
-              ]"
-              size="xs"
-              fit
-              align="right"
-            />
-          </div>
-          <MessageTemplateBar v-model="fuText" category="direct" />
-          <textarea
-            v-model="fuText"
-            rows="3"
-            class="textarea text-xs"
-            placeholder="{您好|Hi} {{name}}，上次发您的方案不知道有没有机会看？本周有专属优惠，有需要随时回复我~"
-          ></textarea>
-        </div>
-
-        <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <label class="flex cursor-pointer items-center gap-2 text-[var(--ink-secondary)]">
-            <input v-model="fuSimulateTyping" type="checkbox" />
-            <span>发送前模拟「正在输入」提升拟真度</span>
-          </label>
-          <AppSelect
-            v-if="availableAccountTags.length > 0"
-            v-model="fuStandbyTag"
-            :options="[
-              { value: '', label: '热备替补池：不启用' },
-              ...availableAccountTags.map((tg) => ({ value: tg, label: `热备池 #${tg}` })),
-            ]"
-            size="xs"
-            fit
-            align="right"
-            :menu-min-width="160"
-            title="发送号触发掉线或 PEER_FLOOD 时自动从该标签拉起健康备用号接管追单"
-          />
-        </div>
-
-        <div class="flex justify-end gap-2 pt-1">
-          <button class="btn" @click="showFollowupSched = false">取消</button>
-          <button class="btn btn-primary" :disabled="fuSaving" @click="submitFollowupSchedule">
-            <CalendarClock class="h-3.5 w-3.5" />
-            {{ fuSaving ? '保存中…' : '创建定时追单计划' }}
-          </button>
-        </div>
-      </div>
-    </div>
-
-    <!-- 外部客户名单批量导入弹窗 -->
-    <div
-      v-if="showImportModal"
-      class="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      @click.self="showImportModal = false"
-    >
-      <div class="modal-panel w-full max-w-lg space-y-3.5 p-6">
-        <div class="flex items-center justify-between gap-2">
-          <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">批量导入外部客户名单至 CRM 线索池</h3>
-          <label class="btn btn-xs cursor-pointer">
-            <Upload class="h-3 w-3" />
-            载入 TXT / CSV
-            <input type="file" accept=".txt,.csv,text/plain,text/csv" class="hidden" @change="onLoadImportFile" />
-          </label>
-        </div>
-        <p class="text-xs text-[var(--muted)]">
-          支持粘贴多行 <code>@username</code>、<code>https://t.me/xxx</code>、纯数字 <code>user_id</code> 或导出 CSV 内容；若包含 @用户名将通过所选健康号在线解析补全真实 ID 与昵称（单次上限 50 个用户名，已转化老客户进度绝不被覆盖）。
-        </p>
-        <textarea
-          v-model="importText"
-          rows="5"
-          class="textarea mono text-xs"
-          placeholder="@alice_trade&#10;https://t.me/bob_vip&#10;123456789"
-        ></textarea>
-        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div>
-            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">解析探测账号（仅解析 @用户名时使用）</label>
-            <AppSelect
-              v-model="importAccountId"
-              :options="[
-                { value: '', label: '自动选用首个健康号' },
-                ...healthyAccounts.map((a) => ({ value: a.id, label: accountLabel(a) })),
-              ]"
-            />
-          </div>
-          <div>
-            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">统一来源标签</label>
-            <input v-model="importTag" class="input text-xs" placeholder="如：投放表单 / 老客户回归" />
-          </div>
-        </div>
-        <div>
-          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">统一跟进备注（选填）</label>
-          <input v-model="importNote" class="input text-xs" placeholder="例如：12月广告投放线索" />
-        </div>
-        <div
-          v-if="importFailedList.length > 0"
-          class="max-h-28 overflow-y-auto rounded-[6px] bg-rose-50 px-3 py-2 text-[11.5px] text-rose-700 dark:bg-rose-500/15 dark:text-rose-200"
-        >
-          <div class="font-semibold">未能解析的条目（{{ importFailedList.length }}）：</div>
-          <div v-for="f in importFailedList" :key="f" class="mono">{{ f }}</div>
-        </div>
-        <div class="flex justify-end gap-2 pt-1">
-          <button class="btn" @click="showImportModal = false">关闭</button>
-          <button class="btn btn-primary" :disabled="importingLeads" @click="submitImportLeads">
-            <Upload class="h-3.5 w-3.5" />
-            {{ importingLeads ? '解析导入中…' : '确认解析并入池' }}
-          </button>
-        </div>
-      </div>
-    </div>
+    <!-- 定时自动追单计划弹窗 & 外部客户名单批量导入弹窗 -->
+    <LeadFollowupScheduleModal
+      :open="showFollowupSched"
+      :initial-tag="poolTagFilter"
+      :initial-silent-hours="poolSilentHours"
+      :initial-max-followups="poolMaxFollowups"
+      @close="showFollowupSched = false"
+    />
+    <LeadImportModal
+      :open="showImportModal"
+      @close="showImportModal = false"
+      @imported="onLeadsImported"
+    />
 
     <!-- 编辑单个线索标签与备注弹窗 -->
     <div

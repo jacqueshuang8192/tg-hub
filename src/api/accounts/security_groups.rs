@@ -73,11 +73,18 @@ pub async fn start_login_check(
         chrono::Local::now().format("%H:%M:%S")
     );
     let task = state.tasks.start_task(
-        name,
+        name.clone(),
         TaskKind::LoginCheck,
         serde_json::to_value(cfg).unwrap(),
         total,
     )?;
+    state.tasks.append_audit_log(
+        "-",
+        "启动登录检测",
+        "成功",
+        &format!("{name}（共 {total} 个账号）"),
+        &principal.username,
+    );
     Ok(Json(task))
 }
 
@@ -107,11 +114,18 @@ pub async fn start_restriction_check(
         chrono::Local::now().format("%H:%M:%S")
     );
     let task = state.tasks.start_task(
-        name,
+        name.clone(),
         TaskKind::RestrictionCheck,
         serde_json::to_value(cfg).unwrap(),
         total,
     )?;
+    state.tasks.append_audit_log(
+        "-",
+        "启动双向检测",
+        "成功",
+        &format!("{name}（共 {total} 个账号）"),
+        &principal.username,
+    );
     Ok(Json(task))
 }
 
@@ -199,6 +213,11 @@ pub async fn start_mute_archive(
         .exclusions
         .unwrap_or_else(|| settings.archive_exclusions.clone());
     if req.save_exclusions {
+        if principal.role != "admin" {
+            return Err(AppError::forbidden(
+                "仅超级管理员可修改全局默认归档白名单；普通运营可直接勾选本次生效",
+            ));
+        }
         settings.archive_exclusions = exclusions.clone();
         state.storage.save_settings(&settings)?;
     }
@@ -213,11 +232,18 @@ pub async fn start_mute_archive(
         chrono::Local::now().format("%H:%M:%S")
     );
     let task = state.tasks.start_task(
-        name,
+        name.clone(),
         TaskKind::MuteArchive,
         serde_json::to_value(cfg).unwrap(),
         0,
     )?;
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "启动静音归档",
+        "成功",
+        &name,
+        &principal.username,
+    );
     Ok(Json(task))
 }
 

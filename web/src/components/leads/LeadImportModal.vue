@@ -1,0 +1,146 @@
+<script setup lang="ts">
+/**
+ * 外部客户名单批量导入 CRM 线索池弹窗（支持 @username 在线解析补全 ID、纯数字 ID 与 TXT/CSV 载入）。
+ */
+import { computed, ref, watch } from 'vue'
+import { Upload } from 'lucide-vue-next'
+import { accountLabel, api, type LeadFunnelStats } from '../../api/client'
+import { store, toast } from '../../stores/app'
+import AppSelect from '../AppSelect.vue'
+
+const props = defineProps<{
+  open: boolean
+}>()
+
+const emit = defineEmits<{
+  (e: 'close'): void
+  (e: 'imported', payload: { funnel?: LeadFunnelStats; total: number }): void
+}>()
+
+const importText = ref('')
+const importAccountId = ref('')
+const importTag = ref('外部导入')
+const importNote = ref('')
+const importingLeads = ref(false)
+const importFailedList = ref<string[]>([])
+const healthyAccounts = computed(() => store.accounts.filter((a) => a.status !== '登录失效'))
+
+watch(
+  () => props.open,
+  (val) => {
+    if (!val) return
+    importFailedList.value = []
+    if (!importAccountId.value && healthyAccounts.value.length > 0) {
+      importAccountId.value = healthyAccounts.value[0].id
+    }
+  },
+)
+
+function onLoadImportFile(e: Event) {
+  const f = (e.target as HTMLInputElement).files?.[0]
+  if (!f) return
+  const reader = new FileReader()
+  reader.onload = () => {
+    const content = typeof reader.result === 'string' ? reader.result : ''
+    importText.value = importText.value.trim() ? `${importText.value.trim()}\n${content}` : content
+    toast(`已载入文件 ${f.name}`, 'info')
+  }
+  reader.readAsText(f)
+  ;(e.target as HTMLInputElement).value = ''
+}
+
+async function submitImportLeads() {
+  if (importingLeads.value) return
+  if (!importText.value.trim()) return toast('请粘贴或上传包含 @用户名 / 用户 ID 的外部名单', 'error')
+  importingLeads.value = true
+  importFailedList.value = []
+  try {
+    const res = await api.importLeadPool({
+      text: importText.value,
+      account_id: importAccountId.value || undefined,
+      tag: importTag.value.trim(),
+      note: importNote.value.trim(),
+    })
+    importFailedList.value = res.failed_usernames || []
+    toast(
+      `外部名单入池完成：成功 ${res.imported} 条（解析 @用户名 ${res.resolved_usernames}，直接 ID ${res.direct_ids}${
+        res.failed_usernames.length > 0 ? `，失败 ${res.failed_usernames.length}` : ''
+      }）`,
+      res.imported > 0 ? 'success' : 'info',
+    )
+    emit('imported', { funnel: res.funnel, total: res.total })
+    if (res.failed_usernames.length === 0) {
+      importText.value = ''
+      emit('close')
+    }
+  } catch (e: any) {
+    toast(e.message || '导入外部线索失败', 'error')
+  } finally {
+    importingLeads.value = false
+  }
+}
+</script>
+
+<template>
+  <div
+    v-if="open"
+    class="modal-backdrop"
+    role="dialog"
+    aria-modal="true"
+    @click.self="emit('close')"
+  >
+    <div class="modal-panel w-full max-w-lg space-y-3.5 p-6">
+      <div class="flex items-center justify-between gap-2">
+        <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">批量导入外部客户名单至 CRM 线索池</h3>
+        <label class="btn btn-xs cursor-pointer">
+          <Upload class="h-3 w-3" />
+          载入 TXT / CSV
+          <input type="file" accept=".txt,.csv,text/plain,text/csv" class="hidden" @change="onLoadImportFile" />
+        </label>
+      </div>
+      <p class="text-xs text-[var(--muted)]">
+        支持粘贴多行 <code>@username</code>、<code>https://t.me/xxx</code>、纯数字 <code>user_id</code> 或导出 CSV 内容；若包含 @用户名将通过所选健康号在线解析补全真实 ID 与昵称（单次上限 50 个用户名，已转化老客户进度绝不被覆盖）。
+      </p>
+      <textarea
+        v-model="importText"
+        rows="5"
+        class="textarea mono text-xs"
+        placeholder="@alice_trade&#10;https://t.me/bob_vip&#10;123456789"
+      ></textarea>
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">解析探测账号（仅解析 @用户名时使用）</label>
+          <AppSelect
+            v-model="importAccountId"
+            :options="[
+              { value: '', label: '自动选用首个健康号' },
+              ...healthyAccounts.map((a) => ({ value: a.id, label: accountLabel(a) })),
+            ]"
+          />
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">统一来源标签</label>
+          <input v-model="importTag" class="input text-xs" placeholder="如：投放表单 / 老客户回归" />
+        </div>
+      </div>
+      <div>
+        <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">统一跟进备注（选填）</label>
+        <input v-model="importNote" class="input text-xs" placeholder="例如：12月广告投放线索" />
+      </div>
+      <div
+        v-if="importFailedList.length > 0"
+        class="max-h-28 overflow-y-auto rounded-[6px] bg-rose-50 px-3 py-2 text-[11.5px] text-rose-700 dark:bg-rose-500/15 dark:text-rose-200"
+      >
+        <div class="font-semibold">未能解析的条目（{{ importFailedList.length }}）：</div>
+        <div v-for="f in importFailedList" :key="f" class="mono">{{ f }}</div>
+      </div>
+      <div class="flex justify-end gap-2 pt-1">
+        <button class="btn" @click="emit('close')">关闭</button>
+        <button class="btn btn-primary" :disabled="importingLeads" @click="submitImportLeads">
+          <Upload class="h-3.5 w-3.5" />
+          {{ importingLeads ? '解析导入中…' : '确认解析并入池' }}
+        </button>
+      </div>
+    </div>
+  </div>
+</template>
