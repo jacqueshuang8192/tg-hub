@@ -392,7 +392,13 @@ pub async fn create_api_key(
         let mut out = Vec::new();
         for item in req.allowed_tags {
             for part in item.split([',', '，', ';', '；']) {
-                let clean: String = part.trim().trim_start_matches('#').chars().take(32).collect();
+                let clean: String = part
+                    .trim()
+                    .trim_start_matches('#')
+                    .trim()
+                    .chars()
+                    .take(32)
+                    .collect();
                 if !clean.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&clean)) {
                     out.push(clean);
                 }

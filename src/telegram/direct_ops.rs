@@ -46,15 +46,14 @@ pub struct ReadProgress {
     pub read_complete: bool,
 }
 
-/// Find target group in account's dialogs and verify permissions (refuses broadcast channels;
+/// Find target group in an already-loaded dialog map and verify permissions (refuses broadcast channels;
 /// when `require_members` is true, verifies `can_view_participants` without bypassing hidden lists).
-pub async fn find_group_for_direct(
+pub async fn find_group_in_dialogs(
     client: &Client,
+    dialogs: &HashMap<i64, (JoinedGroupInfo, PeerRef)>,
     group_id: i64,
     require_members: bool,
-    cancel: &CancellationToken,
 ) -> AppResult<(JoinedGroupInfo, PeerRef)> {
-    let dialogs = load_dialog_map(client, cancel).await?;
     let (info, peer_ref) = dialogs
         .get(&group_id)
         .cloned()
@@ -88,6 +87,18 @@ pub async fn find_group_for_direct(
     }
 
     Ok((info, peer_ref))
+}
+
+/// Find target group in account's dialogs and verify permissions (refuses broadcast channels;
+/// when `require_members` is true, verifies `can_view_participants` without bypassing hidden lists).
+pub async fn find_group_for_direct(
+    client: &Client,
+    group_id: i64,
+    require_members: bool,
+    cancel: &CancellationToken,
+) -> AppResult<(JoinedGroupInfo, PeerRef)> {
+    let dialogs = load_dialog_map(client, cancel).await?;
+    find_group_in_dialogs(client, &dialogs, group_id, require_members).await
 }
 
 fn user_to_recipient(

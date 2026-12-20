@@ -407,10 +407,17 @@ pub async fn assign_proxies_from_pool(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<AssignFromPoolReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.account_ids.is_empty() {
+    let mut seen_ids = HashSet::new();
+    let account_ids: Vec<String> = req
+        .account_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen_ids.insert(s.clone()))
+        .collect();
+    if account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选需要分配代理的账号"));
     }
-    principal.ensure_account_ids_access(&state.storage, &req.account_ids)?;
+    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     let pool = state.storage.list_proxy_pool()?;
     let healthy: Vec<ProxyPoolEntry> = if req.prefer_healthy {
         let ok_only: Vec<ProxyPoolEntry> = pool
@@ -439,7 +446,7 @@ pub async fn assign_proxies_from_pool(
     let mut bound_counts = compute_proxy_bound_counts(&all_accounts);
     let mut updated = 0usize;
 
-    for aid in &req.account_ids {
+    for aid in &account_ids {
         let Some(mut acc) = state.storage.get_account(aid)? else {
             continue;
         };

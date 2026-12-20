@@ -14198,3 +14198,251 @@ async fn test_round78_api_dedup_scoped_group_dir_telemetry_and_validation() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round79_direct_crm_autoreply_validation_and_tag_trimming() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::direct::{
+        DedupBlacklistReq, StartAutoReplyTaskReq, csv_escape_cell, dedup_add_blacklist,
+        parse_external_lead_tokens, start_auto_reply_task,
+    };
+    use crate::api::system::kb_apikeys::{CreateApiKeyReq, create_api_key};
+    use crate::api::system::proxies::{AssignFromPoolReq, assign_proxies_from_pool};
+    use crate::api::system::users::{CreateUserReq, create_user};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, AutoReplyRule, ProxyPoolEntry, ProxyType, SseEvent,
+    };
+    use crate::storage::now_str;
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. 外部线索解析：支持 BOM、大小写 URL、www/telegram.me/telegram.dog 并大小写去重
+    let (ids, unames) = parse_external_lead_tokens(
+        "\u{feff}HTTPS://WWW.TELEGRAM.DOG/Alice_01?start=1\nhttp://telegram.me/alice_01\n\"@Bob_02\"\n12345678\n",
+    );
+    assert_eq!(ids, vec![12345678]);
+    assert_eq!(unames, vec!["Alice_01".to_string(), "Bob_02".to_string()]);
+
+    // 2. CRM 导出 CSV 公式注入防护：前导空格 + `=` 同样前置单引号中和
+    assert_eq!(csv_escape_cell("  =CMD()"), "'  =CMD()");
+    assert_eq!(csv_escape_cell(" +1+2"), "' +1+2");
+    assert_eq!(csv_escape_cell("normal text"), "normal text");
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r79_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _sse_rx) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    let acc = AccountRecord {
+        id: "acc_r79_1".into(),
+        session_path: "/tmp/acc_r79_1.session".into(),
+        json_path: "/tmp/acc_r79_1.json".into(),
+        phone: "+8613800007901".into(),
+        fingerprint: "fp-r79-1".into(),
+        name: "R79".into(),
+        username: "r79_user".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec!["VIP".into()],
+        is_master: false,
+        created_at: now_str(),
+        updated_at: now_str(),
+    };
+    storage.upsert_account(&acc).unwrap();
+
+    // 3. 启动自动回复时若显式选中 rule_ids 全部为停用规则，即便存在其他未选中的启用规则也必须拒绝
+    let mk_rule = |id: &str, enabled: bool| AutoReplyRule {
+        id: id.into(),
+        name: id.into(),
+        enabled,
+        priority: 10,
+        match_mode: "contains".into(),
+        keywords: vec!["价格".into()],
+        exclude_keywords: vec![],
+        reply_text: "你好".into(),
+        parse_mode: "plain".into(),
+        image_path: None,
+        file_path: None,
+        no_webpage: false,
+        notify_on_hit: false,
+        cooldown_minutes: 60,
+        ai_enabled: false,
+        ai_prompt: String::new(),
+        auto_lead_tag: String::new(),
+        auto_lead_status: String::new(),
+        auto_assign_to: String::new(),
+        created_at: now_str(),
+        updated_at: now_str(),
+    };
+    storage.upsert_auto_reply_rule(&mk_rule("r_on", true)).unwrap();
+    storage.upsert_auto_reply_rule(&mk_rule("r_off", false)).unwrap();
+
+    let ar_err = start_auto_reply_task(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(StartAutoReplyTaskReq {
+            name: "测试停用规则拦截".into(),
+            account_ids: vec![acc.id.clone()],
+            rule_ids: vec!["r_off".into()],
+            poll_interval_secs: 10,
+            reply_delay_secs: 2,
+            reply_delay_max: None,
+            skip_bots: true,
+            auto_save_lead: false,
+            lead_tag: String::new(),
+            active_start: None,
+            active_end: None,
+            simulate_typing: true,
+            standby_tag: String::new(),
+            group_targets: vec![],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(ar_err.into_response().status(), StatusCode::BAD_REQUEST);
+
+    // 4. 黑名单导入超过 50 个 @用户名返回 400 而非静默截断丢弃
+    let too_many_unames = (0..51)
+        .map(|i| format!("@user_block_{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let bl_err = dedup_add_blacklist(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(DedupBlacklistReq {
+            user_ids_text: too_many_unames,
+            account_id: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(bl_err.into_response().status(), StatusCode::BAD_REQUEST);
+
+    // 5. 子账号与 API Key 授权标签清洗 `# VIP` -> `VIP`（不残留前导空格）
+    let created_u = create_user(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(CreateUserReq {
+            username: "op_r79".into(),
+            password: "Password123".into(),
+            role: "operator".into(),
+            remark: String::new(),
+            allowed_tags: vec!["# VIP, # 欧美".into()],
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(created_u.allowed_tags, vec!["VIP".to_string(), "欧美".to_string()]);
+
+    let created_k = create_api_key(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(CreateApiKeyReq {
+            name: "key_r79".into(),
+            role: "operator".into(),
+            allowed_tags: vec!["# VIP".into()],
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(created_k["record"]["allowed_tags"][0], "VIP");
+
+    // 6. 代理池均衡分配对重复 account_ids 去重（不会对同一账号重复分配导致 updated=2）
+    let px = ProxyPoolEntry {
+        id: "px_r79_1".into(),
+        name: "1.2.3.4:1080".into(),
+        proxy_type: ProxyType::Socks5,
+        addr: "1.2.3.4".into(),
+        port: 1080,
+        username: String::new(),
+        password: String::new(),
+        status: "ok".into(),
+        latency_ms: 42,
+        last_checked_at: now_str(),
+        last_error: String::new(),
+        note: String::new(),
+        created_at: now_str(),
+        updated_at: now_str(),
+    };
+    storage.upsert_proxy_pool_entries(&[px]).unwrap();
+    let assign_res = assign_proxies_from_pool(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(AssignFromPoolReq {
+            account_ids: vec![acc.id.clone(), acc.id.clone()],
+            prefer_healthy: true,
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(assign_res["updated"], 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

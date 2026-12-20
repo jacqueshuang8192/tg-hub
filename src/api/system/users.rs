@@ -36,7 +36,13 @@ fn normalize_allowed_tags(raw: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for item in raw {
         for part in item.split([',', '，', ';', '；']) {
-            let t: String = part.trim().trim_start_matches('#').chars().take(32).collect();
+            let t: String = part
+                .trim()
+                .trim_start_matches('#')
+                .trim()
+                .chars()
+                .take(32)
+                .collect();
             if t.is_empty() {
                 continue;
             }

@@ -18,8 +18,10 @@ use crate::models::{
 use crate::storage::{format_dedup_as_csv, now_str};
 use crate::tasks::workers::{AutoReplyTaskConfig, DirectTaskConfig};
 use crate::telegram::direct_ops::{
-    KeywordMatcher, ScrapeOptions, ScrapeStats, find_group_for_direct, scrape_group_leads,
+    KeywordMatcher, ScrapeOptions, ScrapeStats, find_group_in_dialogs, scrape_group_leads,
 };
+use crate::telegram::group_ops::load_dialog_map;
+use crate::telegram::history_ops::normalize_telegram_username_input;
 use crate::telegram::parser::validate_broadcast_content;
 
 #[derive(Debug, Deserialize)]
@@ -106,7 +108,8 @@ pub async fn create_task(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<CreateDirectReq>,
 ) -> AppResult<Json<crate::models::TaskRecord>> {
-    let name = req.name.trim();
+    let name_owned: String = req.name.trim().chars().take(80).collect();
+    let name = name_owned.as_str();
     if name.is_empty() {
         return Err(AppError::bad_request("请填写任务名称。"));
     }
@@ -244,21 +247,40 @@ pub async fn create_task(
         _ => return Err(AppError::bad_request("不支持的单发模式")),
     };
 
-    let extra_groups = req
+    let mut seen_extra_gids = HashSet::new();
+    if req.group_id != 0 {
+        seen_extra_gids.insert(req.group_id);
+    }
+    let extra_groups: Vec<(i64, String)> = req
         .extra_groups
         .into_iter()
+        .filter(|g| g.group_id != 0 && seen_extra_gids.insert(g.group_id))
+        .take(50)
         .map(|g| (g.group_id, g.group_title))
         .collect();
-    // 指定名单保序去重（忽略 @ 用户名大小写），避免粘贴重复用户名造成无谓 RPC 消耗和虚高计数
+    // 指定名单保序去重（兼容 BOM/大小写/@/t.me/telegram.me/telegram.dog 链接形态），避免重复粘贴导致无谓 RPC 消耗
     let mut seen_targets = HashSet::new();
     let custom_targets: Vec<String> = req
         .custom_targets
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| {
-            !s.is_empty()
-                && seen_targets.insert(s.trim_start_matches('@').to_ascii_lowercase())
+            if s.is_empty() {
+                return false;
+            }
+            let dedup_key = if s.chars().all(|c| c.is_ascii_digit()) {
+                s.clone()
+            } else {
+                let norm = normalize_telegram_username_input(s);
+                if norm.is_empty() {
+                    s.to_ascii_lowercase()
+                } else {
+                    norm.to_ascii_lowercase()
+                }
+            };
+            seen_targets.insert(dedup_key)
         })
+        .take(10_000)
         .collect();
     let total_est = if kind == TaskKind::DirectList {
         custom_targets.len()
@@ -519,8 +541,29 @@ pub async fn scrape_leads(
     let mut group_errors: Vec<String> = Vec::new();
     let mut first_gid = target_gids[0];
 
+    // 多群合并采集前仅拉取一次全量对话映射（避免 N 个群重复拉取 N 次全量对话触发限频）
+    let dialogs = match load_dialog_map(&client, &cancel).await {
+        Ok(d) => d,
+        Err(e) => {
+            let msg = e.to_string();
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&msg),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                lease.invalidate().await;
+            }
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
+
     for gid in &target_gids {
-        match find_group_for_direct(&client, *gid, require_members, &cancel).await {
+        match find_group_in_dialogs(&client, &dialogs, *gid, require_members).await {
             Ok((info, peer_ref)) => {
                 if group_titles.is_empty() {
                     first_gid = info.id;
@@ -549,18 +592,52 @@ pub async fn scrape_leads(
                         agg_stats.filtered_non_premium += st.filtered_non_premium;
                     }
                     Err(e) => {
+                        let msg = e.to_string();
+                        let fatal = matches!(
+                            crate::tasks::classify_runtime_issue_from_note(&msg),
+                            Some(
+                                crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                    | crate::tasks::AccountRuntimeIssue::Frozen
+                            )
+                        );
+                        if fatal {
+                            lease.invalidate().await;
+                            state
+                                .tasks
+                                .record_account_runtime_issue_from_note(&acc.id, &msg);
+                        }
                         if target_gids.len() == 1 {
                             return Err(e);
                         }
-                        group_errors.push(format!("{}: {e}", info.title));
+                        group_errors.push(format!("{}: {msg}", info.title));
+                        if fatal {
+                            break;
+                        }
                     }
                 }
             }
             Err(e) => {
+                let msg = e.to_string();
+                let fatal = matches!(
+                    crate::tasks::classify_runtime_issue_from_note(&msg),
+                    Some(
+                        crate::tasks::AccountRuntimeIssue::AuthInvalid
+                            | crate::tasks::AccountRuntimeIssue::Frozen
+                    )
+                );
+                if fatal {
+                    lease.invalidate().await;
+                    state
+                        .tasks
+                        .record_account_runtime_issue_from_note(&acc.id, &msg);
+                }
                 if target_gids.len() == 1 {
                     return Err(e);
                 }
-                group_errors.push(format!("群 {gid}: {e}"));
+                group_errors.push(format!("群 {gid}: {msg}"));
+                if fatal {
+                    break;
+                }
             }
         }
     }
@@ -808,11 +885,12 @@ pub(crate) fn parse_external_lead_tokens(raw: &str) -> (Vec<i64>, Vec<String>) {
                       ids: &mut Vec<i64>,
                       seen_unames: &mut HashSet<String>,
                       usernames: &mut Vec<String>| {
-        let mut s = raw_tok
+        let s = raw_tok
             .trim()
-            .trim_start_matches('\u{feff}')
+            .trim_matches(|c: char| matches!(c, '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}'))
             .trim_matches('"')
-            .trim_matches('\'');
+            .trim_matches('\'')
+            .trim();
         if s.is_empty() {
             return;
         }
@@ -824,17 +902,18 @@ pub(crate) fn parse_external_lead_tokens(raw: &str) -> (Vec<i64>, Vec<String>) {
             }
             return;
         }
-        let mut had_explicit_prefix = false;
-        for prefix in ["https://t.me/", "http://t.me/", "t.me/", "@"] {
-            if let Some(rest) = s.strip_prefix(prefix) {
-                s = rest;
-                had_explicit_prefix = true;
-            }
-        }
+        let s_lower = s.to_ascii_lowercase();
+        let had_explicit_prefix = s.starts_with('@')
+            || s_lower.starts_with("https://")
+            || s_lower.starts_with("http://")
+            || s_lower.starts_with("www.")
+            || s_lower.starts_with("t.me/")
+            || s_lower.starts_with("telegram.me/")
+            || s_lower.starts_with("telegram.dog/");
         if !had_explicit_prefix && !allow_bare_word {
             return;
         }
-        let clean = s.split(['/', '?', '#']).next().unwrap_or("").trim();
+        let clean = normalize_telegram_username_input(s);
         let lower = clean.to_ascii_lowercase();
         if !had_explicit_prefix && STOPWORDS.contains(&lower.as_str()) {
             return;
@@ -845,7 +924,7 @@ pub(crate) fn parse_external_lead_tokens(raw: &str) -> (Vec<i64>, Vec<String>) {
             && clean.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             && seen_unames.insert(lower)
         {
-            usernames.push(clean.to_string());
+            usernames.push(clean);
         }
     };
 
@@ -1389,9 +1468,12 @@ pub async fn clear_lead_pool(
     Ok(Json(json!({ "cleared": cleared })))
 }
 
-fn csv_escape_cell(raw: &str) -> String {
+pub(crate) fn csv_escape_cell(raw: &str) -> String {
     let mut s = raw.replace(['\r', '\n'], " ");
-    if matches!(s.as_bytes().first(), Some(b'=' | b'+' | b'-' | b'@' | b'\t')) {
+    if matches!(
+        s.trim_start_matches(' ').as_bytes().first(),
+        Some(b'=' | b'+' | b'-' | b'@' | b'\t')
+    ) {
         s.insert(0, '\'');
     }
     if s.contains(',') || s.contains('"') {
@@ -1547,6 +1629,9 @@ pub async fn save_auto_reply_rule(
         return Err(AppError::bad_request("请填写自动回复规则名称"));
     }
     let reply_text = req.reply_text.trim();
+    if reply_text.chars().count() > 8192 {
+        return Err(AppError::bad_request("回复话术模板不能超过 8192 字符"));
+    }
     if !req.ai_enabled
         && reply_text.is_empty()
         && req.image_path.as_deref().unwrap_or("").trim().is_empty()
@@ -1625,7 +1710,14 @@ pub async fn save_auto_reply_rule(
         .chars()
         .take(40)
         .collect();
-    let auto_assign_to: String = req.auto_assign_to.trim().chars().take(64).collect();
+    let auto_assign_to: String = {
+        let trimmed = req.auto_assign_to.trim();
+        if trimmed == "__round_robin__" {
+            "__round_robin__".to_string()
+        } else {
+            trimmed.trim_start_matches('@').trim().chars().take(64).collect()
+        }
+    };
     let rule = AutoReplyRule {
         id: rule_id,
         name: name.chars().take(80).collect(),
@@ -1986,9 +2078,27 @@ pub async fn start_auto_reply_task(
         return Err(AppError::bad_request("请至少选择一个监听账号或附加答疑群组"));
     }
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
+    let mut seen_rids = HashSet::new();
+    let rule_ids: Vec<String> = req
+        .rule_ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen_rids.insert(s.clone()))
+        .collect();
     let rules = state.storage.list_auto_reply_rules()?;
-    if !rules.iter().any(|r| r.enabled) {
-        return Err(AppError::bad_request("请先创建并启用至少一条自动回复规则"));
+    let has_active_rule = if rule_ids.is_empty() {
+        rules.iter().any(|r| r.enabled)
+    } else {
+        rules
+            .iter()
+            .any(|r| r.enabled && rule_ids.contains(&r.id))
+    };
+    if !has_active_rule {
+        return Err(AppError::bad_request(if rule_ids.is_empty() {
+            "请先创建并启用至少一条自动回复规则"
+        } else {
+            "所选自动回复规则均未启用或已删除，请至少启用一条选中规则"
+        }));
     }
     let name = if req.name.trim().is_empty() {
         if group_targets.is_empty() {
@@ -2053,7 +2163,7 @@ pub async fn start_auto_reply_task(
     }
     let cfg = AutoReplyTaskConfig {
         account_ids,
-        rule_ids: req.rule_ids,
+        rule_ids,
         poll_interval_secs: req.poll_interval_secs.clamp(5, 300),
         reply_delay_secs,
         reply_delay_max,
@@ -2210,7 +2320,13 @@ pub async fn dedup_add_blacklist(
     for raw in req
         .user_ids_text
         .split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；'))
-        .map(str::trim)
+        .map(|s| {
+            s.trim()
+                .trim_matches(|c: char| matches!(c, '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}'))
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim()
+        })
         .filter(|s| !s.is_empty())
     {
         if let Ok(uid) = raw.parse::<i64>() {
@@ -2219,24 +2335,25 @@ pub async fn dedup_add_blacklist(
             }
             continue;
         }
-        let cleaned = raw
-            .trim_start_matches("https://t.me/")
-            .trim_start_matches("http://t.me/")
-            .trim_start_matches("t.me/")
-            .trim_start_matches('@')
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or("")
-            .trim();
-        if cleaned.len() >= 3
-            && cleaned
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        let cleaned = normalize_telegram_username_input(raw);
+        if cleaned.len() >= 4
+            && cleaned.len() <= 32
+            && cleaned.as_bytes()[0].is_ascii_alphabetic()
+            && cleaned.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
             if seen_unames.insert(cleaned.to_ascii_lowercase()) {
-                usernames.push(cleaned.to_string());
+                usernames.push(cleaned);
             }
         }
+    }
+
+    if usernames.len() > 50 {
+        return Err(AppError::bad_request(
+            "单次在线解析 @用户名黑名单上限为 50 个（纯数字 ID 最多 50000 条），请分批导入以免触发限频。",
+        ));
+    }
+    if ids.len() > 50_000 {
+        return Err(AppError::bad_request("单次最多导入 50000 条数字 ID 黑名单。"));
     }
 
     let mut resolved_usernames = 0usize;
