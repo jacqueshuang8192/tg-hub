@@ -174,3 +174,37 @@ export function computeAccountHealthScore(
   }
   return { score: clamped, grade: '高危', badgeClass: 'badge-red', reasons }
 }
+
+/**
+ * 构建热备替补池（`standby_tag`）下拉选项列表。
+ *
+ * 在账号标签隔离模式下（非 `admin` 且存在 `allowedTags`），仅暴露授权白名单内的标签，
+ * 避免多标签账号上的其他标签出现在下拉中并在提交时触发后端 403。
+ */
+export function buildStandbyTagOptions(
+  accounts: AccountRecord[],
+  role: string,
+  allowedTags: string[],
+  emptyLabel = '不启用热备接管',
+): { value: string; label: string }[] {
+  const isScoped = role !== 'admin' && allowedTags.length > 0
+  const allowedLower = isScoped
+    ? new Set(allowedTags.map((t) => t.trim().toLowerCase()).filter(Boolean))
+    : null
+  const counts = new Map<string, number>()
+  for (const a of accounts) {
+    if (a.status !== '可用') continue
+    for (const tg of a.tags || []) {
+      const clean = tg.trim()
+      if (!clean) continue
+      if (allowedLower && !allowedLower.has(clean.toLowerCase())) continue
+      counts.set(clean, (counts.get(clean) || 0) + 1)
+    }
+  }
+  return [
+    { value: '', label: emptyLabel },
+    ...Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([tg, cnt]) => ({ value: tg, label: `热备池 #${tg} (${cnt} 可用号)` })),
+  ]
+}

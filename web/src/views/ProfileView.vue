@@ -3,7 +3,7 @@
  * 批量资料修改视图：支持多行姓名池、简介池（Spintax）、多头像池随机/轮询分配，以及随机用户名生成与预检。
  */
 import { computed, ref, watch } from 'vue'
-import { ImagePlus, Search, Shuffle, Sparkles, X } from 'lucide-vue-next'
+import { ImagePlus, Search, Shuffle, Sparkles, Upload, X } from 'lucide-vue-next'
 import { accountLabel, api, statusBadgeClass } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
@@ -99,6 +99,42 @@ function toggle(id: string) {
   if (next.has(id)) next.delete(id)
   else next.add(id)
   selectedIds.value = next
+}
+
+const namePoolCount = computed(
+  () => namePoolText.value.split('\n').map((s) => s.trim()).filter(Boolean).length,
+)
+const aboutPoolCount = computed(
+  () => aboutPoolText.value.split('\n').map((s) => s.trim()).filter(Boolean).length,
+)
+
+function onLoadPoolFile(kind: 'name' | 'about', e: Event) {
+  const input = e.target as HTMLInputElement
+  const f = input.files?.[0]
+  if (!f) return
+  if (f.size > 1024 * 1024) {
+    input.value = ''
+    return toast('文本资料库文件不能超过 1 MB', 'error')
+  }
+  const reader = new FileReader()
+  reader.onload = () => {
+    const raw = typeof reader.result === 'string' ? reader.result.replace(/^\uFEFF/, '') : ''
+    const lines = raw
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    if (lines.length === 0) {
+      toast(`文件「${f.name}」中未读取到有效文本行`, 'error')
+      return
+    }
+    const targetRef = kind === 'name' ? namePoolText : aboutPoolText
+    targetRef.value = targetRef.value.trim()
+      ? `${targetRef.value.trim()}\n${lines.join('\n')}`
+      : lines.join('\n')
+    toast(`已载入 ${lines.length} 条${kind === 'name' ? '姓名' : '简介'}素材（${f.name}）`, 'success')
+  }
+  reader.readAsText(f)
+  input.value = ''
 }
 
 const exampleUsername = computed(() => {
@@ -232,8 +268,8 @@ const profileTasks = computed(() =>
     <!-- Left: Account Selector -->
     <div class="card flex flex-col p-5 xl:col-span-5">
       <div class="flex items-center justify-between gap-2">
-        <h3 class="text-[14.5px] font-semibold text-slate-900">
-          选择账号 <span class="tabular-nums text-xs font-normal text-slate-500">（已选 {{ selectedIds.size }}）</span>
+        <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">
+          选择账号 <span class="tabular-nums text-xs font-normal text-[var(--muted)]">（已选 {{ selectedIds.size }}）</span>
         </h3>
         <div class="flex gap-1.5">
           <button class="btn btn-xs" @click="selectedIds = new Set(filteredAccounts.map((a) => a.id))">全选</button>
@@ -242,7 +278,7 @@ const profileTasks = computed(() =>
       </div>
 
       <div class="relative mt-3">
-        <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+        <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
         <input v-model="search" class="input !pl-8" placeholder="搜索手机号 / 姓名 / 用户名 / 备注…" />
       </div>
       <div class="mt-2">
@@ -250,7 +286,7 @@ const profileTasks = computed(() =>
       </div>
 
       <div class="mt-3 max-h-[560px] flex-1 space-y-1.5 overflow-y-auto pr-1">
-        <div v-if="filteredAccounts.length === 0" class="py-12 text-center text-xs text-slate-400">
+        <div v-if="filteredAccounts.length === 0" class="py-12 text-center text-xs text-[var(--muted)]">
           暂无可选账号，请先在「账号管理」导入
         </div>
         <label
@@ -266,11 +302,11 @@ const profileTasks = computed(() =>
           <div class="flex min-w-0 items-center gap-2.5">
             <input type="checkbox" :checked="selectedIds.has(a.id)" @change="toggle(a.id)" />
             <div class="min-w-0">
-              <div class="truncate font-semibold text-slate-900">{{ accountLabel(a) }}</div>
-              <div class="mt-0.5 text-slate-500">
+              <div class="truncate font-semibold text-[var(--ink)]">{{ accountLabel(a) }}</div>
+              <div class="mt-0.5 text-[var(--muted)]">
                 {{ a.name || '未读姓名' }} · <span class="mono">{{ a.username ? '@' + a.username : '无用户名' }}</span>
               </div>
-              <div v-if="candidates[a.id]" class="mono mt-0.5 text-[#1e56d9]">
+              <div v-if="candidates[a.id]" class="mono mt-0.5 text-[var(--accent)]">
                 候选：@{{ candidates[a.id] }}
                 <span
                   v-if="checkResults[a.id]"
@@ -292,10 +328,10 @@ const profileTasks = computed(() =>
       <div class="card space-y-3 p-5">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 class="text-[14.5px] font-semibold text-slate-900">配置资料修改方案（支持防同质化随机资料库）</h3>
-            <p class="mt-0.5 text-xs text-slate-500">可统一修改，也可开启多行姓名库、简介库与多头像图库随机分发给每个账号。</p>
+            <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">配置资料修改方案（支持防同质化随机资料库）</h3>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">可统一修改，也可开启多行姓名库、简介库与多头像图库随机分发给每个账号。</p>
           </div>
-          <label class="flex cursor-pointer items-center gap-1.5 rounded-[5px] bg-[var(--surface-alt)] px-2.5 py-1.5 text-xs font-medium text-slate-700">
+          <label class="flex cursor-pointer items-center gap-1.5 rounded-[5px] bg-[var(--surface-alt)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink-secondary)]">
             <input type="checkbox" v-model="randomizeOrder" />
             <Shuffle class="h-3.5 w-3.5 text-[var(--accent)]" />
             <span>随机分配</span>
@@ -308,7 +344,7 @@ const profileTasks = computed(() =>
           :class="enableName ? 'bg-[var(--accent-soft)]/55' : 'bg-[var(--surface-alt)]'"
         >
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <label class="flex cursor-pointer items-center gap-2 text-[13.5px] font-semibold text-slate-800">
+            <label class="flex cursor-pointer items-center gap-2 text-[13.5px] font-semibold text-[var(--ink)]">
               <input type="checkbox" v-model="enableName" />
               修改姓名
             </label>
@@ -335,7 +371,18 @@ const profileTasks = computed(() =>
             <input v-model="firstName" class="input" placeholder="名字（支持 {Alex|Eric|Leo} 随机）" />
             <input v-model="lastName" class="input" placeholder="姓氏（选填，留空清除原姓氏）" />
           </div>
-          <div v-else-if="enableName" class="mt-3">
+          <div v-else-if="enableName" class="mt-3 space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--muted)]">
+              <span>已录入 <strong class="tabular-nums text-[var(--ink)]">{{ namePoolCount }}</strong> 条姓名素材（支持「名 | 姓」格式）</span>
+              <div class="flex items-center gap-1.5">
+                <label class="btn btn-xs cursor-pointer">
+                  <Upload class="h-3 w-3" />
+                  载入 TXT
+                  <input type="file" accept=".txt,.csv,text/plain" class="hidden" @change="(e) => onLoadPoolFile('name', e)" />
+                </label>
+                <button v-if="namePoolText.trim()" type="button" class="btn btn-ghost btn-xs" @click="namePoolText = ''">清空</button>
+              </div>
+            </div>
             <textarea
               v-model="namePoolText"
               rows="3"
@@ -351,7 +398,7 @@ const profileTasks = computed(() =>
           :class="enableAbout ? 'bg-[var(--accent-soft)]/55' : 'bg-[var(--surface-alt)]'"
         >
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <label class="flex cursor-pointer items-center gap-2 text-[13.5px] font-semibold text-slate-800">
+            <label class="flex cursor-pointer items-center gap-2 text-[13.5px] font-semibold text-[var(--ink)]">
               <input type="checkbox" v-model="enableAbout" />
               修改简介（Bio）
             </label>
@@ -382,7 +429,18 @@ const profileTasks = computed(() =>
               placeholder="输入统一简介（支持 {词A|词B} 随机）；留空表示清空简介（普通号限 70 字）"
             ></textarea>
           </div>
-          <div v-else-if="enableAbout" class="mt-3">
+          <div v-else-if="enableAbout" class="mt-3 space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--muted)]">
+              <span>已录入 <strong class="tabular-nums text-[var(--ink)]">{{ aboutPoolCount }}</strong> 条简介素材（普通号每条建议 ≤ 70 字）</span>
+              <div class="flex items-center gap-1.5">
+                <label class="btn btn-xs cursor-pointer">
+                  <Upload class="h-3 w-3" />
+                  载入 TXT
+                  <input type="file" accept=".txt,.csv,text/plain" class="hidden" @change="(e) => onLoadPoolFile('about', e)" />
+                </label>
+                <button v-if="aboutPoolText.trim()" type="button" class="btn btn-ghost btn-xs" @click="aboutPoolText = ''">清空</button>
+              </div>
+            </div>
             <textarea
               v-model="aboutPoolText"
               rows="3"
@@ -397,18 +455,18 @@ const profileTasks = computed(() =>
           class="rounded-[6px] p-4 transition-colors"
           :class="enableAvatar ? 'bg-[var(--accent-soft)]/55' : 'bg-[var(--surface-alt)]'"
         >
-          <label class="flex cursor-pointer items-center gap-2 text-[13.5px] font-semibold text-slate-800">
+          <label class="flex cursor-pointer items-center gap-2 text-[13.5px] font-semibold text-[var(--ink)]">
             <input type="checkbox" v-model="enableAvatar" />
             修改头像（支持上传多张头像图库随机分发）
           </label>
           <div v-if="enableAvatar" class="mt-3 space-y-2.5">
             <label
-              class="flex cursor-pointer items-start gap-2 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface)] px-3 py-2 text-xs text-slate-700"
+              class="flex cursor-pointer items-start gap-2 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--ink-secondary)]"
             >
               <input type="checkbox" v-model="clearOldAvatars" class="mt-0.5" />
               <div>
-                <div class="font-medium text-slate-900">先清理账号全部历史旧头像（防回收号/二手号头像历史穿帮）</div>
-                <div class="mt-0.5 text-[11px] text-slate-500">
+                <div class="font-medium text-[var(--ink)]">先清理账号全部历史旧头像（防回收号/二手号头像历史穿帮）</div>
+                <div class="mt-0.5 text-[11px] text-[var(--muted)]">
                   自动删除当前账号头像相册中的全部旧图后再上传新头像；不上传新图时也可单独用于清空账号头像。
                 </div>
               </div>
@@ -429,11 +487,11 @@ const profileTasks = computed(() =>
                 </button>
               </div>
               <label class="dropzone flex min-w-[200px] flex-1 cursor-pointer flex-col justify-center px-4 py-3.5">
-                <span class="flex items-center gap-1.5 text-xs font-medium text-slate-700">
-                  <ImagePlus class="h-4 w-4 text-slate-400" />
+                <span class="flex items-center gap-1.5 text-xs font-medium text-[var(--ink-secondary)]">
+                  <ImagePlus class="h-4 w-4 text-[var(--muted)]" />
                   {{ uploadingAvatar ? '正在上传并居中裁切…' : '选择单张或多张头像（PNG / JPG / WebP）' }}
                 </span>
-                <span class="mt-0.5 text-[11px] text-slate-400">
+                <span class="mt-0.5 text-[11px] text-[var(--muted)]">
                   已传 {{ uploadedAvatars.length }} 张 · 自动居中裁切为正方形 JPEG，多图按账号自动分发
                 </span>
                 <input type="file" multiple accept="image/*" class="hidden" @change="onUploadAvatars" />
@@ -447,22 +505,22 @@ const profileTasks = computed(() =>
           class="rounded-[6px] p-4 transition-colors"
           :class="enableUsername ? 'bg-[var(--accent-soft)]/55' : 'bg-[var(--surface-alt)]'"
         >
-          <label class="flex cursor-pointer items-center gap-2 text-[13.5px] font-semibold text-slate-800">
+          <label class="flex cursor-pointer items-center gap-2 text-[13.5px] font-semibold text-[var(--ink)]">
             <input type="checkbox" v-model="enableUsername" />
             用户名 · 批量随机生成
           </label>
           <div v-if="enableUsername" class="mt-3 space-y-3">
             <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
               <div>
-                <label class="mb-1 block text-xs text-slate-500">固定前缀（纯字母）</label>
+                <label class="mb-1 block text-xs text-[var(--muted)]">固定前缀（纯字母）</label>
                 <input v-model="prefix" class="input mono" placeholder="abc" />
               </div>
               <div>
-                <label class="mb-1 block text-xs text-slate-500">总长度（5–32）</label>
+                <label class="mb-1 block text-xs text-[var(--muted)]">总长度（5–32）</label>
                 <input v-model.number="length" type="number" min="5" max="32" class="input tabular-nums" />
               </div>
               <div>
-                <label class="mb-1 block text-xs text-slate-500">随机字符池</label>
+                <label class="mb-1 block text-xs text-[var(--muted)]">随机字符池</label>
                 <AppSelect
                   v-model="suffixMode"
                   :options="[
@@ -473,8 +531,8 @@ const profileTasks = computed(() =>
               </div>
             </div>
             <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span class="text-slate-500">
-                生成示例：<code class="mono font-semibold text-slate-800">{{ exampleUsername }}</code>
+              <span class="text-[var(--muted)]">
+                生成示例：<code class="mono font-semibold text-[var(--ink)]">{{ exampleUsername }}</code>
               </span>
               <button class="btn btn-sm" :disabled="generating" @click="generateAndCheck">
                 <Sparkles class="h-3.5 w-3.5" />
@@ -494,18 +552,18 @@ const profileTasks = computed(() =>
       <!-- Recent Profile Tasks -->
       <div class="card overflow-hidden">
         <div class="border-b border-[var(--line-subtle)] px-5 py-3">
-          <h4 class="text-[13.5px] font-semibold text-slate-900">近期资料与用户名检测任务</h4>
+          <h4 class="text-[13.5px] font-semibold text-[var(--ink)]">近期资料与用户名检测任务</h4>
         </div>
         <div class="divide-y divide-[var(--line-subtle)] text-xs">
-          <div v-if="profileTasks.length === 0" class="py-8 text-center text-slate-400">暂无记录</div>
+          <div v-if="profileTasks.length === 0" class="py-8 text-center text-[var(--muted)]">暂无记录</div>
           <div
             v-for="t in profileTasks"
             :key="t.id"
             class="flex items-center justify-between gap-3 px-5 py-2.5 hover:bg-[var(--surface-alt)]"
           >
             <div class="min-w-0">
-              <div class="truncate font-medium text-slate-900">{{ t.name }}</div>
-              <div class="text-slate-500">{{ t.summary }}</div>
+              <div class="truncate font-medium text-[var(--ink)]">{{ t.name }}</div>
+              <div class="text-[var(--muted)]">{{ t.summary }}</div>
             </div>
             <div class="flex shrink-0 items-center gap-2">
               <span class="badge" :class="statusBadgeClass(t.status)">{{ t.status }}</span>

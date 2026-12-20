@@ -9,6 +9,7 @@ import { computed, onMounted, ref } from 'vue'
 import { Bookmark, FlaskConical, FolderOpen, Pencil, Play, Repeat, Save, Sparkles, Square, Trash2 } from 'lucide-vue-next'
 import {
   api,
+  buildStandbyTagOptions,
   statusBadgeClass,
   type BroadcastTarget,
   type RelayPreset,
@@ -48,22 +49,9 @@ const aiPrompt = ref('')
 const standbyTag = ref('')
 const launching = ref(false)
 
-const standbyTagOptions = computed(() => {
-  const counts = new Map<string, number>()
-  for (const a of store.accounts) {
-    if (a.status !== '可用') continue
-    for (const tg of a.tags || []) {
-      const clean = tg.trim()
-      if (clean) counts.set(clean, (counts.get(clean) || 0) + 1)
-    }
-  }
-  return [
-    { value: '', label: '不启用热备接管' },
-    ...Array.from(counts.entries())
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .map(([tg, cnt]) => ({ value: tg, label: `热备池 #${tg} (${cnt} 可用号)` })),
-  ]
-})
+const standbyTagOptions = computed(() =>
+  buildStandbyTagOptions(store.accounts, store.role, store.allowedTags, '不启用热备接管'),
+)
 
 // 可复用搬运方案预设
 const presets = ref<RelayPreset[]>([])

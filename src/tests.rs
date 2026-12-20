@@ -9924,3 +9924,97 @@ async fn test_round47_admin_self_lockout_guard_and_realtime_user_audit() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round48_auto_reply_rule_tag_only_lead_creation() {
+    use crate::models::AutoReplyRule;
+    use crate::storage::Storage;
+    use crate::tasks::workers::apply_rule_crm_and_assign_actions;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r48_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .expect("open sqlite");
+
+    let mk_rule = |tag: &str, status: &str| AutoReplyRule {
+        id: "r48-rule".into(),
+        name: "高意向打标".into(),
+        enabled: true,
+        priority: 10,
+        match_mode: "contains".into(),
+        keywords: vec!["报价".into()],
+        exclude_keywords: vec![],
+        reply_text: "您好，发您报价单".into(),
+        parse_mode: "plain".into(),
+        image_path: None,
+        file_path: None,
+        no_webpage: false,
+        notify_on_hit: false,
+        cooldown_minutes: 5,
+        ai_enabled: false,
+        ai_prompt: String::new(),
+        auto_lead_tag: tag.into(),
+        auto_lead_status: status.into(),
+        auto_assign_to: String::new(),
+        created_at: "2026-12-21 02:00:00".into(),
+        updated_at: "2026-12-21 02:00:00".into(),
+    };
+
+    // 1. 仅配置 auto_lead_tag（未配置 auto_lead_status）时应自动建档并写入标签
+    let rule_tag_only = mk_rule("高意向VIP", "");
+    let s1 = apply_rule_crm_and_assign_actions(
+        &st,
+        "acc-1",
+        "客服1号",
+        9001001,
+        "alice_r48",
+        "Alice",
+        &rule_tag_only,
+    );
+    assert!(s1.contains("CRM打标「高意向VIP」"), "unexpected summary: {s1}");
+    let lead1 = st.get_lead_by_user_id(9001001).unwrap().unwrap();
+    assert_eq!(lead1.tag, "高意向VIP");
+    assert_eq!(lead1.status, "new");
+    assert_eq!(lead1.username, "alice_r48");
+
+    // 2. 配置 auto_lead_status=replied 时正向推进状态
+    let rule_advance = mk_rule("", "replied");
+    let s2 = apply_rule_crm_and_assign_actions(
+        &st,
+        "acc-1",
+        "客服1号",
+        9001001,
+        "alice_r48",
+        "Alice",
+        &rule_advance,
+    );
+    assert!(s2.contains("阶段→已回复"), "unexpected summary: {s2}");
+    let lead2 = st.get_lead_by_user_id(9001001).unwrap().unwrap();
+    assert_eq!(lead2.status, "replied");
+    assert_eq!(lead2.tag, "高意向VIP");
+
+    // 3. 已成交客户不可被自动规则降级为 contacted，但新标签应生效
+    st.update_lead_crm(9001001, Some("converted"), None, None)
+        .unwrap();
+    let rule_downgrade = mk_rule("复购意向", "contacted");
+    let s3 = apply_rule_crm_and_assign_actions(
+        &st,
+        "acc-1",
+        "客服1号",
+        9001001,
+        "alice_r48",
+        "Alice",
+        &rule_downgrade,
+    );
+    assert!(s3.contains("CRM打标「复购意向」"));
+    assert!(!s3.contains("阶段→"));
+    let lead3 = st.get_lead_by_user_id(9001001).unwrap().unwrap();
+    assert_eq!(lead3.status, "converted");
+    assert_eq!(lead3.tag, "复购意向");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

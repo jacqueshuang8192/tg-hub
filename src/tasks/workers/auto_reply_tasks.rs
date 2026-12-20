@@ -1109,11 +1109,13 @@ pub(super) async fn run_auto_reply(
                             now_ts,
                         );
                         let _ = mark_dialog_read(&sess_client, peer_ref).await;
-                        let prev_lead_status = mgr
+                        let prev_lead_opt = mgr
                             .storage
                             .get_lead_by_user_id(uid)
                             .ok()
-                            .flatten()
+                            .flatten();
+                        let prev_lead_exists = prev_lead_opt.is_some();
+                        let prev_lead_status = prev_lead_opt
                             .map(|l| l.status)
                             .unwrap_or_default();
                         let crm_summary = apply_rule_crm_and_assign_actions(
@@ -1125,9 +1127,28 @@ pub(super) async fn run_auto_reply(
                             &sender_name,
                             rule,
                         );
-                        if !rule.auto_lead_status.trim().is_empty() {
+                        if !rule.auto_lead_tag.trim().is_empty()
+                            || !rule.auto_lead_status.trim().is_empty()
+                        {
                             if let Ok(Some(after_lead)) = mgr.storage.get_lead_by_user_id(uid) {
-                                if after_lead.status != prev_lead_status {
+                                if !prev_lead_exists {
+                                    emit_business_event_async(
+                                        mgr.storage.clone(),
+                                        "lead_created",
+                                        serde_json::json!({
+                                            "user_id": uid,
+                                            "username": after_lead.username,
+                                            "name": after_lead.name,
+                                            "status": after_lead.status,
+                                            "tag": after_lead.tag,
+                                            "source": "auto_reply_rule",
+                                            "rule_name": rule.name,
+                                            "account_id": sess.account_id,
+                                        }),
+                                    );
+                                } else if !rule.auto_lead_status.trim().is_empty()
+                                    && after_lead.status != prev_lead_status
+                                {
                                     emit_business_event_async(
                                         mgr.storage.clone(),
                                         "lead_status_changed",
@@ -1646,16 +1667,18 @@ pub(super) async fn run_auto_reply(
                                     &rule.id,
                                     now_ts,
                                 );
-                                let prev_grp_lead_status = if s_uid > 0 {
+                                let prev_grp_lead_opt = if s_uid > 0 {
                                     mgr.storage
                                         .get_lead_by_user_id(s_uid)
                                         .ok()
                                         .flatten()
-                                        .map(|l| l.status)
-                                        .unwrap_or_default()
                                 } else {
-                                    String::new()
+                                    None
                                 };
+                                let prev_grp_lead_exists = prev_grp_lead_opt.is_some();
+                                let prev_grp_lead_status = prev_grp_lead_opt
+                                    .map(|l| l.status)
+                                    .unwrap_or_default();
                                 let crm_summary = if s_uid > 0 {
                                     apply_rule_crm_and_assign_actions(
                                         &mgr.storage,
@@ -1669,9 +1692,30 @@ pub(super) async fn run_auto_reply(
                                 } else {
                                     String::new()
                                 };
-                                if s_uid > 0 && !rule.auto_lead_status.trim().is_empty() {
+                                if s_uid > 0
+                                    && (!rule.auto_lead_tag.trim().is_empty()
+                                        || !rule.auto_lead_status.trim().is_empty())
+                                {
                                     if let Ok(Some(after_lead)) = mgr.storage.get_lead_by_user_id(s_uid) {
-                                        if after_lead.status != prev_grp_lead_status {
+                                        if !prev_grp_lead_exists {
+                                            emit_business_event_async(
+                                                mgr.storage.clone(),
+                                                "lead_created",
+                                                serde_json::json!({
+                                                    "user_id": s_uid,
+                                                    "username": after_lead.username,
+                                                    "name": after_lead.name,
+                                                    "status": after_lead.status,
+                                                    "tag": after_lead.tag,
+                                                    "source": "auto_reply_group_rule",
+                                                    "rule_name": rule.name,
+                                                    "group_title": gt.group_title,
+                                                    "account_id": sess.account_id,
+                                                }),
+                                            );
+                                        } else if !rule.auto_lead_status.trim().is_empty()
+                                            && after_lead.status != prev_grp_lead_status
+                                        {
                                             emit_business_event_async(
                                                 mgr.storage.clone(),
                                                 "lead_status_changed",

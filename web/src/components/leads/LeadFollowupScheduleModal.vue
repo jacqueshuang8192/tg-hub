@@ -42,7 +42,13 @@ const fuStandbyTag = ref('')
 const fuSaving = ref(false)
 
 const WEEKDAY_LABELS: Record<number, string> = { 1: '一', 2: '二', 3: '三', 4: '四', 5: '五', 6: '六', 7: '日' }
+const isAccountScoped = computed(
+  () => store.role !== 'admin' && store.allowedTags.length > 0,
+)
 const availableAccountTags = computed(() => {
+  if (isAccountScoped.value) {
+    return [...store.allowedTags].sort()
+  }
   const s = new Set<string>()
   for (const a of store.accounts) {
     for (const t of a.tags || []) s.add(t)
@@ -54,6 +60,16 @@ watch(
   () => props.open,
   (val) => {
     if (!val) return
+    if (isAccountScoped.value && fuAccountTags.value.size === 0 && store.allowedTags.length > 0) {
+      fuAccountTags.value = new Set(store.allowedTags)
+    }
+    if (
+      isAccountScoped.value &&
+      fuStandbyTag.value &&
+      !store.allowedTags.some((t) => t.toLowerCase() === fuStandbyTag.value.toLowerCase())
+    ) {
+      fuStandbyTag.value = ''
+    }
     fuTagFilter.value = (props.initialTag || '').trim()
     fuSilentHours.value = props.initialSilentHours && props.initialSilentHours > 0 ? props.initialSilentHours : 48
     fuMaxFollowups.value =

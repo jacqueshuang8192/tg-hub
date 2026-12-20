@@ -4,7 +4,7 @@
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import { CalendarClock, Copy, Eye, FileUp, FolderOpen, ImagePlus, RotateCcw, Send, Sparkles, X } from 'lucide-vue-next'
-import { accountLabel, api, statusBadgeClass, type BroadcastTarget } from '../api/client'
+import { accountLabel, api, buildStandbyTagOptions, statusBadgeClass, type BroadcastTarget } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import MessageTemplateBar from '../components/MessageTemplateBar.vue'
 import TargetPickerModal from '../components/TargetPickerModal.vue'
@@ -91,22 +91,9 @@ const dailyLimitPerAccount = ref<number>(
 const standbyTag = ref<string>(
   typeof initialDraft.standbyTag === 'string' ? initialDraft.standbyTag : '',
 )
-const standbyTagOptions = computed(() => {
-  const counts = new Map<string, number>()
-  for (const a of store.accounts) {
-    if (a.status !== '可用') continue
-    for (const tg of a.tags || []) {
-      const clean = tg.trim()
-      if (clean) counts.set(clean, (counts.get(clean) || 0) + 1)
-    }
-  }
-  return [
-    { value: '', label: '不启用热备接管' },
-    ...Array.from(counts.entries())
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .map(([tg, cnt]) => ({ value: tg, label: `热备池 #${tg} (${cnt} 可用号)` })),
-  ]
-})
+const standbyTagOptions = computed(() =>
+  buildStandbyTagOptions(store.accounts, store.role, store.allowedTags, '不启用热备接管'),
+)
 const altTextsRaw = ref<string>(
   typeof initialDraft.altTextsRaw === 'string' ? initialDraft.altTextsRaw : '',
 )

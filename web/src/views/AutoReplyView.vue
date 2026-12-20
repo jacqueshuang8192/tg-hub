@@ -33,6 +33,7 @@ import {
 import {
   accountLabel,
   api,
+  buildStandbyTagOptions,
   statusBadgeClass,
   type AutoReplyRule,
   type BroadcastTarget,
@@ -308,22 +309,9 @@ function onConfirmGroupTargets(targets: BroadcastTarget[]) {
   showGroupPicker.value = false
 }
 
-const standbyTagOptions = computed(() => {
-  const counts = new Map<string, number>()
-  for (const a of store.accounts) {
-    if (a.status !== '可用') continue
-    for (const tg of a.tags || []) {
-      const clean = tg.trim()
-      if (clean) counts.set(clean, (counts.get(clean) || 0) + 1)
-    }
-  }
-  return [
-    { value: '', label: '不启用热备接管' },
-    ...Array.from(counts.entries())
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .map(([tg, cnt]) => ({ value: tg, label: `热备池 #${tg} (${cnt} 可用号)` })),
-  ]
-})
+const standbyTagOptions = computed(() =>
+  buildStandbyTagOptions(store.accounts, store.role, store.allowedTags, '不启用热备接管'),
+)
 
 const autoReplyTasks = computed(() => store.tasks.filter((t) => t.kind === 'auto_reply'))
 const enabledRuleCount = computed(() => store.autoReplyRules.filter((r) => r.enabled).length)
