@@ -1178,6 +1178,24 @@ pub async fn export_messages(
         clean_title.to_string()
     };
     let ts_tag = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let fmt_label = if q.format.eq_ignore_ascii_case("json") {
+        "JSON"
+    } else {
+        "TXT"
+    };
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "导出聊天记录",
+        "成功",
+        &format!(
+            "对话 {}（{}）· 导出 {} 条消息（{}）",
+            q.dialog_id,
+            export_base,
+            page.messages.len(),
+            fmt_label
+        ),
+        &principal.username,
+    );
 
     if q.format.eq_ignore_ascii_case("json") {
         let payload = json!({
@@ -1467,9 +1485,11 @@ pub async fn save_inbox_note(
     if aid.is_empty() || req.dialog_id == 0 {
         return Err(AppError::bad_request("缺少有效的账号 ID 或对话 ID"));
     }
-    if let Some(acc) = state.storage.get_account(aid)? {
-        principal.ensure_account_access(&acc)?;
-    }
+    let acc = state
+        .storage
+        .get_account(aid)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     let existing = state.storage.get_dialog_note(aid, req.dialog_id).ok().flatten();
     let prev_assignee = existing
         .as_ref()
@@ -1567,9 +1587,11 @@ pub async fn auto_assign_inbox_dialogs(
         {
             continue;
         }
-        if let Some(acc) = state.storage.get_account(aid)? {
-            principal.ensure_account_access(&acc)?;
-        }
+        let acc = state
+            .storage
+            .get_account(aid)?
+            .ok_or_else(|| AppError::not_found("账号不存在"))?;
+        principal.ensure_account_access(&acc)?;
         let existing = state.storage.get_dialog_note(aid, item.dialog_id).ok().flatten();
         if existing
             .as_ref()
@@ -1778,9 +1800,11 @@ pub async fn delete_inbox_note(
     Query(q): Query<DeleteInboxNoteQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
     let aid = q.account_id.trim();
-    if let Some(acc) = state.storage.get_account(aid)? {
-        principal.ensure_account_access(&acc)?;
-    }
+    let acc = state
+        .storage
+        .get_account(aid)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     let removed = state.storage.delete_dialog_note(aid, q.dialog_id)?;
     Ok(Json(json!({ "removed": removed })))
 }

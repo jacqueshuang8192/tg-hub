@@ -1339,7 +1339,7 @@ impl SqliteStore {
         if ids.is_empty() {
             return Ok(0);
         }
-        // 单事务原子批量删除账号、已加群缓存与每日配额记录，避免多账号删除时逐条 fsync 与半删残留
+        // 单事务原子批量删除账号、已加群缓存、每日配额、收件箱会话标注与自动回复冷却记录，彻底杜绝孤儿数据与幽灵坐席负载
         let conn = self.db.lock().unwrap();
         let tx = conn.unchecked_transaction()?;
         let mut count = 0usize;
@@ -1349,10 +1349,16 @@ impl SqliteStore {
                 tx.prepare_cached("DELETE FROM joined_groups_cache WHERE account_id = ?1")?;
             let mut del_quota =
                 tx.prepare_cached("DELETE FROM account_daily_quotas WHERE account_id = ?1")?;
+            let mut del_notes =
+                tx.prepare_cached("DELETE FROM dialog_notes WHERE account_id = ?1")?;
+            let mut del_cd =
+                tx.prepare_cached("DELETE FROM auto_reply_cooldowns WHERE account_id = ?1")?;
             for id in ids {
                 count += del_acc.execute(params![id])?;
                 let _ = del_grp.execute(params![id]);
                 let _ = del_quota.execute(params![id]);
+                let _ = del_notes.execute(params![id]);
+                let _ = del_cd.execute(params![id]);
             }
         }
         tx.commit()?;

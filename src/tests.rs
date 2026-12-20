@@ -10200,3 +10200,178 @@ async fn test_round49_telegram_utf16_truncation_and_groups_cache_rbac() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round50_account_delete_cascade_and_inbox_note_rbac() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, Query, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::history::{
+        DeleteInboxNoteQuery, SaveInboxNoteReq, delete_inbox_note, save_inbox_note,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, DialogNoteRecord, SseEvent,
+    };
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r50_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+
+    // 1. 删除账号必须原子级联清理 dialog_notes 与 auto_reply_cooldowns，杜绝幽灵坐席负载与冷却残留
+    let acc = AccountRecord {
+        id: "acc-r50-del".into(),
+        session_path: tmp.join("del.session").to_string_lossy().to_string(),
+        json_path: tmp.join("del.json").to_string_lossy().to_string(),
+        phone: "+15550005001".into(),
+        fingerprint: "fp-50".into(),
+        name: "待删号".into(),
+        username: "del50".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec!["TeamB".into()],
+        is_master: false,
+        created_at: "2026-12-21 02:30:00".into(),
+        updated_at: "2026-12-21 02:30:00".into(),
+    };
+    st.upsert_account(&acc).unwrap();
+    st.upsert_dialog_note(&DialogNoteRecord {
+        account_id: acc.id.clone(),
+        dialog_id: 888001,
+        assignee: "agent_x".into(),
+        note: "跟进中".into(),
+        status: "following".into(),
+        follow_up_at: String::new(),
+        updated_at: "2026-12-21 02:30:00".into(),
+    })
+    .unwrap();
+    st.set_auto_reply_cooldown(&acc.id, 888001, "rule-1", 1_700_000_000)
+        .unwrap();
+    assert!(st.get_dialog_note(&acc.id, 888001).unwrap().is_some());
+    assert_eq!(
+        st.get_auto_reply_cooldown(&acc.id, 888001, "rule-1").unwrap(),
+        Some(1_700_000_000)
+    );
+
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    // 2. 分组隔离角色操作未授权账号的收件箱标注返回 403，操作不存在账号返回 404
+    let scoped_a = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["TeamA".into()],
+    };
+    let err_save_403 = save_inbox_note(
+        State(state.clone()),
+        Extension(scoped_a.clone()),
+        Json(SaveInboxNoteReq {
+            account_id: acc.id.clone(),
+            dialog_id: 888001,
+            assignee: "op_a".into(),
+            note: "越权修改".into(),
+            status: "following".into(),
+            follow_up_at: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_save_403.into_response().status(), StatusCode::FORBIDDEN);
+
+    let err_save_404 = save_inbox_note(
+        State(state.clone()),
+        Extension(scoped_a.clone()),
+        Json(SaveInboxNoteReq {
+            account_id: "non-existent-acc".into(),
+            dialog_id: 888001,
+            assignee: "op_a".into(),
+            note: "幽灵账号".into(),
+            status: "following".into(),
+            follow_up_at: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_save_404.into_response().status(), StatusCode::NOT_FOUND);
+
+    let err_del_404 = delete_inbox_note(
+        State(state),
+        Extension(scoped_a),
+        Query(DeleteInboxNoteQuery {
+            account_id: "non-existent-acc".into(),
+            dialog_id: 888001,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_del_404.into_response().status(), StatusCode::NOT_FOUND);
+
+    // 3. 删除账号后，dialog_notes 与 auto_reply_cooldowns 均被级联清除
+    let deleted = st.delete_accounts(&[acc.id.clone()]).unwrap();
+    assert_eq!(deleted, 1);
+    assert!(st.get_dialog_note(&acc.id, 888001).unwrap().is_none());
+    assert_eq!(
+        st.get_auto_reply_cooldown(&acc.id, 888001, "rule-1").unwrap(),
+        None
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

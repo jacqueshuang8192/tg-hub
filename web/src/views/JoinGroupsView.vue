@@ -220,7 +220,14 @@ const schedAccountTags = ref('')
 const savingSched = ref(false)
 
 const healthyAccounts = computed(() => store.accounts.filter((a) => a.status !== '登录失效'))
+const isAccountScoped = computed(
+  () => store.role !== 'admin' && store.allowedTags.length > 0,
+)
+
 const availableTags = computed(() => {
+  if (isAccountScoped.value) {
+    return [...store.allowedTags].sort()
+  }
   const s = new Set<string>()
   for (const a of store.accounts) {
     for (const t of a.tags || []) {
@@ -607,8 +614,8 @@ async function del(id: string) {
       <!-- Account Selection -->
       <div class="card flex flex-col p-5 xl:col-span-5">
         <div class="flex items-center justify-between gap-2">
-          <h3 class="text-[14.5px] font-semibold text-slate-900">
-            选择加群账号 <span class="tabular-nums text-xs font-normal text-slate-500">（已选 {{ selectedIds.size }}）</span>
+          <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">
+            选择加群账号 <span class="tabular-nums text-xs font-normal text-[var(--muted)]">（已选 {{ selectedIds.size }}）</span>
           </h3>
           <div class="flex gap-1.5">
             <button class="btn btn-xs" @click="selectAllAccounts">全选全部</button>
@@ -629,7 +636,7 @@ async function del(id: string) {
           <button class="font-semibold underline" @click="syncExcludeMasterId = ''">退出同步</button>
         </div>
         <div class="mt-3 max-h-80 space-y-1.5 overflow-y-auto pr-1">
-          <div v-if="store.accounts.length === 0" class="py-12 text-center text-xs text-slate-400">
+          <div v-if="store.accounts.length === 0" class="py-12 text-center text-xs text-[var(--muted)]">
             请先在「账号管理」导入账号
           </div>
           <label
@@ -648,7 +655,7 @@ async function del(id: string) {
                 :checked="selectedIds.has(a.id)"
                 @change="toggleAccount(a.id)"
               />
-              <span class="font-medium text-slate-800">{{ accountLabel(a) }}</span>
+              <span class="font-medium text-[var(--ink)]">{{ accountLabel(a) }}</span>
               <span v-if="a.is_master" class="badge badge-blue">主号</span>
             </div>
             <span class="badge" :class="statusBadgeClass(a.status)">{{ a.status }}</span>
@@ -659,7 +666,7 @@ async function del(id: string) {
       <!-- Target Links Form -->
       <div class="card space-y-3.5 p-5 xl:col-span-7">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <h3 class="text-[14.5px] font-semibold text-slate-900">目标群组 / 频道 / 共享文件夹链接</h3>
+          <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">目标群组 / 频道 / 共享文件夹链接</h3>
           <div class="flex flex-wrap gap-2">
             <label class="btn btn-sm cursor-pointer" title="从本地 TXT 或 CSV 文件批量载入群链接">
               <Upload class="h-3.5 w-3.5" />
@@ -693,7 +700,7 @@ async function del(id: string) {
           placeholder="粘贴后可自动分行去重，支持空格、换行和逗号：&#10;@群组或频道用户名&#10;https://t.me/+邀请代码&#10;https://t.me/addlist/共享文件夹代码"
         ></textarea>
         <div class="space-y-3 pt-1">
-          <div class="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+          <div class="flex flex-wrap items-center gap-3 text-xs text-[var(--ink-secondary)]">
             <label class="flex items-center gap-1.5">
               单群间隔
               <input v-model.number="groupInterval" type="number" min="0" max="3600" class="input tabular-nums !w-18" />
@@ -747,7 +754,7 @@ async function del(id: string) {
             </label>
           </div>
           <div class="flex flex-wrap items-center justify-between gap-3">
-            <div class="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+            <div class="flex flex-wrap items-center gap-3 text-xs text-[var(--ink-secondary)]">
               <label class="flex cursor-pointer items-center gap-1.5">
                 <input v-model="shuffleTargets" type="checkbox" />
                 <span>每号随机打乱加群顺序</span>
@@ -786,8 +793,8 @@ async function del(id: string) {
     <div v-if="precheckResult" class="card overflow-hidden">
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-5 py-3">
         <div class="flex flex-wrap items-center gap-2">
-          <SearchCheck class="h-4 w-4 text-emerald-600" />
-          <h3 class="text-[14px] font-semibold text-slate-900">链接预检验活结果</h3>
+          <SearchCheck class="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+          <h3 class="text-[14px] font-semibold text-[var(--ink)]">链接预检验活结果</h3>
           <span class="badge badge-green tabular-nums">有效 {{ precheckResult.valid_count }}</span>
           <span v-if="precheckResult.invalid_count > 0" class="badge badge-red tabular-nums">
             失效/付费 {{ precheckResult.invalid_count }}
@@ -798,7 +805,7 @@ async function del(id: string) {
           <span v-if="precheckResult.approval_count > 0" class="badge badge-gray tabular-nums">
             需审批 {{ precheckResult.approval_count }}
           </span>
-          <span class="text-[11px] text-slate-400">探测号：{{ precheckResult.account_label }}</span>
+          <span class="text-[11px] text-[var(--muted)]">探测号：{{ precheckResult.account_label }}</span>
         </div>
         <div class="flex flex-wrap items-center gap-1.5">
           <AppSelect
@@ -855,7 +862,7 @@ async function del(id: string) {
           </thead>
           <tbody>
             <tr v-for="it in precheckResult.items" :key="it.link">
-              <td class="mono max-w-[220px] truncate text-xs text-slate-700" :title="it.link">
+              <td class="mono max-w-[220px] truncate text-xs text-[var(--ink-secondary)]" :title="it.link">
                 {{ it.label || it.link }}
               </td>
               <td>
@@ -863,14 +870,14 @@ async function del(id: string) {
                   {{ precheckStatusText(it.status) }}
                 </span>
               </td>
-              <td class="text-xs text-slate-600">{{ it.entity_type }}</td>
-              <td class="max-w-[200px] truncate text-xs font-medium text-slate-800" :title="it.title">
+              <td class="text-xs text-[var(--ink-secondary)]">{{ it.entity_type }}</td>
+              <td class="max-w-[200px] truncate text-xs font-medium text-[var(--ink)]" :title="it.title">
                 {{ it.title || '-' }}
               </td>
-              <td class="tabular-nums text-xs text-slate-600">
+              <td class="tabular-nums text-xs text-[var(--ink-secondary)]">
                 {{ it.participants_count !== null ? it.participants_count.toLocaleString() : '-' }}
               </td>
-              <td class="text-xs text-slate-500">{{ it.note }}</td>
+              <td class="text-xs text-[var(--muted)]">{{ it.note }}</td>
             </tr>
           </tbody>
         </table>
@@ -880,8 +887,8 @@ async function del(id: string) {
     <!-- Join Tasks List -->
     <div class="card overflow-hidden">
       <div class="border-b border-[var(--line-subtle)] px-5 py-3.5">
-        <h3 class="text-[14px] font-semibold text-slate-900">
-          加群任务队列 <span class="tabular-nums text-xs font-normal text-slate-400">({{ joinTasks.length }})</span>
+        <h3 class="text-[14px] font-semibold text-[var(--ink)]">
+          加群任务队列 <span class="tabular-nums text-xs font-normal text-[var(--muted)]">({{ joinTasks.length }})</span>
         </h3>
       </div>
       <div class="table-wrap">
@@ -898,19 +905,19 @@ async function del(id: string) {
           </thead>
           <tbody>
             <tr v-if="joinTasks.length === 0">
-              <td colspan="6" class="py-10 text-center text-xs text-slate-400">暂无加群任务</td>
+              <td colspan="6" class="py-10 text-center text-xs text-[var(--muted)]">暂无加群任务</td>
             </tr>
             <tr v-for="t in joinTasks" :key="t.id">
-              <td class="font-medium text-slate-900">{{ t.name }}</td>
+              <td class="font-medium text-[var(--ink)]">{{ t.name }}</td>
               <td><span class="badge" :class="statusBadgeClass(t.status)">{{ t.status }}</span></td>
-              <td class="tabular-nums text-xs text-slate-600">
+              <td class="tabular-nums text-xs text-[var(--ink-secondary)]">
                 {{ t.processed }} / {{ t.total }}（成功 {{ t.succeeded }} · 跳过/待审 {{ t.skipped }} · 失败 {{ t.failed }}）
               </td>
-              <td class="text-xs text-slate-600">
+              <td class="text-xs text-[var(--ink-secondary)]">
                 {{ t.summary }}
                 <span v-if="t.countdown" class="tabular-nums ml-1 font-medium text-[var(--accent)]">· {{ t.countdown }}</span>
               </td>
-              <td class="tabular-nums text-xs text-slate-400">{{ t.created_at }}</td>
+              <td class="tabular-nums text-xs text-[var(--muted)]">{{ t.created_at }}</td>
               <td class="text-right">
                 <div class="inline-flex gap-1.5">
                   <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
@@ -1091,18 +1098,18 @@ async function del(id: string) {
     <!-- Schedule Join Groups Modal -->
     <div v-if="showSchedModal" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="showSchedModal = false">
       <div class="modal-panel w-full max-w-lg p-6">
-        <h3 class="text-[15.5px] font-semibold text-slate-900">保存为定时加群计划</h3>
-        <p class="mt-1 text-xs text-slate-500">
+        <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">保存为定时加群计划</h3>
+        <p class="mt-1 text-xs text-[var(--muted)]">
           配合「单号日上限（如 5–10 群）+ 随机打乱 + 每日随机抖动」，可让新号库每天温和渐进扩群，大幅降低批量入群风控。
         </p>
         <div class="mt-4 space-y-3">
           <div>
-            <label class="mb-1 block text-xs font-medium text-slate-600">计划名称</label>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">计划名称</label>
             <input v-model="schedName" class="input" placeholder="例如：新号每日渐进加群" />
           </div>
           <div class="grid grid-cols-2 gap-3">
             <div>
-              <label class="mb-1 block text-xs font-medium text-slate-600">调度周期</label>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">调度周期</label>
               <AppSelect
                 v-model="schedKind"
                 :options="[
@@ -1112,21 +1119,21 @@ async function del(id: string) {
               />
             </div>
             <div v-if="schedKind === 'daily'">
-              <label class="mb-1 block text-xs font-medium text-slate-600">每日触发时间</label>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">每日触发时间</label>
               <input v-model="schedDailyTime" type="time" class="input tabular-nums" />
             </div>
             <div v-else>
-              <label class="mb-1 block text-xs font-medium text-slate-600">单次执行时间</label>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">单次执行时间</label>
               <input v-model="schedRunAt" type="datetime-local" class="input tabular-nums" />
             </div>
           </div>
           <div v-if="schedKind === 'daily'" class="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label class="mb-1 block text-xs font-medium text-slate-600">随机抖动（±分钟，防整点特征）</label>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">随机抖动（±分钟，防整点特征）</label>
               <input v-model.number="schedJitter" type="number" min="0" max="180" class="input tabular-nums" />
             </div>
             <div>
-              <label class="mb-1 block text-xs font-medium text-slate-600">执行星期（不选为每天）</label>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">执行星期（不选为每天）</label>
               <div class="flex flex-wrap gap-1 pt-1">
                 <button
                   v-for="(lbl, idx) in ['一', '二', '三', '四', '五', '六', '日']"
@@ -1136,7 +1143,7 @@ async function del(id: string) {
                   :class="
                     schedWeekdays.includes(idx + 1)
                       ? 'bg-[var(--accent)] text-white'
-                      : 'bg-[var(--surface-alt)] text-slate-600 hover:bg-[var(--surface-hover)]'
+                      : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
                   "
                   @click="toggleSchedWeekday(idx + 1)"
                 >
@@ -1146,7 +1153,7 @@ async function del(id: string) {
             </div>
           </div>
           <div>
-            <label class="mb-1 block text-xs font-medium text-slate-600">
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
               动态账号标签（可选，逗号分隔；留空则使用当前勾选的 {{ selectedIds.size }} 个账号）
             </label>
             <input
@@ -1159,14 +1166,14 @@ async function del(id: string) {
                 v-for="tag in availableTags"
                 :key="tag"
                 type="button"
-                class="rounded bg-[var(--surface-alt)] px-2 py-0.5 text-[11px] text-slate-600 hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                class="rounded bg-[var(--surface-alt)] px-2 py-0.5 text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
                 @click="toggleSchedTagChip(tag)"
               >
                 + {{ tag }}
               </button>
             </div>
           </div>
-          <div class="rounded-[6px] bg-[var(--surface-alt)] px-3 py-2 text-[11px] text-slate-600">
+          <div class="rounded-[6px] bg-[var(--surface-alt)] px-3 py-2 text-[11px] text-[var(--ink-secondary)]">
             将继承当前页面的目标链接、间隔（{{ groupInterval }}s）、单号日上限（{{
               dailyLimitPerAccount > 0 ? `${dailyLimitPerAccount} 群` : '不限'
             }}）、{{ shuffleTargets ? '随机乱序' : '按序' }}与{{
@@ -1186,13 +1193,13 @@ async function del(id: string) {
     <!-- Sync Master Modal -->
     <div v-if="showSyncModal" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="showSyncModal = false">
       <div class="modal-panel w-full max-w-md p-6">
-        <h3 class="text-[15.5px] font-semibold text-slate-900">从主号同步群组</h3>
-        <p class="mt-1 text-xs text-slate-500">
+        <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">从主号同步群组</h3>
+        <p class="mt-1 text-xs text-[var(--muted)]">
           读取主号已加入的公开群组/频道链接并填入目标框；主号本身自动排除不参与加群。
         </p>
         <div class="mt-4 space-y-3">
           <div>
-            <label class="mb-1 block text-xs font-medium text-slate-600">选择主号</label>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">选择主号</label>
             <AppSelect
               v-model="syncMasterId"
               :options="store.accounts.map((a) => ({ value: a.id, label: `${accountLabel(a)}${a.is_master ? ' (主号)' : ''}` }))"
@@ -1200,7 +1207,7 @@ async function del(id: string) {
               empty-text="暂无可用账号"
             />
           </div>
-          <label class="flex cursor-pointer items-center gap-2 text-xs text-slate-700">
+          <label class="flex cursor-pointer items-center gap-2 text-xs text-[var(--ink-secondary)]">
             <input type="checkbox" v-model="syncIncludeChannels" />
             同时同步主号已加入的频道
           </label>

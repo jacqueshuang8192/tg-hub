@@ -83,8 +83,8 @@ async function del(id: string) {
     <div class="card space-y-4 p-5">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h3 class="text-[14.5px] font-semibold text-slate-900">批量退群 / 退出频道</h3>
-          <p class="mt-0.5 text-xs text-slate-500">
+          <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">批量退群 / 退出频道</h3>
+          <p class="mt-0.5 text-xs text-[var(--muted)]">
             跨账号选择已加入的群组或频道按间隔依次退出；当前账号为群主时自动跳过保护。
           </p>
         </div>
@@ -105,13 +105,13 @@ async function del(id: string) {
             class="flex items-center justify-between gap-3 py-1.5 text-xs"
           >
             <div class="flex min-w-0 items-center gap-2">
-              <span class="font-medium text-slate-800">{{ t.account_label }}</span>
-              <span class="text-slate-300">→</span>
-              <span class="truncate text-slate-700">{{ t.group_title }}</span>
+              <span class="font-medium text-[var(--ink)]">{{ t.account_label }}</span>
+              <span class="text-[var(--muted)] opacity-50">→</span>
+              <span class="truncate text-[var(--ink-secondary)]">{{ t.group_title }}</span>
               <span class="badge badge-gray shrink-0">{{ t.group_type }}</span>
             </div>
             <button
-              class="rounded p-1 text-slate-400 transition hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-500/15 dark:hover:text-rose-300"
+              class="rounded p-1 text-[var(--muted)] transition hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-500/15 dark:hover:text-rose-300"
               title="移除此目标"
               @click="targets.splice(i, 1)"
             >
@@ -120,13 +120,13 @@ async function del(id: string) {
           </div>
         </div>
       </div>
-      <div v-else class="surface-muted flex items-center justify-between px-4 py-3 text-xs text-slate-500">
+      <div v-else class="surface-muted flex items-center justify-between px-4 py-3 text-xs text-[var(--muted)]">
         <span>尚未选择退群目标，点击上方按钮从各账号已加入群组中勾选。</span>
         <span class="badge badge-gray">群主自动跳过</span>
       </div>
 
       <div class="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line-subtle)] pt-3">
-        <label class="flex items-center gap-2 text-xs text-slate-600">
+        <label class="flex items-center gap-2 text-xs text-[var(--ink-secondary)]">
           <span>每次退群后间隔</span>
           <input
             v-model.number="interval"
@@ -156,9 +156,9 @@ async function del(id: string) {
 
     <div class="card overflow-hidden">
       <div class="flex items-center justify-between border-b border-[var(--line-subtle)] px-5 py-3.5">
-        <h3 class="text-[14.5px] font-semibold text-slate-900">
+        <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">
           退群任务记录
-          <span class="ml-1.5 text-xs font-normal text-slate-400 tabular-nums">({{ leaveTasks.length }})</span>
+          <span class="ml-1.5 text-xs font-normal text-[var(--muted)] tabular-nums">({{ leaveTasks.length }})</span>
         </h3>
       </div>
       <div class="table-wrap">
@@ -175,23 +175,23 @@ async function del(id: string) {
           </thead>
           <tbody>
             <tr v-if="leaveTasks.length === 0">
-              <td colspan="6" class="py-10 text-center text-xs text-slate-400">暂无退群任务记录</td>
+              <td colspan="6" class="py-10 text-center text-xs text-[var(--muted)]">暂无退群任务记录</td>
             </tr>
             <tr v-for="t in leaveTasks" :key="t.id">
-              <td class="font-medium text-slate-900">{{ t.name }}</td>
+              <td class="font-medium text-[var(--ink)]">{{ t.name }}</td>
               <td><span class="badge" :class="statusBadgeClass(t.status)">{{ t.status }}</span></td>
               <td class="tabular-nums text-xs">
-                <span class="font-medium text-emerald-700">{{ t.succeeded }}</span>
-                <span class="mx-1 text-slate-300">/</span>
-                <span class="text-amber-700">{{ t.skipped }}</span>
-                <span class="mx-1 text-slate-300">/</span>
-                <span class="font-medium text-rose-600">{{ t.failed }}</span>
+                <span class="font-medium text-emerald-700 dark:text-emerald-400">{{ t.succeeded }}</span>
+                <span class="mx-1 text-[var(--muted)] opacity-50">/</span>
+                <span class="text-amber-700 dark:text-amber-400">{{ t.skipped }}</span>
+                <span class="mx-1 text-[var(--muted)] opacity-50">/</span>
+                <span class="font-medium text-rose-600 dark:text-rose-400">{{ t.failed }}</span>
               </td>
-              <td class="max-w-sm text-xs text-slate-600">
+              <td class="max-w-sm text-xs text-[var(--ink-secondary)]">
                 <span>{{ t.summary }}</span>
                 <span v-if="t.countdown" class="ml-1.5 font-medium text-[var(--accent)]">· {{ t.countdown }}</span>
               </td>
-              <td class="tabular-nums text-xs text-slate-400">{{ t.created_at }}</td>
+              <td class="tabular-nums text-xs text-[var(--muted)]">{{ t.created_at }}</td>
               <td>
                 <div class="flex justify-end gap-1.5">
                   <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>

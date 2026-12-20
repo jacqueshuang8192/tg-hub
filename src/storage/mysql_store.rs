@@ -879,18 +879,22 @@ impl MysqlStore {
         if ids.is_empty() {
             return Ok(0);
         }
-        // 使用单事务原子批量删除账号、已加群缓存与每日配额记录，避免中途中断产生孤儿数据并降低往返开销
+        // 使用单事务原子批量删除账号、已加群缓存、每日配额、收件箱标注与自动回复冷却记录，避免孤儿数据与幽灵坐席负载
         let mut conn = self.conn()?;
         let mut tx = conn.start_transaction(TxOpts::default())?;
         let del_acc = tx.prep("DELETE FROM accounts WHERE id = ?")?;
         let del_grp = tx.prep("DELETE FROM joined_groups_cache WHERE account_id = ?")?;
         let del_quota = tx.prep("DELETE FROM account_daily_quotas WHERE account_id = ?")?;
+        let del_notes = tx.prep("DELETE FROM dialog_notes WHERE account_id = ?")?;
+        let del_cd = tx.prep("DELETE FROM auto_reply_cooldowns WHERE account_id = ?")?;
         let mut count = 0usize;
         for id in ids {
             tx.exec_drop(&del_acc, (id,))?;
             count += tx.affected_rows() as usize;
             let _ = tx.exec_drop(&del_grp, (id,));
             let _ = tx.exec_drop(&del_quota, (id,));
+            let _ = tx.exec_drop(&del_notes, (id,));
+            let _ = tx.exec_drop(&del_cd, (id,));
         }
         tx.commit()?;
         Ok(count)
