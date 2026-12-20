@@ -6,7 +6,7 @@
  * 本地线索池支持完整转化漏斗（未触达 → 已触达 → 已回复 → 已转化）统计、批量打标改状态、
  * 备注跟进，以及按需跳过防重库一键带入「指定名单私发」。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   CalendarClock,
   Clock,
@@ -29,6 +29,7 @@ import {
 } from 'lucide-vue-next'
 import {
   api,
+  isAccountUnavailable,
   type BroadcastTarget,
   type LeadCrmStatus,
   type LeadFunnelStats,
@@ -96,6 +97,14 @@ const knownPoolTags = ref<{ tag: string; count: number }[]>([])
 const editingNoteLead = ref<LeadPoolEntry | null>(null)
 const editingNoteDraft = ref('')
 const editingTagDraft = ref('')
+let poolLoadSeq = 0
+const canClearPool = computed(() => store.role === 'admin' || store.allowedTags.length === 0)
+
+function onKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && editingNoteLead.value) {
+    editingNoteLead.value = null
+  }
+}
 
 // 外部客户名单批量导入 & 定时自动追单弹窗显隐状态（主体逻辑已拆分至 leads/ 子组件）
 const showImportModal = ref(false)
@@ -141,12 +150,17 @@ const selectedPoolEntries = computed(() =>
 )
 
 onMounted(() => {
+  window.addEventListener('keydown', onKeydown)
   if (store.leadScrapeDraftGroups.length > 0) {
     pickedGroups.value = [...store.leadScrapeDraftGroups]
     store.leadScrapeDraftGroups = []
     activeTab.value = 'scrape'
   }
   loadLeadPool(true)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown)
 })
 
 function onPickGroups(list: BroadcastTarget[]) {
@@ -253,6 +267,7 @@ function selectFunnelStatus(status: 'all' | LeadCrmStatus) {
 }
 
 async function loadLeadPool(silent = false) {
+  const reqSeq = ++poolLoadSeq
   poolLoading.value = true
   try {
     const res = await api.listLeadPool({
@@ -264,6 +279,7 @@ async function loadLeadPool(silent = false) {
       max_followups: poolMaxFollowups.value >= 0 ? poolMaxFollowups.value : undefined,
       limit: 500,
     })
+    if (reqSeq !== poolLoadSeq) return
     poolEntries.value = res.entries
     poolTotal.value = res.total
     if (res.funnel) funnel.value = res.funnel
@@ -283,9 +299,12 @@ async function loadLeadPool(silent = false) {
       Array.from(selectedPoolIds.value).filter((id) => visibleSet.has(id)),
     )
   } catch (e: any) {
+    if (reqSeq !== poolLoadSeq) return
     if (!silent) toast(e.message || '读取本地线索池失败', 'error')
   } finally {
-    poolLoading.value = false
+    if (reqSeq === poolLoadSeq) {
+      poolLoading.value = false
+    }
   }
 }
 
@@ -328,7 +347,7 @@ function openChatWithLead(e: LeadPoolEntry) {
   if (!uname) return toast('该线索无 @用户名，无法直接解析对话', 'info')
   const acc =
     store.accounts.find((a) => a.status === '可用') ||
-    store.accounts.find((a) => a.status !== '登录失效') ||
+    store.accounts.find((a) => !isAccountUnavailable(a.status)) ||
     store.accounts[0]
   if (!acc) return toast('请先导入至少一个可用账号后再发起私聊', 'error')
   store.historyOpenInbox = false
@@ -490,7 +509,7 @@ function exportPoolCsv() {
     q: poolSearch.value.trim() || undefined,
     exclude_dedup: poolExcludeDedup.value || undefined,
     silent_hours: poolSilentHours.value > 0 ? poolSilentHours.value : undefined,
-    max_followups: poolSilentHours.value > 0 ? poolMaxFollowups.value : undefined,
+    max_followups: poolMaxFollowups.value >= 0 ? poolMaxFollowups.value : undefined,
   })
   window.open(url, '_blank', 'noopener,noreferrer')
 }
@@ -1013,7 +1032,7 @@ function activityBadgeClass(label?: string): string {
                     : `全部带入名单私发 (${poolEntries.length})`
                 }}
               </button>
-              <button class="btn btn-danger btn-xs" :disabled="poolTotal === 0" @click="clearPool">
+              <button v-if="canClearPool" class="btn btn-danger btn-xs" :disabled="poolTotal === 0" @click="clearPool">
                 <Trash2 class="h-3 w-3" />
                 清空
               </button>

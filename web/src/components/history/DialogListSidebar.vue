@@ -27,6 +27,7 @@ import {
 import {
   accountLabel,
   api,
+  isAccountUnavailable,
   type DialogNoteRecord,
   type DialogSummary,
   type UnifiedInboxItem,
@@ -129,7 +130,7 @@ function syncDocumentTitleUnread(unread: number) {
 const availableAccountTags = computed(() => {
   const counts = new Map<string, number>()
   for (const a of store.accounts) {
-    if (a.status === '登录失效') continue
+    if (isAccountUnavailable(a.status)) continue
     for (const t of a.tags || []) {
       counts.set(t, (counts.get(t) || 0) + 1)
     }

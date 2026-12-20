@@ -59,6 +59,11 @@ export function roleLabel(role?: UserRole | string | null): string {
   return '超级管理员'
 }
 
+/** 判断账号是否处于登录失效或疑似冻结状态（不可用于发送、抓取、收件箱扫描或定时调度）。 */
+export function isAccountUnavailable(status?: string | null): boolean {
+  return status === '登录失效' || status === '疑似冻结'
+}
+
 /** 根据任务或账号中文状态文本返回对应的语义徽章样式类。 */
 export function statusBadgeClass(status: string): string {
   if (['可用', '正常', '成功', '已完成', '已静音并归档'].includes(status)) return 'badge-green'
@@ -72,6 +77,7 @@ export function statusBadgeClass(status: string): string {
       '双向受限',
       '永久受限',
       '登录失效',
+      '疑似冻结',
       '异常结束',
       '结果未知',
       '未通过',
@@ -107,6 +113,9 @@ export function computeAccountHealthScore(
   if (a.status === '登录失效') {
     score -= 65
     reasons.push('登录失效 (-65)')
+  } else if (a.status === '疑似冻结') {
+    score -= 65
+    reasons.push('疑似冻结 (-65)')
   } else if (['连接失败', '连接超时', '检测失败'].includes(a.status)) {
     score -= 40
     reasons.push(`${a.status} (-40)`)

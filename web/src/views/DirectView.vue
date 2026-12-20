@@ -23,6 +23,7 @@ import {
   accountLabel,
   api,
   buildStandbyTagOptions,
+  isAccountUnavailable,
   statusBadgeClass,
   type BroadcastTarget,
   type TaskKind,
@@ -163,7 +164,8 @@ const aiGeneratingVariants = ref(false)
 const showTestSend = ref(false)
 const testSendAccountId = ref('')
 const testSending = ref(false)
-const healthyAccounts = computed(() => store.accounts.filter((a) => a.status !== '登录失效'))
+const healthyAccounts = computed(() => store.accounts.filter((a) => !isAccountUnavailable(a.status)))
+const canClearDedup = computed(() => store.role === 'admin' || store.allowedTags.length === 0)
 
 function openTestSendModal() {
   if (!testSendAccountId.value || !healthyAccounts.value.some((a) => a.id === testSendAccountId.value)) {
@@ -720,7 +722,7 @@ async function del(id: string) {
             <Database class="h-3 w-3" />
             检索 / 导出 / 黑名单
           </button>
-          <button class="btn btn-xs" @click="clearDedup">
+          <button v-if="canClearDedup" class="btn btn-xs" @click="clearDedup">
             <Trash2 class="h-3 w-3" />
             清空去重库
           </button>

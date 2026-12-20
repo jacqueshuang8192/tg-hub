@@ -197,23 +197,29 @@ async function loadInboxAgents() {
   }
 }
 
+let leadLoadSeq = 0
+
 async function loadActiveLead(userId: number | null) {
+  const reqSeq = ++leadLoadSeq
   if (!userId || userId <= 0) {
     activeLead.value = null
+    loadingActiveLead.value = false
     return
   }
   loadingActiveLead.value = true
   try {
     const res = await api.getInboxLead(userId)
-    if (activeDialog.value?.dialog_id === userId) {
+    if (reqSeq === leadLoadSeq && activeDialog.value?.dialog_id === userId) {
       activeLead.value = res.lead || null
     }
   } catch {
-    if (activeDialog.value?.dialog_id === userId) {
+    if (reqSeq === leadLoadSeq && activeDialog.value?.dialog_id === userId) {
       activeLead.value = null
     }
   } finally {
-    loadingActiveLead.value = false
+    if (reqSeq === leadLoadSeq) {
+      loadingActiveLead.value = false
+    }
   }
 }
 
@@ -790,8 +796,15 @@ function findMessageSnippet(id: number): string {
 }
 
 function onGlobalKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && lightbox.value) {
+  if (e.key !== 'Escape') return
+  if (lightbox.value) {
     lightbox.value = null
+  } else if (editingMsg.value) {
+    editingMsg.value = null
+  } else if (forwardingMsg.value) {
+    forwardingMsg.value = null
+  } else if (reactPickerMsgId.value !== null) {
+    reactPickerMsgId.value = null
   }
 }
 
@@ -822,39 +835,57 @@ watch(
 
 async function runAiSummary() {
   if (!activeDialog.value || !selectedAccountId.value || summarizingDialog.value) return
+  const reqKey = `${selectedAccountId.value}:${activeDialog.value.dialog_id}`
   summarizingDialog.value = true
   try {
     const recent = messages.value
       .filter((m) => m.text?.trim())
       .slice(-20)
       .map((m) => ({ outgoing: m.outgoing, text: m.text }))
-    aiSummary.value = await api.summarizeInboxDialog({
+    const res = await api.summarizeInboxDialog({
       account_id: selectedAccountId.value,
       dialog_id: activeDialog.value.dialog_id,
       access_hash: activeDialog.value.access_hash,
       sender_name: activeDialog.value.title,
       recent_messages: recent,
     })
+    if (`${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
+      aiSummary.value = res
+    }
   } catch (e: any) {
-    toast(e.message || 'AI 对话摘要生成失败', 'error')
+    if (`${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
+      toast(e.message || 'AI 对话摘要生成失败', 'error')
+    }
   } finally {
-    summarizingDialog.value = false
+    if (`${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
+      summarizingDialog.value = false
+    }
   }
 }
 
 async function translateMessage(msg: ChatMessageItem) {
   if (!msg.text?.trim() || translatingMsgId.value === msg.id) return
+  const reqKey = `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}`
   translatingMsgId.value = msg.id
   try {
     const res = await api.translateInboxText(
       msg.text,
       store.settings?.translate_default_target || 'zh-CN',
     )
-    translatedMap.value = { ...translatedMap.value, [msg.id]: res.translated }
+    if (`${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
+      translatedMap.value = { ...translatedMap.value, [msg.id]: res.translated }
+    }
   } catch (e: any) {
-    toast(e.message || '翻译失败', 'error')
+    if (`${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
+      toast(e.message || '翻译失败', 'error')
+    }
   } finally {
-    if (translatingMsgId.value === msg.id) translatingMsgId.value = null
+    if (
+      `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey &&
+      translatingMsgId.value === msg.id
+    ) {
+      translatingMsgId.value = null
+    }
   }
 }
 

@@ -35,7 +35,17 @@ const distinctOperators = computed(() => {
   return Array.from(s).sort()
 })
 
-const ERROR_STATES = new Set(['失败', '结果未知', '双向受限', '永久受限', '登录失效', '连接失败', '检测失败', '连接超时'])
+const ERROR_STATES = new Set([
+  '失败',
+  '结果未知',
+  '双向受限',
+  '永久受限',
+  '登录失效',
+  '疑似冻结',
+  '连接失败',
+  '检测失败',
+  '连接超时',
+])
 const AUDIT_OP_KEYWORDS = ['登录', '改密', '备份', '恢复', '删除', '清空', '导出', '子账号', 'API', '加固', '设置', '迁移']
 
 const hasServerFilters = computed(() =>
@@ -223,6 +233,7 @@ function exportCsv() {
               { value: '双向受限', label: '双向受限' },
               { value: '永久受限', label: '永久受限' },
               { value: '登录失效', label: '登录失效' },
+              { value: '疑似冻结', label: '疑似冻结' },
             ]"
             fit
             @change="page = 1"

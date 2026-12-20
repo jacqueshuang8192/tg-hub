@@ -1155,7 +1155,7 @@ function crmStatusLabel(st?: string): string {
                   <button
                     type="button"
                     class="btn btn-xs"
-                    :class="r.enabled ? '!bg-[#dcf2e7] !text-[#0a6b48]' : ''"
+                    :class="r.enabled ? '!bg-[#dcf2e7] !text-[#0a6b48] dark:!bg-emerald-500/20 dark:!text-emerald-200' : ''"
                     @click="toggleRule(r)"
                   >
                     <Power class="h-3 w-3" />

@@ -23,6 +23,7 @@ import {
 } from 'lucide-vue-next'
 import {
   api,
+  isAccountUnavailable,
   type BroadcastTarget,
   type GroupCoverageAccount,
   type GroupDirectoryEntry,
@@ -297,7 +298,7 @@ function pickBestAccount(entry: GroupDirectoryEntry, requirePost: boolean): Grou
   if (candidates.length === 0) return null
   return (
     candidates.find((c) => c.status === '可用') ||
-    candidates.find((c) => c.status !== '登录失效') ||
+    candidates.find((c) => !isAccountUnavailable(c.status)) ||
     candidates[0]
   )
 }
@@ -346,7 +347,7 @@ function sendSelectedToScrape() {
   const accCounts = new Map<string, number>()
   for (const e of src) {
     for (const c of e.covered_accounts) {
-      if (c.status === '登录失效') continue
+      if (isAccountUnavailable(c.status)) continue
       accCounts.set(c.account_id, (accCounts.get(c.account_id) || 0) + 1)
     }
   }
@@ -454,8 +455,8 @@ function pickKeeperAccount(entry: GroupDirectoryEntry): GroupCoverageAccount | n
     list.find((c) => c.is_creator) ||
     list.find((c) => c.can_post && c.status === '可用') ||
     list.find((c) => c.status === '可用') ||
-    list.find((c) => c.can_post && c.status !== '登录失效') ||
-    list.find((c) => c.status !== '登录失效') ||
+    list.find((c) => c.can_post && !isAccountUnavailable(c.status)) ||
+    list.find((c) => !isAccountUnavailable(c.status)) ||
     list[0]
   )
 }
@@ -484,7 +485,7 @@ async function leaveSelectedGroups() {
         skippedCreators += 1
         continue
       }
-      if (c.status === '登录失效') {
+      if (isAccountUnavailable(c.status)) {
         skippedInvalid += 1
         continue
       }
@@ -550,7 +551,7 @@ async function dedupOverlappingGroups() {
         skippedCreators += 1
         continue
       }
-      if (c.status === '登录失效') {
+      if (isAccountUnavailable(c.status)) {
         skippedInvalid += 1
         continue
       }

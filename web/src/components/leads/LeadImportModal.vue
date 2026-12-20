@@ -4,7 +4,7 @@
  */
 import { computed, ref, watch } from 'vue'
 import { Upload } from 'lucide-vue-next'
-import { accountLabel, api, type LeadFunnelStats } from '../../api/client'
+import { accountLabel, api, isAccountUnavailable, type LeadFunnelStats } from '../../api/client'
 import { store, toast } from '../../stores/app'
 import AppSelect from '../AppSelect.vue'
 
@@ -23,7 +23,7 @@ const importTag = ref('外部导入')
 const importNote = ref('')
 const importingLeads = ref(false)
 const importFailedList = ref<string[]>([])
-const healthyAccounts = computed(() => store.accounts.filter((a) => a.status !== '登录失效'))
+const healthyAccounts = computed(() => store.accounts.filter((a) => !isAccountUnavailable(a.status)))
 
 watch(
   () => props.open,

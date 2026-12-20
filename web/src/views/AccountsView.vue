@@ -302,7 +302,7 @@ const filtered = computed(() => {
       return false
     if (
       statusFilter.value === 'invalid' &&
-      !['登录失效', '连接失败', '检测失败', '连接超时'].includes(a.status)
+      !['登录失效', '疑似冻结', '连接失败', '检测失败', '连接超时'].includes(a.status)
     )
       return false
     if (statusFilter.value === 'unchecked' && a.status !== '未检测') return false
@@ -809,7 +809,7 @@ function openJoinedGroups(a: AccountRecord) {
               { value: 'valid', label: '仅看可用' },
               { value: 'low_health', label: '健康分预警 (<65)' },
               { value: 'restricted', label: '双向 / 永久受限' },
-              { value: 'invalid', label: '登录失效 / 连接失败' },
+              { value: 'invalid', label: '登录失效 / 疑似冻结 / 连接失败' },
               { value: 'unchecked', label: '尚未检测' },
             ]"
             fit

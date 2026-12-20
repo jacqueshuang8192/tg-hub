@@ -7,6 +7,7 @@ import { Bookmark, Layers, RefreshCw, Save, Search, Trash2, X } from 'lucide-vue
 import {
   accountLabel,
   api,
+  isAccountUnavailable,
   type BroadcastTarget,
   type JoinedGroupInfo,
   type TargetPreset,
@@ -105,7 +106,7 @@ async function refreshLive() {
 }
 
 async function refreshAllAccounts() {
-  const validIds = store.accounts.filter((a) => a.status !== '登录失效').map((a) => a.id)
+  const validIds = store.accounts.filter((a) => !isAccountUnavailable(a.status)).map((a) => a.id)
   if (validIds.length === 0) return toast('当前没有可刷新的账号', 'error')
   batchRefreshing.value = true
   try {
@@ -253,7 +254,7 @@ function clearCurrentAccount() {
 function accountHealthScore(aid: string): number {
   const acc = store.accounts.find((a) => a.id === aid)
   if (!acc) return 0
-  if (acc.status === '登录失效') return 1
+  if (isAccountUnavailable(acc.status)) return 1
   if (acc.restriction_status === '永久受限') return 2
   if (acc.restriction_status === '双向受限') return 3
   if (acc.status === '可用') return 5
@@ -273,7 +274,7 @@ function dedupAndBalanceTargets() {
     const q = search.value.trim().toLowerCase()
     const minM = Number(minMembers.value) || 0
     for (const acc of store.accounts) {
-      if (acc.status === '登录失效') continue
+      if (isAccountUnavailable(acc.status)) continue
       const meta = groupsByAccount.value[acc.id]
       if (!meta?.groups?.length) continue
       for (const g of meta.groups) {

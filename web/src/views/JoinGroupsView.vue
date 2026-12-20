@@ -4,7 +4,7 @@
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import { CalendarClock, FolderSync, SearchCheck, Sparkles, Trash2, Upload, UserPlus, Users } from 'lucide-vue-next'
-import { accountLabel, api, statusBadgeClass, type LinkPrecheckResponse } from '../api/client'
+import { accountLabel, api, isAccountUnavailable, statusBadgeClass, type LinkPrecheckResponse } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
 import {
@@ -219,7 +219,7 @@ const schedWeekdays = ref<number[]>([])
 const schedAccountTags = ref('')
 const savingSched = ref(false)
 
-const healthyAccounts = computed(() => store.accounts.filter((a) => a.status !== '登录失效'))
+const healthyAccounts = computed(() => store.accounts.filter((a) => !isAccountUnavailable(a.status)))
 const isAccountScoped = computed(
   () => store.role !== 'admin' && store.allowedTags.length > 0,
 )

@@ -4,7 +4,14 @@
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import { CalendarClock, Copy, Eye, FileUp, FolderOpen, ImagePlus, RotateCcw, Send, Sparkles, X } from 'lucide-vue-next'
-import { accountLabel, api, buildStandbyTagOptions, statusBadgeClass, type BroadcastTarget } from '../api/client'
+import {
+  accountLabel,
+  api,
+  buildStandbyTagOptions,
+  isAccountUnavailable,
+  statusBadgeClass,
+  type BroadcastTarget,
+} from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import MessageTemplateBar from '../components/MessageTemplateBar.vue'
 import TargetPickerModal from '../components/TargetPickerModal.vue'
@@ -250,7 +257,7 @@ const renameTarget = ref<{ id: string; name: string } | null>(null)
 const showTestSend = ref(false)
 const testSendAccountId = ref('')
 const testSending = ref(false)
-const healthyAccounts = computed(() => store.accounts.filter((a) => a.status !== '登录失效'))
+const healthyAccounts = computed(() => store.accounts.filter((a) => !isAccountUnavailable(a.status)))
 
 function openTestSendModal() {
   if (!testSendAccountId.value || !healthyAccounts.value.some((a) => a.id === testSendAccountId.value)) {

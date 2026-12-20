@@ -17,7 +17,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-vue-next'
-import { accountLabel, api, statusBadgeClass, type ScheduledJob } from '../api/client'
+import { accountLabel, api, isAccountUnavailable, statusBadgeClass, type ScheduledJob } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
 import { askConfirm, refreshSchedules, store, toast } from '../stores/app'
@@ -913,7 +913,7 @@ async function deleteWarmupTask(id: string) {
               <button
                 type="button"
                 class="text-[var(--accent)] hover:underline"
-                @click="engageSelectedIds = new Set(store.accounts.filter((a) => a.status !== '登录失效').map((a) => a.id))"
+                @click="engageSelectedIds = new Set(store.accounts.filter((a) => !isAccountUnavailable(a.status)).map((a) => a.id))"
               >
                 全选健康号
               </button>
