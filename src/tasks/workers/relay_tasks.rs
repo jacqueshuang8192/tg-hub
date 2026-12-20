@@ -7,7 +7,7 @@
 //! - 改写正文或 AI 洗稿后支持 `copy_media` 附带改写配文或纯文发送至多个自有频道/群组。
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use chrono::Local;
@@ -143,6 +143,48 @@ pub fn should_skip_relay_content(
     None
 }
 
+fn strip_relay_links_and_mentions(text: &str) -> String {
+    static RE_HTTP_URL: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_TG_LINK: OnceLock<regex::Regex> = OnceLock::new();
+    static RE_TG_MENTION: OnceLock<regex::Regex> = OnceLock::new();
+
+    let re_http = RE_HTTP_URL.get_or_init(|| {
+        regex::Regex::new(r#"(?i)https?://[^\s<>"'()\[\]{}，。；：！？（）【】《》]+"#)
+            .expect("valid http url regex")
+    });
+    let re_tg = RE_TG_LINK.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)(?P<pre>^|[^A-Za-z0-9._/-])(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/[A-Za-z0-9_+/?=&%.-]+"#,
+        )
+        .expect("valid telegram link regex")
+    });
+    let re_mention = RE_TG_MENTION.get_or_init(|| {
+        regex::Regex::new(r#"(?P<pre>^|[^A-Za-z0-9._-])(?P<mention>@[A-Za-z][A-Za-z0-9_]+)"#)
+            .expect("valid telegram mention regex")
+    });
+
+    let step1 = re_http.replace_all(text, "");
+    let step2 = re_tg.replace_all(&step1, "$pre");
+    let step3 = re_mention.replace_all(&step2, |caps: &regex::Captures| {
+        let pre = caps.name("pre").map(|m| m.as_str()).unwrap_or("");
+        let mention = caps.name("mention").map(|m| m.as_str()).unwrap_or("");
+        let uname_len = mention.len().saturating_sub(1);
+        if (4..=32).contains(&uname_len) {
+            pre.to_string()
+        } else {
+            caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+        }
+    });
+
+    step3
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
 /// 纯函数文本过滤与洗稿预处理管线（供生产执行器与单元测试共用）：
 /// - 返回 `None` 表示被白名单/排除词拦截跳过；
 /// - 返回 `Some((transformed_text, was_modified))` 表示允许搬运。
@@ -155,16 +197,16 @@ pub fn apply_relay_text_pipeline(
     append_footer: &str,
     source_title: &str,
 ) -> Option<(String, bool)> {
-    let lower = raw_text.to_ascii_lowercase();
+    let lower = raw_text.to_lowercase();
     for ex in exclude_keywords {
-        let k = ex.trim().to_ascii_lowercase();
+        let k = ex.trim().to_lowercase();
         if !k.is_empty() && lower.contains(&k) {
             return None;
         }
     }
     let active_inc: Vec<String> = include_keywords
         .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
     if !active_inc.is_empty() && !active_inc.iter().any(|k| lower.contains(k)) {
@@ -183,24 +225,7 @@ pub fn apply_relay_text_pipeline(
     }
 
     if strip_links && !text.is_empty() {
-        let cleaned_lines: Vec<String> = text
-            .lines()
-            .map(|line| {
-                line.split_whitespace()
-                    .filter(|tok| {
-                        let t = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | '.' | '。' | '，'));
-                        let tl = t.to_ascii_lowercase();
-                        !(tl.starts_with("http://")
-                            || tl.starts_with("https://")
-                            || tl.starts_with("t.me/")
-                            || tl.starts_with("telegram.me/")
-                            || (t.starts_with('@') && t.len() >= 5))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .collect();
-        let joined = cleaned_lines.join("\n").trim().to_string();
+        let joined = strip_relay_links_and_mentions(&text);
         if joined != text.trim() {
             text = joined;
             modified = true;
@@ -285,13 +310,18 @@ async fn download_relay_media_bytes(
     let mut dl = client.iter_download(media);
     let mut bytes = Vec::new();
     let ok = tokio::time::timeout(Duration::from_secs(35), async {
-        while let Ok(Some(chunk)) = dl.next().await {
-            if bytes.len() + chunk.len() > MAX_RELAY_CROSS_MEDIA_BYTES {
-                return false;
+        loop {
+            match dl.next().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len() + chunk.len() > MAX_RELAY_CROSS_MEDIA_BYTES {
+                        return false;
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => return !bytes.is_empty(),
+                Err(_) => return false,
             }
-            bytes.extend_from_slice(&chunk);
         }
-        !bytes.is_empty()
     })
     .await
     .unwrap_or(false);
@@ -333,6 +363,40 @@ fn save_watermarks(stats: &mut serde_json::Value, wm: &HashMap<i64, i32>) {
         obj.insert("watermarks".into(), serde_json::Value::Object(map));
     } else {
         *stats = serde_json::json!({ "watermarks": map });
+    }
+}
+
+enum WatermarkProbe {
+    Ready(i32),
+    Fatal(String),
+    Transient(String),
+}
+
+async fn probe_source_watermark(
+    client: &Client,
+    peer: PeerRef,
+    backfill_n: usize,
+) -> WatermarkProbe {
+    let fetch_n = if backfill_n == 0 { 1 } else { backfill_n + 1 };
+    let mut iter = client.iter_messages(peer).limit(fetch_n);
+    let mut newest_ids = Vec::with_capacity(fetch_n);
+    loop {
+        match tokio::time::timeout(Duration::from_secs(12), iter.next()).await {
+            Ok(Ok(Some(m))) => newest_ids.push(m.id()),
+            Ok(Ok(None)) => {
+                return WatermarkProbe::Ready(compute_backfill_watermark(&newest_ids, backfill_n));
+            }
+            Ok(Err(e)) => {
+                let note = safe_invocation_error(&e);
+                if crate::tasks::classify_runtime_issue_from_note(&note).is_some() {
+                    return WatermarkProbe::Fatal(note);
+                }
+                return WatermarkProbe::Transient(note);
+            }
+            Err(_) => {
+                return WatermarkProbe::Transient("初始化源频道水位超时（12s）".to_string());
+            }
+        }
     }
 }
 
@@ -403,16 +467,34 @@ pub(super) async fn run_channel_relay(
     let mut target_leases = HashMap::new();
     let mut target_dialog_maps = HashMap::new();
     for aid in &target_account_ids {
+        if cancel.is_cancelled() {
+            mgr.finish_worker(task, "已停止", "搬运任务在初始化连接阶段被取消");
+            return;
+        }
         if aid == &reader_id {
             continue;
         }
         let Some(acc) = accounts.get(aid) else {
             continue;
         };
-        if let Ok(lease) = mgr.acquire_account_session(acc, &settings).await {
-            let dm = load_dialog_map(lease.client(), cancel).await.unwrap_or_default();
-            target_dialog_maps.insert(aid.clone(), dm);
-            target_leases.insert(aid.clone(), lease);
+        match mgr.acquire_account_session(acc, &settings).await {
+            Ok(lease) => {
+                let dm = load_dialog_map(lease.client(), cancel)
+                    .await
+                    .unwrap_or_default();
+                target_dialog_maps.insert(aid.clone(), dm);
+                target_leases.insert(aid.clone(), lease);
+            }
+            Err(e) => {
+                let err_str = e.to_string();
+                mgr.record_account_runtime_issue_from_note(aid, &err_str);
+                mgr.append_log(
+                    &acc.phone,
+                    "频道搬运目标号连接",
+                    "失败",
+                    &format!("发布号 {} 连接失败: {err_str}", acc.display_label()),
+                );
+            }
         }
     }
 
@@ -441,18 +523,39 @@ pub(super) async fn run_channel_relay(
     let backfill_n = cfg.backfill_count.min(30);
     let mut watermarks = load_watermarks(&task.stats);
     for (src, pref) in &source_peers {
+        if cancel.is_cancelled() {
+            mgr.finish_worker(task, "已停止", "搬运任务在初始化水位阶段被取消");
+            return;
+        }
         if watermarks.contains_key(&src.group_id) {
             continue;
         }
-        let fetch_n = if backfill_n == 0 { 1 } else { backfill_n + 1 };
-        let mut iter = reader_lease.client().iter_messages(*pref).limit(fetch_n);
-        let mut newest_ids = Vec::with_capacity(fetch_n);
-        while let Ok(Ok(Some(m))) = tokio::time::timeout(Duration::from_secs(12), iter.next()).await
-        {
-            newest_ids.push(m.id());
+        match probe_source_watermark(reader_lease.client(), *pref, backfill_n).await {
+            WatermarkProbe::Ready(init_wm) => {
+                watermarks.insert(src.group_id, init_wm);
+            }
+            WatermarkProbe::Fatal(note) => {
+                mgr.record_account_runtime_issue_from_note(&reader_id, &note);
+                reader_lease.invalidate().await;
+                mgr.finish_worker(
+                    task,
+                    "连接异常",
+                    &format!("读取号初始化源频道「{}」水位失败: {note}", src.group_title),
+                );
+                return;
+            }
+            WatermarkProbe::Transient(note) => {
+                mgr.append_log(
+                    &reader_acc.phone,
+                    "频道搬运水位初始化",
+                    "失败",
+                    &format!(
+                        "源频道「{}」暂未获取初始水位（将在下轮自动重试，不回退到 0 避免误刷历史）: {note}",
+                        src.group_title
+                    ),
+                );
+            }
         }
-        let init_wm = compute_backfill_watermark(&newest_ids, backfill_n);
-        watermarks.insert(src.group_id, init_wm);
     }
     save_watermarks(&mut task.stats, &watermarks);
     task.summary = if backfill_n > 0 {
@@ -497,7 +600,36 @@ pub(super) async fn run_channel_relay(
                 if cancel.is_cancelled() {
                     break;
                 }
-                let prev_wm = watermarks.get(&src.group_id).copied().unwrap_or(0);
+                let prev_wm = match watermarks.get(&src.group_id).copied() {
+                    Some(w) => w,
+                    None => match probe_source_watermark(
+                        reader_lease.client(),
+                        *src_peer,
+                        backfill_n,
+                    )
+                    .await
+                    {
+                        WatermarkProbe::Ready(init_wm) => {
+                            watermarks.insert(src.group_id, init_wm);
+                            save_watermarks(&mut task.stats, &watermarks);
+                            mgr.save_task_snapshot(task);
+                            reader_poll_any_ok = true;
+                            if backfill_n == 0 {
+                                continue;
+                            }
+                            init_wm
+                        }
+                        WatermarkProbe::Fatal(note) => {
+                            reader_poll_err_note = Some(note.clone());
+                            reader_fatal_reason = Some(note);
+                            break;
+                        }
+                        WatermarkProbe::Transient(note) => {
+                            reader_poll_err_note = Some(note);
+                            continue;
+                        }
+                    },
+                };
                 let mut newer = Vec::new();
                 let poll_limit = backfill_n.max(20).min(35);
                 let mut iter = reader_lease.client().iter_messages(*src_peer).limit(poll_limit);
@@ -544,16 +676,12 @@ pub(super) async fn run_channel_relay(
                     resolved_targets.iter().any(|(t, _)| t.account_id != reader_id);
 
                 for unit in units {
-                    if cancel.is_cancelled() {
+                    if cancel.is_cancelled() || reader_fatal_reason.is_some() {
                         break;
                     }
                     let unit_msg_ids: Vec<i32> = unit.iter().map(|m| m.id()).collect();
                     let primary_mid = unit_msg_ids[0];
-                    for &mid in &unit_msg_ids {
-                        if mid > new_max_id {
-                            new_max_id = mid;
-                        }
-                    }
+                    let unit_max_id = unit_msg_ids.iter().copied().max().unwrap_or(prev_wm);
 
                     // 取相册或单帖首个非空正文作为搬运文案
                     let raw_text = unit
@@ -569,6 +697,7 @@ pub(super) async fn run_channel_relay(
                     let has_media = !unit_medias.is_empty();
                     let is_forwarded = unit.iter().any(|m| m.forward_header().is_some());
                     if raw_text.trim().is_empty() && !has_media {
+                        new_max_id = new_max_id.max(unit_max_id);
                         continue;
                     }
                     if let Some(skip_reason) = should_skip_relay_content(
@@ -579,6 +708,7 @@ pub(super) async fn run_channel_relay(
                         cfg.skip_media_only,
                     ) {
                         task.skipped += 1;
+                        new_max_id = new_max_id.max(unit_max_id);
                         mgr.append_log(
                             &reader_acc.phone,
                             "频道实时搬运",
@@ -599,6 +729,7 @@ pub(super) async fn run_channel_relay(
                         &src.group_title,
                     ) else {
                         task.skipped += 1;
+                        new_max_id = new_max_id.max(unit_max_id);
                         mgr.save_task_snapshot(task);
                         continue;
                     };
@@ -647,8 +778,12 @@ pub(super) async fn run_channel_relay(
                         String::new()
                     };
 
+                    let mut unit_aborted = false;
+                    let mut unit_any_delivered = false;
+
                     for (t_idx, (tgt, tgt_peer)) in resolved_targets.iter_mut().enumerate() {
                         if cancel.is_cancelled() {
+                            unit_aborted = true;
                             break;
                         }
                         if t_idx > 0 {
@@ -660,6 +795,7 @@ pub(super) async fn run_channel_relay(
                                 })
                                 .await
                             {
+                                unit_aborted = true;
                                 break;
                             }
                             task.countdown.clear();
@@ -932,6 +1068,7 @@ pub(super) async fn run_channel_relay(
                         }
 
                         if stopped {
+                            unit_aborted = true;
                             break;
                         }
 
@@ -939,6 +1076,7 @@ pub(super) async fn run_channel_relay(
                         task.processed += 1;
                         task.total = task.total.max(task.processed);
                         if sent_ok {
+                            unit_any_delivered = true;
                             task.succeeded += 1;
                             let cross_tag = if !same_account && !downloaded_media.is_empty() {
                                 "[跨号媒体] "
@@ -1009,10 +1147,18 @@ pub(super) async fn run_channel_relay(
                                                 break;
                                             }
                                             used_relay_ids.insert(standby_acc.id.clone());
-                                            let Ok(new_lease) =
-                                                mgr.acquire_account_session(&standby_acc, &cur_settings).await
-                                            else {
-                                                continue;
+                                            let new_lease = match mgr
+                                                .acquire_account_session(&standby_acc, &cur_settings)
+                                                .await
+                                            {
+                                                Ok(l) => l,
+                                                Err(e) => {
+                                                    mgr.record_account_runtime_issue_from_note(
+                                                        &standby_acc.id,
+                                                        &e.to_string(),
+                                                    );
+                                                    continue;
+                                                }
                                             };
                                             let dm = load_dialog_map(new_lease.client(), cancel)
                                                 .await
@@ -1053,9 +1199,25 @@ pub(super) async fn run_channel_relay(
                                             break;
                                         }
                                     }
+                                } else if matches!(
+                                    issue,
+                                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                        | crate::tasks::AccountRuntimeIssue::Frozen
+                                ) || !cfg.standby_tag.trim().is_empty()
+                                {
+                                    reader_fatal_reason = Some(err_note.clone());
+                                    unit_aborted = true;
+                                    break;
                                 }
                             }
                         }
+                    }
+
+                    if !unit_aborted || unit_any_delivered {
+                        new_max_id = new_max_id.max(unit_max_id);
+                    }
+                    if reader_fatal_reason.is_some() || cancel.is_cancelled() {
+                        break;
                     }
                 }
 
@@ -1067,6 +1229,9 @@ pub(super) async fn run_channel_relay(
                         task.succeeded, task.skipped, task.failed
                     );
                     mgr.save_task_snapshot(task);
+                }
+                if reader_fatal_reason.is_some() {
+                    break;
                 }
             }
 
@@ -1099,11 +1264,22 @@ pub(super) async fn run_channel_relay(
                             &cfg.standby_tag,
                             &used_relay_ids,
                         ) {
+                            if cancel.is_cancelled() {
+                                break;
+                            }
                             used_relay_ids.insert(standby_acc.id.clone());
-                            let Ok(new_lease) =
-                                mgr.acquire_account_session(&standby_acc, &cur_settings).await
-                            else {
-                                continue;
+                            let new_lease = match mgr
+                                .acquire_account_session(&standby_acc, &cur_settings)
+                                .await
+                            {
+                                Ok(l) => l,
+                                Err(e) => {
+                                    mgr.record_account_runtime_issue_from_note(
+                                        &standby_acc.id,
+                                        &e.to_string(),
+                                    );
+                                    continue;
+                                }
                             };
                             let new_dm = load_dialog_map(new_lease.client(), cancel)
                                 .await
@@ -1204,7 +1380,11 @@ pub(super) async fn run_channel_relay(
         task.countdown.clear();
     }
 
+    let prev_skipped = task.skipped;
     mgr.recount_task_from_items(task);
+    if task.skipped < prev_skipped {
+        task.skipped = prev_skipped;
+    }
     mgr.finish_worker(
         task,
         "已停止",

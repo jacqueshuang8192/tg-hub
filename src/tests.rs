@@ -13230,3 +13230,53 @@ fn test_round69_backup_restore_validation_wal_accounting_and_retryable_asset_gua
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round70_relay_unicode_keywords_and_safe_strip_links() {
+    use crate::tasks::workers::apply_relay_text_pipeline;
+
+    // 1. Unicode 大小写不敏感匹配（西里尔/希腊/拉丁变音符号）
+    let hit = apply_relay_text_pipeline(
+        "Срочная СКИДКА на курс",
+        &["скидка".into()],
+        &[],
+        &[],
+        false,
+        "",
+        "Source",
+    );
+    assert!(hit.is_some());
+
+    let blocked = apply_relay_text_pipeline(
+        "Объявление РЕКЛАМА сегодня",
+        &[],
+        &["реклама".into()],
+        &[],
+        false,
+        "",
+        "Source",
+    );
+    assert!(blocked.is_none());
+
+    // 2. strip_links：剥离无空格中文贴合的 telegram.dog / www.t.me / https:// / 4位收藏用户名 @news / @promo_bot，
+    //    同时保留中文 @通知 / @大家（不按 UTF-8 字节长度误删）以及邮箱地址 info@example.com
+    let (cleaned, modified) = apply_relay_text_pipeline(
+        "今日快讯（telegram.dog/promo_ch）详情见www.t.me/my_chan与https://evil.test/ad，联系@promo_bot或@news，商务邮箱 info@example.com，欢迎 @大家 关注 @通知 ！",
+        &[],
+        &[],
+        &[],
+        true,
+        "",
+        "Source",
+    )
+    .expect("should pass pipeline");
+    assert!(modified);
+    assert!(!cleaned.contains("telegram.dog"));
+    assert!(!cleaned.contains("www.t.me"));
+    assert!(!cleaned.contains("https://evil.test"));
+    assert!(!cleaned.contains("@promo_bot"));
+    assert!(!cleaned.contains("@news"));
+    assert!(cleaned.contains("info@example.com"));
+    assert!(cleaned.contains("@大家"));
+    assert!(cleaned.contains("@通知"));
+}
