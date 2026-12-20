@@ -56,6 +56,9 @@ pub async fn save_template(
     if req.content.trim().is_empty() {
         return Err(AppError::bad_request("请填写模板文案内容"));
     }
+    if req.content.chars().count() > 16_384 {
+        return Err(AppError::bad_request("模板文案内容不能超过 16384 字符"));
+    }
     let category = match req.category.as_str() {
         "broadcast" | "direct" | "all" => req.category.clone(),
         _ => {
@@ -199,7 +202,7 @@ fn allowed_account_ids_for_principal(
         .collect())
 }
 
-fn preset_allowed_for_principal(
+pub(crate) fn preset_allowed_for_principal(
     preset: &TargetPreset,
     principal: &AuthPrincipal,
     allowed_ids: &std::collections::HashSet<String>,
@@ -328,10 +331,27 @@ pub async fn save_preset(
     if name.is_empty() {
         return Err(AppError::bad_request("请填写目标组方案名称"));
     }
-    if req.targets.is_empty() {
+    let mut seen_targets = std::collections::HashSet::new();
+    let targets: Vec<BroadcastTarget> = req
+        .targets
+        .into_iter()
+        .map(|mut t| {
+            t.account_id = t.account_id.trim().to_string();
+            if t.topic_id.is_some_and(|v| v <= 0) {
+                t.topic_id = None;
+            }
+            t
+        })
+        .filter(|t| {
+            !t.account_id.is_empty()
+                && seen_targets.insert((t.account_id.clone(), t.group_id, t.topic_id))
+        })
+        .take(10_000)
+        .collect();
+    if targets.is_empty() {
         return Err(AppError::bad_request("请至少选择一个目标群组/频道"));
     }
-    let target_acc_ids: Vec<String> = req.targets.iter().map(|t| t.account_id.clone()).collect();
+    let target_acc_ids: Vec<String> = targets.iter().map(|t| t.account_id.clone()).collect();
     principal.ensure_account_ids_access(&state.storage, &target_acc_ids)?;
 
     let now = now_str();
@@ -362,7 +382,7 @@ pub async fn save_preset(
     let preset = TargetPreset {
         id: preset_id,
         name: name.chars().take(80).collect(),
-        targets: req.targets,
+        targets,
         created_at,
         updated_at: now,
     };
@@ -434,6 +454,7 @@ pub async fn clean_dead_groups_from_presets(
     };
     let presets = state.storage.list_target_presets()?;
     let mut updated_presets = 0usize;
+    let mut deleted_presets = 0usize;
     let mut removed_targets = 0usize;
     let now = now_str();
     for mut p in presets {
@@ -453,9 +474,15 @@ pub async fn clean_dead_groups_from_presets(
         });
         let diff = before.saturating_sub(p.targets.len());
         if diff > 0 {
-            p.updated_at = now.clone();
-            state.storage.upsert_target_preset(&p)?;
-            updated_presets += 1;
+            if p.targets.is_empty() {
+                // 移除死群后已无剩余目标：自动清理空壳预设，避免在分组隔离模式下残留无法查看和删除的幽灵预设
+                let _ = state.storage.delete_target_preset(&p.id)?;
+                deleted_presets += 1;
+            } else {
+                p.updated_at = now.clone();
+                state.storage.upsert_target_preset(&p)?;
+                updated_presets += 1;
+            }
             removed_targets += diff;
         }
     }
@@ -464,13 +491,21 @@ pub async fn clean_dead_groups_from_presets(
             "-",
             "清理预设死群",
             "成功",
-            &format!("更新 {updated_presets} 个目标预设，移除 {removed_targets} 条失效群组"),
+            &format!(
+                "更新 {updated_presets} 个目标预设{}，移除 {removed_targets} 条失效群组",
+                if deleted_presets > 0 {
+                    format!("、自动删除 {deleted_presets} 个空预设")
+                } else {
+                    String::new()
+                }
+            ),
             &principal.username,
         );
     }
     Ok(Json(json!({
         "ok": true,
         "updated_presets": updated_presets,
+        "deleted_presets": deleted_presets,
         "removed_targets": removed_targets,
     })))
 }
@@ -513,7 +548,7 @@ pub async fn leave_dead_groups(
     let mut skipped_creators = 0usize;
 
     for acc in &accounts {
-        if acc.status == "登录失效" {
+        if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
             continue;
         }
         if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
@@ -548,7 +583,7 @@ pub async fn leave_dead_groups(
     if let Ok(presets) = state.storage.list_target_presets() {
         let valid_acc_ids: std::collections::HashSet<&str> = accounts
             .iter()
-            .filter(|a| a.status != "登录失效")
+            .filter(|a| !matches!(a.status.as_str(), "登录失效" | "疑似冻结"))
             .map(|a| a.id.as_str())
             .collect();
         for p in presets {
@@ -762,6 +797,17 @@ pub(crate) fn validate_schedule_payload(
                     "定时养号计划请至少启用一项养号动作（公开频道 / 浏览已加群 / 收藏夹备忘 / 池内互聊）",
                 ));
             }
+            if cfg.enable_p2p_chat
+                && !has_channels
+                && !cfg.save_note_to_self
+                && !cfg.browse_joined_groups
+                && cfg.account_tags.is_empty()
+                && cfg.account_ids.len() < 2
+            {
+                return Err(AppError::bad_request(
+                    "仅启用池内互聊养号且未按分组标签动态纳管时，至少需要勾选 2 个账号",
+                ));
+            }
             if cfg.action_interval_min > 3600
                 || cfg.action_interval_max > 3600
                 || cfg.action_interval_max < cfg.action_interval_min
@@ -936,13 +982,22 @@ pub async fn save_schedule(
         Some(prev) => (prev.created_at, prev.last_run_at, prev.last_status),
         None => (now.clone(), String::new(), String::new()),
     };
+    let is_daily = req.schedule_kind == "daily";
     let job = ScheduledJob {
         id: job_id,
         name: name.chars().take(80).collect(),
         job_type: req.job_type,
         schedule_kind: req.schedule_kind,
-        run_at: req.run_at.trim().replace('T', " "),
-        daily_time: req.daily_time.trim().to_string(),
+        run_at: if is_daily {
+            String::new()
+        } else {
+            req.run_at.trim().replace('T', " ")
+        },
+        daily_time: if is_daily {
+            req.daily_time.trim().to_string()
+        } else {
+            String::new()
+        },
         enabled: req.enabled,
         payload: req.payload,
         last_run_at,

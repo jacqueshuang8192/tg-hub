@@ -339,7 +339,8 @@ pub async fn test_translate_handler(
         settings.translate_api_url = u;
     }
     if let Some(k) = req.translate_api_key {
-        if !k.trim().is_empty() {
+        let trimmed = k.trim();
+        if !trimmed.is_empty() && !trimmed.chars().all(|c| c == '*') {
             settings.translate_api_key = k;
         }
     }

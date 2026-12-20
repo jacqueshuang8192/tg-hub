@@ -95,15 +95,42 @@ pub async fn dashboard_handler(
         let presets = if is_support {
             Vec::new()
         } else {
-            storage.list_target_presets().unwrap_or_default()
+            storage
+                .list_target_presets()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| {
+                    templates_schedules::preset_allowed_for_principal(
+                        p,
+                        &principal_for_dash,
+                        &allowed_account_ids,
+                    )
+                })
+                .collect()
         };
         let (dedup_sent, dedup_pending) = storage.dedup_stats()?;
         let mut analytics = storage.compute_dashboard_analytics(days, &accounts, &presets)?;
         if is_support {
             analytics.dead_groups.clear();
         }
-        let scheduled_jobs = storage.list_scheduled_jobs().unwrap_or_default();
-        let active_schedules = scheduled_jobs.iter().filter(|j| j.enabled).count();
+        let active_schedules = if is_support {
+            0
+        } else {
+            storage
+                .list_scheduled_jobs()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|j| {
+                    j.enabled
+                        && templates_schedules::schedule_allowed_for_principal(
+                            &j.job_type,
+                            &j.payload,
+                            &principal_for_dash,
+                            &allowed_account_ids,
+                        )
+                })
+                .count()
+        };
         let auto_reply_rules = storage.list_auto_reply_rules().unwrap_or_default();
         let active_auto_reply_rules = auto_reply_rules.iter().filter(|r| r.enabled).count();
 
@@ -114,7 +141,7 @@ pub async fn dashboard_handler(
             .count();
         let interrupted_tasks = tasks
             .iter()
-            .filter(|t| t.status == "已中断，待继续" || t.status == "已停止")
+            .filter(|t| !matches!(t.status.as_str(), "执行中" | "正在停止" | "已完成"))
             .count();
 
         let has_local_sqlite = !is_support

@@ -14446,3 +14446,306 @@ async fn test_round79_direct_crm_autoreply_validation_and_tag_trimming() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round80_dashboard_schedule_rbac_metrics_frozen_and_preset_cleanup() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, Query, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::system::logs_backup::{MetricsQuery, system_metrics};
+    use crate::api::system::templates_schedules::{
+        CleanDeadGroupsReq, SavePresetReq, SaveScheduleReq, clean_dead_groups_from_presets,
+        save_preset, save_schedule,
+    };
+    use crate::api::system::{DashboardQuery, dashboard_handler};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, BroadcastTarget, SseEvent, TaskKind, TaskRecord,
+    };
+    use crate::storage::now_str;
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r80_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _sse_rx) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    let mk_acc = |id: &str, phone: &str, tag: &str, status: &str| AccountRecord {
+        id: id.into(),
+        session_path: format!("/tmp/{id}.session"),
+        json_path: format!("/tmp/{id}.json"),
+        phone: phone.into(),
+        fingerprint: format!("fp-{id}"),
+        name: id.into(),
+        username: id.into(),
+        status: status.into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec![tag.into()],
+        is_master: false,
+        created_at: now_str(),
+        updated_at: now_str(),
+    };
+    let acc_a = mk_acc("acc_r80_a", "+8613800008001", "team_a", "可用");
+    let acc_b = mk_acc("acc_r80_b", "+8613800008002", "team_b", "疑似冻结");
+    storage.upsert_account(&acc_a).unwrap();
+    storage.upsert_account(&acc_b).unwrap();
+
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let scoped_a = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["team_a".into()],
+    };
+    let support = AuthPrincipal {
+        username: "kf_1".into(),
+        role: "support".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 1. 创建 1 个 team_a 定时计划与 1 个 team_b 定时计划；同时验证 daily 计划清空多余 run_at
+    let sched_a = save_schedule(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(SaveScheduleReq {
+            id: None,
+            name: "A组登录巡检".into(),
+            job_type: "login_check".into(),
+            schedule_kind: "daily".into(),
+            run_at: "2099-01-01 08:00".into(),
+            daily_time: "08:30".into(),
+            enabled: true,
+            payload: serde_json::json!({ "account_tags": ["team_a"], "interval": 3 }),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert!(sched_a.job.run_at.is_empty(), "daily schedule must clear stale run_at");
+
+    let _sched_b = save_schedule(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(SaveScheduleReq {
+            id: None,
+            name: "B组登录巡检".into(),
+            job_type: "login_check".into(),
+            schedule_kind: "daily".into(),
+            run_at: String::new(),
+            daily_time: "09:30".into(),
+            enabled: true,
+            payload: serde_json::json!({ "account_tags": ["team_b"], "interval": 3 }),
+        }),
+    )
+    .await
+    .unwrap();
+
+    // 插入一条限流停止的可恢复任务，验证 dashboard tasks_recoverable 统计覆盖非完成/非运行态
+    storage
+        .create_task(&TaskRecord {
+            id: "task_r80_flood".into(),
+            name: "A组限流停止任务".into(),
+            kind: TaskKind::Broadcast,
+            status: "限流停止".into(),
+            total: 5,
+            processed: 2,
+            succeeded: 2,
+            failed: 0,
+            skipped: 0,
+            summary: "因限流停止".into(),
+            countdown: String::new(),
+            hold_until: 0.0,
+            config: serde_json::json!({ "account_ids": ["acc_r80_a"] }),
+            stats: serde_json::json!({}),
+            created_at: now_str(),
+            updated_at: now_str(),
+        })
+        .unwrap();
+
+    let dash_admin = dashboard_handler(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Query(DashboardQuery { days: Some(7) }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(dash_admin["schedules_active"], 2);
+    assert_eq!(dash_admin["tasks_recoverable"], 1);
+
+    let dash_a = dashboard_handler(
+        State(state.clone()),
+        Extension(scoped_a.clone()),
+        Query(DashboardQuery { days: Some(7) }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(
+        dash_a["schedules_active"], 1,
+        "scoped operator dashboard must only count authorized schedules"
+    );
+    assert_eq!(dash_a["tasks_recoverable"], 1);
+
+    let dash_support = dashboard_handler(
+        State(state.clone()),
+        Extension(support),
+        Query(DashboardQuery { days: Some(7) }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(dash_support["schedules_active"], 0);
+
+    // 2. system_metrics 将「疑似冻结」账号计入 accounts_invalid，防止 Prometheus/Grafana 漏报冻号告警
+    let metrics_resp = system_metrics(
+        State(state.clone()),
+        Query(MetricsQuery { format: None }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let metrics_body = axum::body::to_bytes(metrics_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let metrics_json: serde_json::Value = serde_json::from_slice(&metrics_body).unwrap();
+    assert_eq!(metrics_json["accounts_invalid"], 1);
+
+    // 3. save_preset 去重目标并清理非法 topic_id <= 0；clean_dead_groups_from_presets 自动删除被清空的空壳预设
+    let dup_t = BroadcastTarget {
+        account_id: acc_a.id.clone(),
+        account_label: acc_a.display_label(),
+        group_id: -100800001,
+        group_title: "死群示例".into(),
+        group_type: "群组（超级群）".into(),
+        access_hash: Some(11),
+        peer_kind: "channel".into(),
+        topic_id: Some(0),
+    };
+    let saved_preset = save_preset(
+        State(state.clone()),
+        Extension(scoped_a.clone()),
+        Json(SavePresetReq {
+            id: None,
+            name: "测试死群预设".into(),
+            targets: vec![dup_t.clone(), dup_t],
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(saved_preset.targets.len(), 1);
+    assert_eq!(saved_preset.targets[0].topic_id, None);
+
+    let clean_res = clean_dead_groups_from_presets(
+        State(state.clone()),
+        Extension(scoped_a),
+        Json(CleanDeadGroupsReq {
+            group_ids: vec![-100800001],
+            group_titles: vec![],
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(clean_res["removed_targets"], 1);
+    assert_eq!(clean_res["deleted_presets"], 1);
+    assert!(
+        storage.list_target_presets().unwrap().is_empty(),
+        "empty preset after dead-group cleanup must be deleted instead of leaving a ghost preset"
+    );
+
+    // 4. 定时养号仅开 P2P 互聊且单号无标签 => 400 拒绝
+    let wu_err = save_schedule(
+        State(state.clone()),
+        Extension(admin),
+        Json(SaveScheduleReq {
+            id: None,
+            name: "非法单号P2P养号".into(),
+            job_type: "warmup".into(),
+            schedule_kind: "daily".into(),
+            run_at: String::new(),
+            daily_time: "10:00".into(),
+            enabled: true,
+            payload: serde_json::json!({
+                "account_ids": ["acc_r80_a"],
+                "account_tags": [],
+                "channel_links": [],
+                "save_note_to_self": false,
+                "browse_joined_groups": false,
+                "enable_p2p_chat": true
+            }),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(wu_err.into_response().status(), StatusCode::BAD_REQUEST);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -884,7 +884,7 @@ pub async fn system_metrics(
             .filter(|a| {
                 matches!(
                     a.status.as_str(),
-                    "登录失效" | "连接失败" | "检测失败" | "连接超时"
+                    "登录失效" | "疑似冻结" | "连接失败" | "检测失败" | "连接超时"
                 )
             })
             .count();
