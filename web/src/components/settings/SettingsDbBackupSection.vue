@@ -83,6 +83,7 @@ onMounted(() => {
 })
 
 async function createLocalBackupNow() {
+  if (runningLocalBackup.value) return
   runningLocalBackup.value = true
   try {
     const res = await api.runLocalBackup()
@@ -103,6 +104,7 @@ function downloadLocalBackupFile(filename: string) {
 }
 
 async function restoreLocalBackupFile(filename: string) {
+  if (busyBackupName.value) return
   const ok = await askConfirm({
     title: '从本地快照恢复数据',
     message: `确定从服务端备份「${filename}」恢复全局设置、模板、目标组、定时计划、防重账本、线索池、会话备注与代理池？不会删除现有账号文件。`,
@@ -123,6 +125,7 @@ async function restoreLocalBackupFile(filename: string) {
 }
 
 async function deleteLocalBackupFile(filename: string) {
+  if (busyBackupName.value) return
   const ok = await askConfirm({
     title: '删除本地备份快照',
     message: `确定永久删除服务端备份文件「${filename}」？`,
@@ -143,6 +146,7 @@ async function deleteLocalBackupFile(filename: string) {
 }
 
 async function runCleanStorage(clearAllMedia: boolean) {
+  if (cleaningCache.value) return
   if (clearAllMedia) {
     const ok = await askConfirm({
       title: '清空全部媒体缓存',
@@ -209,6 +213,13 @@ function buildMysqlEnvString(): string {
 }
 
 async function runMysqlTest() {
+  if (testingMysql.value) return
+  if (mysqlInputMode.value === 'dsn' && !mysqlDsn.value.trim()) {
+    return toast('请先输入 MySQL / MariaDB 连接地址（DSN）', 'error')
+  }
+  if (mysqlInputMode.value === 'fields' && !mysqlHost.value.trim()) {
+    return toast('请先填写 MySQL 主机地址', 'error')
+  }
   testingMysql.value = true
   mysqlTestResult.value = null
   try {
@@ -258,6 +269,7 @@ async function copyCreateDbSql() {
 }
 
 async function runSqliteMigration() {
+  if (migratingSqlite.value) return
   const ok = await askConfirm({
     title: '从本地 SQLite 导入到当前 MySQL',
     message:

@@ -6,9 +6,10 @@
  * 手机号验证码/2FA 登录 或 原生 Telegram QR 扫码（自动轮询、跨 DC 迁移与 2FA 承接），
  * 登录成功后自动落盘为标准 `.session` + `.json` 主号。
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Activity, CheckCircle2, Phone, QrCode, RefreshCw, ShieldAlert } from 'lucide-vue-next'
 import { api, type AccountConnection, type ProxyTestResult } from '../../api/client'
+import { useEscapeKey } from '../../composables/useEscapeKey'
 import { toast } from '../../stores/app'
 import { renderQrSvg } from '../../utils/qrSvg'
 import AppSelect from '../AppSelect.vue'
@@ -157,6 +158,7 @@ async function switchMode(nextMode: 'phone' | 'qr') {
 
 /** 在发起登录前测试当前选择的网络通道是否可连通 Telegram DC2。 */
 async function testProxy() {
+  if (testing.value) return
   testing.value = true
   testResult.value = null
   try {
@@ -309,15 +311,14 @@ async function submitSecret() {
   }
 }
 
-function onKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && props.open && !busy.value) {
+useEscapeKey(
+  () => props.open && !busy.value,
+  () => {
     void closeModal()
-  }
-}
+  },
+)
 
-onMounted(() => window.addEventListener('keydown', onKeydown))
 onBeforeUnmount(() => {
-  window.removeEventListener('keydown', onKeydown)
   stopQrTimers()
   if (loginId.value) {
     const id = loginId.value

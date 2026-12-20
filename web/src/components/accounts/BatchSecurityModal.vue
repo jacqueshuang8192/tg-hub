@@ -4,9 +4,10 @@
  *
  * 2FA 密码仅提交至后端短期进程内存令牌，绝不写入数据库、任务配置或操作日志。
  */
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { ref, watch } from 'vue'
 import { KeyRound, Laptop, ShieldCheck, ShieldOff } from 'lucide-vue-next'
 import { api } from '../../api/client'
+import { useEscapeKey } from '../../composables/useEscapeKey'
 import { askConfirm, store, toast } from '../../stores/app'
 import AppSelect from '../AppSelect.vue'
 
@@ -43,6 +44,7 @@ watch(
 )
 
 async function submitHarden() {
+  if (submitting.value) return
   if (props.accountIds.length === 0) {
     return toast('请先勾选至少一个账号', 'error')
   }
@@ -104,11 +106,10 @@ async function submitHarden() {
   }
 }
 
-function onKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && props.open) emit('close')
-}
-onMounted(() => window.addEventListener('keydown', onKeydown))
-onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
+useEscapeKey(
+  () => props.open && !submitting.value,
+  () => emit('close'),
+)
 </script>
 
 <template>

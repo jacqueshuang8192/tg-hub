@@ -15766,6 +15766,15 @@ fn test_round86_storage_crash_recovery_batch_dedup_backup_sanitization_and_strea
             follow_up_at: String::new(),
             updated_at: now.clone(),
         },
+        DialogNoteRecord {
+            account_id: "acc_ok".into(),
+            dialog_id: 3,
+            assignee: "u1".into(),
+            note: "following note".into(),
+            status: "following".into(),
+            follow_up_at: String::new(),
+            updated_at: now.clone(),
+        },
     ];
 
     let mut cur = Cursor::new(Vec::new());
@@ -15790,7 +15799,7 @@ fn test_round86_storage_crash_recovery_batch_dedup_backup_sanitization_and_strea
         .restore_from_backup_zip_safe(&cur.into_inner(), Some(&tmp), "admin")
         .unwrap();
     assert_eq!(rep.lead_pool, 1);
-    assert_eq!(rep.dialog_notes, 1);
+    assert_eq!(rep.dialog_notes, 2);
 
     let restored_s = st.get_settings().unwrap();
     assert_eq!(restored_s.proxy_mode, "direct");
@@ -15812,6 +15821,8 @@ fn test_round86_storage_crash_recovery_batch_dedup_backup_sanitization_and_strea
     assert_eq!(restored_lead.status, "new");
     let restored_dn = st.get_dialog_note("acc_ok", 2).unwrap().unwrap();
     assert_eq!(restored_dn.status, "open");
+    let restored_following = st.get_dialog_note("acc_ok", 3).unwrap().unwrap();
+    assert_eq!(restored_following.status, "following");
 
     // 7. 兼容缺少 allowed_tags_json 列的旧版 SQLite api_keys 表平滑恢复
     let legacy_db = tmp.join("legacy.sqlite3");

@@ -4,7 +4,7 @@
  */
 import { computed, ref, watch } from 'vue'
 import { ImagePlus, Search, Shuffle, Sparkles, Upload, X } from 'lucide-vue-next'
-import { accountLabel, api, statusBadgeClass } from '../api/client'
+import { accountLabel, api, isAccountUnavailable, statusBadgeClass } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
 import { askConfirm, store, toast } from '../stores/app'
@@ -93,6 +93,12 @@ watch(checkResults, (res) => {
     if (info?.username) candidates.value[aid] = info.username
   }
 })
+
+function selectAllFilteredHealthy() {
+  const healthy = filteredAccounts.value.filter((a) => !isAccountUnavailable(a.status))
+  const list = healthy.length > 0 ? healthy : filteredAccounts.value
+  selectedIds.value = new Set(list.map((a) => a.id))
+}
 
 function toggle(id: string) {
   const next = new Set(selectedIds.value)
@@ -224,6 +230,20 @@ async function startApply() {
     randomize_order: randomizeOrder.value,
     usernames: {},
   }
+  if (!enableName.value && !enableAbout.value && !enableAvatar.value && !enableUsername.value) {
+    return toast('请至少勾选一项要修改的资料（姓名 / 简介 / 头像 / 用户名）', 'error')
+  }
+  if (enableName.value) {
+    if (namePoolMode.value && nameLines.length === 0) {
+      return toast('已开启多行姓名库，请至少录入一条姓名素材', 'error')
+    }
+    if (!namePoolMode.value && !firstName.value.trim()) {
+      return toast('已勾选修改姓名，请填写名字（Telegram 不允许空名字）', 'error')
+    }
+  }
+  if (enableAbout.value && aboutPoolMode.value && aboutLines.length === 0) {
+    return toast('已开启多行简介库，请至少录入一条简介素材', 'error')
+  }
   if (enableAvatar.value && uploadedAvatars.value.length === 0 && !clearOldAvatars.value) {
     return toast('已勾选头像模块，请上传新头像或勾选「清理历史旧头像」', 'error')
   }
@@ -272,7 +292,7 @@ const profileTasks = computed(() =>
           选择账号 <span class="tabular-nums text-xs font-normal text-[var(--muted)]">（已选 {{ selectedIds.size }}）</span>
         </h3>
         <div class="flex gap-1.5">
-          <button class="btn btn-xs" @click="selectedIds = new Set(filteredAccounts.map((a) => a.id))">全选</button>
+          <button class="btn btn-xs" title="优先全选当前列表中的健康可用账号" @click="selectAllFilteredHealthy">全选可用</button>
           <button class="btn btn-ghost btn-xs" @click="selectedIds = new Set()">清空</button>
         </div>
       </div>

@@ -5,6 +5,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { AlertTriangle, Check, ClipboardCopy, Copy, FileSpreadsheet, Pencil, Play, RefreshCw, RotateCcw, Search, Square, X } from 'lucide-vue-next'
 import { api, statusBadgeClass, taskKindName, type TaskItemRecord } from '../api/client'
+import { useEscapeKey } from '../composables/useEscapeKey'
 import { onTaskItemEvent, store, toast } from '../stores/app'
 import AppSelect from './AppSelect.vue'
 
@@ -21,6 +22,17 @@ const nameDraft = ref('')
 const savingName = ref(false)
 
 const task = computed(() => store.tasks.find((t) => t.id === store.detailTaskId) || null)
+
+useEscapeKey(
+  () => Boolean(store.detailTaskId),
+  () => {
+    if (editingName.value) {
+      editingName.value = false
+    } else {
+      store.detailTaskId = null
+    }
+  },
+)
 /** 资源级 RBAC：仅客服（support）角色只允许启停/重命名「私聊自动回复」任务，其他任务仅只读查看明细。 */
 const canMutateTask = computed(
   () => Boolean(task.value) && (store.role !== 'support' || task.value?.kind === 'auto_reply'),

@@ -5,7 +5,7 @@
  * 监听源频道/源群新帖（高水位持久化不重复搬运历史旧帖），支持关键词白名单、广告屏蔽词、
  * 顺序文本替换（如替换 @handle）、自动剥离外链水印、无痕复制转发、追加自有尾部文案以及 AI 自动洗稿。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { Bookmark, FlaskConical, FolderOpen, Pencil, Play, Repeat, Save, Sparkles, Square, Trash2 } from 'lucide-vue-next'
 import {
   api,
@@ -48,6 +48,23 @@ const aiRewrite = ref(false)
 const aiPrompt = ref('')
 const standbyTag = ref('')
 const launching = ref(false)
+const deletingPreset = ref(false)
+
+/** 若某账号被删除，自动从监听源与目标发布列表中清理对应条目，避免提交失效账号。 */
+watch(
+  () => store.accounts,
+  (accs) => {
+    const valid = new Set(accs.map((a) => a.id))
+    if (sources.value.length > 0) {
+      const nextSrc = sources.value.filter((s) => valid.has(s.account_id))
+      if (nextSrc.length !== sources.value.length) sources.value = nextSrc
+    }
+    if (targets.value.length > 0) {
+      const nextTgt = targets.value.filter((t) => valid.has(t.account_id))
+      if (nextTgt.length !== targets.value.length) targets.value = nextTgt
+    }
+  },
+)
 
 const standbyTagOptions = computed(() =>
   buildStandbyTagOptions(store.accounts, store.role, store.allowedTags, '不启用热备接管'),
@@ -119,9 +136,28 @@ function loadFromRelayTask(t: TaskRecord) {
   window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
+function validateRelayTiming(): string | null {
+  const aStart = activeStart.value.trim()
+  const aEnd = activeEnd.value.trim()
+  if ((aStart && !aEnd) || (!aStart && aEnd)) {
+    return '活跃搬运时段需同时填写开始与结束时间（或同时留空表示全天 7×24）'
+  }
+  const iv = Math.max(0, Number(sendInterval.value) || 0)
+  if (sendIntervalMax.value !== '' && sendIntervalMax.value !== null) {
+    const mx = Number(sendIntervalMax.value)
+    if (!Number.isNaN(mx) && mx > 0 && mx < iv) {
+      return `多目标随机间隔上限 (${mx}s) 不能小于最小间隔 (${iv}s)`
+    }
+  }
+  return null
+}
+
 async function saveCurrentAsPreset() {
+  if (savingPreset.value) return
   const name = presetNameDraft.value.trim() || taskName.value.trim()
   if (!name) return toast('请先填写预设名称（或任务名称）', 'error')
+  const timingErr = validateRelayTiming()
+  if (timingErr) return toast(timingErr, 'error')
   savingPreset.value = true
   try {
     const saved = await api.saveRelayPreset({
@@ -170,6 +206,7 @@ async function saveCurrentAsPreset() {
 }
 
 async function removeSelectedPreset() {
+  if (deletingPreset.value) return
   const found = presets.value.find((p) => p.id === selectedPresetId.value)
   if (!found) return
   const ok = await askConfirm({
@@ -179,6 +216,7 @@ async function removeSelectedPreset() {
     danger: true,
   })
   if (!ok) return
+  deletingPreset.value = true
   try {
     await api.deleteRelayPreset(found.id)
     selectedPresetId.value = ''
@@ -187,6 +225,8 @@ async function removeSelectedPreset() {
     toast(`已删除搬运预设「${found.name}」`, 'info')
   } catch (e: any) {
     toast(e.message || '删除搬运预设失败', 'error')
+  } finally {
+    deletingPreset.value = false
   }
 }
 
@@ -283,6 +323,8 @@ async function startRelay() {
   if (launching.value) return
   if (sources.value.length === 0) return toast('请先选择至少一个监听源频道或群组', 'error')
   if (targets.value.length === 0) return toast('请先选择至少一个搬运目标频道或群组', 'error')
+  const timingErr = validateRelayTiming()
+  if (timingErr) return toast(timingErr, 'error')
   launching.value = true
   try {
     const task = await api.createRelayTask({
@@ -400,6 +442,7 @@ async function del(id: string) {
             v-if="selectedPresetId"
             type="button"
             class="btn btn-ghost btn-xs text-rose-600 dark:text-rose-400"
+            :disabled="deletingPreset"
             title="删除当前选中的搬运预设"
             @click="removeSelectedPreset"
           >
@@ -592,7 +635,7 @@ async function del(id: string) {
 
         <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)]/70 pt-2.5">
           <span class="text-[11.5px] text-[var(--muted)]">
-            发布号掉线热备标签池（跨号发布账号失效时自动从热备池拉起健康号接管目标发布）
+            7×24 热备替补标签池（读取号或跨号发布号失效时自动拉起健康号无缝接管）
           </span>
           <AppSelect
             v-model="standbyTag"

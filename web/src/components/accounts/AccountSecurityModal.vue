@@ -2,7 +2,7 @@
 /**
  * 账号安全管理弹窗组件（活跃登录设备查看/踢出 + 两步验证 2FA 云密码管理）。
  */
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { ref, watch } from 'vue'
 import { KeyRound, Laptop } from 'lucide-vue-next'
 import {
   accountLabel,
@@ -12,6 +12,7 @@ import {
   type TwoFaStatus,
 } from '../../api/client'
 import { askConfirm, toast } from '../../stores/app'
+import { useEscapeKey } from '../../composables/useEscapeKey'
 
 const props = defineProps<{
   account: AccountRecord | null
@@ -148,15 +149,11 @@ async function submitTwoFaUpdate(disable = false) {
   }
 }
 
-/** 支持按 Escape 快捷键关闭账号安全弹窗。 */
-function onKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && props.account) {
-    emit('close')
-  }
-}
-
-onMounted(() => window.addEventListener('keydown', onKeydown))
-onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
+/** 支持按 Escape 快捷键关闭账号安全弹窗（当上层确认框打开时由确认框优先消费 Escape）。 */
+useEscapeKey(
+  () => Boolean(props.account),
+  () => emit('close'),
+)
 </script>
 
 <template>

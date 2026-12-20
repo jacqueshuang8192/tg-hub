@@ -399,8 +399,15 @@ export interface SqliteMigrationReport {
   task_items: number
   dedup_entries: number
   logs: number
+  lead_pool?: number
+  dialog_notes?: number
+  proxy_pool?: number
+  knowledge_base?: number
+  api_keys?: number
   relay_presets?: number
   group_annotations?: number
+  daily_quotas?: number
+  auto_reply_cooldowns?: number
 }
 
 export interface BackupRestoreReport {
@@ -414,6 +421,10 @@ export interface BackupRestoreReport {
   dedup_entries: number
   daily_quotas?: number
   lead_pool?: number
+  dialog_notes?: number
+  proxy_pool?: number
+  knowledge_base?: number
+  api_keys?: number
   relay_presets?: number
   group_annotations?: number
 }

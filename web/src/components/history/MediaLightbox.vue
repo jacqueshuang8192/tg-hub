@@ -2,8 +2,8 @@
 /**
  * 聊天图片全屏灯箱预览组件（支持查看原图、展示配文与一键下载）。
  */
-import { onBeforeUnmount, onMounted } from 'vue'
 import { Download, X } from 'lucide-vue-next'
+import { useEscapeKey } from '../../composables/useEscapeKey'
 
 export interface LightboxPayload {
   url: string
@@ -21,14 +21,10 @@ const emit = defineEmits<{
   (e: 'close'): void
 }>()
 
-function onKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && props.item) {
-    emit('close')
-  }
-}
-
-onMounted(() => window.addEventListener('keydown', onKeydown))
-onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
+useEscapeKey(
+  () => Boolean(props.item),
+  () => emit('close'),
+)
 </script>
 
 <template>

@@ -51,6 +51,8 @@ const crmNoteDraft = ref('')
 const crmQuickTagDraft = ref('')
 const crmFollowUpDraft = ref('')
 const crmSaving = ref(false)
+const quickSavingLead = ref(false)
+const blacklisting = ref(false)
 const savingSummaryToCrm = ref(false)
 
 function toLocalDatetimeInputValue(raw?: string): string {
@@ -75,20 +77,25 @@ watch(
 
 async function saveDialogFollowUp(value: string) {
   if (!props.accountId || crmSaving.value) return
+  const reqAccountId = props.accountId
+  const reqDialogId = props.dialog.dialog_id
+  const reqKey = `${reqAccountId}:${reqDialogId}`
   crmSaving.value = true
   try {
     const cur = props.dialogNote
     const cleaned = value.trim().replace('T', ' ').slice(0, 16)
     const saved = await api.saveInboxNote({
-      account_id: props.accountId,
-      dialog_id: props.dialog.dialog_id,
+      account_id: reqAccountId,
+      dialog_id: reqDialogId,
       assignee: cur?.assignee || '__self__',
       note: crmNoteDraft.value.trim() || cur?.note || '',
       status: cur?.status || 'following',
       follow_up_at: cleaned,
     })
     emit('note-saved', saved)
-    crmFollowUpDraft.value = toLocalDatetimeInputValue(saved.follow_up_at)
+    if (`${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
+      crmFollowUpDraft.value = toLocalDatetimeInputValue(saved.follow_up_at)
+    }
     toast(cleaned ? `已设定回访提醒：${cleaned}` : '已清除该对话回访提醒', 'success')
   } catch (e: any) {
     toast(e.message || '保存回访提醒失败', 'error')
@@ -138,12 +145,17 @@ async function saveDialogCrmNote() {
 
 async function clearDialogCrmNote() {
   if (!props.accountId || crmSaving.value) return
+  const reqAccountId = props.accountId
+  const reqDialogId = props.dialog.dialog_id
+  const reqKey = `${reqAccountId}:${reqDialogId}`
   crmSaving.value = true
   try {
-    await api.deleteInboxNote(props.accountId, props.dialog.dialog_id)
-    emit('note-cleared', { accountId: props.accountId, dialogId: props.dialog.dialog_id })
-    crmNoteDraft.value = ''
-    crmFollowUpDraft.value = ''
+    await api.deleteInboxNote(reqAccountId, reqDialogId)
+    emit('note-cleared', { accountId: reqAccountId, dialogId: reqDialogId })
+    if (`${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
+      crmNoteDraft.value = ''
+      crmFollowUpDraft.value = ''
+    }
     toast('已清空该会话的协同备注与认领记录', 'info')
   } catch (e: any) {
     toast(e.message || '清空备注失败', 'error')
@@ -152,23 +164,28 @@ async function clearDialogCrmNote() {
   }
 }
 
-async function quickSaveCustomerToPool(status: LeadCrmStatus) {
-  if (!props.isPrivateCustomer) return
+async function quickSaveCustomerToPool(status: LeadCrmStatus, preserveExistingNote = false) {
+  if (!props.isPrivateCustomer || quickSavingLead.value) return
+  const reqDialogId = props.dialog.dialog_id
+  const reqKey = `${props.accountId}:${reqDialogId}`
+  quickSavingLead.value = true
   try {
     const res = await api.quickSaveInboxLead({
-      user_id: props.dialog.dialog_id,
+      user_id: reqDialogId,
       username: props.dialog.username || '',
       name: props.dialog.title || '',
       phone: props.dialog.phone || '',
       status,
       tag: crmQuickTagDraft.value.trim() || undefined,
-      note: crmNoteDraft.value.trim(),
+      note: preserveExistingNote ? '' : crmNoteDraft.value.trim(),
     })
-    crmQuickTagDraft.value = ''
-    if (res.lead) {
-      emit('lead-updated', res.lead)
-    } else {
-      emit('reload-lead', props.dialog.dialog_id)
+    if (`${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
+      crmQuickTagDraft.value = ''
+      if (res.lead) {
+        emit('lead-updated', res.lead)
+      } else {
+        emit('reload-lead', reqDialogId)
+      }
     }
     const labelMap: Record<LeadCrmStatus, string> = {
       new: '未触达',
@@ -180,35 +197,44 @@ async function quickSaveCustomerToPool(status: LeadCrmStatus) {
     toast(`已更新客户 CRM 状态为「${labelMap[status]}」`, 'success')
   } catch (e: any) {
     toast(e.message || '线索建档失败', 'error')
+  } finally {
+    quickSavingLead.value = false
   }
 }
 
 async function quickBlacklistCustomer() {
-  if (!props.isPrivateCustomer) return
+  if (!props.isPrivateCustomer || blacklisting.value) return
+  const reqDialogId = props.dialog.dialog_id
+  const reqTitle = props.dialog.title
   const ok = await askConfirm({
     title: '一键拉黑该客户（加入私信防重黑名单）',
-    message: `确定将「${props.dialog.title}」(${props.dialog.dialog_id}) 加入全局私信黑名单？后续监控与私信任务将永久跳过该用户。`,
+    message: `确定将「${reqTitle}」(${reqDialogId}) 加入全局私信黑名单？后续监控与私信任务将永久跳过该用户。`,
     confirmText: '确认拉黑',
     danger: true,
   })
   if (!ok) return
+  blacklisting.value = true
   try {
-    await api.quickBlacklistInboxUser(props.dialog.dialog_id, props.dialog.title)
+    await api.quickBlacklistInboxUser(reqDialogId, reqTitle)
     toast('已加入全局私信黑名单', 'success')
   } catch (e: any) {
     toast(e.message || '拉黑失败', 'error')
+  } finally {
+    blacklisting.value = false
   }
 }
 
 async function applyAiSummaryToCrm() {
   if (!props.aiSummary || savingSummaryToCrm.value) return
+  const reqDialogId = props.dialog.dialog_id
+  const reqKey = `${props.accountId}:${reqDialogId}`
   savingSummaryToCrm.value = true
   try {
     const s = props.aiSummary
     const noteText = s.next_action ? `${s.summary}｜下一步：${s.next_action}` : s.summary
     const primaryTag = s.suggested_tags[0] || ''
     const res = await api.quickSaveInboxLead({
-      user_id: props.dialog.dialog_id,
+      user_id: reqDialogId,
       username: props.dialog.username || undefined,
       name: props.dialog.title,
       phone: props.dialog.phone || undefined,
@@ -216,7 +242,9 @@ async function applyAiSummaryToCrm() {
       tag: primaryTag || undefined,
       note: noteText,
     })
-    if (res.lead) emit('lead-updated', res.lead)
+    if (res.lead && `${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
+      emit('lead-updated', res.lead)
+    }
     toast('已将 AI 对话摘要、意向标签与建议阶段写入 CRM 档案', 'success')
   } catch (e: any) {
     toast(e.message || '写入 CRM 失败', 'error')
@@ -280,7 +308,8 @@ function intentLabel(level: string): string {
         fit
         align="right"
         :menu-min-width="118"
-        @update:model-value="quickSaveCustomerToPool"
+        :disabled="quickSavingLead"
+        @update:model-value="(val) => quickSaveCustomerToPool(val as LeadCrmStatus, true)"
       />
     </div>
     <div v-else-if="!loadingActiveLead" class="flex shrink-0 flex-wrap items-center gap-1.5">
@@ -293,6 +322,7 @@ function intentLabel(level: string): string {
       <button
         type="button"
         class="btn btn-xs !bg-[var(--surface)]"
+        :disabled="quickSavingLead"
         @click="quickSaveCustomerToPool('replied')"
       >
         一键入 CRM
@@ -300,6 +330,7 @@ function intentLabel(level: string): string {
       <button
         type="button"
         class="btn btn-primary btn-xs"
+        :disabled="quickSavingLead"
         @click="quickSaveCustomerToPool('converted')"
       >
         直接标已转化
@@ -381,20 +412,21 @@ function intentLabel(level: string): string {
         </button>
       </div>
       <div v-if="isPrivateCustomer" class="flex flex-wrap items-center gap-1.5">
-        <button class="btn btn-xs" @click="quickSaveCustomerToPool('replied')">
+        <button class="btn btn-xs" :disabled="quickSavingLead" @click="quickSaveCustomerToPool('replied')">
           <Database class="h-3 w-3" />
           入线索池
         </button>
         <button
           class="btn btn-xs !bg-[#dcf2e7] !text-[#0a6b48] dark:!bg-emerald-500/20 dark:!text-emerald-200"
+          :disabled="quickSavingLead"
           @click="quickSaveCustomerToPool('converted')"
         >
           <CheckCircle2 class="h-3 w-3" />
           标已转化
         </button>
-        <button class="btn btn-danger btn-xs" @click="quickBlacklistCustomer">
+        <button class="btn btn-danger btn-xs" :disabled="blacklisting" @click="quickBlacklistCustomer">
           <Ban class="h-3 w-3" />
-          拉黑防重
+          {{ blacklisting ? '拉黑中…' : '拉黑防重' }}
         </button>
       </div>
     </div>

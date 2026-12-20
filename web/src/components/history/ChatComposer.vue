@@ -111,6 +111,9 @@ const aiPromptRules = computed(() =>
 
 async function generateAiDraft() {
   if (aiDrafting.value || !props.accountId) return
+  const reqAccountId = props.accountId
+  const reqDialogId = props.dialog.dialog_id
+  const reqKey = `${reqAccountId}:${reqDialogId}`
   aiDrafting.value = true
   try {
     const recent = (props.recentMessages || [])
@@ -118,13 +121,18 @@ async function generateAiDraft() {
       .slice(-8)
       .map((m) => ({ outgoing: m.outgoing, text: m.text }))
     const res = await api.aiDraftInboxReply({
-      account_id: props.accountId,
-      dialog_id: props.dialog.dialog_id,
+      account_id: reqAccountId,
+      dialog_id: reqDialogId,
       access_hash: props.dialog.access_hash,
       sender_name: props.dialog.title,
       rule_id: selectedAiRuleId.value || null,
       recent_messages: recent,
     })
+    // 防快速切换对话时旧请求的 AI 拟稿覆盖新对话输入框（仅落盘至原对话草稿，不污染当前输入框）
+    if (`${props.accountId}:${props.dialog.dialog_id}` !== reqKey) {
+      setChatDraft(reqAccountId, reqDialogId, res.draft)
+      return
+    }
     replyText.value = res.draft
     const kbNote =
       res.matched_kb_titles && res.matched_kb_titles.length > 0
@@ -132,7 +140,9 @@ async function generateAiDraft() {
         : ''
     toast(`AI 已根据最近对话起草回复${kbNote}，请审阅微调后按 Enter 发送`, 'success')
   } catch (e: any) {
-    toast(e.message || 'AI 拟稿失败', 'error')
+    if (`${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
+      toast(e.message || 'AI 拟稿失败', 'error')
+    }
   } finally {
     aiDrafting.value = false
   }
@@ -141,13 +151,18 @@ async function generateAiDraft() {
 async function translateDraftText() {
   const raw = replyText.value.trim()
   if (!raw || translatingDraft.value) return
+  const reqKey = `${props.accountId}:${props.dialog.dialog_id}`
+  const targetLang = translateTargetLang.value
   translatingDraft.value = true
   try {
-    const res = await api.translateInboxText(raw, translateTargetLang.value)
+    const res = await api.translateInboxText(raw, targetLang)
+    if (`${props.accountId}:${props.dialog.dialog_id}` !== reqKey) return
     replyText.value = res.translated
-    toast(`已译为 ${translateTargetLang.value}，确认无误后按 Enter 发送`, 'success')
+    toast(`已译为 ${targetLang}，确认无误后按 Enter 发送`, 'success')
   } catch (e: any) {
-    toast(e.message || '翻译失败', 'error')
+    if (`${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
+      toast(e.message || '翻译失败', 'error')
+    }
   } finally {
     translatingDraft.value = false
   }
@@ -252,6 +267,9 @@ async function sendReply() {
   const body = replyText.value.trim()
   if (!body && !pendingImage.value) return
 
+  const reqAccountId = props.accountId
+  const reqDialogId = props.dialog.dialog_id
+  const reqKey = `${reqAccountId}:${reqDialogId}`
   sending.value = true
   try {
     let sentMsg: ChatMessageItem
@@ -260,7 +278,7 @@ async function sendReply() {
     const wasAsFile = pendingAsFile.value
     if (pendingImage.value) {
       const fd = new FormData()
-      fd.append('dialog_id', String(props.dialog.dialog_id))
+      fd.append('dialog_id', String(reqDialogId))
       if (props.dialog.access_hash !== null && props.dialog.access_hash !== undefined) {
         fd.append('access_hash', String(props.dialog.access_hash))
       }
@@ -273,13 +291,13 @@ async function sendReply() {
       fd.append('text', body)
       fd.append('dialog_title', props.dialog.title)
       fd.append('file', pendingImage.value, pendingImage.value.name || 'attachment.bin')
-      const res = await api.sendAccountMedia(props.accountId, fd)
+      const res = await api.sendAccountMedia(reqAccountId, fd)
       sentMsg = res.message
       autoClaimed = res.auto_claimed ?? null
       crmAdvanced = Boolean(res.crm_advanced)
     } else {
-      const res = await api.sendAccountReply(props.accountId, {
-        dialog_id: props.dialog.dialog_id,
+      const res = await api.sendAccountReply(reqAccountId, {
+        dialog_id: reqDialogId,
         access_hash: props.dialog.access_hash,
         text: body,
         reply_to_id: props.replyTarget?.id ?? null,
@@ -291,11 +309,13 @@ async function sendReply() {
     }
 
     const previewText = body ? body.slice(0, 120) : wasAsFile ? '[文件]' : '[图片]'
-    replyText.value = ''
-    clearChatDraft(props.accountId, props.dialog.dialog_id)
-    clearPendingAttachment()
-    emit('clear-reply')
-    emit('sent', { message: sentMsg, previewText, autoClaimed, crmAdvanced })
+    clearChatDraft(reqAccountId, reqDialogId)
+    if (`${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
+      replyText.value = ''
+      clearPendingAttachment()
+      emit('clear-reply')
+      emit('sent', { message: sentMsg, previewText, autoClaimed, crmAdvanced })
+    }
   } catch (e: any) {
     toast(e.message || '发送失败', 'error')
   } finally {

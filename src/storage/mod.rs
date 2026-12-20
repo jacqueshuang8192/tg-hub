@@ -1250,12 +1250,12 @@ impl Storage {
             .collect()
     }
 
-    /// 规范化待恢复的客服会话备注（要求 `account_id` 非空，约束状态枚举）。
+    /// 规范化待恢复的客服会话备注（要求 `account_id` 非空，约束状态枚举与 `history.rs` 一致：`open` / `following` / `resolved`）。
     fn sanitize_restored_dialog_note(mut dn: DialogNoteRecord) -> Option<DialogNoteRecord> {
         if dn.account_id.trim().is_empty() {
             return None;
         }
-        if !matches!(dn.status.as_str(), "open" | "pending" | "resolved") {
+        if !matches!(dn.status.as_str(), "open" | "following" | "resolved") {
             dn.status = "open".to_string();
         }
         Some(dn)
