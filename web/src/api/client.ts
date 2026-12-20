@@ -1354,6 +1354,8 @@ export const api = {
     exclude_dedup?: boolean
     silent_hours?: number
     max_followups?: number
+    premium_only?: boolean
+    require_username?: boolean
   }) => {
     const qs = new URLSearchParams()
     if (params?.tag?.trim()) qs.set('tag', params.tag.trim())
@@ -1367,6 +1369,8 @@ export const api = {
     if (params?.max_followups !== undefined && params.max_followups >= 0) {
       qs.set('max_followups', String(params.max_followups))
     }
+    if (params?.premium_only) qs.set('premium_only', 'true')
+    if (params?.require_username) qs.set('require_username', 'true')
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
     return request<{ entries: LeadPoolEntry[]; total: number; funnel: LeadFunnelStats }>(
       `/api/direct/leads${suffix}`,
@@ -1425,6 +1429,8 @@ export const api = {
     exclude_dedup?: boolean
     silent_hours?: number
     max_followups?: number
+    premium_only?: boolean
+    require_username?: boolean
   }) => {
     const qs = new URLSearchParams()
     if (params?.tag?.trim()) qs.set('tag', params.tag.trim())
@@ -1432,9 +1438,11 @@ export const api = {
     if (params?.q?.trim()) qs.set('q', params.q.trim())
     if (params?.exclude_dedup) qs.set('exclude_dedup', 'true')
     if (params?.silent_hours && params.silent_hours > 0) qs.set('silent_hours', String(params.silent_hours))
-    if (params?.max_followups !== undefined && params.max_followups >= 0 && params.silent_hours && params.silent_hours > 0) {
+    if (params?.max_followups !== undefined && params.max_followups >= 0) {
       qs.set('max_followups', String(params.max_followups))
     }
+    if (params?.premium_only) qs.set('premium_only', 'true')
+    if (params?.require_username) qs.set('require_username', 'true')
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
     return `/api/direct/leads/export${suffix}`
   },

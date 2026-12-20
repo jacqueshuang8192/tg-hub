@@ -723,9 +723,15 @@ pub struct LeadPoolQuery {
     pub silent_hours: Option<u64>,
     /// 可选追单次数上限过滤（与 `silent_hours` 配合防反复骚扰，例如 `max_followups=2`）
     pub max_followups: Option<u32>,
+    /// 仅筛选 Telegram Premium 大会员高净值线索
+    #[serde(default)]
+    pub premium_only: bool,
+    /// 仅筛选带有公开 `@username`（可直接名单私发/拉人进群）的线索
+    #[serde(default)]
+    pub require_username: bool,
 }
 
-/// 统一 CRM 线索池筛选器（供列表接口与 CSV 导出接口共享，保证 `silent_hours` / `max_followups` / `exclude_dedup` 100% 口径一致）。
+/// 统一 CRM 线索池筛选器（供列表接口与 CSV 导出接口共享，保证 `silent_hours` / `max_followups` / `exclude_dedup` / `premium_only` / `require_username` 100% 口径一致）。
 pub(crate) fn filter_lead_pool_entries(
     storage: &crate::storage::Storage,
     q: &LeadPoolQuery,
@@ -736,11 +742,12 @@ pub(crate) fn filter_lead_pool_entries(
     } else {
         q.status.as_deref()
     };
+    let effective_limit = q.limit.unwrap_or(default_limit).clamp(1, 50_000);
     let mut entries = storage.list_leads(
         q.tag.as_deref(),
         effective_status,
         q.q.as_deref(),
-        q.limit.unwrap_or(default_limit),
+        effective_limit,
     )?;
     let need_dedup_lookup = q.silent_hours.unwrap_or(0) > 0 || q.exclude_dedup;
     let dedup_map = if need_dedup_lookup && !entries.is_empty() {
@@ -771,6 +778,12 @@ pub(crate) fn filter_lead_pool_entries(
     if let Some(max_fu) = q.max_followups {
         entries.retain(|e| e.follow_up_count <= max_fu);
     }
+    if q.premium_only {
+        entries.retain(|e| e.is_premium);
+    }
+    if q.require_username {
+        entries.retain(|e| !e.username.trim().is_empty());
+    }
     if q.exclude_dedup {
         entries.retain(|e| !dedup_map.contains_key(&e.user_id));
     }
@@ -781,8 +794,14 @@ pub async fn list_lead_pool(
     State(state): State<AppState>,
     Query(q): Query<LeadPoolQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let entries = filter_lead_pool_entries(&state.storage, &q, 500)?;
-    let funnel = state.storage.lead_funnel_stats()?;
+    let storage = state.storage.clone();
+    let (entries, funnel) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+        let entries = filter_lead_pool_entries(&storage, &q, 500)?;
+        let funnel = storage.lead_funnel_stats()?;
+        Ok((entries, funnel))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("查询线索池线程异常: {e}")))??;
     Ok(Json(json!({
         "entries": entries,
         "total": funnel.total,
@@ -1342,10 +1361,20 @@ pub async fn batch_update_lead_pool(
     if status.is_none() && tag.is_none() {
         return Err(AppError::bad_request("请至少指定新的跟进状态或分组标签"));
     }
-    let updated = state
-        .storage
-        .batch_update_leads_crm(&req.user_ids, status, tag.as_deref())?;
-    let funnel = state.storage.lead_funnel_stats()?;
+    let storage = state.storage.clone();
+    let user_ids_for_db = req.user_ids.clone();
+    let tag_for_db = tag.clone();
+    let (updated, funnel) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+        let updated = storage.batch_update_leads_crm(
+            &user_ids_for_db,
+            status,
+            tag_for_db.as_deref(),
+        )?;
+        let funnel = storage.lead_funnel_stats()?;
+        Ok((updated, funnel))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("批量更新线索池线程异常: {e}")))??;
     if updated > 0 {
         state.tasks.append_audit_log(
             "-",
@@ -1387,8 +1416,15 @@ pub async fn delete_lead_pool(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<DeleteLeadPoolReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let removed = state.storage.delete_leads(&req.user_ids)?;
-    let total = state.storage.count_leads()?;
+    let storage = state.storage.clone();
+    let ids = req.user_ids;
+    let (removed, total) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+        let removed = storage.delete_leads(&ids)?;
+        let total = storage.count_leads()?;
+        Ok((removed, total))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("删除线索池记录线程异常: {e}")))??;
     if removed > 0 {
         state.tasks.append_audit_log(
             "-",

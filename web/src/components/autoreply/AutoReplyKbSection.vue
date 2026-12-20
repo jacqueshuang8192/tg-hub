@@ -8,7 +8,9 @@
 import { computed, onMounted, ref } from 'vue'
 import {
   BookOpen,
+  Copy,
   Download,
+  FileUp,
   Pencil,
   Plus,
   Power,
@@ -25,6 +27,7 @@ const emit = defineEmits<{ (e: 'update:enabled-count', count: number): void }>()
 
 const kbEntries = ref<KnowledgeBaseEntry[]>([])
 const kbLoading = ref(false)
+let kbLoadSeq = 0
 const kbEditingId = ref<string | null>(null)
 const kbTitle = ref('')
 const kbCategory = ref('产品与定价')
@@ -34,12 +37,17 @@ const kbContent = ref('')
 const kbAlwaysInclude = ref(false)
 const kbEnabled = ref(true)
 const kbSaving = ref(false)
+const kbBusyId = ref('')
+const kbSearch = ref('')
+const kbStatusFilter = ref<'all' | 'enabled' | 'always' | 'disabled'>('all')
+const kbCategoryFilter = ref('')
 
 // 知识库批量导入弹窗状态
 const showKbImportModal = ref(false)
 const kbImportText = ref('')
 const kbImportCategory = ref('产品与定价')
 const kbImporting = ref(false)
+const kbImportFileInput = ref<HTMLInputElement | null>(null)
 useEscapeKey(
   () => showKbImportModal.value,
   () => {
@@ -60,15 +68,46 @@ const kbTestResult = ref<{
 
 const enabledKbCount = computed(() => kbEntries.value.filter((k) => k.enabled).length)
 
+const kbCategoriesWithCounts = computed(() => {
+  const m = new Map<string, number>()
+  for (const k of kbEntries.value) {
+    const c = (k.category || '').trim()
+    if (c) m.set(c, (m.get(c) || 0) + 1)
+  }
+  return Array.from(m.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([category, count]) => ({ category, count }))
+})
+
+const filteredKbEntries = computed(() => {
+  const q = kbSearch.value.trim().toLowerCase()
+  return kbEntries.value.filter((k) => {
+    if (kbStatusFilter.value === 'enabled' && !k.enabled) return false
+    if (kbStatusFilter.value === 'disabled' && k.enabled) return false
+    if (kbStatusFilter.value === 'always' && !k.always_include) return false
+    if (kbCategoryFilter.value && (k.category || '').trim() !== kbCategoryFilter.value) return false
+    if (!q) return true
+    return (
+      k.title.toLowerCase().includes(q) ||
+      (k.category || '').toLowerCase().includes(q) ||
+      k.content.toLowerCase().includes(q) ||
+      (k.keywords || []).some((kw) => kw.toLowerCase().includes(q))
+    )
+  })
+})
+
 async function loadKbEntries(silent = false) {
+  const seq = ++kbLoadSeq
   kbLoading.value = true
   try {
-    kbEntries.value = await api.listKb()
+    const list = await api.listKb()
+    if (seq !== kbLoadSeq) return
+    kbEntries.value = list
     emit('update:enabled-count', enabledKbCount.value)
   } catch (e: any) {
-    if (!silent) toast(e.message || '加载知识库失败', 'error')
+    if (seq === kbLoadSeq && !silent) toast(e.message || '加载知识库失败', 'error')
   } finally {
-    kbLoading.value = false
+    if (seq === kbLoadSeq) kbLoading.value = false
   }
 }
 
@@ -98,7 +137,35 @@ function editKbEntry(entry: KnowledgeBaseEntry) {
   kbEnabled.value = entry.enabled
 }
 
+function cloneKbEntry(entry: KnowledgeBaseEntry) {
+  editKbEntry(entry)
+  kbEditingId.value = null
+  kbTitle.value = `${entry.title} (副本)`.slice(0, 120)
+  toast(`已载入知识条目「${entry.title}」的副本，微调后点击添加即可保存`, 'info')
+  window.scrollTo({ top: 0, behavior: 'smooth' })
+}
+
+async function onLoadKbImportFile(e: Event) {
+  const input = e.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  if (file.size > 2 * 1024 * 1024) {
+    toast('知识库导入文件请勿超过 2MB', 'error')
+    input.value = ''
+    return
+  }
+  try {
+    kbImportText.value = await file.text()
+    toast(`已载入文件「${file.name}」，核对后点击确认批量导入`, 'info')
+  } catch {
+    toast('读取导入文件失败', 'error')
+  } finally {
+    input.value = ''
+  }
+}
+
 async function submitKbEntry() {
+  if (kbSaving.value) return
   if (!kbTitle.value.trim()) return toast('请填写知识条目标题', 'error')
   if (!kbContent.value.trim()) return toast('请填写标准业务口径或 FAQ 答案内容', 'error')
   const keywords = kbKeywordsText.value
@@ -128,6 +195,8 @@ async function submitKbEntry() {
 }
 
 async function toggleKbEntry(entry: KnowledgeBaseEntry) {
+  if (kbBusyId.value) return
+  kbBusyId.value = entry.id
   try {
     await api.saveKb({
       id: entry.id,
@@ -143,10 +212,13 @@ async function toggleKbEntry(entry: KnowledgeBaseEntry) {
     toast(`知识条目「${entry.title}」已${!entry.enabled ? '启用' : '停用'}`, 'info')
   } catch (e: any) {
     toast(e.message || '切换失败', 'error')
+  } finally {
+    kbBusyId.value = ''
   }
 }
 
 async function removeKbEntry(entry: KnowledgeBaseEntry) {
+  if (kbBusyId.value) return
   const ok = await askConfirm({
     title: `删除知识条目「${entry.title}」`,
     message: '删除后 AI 自动回复与统一收件箱 AI 草稿将不再引用该条知识。确认删除？',
@@ -154,6 +226,7 @@ async function removeKbEntry(entry: KnowledgeBaseEntry) {
     danger: true,
   })
   if (!ok) return
+  kbBusyId.value = entry.id
   try {
     await api.deleteKb(entry.id)
     if (kbEditingId.value === entry.id) resetKbForm()
@@ -161,6 +234,8 @@ async function removeKbEntry(entry: KnowledgeBaseEntry) {
     toast('知识条目已删除', 'success')
   } catch (e: any) {
     toast(e.message || '删除失败', 'error')
+  } finally {
+    kbBusyId.value = ''
   }
 }
 
@@ -207,6 +282,7 @@ function exportKbJson() {
 }
 
 async function runKbTest() {
+  if (kbTesting.value) return
   if (!kbTestQuery.value.trim()) return toast('请输入模拟客户提问内容', 'error')
   kbTesting.value = true
   try {
@@ -327,6 +403,66 @@ async function runKbTest() {
               </button>
             </div>
           </div>
+          <!-- 知识库搜索、状态分段与分类筛选栏 -->
+          <div v-if="kbEntries.length > 0" class="space-y-2 text-xs">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="segmented">
+                <button
+                  v-for="tab in [
+                    { k: 'all', l: '全部' },
+                    { k: 'enabled', l: '已启用' },
+                    { k: 'always', l: '常驻必带' },
+                    { k: 'disabled', l: '已停用' },
+                  ]"
+                  :key="tab.k"
+                  type="button"
+                  class="segmented-btn !px-2.5 !py-0.5 !text-[11px]"
+                  :class="{ 'segmented-btn-active': kbStatusFilter === tab.k }"
+                  @click="kbStatusFilter = tab.k as any"
+                >
+                  {{ tab.l }}
+                </button>
+              </div>
+              <div class="relative w-56 max-w-full">
+                <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+                <input
+                  v-model="kbSearch"
+                  class="input !py-1 !pl-8 !text-xs"
+                  placeholder="搜标题 / 分类 / 关键词 / 正文…"
+                />
+              </div>
+            </div>
+            <div v-if="kbCategoriesWithCounts.length > 0" class="flex flex-wrap items-center gap-1.5">
+              <span class="text-[11px] font-medium text-[var(--muted)]">分类：</span>
+              <button
+                type="button"
+                class="cursor-pointer rounded-[4px] px-2 py-0.5 text-[11px] font-medium transition-colors"
+                :class="
+                  kbCategoryFilter === ''
+                    ? 'bg-[var(--ink-field)] text-[var(--ink-field-text)]'
+                    : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
+                "
+                @click="kbCategoryFilter = ''"
+              >
+                全部
+              </button>
+              <button
+                v-for="c in kbCategoriesWithCounts"
+                :key="c.category"
+                type="button"
+                class="cursor-pointer rounded-[4px] px-2 py-0.5 text-[11px] font-medium transition-colors"
+                :class="
+                  kbCategoryFilter === c.category
+                    ? 'bg-[var(--accent)] text-white'
+                    : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
+                "
+                @click="kbCategoryFilter = kbCategoryFilter === c.category ? '' : c.category"
+              >
+                {{ c.category }} <span class="tabular-nums opacity-75">({{ c.count }})</span>
+              </button>
+            </div>
+          </div>
+
           <div v-if="kbLoading" class="py-8 text-center text-xs text-[var(--muted)]">加载知识库中…</div>
           <div
             v-else-if="kbEntries.length === 0"
@@ -334,9 +470,15 @@ async function runKbTest() {
           >
             暂无企业知识库条目。建议添加产品报价、付款方式、售后政策与品牌人设，所有 AI 客服将共享准确口径。
           </div>
+          <div
+            v-else-if="filteredKbEntries.length === 0"
+            class="rounded-[6px] bg-[var(--surface-alt)] p-6 text-center text-xs text-[var(--muted)]"
+          >
+            当前筛选条件下没有匹配的知识库条目。
+          </div>
           <div v-else class="space-y-2">
             <div
-              v-for="k in kbEntries"
+              v-for="k in filteredKbEntries"
               :key="k.id"
               class="rounded-[6px] bg-[var(--surface-alt)] p-3.5 text-xs"
               :class="!k.enabled ? 'opacity-60' : ''"
@@ -352,16 +494,20 @@ async function runKbTest() {
                   <button
                     type="button"
                     class="btn btn-xs"
+                    :disabled="kbBusyId === k.id"
                     :class="k.enabled ? '!bg-[#dcf2e7] !text-[#0a6b48] dark:!bg-emerald-500/20 dark:!text-emerald-200' : ''"
                     @click="toggleKbEntry(k)"
                   >
                     <Power class="h-3 w-3" />
                     {{ k.enabled ? '已启用' : '已停用' }}
                   </button>
-                  <button type="button" class="btn btn-xs" @click="editKbEntry(k)">
+                  <button type="button" class="btn btn-xs" title="编辑条目" @click="editKbEntry(k)">
                     <Pencil class="h-3 w-3" />
                   </button>
-                  <button type="button" class="btn btn-danger btn-xs" @click="removeKbEntry(k)">
+                  <button type="button" class="btn btn-xs" title="复制为新条目副本" @click="cloneKbEntry(k)">
+                    <Copy class="h-3 w-3" />
+                  </button>
+                  <button type="button" class="btn btn-danger btn-xs" :disabled="kbBusyId === k.id" title="删除条目" @click="removeKbEntry(k)">
                     <Trash2 class="h-3 w-3" />
                   </button>
                 </div>
@@ -435,7 +581,7 @@ async function runKbTest() {
             <span class="font-semibold text-[var(--ink)]">
               命中知识条目（{{ kbTestResult.matched.length }} 条）
             </span>
-            <span class="badge badge-blue">最多召回 4 条</span>
+            <span class="badge badge-blue">最多召回 6 条</span>
           </div>
           <div v-if="kbTestResult.matched.length === 0" class="text-[var(--muted)]">
             未命中任何启用中的知识条目（请检查关键词覆盖或勾选「常驻核心背景」）。
@@ -482,7 +628,20 @@ async function runKbTest() {
           <input v-model="kbImportCategory" class="input text-xs" placeholder="如：产品与定价" />
         </div>
         <div>
-          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">知识库内容（JSON 或 Markdown）</label>
+          <div class="mb-1 flex items-center justify-between gap-2">
+            <label class="block text-xs font-medium text-[var(--ink-secondary)]">知识库内容（JSON 或 Markdown）</label>
+            <input
+              ref="kbImportFileInput"
+              type="file"
+              accept=".json,.md,.markdown,.txt,application/json,text/markdown,text/plain"
+              class="hidden"
+              @change="onLoadKbImportFile"
+            />
+            <button type="button" class="btn btn-xs" @click="kbImportFileInput?.click()">
+              <FileUp class="h-3 w-3" />
+              从本地文件载入
+            </button>
+          </div>
           <textarea
             v-model="kbImportText"
             rows="9"

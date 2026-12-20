@@ -8347,6 +8347,8 @@ async fn test_round39_crm_export_parity_batch_audit_and_archive_guard() {
         exclude_dedup: false,
         silent_hours: Some(48),
         max_followups: Some(1),
+        premium_only: false,
+        require_username: false,
     };
     let filtered = filter_lead_pool_entries(&st, &q_list, 100).unwrap();
     assert_eq!(filtered.len(), 1);
@@ -8370,6 +8372,8 @@ async fn test_round39_crm_export_parity_batch_audit_and_archive_guard() {
             exclude_dedup: false,
             silent_hours: Some(48),
             max_followups: Some(1),
+            premium_only: false,
+            require_username: false,
         }),
     )
     .await
@@ -9753,6 +9757,8 @@ fn test_round46_auto_delete_retry_backoff_and_flexible_silent_timestamps() {
             exclude_dedup: false,
             silent_hours: Some(48),
             max_followups: Some(1),
+            premium_only: false,
+            require_username: false,
         },
         100,
     )
@@ -15597,6 +15603,8 @@ fn test_round86_storage_crash_recovery_batch_dedup_backup_sanitization_and_strea
             exclude_dedup: false,
             silent_hours: Some(24),
             max_followups: Some(2),
+            premium_only: false,
+            require_username: false,
         },
         50,
     )
@@ -16922,6 +16930,83 @@ async fn test_round96_batch_toggle_schedules_rbac_and_idempotency() {
     assert_eq!(res3["updated"], 1);
     assert_eq!(res3["skipped_unchanged"], 1);
     assert!(st.get_scheduled_job("job_a").unwrap().unwrap().enabled);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round97_lead_pool_premium_and_username_filters() {
+    use crate::api::direct::{LeadPoolQuery, filter_lead_pool_entries};
+    use crate::models::LeadPoolEntry;
+    use crate::storage::{Storage, now_str};
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r97_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("tg_panel.sqlite3"),
+        tmp.join("detection_sent.sqlite3"),
+        tmp.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let now = now_str();
+    let mk = |uid: i64, uname: &str, prem: bool| LeadPoolEntry {
+        user_id: uid,
+        username: uname.into(),
+        name: format!("U{uid}"),
+        phone: String::new(),
+        source_group: "g".into(),
+        source: "member".into(),
+        last_seen_label: "在线".into(),
+        is_premium: prem,
+        tag: "vip".into(),
+        status: "new".into(),
+        note: String::new(),
+        follow_up_count: 0,
+        last_contacted_at: String::new(),
+        last_variant: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_leads(&[
+        mk(101, "whale_vip", true),
+        mk(102, "", true),
+        mk(103, "normal_user", false),
+        mk(104, "", false),
+    ])
+    .unwrap();
+
+    let base_q = || LeadPoolQuery {
+        tag: None,
+        status: None,
+        q: None,
+        limit: Some(50),
+        exclude_dedup: false,
+        silent_hours: None,
+        max_followups: None,
+        premium_only: false,
+        require_username: false,
+    };
+
+    let prem = filter_lead_pool_entries(&st, &LeadPoolQuery { premium_only: true, ..base_q() }, 50).unwrap();
+    assert_eq!(prem.len(), 2);
+    assert!(prem.iter().all(|e| e.is_premium));
+
+    let with_u = filter_lead_pool_entries(&st, &LeadPoolQuery { require_username: true, ..base_q() }, 50).unwrap();
+    assert_eq!(with_u.len(), 2);
+    assert!(with_u.iter().all(|e| !e.username.is_empty()));
+
+    let both = filter_lead_pool_entries(
+        &st,
+        &LeadPoolQuery {
+            premium_only: true,
+            require_username: true,
+            ..base_q()
+        },
+        50,
+    )
+    .unwrap();
+    assert_eq!(both.len(), 1);
+    assert_eq!(both[0].user_id, 101);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

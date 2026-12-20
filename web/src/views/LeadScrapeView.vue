@@ -88,12 +88,16 @@ const poolStatusFilter = ref<'all' | LeadCrmStatus>('all')
 const poolTagFilter = ref('')
 const poolSearch = ref('')
 const poolExcludeDedup = ref(false)
+const poolPremiumOnly = ref(false)
+const poolRequireUsername = ref(false)
 const poolSilentHours = ref<number>(0)
 const poolMaxFollowups = ref<number>(-1)
 const selectedPoolIds = ref<Set<number>>(new Set())
 const batchStatus = ref<'' | LeadCrmStatus>('')
 const batchTag = ref('')
 const batchBusy = ref(false)
+const savingNote = ref(false)
+const clearingPool = ref(false)
 const knownPoolTags = ref<{ tag: string; count: number }[]>([])
 const editingNoteLead = ref<LeadPoolEntry | null>(null)
 const editingNoteDraft = ref('')
@@ -288,6 +292,8 @@ async function loadLeadPool(silent = false) {
       exclude_dedup: poolExcludeDedup.value,
       silent_hours: poolSilentHours.value > 0 ? poolSilentHours.value : undefined,
       max_followups: poolMaxFollowups.value >= 0 ? poolMaxFollowups.value : undefined,
+      premium_only: poolPremiumOnly.value || undefined,
+      require_username: poolRequireUsername.value || undefined,
       limit: 500,
     })
     if (reqSeq !== poolLoadSeq) return
@@ -333,12 +339,18 @@ function togglePoolRow(uid: number) {
   selectedPoolIds.value = next
 }
 
+const allPoolVisibleSelected = computed(
+  () => poolEntries.value.length > 0 && poolEntries.value.every((e) => selectedPoolIds.value.has(e.user_id)),
+)
+
 function toggleAllPoolRows() {
-  if (selectedPoolIds.value.size === poolEntries.value.length && poolEntries.value.length > 0) {
-    selectedPoolIds.value = new Set()
+  const next = new Set(selectedPoolIds.value)
+  if (allPoolVisibleSelected.value) {
+    for (const e of poolEntries.value) next.delete(e.user_id)
   } else {
-    selectedPoolIds.value = new Set(poolEntries.value.map((e) => e.user_id))
+    for (const e of poolEntries.value) next.add(e.user_id)
   }
+  selectedPoolIds.value = next
 }
 
 async function updateLeadStatus(e: LeadPoolEntry, nextStatus: LeadCrmStatus) {
@@ -374,7 +386,8 @@ function openNoteEditor(e: LeadPoolEntry) {
 }
 
 async function saveNoteEditor() {
-  if (!editingNoteLead.value) return
+  if (!editingNoteLead.value || savingNote.value) return
+  savingNote.value = true
   try {
     const res = await api.updateLeadPoolItem(editingNoteLead.value.user_id, {
       tag: editingTagDraft.value.trim(),
@@ -387,10 +400,13 @@ async function saveNoteEditor() {
     toast('线索标签与跟进备注已更新', 'success')
   } catch (err: any) {
     toast(err.message || '保存备注失败', 'error')
+  } finally {
+    savingNote.value = false
   }
 }
 
 async function applyBatchCrm() {
+  if (batchBusy.value) return
   const ids = Array.from(selectedPoolIds.value)
   if (ids.length === 0) return toast('请先勾选要批量处理的线索', 'error')
   if (!batchStatus.value && !batchTag.value.trim()) {
@@ -416,6 +432,7 @@ async function applyBatchCrm() {
 }
 
 async function batchBlacklistSelected() {
+  if (batchBusy.value) return
   const ids = Array.from(selectedPoolIds.value)
   if (ids.length === 0) return toast('请先勾选需要拉黑的线索', 'error')
   const ok = await askConfirm({
@@ -441,6 +458,7 @@ async function batchBlacklistSelected() {
 }
 
 async function batchDeleteSelected() {
+  if (batchBusy.value) return
   const ids = Array.from(selectedPoolIds.value)
   if (ids.length === 0) return toast('请先勾选需要移除的线索', 'error')
   const ok = await askConfirm({
@@ -485,6 +503,7 @@ async function removePoolLead(uid: number) {
 }
 
 async function clearPool() {
+  if (clearingPool.value) return
   const ok = await askConfirm({
     title: '清空本地持久化线索池',
     message: `当前本地线索池共保存 ${poolTotal.value} 条线索记录。清空后不可恢复，是否继续？`,
@@ -492,6 +511,7 @@ async function clearPool() {
     danger: true,
   })
   if (!ok) return
+  clearingPool.value = true
   try {
     const res = await api.clearLeadPool()
     poolEntries.value = []
@@ -510,6 +530,8 @@ async function clearPool() {
     toast(`已清空 ${res.cleared} 条线索记录`, 'success')
   } catch (e: any) {
     toast(e.message || '清空失败', 'error')
+  } finally {
+    clearingPool.value = false
   }
 }
 
@@ -521,6 +543,8 @@ function exportPoolCsv() {
     exclude_dedup: poolExcludeDedup.value || undefined,
     silent_hours: poolSilentHours.value > 0 ? poolSilentHours.value : undefined,
     max_followups: poolMaxFollowups.value >= 0 ? poolMaxFollowups.value : undefined,
+    premium_only: poolPremiumOnly.value || undefined,
+    require_username: poolRequireUsername.value || undefined,
   })
   window.open(url, '_blank', 'noopener,noreferrer')
 }
@@ -995,6 +1019,14 @@ function activityBadgeClass(label?: string): string {
                 <input v-model="poolExcludeDedup" type="checkbox" :disabled="poolSilentHours > 0" @change="loadLeadPool(false)" />
                 <span>跳过防重库已发</span>
               </label>
+              <label class="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--ink-secondary)]" title="仅筛选 Telegram Premium 大会员线索">
+                <input v-model="poolPremiumOnly" type="checkbox" @change="loadLeadPool(false)" />
+                <span>仅大会员</span>
+              </label>
+              <label class="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--ink-secondary)]" title="仅筛选带公开 @username 的线索，便于名单私发或拉人进群">
+                <input v-model="poolRequireUsername" type="checkbox" @change="loadLeadPool(false)" />
+                <span>仅有 @用户名</span>
+              </label>
               <button class="btn btn-xs" :disabled="poolLoading" @click="loadLeadPool(false)">
                 <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': poolLoading }" />
                 查询
@@ -1154,7 +1186,7 @@ function activityBadgeClass(label?: string): string {
                 <th class="w-9">
                   <input
                     type="checkbox"
-                    :checked="poolEntries.length > 0 && selectedPoolIds.size === poolEntries.length"
+                    :checked="allPoolVisibleSelected"
                     @change="toggleAllPoolRows"
                   />
                 </th>
