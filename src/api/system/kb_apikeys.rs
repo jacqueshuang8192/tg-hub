@@ -109,15 +109,24 @@ pub async fn delete_kb(
     Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
+    let existing_title = state
+        .storage
+        .list_kb_entries()
+        .ok()
+        .and_then(|list| list.into_iter().find(|x| x.id == id))
+        .map(|x| x.title);
     let removed = state.storage.delete_kb_entry(&id)?;
     if !removed {
         return Err(AppError::not_found("知识库条目不存在"));
     }
+    let label = existing_title
+        .map(|t| format!("「{t}」"))
+        .unwrap_or_else(|| id.clone());
     state.tasks.append_audit_log(
         "-",
         "维护 AI 知识库",
         "成功",
-        &format!("删除知识库条目 {id}"),
+        &format!("删除知识库条目 {label}"),
         &principal.username,
     );
     Ok(Json(json!({ "ok": true })))
@@ -381,10 +390,15 @@ pub async fn create_api_key(
         Vec::new()
     } else {
         let mut out = Vec::new();
-        for t in req.allowed_tags {
-            let clean: String = t.trim().chars().take(32).collect();
-            if !clean.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&clean)) {
-                out.push(clean);
+        for item in req.allowed_tags {
+            for part in item.split([',', '，', ';', '；']) {
+                let clean: String = part.trim().trim_start_matches('#').chars().take(32).collect();
+                if !clean.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&clean)) {
+                    out.push(clean);
+                }
+                if out.len() >= 20 {
+                    break;
+                }
             }
             if out.len() >= 20 {
                 break;
@@ -453,15 +467,23 @@ pub async fn delete_api_key(
     Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
+    let existing = state
+        .storage
+        .list_api_keys()
+        .ok()
+        .and_then(|list| list.into_iter().find(|k| k.id == id));
     let deleted = state.storage.delete_api_key(&id)?;
     if !deleted {
         return Err(AppError::not_found("API Key 不存在"));
     }
+    let desc = existing
+        .map(|k| format!("「{}」({})", k.name, k.key_prefix))
+        .unwrap_or_else(|| id.clone());
     state.tasks.append_audit_log(
         "-",
         "吊销 API Key",
         "成功",
-        &format!("已永久删除 API Key {id}"),
+        &format!("已永久删除 API Key {desc}"),
         &principal.username,
     );
     Ok(Json(json!({ "ok": true })))

@@ -61,7 +61,11 @@ const apiBaseOrigin = computed(() =>
 
 const apiCurlGuide = computed(() => {
   const base = apiBaseOrigin.value
-  return `# 1. 查询号池列表（受 API Key 角色与标签范围隔离约束）
+  return `# 0. 自检 API Key 有效性、角色与标签隔离范围
+curl -s "${base}/api/auth/me" \\
+  -H "X-API-Key: tghub_YOUR_API_KEY"
+
+# 1. 查询号池列表（受 API Key 角色与标签范围隔离约束）
 curl -s "${base}/api/accounts" \\
   -H "X-API-Key: tghub_YOUR_API_KEY"
 

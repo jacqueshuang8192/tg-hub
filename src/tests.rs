@@ -11208,3 +11208,168 @@ async fn test_round57_sse_scope_revocation_resume_states_and_apikey_me() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round58_proxy_import_rbac_apikey_tag_norm_and_readable_audit() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::system::kb_apikeys::{
+        CreateApiKeyReq, SaveKbReq, create_api_key, delete_api_key, delete_kb, save_kb,
+    };
+    use crate::api::system::proxies::{ImportProxiesReq, import_proxies};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{ProxyType, SseEvent};
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r58_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, mut sse_rx) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    let scoped_op = AuthPrincipal {
+        username: "op_south".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["华南".into()],
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 1. 标签隔离运营员禁止向全局共享代理池注入节点（返回 403）
+    let err = import_proxies(
+        State(state.clone()),
+        Extension(scoped_op),
+        Json(ImportProxiesReq {
+            proxy_lines: "socks5://1.2.3.4:1080".into(),
+            default_proxy_type: ProxyType::Socks5,
+            note: "rogue".into(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
+
+    // 2. 创建 API Key 标准化逗号/分号与 # 前缀标签，且删除时审计日志记录可读名称与前缀
+    let created = create_api_key(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(CreateApiKeyReq {
+            name: "n8n-sync".into(),
+            role: "operator".into(),
+            allowed_tags: vec!["#华南, 华东；VIP".into(), "华南".into()],
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    let rec_tags = created["record"]["allowed_tags"].clone();
+    assert_eq!(rec_tags, serde_json::json!(["华南", "华东", "VIP"]));
+    let key_id = created["record"]["id"].as_str().unwrap().to_string();
+    let key_prefix = created["record"]["key_prefix"].as_str().unwrap().to_string();
+    let _ = sse_rx.try_recv();
+
+    let _ = delete_api_key(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path(key_id),
+    )
+    .await
+    .unwrap();
+    match sse_rx.try_recv().unwrap() {
+        SseEvent::LogAdded(e) => {
+            assert_eq!(e.op, "吊销 API Key");
+            assert!(e.note.contains("n8n-sync") && e.note.contains(&key_prefix));
+        }
+        other => panic!("expected LogAdded for delete_api_key, got {other:?}"),
+    }
+
+    // 3. 删除知识库条目审计日志记录可读标题而非裸 UUID
+    let kb = save_kb(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(SaveKbReq {
+            id: None,
+            title: "USDT 充值说明".into(),
+            category: "支付".into(),
+            keywords: vec!["USDT".into()],
+            content: "支持 TRC20 自动入账".into(),
+            always_include: false,
+            enabled: true,
+            priority: 10,
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    let _ = sse_rx.try_recv();
+
+    let _ = delete_kb(State(state), Extension(admin), Path(kb.id))
+        .await
+        .unwrap();
+    match sse_rx.try_recv().unwrap() {
+        SseEvent::LogAdded(e) => {
+            assert_eq!(e.op, "维护 AI 知识库");
+            assert!(e.note.contains("USDT 充值说明"));
+        }
+        other => panic!("expected LogAdded for delete_kb, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

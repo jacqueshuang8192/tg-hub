@@ -350,7 +350,11 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
       <!-- 工具栏 -->
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-6 py-3">
         <div class="flex flex-wrap items-center gap-2">
-          <button class="btn btn-primary btn-xs" @click="showImport = !showImport">
+          <button
+            v-if="!isAccountScoped"
+            class="btn btn-primary btn-xs"
+            @click="showImport = !showImport"
+          >
             <Plus class="h-3.5 w-3.5" />
             {{ showImport ? '收起导入框' : '批量导入代理' }}
           </button>
@@ -459,9 +463,14 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
       </div>
 
       <!-- 折叠导入抽屉 -->
-      <div v-if="showImport" class="space-y-2.5 border-b border-[var(--line-subtle)] bg-[var(--accent-soft)]/40 px-6 py-3.5 text-xs">
+      <div
+        v-if="showImport && !isAccountScoped"
+        class="space-y-2.5 border-b border-[var(--line-subtle)] bg-[var(--accent-soft)]/40 px-6 py-3.5 text-xs"
+      >
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <span class="font-medium text-[var(--ink)]">每行一条代理（支持 `socks5://user:pass@ip:port` / `ip:port:user:pass` / `ip:port`）</span>
+          <span class="font-medium text-[var(--ink)]">
+            每行一条代理（支持 <code class="mono">socks5://user:pass@ip:port</code> / <code class="mono">ip:port:user:pass</code> / <code class="mono">ip:port</code>）
+          </span>
           <div class="flex flex-wrap items-center gap-2">
             <input
               ref="proxyFileInput"

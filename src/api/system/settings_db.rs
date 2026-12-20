@@ -274,7 +274,7 @@ pub async fn test_event_webhook_handler(
     }
     if let Some(s) = req.event_webhook_secret {
         let trimmed = s.trim();
-        if !trimmed.is_empty() && !trimmed.contains('*') {
+        if !trimmed.is_empty() && !trimmed.chars().all(|c| c == '*') {
             settings.event_webhook_secret = s;
         }
     }

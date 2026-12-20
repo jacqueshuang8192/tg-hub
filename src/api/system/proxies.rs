@@ -158,12 +158,17 @@ pub struct ImportProxiesReq {
     pub note: String,
 }
 
-/// 批量解析并入库可复用代理节点（按 `type://addr:port@user` 自动去重）。
+/// 批量解析并入库可复用代理节点（按 `type://addr:port@user` 自动去重；标签隔离主体禁止向全局共享代理池注入节点）。
 pub async fn import_proxies(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<ImportProxiesReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "账号标签隔离模式下无权向全局共享代理池导入代理节点",
+        ));
+    }
     let parsed = parse_proxy_lines(&req.proxy_lines, req.default_proxy_type)?;
     let existing = state.storage.list_proxy_pool()?;
     let mut existing_keys: HashSet<String> = existing
