@@ -157,7 +157,7 @@ impl HistoryClientPool {
 
     /// 获取或创建指定账号的建连互斥锁，确保同一账号同一时刻仅允许一次并发建连握手。
     fn account_connect_lock(&self, account_id: &str) -> Arc<Mutex<()>> {
-        let mut locks = self.connect_locks.lock().unwrap();
+        let mut locks = self.connect_locks.lock().unwrap_or_else(|e| e.into_inner());
         // 清理已无人持有的陈旧锁键，避免账号长期删增后哈希表膨胀
         if locks.len() > 128 {
             locks.retain(|_, v| Arc::strong_count(v) > 1);
@@ -353,7 +353,7 @@ impl HistoryClientPool {
             }
         }
         drop(map);
-        let mut locks = self.connect_locks.lock().unwrap();
+        let mut locks = self.connect_locks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(l) = locks.get(account_id) {
             if Arc::strong_count(l) == 1 {
                 locks.remove(account_id);
@@ -364,7 +364,7 @@ impl HistoryClientPool {
     /// 强制驱逐指定账号连接（用于手动重连、删除账号、代理变更或检测到登录失效/连接损坏）。
     pub async fn force_evict(&self, account_id: &str) {
         self.inner.lock().await.remove(account_id);
-        let mut locks = self.connect_locks.lock().unwrap();
+        let mut locks = self.connect_locks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(l) = locks.get(account_id) {
             if Arc::strong_count(l) == 1 {
                 locks.remove(account_id);
@@ -380,14 +380,14 @@ impl HistoryClientPool {
         map.retain(|_, v| Self::is_entry_busy(v) || self.entry_idle_ms(v) < max_ms);
         let removed = before.saturating_sub(map.len());
         drop(map);
-        let mut locks = self.connect_locks.lock().unwrap();
+        let mut locks = self.connect_locks.lock().unwrap_or_else(|e| e.into_inner());
         locks.retain(|_, v| Arc::strong_count(v) > 1);
         removed
     }
 
     pub async fn clear_all(&self) {
         self.inner.lock().await.clear();
-        let mut locks = self.connect_locks.lock().unwrap();
+        let mut locks = self.connect_locks.lock().unwrap_or_else(|e| e.into_inner());
         locks.retain(|_, v| Arc::strong_count(v) > 1);
     }
 }

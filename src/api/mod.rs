@@ -360,10 +360,13 @@ pub fn is_csrf_request_allowed(method: &Method, headers: &HeaderMap, trust_proxy
     if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
         return true;
     }
-    // 显式 Bearer 令牌或 X-API-Key 调用不依赖浏览器自动附带的 Cookie
+    // 显式 Bearer 令牌（按 RFC 6750 忽略方案大小写且要求令牌非空）或 X-API-Key 调用不依赖浏览器自动附带的 Cookie
     if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
-        if auth.trim_start().starts_with("Bearer ") {
-            return true;
+        let trimmed = auth.trim_start();
+        if let Some((scheme, token)) = trimmed.split_once(' ') {
+            if scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty() {
+                return true;
+            }
         }
     }
     if let Some(api_key) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
@@ -680,6 +683,8 @@ async fn sse_handler(
             yield Ok::<Event, Infallible>(Event::default().data(payload));
         }
         let mut interval = tokio::time::interval(Duration::from_secs(20));
+        // 消费 t=0 的首个即时 tick，避免建连瞬间重复查库与下发双份初始 Heartbeat
+        interval.tick().await;
         loop {
             tokio::select! {
                 _ = shutdown_cancel.cancelled() => {

@@ -390,12 +390,12 @@ pub(crate) fn task_allowed_for_principal(
         return true;
     }
     let tag_allowed = |raw: &str| {
-        let t = raw.trim();
+        let t = raw.trim().trim_start_matches('#').trim();
         !t.is_empty()
-            && principal
-                .allowed_tags
-                .iter()
-                .any(|a| a.trim().eq_ignore_ascii_case(t))
+            && principal.allowed_tags.iter().any(|a| {
+                let al = a.trim().trim_start_matches('#').trim();
+                !al.is_empty() && al.eq_ignore_ascii_case(t)
+            })
     };
 
     // 1. 动态标签池（养号 / 定时加群）与热备替补池标签必须在当前主体授权范围内

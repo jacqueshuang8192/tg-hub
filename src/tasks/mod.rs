@@ -55,7 +55,11 @@ pub fn classify_runtime_issue_from_err(
 /// 从已翻译的中文/英文错误摘要中识别账号级风控/失效事件（供已封装错误文本的 worker 统一回写）。
 pub fn classify_runtime_issue_from_note(note: &str) -> Option<AccountRuntimeIssue> {
     let lower = note.to_lowercase();
-    if note.contains("冻结限制") || lower.contains("frozen_method_invalid") {
+    if note.contains("冻结限制")
+        || note.contains("已冻结")
+        || lower.contains("frozen_method_invalid")
+        || lower.contains("frozen_participant_missing")
+    {
         return Some(AccountRuntimeIssue::Frozen);
     }
     if note.contains("反垃圾限制") || lower.contains("peer_flood") {
@@ -153,7 +157,7 @@ impl TaskManager {
 
     /// 将批量安全加固使用的 2FA 密码暂存于进程内存并返回短期随机令牌（绝不写入数据库）。
     pub fn store_ephemeral_twofa_secret(&self, current_pw: String, new_pw: String) -> String {
-        let mut map = self.twofa_secrets.lock().unwrap();
+        let mut map = self.twofa_secrets.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         map.retain(|_, (_, _, ts)| now.duration_since(*ts) < Duration::from_secs(3600));
         let token = uuid::Uuid::new_v4().to_string();
@@ -163,13 +167,13 @@ impl TaskManager {
 
     /// 读取批量 2FA 短期内存密码（不删除，供同批多号复用）。
     pub fn get_ephemeral_twofa_secret(&self, token: &str) -> Option<(String, String)> {
-        let map = self.twofa_secrets.lock().unwrap();
+        let map = self.twofa_secrets.lock().unwrap_or_else(|e| e.into_inner());
         map.get(token).map(|(c, n, _)| (c.clone(), n.clone()))
     }
 
     /// 任务结束后立即擦除批量 2FA 内存密码。
     pub fn remove_ephemeral_twofa_secret(&self, token: &str) {
-        let mut map = self.twofa_secrets.lock().unwrap();
+        let mut map = self.twofa_secrets.lock().unwrap_or_else(|e| e.into_inner());
         map.remove(token);
     }
 
@@ -195,7 +199,7 @@ impl TaskManager {
     }
 
     fn remove_running(&self, task_id: &str) {
-        let mut map = self.running.lock().unwrap();
+        let mut map = self.running.lock().unwrap_or_else(|e| e.into_inner());
         map.remove(task_id);
         if map.is_empty() {
             self.idle_notify.notify_waiters();
@@ -310,7 +314,7 @@ impl TaskManager {
         self.stop_all();
         let deadline = Instant::now() + timeout;
         loop {
-            let count = self.running.lock().unwrap().len();
+            let count = self.running.lock().unwrap_or_else(|e| e.into_inner()).len();
             if count == 0 {
                 return 0;
             }
@@ -324,11 +328,19 @@ impl TaskManager {
     }
 
     pub fn running_ids(&self) -> Vec<String> {
-        self.running.lock().unwrap().keys().cloned().collect()
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect()
     }
 
     pub fn is_running(&self, task_id: &str) -> bool {
-        self.running.lock().unwrap().contains_key(task_id)
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(task_id)
     }
 
     /// 仅供单元测试注入模拟运行中任务句柄（验证防重入等运行态守卫）。
@@ -336,7 +348,7 @@ impl TaskManager {
     pub(crate) fn insert_running_for_test(&self, task_id: &str) {
         self.running
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(task_id.to_string(), CancellationToken::new());
     }
 
@@ -476,7 +488,7 @@ impl TaskManager {
         let cancel = CancellationToken::new();
         self.running
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(task.id.clone(), cancel.clone());
 
         let mgr = Arc::clone(self);
@@ -498,7 +510,7 @@ impl TaskManager {
         self: &Arc<Self>,
         task_id: &str,
     ) -> AppResult<(CancellationToken, RunningTaskGuard)> {
-        let mut map = self.running.lock().unwrap();
+        let mut map = self.running.lock().unwrap_or_else(|e| e.into_inner());
         if map.contains_key(task_id) {
             return Err(AppError::conflict("该任务正在运行中"));
         }
@@ -647,7 +659,12 @@ impl TaskManager {
     }
 
     pub fn stop_task(&self, task_id: &str) -> AppResult<bool> {
-        let token = self.running.lock().unwrap().get(task_id).cloned();
+        let token = self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(task_id)
+            .cloned();
         if let Some(tok) = token {
             tok.cancel();
             if let Ok(Some(mut t)) = self.storage.get_task(task_id) {
@@ -666,7 +683,7 @@ impl TaskManager {
         let tokens: Vec<(String, CancellationToken)> = self
             .running
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
@@ -699,6 +716,9 @@ impl TaskManager {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(AppError::bad_request("请输入任务名称"));
+        }
+        if trimmed.chars().count() > 120 {
+            return Err(AppError::bad_request("任务名称不能超过 120 个字符"));
         }
         let ok = self.storage.rename_task(task_id, trimmed)?;
         if !ok {
@@ -794,7 +814,7 @@ impl TaskManager {
                     continue;
                 }
                 match it.state.as_str() {
-                    "成功" | "可用" | "正常" => {
+                    "成功" | "可用" | "正常" | "已静音并归档" => {
                         processed += 1;
                         succeeded += 1;
                     }

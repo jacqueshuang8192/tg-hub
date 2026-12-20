@@ -12840,3 +12840,106 @@ fn test_round65_auth_ip_sanitization_tag_hash_secret_mode_prompt_and_digest_filt
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round66_mute_archive_recount_frozen_note_csrf_bearer_and_task_rename_bounds() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use axum::http::{HeaderMap, HeaderValue, Method, header};
+
+    use crate::api::is_csrf_request_allowed;
+    use crate::api::system::task_allowed_for_principal;
+    use crate::auth::AuthPrincipal;
+    use crate::models::{TaskKind, TaskRecord};
+    use crate::storage::Storage;
+    use crate::tasks::{AccountRuntimeIssue, TaskManager, classify_runtime_issue_from_note};
+    use crate::HistoryClientPool;
+
+    // 1. classify_runtime_issue_from_note 识别 FROZEN_PARTICIPANT_MISSING 与中文「已冻结」
+    assert_eq!(
+        classify_runtime_issue_from_note("RPC error: FROZEN_PARTICIPANT_MISSING"),
+        Some(AccountRuntimeIssue::Frozen)
+    );
+    assert_eq!(
+        classify_runtime_issue_from_note("当前账号已冻结，无法执行此操作"),
+        Some(AccountRuntimeIssue::Frozen)
+    );
+
+    // 2. is_csrf_request_allowed 按 RFC 6750 忽略 bearer 大小写，同时拒绝空 Bearer 令牌绕过
+    let mut h_empty_bearer = HeaderMap::new();
+    h_empty_bearer.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer   "));
+    h_empty_bearer.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+    assert!(!is_csrf_request_allowed(&Method::POST, &h_empty_bearer, false));
+
+    let mut h_lower_bearer = HeaderMap::new();
+    h_lower_bearer.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_static("bearer tghub_valid_token_123456"),
+    );
+    h_lower_bearer.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+    assert!(is_csrf_request_allowed(&Method::POST, &h_lower_bearer, false));
+
+    // 3. MuteArchive 任务 recount_task_from_items 正确计入「已静音并归档」成功数 & rename_task 长度上限
+    let tmp = std::env::temp_dir().join(format!("tg-hub-r66-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(tmp.join("uploads")).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.db"),
+            tmp.join("dedup.db"),
+            tmp.join("logs.jsonl"),
+        )
+        .unwrap(),
+    );
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let mgr = TaskManager::new(
+        Arc::clone(&storage),
+        tmp.join("uploads"),
+        Arc::new(HistoryClientPool::new()),
+        sse_tx,
+    );
+    let now = "2026-12-21 12:30:00".to_string();
+    let mut mute_task = TaskRecord {
+        id: "t-r66-mute".into(),
+        name: "一键静音归档".into(),
+        kind: TaskKind::MuteArchive,
+        status: "执行中".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 2,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::json!({ "account_tags": ["#华南组"] }),
+        stats: serde_json::json!({}),
+    };
+    storage.create_task(&mute_task).unwrap();
+    mgr.record_item("t-r66-mute", "g1", 1, "acc1", "Group A", "已静音并归档", "ok");
+    mgr.record_item("t-r66-mute", "g2", 2, "acc1", "Group B", "失败", "err");
+    mgr.recount_task_from_items(&mut mute_task);
+    assert_eq!(mute_task.processed, 2);
+    assert_eq!(mute_task.succeeded, 1);
+    assert_eq!(mute_task.failed, 1);
+
+    let too_long_name = "任".repeat(121);
+    assert!(mgr.rename_task("t-r66-mute", &too_long_name).is_err());
+    let renamed = mgr.rename_task("t-r66-mute", "静音归档已完成").unwrap();
+    assert_eq!(renamed.name, "静音归档已完成");
+
+    // 4. task_allowed_for_principal 兼容带前导 # 的动态标签池
+    let scoped = AuthPrincipal {
+        username: "op-r66".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["华南组".into()],
+    };
+    assert!(task_allowed_for_principal(&mute_task, &scoped, &HashSet::new()));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
