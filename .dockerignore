@@ -6,6 +6,10 @@ data
 web/node_modules
 web/dist
 **/*.log
+*.tar
+*.tar.gz
+*.tgz
+*.zip
 .DS_Store
 README.md
 DEPLOY_1PANEL.md

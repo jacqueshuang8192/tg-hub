@@ -16014,3 +16014,228 @@ fn test_round87_worker_standby_peer_isolation_topic_keys_bounded_caches_and_stan
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round89_config_db_url_boot_resume_preservation_and_health_draining() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+    use tower::ServiceExt;
+
+    use crate::api::{AppState, build_router};
+    use crate::auth::LoginRateLimiter;
+    use crate::config::{AppConfig, resolve_database_url_from_parts};
+    use crate::models::{TaskKind, TaskRecord};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. resolve_database_url_from_parts: SQLite/MySQL/MariaDB/IPv6/特殊字符密码与错误快速失败
+    assert_eq!(
+        resolve_database_url_from_parts(None, None, None, None, None, None, None).unwrap(),
+        None
+    );
+    assert_eq!(
+        resolve_database_url_from_parts(
+            Some("sqlite:///data/tg_panel.sqlite3"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        resolve_database_url_from_parts(
+            Some("mariadb://u:p@db.local:3307/tg_panel"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None
+        )
+        .unwrap()
+        .as_deref(),
+        Some("mysql://u:p@db.local:3307/tg_panel")
+    );
+    // 非法协议绝不静默回退到 SQLite
+    assert!(
+        resolve_database_url_from_parts(
+            Some("postgres://u:p@127.0.0.1:5432/tg"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None
+        )
+        .is_err()
+    );
+    // 裸 IPv6 MYSQL_HOST + 含 % 与 %20 等特殊字符密码自动 URL 编码，且 mysql::Opts::from_url 可无损还原原密码
+    let ipv6_url = resolve_database_url_from_parts(
+        None,
+        None,
+        Some("fd00::10"),
+        Some("3307"),
+        Some("tg%user"),
+        Some("p@ss:/?#%20"),
+        Some("tg_panel"),
+    )
+    .unwrap()
+    .expect("ipv6 mysql url");
+    assert!(ipv6_url.contains("@[fd00::10]:3307/tg_panel"), "got {ipv6_url}");
+    assert!(ipv6_url.contains("tg%25user:p%40ss%3A%2F%3F%23%2520"), "got {ipv6_url}");
+    let opts = mysql::Opts::from_url(&ipv6_url).expect("valid mysql opts");
+    assert_eq!(opts.get_user(), Some("tg%user"));
+    assert_eq!(opts.get_pass(), Some("p@ss:/?#%20"));
+    // 非法 MYSQL_PORT / MYSQL_DATABASE 立即失败
+    assert!(
+        resolve_database_url_from_parts(None, None, Some("127.0.0.1"), Some("0"), None, None, None)
+            .is_err()
+    );
+    assert!(
+        resolve_database_url_from_parts(None, None, Some("127.0.0.1"), Some("abc"), None, None, None)
+            .is_err()
+    );
+    assert!(
+        resolve_database_url_from_parts(
+            None,
+            None,
+            Some("127.0.0.1"),
+            Some("3306"),
+            None,
+            None,
+            Some("bad/db")
+        )
+        .is_err()
+    );
+
+    // 2. 启动 4s 错峰恢复窗口内遭遇二次停机，未及拉起的常驻任务仍保留在待续跑名单中
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r89_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(tmp.join("uploads")).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let ts = now_str();
+    st.create_task(&TaskRecord {
+        id: "relay_r89".into(),
+        kind: TaskKind::ChannelRelay,
+        name: "7x24 搬运任务".into(),
+        status: "已停止".into(),
+        created_at: ts.clone(),
+        updated_at: ts,
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 0,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::json!({}),
+        stats: serde_json::json!({}),
+    })
+    .unwrap();
+    st.set_meta_value("pending_auto_resume_tasks", r#"["relay_r89"]"#)
+        .unwrap();
+
+    let (sse_tx, _) = broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let shutdown_cancel = CancellationToken::new();
+    tasks.spawn_boot_auto_resume(shutdown_cancel.clone());
+    // 启动后瞬间收到退出信号（尚未过 4s 错峰窗口）
+    shutdown_cancel.cancel();
+    let recaptured = tasks.capture_resident_tasks_for_auto_resume();
+    assert_eq!(recaptured, vec!["relay_r89".to_string()]);
+    assert_eq!(
+        st.get_meta_value("pending_auto_resume_tasks")
+            .unwrap()
+            .as_deref(),
+        Some(r#"["relay_r89"]"#)
+    );
+
+    // 3. /api/health 正常返回 200 ok，优雅停机信号触发后立即返回 503 draining
+    let live_cancel = CancellationToken::new();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "round89_test_secret_1234567890123456".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let app = build_router(AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks: Arc::clone(&tasks),
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: live_cancel.clone(),
+        started_at: std::time::Instant::now(),
+    });
+
+    let resp_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+    let body_ok = axum::body::to_bytes(resp_ok.into_body(), 65536)
+        .await
+        .unwrap();
+    let json_ok: serde_json::Value = serde_json::from_slice(&body_ok).unwrap();
+    assert_eq!(json_ok["status"], "ok");
+
+    live_cancel.cancel();
+    let resp_draining = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_draining.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body_draining = axum::body::to_bytes(resp_draining.into_body(), 65536)
+        .await
+        .unwrap();
+    let json_draining: serde_json::Value = serde_json::from_slice(&body_draining).unwrap();
+    assert_eq!(json_draining["status"], "draining");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

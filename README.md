@@ -96,7 +96,7 @@ docker compose up -d --build
    ```env
    DATABASE_URL=mysql://tgpanel:your_password@127.0.0.1:3306/tg_panel
    ```
-3. 启动容器即可自动完成全部 10 张业务表的建表与索引初始化：
+3. 启动容器即可自动完成全部 19 张 `InnoDB utf8mb4` 业务表的建表与索引初始化：
    ```bash
    docker compose up -d --build
    ```
@@ -126,7 +126,7 @@ docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d --build
 >   -t tg-panel-rs:latest .
 > ```
 
-启动后浏览器访问：`http://服务器IP:8080`
+启动后默认监听 `http://127.0.0.1:8080`（推荐配合 1Panel OpenResty / Nginx 反代与 HTTPS 访问；如需直接公网 IP 访问请在 `.env` 设置 `BIND_HOST=0.0.0.0`）。
 
 > `./data` 目录（挂载为容器内 `/data`）说明：
 > - `sessions/` & `manual_masters/`：导入及手动登录的 `.session` + `.json`（SQLite 与 MySQL 模式均存于此）

@@ -215,7 +215,7 @@ networks:
     external: true
 ```
 
-启动后，应用会自动在 `tg_panel` 库中初始化全部 12 张 `InnoDB utf8mb4` 业务表与索引。
+启动后，应用会自动在 `tg_panel` 库中初始化全部 19 张 `InnoDB utf8mb4` 业务表与索引。
 
 > **从旧 SQLite 无损迁移至 MySQL**：保持 `/opt/tg-panel-rs/data` 挂载不变，按方案 2 启动后登录 Web 控制台 → **软件设置 → MySQL 数据库配置与连通测试** → 点击 **「从本地 SQLite 一键导入到当前 MySQL」** 即可（任务明细与防重账本均已按 1,000 条事务批处理加速）。
 
@@ -227,7 +227,7 @@ networks:
 curl -fsS http://127.0.0.1:8080/api/health
 ```
 
-正常返回示例：
+正常返回示例（`200 OK`；容器收到退出信号进入优雅停机收尾阶段时自动返回 `503 Service Unavailable` 与 `"status":"draining"`）：
 ```json
 {"db":"ok","db_backend":"sqlite","running_tasks":0,"status":"ok","ts":1766000000,"uptime_secs":15,"version":"0.5.0"}
 ```
@@ -315,12 +315,13 @@ location ^~ / {
 - `uploads/`：群发/自动回复/头像等上传素材
 - `.jwt_secret`：自动生成的 JWT 签名密钥
 - `tg_panel.sqlite3`、`detection_sent.sqlite3`、`tasks.jsonl`：SQLite 模式数据与日志
+- `backups/`：系统内置定时滚动自动快照目录（可在 Web「系统设置 → 磁盘缓存维护与整库备份」配置自动备份周期与保留份数，支持在线一键下载或回滚恢复）
 - `media_cache/`：聊天媒体缓存（可随时重建，无需重点备份）
 
 推荐在 1Panel **「计划任务」** 中配置：
 1. **目录备份**：每日备份 `/opt/tg-panel-rs/data`（排除 `media_cache`），同步至本地或 OSS / COS / S3；
 2. **数据库备份**（MySQL 模式）：每日自动备份 `tg_panel` 数据库；
-3. 也可随时在 Web **「软件设置 → 数据备份与恢复」** 手动下载一致性热备份 ZIP。
+3. 也可开启内置 **本地滚动自动快照**，或随时在 Web **「系统设置 → 磁盘缓存维护与整库备份」** 手动下载一致性热备份 ZIP。
 
 ### 2. 日常提交代码后的一键升级流程
 

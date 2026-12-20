@@ -99,7 +99,11 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let app = build_router(state);
-    let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse()?;
+    let addr: SocketAddr = if cfg.host.contains(':') && !cfg.host.starts_with('[') {
+        format!("[{}]:{}", cfg.host, cfg.port).parse()?
+    } else {
+        format!("{}:{}", cfg.host, cfg.port).parse()?
+    };
     info!(
         "tg-panel-rs v{} 正在监听 http://{} (数据目录={}, 存储引擎={})",
         env!("CARGO_PKG_VERSION"),
@@ -167,12 +171,21 @@ async fn shutdown_signal(
         );
     }
     info!("收到退出信号，正在停止 {running_count} 个运行中任务并等待断点落盘...");
-    // 主动释放聊天长连接池与未完成交互式登录连接，避免残留 Telegram 会话占用
-    history_pool.clear_all().await;
-    phone_logins.clear_all().await;
+    // 立即广播任务取消信号并等待全部后台任务先完成断点落盘，再释放底层 Telegram 会话池
+    tasks.stop_all();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        phone_logins.clear_all(),
+    )
+    .await;
     let remaining = tasks
         .wait_all_stopped(std::time::Duration::from_secs(10))
         .await;
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        history_pool.clear_all(),
+    )
+    .await;
     if remaining == 0 {
         info!("全部运行中任务已安全停止并保存断点。");
     } else {

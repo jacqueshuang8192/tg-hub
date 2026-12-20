@@ -450,13 +450,33 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
     resp
 }
 
-/// 公开健康检查接口：实时探测数据库连通性，并返回脱敏运行摘要（版本、引擎类型、运行时长与在跑任务数）。
+/// 公开健康检查接口：实时探测数据库连通性（带 3 秒超时护栏），停机收尾阶段返回 `503 draining`，
+/// 并返回脱敏运行摘要（版本、引擎类型、运行时长与在跑任务数）。
 async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     let storage = state.storage.clone();
     let db_backend = if storage.is_mysql() { "mysql" } else { "sqlite" };
-    let db_ok = tokio::task::spawn_blocking(move || storage.ping().is_ok())
-        .await
-        .unwrap_or(false);
+    if state.shutdown_cancel.is_cancelled() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "draining",
+                "db": "ok",
+                "db_backend": db_backend,
+                "uptime_secs": state.started_at.elapsed().as_secs(),
+                "running_tasks": state.tasks.running_ids().len(),
+                "version": env!("CARGO_PKG_VERSION"),
+                "ts": Utc::now().timestamp()
+            })),
+        );
+    }
+    let db_ok = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || storage.ping().is_ok()),
+    )
+    .await
+    .ok()
+    .and_then(|res| res.ok())
+    .unwrap_or(false);
     let status = if db_ok {
         StatusCode::OK
     } else {

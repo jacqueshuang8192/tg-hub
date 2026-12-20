@@ -415,9 +415,11 @@ fn build_dsn_from_test_req(req: &TestMysqlReq) -> AppResult<String> {
     };
     let mut u = url::Url::parse(&base)
         .map_err(|e| AppError::bad_request(format!("MySQL 主机或数据库名格式无效: {e}")))?;
-    let _ = u.set_username(user);
+    let encoded_user = crate::config::escape_url_userinfo_percent(user);
+    let _ = u.set_username(&encoded_user);
     if !req.password.is_empty() {
-        let _ = u.set_password(Some(&req.password));
+        let encoded_pass = crate::config::escape_url_userinfo_percent(&req.password);
+        let _ = u.set_password(Some(&encoded_pass));
     }
     Ok(u.to_string())
 }

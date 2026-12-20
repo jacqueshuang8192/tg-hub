@@ -44,7 +44,7 @@ jobs:
         ports:
           - 3306:3306
         options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pci_mysql_password --silent"
+          --health-cmd="MYSQL_PWD=ci_mysql_password mysqladmin ping -h 127.0.0.1 -uroot --silent"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=20

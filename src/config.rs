@@ -44,14 +44,19 @@ impl AppConfig {
     pub fn load() -> anyhow::Result<Self> {
         let _ = dotenvy::dotenv();
 
-        let host = std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
+        let host = std::env::var("HOST")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "0.0.0.0".to_string());
         let port = std::env::var("PORT")
             .ok()
-            .and_then(|v| v.parse::<u16>().ok())
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .filter(|p| *p > 0)
             .unwrap_or(8080);
 
         let data_dir = match std::env::var("DATA_DIR") {
-            Ok(v) if !v.trim().is_empty() => PathBuf::from(v),
+            Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
             _ => {
                 if Path::new("/.dockerenv").exists() || Path::new("/data").exists() {
                     PathBuf::from("/data")
@@ -70,7 +75,8 @@ impl AppConfig {
 
         let admin_username = std::env::var("ADMIN_USERNAME")
             .ok()
-            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "admin".to_string());
 
         let env_password = std::env::var("ADMIN_PASSWORD")
@@ -84,6 +90,13 @@ impl AppConfig {
 
         let jwt_secret = match std::env::var("JWT_SECRET") {
             Ok(v) if v.trim().len() >= 16 => v.trim().to_string(),
+            Ok(v) if !v.trim().is_empty() => {
+                tracing::warn!(
+                    "检测到环境变量 JWT_SECRET 长度不足 16 位（当前 {} 位），已忽略并改用持久化随机密钥",
+                    v.trim().chars().count()
+                );
+                load_or_create_secret(&data_dir.join(".jwt_secret"))?
+            }
             _ => load_or_create_secret(&data_dir.join(".jwt_secret"))?,
         };
 
@@ -112,7 +125,7 @@ impl AppConfig {
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
 
-        let database_url = resolve_database_url_from_env();
+        let database_url = resolve_database_url_from_env()?;
 
         Ok(Self {
             host,
@@ -251,47 +264,118 @@ pub(crate) fn load_or_create_secret(path: &Path) -> anyhow::Result<String> {
     Ok(secret)
 }
 
-fn resolve_database_url_from_env() -> Option<String> {
-    for key in ["DATABASE_URL", "MYSQL_URL"] {
-        if let Ok(v) = std::env::var(key) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                let lower = trimmed.to_ascii_lowercase();
-                if lower.starts_with("mariadb://") {
-                    return Some(format!("mysql://{}", &trimmed["mariadb://".len()..]));
-                }
-                if lower.starts_with("mysql://") {
-                    return Some(trimmed.to_string());
-                }
+/// 预转义 `Url::set_username` / `Url::set_password` 不会自动转义的字面量 `%`，
+/// 防止含 `%`（如 `Pass%20!`）的 MySQL 密码或用户名在解析连接串时被二次 URL 解码破坏。
+pub(crate) fn escape_url_userinfo_percent(raw: &str) -> String {
+    raw.replace('%', "%25")
+}
+
+/// 解析并校验环境变量中的数据库连接配置：
+/// - 支持 `DATABASE_URL` / `MYSQL_URL`（`mysql://`、`mariadb://`，以及显式 `sqlite://` 回退内置 SQLite）；
+/// - 支持拆分环境变量 `MYSQL_HOST` / `MYSQL_PORT` / `MYSQL_USER` / `MYSQL_PASSWORD` / `MYSQL_DATABASE`（支持 IPv6 字面量与特殊字符密码自动 URL 编码）；
+/// - 若用户显式配置了无效协议、端口或主机，立即返回启动错误，避免静默回退到空 SQLite 库。
+pub(crate) fn resolve_database_url_from_parts(
+    database_url: Option<&str>,
+    mysql_url: Option<&str>,
+    mysql_host: Option<&str>,
+    mysql_port: Option<&str>,
+    mysql_user: Option<&str>,
+    mysql_password: Option<&str>,
+    mysql_database: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    for (name, raw_opt) in [("DATABASE_URL", database_url), ("MYSQL_URL", mysql_url)] {
+        if let Some(raw) = raw_opt {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
             }
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.starts_with("sqlite://") {
+                return Ok(None);
+            }
+            let normalized = if lower.starts_with("mariadb://") {
+                format!("mysql://{}", &trimmed["mariadb://".len()..])
+            } else if lower.starts_with("mysql://") {
+                trimmed.to_string()
+            } else {
+                anyhow::bail!(
+                    "{name} 协议不支持（仅支持 mysql://、mariadb://、sqlite:// 或留空使用内置 SQLite）"
+                );
+            };
+            let parsed = Url::parse(&normalized)
+                .map_err(|e| anyhow::anyhow!("{name} 连接串格式无效: {e}"))?;
+            if parsed.host_str().unwrap_or("").is_empty() {
+                anyhow::bail!("{name} 缺少有效的数据库主机名");
+            }
+            return Ok(Some(normalized));
         }
     }
-    // Convenience fallback: assemble DSN from MYSQL_HOST / MYSQL_USER / MYSQL_PASSWORD / MYSQL_DATABASE
-    if let Ok(host) = std::env::var("MYSQL_HOST") {
-        let h = host.trim();
+
+    if let Some(host_raw) = mysql_host {
+        let h = host_raw.trim();
         if !h.is_empty() {
-            let port = std::env::var("MYSQL_PORT")
+            let port_str = mysql_port
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("3306");
+            let port: u16 = port_str
+                .parse::<u16>()
                 .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "3306".to_string());
-            let user = std::env::var("MYSQL_USER")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "root".to_string());
-            let pass = std::env::var("MYSQL_PASSWORD").unwrap_or_default();
-            let db = std::env::var("MYSQL_DATABASE")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "tg_panel".to_string());
-            let mut url = Url::parse(&format!("mysql://{h}:{port}/{db}")).ok()?;
-            let _ = url.set_username(&user);
-            if !pass.is_empty() {
-                let _ = url.set_password(Some(&pass));
+                .filter(|p| *p > 0)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("MYSQL_PORT 无效（'{port_str}'），请提供 1–65535 范围内的端口号")
+                })?;
+            let user = mysql_user
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("root");
+            let pass = mysql_password.unwrap_or_default();
+            let db = mysql_database
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("tg_panel")
+                .trim_start_matches('/');
+            if db.is_empty() || db.contains('/') || db.contains('?') || db.contains('#') {
+                anyhow::bail!("MYSQL_DATABASE 名称无效（'{db}'），不能包含斜杠或查询字符");
             }
-            return Some(url.to_string());
+            let host_formatted = if h.contains(':') && !h.starts_with('[') && !h.ends_with(']') {
+                format!("[{h}]")
+            } else {
+                h.to_string()
+            };
+            let mut url = Url::parse(&format!("mysql://{host_formatted}:{port}/{db}"))
+                .map_err(|e| anyhow::anyhow!("MYSQL_HOST / MYSQL_DATABASE 配置无效: {e}"))?;
+            let encoded_user = escape_url_userinfo_percent(user);
+            url.set_username(&encoded_user)
+                .map_err(|_| anyhow::anyhow!("MYSQL_USER 格式无效"))?;
+            if !pass.is_empty() {
+                let encoded_pass = escape_url_userinfo_percent(pass);
+                url.set_password(Some(&encoded_pass))
+                    .map_err(|_| anyhow::anyhow!("MYSQL_PASSWORD 编码失败"))?;
+            }
+            return Ok(Some(url.to_string()));
         }
     }
-    None
+    Ok(None)
+}
+
+fn resolve_database_url_from_env() -> anyhow::Result<Option<String>> {
+    let database_url = std::env::var("DATABASE_URL").ok();
+    let mysql_url = std::env::var("MYSQL_URL").ok();
+    let mysql_host = std::env::var("MYSQL_HOST").ok();
+    let mysql_port = std::env::var("MYSQL_PORT").ok();
+    let mysql_user = std::env::var("MYSQL_USER").ok();
+    let mysql_password = std::env::var("MYSQL_PASSWORD").ok();
+    let mysql_database = std::env::var("MYSQL_DATABASE").ok();
+    resolve_database_url_from_parts(
+        database_url.as_deref(),
+        mysql_url.as_deref(),
+        mysql_host.as_deref(),
+        mysql_port.as_deref(),
+        mysql_user.as_deref(),
+        mysql_password.as_deref(),
+        mysql_database.as_deref(),
+    )
 }
 
 pub fn redact_mysql_url(raw: &str) -> String {

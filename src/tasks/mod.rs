@@ -122,6 +122,8 @@ pub struct TaskManager {
     idle_notify: Notify,
     /// 批量安全加固 2FA 密码短期内存暂存池（绝不落盘，任务结束或超时自动擦除）
     twofa_secrets: Mutex<HashMap<String, (String, String, Instant)>>,
+    /// 启动期错峰自动续跑中尚未拉起的常驻任务 ID（防止容器启动数秒内连续重启丢失续跑名单）
+    pending_boot_resume: Mutex<Vec<String>>,
 }
 
 /// RAII 守卫：确保后台任务无论正常结束、取消还是异常退出，都会自动从 `running` 表中移除。
@@ -152,6 +154,7 @@ impl TaskManager {
             running: Mutex::new(HashMap::new()),
             idle_notify: Notify::new(),
             twofa_secrets: Mutex::new(HashMap::new()),
+            pending_boot_resume: Mutex::new(Vec::new()),
         })
     }
 
@@ -206,11 +209,21 @@ impl TaskManager {
         }
     }
 
-    /// 在优雅停机前捕获所有仍在运行的 7×24 常驻任务 ID 并写入持久化元数据，供下次容器重启自动续跑。
+    /// 在优雅停机前捕获所有仍在运行的 7×24 常驻任务 ID（并合入尚未完成启动错峰续跑的待恢复 ID）写入持久化元数据，供下次容器重启自动续跑。
     pub fn capture_resident_tasks_for_auto_resume(&self) -> Vec<String> {
-        let running = self.running_ids();
+        let mut candidates = self.running_ids();
+        let pending = self
+            .pending_boot_resume
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for tid in pending {
+            if !candidates.contains(&tid) {
+                candidates.push(tid);
+            }
+        }
         let mut resident_ids = Vec::new();
-        for tid in running {
+        for tid in candidates {
             if let Ok(Some(t)) = self.storage.get_task(&tid) {
                 if is_resident_task(&t) {
                     resident_ids.push(tid);
@@ -249,6 +262,13 @@ impl TaskManager {
         if !enabled {
             return;
         }
+        {
+            let mut q = self
+                .pending_boot_resume
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *q = ids.clone();
+        }
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
             // 等待 HTTP 与调度器完成初始化后再错峰恢复
@@ -267,6 +287,16 @@ impl TaskManager {
                         _ = cancel.cancelled() => break,
                         _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                     }
+                }
+                if cancel.is_cancelled() {
+                    break;
+                }
+                {
+                    let mut q = mgr
+                        .pending_boot_resume
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    q.retain(|id| id != tid);
                 }
                 let Ok(Some(t)) = mgr.storage.get_task(tid) else {
                     continue;
