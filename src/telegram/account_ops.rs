@@ -26,7 +26,9 @@ use sha2::{Digest, Sha256, Sha512};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{AppError, AppResult, is_auth_invalid_error, safe_invocation_error};
+use crate::error::{
+    AppError, AppResult, is_account_frozen_error, is_auth_invalid_error, safe_invocation_error,
+};
 use crate::models::{
     AccountConnection, AccountRecord, ActiveDeviceInfo, AppSettings, ProfilePlan, ProxyConfig,
     TwoFaStatus, UsernameRule,
@@ -102,6 +104,9 @@ pub async fn check_account_login(
             let st = if is_auth_invalid_error(&e) {
                 lease.invalidate().await;
                 "登录失效"
+            } else if is_account_frozen_error(&e) {
+                lease.invalidate().await;
+                "疑似冻结"
             } else {
                 "检测失败"
             };
@@ -254,6 +259,9 @@ pub async fn check_account_restriction(
             let st = if is_auth_invalid_error(&e) {
                 lease.invalidate().await;
                 "登录失效"
+            } else if is_account_frozen_error(&e) {
+                lease.invalidate().await;
+                "检测失败"
             } else {
                 "检测失败"
             };
@@ -297,6 +305,9 @@ pub async fn check_account_restriction(
             let st = if is_auth_invalid_error(&e) {
                 lease.invalidate().await;
                 "登录失效"
+            } else if is_account_frozen_error(&e) {
+                lease.invalidate().await;
+                "检测失败"
             } else {
                 "检测失败"
             };
@@ -358,15 +369,37 @@ pub async fn check_account_restriction(
 
         let mut iter = client.iter_messages(bot_peer).limit(8);
         let mut found_new = false;
-        while let Ok(Some(msg)) = iter.next().await {
-            if msg.id() <= sent_id {
-                break;
-            }
-            if !msg.outgoing() {
-                let txt = msg.text().trim().to_string();
-                if !txt.is_empty() && !replies.iter().any(|(id, _)| *id == msg.id()) {
-                    replies.push((msg.id(), txt));
-                    found_new = true;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), iter.next()).await {
+                Ok(Ok(Some(msg))) => {
+                    if msg.id() <= sent_id {
+                        break;
+                    }
+                    if !msg.outgoing() {
+                        let txt = msg.text().trim().to_string();
+                        if !txt.is_empty() && !replies.iter().any(|(id, _)| *id == msg.id()) {
+                            replies.push((msg.id(), txt));
+                            found_new = true;
+                        }
+                    }
+                }
+                Ok(Ok(None)) | Err(_) => break,
+                Ok(Err(e)) => {
+                    if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                        lease.invalidate().await;
+                        return RestrictionCheckResult {
+                            status: if is_auth_invalid_error(&e) {
+                                "登录失效".into()
+                            } else {
+                                "检测失败".into()
+                            },
+                            note: safe_invocation_error(&e),
+                            raw: String::new(),
+                            until: String::new(),
+                            checked_at,
+                        };
+                    }
+                    break;
                 }
             }
         }
@@ -828,7 +861,7 @@ pub async fn check_username_for_account(
             Err(WaitOutcome::Stopped) => return (false, candidate, "已停止".into()),
             Err(WaitOutcome::Error(e)) => {
                 let msg = safe_invocation_error(&e);
-                if is_auth_invalid_error(&e) {
+                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                     lease.invalidate().await;
                     return (false, candidate, msg);
                 }
@@ -1286,6 +1319,8 @@ pub struct PendingLogin {
     pub is_qr: bool,
     pub login_token: Option<LoginToken>,
     pub password_token: Option<PasswordToken>,
+    /// 标记已进入 2FA 云密码阶段：若 `check_password` 因网络超时/限流失败消费了旧 `PasswordToken`，重试时可自动调用 `GetPassword` 刷新
+    pub awaiting_password: bool,
     pub connection: AccountConnection,
     pub created_at: Instant,
 }
@@ -1485,6 +1520,7 @@ impl PhoneLoginManager {
             is_qr: false,
             login_token: Some(token),
             password_token: None,
+            awaiting_password: false,
             connection,
             created_at: Instant::now(),
         }));
@@ -1516,15 +1552,39 @@ impl PhoneLoginManager {
 
         let mut guard = entry.lock().await;
         ensure_pending_login_owner(&guard.owner, actor, is_admin)?;
-        let trimmed = secret.trim();
-        if trimmed.is_empty() {
-            return Err(AppError::bad_request("请输入验证码或两步验证密码"));
+
+        let in_password_stage = guard.password_token.is_some() || guard.awaiting_password;
+        if in_password_stage {
+            // Telegram 2FA 云密码允许首尾空格，不得 trim 篡改原始密码
+            if secret.is_empty() {
+                return Err(AppError::bad_request("请输入两步验证密码"));
+            }
+        } else if secret.trim().is_empty() {
+            return Err(AppError::bad_request("请输入登录验证码"));
         }
 
-        let user = if let Some(pw_token) = guard.password_token.take() {
+        let user = if in_password_stage {
+            let pw_token = match guard.password_token.take() {
+                Some(tok) => tok,
+                None => {
+                    // 上一次 2FA 校验超时或遇到瞬时网络/限流错误后，重新拉取一次性 SRP PasswordToken 支持无痛重试
+                    let pw_res = tokio::time::timeout(
+                        Duration::from_secs(20),
+                        guard
+                            .managed
+                            .client
+                            .invoke(&tl::functions::account::GetPassword {}),
+                    )
+                    .await
+                    .map_err(|_| AppError::bad_request("刷新两步验证参数超时，请重试"))?
+                    .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+                    let tl::enums::account::Password::Password(pw) = pw_res;
+                    PasswordToken::new(pw)
+                }
+            };
             match tokio::time::timeout(
                 Duration::from_secs(25),
-                guard.managed.client.check_password(pw_token, trimmed.as_bytes()),
+                guard.managed.client.check_password(pw_token, secret.as_bytes()),
             )
             .await
             {
@@ -1537,12 +1597,13 @@ impl PhoneLoginManager {
                     return Err(AppError::bad_request(safe_invocation_error(&e)));
                 }
                 Ok(Err(e)) => return Err(AppError::bad_request(e.to_string())),
-                Err(_) => return Err(AppError::bad_request("验证两步验证密码超时")),
+                Err(_) => return Err(AppError::bad_request("验证两步验证密码超时，可直接重试提交")),
             }
         } else if let Some(ref code_tok) = guard.login_token {
+            let trimmed_code = secret.trim();
             match tokio::time::timeout(
                 Duration::from_secs(25),
-                guard.managed.client.sign_in(code_tok, trimmed),
+                guard.managed.client.sign_in(code_tok, trimmed_code),
             )
             .await
             {
@@ -1552,6 +1613,7 @@ impl PhoneLoginManager {
                     // 验证码阶段已完成，立即清空 login_token，防止后续 2FA 超时重试误把两步密码当验证码发出
                     guard.login_token = None;
                     guard.password_token = Some(pw_tok);
+                    guard.awaiting_password = true;
                     return Ok(PhoneLoginStepResult {
                         login_id: login_id.to_string(),
                         stage: "password_required".into(),
@@ -1698,6 +1760,7 @@ impl PhoneLoginManager {
             is_qr: true,
             login_token: None,
             password_token: None,
+            awaiting_password: false,
             connection,
             created_at: Instant::now(),
         }));
@@ -1731,14 +1794,18 @@ impl PhoneLoginManager {
 
         let mut guard = entry.lock().await;
         ensure_pending_login_owner(&guard.owner, actor, is_admin)?;
-        if let Some(ref pw_tok) = guard.password_token {
+        if guard.password_token.is_some() || guard.awaiting_password {
             return Ok(QrLoginStepResult {
                 login_id: login_id.to_string(),
                 stage: "password_required".into(),
                 qr_url: None,
                 expires_at: None,
                 note: "扫码已确认，该账号开启了两步验证（2FA），请输入云密码完成登录。".into(),
-                hint: pw_tok.hint().map(|s| s.to_string()),
+                hint: guard
+                    .password_token
+                    .as_ref()
+                    .and_then(|t| t.hint())
+                    .map(|s| s.to_string()),
                 account: None,
             });
         }
@@ -1838,6 +1905,7 @@ impl PhoneLoginManager {
                 let pw_tok = PasswordToken::new(pw);
                 let hint = pw_tok.hint().map(|s| s.to_string());
                 guard.password_token = Some(pw_tok);
+                guard.awaiting_password = true;
                 Ok(QrLoginStepResult {
                     login_id: login_id.to_string(),
                     stage: "password_required".into(),
@@ -2020,7 +2088,7 @@ pub async fn kick_account_devices(
         {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
-                if is_auth_invalid_error(&e) {
+                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                     lease.invalidate().await;
                 }
                 return Err(AppError::bad_request(safe_invocation_error(&e)));
@@ -2038,7 +2106,7 @@ pub async fn kick_account_devices(
         {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
-                if is_auth_invalid_error(&e) {
+                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                     lease.invalidate().await;
                 }
                 return Err(AppError::bad_request(safe_invocation_error(&e)));
@@ -2273,7 +2341,7 @@ pub async fn apply_account_privacy(
         {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
-                if is_auth_invalid_error(&e) {
+                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                     lease.invalidate().await;
                 }
                 return Err(AppError::bad_request(format!(
@@ -2307,7 +2375,7 @@ pub async fn apply_account_privacy(
         {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
-                if is_auth_invalid_error(&e) {
+                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                     lease.invalidate().await;
                 }
                 return Err(AppError::bad_request(format!(
@@ -2332,7 +2400,7 @@ pub async fn apply_account_privacy(
         {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
-                if is_auth_invalid_error(&e) {
+                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                     lease.invalidate().await;
                 }
                 return Err(AppError::bad_request(format!(
@@ -2357,7 +2425,7 @@ pub async fn apply_account_privacy(
         {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
-                if is_auth_invalid_error(&e) {
+                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                     lease.invalidate().await;
                 }
                 return Err(AppError::bad_request(format!(

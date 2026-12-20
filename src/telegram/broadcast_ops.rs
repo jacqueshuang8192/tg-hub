@@ -254,6 +254,11 @@ pub async fn resolve_forward_source(
             .ok_or_else(|| {
                 AppError::bad_request("无法读取该频道，请确认链接以及当前账号的访问权限")
             })?;
+            if let grammers_client::peer::Peer::Channel(ref ch) = peer {
+                if ch.raw.noforwards {
+                    return Err(AppError::bad_request("该来源频道已开启内容保护，禁止转发"));
+                }
+            }
             let pref = peer
                 .to_ref()
                 .await
@@ -454,9 +459,28 @@ pub async fn send_broadcast_item<R>(
 where
     R: FnMut(&str, u64),
 {
-    if info.is_broadcast && !info.can_post {
+    if !info.can_post {
+        if info.is_broadcast {
+            return SendOutcome::DefinitiveFailure {
+                note: "频道 · 当前账号没有发布消息权限".into(),
+                auto_left: false,
+            };
+        }
+        if auto_leave && !info.is_creator {
+            let (leave_state, leave_note) = leave_one_group(client, info, target_peer).await;
+            let suffix = match leave_state.as_str() {
+                "成功" => "；Telegram 已确认自动退出禁言/只读群聊".to_string(),
+                "跳过" => format!("；{leave_note}"),
+                "结果未知" => "；退群结果未知，请核实，未重试".to_string(),
+                _ => format!("；自动退群失败：{leave_note}"),
+            };
+            return SendOutcome::DefinitiveFailure {
+                note: format!("群组 · 当前账号已被禁言或无发言权限{suffix}"),
+                auto_left: leave_state == "成功",
+            };
+        }
         return SendOutcome::DefinitiveFailure {
-            note: "频道 · 当前账号没有发布消息权限".into(),
+            note: "群组 · 当前账号已被禁言或无发言权限（已跳过发送）".into(),
             auto_left: false,
         };
     }

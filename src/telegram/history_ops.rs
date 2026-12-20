@@ -23,9 +23,12 @@ use grammers_tl_types as tl;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use crate::error::{AppError, AppResult, safe_invocation_error};
+use crate::error::{
+    AppError, AppResult, is_account_frozen_error, is_auth_invalid_error, safe_invocation_error,
+};
 use crate::models::{AccountRecord, AppSettings};
 use crate::telegram::client::ManagedClient;
+use crate::telegram::group_ops::{channel_can_post, chat_can_post};
 
 /// 历史消息连接池允许同时驻留的最大账号长连接数（超出时按 LRU 淘汰最久未用连接）。
 const MAX_CACHED_HISTORY_CLIENTS: usize = 24;
@@ -800,6 +803,7 @@ fn message_to_item(msg: &Message) -> ChatMessageItem {
 fn dialog_to_summary(dialog: &Dialog) -> Option<DialogSummary> {
     let peer_ref = dialog.peer_ref();
     let dialog_id = peer_ref.id.bot_api_dialog_id()?;
+    let now_ts = chrono::Utc::now().timestamp();
 
     let (unread_count, pinned, archived) = match &dialog.raw {
         tl::enums::Dialog::Dialog(d) => (d.unread_count, d.pinned, d.folder_id == Some(1)),
@@ -872,16 +876,7 @@ fn dialog_to_summary(dialog: &Dialog) -> Option<DialogSummary> {
                 return None;
             }
             let is_broadcast = raw.broadcast;
-            let can_post = if is_broadcast {
-                raw.creator
-                    || raw
-                        .admin_rights
-                        .as_ref()
-                        .map(|tl::enums::ChatAdminRights::Rights(r)| r.post_messages)
-                        .unwrap_or(false)
-            } else {
-                true
-            };
+            let can_post = channel_can_post(raw, now_ts);
             let title = if raw.title.is_empty() {
                 if is_broadcast { "未命名频道" } else { "未命名群组" }.to_string()
             } else {
@@ -906,7 +901,7 @@ fn dialog_to_summary(dialog: &Dialog) -> Option<DialogSummary> {
                     return None;
                 }
                 (
-                    "group".to_string(),
+                    if raw.broadcast { "channel" } else { "group" }.to_string(),
                     "channel".to_string(),
                     raw.access_hash,
                     if raw.title.is_empty() {
@@ -919,11 +914,11 @@ fn dialog_to_summary(dialog: &Dialog) -> Option<DialogSummary> {
                     false,
                     false,
                     false,
-                    true,
+                    channel_can_post(raw, now_ts),
                 )
             }
             tl::enums::Chat::Chat(raw) => {
-                if raw.left || raw.deactivated {
+                if raw.left || raw.deactivated || raw.migrated_to.is_some() {
                     return None;
                 }
                 (
@@ -940,7 +935,7 @@ fn dialog_to_summary(dialog: &Dialog) -> Option<DialogSummary> {
                     false,
                     false,
                     false,
-                    true,
+                    chat_can_post(raw, now_ts),
                 )
             }
             _ => return None,
@@ -1013,7 +1008,7 @@ pub async fn fetch_all_dialogs(
             }
             Ok(Ok(None)) => break,
             Ok(Err(e)) => {
-                if out.is_empty() {
+                if out.is_empty() || is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                     return Err(AppError::bad_request(safe_invocation_error(&e)));
                 }
                 complete = false;
@@ -1391,24 +1386,51 @@ pub async fn pin_dialog_message(
     Ok(())
 }
 
+/// 清洗用户输入的 `@username` 或各形态 `t.me` / `telegram.me` / `telegram.dog` 链接（含 BOM/零宽字符与大小写兼容）。
+pub(crate) fn normalize_telegram_username_input(raw_input: &str) -> String {
+    fn strip_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+        let head = input.get(..prefix.len())?;
+        if head.eq_ignore_ascii_case(prefix) {
+            Some(&input[prefix.len()..])
+        } else {
+            None
+        }
+    }
+    let mut s = raw_input
+        .trim()
+        .trim_matches(|c: char| matches!(c, '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}'))
+        .trim();
+    if let Some(rest) = strip_ci(s, "https://").or_else(|| strip_ci(s, "http://")) {
+        s = rest;
+    }
+    if let Some(rest) = strip_ci(s, "www.") {
+        s = rest;
+    }
+    for domain in ["t.me/", "telegram.me/", "telegram.dog/"] {
+        if let Some(rest) = strip_ci(s, domain) {
+            s = rest;
+            break;
+        }
+    }
+    s.trim_start_matches('@')
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
 /// Resolve a `@username` or `t.me/username` to open or start a direct chat/group/channel dialog.
 pub async fn resolve_peer_to_dialog(
     client: &Client,
     raw_input: &str,
 ) -> AppResult<(DialogSummary, PeerRef)> {
-    let cleaned = raw_input
-        .trim()
-        .trim_start_matches("https://t.me/")
-        .trim_start_matches("http://t.me/")
-        .trim_start_matches("t.me/")
-        .trim_start_matches('@')
-        .split(['/', '?'])
-        .next()
-        .unwrap_or("")
-        .trim();
+    let cleaned_owned = normalize_telegram_username_input(raw_input);
+    let cleaned = cleaned_owned.as_str();
     if cleaned.len() < 3 {
         return Err(AppError::bad_request("请输入有效的 @用户名（至少 3 个字符）"));
     }
+    let now_ts = chrono::Utc::now().timestamp();
 
     let peer = tokio::time::timeout(Duration::from_secs(20), client.resolve_username(cleaned))
         .await
@@ -1459,16 +1481,7 @@ pub async fn resolve_peer_to_dialog(
             }
             Peer::Channel(ch) => {
                 let raw = &ch.raw;
-                let can_post = if raw.broadcast {
-                    raw.creator
-                        || raw
-                            .admin_rights
-                            .as_ref()
-                            .map(|tl::enums::ChatAdminRights::Rights(r)| r.post_messages)
-                            .unwrap_or(false)
-                } else {
-                    true
-                };
+                let can_post = channel_can_post(raw, now_ts);
                 (
                     if raw.broadcast { "channel" } else { "group" }.to_string(),
                     "channel".to_string(),
@@ -1483,9 +1496,12 @@ pub async fn resolve_peer_to_dialog(
                 )
             }
             Peer::Group(g) => {
-                let (peer_kind, access_hash) = match &g.raw {
-                    tl::enums::Chat::Channel(ch) => ("channel", ch.access_hash),
-                    _ => ("group", None),
+                let (peer_kind, access_hash, can_post) = match &g.raw {
+                    tl::enums::Chat::Channel(ch) => {
+                        ("channel", ch.access_hash, channel_can_post(ch, now_ts))
+                    }
+                    tl::enums::Chat::Chat(ch) => ("chat", None, chat_can_post(ch, now_ts)),
+                    _ => ("chat", None, true),
                 };
                 (
                     "group".to_string(),
@@ -1497,7 +1513,7 @@ pub async fn resolve_peer_to_dialog(
                     false,
                     false,
                     false,
-                    true,
+                    can_post,
                 )
             }
             _ => return Err(AppError::bad_request("不支持的对话目标类型")),

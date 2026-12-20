@@ -13624,3 +13624,200 @@ fn test_round75_snapshot_preserves_rbac_tags_and_like_escape() {
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&dst);
 }
+
+#[test]
+fn test_round77_group_can_post_rights_and_username_normalization() {
+    use crate::telegram::group_ops::{channel_can_post, chat_can_post, rights_forbid_sending};
+    use crate::telegram::history_ops::normalize_telegram_username_input;
+    use grammers_tl_types as tl;
+
+    let make_rights = |send_messages: bool, until_date: i32| {
+        Some(tl::enums::ChatBannedRights::Rights(
+            tl::types::ChatBannedRights {
+                view_messages: false,
+                send_messages,
+                send_media: false,
+                send_stickers: false,
+                send_gifs: false,
+                send_games: false,
+                send_inline: false,
+                embed_links: false,
+                send_polls: false,
+                change_info: false,
+                invite_users: false,
+                pin_messages: false,
+                manage_topics: false,
+                send_photos: false,
+                send_videos: false,
+                send_roundvideos: false,
+                send_audios: false,
+                send_voices: false,
+                send_docs: false,
+                send_plain: false,
+                edit_rank: false,
+                send_reactions: false,
+                manage_linked_peers: false,
+                until_date,
+            },
+        ))
+    };
+
+    let make_admin = |post_messages: bool| {
+        Some(tl::enums::ChatAdminRights::Rights(
+            tl::types::ChatAdminRights {
+                change_info: false,
+                post_messages,
+                edit_messages: false,
+                delete_messages: false,
+                ban_users: false,
+                invite_users: false,
+                pin_messages: false,
+                add_admins: false,
+                anonymous: false,
+                manage_call: false,
+                other: true,
+                manage_topics: false,
+                post_stories: false,
+                edit_stories: false,
+                delete_stories: false,
+                manage_direct_messages: false,
+                manage_ranks: false,
+                manage_linked_peers: false,
+                manage_welcome_messages: false,
+            },
+        ))
+    };
+
+    let now_ts: i64 = 1_750_000_000;
+    assert!(!rights_forbid_sending(&None, now_ts));
+    assert!(!rights_forbid_sending(&make_rights(false, 0), now_ts));
+    assert!(rights_forbid_sending(&make_rights(true, 0), now_ts));
+    assert!(rights_forbid_sending(&make_rights(true, i32::MAX), now_ts));
+    assert!(rights_forbid_sending(&make_rights(true, (now_ts + 600) as i32), now_ts));
+    assert!(!rights_forbid_sending(&make_rights(true, (now_ts - 60) as i32), now_ts));
+
+    let base_channel = || tl::types::Channel {
+        creator: false,
+        left: false,
+        broadcast: false,
+        verified: false,
+        megagroup: true,
+        restricted: false,
+        signatures: false,
+        min: false,
+        scam: false,
+        has_link: false,
+        has_geo: false,
+        slowmode_enabled: false,
+        call_active: false,
+        call_not_empty: false,
+        fake: false,
+        gigagroup: false,
+        noforwards: false,
+        join_to_send: false,
+        join_request: false,
+        forum: false,
+        stories_hidden: false,
+        stories_hidden_min: false,
+        stories_unavailable: false,
+        signature_profiles: false,
+        autotranslation: false,
+        broadcast_messages_allowed: false,
+        monoforum: false,
+        forum_tabs: false,
+        in_news: false,
+        forum_sidebar: false,
+        id: 1001,
+        access_hash: Some(99),
+        title: "测试超级群".into(),
+        username: None,
+        photo: tl::enums::ChatPhoto::Empty,
+        date: 1_700_000_000,
+        restriction_reason: None,
+        admin_rights: None,
+        banned_rights: None,
+        default_banned_rights: None,
+        participants_count: Some(50),
+        usernames: None,
+        stories_max_id: None,
+        color: None,
+        profile_color: None,
+        emoji_status: None,
+        level: None,
+        subscription_until_date: None,
+        bot_verification_icon: None,
+        send_paid_messages_stars: None,
+        linked_monoforum_id: None,
+        linked_community_id: None,
+        pinned_msg_id: None,
+    };
+
+    // 1. 超级群正常可发言
+    assert!(channel_can_post(&base_channel(), now_ts));
+
+    // 2. 超级群被全员禁言或个人禁言（永久/未到期）=> 不可发言；已到期禁言 => 恢复可发言
+    let mut muted = base_channel();
+    muted.default_banned_rights = make_rights(true, 0);
+    assert!(!channel_can_post(&muted, now_ts));
+    muted.admin_rights = make_admin(false);
+    assert!(channel_can_post(&muted, now_ts), "admin overrides default banned rights");
+
+    let mut self_muted = base_channel();
+    self_muted.banned_rights = make_rights(true, (now_ts + 3600) as i32);
+    assert!(!channel_can_post(&self_muted, now_ts));
+    self_muted.banned_rights = make_rights(true, (now_ts - 10) as i32);
+    assert!(channel_can_post(&self_muted, now_ts));
+
+    // 3. 大群只读模式（gigagroup）仅群主/管理员可发
+    let mut giga = base_channel();
+    giga.gigagroup = true;
+    assert!(!channel_can_post(&giga, now_ts));
+    giga.creator = true;
+    assert!(channel_can_post(&giga, now_ts));
+
+    // 4. 广播频道需群主或具备 post_messages 权限
+    let mut bc = base_channel();
+    bc.broadcast = true;
+    bc.megagroup = false;
+    assert!(!channel_can_post(&bc, now_ts));
+    bc.admin_rights = make_admin(false);
+    assert!(!channel_can_post(&bc, now_ts));
+    bc.admin_rights = make_admin(true);
+    assert!(channel_can_post(&bc, now_ts));
+
+    // 5. 普通群全员禁言判断与管理员豁免
+    let mut basic = tl::types::Chat {
+        creator: false,
+        left: false,
+        deactivated: false,
+        call_active: false,
+        call_not_empty: false,
+        noforwards: false,
+        id: 2001,
+        title: "普通群".into(),
+        photo: tl::enums::ChatPhoto::Empty,
+        participants_count: 10,
+        date: 1_700_000_000,
+        version: 1,
+        migrated_to: None,
+        admin_rights: None,
+        default_banned_rights: make_rights(true, 0),
+    };
+    assert!(!chat_can_post(&basic, now_ts));
+    basic.creator = true;
+    assert!(chat_can_post(&basic, now_ts));
+
+    // 6. 用户名清洗：兼容 BOM/零宽字符、大小写、www/telegram.me/telegram.dog 与路径参数
+    assert_eq!(
+        normalize_telegram_username_input("\u{feff}HTTPS://WWW.TELEGRAM.DOG/Demo_User?start=1"),
+        "Demo_User"
+    );
+    assert_eq!(
+        normalize_telegram_username_input("  http://telegram.me/Sales_Bot/123#frag "),
+        "Sales_Bot"
+    );
+    assert_eq!(
+        normalize_telegram_username_input("\u{200b}@Alice_01"),
+        "Alice_01"
+    );
+}

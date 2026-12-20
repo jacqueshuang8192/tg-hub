@@ -21,12 +21,55 @@ use crate::telegram::history_ops::HistoryClientPool;
 use crate::telegram::limiter::{BroadcastLimiter, WaitOutcome, request_with_wait};
 use crate::telegram::parser::parse_group_targets;
 
+/// 判断 Telegram `ChatBannedRights` 当前是否禁止发送消息（永久封禁或仍在禁言有效期内）。
+pub(crate) fn rights_forbid_sending(
+    rights: &Option<tl::enums::ChatBannedRights>,
+    now_ts: i64,
+) -> bool {
+    let Some(tl::enums::ChatBannedRights::Rights(r)) = rights else {
+        return false;
+    };
+    if !r.send_messages {
+        return false;
+    }
+    r.until_date == 0 || r.until_date == i32::MAX || (r.until_date as i64) > now_ts
+}
+
+/// 精确计算当前账号在超级群/频道内是否允许发言（综合广播频道权限、大群只读模式、个人禁言与全员禁言）。
+pub(crate) fn channel_can_post(raw: &tl::types::Channel, now_ts: i64) -> bool {
+    if raw.broadcast {
+        return raw.creator
+            || raw
+                .admin_rights
+                .as_ref()
+                .map(|tl::enums::ChatAdminRights::Rights(r)| r.post_messages)
+                .unwrap_or(false);
+    }
+    if raw.creator || raw.admin_rights.is_some() {
+        return true;
+    }
+    if raw.gigagroup {
+        return false;
+    }
+    !rights_forbid_sending(&raw.banned_rights, now_ts)
+        && !rights_forbid_sending(&raw.default_banned_rights, now_ts)
+}
+
+/// 精确计算当前账号在普通群组内是否允许发言（综合群主/管理员豁免与全员禁言状态）。
+pub(crate) fn chat_can_post(raw: &tl::types::Chat, now_ts: i64) -> bool {
+    if raw.creator || raw.admin_rights.is_some() {
+        return true;
+    }
+    !rights_forbid_sending(&raw.default_banned_rights, now_ts)
+}
+
 /// Extract `JoinedGroupInfo` from a grammers `Dialog` if it represents a joined group or channel.
 pub fn dialog_to_joined_group(dialog: &Dialog) -> Option<(JoinedGroupInfo, PeerRef)> {
     let archived = match &dialog.raw {
         tl::enums::Dialog::Dialog(d) => d.folder_id == Some(1),
         _ => false,
     };
+    let now_ts = chrono::Utc::now().timestamp();
 
     match dialog.peer() {
         Peer::Channel(ch) => {
@@ -51,16 +94,7 @@ pub fn dialog_to_joined_group(dialog: &Dialog) -> Option<(JoinedGroupInfo, PeerR
             } else {
                 "成员"
             };
-            let can_post = if raw.broadcast {
-                is_creator
-                    || raw
-                        .admin_rights
-                        .as_ref()
-                        .map(|tl::enums::ChatAdminRights::Rights(r)| r.post_messages)
-                        .unwrap_or(false)
-            } else {
-                true
-            };
+            let can_post = channel_can_post(raw, now_ts);
             let group_type = if raw.broadcast {
                 "频道"
             } else {
@@ -129,14 +163,14 @@ pub fn dialog_to_joined_group(dialog: &Dialog) -> Option<(JoinedGroupInfo, PeerR
                             role: role.into(),
                             archived,
                             is_creator,
-                            is_broadcast: false,
-                            can_post: true,
+                            is_broadcast: raw.broadcast,
+                            can_post: channel_can_post(raw, now_ts),
                         },
                         peer_ref,
                     ))
                 }
                 tl::enums::Chat::Chat(raw) => {
-                    if raw.left || raw.deactivated {
+                    if raw.left || raw.deactivated || raw.migrated_to.is_some() {
                         return None;
                     }
                     let is_creator = raw.creator;
@@ -165,7 +199,7 @@ pub fn dialog_to_joined_group(dialog: &Dialog) -> Option<(JoinedGroupInfo, PeerR
                             archived,
                             is_creator,
                             is_broadcast: false,
-                            can_post: true,
+                            can_post: chat_can_post(raw, now_ts),
                         },
                         peer_ref,
                     ))
@@ -201,7 +235,7 @@ pub async fn fetch_joined_groups_with_client(
             Ok(Ok(None)) => break,
             Ok(Err(e)) => {
                 let msg = safe_invocation_error(&e);
-                if is_auth_invalid_error(&e) || groups.is_empty() {
+                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) || groups.is_empty() {
                     return Err(AppError::bad_request(msg));
                 }
                 return Ok((false, msg, groups));
@@ -959,6 +993,11 @@ pub async fn leave_one_group(
 
     match res {
         Ok(Ok(())) => ("成功".into(), "Telegram 已确认退出群组".into()),
+        Ok(Err(grammers_mtsender::InvocationError::Rpc(ref rpc)))
+            if rpc.name == "USER_NOT_PARTICIPANT" =>
+        {
+            ("跳过".into(), "当前账号已不在该群组内".into())
+        }
         Ok(Err(e)) => ("失败".into(), safe_invocation_error(&e)),
         Err(_) => (
             "结果未知".into(),
@@ -1016,7 +1055,12 @@ where
         Ok(()) => ("成功".into(), "Telegram 已确认退出群组".into()),
         Err(WaitOutcome::Stopped) => ("已停止".into(), "退群任务已停止".into()),
         Err(WaitOutcome::Error(e)) => {
-            if crate::error::is_uncertain_network_error(&e) {
+            if matches!(
+                &e,
+                grammers_mtsender::InvocationError::Rpc(rpc) if rpc.name == "USER_NOT_PARTICIPANT"
+            ) {
+                ("跳过".into(), "当前账号已不在该群组内".into())
+            } else if crate::error::is_uncertain_network_error(&e) {
                 (
                     "结果未知".into(),
                     format!("{}；请核实群组状态，未自动重试", safe_invocation_error(&e)),
@@ -1120,45 +1164,52 @@ pub async fn precheck_group_targets(client: &Client, targets: &[GroupTarget]) ->
                         let is_bc = c.raw.broadcast;
                         let et = if is_bc { "频道" } else { "群组" };
                         let already = !c.raw.left;
-                        LinkPrecheckItem {
-                            link: target.link.clone(),
-                            label: target.label.clone(),
-                            target_kind,
-                            status: if already { "already_joined" } else { "ok" }.into(),
-                            entity_type: et.into(),
-                            title: c.raw.title.clone(),
-                            participants_count: c.raw.participants_count,
-                            request_needed: false,
-                            is_broadcast: is_bc,
-                            note: if already {
-                                format!("探测号已在该{et}内")
-                            } else {
-                                format!("有效公开{et}")
-                            },
-                        }
-                    }
-                    Ok(Ok(Some(Peer::Group(g)))) => {
-                        let (title, et, is_bc, cnt) = chat_meta_from_tl(&g.raw);
-                        let left = match &g.raw {
-                            tl::enums::Chat::Channel(ch) => ch.left,
-                            tl::enums::Chat::Chat(ch) => ch.left,
-                            _ => true,
+                        let req_needed = c.raw.join_request;
+                        let (status, note) = if already {
+                            ("already_joined", format!("探测号已在该{et}内"))
+                        } else if req_needed {
+                            ("approval_required", format!("公开{et}需管理员审批加入"))
+                        } else {
+                            ("ok", format!("有效公开{et}"))
                         };
                         LinkPrecheckItem {
                             link: target.link.clone(),
                             label: target.label.clone(),
                             target_kind,
-                            status: if !left { "already_joined" } else { "ok" }.into(),
+                            status: status.into(),
+                            entity_type: et.into(),
+                            title: c.raw.title.clone(),
+                            participants_count: c.raw.participants_count,
+                            request_needed: req_needed,
+                            is_broadcast: is_bc,
+                            note,
+                        }
+                    }
+                    Ok(Ok(Some(Peer::Group(g)))) => {
+                        let (title, et, is_bc, cnt) = chat_meta_from_tl(&g.raw);
+                        let (left, req_needed) = match &g.raw {
+                            tl::enums::Chat::Channel(ch) => (ch.left, ch.join_request),
+                            tl::enums::Chat::Chat(ch) => (ch.left, false),
+                            _ => (true, false),
+                        };
+                        let (status, note) = if !left {
+                            ("already_joined", "探测号已在该群内".to_string())
+                        } else if req_needed {
+                            ("approval_required", "公开群组需管理员审批加入".to_string())
+                        } else {
+                            ("ok", "有效公开群组".to_string())
+                        };
+                        LinkPrecheckItem {
+                            link: target.link.clone(),
+                            label: target.label.clone(),
+                            target_kind,
+                            status: status.into(),
                             entity_type: et,
                             title,
                             participants_count: cnt,
-                            request_needed: false,
+                            request_needed: req_needed,
                             is_broadcast: is_bc,
-                            note: if !left {
-                                "探测号已在该群内".into()
-                            } else {
-                                "有效公开群组".into()
-                            },
+                            note,
                         }
                     }
                     Ok(Ok(Some(_))) => LinkPrecheckItem {

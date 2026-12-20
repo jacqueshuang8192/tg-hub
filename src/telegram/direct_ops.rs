@@ -343,14 +343,34 @@ where
 
     let mut seen_users = HashSet::new();
 
-    // 1. Establish latest message ID boundary
+    // 1. Establish latest message ID boundary (never default watermark to 0 on transient RPC/timeout error)
     let mut boundary_id: i32 = 0;
+    let mut cursor_initialized = false;
     {
         let mut latest_iter = client.iter_messages(peer_ref).limit(1);
-        if let Ok(Ok(Some(msg))) =
-            tokio::time::timeout(Duration::from_secs(20), latest_iter.next()).await
-        {
-            boundary_id = msg.id();
+        match tokio::time::timeout(Duration::from_secs(20), latest_iter.next()).await {
+            Ok(Ok(Some(msg))) => {
+                boundary_id = msg.id();
+                cursor_initialized = true;
+            }
+            Ok(Ok(None)) => {
+                // Group has no messages yet
+                cursor_initialized = true;
+            }
+            Ok(Err(e)) => {
+                let fatal_group_loss = matches!(
+                    &e,
+                    grammers_mtsender::InvocationError::Rpc(rpc)
+                        if matches!(
+                            rpc.name.as_str(),
+                            "CHANNEL_PRIVATE" | "USER_BANNED_IN_CHANNEL" | "CHAT_FORBIDDEN"
+                        )
+                );
+                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) || fatal_group_loss {
+                    return Err(AppError::bad_request(safe_invocation_error(&e)));
+                }
+            }
+            Err(_) => {}
         }
     }
 
@@ -376,7 +396,7 @@ where
                         boundary_id = msg.id();
                     }
                     prog.scanned += 1;
-                    process_message_author(
+                    if !process_message_author(
                         &msg,
                         &source_group_title,
                         &own_ids,
@@ -387,12 +407,18 @@ where
                         &mut prog,
                         &tx,
                     )
-                    .await;
+                    .await
+                    {
+                        return Ok(());
+                    }
                     if prog.scanned % 20 == 0 {
                         on_progress(&prog);
                     }
                 }
-                Ok(Ok(None)) => break,
+                Ok(Ok(None)) => {
+                    cursor_initialized = true;
+                    break;
+                }
                 Ok(Err(e)) => {
                     if let Some(wait) = extract_wait_error(&e) {
                         let secs = match wait {
@@ -427,8 +453,67 @@ where
             _ = cancel.cancelled() => break,
             _ = tokio::time::sleep(Duration::from_secs(3)) => {}
         }
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || tx.is_closed() {
             break;
+        }
+
+        // 若冷启动水位尚未成功锚定（例如启动瞬时超时），先做轻量 limit(1) 锚定，绝不将历史旧消息误当新消息触发私发
+        if !cursor_initialized {
+            let mut probe = client.iter_messages(peer_ref).limit(1);
+            match tokio::time::timeout(Duration::from_secs(20), probe.next()).await {
+                Ok(Ok(Some(msg))) => {
+                    cursor_id = msg.id();
+                    cursor_initialized = true;
+                    consecutive_poll_errors = 0;
+                }
+                Ok(Ok(None)) => {
+                    cursor_id = 0;
+                    cursor_initialized = true;
+                    consecutive_poll_errors = 0;
+                }
+                Ok(Err(e)) => {
+                    if let Some(wait) = extract_wait_error(&e) {
+                        let secs = match wait {
+                            crate::error::WaitKind::FloodWait(s)
+                            | crate::error::WaitKind::SlowModeWait(s) => s,
+                        };
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(secs.min(60))) => {}
+                        }
+                        continue;
+                    }
+                    let msg = safe_invocation_error(&e);
+                    let fatal_group_loss = matches!(
+                        &e,
+                        grammers_mtsender::InvocationError::Rpc(rpc)
+                            if matches!(
+                                rpc.name.as_str(),
+                                "CHANNEL_PRIVATE" | "USER_BANNED_IN_CHANNEL" | "CHAT_FORBIDDEN"
+                            )
+                    );
+                    if is_auth_invalid_error(&e) || is_account_frozen_error(&e) || fatal_group_loss {
+                        return Err(AppError::bad_request(msg));
+                    }
+                    consecutive_poll_errors = consecutive_poll_errors.saturating_add(1);
+                    last_poll_err = msg;
+                    if consecutive_poll_errors >= 8 {
+                        return Err(AppError::bad_request(format!(
+                            "群聊监听连续 {consecutive_poll_errors} 次网络异常，已停止监听以防假活（最后错误：{last_poll_err}）"
+                        )));
+                    }
+                }
+                Err(_) => {
+                    consecutive_poll_errors = consecutive_poll_errors.saturating_add(1);
+                    last_poll_err = "初始化群聊水位超时".to_string();
+                    if consecutive_poll_errors >= 8 {
+                        return Err(AppError::bad_request(format!(
+                            "群聊监听连续 {consecutive_poll_errors} 次网络异常，已停止监听以防假活（最后错误：{last_poll_err}）"
+                        )));
+                    }
+                }
+            }
+            continue;
         }
 
         // Drain all new messages with id > cursor_id in batches of up to 100
@@ -503,12 +588,13 @@ where
         if !batch.is_empty() {
             // Process oldest-to-newest
             batch.reverse();
+            let mut receiver_closed = false;
             for msg in &batch {
                 if msg.id() > cursor_id {
                     cursor_id = msg.id();
                 }
                 prog.scanned += 1;
-                process_message_author(
+                if !process_message_author(
                     msg,
                     &source_group_title,
                     &own_ids,
@@ -519,15 +605,23 @@ where
                     &mut prog,
                     &tx,
                 )
-                .await;
+                .await
+                {
+                    receiver_closed = true;
+                    break;
+                }
             }
             on_progress(&prog);
+            if receiver_closed {
+                break;
+            }
         }
     }
 
     Ok(())
 }
 
+/// 返回 `false` 表示下游发送通道已关闭，调用方可立即退出监听循环以防空转。
 #[allow(clippy::too_many_arguments)]
 async fn process_message_author(
     msg: &grammers_client::message::Message,
@@ -539,11 +633,11 @@ async fn process_message_author(
     seen_users: &mut HashSet<i64>,
     prog: &mut ReadProgress,
     tx: &mpsc::Sender<DirectRecipient>,
-) {
+) -> bool {
     // Skip service messages
     if msg.action().is_some() {
         prog.filtered += 1;
-        return;
+        return true;
     }
 
     // Keyword & exclude-keyword filter
@@ -555,12 +649,12 @@ async fn process_message_author(
             }
             None => {
                 prog.unmatched += 1;
-                return;
+                return true;
             }
         }
     } else if !matcher.exclude_plain.is_empty() && !matcher.is_match(msg.text()) {
         prog.filtered += 1;
-        return;
+        return true;
     } else {
         String::new()
     };
@@ -570,33 +664,33 @@ async fn process_message_author(
         _ => {
             prog.unavailable += 1;
             prog.filtered += 1;
-            return;
+            return true;
         }
     };
 
     if sender.is_bot() {
         prog.bots += 1;
         prog.filtered += 1;
-        return;
+        return true;
     }
     if sender.deleted() || sender.is_self() {
         prog.filtered += 1;
-        return;
+        return true;
     }
     let Some(uid) = sender.id().bare_id() else {
         prog.unavailable += 1;
         prog.filtered += 1;
-        return;
+        return true;
     };
     if own_ids.contains(&uid) {
         prog.filtered += 1;
-        return;
+        return true;
     }
 
     // Deduplicate in-memory and against persistent SQLite ledger
     if seen_users.contains(&uid) || storage.dedup_contains(uid).unwrap_or(false) {
         prog.duplicate += 1;
-        return;
+        return true;
     }
 
     let (access_hash, min) = match &sender.raw {
@@ -604,7 +698,7 @@ async fn process_message_author(
         tl::enums::User::Empty(_) => {
             prog.unavailable += 1;
             prog.filtered += 1;
-            return;
+            return true;
         }
     };
 
@@ -623,17 +717,17 @@ async fn process_message_author(
         seen_users.clear();
     }
     seen_users.insert(uid);
-    let _ = tx
-        .send(DirectRecipient {
-            user_id: uid,
-            access_hash,
-            name,
-            username,
-            min,
-            source_group_title: source_group_title.to_string(),
-            matched_keyword: matched_kw,
-        })
-        .await;
+    tx.send(DirectRecipient {
+        user_id: uid,
+        access_hash,
+        name,
+        username,
+        min,
+        source_group_title: source_group_title.to_string(),
+        matched_keyword: matched_kw,
+    })
+    .await
+    .is_ok()
 }
 
 /// Resolve a recipient's `PeerRef` on the sender client.
@@ -1038,7 +1132,8 @@ pub async fn scrape_group_leads(
 
     let extract_user_meta = |u: &User| -> (Option<i64>, bool, u8, &'static str) {
         let (ah, prem) = match &u.raw {
-            tl::enums::User::User(raw) => (raw.access_hash, raw.premium),
+            // min 构造体携带的 access_hash 无法用于直接构造 InputPeerUser，避免落库误用
+            tl::enums::User::User(raw) => (if raw.min { None } else { raw.access_hash }, raw.premium),
             tl::enums::User::Empty(_) => (None, false),
         };
         let (tier, label) = classify_user_activity(u, now_ts);
@@ -1051,6 +1146,10 @@ pub async fn scrape_group_leads(
             match tokio::time::timeout(Duration::from_secs(20), iter.next()).await {
                 Ok(Ok(Some(msg))) => {
                     stats.scanned += 1;
+                    // 跳过入群/退群/置顶等系统服务消息，仅采集真实活跃发言者
+                    if msg.action().is_some() {
+                        continue;
+                    }
                     let Some(Peer::User(u)) = msg.sender() else {
                         continue;
                     };
@@ -1100,7 +1199,16 @@ pub async fn scrape_group_leads(
                     stats.kept += 1;
                 }
                 Ok(Ok(None)) => break,
-                Ok(Err(e)) => return Err(AppError::bad_request(safe_invocation_error(&e))),
+                Ok(Err(e)) => {
+                    if !leads.is_empty()
+                        && !is_auth_invalid_error(&e)
+                        && !is_account_frozen_error(&e)
+                        && extract_wait_error(&e).is_some()
+                    {
+                        break;
+                    }
+                    return Err(AppError::bad_request(safe_invocation_error(&e)));
+                }
                 Err(_) => {
                     if leads.is_empty() {
                         return Err(AppError::bad_request("读取群消息超时，请检查网络或代理后重试"));
@@ -1170,7 +1278,16 @@ pub async fn scrape_group_leads(
                     stats.kept += 1;
                 }
                 Ok(Ok(None)) => break,
-                Ok(Err(e)) => return Err(AppError::bad_request(safe_invocation_error(&e))),
+                Ok(Err(e)) => {
+                    if !leads.is_empty()
+                        && !is_auth_invalid_error(&e)
+                        && !is_account_frozen_error(&e)
+                        && extract_wait_error(&e).is_some()
+                    {
+                        break;
+                    }
+                    return Err(AppError::bad_request(safe_invocation_error(&e)));
+                }
                 Err(_) => {
                     if leads.is_empty() {
                         return Err(AppError::bad_request("读取群成员超时，请检查网络或代理后重试"));
