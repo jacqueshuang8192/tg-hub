@@ -25,6 +25,10 @@ useEscapeKey(
       editingNoteId.value = null
       return
     }
+    if (showImport.value) {
+      showImport.value = false
+      return
+    }
     emit('close')
   },
 )
@@ -35,7 +39,9 @@ const importing = ref(false)
 const replacing = ref(false)
 const pruning = ref(false)
 const assigning = ref(false)
+const deletingProxyId = ref<string | null>(null)
 const showImport = ref(false)
+let loadProxySeq = 0
 
 const proxies = ref<ProxyPoolItem[]>([])
 const summary = ref({ total: 0, ok: 0, failed: 0, untested: 0 })
@@ -177,19 +183,22 @@ watch(
 )
 
 async function loadProxies() {
+  const seq = ++loadProxySeq
   loading.value = true
   try {
     const res = await api.listProxies()
+    if (seq !== loadProxySeq) return
     proxies.value = res.proxies
     summary.value = res.summary
   } catch (e: any) {
-    toast(e.message || '加载代理资产池失败', 'error')
+    if (seq === loadProxySeq) toast(e.message || '加载代理资产池失败', 'error')
   } finally {
-    loading.value = false
+    if (seq === loadProxySeq) loading.value = false
   }
 }
 
 async function doImport() {
+  if (importing.value) return
   if (!importLines.value.trim()) return toast('请粘贴至少一条代理地址', 'error')
   importing.value = true
   try {
@@ -211,6 +220,7 @@ async function doImport() {
 }
 
 async function testAll(ids: string[] = []) {
+  if (testing.value) return
   testing.value = true
   try {
     const res = await api.testProxies(ids)
@@ -224,6 +234,7 @@ async function testAll(ids: string[] = []) {
 }
 
 async function assignSelectedAccounts() {
+  if (assigning.value) return
   if (props.selectedAccountIds.length === 0) {
     return toast('请先在账号列表中勾选要分配代理的账号', 'error')
   }
@@ -240,6 +251,7 @@ async function assignSelectedAccounts() {
 }
 
 async function replaceFailed(deadProxyId?: string) {
+  if (replacing.value) return
   const ok = await askConfirm({
     title: deadProxyId ? '替换该代理上的全部绑定账号' : '坏代理一键故障迁移',
     message: deadProxyId
@@ -265,6 +277,7 @@ async function replaceFailed(deadProxyId?: string) {
 }
 
 async function pruneFailed() {
+  if (pruning.value) return
   const ok = await askConfirm({
     title: '清理未绑号的失效代理',
     message: '将永久删除所有状态为「已失效」且当前未绑定任何账号的代理节点（仍在绑号中的失效代理会受保护保留，建议先执行故障迁移）。确认清理？',
@@ -315,6 +328,18 @@ function exportHealthyProxies() {
 }
 
 async function removeProxy(p: ProxyPoolItem) {
+  if (deletingProxyId.value) return
+  const ok = await askConfirm({
+    title: '删除代理节点',
+    message:
+      p.bound_accounts > 0
+        ? `代理 ${p.endpoint} 当前仍绑定了 ${p.bound_accounts} 个账号（建议先点击「迁移」再删除）。确定仍要从代理池移除该节点？`
+        : `确定从代理资产池永久删除代理 ${p.endpoint}？`,
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
+  deletingProxyId.value = p.id
   try {
     await api.deleteProxy(p.id)
     proxies.value = proxies.value.filter((x) => x.id !== p.id)
@@ -322,6 +347,8 @@ async function removeProxy(p: ProxyPoolItem) {
     toast(`已移除代理 ${p.endpoint}`, 'info')
   } catch (e: any) {
     toast(e.message || '移除失败', 'error')
+  } finally {
+    deletingProxyId.value = null
   }
 }
 
@@ -630,6 +657,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
                   <button
                     v-if="!isAccountScoped"
                     class="btn btn-ghost btn-xs text-rose-600 dark:text-rose-400"
+                    :disabled="deletingProxyId === p.id"
                     title="从代理池删除此节点"
                     @click="removeProxy(p)"
                   >

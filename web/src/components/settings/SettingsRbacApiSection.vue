@@ -49,6 +49,7 @@ const newKeyName = ref('')
 const newKeyRole = ref<UserRole>('operator')
 const newKeyTagsText = ref('')
 const creatingApiKey = ref(false)
+const busyApiKeyId = ref<string | null>(null)
 const revealedPlaintextKey = ref('')
 const revealedKeyName = ref('')
 const showApiDocsModal = ref(false)
@@ -76,11 +77,14 @@ curl -s "${base}/api/auth/me" \\
 curl -s "${base}/api/accounts" \\
   -H "X-API-Key: tghub_YOUR_API_KEY"
 
-# 2. 外部表单 / n8n 写入潜在客户至 CRM 线索池
+# 2. 外部表单 / n8n 写入潜在客户至 CRM 线索池（支持筛选大会员/有用户名客户）
 curl -s -X POST "${base}/api/direct/leads/import" \\
   -H "Content-Type: application/json" \\
   -H "X-API-Key: tghub_YOUR_API_KEY" \\
   -d '{"text":"@alice_vip\\n@bob_trader","tag":"官网表单","note":"来自广告落地页"}'
+
+curl -s "${base}/api/direct/leads?premium_only=true&require_username=true&limit=200" \\
+  -H "X-API-Key: tghub_YOUR_API_KEY"
 
 # 3. 触发 AI 企业知识库在线检索与拟稿
 curl -s -X POST "${base}/api/kb/test" \\
@@ -92,21 +96,27 @@ curl -s -X POST "${base}/api/kb/test" \\
 curl -s "${base}/api/groups/directory" \\
   -H "X-API-Key: tghub_YOUR_API_KEY"
 
-# 5. 按操作人筛选系统审计日志（支持 CSV 导出 /api/logs/export-csv）
+# 5. 紧急维护窗口批量暂停 / 恢复全部定时计划（支持传 ids 精确指定）
+curl -s -X POST "${base}/api/schedules/batch-toggle" \\
+  -H "Content-Type: application/json" \\
+  -H "X-API-Key: tghub_YOUR_API_KEY" \\
+  -d '{"enabled":false}'
+
+# 6. 按操作人筛选系统审计日志（支持 CSV 导出 /api/logs/export-csv）
 curl -s "${base}/api/logs?limit=200&operator=alice" \\
   -H "X-API-Key: tghub_YOUR_API_KEY"
 
-# 6. 客服排班一键交接 / 释放 / 批量结单（支持标签范围隔离）
+# 7. 客服排班一键交接 / 释放 / 批量结单（支持标签范围隔离）
 curl -s -X POST "${base}/api/inbox/handover" \\
   -H "Content-Type: application/json" \\
   -H "X-API-Key: tghub_YOUR_API_KEY" \\
   -d '{"from_assignee":"alice","mode":"transfer","to_assignee":"bob","include_resolved":false}'
 
-# 7. Prometheus / Grafana / Uptime Kuma 监控指标抓取
+# 8. Prometheus / Grafana / Uptime Kuma 监控指标抓取
 curl -s "${base}/api/system/metrics?format=prometheus" \\
   -H "X-API-Key: tghub_YOUR_API_KEY"
 
-# 8. 通过 Bearer 令牌订阅 SSE 实时事件流
+# 9. 通过 Bearer 令牌订阅 SSE 实时事件流
 curl -N "${base}/api/events" \\
   -H "Authorization: Bearer tghub_YOUR_API_KEY"`
 })
@@ -179,6 +189,7 @@ onMounted(() => {
 })
 
 async function submitCreateUser() {
+  if (creatingUser.value) return
   const uname = newUserForm.value.username.trim()
   if (uname.length < 2) return toast('子账号用户名至少 2 位', 'error')
   if (newUserForm.value.password.trim().length < 6) return toast('子账号密码至少 6 位', 'error')
@@ -204,6 +215,7 @@ async function submitCreateUser() {
 }
 
 async function submitEditSubUserScope(u: PanelUser) {
+  if (updatingUserId.value) return
   updatingUserId.value = u.id
   try {
     const allowed_tags = u.role === 'admin' ? [] : parseTagsCsv(editScopeTagsText.value)
@@ -229,6 +241,7 @@ function isSelfUser(u: PanelUser): boolean {
 }
 
 async function toggleSubUserEnabled(u: PanelUser) {
+  if (updatingUserId.value) return
   if (isSelfUser(u)) return toast('不可禁用当前登录账号', 'error')
   updatingUserId.value = u.id
   try {
@@ -243,7 +256,7 @@ async function toggleSubUserEnabled(u: PanelUser) {
 }
 
 async function changeSubUserRole(u: PanelUser, role: UserRole) {
-  if (u.role === role) return
+  if (updatingUserId.value || u.role === role) return
   updatingUserId.value = u.id
   try {
     await api.updateUser(u.id, { role })
@@ -257,6 +270,7 @@ async function changeSubUserRole(u: PanelUser, role: UserRole) {
 }
 
 async function submitResetSubUserPassword(u: PanelUser) {
+  if (updatingUserId.value) return
   if (resetPassValue.value.trim().length < 6) {
     return toast('重置密码长度至少 6 位', 'error')
   }
@@ -274,6 +288,7 @@ async function submitResetSubUserPassword(u: PanelUser) {
 }
 
 async function removeSubUser(u: PanelUser) {
+  if (updatingUserId.value) return
   const ok = await askConfirm({
     title: `删除子账号「${u.username}」`,
     message: '删除后该成员将立即无法登录控制台，此操作不可撤销。确认删除？',
@@ -281,16 +296,20 @@ async function removeSubUser(u: PanelUser) {
     danger: true,
   })
   if (!ok) return
+  updatingUserId.value = u.id
   try {
     await api.deleteUser(u.id)
     toast(`已删除子账号 ${u.username}`, 'success')
     await refreshPanelUsers()
   } catch (e: any) {
     toast(e.message || '删除失败', 'error')
+  } finally {
+    updatingUserId.value = null
   }
 }
 
 async function submitCreateApiKey() {
+  if (creatingApiKey.value) return
   if (!newKeyName.value.trim()) return toast('请填写 API Key 备注名称', 'error')
   creatingApiKey.value = true
   try {
@@ -324,16 +343,21 @@ async function copyRevealedApiKey() {
 }
 
 async function toggleApiKeyStatus(k: ApiKeyRecord) {
+  if (busyApiKeyId.value) return
+  busyApiKeyId.value = k.id
   try {
     await api.toggleApiKey(k.id, !k.enabled)
     await loadApiKeys()
     toast(`API Key「${k.name}」已${!k.enabled ? '启用' : '停用'}`, 'info')
   } catch (e: any) {
     toast(e.message || '操作失败', 'error')
+  } finally {
+    busyApiKeyId.value = null
   }
 }
 
 async function removeApiKey(k: ApiKeyRecord) {
+  if (busyApiKeyId.value) return
   const ok = await askConfirm({
     title: `撤销并删除 API Key「${k.name}」`,
     message: '删除后使用该 Key 调用 API 的外部脚本或系统（如 n8n / Zapier / CRM）将立即鉴权失败。确认删除？',
@@ -341,12 +365,15 @@ async function removeApiKey(k: ApiKeyRecord) {
     danger: true,
   })
   if (!ok) return
+  busyApiKeyId.value = k.id
   try {
     await api.deleteApiKey(k.id)
     await loadApiKeys()
     toast('API Key 已撤销删除', 'success')
   } catch (e: any) {
     toast(e.message || '删除失败', 'error')
+  } finally {
+    busyApiKeyId.value = null
   }
 }
 </script>
@@ -525,7 +552,7 @@ async function removeApiKey(k: ApiKeyRecord) {
               <button
                 type="button"
                 class="btn btn-danger btn-xs"
-                :disabled="isSelfUser(u)"
+                :disabled="isSelfUser(u) || updatingUserId === u.id"
                 :title="isSelfUser(u) ? '不可删除当前登录账号' : '删除子账号'"
                 @click="removeSubUser(u)"
               >
@@ -652,12 +679,30 @@ async function removeApiKey(k: ApiKeyRecord) {
           ]"
           surface="card"
         />
-        <input
-          v-if="newKeyRole !== 'admin'"
-          v-model="newKeyTagsText"
-          class="input !bg-[var(--surface)] text-xs sm:col-span-2"
-          placeholder="限定可访问账号标签（逗号分隔，留空=全部账号）"
-        />
+        <div v-if="newKeyRole !== 'admin'" class="space-y-1.5 sm:col-span-2">
+          <input
+            v-model="newKeyTagsText"
+            class="input !bg-[var(--surface)] text-xs"
+            placeholder="限定可访问账号标签（逗号分隔，留空=全部账号）"
+          />
+          <div v-if="allKnownAccountTags.length > 0" class="flex flex-wrap items-center gap-1">
+            <span class="text-[10.5px] text-[var(--muted)]">快捷点选标签：</span>
+            <button
+              v-for="tg in allKnownAccountTags"
+              :key="tg"
+              type="button"
+              class="rounded-full border px-2 py-0.5 text-[10.5px] transition"
+              :class="
+                parseTagsCsv(newKeyTagsText).some((x) => x.toLowerCase() === tg.toLowerCase())
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
+                  : 'border-[var(--line-subtle)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'
+              "
+              @click="newKeyTagsText = appendTagToInput(newKeyTagsText, tg)"
+            >
+              #{{ tg }}
+            </button>
+          </div>
+        </div>
         <div class="flex justify-end sm:col-span-2">
           <button type="submit" class="btn btn-primary btn-xs" :disabled="creatingApiKey">
             <Plus class="h-3.5 w-3.5" />
@@ -700,11 +745,21 @@ async function removeApiKey(k: ApiKeyRecord) {
               </div>
             </div>
             <div class="flex shrink-0 items-center gap-1">
-              <button type="button" class="btn btn-xs" @click="toggleApiKeyStatus(k)">
+              <button
+                type="button"
+                class="btn btn-xs"
+                :disabled="busyApiKeyId === k.id"
+                @click="toggleApiKeyStatus(k)"
+              >
                 <Power class="h-3 w-3" />
                 {{ k.enabled ? '停用' : '启用' }}
               </button>
-              <button type="button" class="btn btn-danger btn-xs" @click="removeApiKey(k)">
+              <button
+                type="button"
+                class="btn btn-danger btn-xs"
+                :disabled="busyApiKeyId === k.id"
+                @click="removeApiKey(k)"
+              >
                 <Trash2 class="h-3 w-3" />
               </button>
             </div>

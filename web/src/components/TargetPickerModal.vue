@@ -12,7 +12,7 @@ import {
   type JoinedGroupInfo,
   type TargetPreset,
 } from '../api/client'
-import { refreshPresets, store, toast } from '../stores/app'
+import { askConfirm, refreshPresets, store, toast } from '../stores/app'
 import { useEscapeKey } from '../composables/useEscapeKey'
 import AppSelect from './AppSelect.vue'
 
@@ -31,7 +31,13 @@ const emit = defineEmits<{
 
 useEscapeKey(
   () => props.open,
-  () => emit('close'),
+  () => {
+    if (showPresets.value) {
+      showPresets.value = false
+      return
+    }
+    emit('close')
+  },
 )
 
 const activeAccountId = ref('')
@@ -45,6 +51,7 @@ const groupsByAccount = ref<
   Record<string, { fetched_at: string; complete: boolean; note: string; groups: JoinedGroupInfo[] }>
 >({})
 const loadingAccount = ref(false)
+const loadingCached = ref(false)
 const batchRefreshing = ref(false)
 const search = ref('')
 const onlyPostable = ref(false)
@@ -56,6 +63,8 @@ const selectedMap = ref<Record<string, BroadcastTarget>>({})
 const showPresets = ref(false)
 const presetName = ref('')
 const savingPreset = ref(false)
+const deletingPresetId = ref<string | null>(null)
+let loadCachedSeq = 0
 
 watch(
   () => props.open,
@@ -88,14 +97,21 @@ watch(activeAccountId, async (aid) => {
 })
 
 async function loadCached(aid: string) {
+  const seq = ++loadCachedSeq
+  loadingCached.value = true
   try {
-    groupsByAccount.value[aid] = await api.getJoinedGroups(aid)
+    const res = await api.getJoinedGroups(aid)
+    if (seq !== loadCachedSeq && activeAccountId.value !== aid) return
+    groupsByAccount.value[aid] = res
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (seq === loadCachedSeq) toast(e.message, 'error')
+  } finally {
+    if (seq === loadCachedSeq) loadingCached.value = false
   }
 }
 
 async function refreshLive() {
+  if (loadingAccount.value) return
   // 锁定发起请求时的目标账号 ID，防止请求期间切换账号后把结果误写到新账号下
   const targetAccountId = activeAccountId.value
   if (!targetAccountId) return
@@ -112,6 +128,7 @@ async function refreshLive() {
 }
 
 async function refreshAllAccounts() {
+  if (batchRefreshing.value) return
   const validIds = store.accounts.filter((a) => !isAccountUnavailable(a.status)).map((a) => a.id)
   if (validIds.length === 0) return toast('当前没有可刷新的账号', 'error')
   batchRefreshing.value = true
@@ -138,6 +155,7 @@ async function refreshAllAccounts() {
 }
 
 async function saveCurrentPreset() {
+  if (savingPreset.value) return
   if (selectedList.value.length === 0) return toast('请先勾选至少一个目标', 'error')
   if (!presetName.value.trim()) return toast('请填写目标组方案名称', 'error')
   savingPreset.value = true
@@ -163,13 +181,24 @@ function applyPreset(preset: TargetPreset) {
   toast(`已载入方案「${preset.name}」（共 ${preset.targets.length} 个目标）`, 'success')
 }
 
-async function removePreset(id: string) {
+async function removePreset(preset: TargetPreset) {
+  if (deletingPresetId.value) return
+  const ok = await askConfirm({
+    title: `删除常用目标组方案「${preset.name}」`,
+    message: `确认删除包含 ${preset.targets.length} 个目标的方案「${preset.name}」？删除后无法恢复。`,
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
+  deletingPresetId.value = preset.id
   try {
-    await api.deletePreset(id)
+    await api.deletePreset(preset.id)
     await refreshPresets()
     toast('方案已删除', 'info')
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    deletingPresetId.value = null
   }
 }
 
@@ -362,6 +391,17 @@ const duplicateGroupCount = computed(() => {
   return Math.max(0, selectedList.value.length - uniq.size)
 })
 
+const hasActiveFilters = computed(
+  () => Boolean(search.value.trim()) || onlyPostable.value || hideArchived.value || Number(minMembers.value) > 0,
+)
+
+function resetFilters() {
+  search.value = ''
+  onlyPostable.value = false
+  hideArchived.value = false
+  minMembers.value = ''
+}
+
 function confirm() {
   emit('confirm', selectedList.value)
   emit('close')
@@ -410,6 +450,7 @@ function confirm() {
             v-model="presetName"
             class="input !w-64 !bg-[var(--surface)] !py-1.5 !text-xs"
             placeholder="输入方案名称，保存当前已选目标…"
+            @keyup.enter="saveCurrentPreset"
           />
           <button
             class="btn btn-primary btn-xs"
@@ -438,9 +479,10 @@ function confirm() {
             </button>
             <button
               type="button"
-              class="ml-1 text-[var(--muted)] hover:text-rose-600 dark:hover:text-rose-400"
+              class="ml-1 text-[var(--muted)] hover:text-rose-600 disabled:opacity-40 dark:hover:text-rose-400"
+              :disabled="deletingPresetId === p.id"
               title="删除方案"
-              @click="removePreset(p.id)"
+              @click="removePreset(p)"
             >
               <Trash2 class="h-3 w-3" />
             </button>
@@ -473,7 +515,7 @@ function confirm() {
             {{ batchRefreshing ? '批量刷新中…' : '批量刷新全部账号' }}
           </button>
           <div class="relative">
-            <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
             <input v-model="search" class="input !w-52 !pl-8" placeholder="搜索群名 / ID / 链接…" />
           </div>
         </div>
@@ -498,6 +540,14 @@ function confirm() {
                 placeholder="0"
               />
             </label>
+            <button
+              v-if="hasActiveFilters"
+              type="button"
+              class="btn btn-ghost btn-xs"
+              @click="resetFilters"
+            >
+              清空筛选
+            </button>
           </div>
           <div v-if="!single" class="flex flex-wrap items-center gap-1.5">
             <button
@@ -521,14 +571,21 @@ function confirm() {
         </div>
       </div>
 
-      <div v-if="currentMeta" class="px-6 py-2 text-xs text-slate-500">
+      <div v-if="currentMeta" class="px-6 py-2 text-xs text-[var(--muted)]">
         <span v-if="currentMeta.fetched_at" class="tabular-nums">上次读取：{{ currentMeta.fetched_at }} · </span>
         <span>{{ currentMeta.note }}（符合条件 {{ visibleGroups.length }} 个）</span>
       </div>
 
       <div class="table-wrap flex-1 overflow-y-auto px-2 pb-2">
-        <div v-if="visibleGroups.length === 0" class="py-12 text-center text-xs text-slate-400">
-          暂无可选群组，请点击上方“刷新当前号”或“批量刷新全部账号”
+        <div v-if="loadingCached && !currentMeta" class="py-12 text-center text-xs text-[var(--muted)]">
+          正在加载缓存群组列表…
+        </div>
+        <div v-else-if="visibleGroups.length === 0" class="py-12 text-center text-xs text-[var(--muted)]">
+          {{
+            (currentMeta?.groups?.length || 0) > 0 && hasActiveFilters
+              ? '当前筛选条件下没有匹配的群组，可点击「清空筛选」查看全部'
+              : '暂无可选群组，请点击上方“刷新当前号”或“批量刷新全部账号”'
+          }}
         </div>
         <table v-else class="data-table">
           <thead>
@@ -579,7 +636,7 @@ function confirm() {
       </div>
 
       <div class="flex items-center justify-between border-t border-[var(--line-subtle)] bg-[var(--surface-alt)] px-6 py-3">
-        <span class="text-xs text-slate-500">跨账号切换自动保留已勾选目标，支持保存常用目标组方案</span>
+        <span class="text-xs text-[var(--muted)]">跨账号切换自动保留已勾选目标，支持保存常用目标组方案</span>
         <div class="flex gap-2">
           <button class="btn" @click="emit('close')">取消</button>
           <button class="btn btn-primary" :disabled="selectedList.length === 0" @click="confirm">

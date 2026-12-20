@@ -3,7 +3,7 @@
  * 通用话术模板与 Spintax 随机预览工具栏：支持一键插入模板、保存新模板及实时生成随机展开示例。
  */
 import { computed, ref } from 'vue'
-import { BookmarkPlus, BookOpen, Download, Pencil, Shuffle, Sparkles, Trash2, Upload, X } from 'lucide-vue-next'
+import { BookmarkPlus, BookOpen, Copy, Download, Pencil, Search, Shuffle, Sparkles, Trash2, Upload, X } from 'lucide-vue-next'
 import { api, type MessageTemplate } from '../api/client'
 import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, refreshTemplates, store, toast } from '../stores/app'
@@ -33,7 +33,10 @@ const tplCategory = ref<'all' | 'broadcast' | 'direct'>(props.category)
 const tplContent = ref('')
 const saving = ref(false)
 const importingTemplates = ref(false)
+const deletingTemplateId = ref<string | null>(null)
 const tplImportInput = ref<HTMLInputElement | null>(null)
+const manageSearch = ref('')
+const manageCategory = ref<'all_filter' | 'all' | 'broadcast' | 'direct'>('all_filter')
 
 const isSupport = computed(() => store.role === 'support')
 function canModifyTemplate(t: MessageTemplate): boolean {
@@ -46,6 +49,15 @@ const previews = ref<string[]>([])
 const availableTemplates = computed(() =>
   store.templates.filter((t) => t.category === 'all' || t.category === props.category),
 )
+
+const filteredManageTemplates = computed(() => {
+  const q = manageSearch.value.trim().toLowerCase()
+  return store.templates.filter((t) => {
+    if (manageCategory.value !== 'all_filter' && t.category !== manageCategory.value) return false
+    if (!q) return true
+    return t.name.toLowerCase().includes(q) || t.content.toLowerCase().includes(q)
+  })
+})
 
 const templateOptions = computed(() =>
   availableTemplates.value.map((t) => ({ value: t.id, label: t.name })),
@@ -83,7 +95,23 @@ function openEdit(tpl: MessageTemplate) {
   showSaveModal.value = true
 }
 
+function openClone(tpl: MessageTemplate) {
+  editingTemplateId.value = null
+  tplName.value = `${tpl.name} (副本)`
+  tplCategory.value = isSupport.value ? 'direct' : tpl.category
+  tplContent.value = tpl.content
+  showManageModal.value = false
+  showSaveModal.value = true
+}
+
+function openManageModal() {
+  manageSearch.value = ''
+  manageCategory.value = 'all_filter'
+  showManageModal.value = true
+}
+
 async function submitSave() {
+  if (saving.value) return
   if (!tplName.value.trim()) return toast('请输入模板名称', 'error')
   if (!tplContent.value.trim()) return toast('请填写模板文案内容', 'error')
   saving.value = true
@@ -128,7 +156,7 @@ function exportTemplatesJson() {
 async function onImportTemplatesJson(e: Event) {
   const input = e.target as HTMLInputElement
   const file = input.files?.[0]
-  if (!file) return
+  if (!file || importingTemplates.value) return
   if (file.size > 1024 * 1024) {
     toast('模板 JSON 文件请勿超过 1MB', 'error')
     input.value = ''
@@ -174,6 +202,7 @@ async function onImportTemplatesJson(e: Event) {
 }
 
 async function removeTemplate(tpl: MessageTemplate) {
+  if (deletingTemplateId.value) return
   const ok = await askConfirm({
     title: '删除话术模板',
     message: `确定删除模板「${tpl.name}」？删除后无法恢复。`,
@@ -181,17 +210,20 @@ async function removeTemplate(tpl: MessageTemplate) {
     danger: true,
   })
   if (!ok) return
+  deletingTemplateId.value = tpl.id
   try {
     await api.deleteTemplate(tpl.id)
     await refreshTemplates()
     toast('模板已删除', 'success')
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    deletingTemplateId.value = null
   }
 }
 
 async function runPreview() {
-  if (!props.modelValue.trim()) return
+  if (previewing.value || !props.modelValue.trim()) return
   previewing.value = true
   try {
     const res = await api.previewSpintax(props.modelValue, 3)
@@ -231,7 +263,7 @@ function insertExample() {
           type="button"
           class="btn btn-xs"
           title="管理、编辑或批量导入导出话术模板 JSON"
-          @click="showManageModal = true"
+          @click="openManageModal"
         >
           <BookOpen class="h-3 w-3" />
           管理 ({{ store.templates.length }})
@@ -241,7 +273,7 @@ function insertExample() {
       <div class="flex flex-wrap items-center gap-1.5">
         <button
           type="button"
-          class="btn btn-ghost btn-xs !text-slate-500"
+          class="btn btn-ghost btn-xs !text-[var(--muted)]"
           title="插入 Spintax 随机词示例"
           @click="insertExample"
         >
@@ -280,7 +312,7 @@ function insertExample() {
         :key="idx"
         class="rounded-md bg-[var(--surface)] px-2.5 py-1.5 text-[var(--ink-secondary)] whitespace-pre-wrap break-words"
       >
-        <span class="mr-1.5 text-[11px] font-semibold text-[#1e56d9]">#{{ idx + 1 }}</span>{{ sample }}
+        <span class="mr-1.5 text-[11px] font-semibold text-[var(--accent)]">#{{ idx + 1 }}</span>{{ sample }}
       </div>
     </div>
 
@@ -396,11 +428,48 @@ function insertExample() {
             <button type="button" class="btn btn-xs" @click="showManageModal = false">关闭</button>
           </div>
         </div>
+        <div
+          v-if="store.templates.length > 0"
+          class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-5 py-2.5 text-xs"
+        >
+          <div class="flex flex-wrap items-center gap-1 rounded-[6px] bg-[var(--surface)] p-0.5">
+            <button
+              v-for="tab in [
+                { k: 'all_filter', l: `全部 (${store.templates.length})` },
+                { k: 'all', l: '通用' },
+                { k: 'broadcast', l: '群发' },
+                { k: 'direct', l: '私信' },
+              ]"
+              :key="tab.k"
+              type="button"
+              class="cursor-pointer rounded-[4px] px-2 py-0.5 text-[11px] font-medium transition-colors"
+              :class="
+                manageCategory === tab.k
+                  ? 'bg-[var(--ink-field)] text-[var(--ink-field-text)]'
+                  : 'text-[var(--muted)] hover:text-[var(--ink)]'
+              "
+              @click="manageCategory = tab.k as any"
+            >
+              {{ tab.l }}
+            </button>
+          </div>
+          <div class="relative min-w-[160px] flex-1 max-w-[240px]">
+            <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+            <input
+              v-model="manageSearch"
+              class="input !h-7 !bg-[var(--surface)] !pl-7 !text-xs"
+              placeholder="搜索模板名或文案…"
+            />
+          </div>
+        </div>
         <div class="flex-1 divide-y divide-[var(--line-subtle)] overflow-y-auto px-5">
           <div v-if="store.templates.length === 0" class="py-10 text-center text-xs text-[var(--muted)]">
             暂无已保存的模板
           </div>
-          <div v-for="t in store.templates" :key="t.id" class="flex items-start justify-between gap-3 py-3">
+          <div v-else-if="filteredManageTemplates.length === 0" class="py-10 text-center text-xs text-[var(--muted)]">
+            当前筛选条件下没有匹配的话术模板
+          </div>
+          <div v-for="t in filteredManageTemplates" :key="t.id" class="flex items-start justify-between gap-3 py-3">
             <div class="min-w-0 flex-1">
               <div class="flex items-center gap-2">
                 <span class="font-medium text-[var(--ink)]">{{ t.name }}</span>
@@ -425,6 +494,14 @@ function insertExample() {
                 套用
               </button>
               <button
+                type="button"
+                class="btn btn-xs"
+                title="克隆为新模板用于 A/B 文案变体"
+                @click="openClone(t)"
+              >
+                <Copy class="h-3 w-3" />
+              </button>
+              <button
                 v-if="canModifyTemplate(t)"
                 type="button"
                 class="btn btn-xs"
@@ -437,6 +514,7 @@ function insertExample() {
                 v-if="canModifyTemplate(t)"
                 type="button"
                 class="btn btn-danger btn-xs"
+                :disabled="deletingTemplateId === t.id"
                 title="删除模板"
                 @click="removeTemplate(t)"
               >

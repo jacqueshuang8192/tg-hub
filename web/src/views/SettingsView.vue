@@ -123,6 +123,7 @@ const loadingWebhookLogs = ref(false)
 const replayingWebhookId = ref('')
 
 async function loadWebhookLogs(silent = false) {
+  if (loadingWebhookLogs.value) return
   loadingWebhookLogs.value = true
   try {
     webhookLogs.value = await api.listEventWebhookLogs()
@@ -134,6 +135,7 @@ async function loadWebhookLogs(silent = false) {
 }
 
 async function replayWebhookLog(id: string) {
+  if (replayingWebhookId.value) return
   replayingWebhookId.value = id
   try {
     const res = await api.replayEventWebhookLog(id)
@@ -148,6 +150,7 @@ async function replayWebhookLog(id: string) {
 }
 
 async function sendTestEventWebhook() {
+  if (testingEventWebhook.value) return
   testingEventWebhook.value = true
   try {
     const res = await api.testEventWebhook({
@@ -172,6 +175,7 @@ function toggleNotifyEvent(key: string) {
 }
 
 async function sendTestNotify() {
+  if (testingNotify.value) return
   testingNotify.value = true
   try {
     const res = await api.testNotification({
@@ -188,6 +192,7 @@ async function sendTestNotify() {
 }
 
 async function sendDailyDigestNow() {
+  if (sendingDigest.value) return
   sendingDigest.value = true
   digestPreview.value = ''
   try {
@@ -206,6 +211,7 @@ async function sendDailyDigestNow() {
 }
 
 async function runTranslateTest() {
+  if (testingTranslate.value) return
   testingTranslate.value = true
   translateTestOutput.value = ''
   try {
@@ -230,6 +236,7 @@ const systemMetrics = ref<SystemMetricsSnapshot | null>(null)
 const loadingMetrics = ref(false)
 
 async function loadSystemMetrics(silent = false) {
+  if (loadingMetrics.value) return
   loadingMetrics.value = true
   try {
     systemMetrics.value = await api.getSystemMetrics()
@@ -308,12 +315,21 @@ function parseOptionalNum(v: unknown): number | null {
 }
 
 async function save() {
+  if (saving.value) return
+  const groupMax = parseOptionalNum(draft.value.group_interval_max)
+  const sendMax = parseOptionalNum(draft.value.send_interval_max)
+  if (groupMax !== null && groupMax < Number(draft.value.group_interval || 0)) {
+    return toast('加群随机上限不能小于加群间隔', 'error')
+  }
+  if (sendMax !== null && sendMax < Number(draft.value.send_interval || 0)) {
+    return toast('群发随机上限不能小于群发单条间隔', 'error')
+  }
   saving.value = true
   try {
     const payload: AppSettings = {
       ...draft.value,
-      group_interval_max: parseOptionalNum(draft.value.group_interval_max),
-      send_interval_max: parseOptionalNum(draft.value.send_interval_max),
+      group_interval_max: groupMax,
+      send_interval_max: sendMax,
       archive_exclusions: exclText.value
         .split('\n')
         .map((x) => x.trim())
@@ -330,6 +346,7 @@ async function save() {
 }
 
 async function runProxyTest() {
+  if (testingProxy.value) return
   testingProxy.value = true
   testResult.value = null
   try {
@@ -354,6 +371,7 @@ async function runProxyTest() {
 }
 
 async function submitPasswordChange() {
+  if (changingPass.value) return
   if (!curPass.value) return toast('请输入当前密码', 'error')
   if (newPass.value.trim().length < 6) return toast('新密码长度至少 6 位', 'error')
   if (newPass.value !== confirmPass.value) return toast('两次输入的新密码不一致', 'error')

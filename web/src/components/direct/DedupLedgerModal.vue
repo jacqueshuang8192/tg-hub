@@ -4,10 +4,10 @@
  *
  * 支持按用户 ID / 状态检索防重记录、导出 CSV、手动粘贴或从 TXT/CSV 文件批量载入黑名单（支持 @用户名自动解析），以及逐条移除记录。
  */
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { Ban, Download, Search, Upload } from 'lucide-vue-next'
 import { api, type DedupEntry } from '../../api/client'
-import { refreshDashboard, store, toast } from '../../stores/app'
+import { askConfirm, refreshDashboard, store, toast } from '../../stores/app'
 import { useEscapeKey } from '../../composables/useEscapeKey'
 
 const props = defineProps<{
@@ -21,21 +21,42 @@ useEscapeKey(
 )
 
 const dedupSearch = ref('')
+const dedupStatusFilter = ref<'all' | 'sent' | 'blacklist'>('all')
 const dedupEntries = ref<DedupEntry[]>([])
 const dedupLoading = ref(false)
 const blacklistInput = ref('')
 const blacklistBusy = ref(false)
+const removingUserId = ref<number | null>(null)
+let dedupLoadSeq = 0
+
+const isAccountScoped = computed(
+  () => store.role !== 'admin' && store.allowedTags.length > 0,
+)
+
+const visibleDedupEntries = computed(() => {
+  if (dedupStatusFilter.value === 'all') return dedupEntries.value
+  return dedupEntries.value.filter((e) => e.status === dedupStatusFilter.value)
+})
 
 async function loadDedupList() {
+  const seq = ++dedupLoadSeq
   dedupLoading.value = true
   try {
-    const res = await api.dedupList(dedupSearch.value, 200)
+    const query = dedupSearch.value.trim() || (dedupStatusFilter.value === 'all' ? '' : dedupStatusFilter.value)
+    const res = await api.dedupList(query, 200)
+    if (seq !== dedupLoadSeq) return
     dedupEntries.value = res.entries
   } catch (e: any) {
-    toast(e.message || '读取去重账本失败', 'error')
+    if (seq === dedupLoadSeq) toast(e.message || '读取去重账本失败', 'error')
   } finally {
-    dedupLoading.value = false
+    if (seq === dedupLoadSeq) dedupLoading.value = false
   }
+}
+
+function selectDedupStatusFilter(next: 'all' | 'sent' | 'blacklist') {
+  if (dedupStatusFilter.value === next) return
+  dedupStatusFilter.value = next
+  void loadDedupList()
 }
 
 watch(
@@ -61,6 +82,7 @@ function onLoadBlacklistFile(e: Event) {
 }
 
 async function addBlacklist() {
+  if (blacklistBusy.value) return
   if (!blacklistInput.value.trim()) return toast('请输入要拉黑屏蔽的用户数字 ID 或 @用户名', 'error')
   blacklistBusy.value = true
   try {
@@ -86,14 +108,27 @@ async function addBlacklist() {
   }
 }
 
-async function removeDedupItem(uid: number) {
+async function removeDedupItem(entry: DedupEntry) {
+  if (removingUserId.value !== null) return
+  if (entry.status === 'blacklist') {
+    const ok = await askConfirm({
+      title: '移出全局黑名单',
+      message: `确定将用户 ${entry.user_id} 移出全局黑名单？移出后后续私信任务可能重新触达该用户。`,
+      confirmText: '确认移出',
+      danger: true,
+    })
+    if (!ok) return
+  }
+  removingUserId.value = entry.user_id
   try {
-    await api.dedupRemove(uid)
-    dedupEntries.value = dedupEntries.value.filter((e) => e.user_id !== uid)
+    await api.dedupRemove(entry.user_id)
+    dedupEntries.value = dedupEntries.value.filter((e) => e.user_id !== entry.user_id)
     await refreshDashboard()
-    toast(`已移除记录 ${uid}`, 'info')
+    toast(`已移除记录 ${entry.user_id}`, 'info')
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    removingUserId.value = null
   }
 }
 
@@ -129,6 +164,26 @@ function exportDedupCsv() {
 
       <div class="space-y-3 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-6 py-3">
         <div class="flex flex-wrap items-center gap-2">
+          <div class="flex items-center gap-1 rounded-[6px] bg-[var(--surface)] p-0.5">
+            <button
+              v-for="tab in [
+                { k: 'all', l: '全部' },
+                { k: 'sent', l: '已发送' },
+                { k: 'blacklist', l: '黑名单' },
+              ]"
+              :key="tab.k"
+              type="button"
+              class="cursor-pointer rounded-[4px] px-2.5 py-1 text-[11px] font-medium transition-colors"
+              :class="
+                dedupStatusFilter === tab.k
+                  ? 'bg-[var(--ink-field)] text-[var(--ink-field-text)]'
+                  : 'text-[var(--muted)] hover:text-[var(--ink)]'
+              "
+              @click="selectDedupStatusFilter(tab.k as any)"
+            >
+              {{ tab.l }}
+            </button>
+          </div>
           <div class="relative flex-1 min-w-[200px]">
             <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
             <input
@@ -138,7 +193,7 @@ function exportDedupCsv() {
               @keyup.enter="loadDedupList"
             />
           </div>
-          <button class="btn btn-xs" @click="loadDedupList">查询</button>
+          <button class="btn btn-xs" :disabled="dedupLoading" @click="loadDedupList">查询</button>
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
@@ -172,10 +227,10 @@ function exportDedupCsv() {
             </tr>
           </thead>
           <tbody>
-            <tr v-if="dedupEntries.length === 0">
+            <tr v-if="visibleDedupEntries.length === 0">
               <td colspan="5" class="py-10 text-center text-xs text-[var(--muted)]">暂无匹配记录</td>
             </tr>
-            <tr v-for="e in dedupEntries" :key="e.user_id">
+            <tr v-for="e in visibleDedupEntries" :key="e.user_id">
               <td class="mono text-xs font-semibold text-[var(--ink)]">{{ e.user_id }}</td>
               <td>
                 <span
@@ -194,7 +249,15 @@ function exportDedupCsv() {
               <td class="mono text-xs text-[var(--muted)]">{{ e.sender_id || '—' }}</td>
               <td class="tabular-nums text-xs text-[var(--muted)]">{{ e.updated }}</td>
               <td class="text-right">
-                <button class="btn btn-ghost btn-xs" @click="removeDedupItem(e.user_id)">移除</button>
+                <button
+                  v-if="!isAccountScoped"
+                  class="btn btn-ghost btn-xs"
+                  :disabled="removingUserId === e.user_id"
+                  @click="removeDedupItem(e)"
+                >
+                  移除
+                </button>
+                <span v-else class="text-[11px] text-[var(--muted)]">只读</span>
               </td>
             </tr>
           </tbody>
