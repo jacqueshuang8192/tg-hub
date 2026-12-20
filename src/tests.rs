@@ -16726,3 +16726,202 @@ async fn test_round95_backup_symlink_and_mode_import_stem_and_scoped_dedup_remov
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round96_batch_toggle_schedules_rbac_and_idempotency() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+
+    use crate::api::AppState;
+    use crate::api::system::templates_schedules::{BatchToggleSchedulesReq, batch_toggle_schedules};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, ScheduledJob};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r96_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("tg_panel.sqlite3"),
+            tmp.join("detection_sent.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18096,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "round96_test_secret_1234567890123456".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+
+    let now = now_str();
+    st.upsert_account(&AccountRecord {
+        id: "acc_a".into(),
+        session_path: tmp.join("a.session").to_string_lossy().into(),
+        json_path: tmp.join("a.json").to_string_lossy().into(),
+        phone: "+100001".into(),
+        fingerprint: "fp_a".into(),
+        name: "A".into(),
+        username: String::new(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec!["team_a".into()],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+
+    // 计划 1：归属 team_a；计划 2：全局代理巡检（team_a 无权触碰）
+    st.upsert_scheduled_job(&ScheduledJob {
+        id: "job_a".into(),
+        name: "Team A 体检".into(),
+        job_type: "login_check".into(),
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "09:00".into(),
+        enabled: true,
+        payload: serde_json::json!({ "account_tags": ["team_a"], "interval": 3 }),
+        last_run_at: String::new(),
+        last_status: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    st.upsert_scheduled_job(&ScheduledJob {
+        id: "job_global".into(),
+        name: "全局代理巡检".into(),
+        job_type: "proxy_check".into(),
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "10:00".into(),
+        enabled: true,
+        payload: serde_json::json!({ "auto_replace": true }),
+        last_run_at: String::new(),
+        last_status: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+
+    let scoped = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        allowed_tags: vec!["team_a".into()],
+        api_key_id: None,
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        allowed_tags: vec![],
+        api_key_id: None,
+    };
+
+    // 1. 标签隔离运营员显式传入未授权全局计划 ID 必须 403 拒绝
+    let forbidden = batch_toggle_schedules(
+        State(state.clone()),
+        Extension(scoped.clone()),
+        Json(BatchToggleSchedulesReq {
+            enabled: false,
+            ids: vec!["job_global".into()],
+        }),
+    )
+    .await;
+    assert!(forbidden.is_err());
+
+    // 2. 标签隔离运营员留空 ids 一键暂停：仅暂停 job_a，不误伤 job_global
+    let res1 = batch_toggle_schedules(
+        State(state.clone()),
+        Extension(scoped.clone()),
+        Json(BatchToggleSchedulesReq {
+            enabled: false,
+            ids: vec![],
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(res1["updated"], 1);
+    assert!(!st.get_scheduled_job("job_a").unwrap().unwrap().enabled);
+    assert!(st.get_scheduled_job("job_global").unwrap().unwrap().enabled);
+
+    // 3. 重复暂停同一批计划应幂等（updated == 0, skipped_unchanged == 1）
+    let res2 = batch_toggle_schedules(
+        State(state.clone()),
+        Extension(scoped),
+        Json(BatchToggleSchedulesReq {
+            enabled: false,
+            ids: vec![],
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(res2["updated"], 0);
+    assert_eq!(res2["skipped_unchanged"], 1);
+
+    // 4. 超级管理员一键全部启用可将 job_a 恢复，job_global 计为 skipped_unchanged
+    let res3 = batch_toggle_schedules(
+        State(state),
+        Extension(admin),
+        Json(BatchToggleSchedulesReq {
+            enabled: true,
+            ids: vec![],
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(res3["updated"], 1);
+    assert_eq!(res3["skipped_unchanged"], 1);
+    assert!(st.get_scheduled_job("job_a").unwrap().unwrap().enabled);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

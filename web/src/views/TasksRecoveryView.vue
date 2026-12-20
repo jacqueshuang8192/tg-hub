@@ -3,7 +3,7 @@
  * 任务恢复与定时计划视图：管理断点续跑、克隆、仅重跑失败项、一键清理已结束任务以及定时调度（含立即试跑）。
  */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { CalendarClock, Copy, Pencil, Play, Plus, RotateCcw, Search, Square, Trash2 } from 'lucide-vue-next'
+import { CalendarClock, Copy, Pause, Pencil, Play, Plus, RotateCcw, Search, Square, Trash2 } from 'lucide-vue-next'
 import { api, statusBadgeClass, taskKindName, type ScheduledJob, type TaskKind, type TaskRecord } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import { useEscapeKey } from '../composables/useEscapeKey'
@@ -12,6 +12,14 @@ import { askConfirm, refreshSchedules, store, toast } from '../stores/app'
 const kindFilter = ref<'all' | TaskKind>('all')
 const statusFilter = ref<'all' | 'running' | 'recoverable' | 'finished'>('all')
 const search = ref('')
+const schedSearch = ref('')
+const schedStatusFilter = ref<'all' | 'enabled' | 'paused'>('all')
+const schedTypeFilter = ref<'all' | ScheduledJob['job_type']>('all')
+const batchToggleSchedBusy = ref(false)
+const togglingSchedId = ref('')
+const cloningSchedId = ref('')
+const taskActionBusyId = ref('')
+const stoppingAll = ref(false)
 const purgingFinished = ref(false)
 const runningSchedId = ref('')
 const nowTick = ref(Date.now())
@@ -271,7 +279,63 @@ function jobTypeLabel(t: ScheduledJob['job_type']) {
   return '双向体检'
 }
 
+const filteredSchedules = computed(() => {
+  const q = schedSearch.value.trim().toLowerCase()
+  return store.schedules.filter((j) => {
+    if (schedStatusFilter.value === 'enabled' && !j.enabled) return false
+    if (schedStatusFilter.value === 'paused' && j.enabled) return false
+    if (schedTypeFilter.value !== 'all' && j.job_type !== schedTypeFilter.value) return false
+    if (!q) return true
+    const tags = Array.isArray(j.payload?.account_tags) ? j.payload.account_tags.join(' ') : ''
+    return (
+      j.name.toLowerCase().includes(q) ||
+      jobTypeLabel(j.job_type).toLowerCase().includes(q) ||
+      tags.toLowerCase().includes(q) ||
+      (j.last_status || '').toLowerCase().includes(q)
+    )
+  })
+})
+
+const enabledVisibleSchedules = computed(() => filteredSchedules.value.filter((j) => j.enabled))
+const pausedVisibleSchedules = computed(() => filteredSchedules.value.filter((j) => !j.enabled))
+
+async function batchToggleVisibleSchedules(enable: boolean) {
+  if (batchToggleSchedBusy.value) return
+  const targets = enable ? pausedVisibleSchedules.value : enabledVisibleSchedules.value
+  if (targets.length === 0) return
+  const hasFilter =
+    Boolean(schedSearch.value.trim()) ||
+    schedStatusFilter.value !== 'all' ||
+    schedTypeFilter.value !== 'all'
+  const ok = await askConfirm({
+    title: enable ? `批量启用 ${targets.length} 条定时计划` : `批量暂停 ${targets.length} 条定时计划`,
+    message: enable
+      ? `确定立即启用当前${hasFilter ? '筛选范围内的' : '全部已暂停的'} ${targets.length} 条定时计划？恢复后将按各自周期自动触发。`
+      : `确定立即暂停当前${hasFilter ? '筛选范围内的' : '全部启用中的'} ${targets.length} 条定时计划？（适用于代理切换、维护窗口或紧急止损，可随时一键恢复）`,
+    confirmText: enable ? '确认全部启用' : '确认全部暂停',
+    danger: !enable,
+  })
+  if (!ok) return
+  batchToggleSchedBusy.value = true
+  try {
+    const res = await api.batchToggleSchedules(
+      enable,
+      hasFilter ? targets.map((j) => j.id) : [],
+    )
+    await refreshSchedules()
+    toast(
+      `已${enable ? '启用' : '暂停'} ${res.updated} 条定时计划`,
+      res.updated > 0 ? 'success' : 'info',
+    )
+  } catch (e: any) {
+    toast(e.message || '批量切换定时计划失败', 'error')
+  } finally {
+    batchToggleSchedBusy.value = false
+  }
+}
+
 async function createHealthSchedule() {
+  if (savingSched.value) return
   if (!newSchedName.value.trim()) return toast('请填写计划名称', 'error')
   if (newSchedKind.value === 'once' && !newSchedRunAt.value.trim()) {
     return toast('请选择单次执行时间', 'error')
@@ -325,16 +389,22 @@ async function createHealthSchedule() {
 }
 
 async function toggleSchedule(job: ScheduledJob) {
+  if (togglingSchedId.value) return
+  togglingSchedId.value = job.id
   try {
     await api.toggleSchedule(job.id, !job.enabled)
     await refreshSchedules()
     toast(job.enabled ? '已暂停该定时计划' : '已启用该定时计划', 'info')
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    togglingSchedId.value = ''
   }
 }
 
 async function cloneSchedule(job: ScheduledJob) {
+  if (cloningSchedId.value) return
+  cloningSchedId.value = job.id
   try {
     const copyName = `${job.name} (副本)`.slice(0, 76)
     const created = await api.saveSchedule({
@@ -351,6 +421,8 @@ async function cloneSchedule(job: ScheduledJob) {
     toast(`已克隆定时计划「${copyName}」（默认暂停态，修改时间/标签后即可启用）`, 'success')
   } catch (e: any) {
     toast(e.message || '克隆定时计划失败', 'error')
+  } finally {
+    cloningSchedId.value = ''
   }
 }
 
@@ -372,6 +444,7 @@ async function removeSchedule(job: ScheduledJob) {
 }
 
 async function runScheduleNow(job: ScheduledJob) {
+  if (runningSchedId.value) return
   const ok = await askConfirm({
     title: '立即触发定时计划',
     message: `立即手动执行一次定时计划「${job.name}」？不会改变该计划原本的启用状态与周期。`,
@@ -391,6 +464,7 @@ async function runScheduleNow(job: ScheduledJob) {
 }
 
 async function purgeFinished() {
+  if (purgingFinished.value) return
   if (finishedCount.value === 0) return toast('当前没有可清理的已结束任务', 'info')
   const ok = await askConfirm({
     title: '一键清理已结束任务',
@@ -411,35 +485,56 @@ async function purgeFinished() {
 }
 
 async function stop(id: string) {
-  await api.stopTask(id).catch((e) => toast(e.message, 'error'))
+  if (taskActionBusyId.value) return
+  taskActionBusyId.value = id
+  try {
+    await api.stopTask(id)
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    taskActionBusyId.value = ''
+  }
 }
 async function resume(id: string) {
+  if (taskActionBusyId.value) return
+  taskActionBusyId.value = id
   try {
     await api.resumeTask(id)
     toast('任务已恢复执行（自动跳过已完成和结果未知项）', 'success')
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    taskActionBusyId.value = ''
   }
 }
 async function cloneTask(id: string) {
+  if (taskActionBusyId.value) return
+  taskActionBusyId.value = id
   try {
     const t = await api.cloneTask(id)
     toast('已一键复刻任务配置并启动', 'success')
     store.detailTaskId = t.id
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    taskActionBusyId.value = ''
   }
 }
 async function retryFailed(id: string) {
+  if (taskActionBusyId.value) return
+  taskActionBusyId.value = id
   try {
     const t = await api.retryFailedTask(id)
     toast('已仅重跑明确失败的目标项', 'success')
     store.detailTaskId = t.id
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    taskActionBusyId.value = ''
   }
 }
 async function del(id: string) {
+  if (taskActionBusyId.value) return
   const ok = await askConfirm({
     title: '删除任务与断点记录',
     message: '确定删除此任务及其保存的恢复进度？已执行的操作不会撤回。',
@@ -447,9 +542,17 @@ async function del(id: string) {
     danger: true,
   })
   if (!ok) return
-  await api.deleteTask(id).catch((e) => toast(e.message, 'error'))
+  taskActionBusyId.value = id
+  try {
+    await api.deleteTask(id)
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    taskActionBusyId.value = ''
+  }
 }
 async function stopAll() {
+  if (stoppingAll.value) return
   if (runningCount.value === 0) return toast('当前没有正在运行的任务', 'info')
   const ok = await askConfirm({
     title: '停止全部运行中任务',
@@ -458,11 +561,15 @@ async function stopAll() {
     danger: true,
   })
   if (!ok) return
-  const res = await api.stopAllTasks().catch((e) => {
+  stoppingAll.value = true
+  try {
+    const res = await api.stopAllTasks()
+    toast(`已向 ${res.stopping} 个运行中任务发送停止信号`, 'info')
+  } catch (e: any) {
     toast(e.message, 'error')
-    return null
-  })
-  if (res) toast(`已向 ${res.stopping} 个运行中任务发送停止信号`, 'info')
+  } finally {
+    stoppingAll.value = false
+  }
 }
 
 useEscapeKey(
@@ -503,10 +610,94 @@ onBeforeUnmount(() => {
             </p>
           </div>
         </div>
-        <button v-if="store.role !== 'support'" class="btn btn-primary btn-xs" @click="openNewSchedModal">
-          <Plus class="h-3.5 w-3.5" />
-          新建定时体检
-        </button>
+        <div v-if="store.role !== 'support'" class="flex flex-wrap items-center gap-1.5">
+          <button
+            v-if="enabledVisibleSchedules.length > 0"
+            type="button"
+            class="btn btn-xs"
+            :disabled="batchToggleSchedBusy"
+            title="紧急维护窗口一键暂停全部当前可见的启用定时计划"
+            @click="batchToggleVisibleSchedules(false)"
+          >
+            <Pause class="h-3 w-3 text-amber-600 dark:text-amber-400" />
+            全部暂停 ({{ enabledVisibleSchedules.length }})
+          </button>
+          <button
+            v-if="pausedVisibleSchedules.length > 0"
+            type="button"
+            class="btn btn-xs"
+            :disabled="batchToggleSchedBusy"
+            title="一键恢复启用全部当前可见的暂停定时计划"
+            @click="batchToggleVisibleSchedules(true)"
+          >
+            <Play class="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+            全部启用 ({{ pausedVisibleSchedules.length }})
+          </button>
+          <button class="btn btn-primary btn-xs" @click="openNewSchedModal">
+            <Plus class="h-3.5 w-3.5" />
+            新建定时体检
+          </button>
+        </div>
+      </div>
+      <div
+        v-if="store.schedules.length > 0"
+        class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)]/55 px-5 py-2.5"
+      >
+        <div class="flex flex-wrap items-center gap-2">
+          <div class="segmented">
+            <button
+              type="button"
+              class="segmented-btn !px-2.5 !py-0.5 !text-[11px]"
+              :class="{ 'segmented-btn-active': schedStatusFilter === 'all' }"
+              @click="schedStatusFilter = 'all'"
+            >
+              全部
+            </button>
+            <button
+              type="button"
+              class="segmented-btn !px-2.5 !py-0.5 !text-[11px]"
+              :class="{ 'segmented-btn-active': schedStatusFilter === 'enabled' }"
+              @click="schedStatusFilter = 'enabled'"
+            >
+              已启用
+            </button>
+            <button
+              type="button"
+              class="segmented-btn !px-2.5 !py-0.5 !text-[11px]"
+              :class="{ 'segmented-btn-active': schedStatusFilter === 'paused' }"
+              @click="schedStatusFilter = 'paused'"
+            >
+              已暂停
+            </button>
+          </div>
+          <div class="relative w-52">
+            <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+            <input
+              v-model="schedSearch"
+              class="input !py-1 !pl-8 !text-xs"
+              placeholder="搜计划名 / #标签 / 状态…"
+            />
+          </div>
+          <AppSelect
+            v-model="schedTypeFilter"
+            :options="[
+              { value: 'all', label: '全部计划类型' },
+              { value: 'broadcast', label: '定时群发' },
+              { value: 'warmup', label: '自动养号' },
+              { value: 'join_groups', label: '定时加群' },
+              { value: 'lead_followup', label: 'CRM 沉默追单' },
+              { value: 'login_check', label: '登录体检' },
+              { value: 'restriction_check', label: '双向体检' },
+              { value: 'sync_groups', label: '同步群缓存' },
+              { value: 'proxy_check', label: '代理池巡检' },
+            ]"
+            size="xs"
+            fit
+          />
+        </div>
+        <span class="tabular-nums text-xs text-[var(--muted)]">
+          展示 {{ filteredSchedules.length }} / {{ store.schedules.length }} 条
+        </span>
       </div>
       <div class="table-wrap">
         <table class="data-table">
@@ -526,7 +717,12 @@ onBeforeUnmount(() => {
                 暂无定时计划，点击右上角「新建定时体检」或在「批量群发」点击「加入定时计划」
               </td>
             </tr>
-            <tr v-for="j in store.schedules" :key="j.id">
+            <tr v-else-if="filteredSchedules.length === 0">
+              <td colspan="6" class="py-8 text-center text-xs text-[var(--muted)]">
+                当前筛选条件下没有匹配的定时计划
+              </td>
+            </tr>
+            <tr v-for="j in filteredSchedules" :key="j.id">
               <td class="font-medium text-[var(--ink)]">{{ j.name }}</td>
               <td><span class="badge badge-blue">{{ jobTypeLabel(j.job_type) }}</span></td>
               <td class="mono text-xs text-[var(--ink-secondary)]">
@@ -580,10 +776,10 @@ onBeforeUnmount(() => {
                   <button class="btn btn-xs" title="在线编辑计划时间、抖动与动态标签" @click="openEditSchedule(j)">
                     <Pencil class="h-3 w-3" />
                   </button>
-                  <button class="btn btn-xs" title="克隆为新计划副本（默认暂停，便于微调时段或分组标签）" @click="cloneSchedule(j)">
+                  <button class="btn btn-xs" :disabled="cloningSchedId === j.id" title="克隆为新计划副本（默认暂停，便于微调时段或分组标签）" @click="cloneSchedule(j)">
                     <Copy class="h-3 w-3" />
                   </button>
-                  <button class="btn btn-xs" @click="toggleSchedule(j)">
+                  <button class="btn btn-xs" :disabled="togglingSchedId === j.id" @click="toggleSchedule(j)">
                     {{ j.enabled ? '暂停' : '启用' }}
                   </button>
                   <button class="btn btn-ghost btn-xs" @click="removeSchedule(j)">
@@ -620,11 +816,11 @@ onBeforeUnmount(() => {
           <button
             v-if="!isAccountScoped && store.role !== 'support'"
             class="btn btn-danger btn-sm"
-            :disabled="runningCount === 0"
+            :disabled="runningCount === 0 || stoppingAll"
             @click="stopAll"
           >
             <Square class="h-3 w-3 fill-current" />
-            停止全部运行中（<span class="tabular-nums">{{ runningCount }}</span>）
+            {{ stoppingAll ? '正在停止…' : '停止全部运行中' }}（<span class="tabular-nums">{{ runningCount }}</span>）
           </button>
         </div>
       </div>

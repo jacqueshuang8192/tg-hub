@@ -3,7 +3,23 @@
  * 任务实时进度明细弹窗：通过 SSE 订阅逐条子项状态、支持在线改名、按状态筛选、停止/恢复/克隆及过滤导出 CSV。
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { AlertTriangle, Check, ClipboardCopy, Copy, FileSpreadsheet, Pencil, Play, RefreshCw, RotateCcw, Search, Square, X } from 'lucide-vue-next'
+import {
+  AlertTriangle,
+  Check,
+  ClipboardCopy,
+  Code2,
+  Copy,
+  Download,
+  FileSpreadsheet,
+  Pencil,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  SlidersHorizontal,
+  Square,
+  X,
+} from 'lucide-vue-next'
 import { api, statusBadgeClass, taskKindName, type TaskItemRecord } from '../api/client'
 import { useEscapeKey } from '../composables/useEscapeKey'
 import { onTaskItemEvent, store, toast } from '../stores/app'
@@ -16,10 +32,13 @@ const stateFilter = ref('全部')
 const page = ref(1)
 const pageSize = 15
 
-// Inline task rename state
+// Inline task rename & config inspector state
 const editingName = ref(false)
 const nameDraft = ref('')
 const savingName = ref(false)
+const actionBusy = ref(false)
+const showConfig = ref(false)
+const showRawConfig = ref(false)
 
 const task = computed(() => store.tasks.find((t) => t.id === store.detailTaskId) || null)
 
@@ -70,11 +89,192 @@ watch(
     query.value = ''
     stateFilter.value = '全部'
     editingName.value = false
+    showConfig.value = false
+    showRawConfig.value = false
     if (id) loadItems(id)
     else items.value = []
   },
   { immediate: true },
 )
+
+const SENSITIVE_CFG_KEYS = new Set([
+  'twofa_secret_id',
+  'password',
+  'current_twofa_password',
+  'new_twofa_password',
+  'api_hash',
+])
+
+function sanitizeConfigObject(val: unknown): unknown {
+  if (Array.isArray(val)) return val.map(sanitizeConfigObject)
+  if (val && typeof val === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (SENSITIVE_CFG_KEYS.has(k.toLowerCase())) {
+        if (v) out[k] = '***'
+        continue
+      }
+      out[k] = sanitizeConfigObject(v)
+    }
+    return out
+  }
+  return val
+}
+
+const sanitizedConfig = computed<Record<string, any>>(() => {
+  const raw = task.value?.config
+  if (!raw || typeof raw !== 'object') return {}
+  return sanitizeConfigObject(raw) as Record<string, any>
+})
+
+const configSummaryChips = computed<{ label: string; value: string; tone?: 'accent' | 'amber' | 'default' }[]>(() => {
+  const c = sanitizedConfig.value
+  const chips: { label: string; value: string; tone?: 'accent' | 'amber' | 'default' }[] = []
+  if (Array.isArray(c.account_ids) && c.account_ids.length > 0) {
+    chips.push({ label: '账号数', value: `${c.account_ids.length} 个` })
+  }
+  if (Array.isArray(c.sender_account_ids) && c.sender_account_ids.length > 0) {
+    chips.push({ label: '发送号池', value: `${c.sender_account_ids.length} 个` })
+  }
+  if (Array.isArray(c.targets) && c.targets.length > 0) {
+    chips.push({ label: '目标数', value: `${c.targets.length} 个` })
+  }
+  if (Array.isArray(c.sources) && c.sources.length > 0) {
+    chips.push({ label: '监听源', value: `${c.sources.length} 个` })
+  }
+  if (Array.isArray(c.group_targets) && c.group_targets.length > 0) {
+    chips.push({ label: '答疑群', value: `${c.group_targets.length} 群` })
+  }
+  if (Array.isArray(c.custom_targets) && c.custom_targets.length > 0) {
+    chips.push({ label: '指定名单', value: `${c.custom_targets.length} 人` })
+  }
+  if (typeof c.interval === 'number') {
+    const maxIv = typeof c.interval_max === 'number' && c.interval_max > c.interval ? `–${c.interval_max}` : ''
+    chips.push({ label: '间隔', value: `${c.interval}${maxIv} 秒` })
+  } else if (typeof c.group_interval === 'number') {
+    const maxIv =
+      typeof c.group_interval_max === 'number' && c.group_interval_max > c.group_interval
+        ? `–${c.group_interval_max}`
+        : ''
+    chips.push({ label: '加群间隔', value: `${c.group_interval}${maxIv} 秒` })
+  } else if (typeof c.action_interval_min === 'number') {
+    const maxIv =
+      typeof c.action_interval_max === 'number' && c.action_interval_max > c.action_interval_min
+        ? `–${c.action_interval_max}`
+        : ''
+    chips.push({ label: '动作间隔', value: `${c.action_interval_min}${maxIv} 秒` })
+  } else if (typeof c.poll_interval_secs === 'number') {
+    chips.push({ label: '轮询周期', value: `${c.poll_interval_secs} 秒` })
+  }
+  if (typeof c.concurrency === 'number' && c.concurrency > 1) {
+    chips.push({ label: '并发数', value: `${c.concurrency} 并发`, tone: 'accent' })
+  }
+  if (typeof c.rounds === 'number') {
+    chips.push({
+      label: '群发轮数',
+      value: c.rounds === 0 ? '无限循环' : `${c.rounds} 轮`,
+    })
+  }
+  if (c.active_start && c.active_end) {
+    chips.push({ label: '活跃窗口', value: `${c.active_start}–${c.active_end}`, tone: 'accent' })
+  }
+  if (typeof c.standby_tag === 'string' && c.standby_tag.trim()) {
+    chips.push({ label: '热备池', value: `#${c.standby_tag.trim()}`, tone: 'accent' })
+  }
+  if (typeof c.daily_limit_per_account === 'number' && c.daily_limit_per_account > 0) {
+    chips.push({ label: '单号日限', value: `${c.daily_limit_per_account} 次/日` })
+  }
+  if (typeof c.auto_delete_after_secs === 'number' && c.auto_delete_after_secs > 0) {
+    chips.push({ label: '定时自毁', value: `${c.auto_delete_after_secs} 秒`, tone: 'amber' })
+  }
+  const flags: string[] = []
+  if (c.dedup_group_across_accounts) flags.push('跨号防撞车')
+  if (c.delete_previous) flags.push('发新删旧')
+  if (c.pin_after_send) flags.push('发后置顶')
+  if (c.auto_leave) flags.push('失败退群')
+  if (c.shuffle_targets) flags.push('随机乱序')
+  if (c.auto_mute_archive) flags.push('自动静音归档')
+  if (c.capture_only) flags.push('仅入池不冷发')
+  if (c.followup_mode) flags.push('沉默追单')
+  if (c.simulate_typing) flags.push('模拟输入')
+  if (c.ai_rewrite) flags.push('AI洗稿')
+  if (c.enable_p2p_chat) flags.push('P2P互聊')
+  if (c.set_twofa) flags.push('2FA加固')
+  if (c.kick_other_devices) flags.push('踢旧设备')
+  if (flags.length > 0) {
+    chips.push({ label: '启用策略', value: flags.join(' · ') })
+  }
+  return chips
+})
+
+const configTextPreview = computed(() => {
+  const c = sanitizedConfig.value
+  const contentText = typeof c.content?.text === 'string' ? c.content.text.trim() : ''
+  const contentLink = typeof c.content?.link === 'string' ? c.content.link.trim() : ''
+  const postLink = typeof c.post_link === 'string' ? c.post_link.trim() : ''
+  const groupLink = typeof c.group_link === 'string' ? c.group_link.trim() : ''
+  const kws: string[] = Array.isArray(c.watch_options?.keywords)
+    ? c.watch_options.keywords
+    : Array.isArray(c.include_keywords)
+      ? c.include_keywords
+      : []
+  const parts: string[] = []
+  if (kws.length > 0) parts.push(`关键词：${kws.slice(0, 8).join(' / ')}${kws.length > 8 ? ` 等 ${kws.length} 个` : ''}`)
+  if (contentLink) parts.push(`转发源：${contentLink}`)
+  if (postLink) parts.push(`目标帖：${postLink}`)
+  if (groupLink) parts.push(`目标群：${groupLink}`)
+  if (contentText) parts.push(`文案：${contentText.slice(0, 140)}${contentText.length > 140 ? '…' : ''}`)
+  return parts.join(' ｜ ')
+})
+
+const hasConfigData = computed(() => Object.keys(sanitizedConfig.value).length > 0)
+
+async function copyConfigJson() {
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(sanitizedConfig.value, null, 2))
+    toast('已复制脱敏任务参数 JSON 到剪贴板', 'success')
+  } catch {
+    toast('复制失败，请手动展开查看', 'error')
+  }
+}
+
+function exportDiagnosticsJson() {
+  if (!task.value) return
+  const payload = {
+    exported_at: new Date().toISOString(),
+    task: {
+      id: task.value.id,
+      name: task.value.name,
+      kind: task.value.kind,
+      status: task.value.status,
+      total: task.value.total,
+      processed: task.value.processed,
+      succeeded: task.value.succeeded,
+      failed: task.value.failed,
+      skipped: task.value.skipped,
+      summary: task.value.summary,
+      created_at: task.value.created_at,
+      updated_at: task.value.updated_at,
+      stats: task.value.stats,
+    },
+    config: sanitizedConfig.value,
+    failure_breakdown: failureBreakdown.value,
+    items: filtered.value,
+  }
+  const blob = new Blob([JSON.stringify(payload, null, 2) + '\n'], {
+    type: 'application/json;charset=utf-8',
+  })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  const safeName = task.value.name.replace(/[\\/:*?"<>|]/g, '_').slice(0, 40)
+  a.href = url
+  a.download = `${safeName || 'task'}-diagnostics.json`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+  toast(`已导出任务诊断报告 JSON（含 ${filtered.value.length} 条明细）`, 'success')
+}
 
 function startRename() {
   if (!task.value) return
@@ -83,7 +283,7 @@ function startRename() {
 }
 
 async function saveRename() {
-  if (!task.value) return
+  if (!task.value || savingName.value) return
   const next = nameDraft.value.trim()
   if (!next) return toast('任务名称不能为空', 'error')
   savingName.value = true
@@ -153,6 +353,9 @@ const filtered = computed(() => {
 })
 
 const totalPages = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize)))
+watch(totalPages, (tp) => {
+  if (page.value > tp) page.value = tp
+})
 const pageItems = computed(() => {
   const start = (page.value - 1) * pageSize
   return filtered.value.slice(start, start + pageSize)
@@ -229,44 +432,56 @@ const canRetryFailed = computed(
 )
 
 async function stop() {
-  if (!task.value) return
+  if (!task.value || actionBusy.value) return
+  actionBusy.value = true
   try {
     await api.stopTask(task.value.id)
     toast('已发送停止指令，等待当前请求结束', 'info')
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    actionBusy.value = false
   }
 }
 
 async function resume() {
-  if (!task.value) return
+  if (!task.value || actionBusy.value) return
+  actionBusy.value = true
   try {
     await api.resumeTask(task.value.id)
     toast('任务已恢复执行（自动跳过已完成与结果未知项）', 'success')
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    actionBusy.value = false
   }
 }
 
 async function cloneCurrent() {
-  if (!task.value) return
+  if (!task.value || actionBusy.value) return
+  actionBusy.value = true
   try {
     const next = await api.cloneTask(task.value.id)
     toast('已复刻当前任务配置并启动新任务', 'success')
     store.detailTaskId = next.id
   } catch (e: any) {
     toast(e.message || '克隆任务失败', 'error')
+  } finally {
+    actionBusy.value = false
   }
 }
 
 async function retryFailedCurrent() {
-  if (!task.value) return
+  if (!task.value || actionBusy.value) return
+  actionBusy.value = true
   try {
     const next = await api.retryFailedTask(task.value.id)
     toast('已启动「仅重跑失败项」任务', 'success')
     store.detailTaskId = next.id
   } catch (e: any) {
     toast(e.message || '重跑失败项失败', 'error')
+  } finally {
+    actionBusy.value = false
   }
 }
 </script>
@@ -320,8 +535,20 @@ async function retryFailedCurrent() {
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <button
+            v-if="hasConfigData"
+            type="button"
+            class="btn btn-sm"
+            :class="showConfig ? '!border-[var(--accent)] !text-[var(--accent)]' : ''"
+            title="展开/收起该任务的运行参数与脱敏配置 JSON"
+            @click="showConfig = !showConfig"
+          >
+            <SlidersHorizontal class="h-3.5 w-3.5" />
+            运行参数
+          </button>
+          <button
             v-if="canRetryFailed"
             class="btn btn-sm"
+            :disabled="actionBusy"
             title="仅针对明确失败的目标项创建重跑任务（自动跳过已完成与结果未知项）"
             @click="retryFailedCurrent"
           >
@@ -331,27 +558,78 @@ async function retryFailedCurrent() {
           <button
             v-if="canMutateTask && store.role !== 'support'"
             class="btn btn-sm"
+            :disabled="actionBusy"
             title="复用当前任务全部参数启动一次新任务"
             @click="cloneCurrent"
           >
             <Copy class="h-3.5 w-3.5" />
             克隆配置
           </button>
-          <button v-if="canMutateTask && isRunning" class="btn btn-danger btn-sm" @click="stop">
+          <button v-if="canMutateTask && isRunning" class="btn btn-danger btn-sm" :disabled="actionBusy" @click="stop">
             <Square class="h-3 w-3 fill-current" />
             停止任务
           </button>
-          <button v-else-if="canMutateTask && task.status !== '已完成'" class="btn btn-primary btn-sm" @click="resume">
+          <button v-else-if="canMutateTask && task.status !== '已完成'" class="btn btn-primary btn-sm" :disabled="actionBusy" @click="resume">
             <Play class="h-3 w-3 fill-current" />
             继续 / 恢复
           </button>
-          <button class="btn btn-sm" @click="loadItems(task.id)">
-            <RefreshCw class="h-3.5 w-3.5" />
+          <button class="btn btn-sm" :disabled="loading" @click="loadItems(task.id)">
+            <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': loading }" />
           </button>
           <button class="btn btn-ghost btn-sm" @click="store.detailTaskId = null">
             <X class="h-4 w-4" />
           </button>
         </div>
+      </div>
+
+      <!-- 折叠运行参数摘要与脱敏配置检视器 -->
+      <div
+        v-if="showConfig && hasConfigData"
+        class="space-y-2 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-6 py-3 text-xs"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span
+              v-for="chip in configSummaryChips"
+              :key="chip.label"
+              class="inline-flex items-center gap-1 rounded-[5px] border border-[var(--line-subtle)] bg-[var(--surface)] px-2 py-0.5 text-[11px]"
+            >
+              <span class="text-[var(--muted)]">{{ chip.label }}：</span>
+              <span
+                class="font-medium tabular-nums"
+                :class="
+                  chip.tone === 'accent'
+                    ? 'text-[var(--accent)]'
+                    : chip.tone === 'amber'
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-[var(--ink)]'
+                "
+              >
+                {{ chip.value }}
+              </span>
+            </span>
+            <span v-if="configSummaryChips.length === 0" class="text-[11px] text-[var(--muted)]">
+              无结构化摘要字段，请展开下方脱敏 JSON 查看完整参数。
+            </span>
+          </div>
+          <div class="flex shrink-0 items-center gap-1.5">
+            <button type="button" class="btn btn-xs" @click="showRawConfig = !showRawConfig">
+              <Code2 class="h-3 w-3" />
+              {{ showRawConfig ? '收起 JSON' : '查看 JSON' }}
+            </button>
+            <button type="button" class="btn btn-xs" @click="copyConfigJson">
+              <ClipboardCopy class="h-3 w-3" />
+              复制参数
+            </button>
+          </div>
+        </div>
+        <p v-if="configTextPreview" class="break-all text-[11px] leading-relaxed text-[var(--ink-secondary)]">
+          {{ configTextPreview }}
+        </p>
+        <pre
+          v-if="showRawConfig"
+          class="mono max-h-44 overflow-auto rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface)] p-2.5 text-[11px] leading-relaxed text-[var(--ink-secondary)]"
+        >{{ JSON.stringify(sanitizedConfig, null, 2) }}</pre>
       </div>
 
       <div
@@ -430,7 +708,15 @@ async function retryFailedCurrent() {
             @click="exportFilteredCsv"
           >
             <FileSpreadsheet class="h-3.5 w-3.5" />
-            导出明细 CSV
+            导出 CSV
+          </button>
+          <button
+            class="btn btn-xs"
+            title="导出任务摘要、脱敏配置参数、失败归因与明细的完整 JSON 诊断报告"
+            @click="exportDiagnosticsJson"
+          >
+            <Download class="h-3.5 w-3.5" />
+            诊断 JSON
           </button>
         </div>
         <div class="tabular-nums text-xs text-[var(--muted)]">

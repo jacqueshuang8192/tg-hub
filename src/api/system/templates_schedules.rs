@@ -1024,6 +1024,89 @@ pub struct ToggleScheduleReq {
     pub enabled: bool,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct BatchToggleSchedulesReq {
+    pub enabled: bool,
+    /// 可选指定定时计划 ID 列表；留空时按当前主体授权范围切换全部定时计划
+    #[serde(default)]
+    pub ids: Vec<String>,
+}
+
+/// 批量暂停或启用定时计划（支持维护窗口一键全部暂停/恢复；标签隔离主体仅操作自身授权范围内的计划）。
+pub async fn batch_toggle_schedules(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<BatchToggleSchedulesReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let allowed_ids = if principal.is_account_scoped() {
+        Some(allowed_account_ids_for_principal(&state, &principal)?)
+    } else {
+        None
+    };
+    let explicit_ids: std::collections::HashSet<String> = req
+        .ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let all_jobs = state.storage.list_scheduled_jobs()?;
+    let mut targets: Vec<ScheduledJob> = Vec::new();
+    for job in all_jobs {
+        if !explicit_ids.is_empty() && !explicit_ids.contains(&job.id) {
+            continue;
+        }
+        if let Some(ref allow) = allowed_ids {
+            if !schedule_allowed_for_principal(&job.job_type, &job.payload, &principal, allow) {
+                if !explicit_ids.is_empty() {
+                    return Err(AppError::forbidden("无权批量启停其他分组的定时计划"));
+                }
+                continue;
+            }
+        }
+        targets.push(job);
+    }
+
+    let now = now_str();
+    let mut updated = 0usize;
+    let mut skipped_unchanged = 0usize;
+    for mut job in targets {
+        if job.enabled == req.enabled {
+            skipped_unchanged += 1;
+            continue;
+        }
+        job.enabled = req.enabled;
+        job.updated_at = now.clone();
+        state.storage.upsert_scheduled_job(&job)?;
+        updated += 1;
+    }
+
+    if updated > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            if req.enabled {
+                "批量启用定时计划"
+            } else {
+                "批量暂停定时计划"
+            },
+            "成功",
+            &format!(
+                "已{} {} 条定时计划（无需变更 {} 条）",
+                if req.enabled { "启用" } else { "暂停" },
+                updated,
+                skipped_unchanged
+            ),
+            &principal.username,
+        );
+    }
+
+    Ok(Json(json!({
+        "updated": updated,
+        "skipped_unchanged": skipped_unchanged,
+        "enabled": req.enabled,
+    })))
+}
+
 pub async fn toggle_schedule(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,

@@ -154,6 +154,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/users", get(system::list_users).post(system::create_user))
         .route("/users/{id}", patch(system::update_user).delete(system::delete_user))
         .route("/schedules", get(system::list_schedules).post(system::save_schedule))
+        .route("/schedules/batch-toggle", post(system::batch_toggle_schedules))
         .route("/schedules/{id}", delete(system::delete_schedule))
         .route("/schedules/{id}/toggle", patch(system::toggle_schedule))
         .route("/schedules/{id}/run-now", post(system::run_schedule_now))

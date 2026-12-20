@@ -397,6 +397,14 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ enabled }),
     }),
+  batchToggleSchedules: (enabled: boolean, ids: string[] = []) =>
+    request<{ updated: number; skipped_unchanged: number; enabled: boolean }>(
+      '/api/schedules/batch-toggle',
+      {
+        method: 'POST',
+        body: JSON.stringify({ enabled, ids }),
+      },
+    ),
   deleteSchedule: (id: string) =>
     request<{ ok: boolean }>(`/api/schedules/${id}`, { method: 'DELETE' }),
   runScheduleNow: (id: string) =>
