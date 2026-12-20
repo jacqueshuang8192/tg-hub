@@ -37,7 +37,13 @@ const editSchedRunAt = ref('')
 const editSchedJitter = ref(0)
 const editSchedWeekdays = ref<number[]>([])
 const editSchedTags = ref<Set<string>>(new Set())
+const editSchedActiveStart = ref('')
+const editSchedActiveEnd = ref('')
 const savingEditSched = ref(false)
+
+function supportsActiveWindow(jobType: ScheduledJob['job_type']) {
+  return jobType === 'broadcast' || jobType === 'lead_followup'
+}
 
 function openEditSchedule(job: ScheduledJob) {
   editingSched.value = job
@@ -52,6 +58,8 @@ function openEditSchedule(job: ScheduledJob) {
   editSchedTags.value = new Set(
     Array.isArray(job.payload?.account_tags) ? job.payload.account_tags.map(String) : [],
   )
+  editSchedActiveStart.value = typeof job.payload?.active_start === 'string' ? job.payload.active_start.trim() : ''
+  editSchedActiveEnd.value = typeof job.payload?.active_end === 'string' ? job.payload.active_end.trim() : ''
 }
 
 function toggleEditSchedWeekday(d: number) {
@@ -83,6 +91,11 @@ async function saveEditedSchedule() {
   const job = editingSched.value
   if (!job || savingEditSched.value) return
   if (!editSchedName.value.trim()) return toast('请填写计划名称', 'error')
+  const aStart = editSchedActiveStart.value.trim()
+  const aEnd = editSchedActiveEnd.value.trim()
+  if (supportsActiveWindow(job.job_type) && ((aStart && !aEnd) || (!aStart && aEnd))) {
+    return toast('活跃发送窗口需同时填写开始和结束时间（或同时留空）', 'error')
+  }
   savingEditSched.value = true
   try {
     const jitter =
@@ -96,6 +109,10 @@ async function saveEditedSchedule() {
     }
     if (supportsDynamicTags(job.job_type)) {
       nextPayload.account_tags = Array.from(editSchedTags.value)
+    }
+    if (supportsActiveWindow(job.job_type)) {
+      nextPayload.active_start = aStart || null
+      nextPayload.active_end = aEnd || null
     }
     await api.saveSchedule({
       id: job.id,
@@ -479,6 +496,12 @@ async function stopAll() {
                 >
                   动态标签：{{ j.payload.account_tags.map((t: string) => `#${t}`).join(' ') }}
                 </div>
+                <div
+                  v-if="j.payload?.active_start && j.payload?.active_end"
+                  class="mt-0.5 font-sans text-[11px] text-[var(--muted)] tabular-nums"
+                >
+                  活跃窗口：{{ j.payload.active_start }}–{{ j.payload.active_end }}
+                </div>
               </td>
               <td>
                 <span class="badge" :class="j.enabled ? 'badge-green' : 'badge-gray'">
@@ -491,7 +514,7 @@ async function stopAll() {
                 <span v-else>等待首次触发</span>
               </td>
               <td class="text-right">
-                <div class="inline-flex gap-1.5">
+                <div v-if="store.role !== 'support'" class="inline-flex gap-1.5">
                   <button
                     class="btn btn-primary btn-xs"
                     title="立即手动触发执行一次"
@@ -871,6 +894,19 @@ async function stopAll() {
         <div v-else>
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">单次执行时间</label>
           <input v-model="editSchedRunAt" type="datetime-local" class="input tabular-nums" />
+        </div>
+        <div
+          v-if="supportsActiveWindow(editingSched.job_type)"
+          class="grid grid-cols-2 gap-3"
+        >
+          <div>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">活跃窗口开始（可选）</label>
+            <input v-model="editSchedActiveStart" type="time" class="input tabular-nums" />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">活跃窗口结束（可选）</label>
+            <input v-model="editSchedActiveEnd" type="time" class="input tabular-nums" />
+          </div>
         </div>
         <div
           v-if="supportsDynamicTags(editingSched.job_type) && availableSchedTags.length > 0"

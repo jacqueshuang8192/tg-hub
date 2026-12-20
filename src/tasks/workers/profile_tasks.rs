@@ -129,6 +129,9 @@ pub(super) async fn run_profile_edit(
         }
         let Some(mut acc) = acc_map.get(aid).cloned() else {
             mgr.record_item(&task.id, &key, idx as i64, aid, "资料修改", "失败", "账号已移除");
+            mgr.recount_task_from_items(task);
+            task.summary = format!("已处理 {} / {} 个账号", task.processed, task.total);
+            mgr.save_task_snapshot(task);
             continue;
         };
         let label = acc.display_label();
@@ -212,7 +215,7 @@ pub(super) async fn run_profile_edit(
             field_notes.join("，"),
         );
         mgr.recount_task_from_items(task);
-        task.summary = format!("已处理 {} / {} 个账号", idx + 1, cfg.account_ids.len());
+        task.summary = format!("已处理 {} / {} 个账号", task.processed, task.total);
         mgr.save_task_snapshot(task);
 
         if idx + 1 < cfg.account_ids.len() && cfg.interval > 0 {

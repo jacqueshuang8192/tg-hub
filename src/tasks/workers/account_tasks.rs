@@ -626,6 +626,7 @@ pub(super) async fn run_security_harden(
 
             let mut ok_parts: Vec<String> = Vec::new();
             let mut err_parts: Vec<String> = Vec::new();
+            let mut account_fatal = false;
 
             if cfg_arc.hide_phone
                 || cfg_arc.restrict_group_invite
@@ -647,23 +648,49 @@ pub(super) async fn run_security_harden(
                     Err(e) => {
                         let msg = e.to_string();
                         mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
+                        let issue = crate::tasks::classify_runtime_issue_from_note(&msg);
+                        if issue == Some(crate::tasks::AccountRuntimeIssue::AuthInvalid) {
+                            mgr.invalidate_account_session(&acc.id).await;
+                        }
+                        if matches!(
+                            issue,
+                            Some(
+                                crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                    | crate::tasks::AccountRuntimeIssue::Frozen
+                            )
+                        ) {
+                            account_fatal = true;
+                        }
                         err_parts.push(msg);
                     }
                 }
             }
 
-            if !cancel.is_cancelled() && cfg_arc.kick_other_devices {
+            if !account_fatal && !cancel.is_cancelled() && cfg_arc.kick_other_devices {
                 match kick_account_devices(acc, &settings, &mgr.history_pool, None).await {
                     Ok(()) => ok_parts.push("踢出其他设备".to_string()),
                     Err(e) => {
                         let msg = e.to_string();
                         mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
+                        let issue = crate::tasks::classify_runtime_issue_from_note(&msg);
+                        if issue == Some(crate::tasks::AccountRuntimeIssue::AuthInvalid) {
+                            mgr.invalidate_account_session(&acc.id).await;
+                        }
+                        if matches!(
+                            issue,
+                            Some(
+                                crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                    | crate::tasks::AccountRuntimeIssue::Frozen
+                            )
+                        ) {
+                            account_fatal = true;
+                        }
                         err_parts.push(format!("踢设备失败: {msg}"));
                     }
                 }
             }
 
-            if !cancel.is_cancelled() && cfg_arc.set_twofa {
+            if !account_fatal && !cancel.is_cancelled() && cfg_arc.set_twofa {
                 if let Some((ref cur_pw, ref new_pw)) = *creds_arc {
                     match update_twofa_password(
                         acc,
@@ -679,6 +706,11 @@ pub(super) async fn run_security_harden(
                         Err(e) => {
                             let msg = e.to_string();
                             mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
+                            if crate::tasks::classify_runtime_issue_from_note(&msg)
+                                == Some(crate::tasks::AccountRuntimeIssue::AuthInvalid)
+                            {
+                                mgr.invalidate_account_session(&acc.id).await;
+                            }
                             err_parts.push(format!("2FA 失败: {msg}"));
                         }
                     }

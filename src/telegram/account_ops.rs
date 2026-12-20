@@ -971,10 +971,11 @@ where
             }
             Err(WaitOutcome::Error(e)) => {
                 any_failed = true;
+                emit("姓名", "失败", &safe_invocation_error(&e));
                 if is_auth_invalid_error(&e) {
                     lease.invalidate().await;
+                    return (None, true);
                 }
-                emit("姓名", "失败", &safe_invocation_error(&e));
             }
         }
     }
@@ -1014,10 +1015,11 @@ where
             }
             Err(WaitOutcome::Error(e)) => {
                 any_failed = true;
+                emit("简介", "失败", &safe_invocation_error(&e));
                 if is_auth_invalid_error(&e) {
                     lease.invalidate().await;
+                    return (None, true);
                 }
-                emit("简介", "失败", &safe_invocation_error(&e));
             }
         }
     }

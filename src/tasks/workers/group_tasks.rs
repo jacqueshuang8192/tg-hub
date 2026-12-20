@@ -494,7 +494,7 @@ pub(super) async fn run_leave_groups(
         // 记录本账号本次成功退出的群 ID，退出完毕后同步裁剪本地已加群缓存，避免群发/退群选择器残留已退群
         let mut left_group_ids: HashSet<i64> = HashSet::new();
 
-        for (idx, t) in items {
+        for (pos, &(idx, t)) in items.iter().enumerate() {
             if cancel.is_cancelled() {
                 if !left_group_ids.is_empty() {
                     prune_left_groups_cache(mgr, &aid, &left_group_ids);
@@ -590,12 +590,20 @@ pub(super) async fn run_leave_groups(
                 return;
             }
             done_any = true;
+            let mut account_fatal_leave = false;
             if state == "成功" {
                 left_group_ids.insert(t.group_id);
             } else if state == "失败" {
                 mgr.record_account_runtime_issue_from_note(&acc.id, &note);
-                if classify_runtime_issue_from_note(&note) == Some(AccountRuntimeIssue::AuthInvalid) {
+                let issue = classify_runtime_issue_from_note(&note);
+                if issue == Some(AccountRuntimeIssue::AuthInvalid) {
                     lease.invalidate().await;
+                }
+                if matches!(
+                    issue,
+                    Some(AccountRuntimeIssue::AuthInvalid | AccountRuntimeIssue::Frozen)
+                ) {
+                    account_fatal_leave = true;
                 }
             }
 
@@ -619,6 +627,23 @@ pub(super) async fn run_leave_groups(
                 }
                 mgr.finish_worker(task, "异常结束", &note);
                 return;
+            }
+            if account_fatal_leave {
+                for &(r_idx, rem_t) in items.iter().skip(pos + 1) {
+                    mgr.record_item(
+                        &task.id,
+                        format!("leave:{r_idx}"),
+                        r_idx as i64,
+                        &rem_t.account_label,
+                        &rem_t.group_title,
+                        "跳过",
+                        &format!("该账号已提前停止后续退群：{note}"),
+                    );
+                }
+                mgr.recount_task_from_items(task);
+                task.summary = format!("已处理 {} / {}", task.processed, task.total);
+                mgr.save_task_snapshot(task);
+                break;
             }
         }
 
@@ -811,9 +836,18 @@ pub(super) async fn run_sync_groups(
             };
             let label = acc.display_label();
             let res = match mgr.acquire_account_session(acc, &settings).await {
-                Ok(lease) => fetch_joined_groups_with_client(lease.client(), &cancel)
-                    .await
-                    .map_err(|e| e.to_string()),
+                Ok(lease) => match fetch_joined_groups_with_client(lease.client(), &cancel).await {
+                    Ok(v) => Ok(v),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if classify_runtime_issue_from_note(&msg)
+                            == Some(AccountRuntimeIssue::AuthInvalid)
+                        {
+                            lease.invalidate().await;
+                        }
+                        Err(msg)
+                    }
+                },
                 Err(e) => Err(e.to_string()),
             };
             match res {

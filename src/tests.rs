@@ -10877,3 +10877,26 @@ fn test_round54_daily_cap_hint_and_lead_followup_validation() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round55_warmup_success_and_graduation_guard() {
+    use crate::tasks::workers::should_count_warmup_account_success;
+
+    // 1. 登录失效/封禁账号即使开启 P2P 互聊或完成过前置动作，也绝不允许记成功或触发自动毕业
+    assert!(!should_count_warmup_account_success(0, true, true, false));
+    assert!(!should_count_warmup_account_success(3, true, true, true));
+    assert!(!should_count_warmup_account_success(1, false, true, false));
+
+    // 2. 开启 P2P 互聊但频道动作全部报错且 0 成功动作，不允许误判成功
+    assert!(!should_count_warmup_account_success(0, true, false, true));
+
+    // 3. 仅开启纯 P2P 互聊且无报错时允许就绪进入互聊阶段
+    assert!(should_count_warmup_account_success(0, true, false, false));
+
+    // 4. 只要实际完成了至少 1 项养号动作且未认证失效，即使个别频道报错也记成功
+    assert!(should_count_warmup_account_success(1, false, false, true));
+    assert!(should_count_warmup_account_success(2, true, false, false));
+
+    // 5. 未开启 P2P 且 0 动作完成，必须记失败
+    assert!(!should_count_warmup_account_success(0, false, false, false));
+}

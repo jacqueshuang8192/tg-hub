@@ -36,7 +36,9 @@ pub use relay_tasks::{
 pub use relay_tasks::{compute_backfill_watermark, group_relay_units};
 pub use warmup_tasks::WarmupTaskConfig;
 #[cfg(test)]
-pub use warmup_tasks::record_warmup_success_and_maybe_graduate;
+pub use warmup_tasks::{
+    record_warmup_success_and_maybe_graduate, should_count_warmup_account_success,
+};
 pub(crate) use warmup_tasks::resolve_warmup_account_ids;
 
 use std::collections::{HashMap, HashSet};

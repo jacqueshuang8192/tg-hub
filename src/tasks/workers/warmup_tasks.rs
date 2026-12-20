@@ -258,6 +258,22 @@ pub(crate) fn resolve_warmup_account_ids(
     out
 }
 
+/// 判断单账号养号是否可记为「成功」并计入毕业次数：
+/// - 若过程中触发登录失效/封禁（`hit_auth_invalid`），严禁误判成功或触发自动毕业；
+/// - 只要实际完成至少一项频道/已加群/收藏夹保活动作，即可记为成功；
+/// - 仅开启纯池内互聊（`enable_p2p_chat`）且前置无报错时，允许记为就绪成功进入互聊阶段。
+pub fn should_count_warmup_account_success(
+    actions_done: usize,
+    enable_p2p_chat: bool,
+    hit_auth_invalid: bool,
+    has_errors: bool,
+) -> bool {
+    if hit_auth_invalid {
+        return false;
+    }
+    actions_done > 0 || (enable_p2p_chat && !has_errors)
+}
+
 /// 执行批量自动化养号任务（支持多号并发、随机频道抽样、概率点赞、浏览已加群、P2P 互聊、断点续跑与每日定时调度）。
 pub(super) async fn run_warmup(
     mgr: &Arc<TaskManager>,
@@ -431,6 +447,7 @@ pub(super) async fn run_warmup(
             let mut note_ok = false;
             let mut notes: Vec<String> = Vec::new();
             let mut hit_flood_wait = false;
+            let mut hit_auth_invalid = false;
 
             // 1. 公开频道随机打乱 + 可选随机抽样浏览与概率点赞
             let mut acc_channels = (*channels_arc).clone();
@@ -456,6 +473,8 @@ pub(super) async fn run_warmup(
                         if is_auth_invalid_error(&e) {
                             lease.invalidate().await;
                             mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
+                            discovered_usernames.lock().unwrap().remove(&acc.id);
+                            hit_auth_invalid = true;
                             hit_flood_wait = true;
                         } else if let Some(wk) = extract_wait_error(&e) {
                             mgr.limiter.defer(&acc.id, uname, wk);
@@ -511,7 +530,15 @@ pub(super) async fn run_warmup(
                     match tokio::time::timeout(Duration::from_secs(12), client.invoke(&req)).await {
                         Ok(Ok(_)) => react_ok += 1,
                         Ok(Err(e)) => {
-                            if let Some(wk) = extract_wait_error(&e) {
+                            if is_auth_invalid_error(&e) {
+                                let msg = safe_invocation_error(&e);
+                                lease.invalidate().await;
+                                mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
+                                discovered_usernames.lock().unwrap().remove(&acc.id);
+                                hit_auth_invalid = true;
+                                hit_flood_wait = true;
+                                notes.push(format!("@{uname}: {msg}"));
+                            } else if let Some(wk) = extract_wait_error(&e) {
                                 mgr.limiter.defer(&acc.id, uname, wk);
                                 hit_flood_wait = true;
                             }
@@ -605,7 +632,14 @@ pub(super) async fn run_warmup(
                         {
                             Ok(Ok(_)) => note_ok = true,
                             Ok(Err(e)) => {
-                                if let Some(wk) = extract_wait_error(&e) {
+                                if is_auth_invalid_error(&e) {
+                                    let msg = safe_invocation_error(&e);
+                                    lease.invalidate().await;
+                                    mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
+                                    discovered_usernames.lock().unwrap().remove(&acc.id);
+                                    hit_auth_invalid = true;
+                                    notes.push(format!("收藏夹: {msg}"));
+                                } else if let Some(wk) = extract_wait_error(&e) {
                                     mgr.limiter.defer(&acc.id, "saved_messages", wk);
                                 }
                             }
@@ -616,6 +650,18 @@ pub(super) async fn run_warmup(
             }
 
             if cancel.is_cancelled() {
+                mgr.record_item(
+                    &task_id,
+                    &key,
+                    idx as i64,
+                    &label,
+                    "养号保活",
+                    "未完成",
+                    "养号已手动停止，可后续断点续跑",
+                );
+                let mut t = task_lock.lock().unwrap();
+                mgr.recount_task_from_items(&mut t);
+                mgr.save_task_snapshot(&mut t);
                 return;
             }
 
@@ -632,7 +678,13 @@ pub(super) async fn run_warmup(
             if note_ok {
                 parts.push("收藏夹已保活".to_string());
             }
-            if !parts.is_empty() || cfg_arc.enable_p2p_chat {
+            let actions_done = read_ok + react_ok + group_read_ok + usize::from(note_ok);
+            if should_count_warmup_account_success(
+                actions_done,
+                cfg_arc.enable_p2p_chat,
+                hit_auth_invalid,
+                !notes.is_empty(),
+            ) {
                 let mut summary_item = if parts.is_empty() {
                     "基础连接就绪，等待进入池内互聊".to_string()
                 } else {
@@ -785,10 +837,14 @@ pub(super) async fn run_warmup(
                     {
                         Ok(Ok(_)) => exchanged += 1,
                         Ok(Err(e)) => {
-                            if let Some(wk) = extract_wait_error(&e) {
+                            let err_msg = safe_invocation_error(&e);
+                            if is_auth_invalid_error(&e) {
+                                lease_a.invalidate().await;
+                                mgr.record_account_runtime_issue_from_note(&acc_a.id, &err_msg);
+                            } else if let Some(wk) = extract_wait_error(&e) {
                                 mgr.limiter.defer(&acc_a.id, &uname_b, wk);
                             }
-                            err_detail = safe_invocation_error(&e);
+                            err_detail = err_msg;
                         }
                         Err(_) => err_detail = "发送超时".into(),
                     }
