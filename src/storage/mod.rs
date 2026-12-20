@@ -209,6 +209,7 @@ impl From<PanelUserBackupRecord> for PanelUser {
 pub struct LogFilter {
     pub phone: Option<String>,
     pub state: Option<String>,
+    pub operator: Option<String>,
     pub date_from: Option<String>,
     pub date_to: Option<String>,
     pub q: Option<String>,
@@ -223,6 +224,16 @@ impl LogFilter {
         }
         if let Some(st) = self.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if l.state != st {
+                return false;
+            }
+        }
+        if let Some(op) = self
+            .operator
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !l.operator.trim().eq_ignore_ascii_case(op) {
                 return false;
             }
         }
@@ -483,6 +494,19 @@ impl Storage {
                     .flatten()
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_default();
+                let warmup_runs: HashMap<String, u32> = mysql
+                    .get_meta_value("account_warmup_runs_json")
+                    .ok()
+                    .flatten()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                let auto_reply_rule_stats: HashMap<String, crate::models::AutoReplyRuleHitStats> =
+                    mysql
+                        .get_meta_value("auto_reply_rule_stats_json")
+                        .ok()
+                        .flatten()
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                        .unwrap_or_default();
 
                 let meta = serde_json::json!({
                     "engine": "mysql",
@@ -554,6 +578,13 @@ impl Storage {
                     write_json(&mut zw, opts, "api_keys.json", &api_key_records)?;
                     write_json(&mut zw, opts, "relay_presets.json", &relay_presets)?;
                     write_json(&mut zw, opts, "group_annotations.json", &group_annotations)?;
+                    write_json(&mut zw, opts, "warmup_runs.json", &warmup_runs)?;
+                    write_json(
+                        &mut zw,
+                        opts,
+                        "auto_reply_rule_stats.json",
+                        &auto_reply_rule_stats,
+                    )?;
 
                     let mut logs_jsonl = String::new();
                     for l in logs.iter().rev() {
@@ -1227,6 +1258,19 @@ impl Storage {
                     }
                 }
             }
+            if let Some(bytes) = read_entry(&mut archive, "warmup_runs.json")? {
+                if let Ok(map) = serde_json::from_slice::<HashMap<String, u32>>(&bytes) {
+                    let _ = self.merge_warmup_runs(&map);
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "auto_reply_rule_stats.json")? {
+                if let Ok(map) = serde_json::from_slice::<
+                    HashMap<String, crate::models::AutoReplyRuleHitStats>,
+                >(&bytes)
+                {
+                    let _ = self.merge_auto_reply_rule_stats(&map);
+                }
+            }
             return Ok(report);
         }
 
@@ -1337,7 +1381,69 @@ impl Storage {
                 report.group_annotations += 1;
             }
         }
+        if !snap.warmup_runs.is_empty() {
+            let _ = self.merge_warmup_runs(&snap.warmup_runs);
+        }
+        if !snap.auto_reply_rule_stats.is_empty() {
+            let _ = self.merge_auto_reply_rule_stats(&snap.auto_reply_rule_stats);
+        }
         Ok(report)
+    }
+
+    /// 读取全部账号的累计养号成功次数台账（供账号资产页进度展示与自动毕业判断共用）。
+    pub fn list_warmup_runs(&self) -> HashMap<String, u32> {
+        self.get_meta_value("account_warmup_runs_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    /// 幂等合并养号累计次数台账（取更大值，确保恢复/迁移绝不倒退新号毕业进度）。
+    pub fn merge_warmup_runs(&self, incoming: &HashMap<String, u32>) -> AppResult<()> {
+        if incoming.is_empty() {
+            return Ok(());
+        }
+        let mut cur = self.list_warmup_runs();
+        for (k, &v) in incoming {
+            let e = cur.entry(k.clone()).or_insert(0);
+            if v > *e {
+                *e = v;
+            }
+        }
+        if let Ok(raw) = serde_json::to_string(&cur) {
+            self.set_meta_value("account_warmup_runs_json", &raw)?;
+        }
+        Ok(())
+    }
+
+    /// 幂等合并自动回复规则命中统计台账（取更大计数值与更新触发时间）。
+    pub fn merge_auto_reply_rule_stats(
+        &self,
+        incoming: &HashMap<String, crate::models::AutoReplyRuleHitStats>,
+    ) -> AppResult<()> {
+        if incoming.is_empty() {
+            return Ok(());
+        }
+        let mut cur: HashMap<String, crate::models::AutoReplyRuleHitStats> = self
+            .get_meta_value("auto_reply_rule_stats_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        for (k, v) in incoming {
+            let e = cur.entry(k.clone()).or_default();
+            e.hit_count = e.hit_count.max(v.hit_count);
+            e.ai_hit_count = e.ai_hit_count.max(v.ai_hit_count);
+            e.group_hit_count = e.group_hit_count.max(v.group_hit_count);
+            if v.last_hit_at > e.last_hit_at {
+                e.last_hit_at = v.last_hit_at.clone();
+            }
+        }
+        if let Ok(raw) = serde_json::to_string(&cur) {
+            self.set_meta_value("auto_reply_rule_stats_json", &raw)?;
+        }
+        Ok(())
     }
 
     // ---------- Channel Relay Presets (stored in app_meta across SQLite & MySQL) ----------

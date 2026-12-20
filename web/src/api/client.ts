@@ -403,12 +403,20 @@ export const api = {
     request<{ ok: boolean; message: string }>(`/api/schedules/${id}/run-now`, { method: 'POST' }),
   listLogs: (
     limit = 500,
-    filters?: { phone?: string; state?: string; date_from?: string; date_to?: string; q?: string },
+    filters?: {
+      phone?: string
+      state?: string
+      operator?: string
+      date_from?: string
+      date_to?: string
+      q?: string
+    },
   ) => {
     const qs = new URLSearchParams()
     qs.set('limit', String(limit))
     if (filters?.phone) qs.set('phone', filters.phone)
     if (filters?.state) qs.set('state', filters.state)
+    if (filters?.operator) qs.set('operator', filters.operator)
     if (filters?.date_from) qs.set('date_from', filters.date_from)
     if (filters?.date_to) qs.set('date_to', filters.date_to)
     if (filters?.q) qs.set('q', filters.q)
@@ -1223,6 +1231,8 @@ export const api = {
     auto_delete_after_secs?: number
     daily_limit_per_account?: number
     standby_tag?: string
+    pin_after_send?: boolean
+    pin_silent?: boolean
   }) =>
     request<TaskRecord>('/api/broadcast/tasks', { method: 'POST', body: JSON.stringify(payload) }),
 

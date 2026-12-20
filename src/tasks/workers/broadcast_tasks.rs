@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use chrono::{Local, Utc};
+use grammers_tl_types as tl;
 use rand::Rng;
 use rand::seq::SliceRandom;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
@@ -31,6 +32,27 @@ struct AccountBroadcastSession {
     dialogs: HashMap<i64, (crate::models::JoinedGroupInfo, grammers_session::types::PeerRef)>,
     forward: Option<ResolvedForward>,
     photo_cache: HashMap<usize, grammers_client::media::Media>,
+}
+
+/// 群发成功后尝试自动置顶消息（无管理员/置顶权限的群组自动降级跳过，不导致已发消息失败）。
+async fn try_pin_sent_message(
+    client: &grammers_client::Client,
+    peer_ref: grammers_session::types::PeerRef,
+    msg_id: i32,
+    silent: bool,
+) -> &'static str {
+    let req = tl::functions::messages::UpdatePinnedMessage {
+        silent,
+        unpin: false,
+        pm_oneside: false,
+        peer: peer_ref.into(),
+        id: msg_id,
+    };
+    match tokio::time::timeout(Duration::from_secs(12), client.invoke(&req)).await {
+        Ok(Ok(_)) => "（已自动置顶）",
+        Ok(Err(_)) => "（无置顶权限已跳过）",
+        Err(_) => "（置顶超时已跳过）",
+    }
 }
 
 /// 判断某轮群发的全部目标是否均已在 `skip_keys` 中（用于断点恢复/容器重启续跑零等待快进）。
@@ -789,6 +811,18 @@ pub(super) async fn run_broadcast(
                                     }
                                 }
                             }
+                            if cfg_arc.pin_after_send {
+                                if let Some(new_mid) = msg_id {
+                                    let pin_note = try_pin_sent_message(
+                                        &client_for_delete,
+                                        peer_ref,
+                                        new_mid,
+                                        cfg_arc.pin_silent,
+                                    )
+                                    .await;
+                                    note.push_str(pin_note);
+                                }
+                            }
                             if cfg_arc.auto_delete_after_secs > 0 {
                                 if let Some(new_mid) = msg_id {
                                     let secs = cfg_arc.auto_delete_after_secs.min(86_400);
@@ -1112,6 +1146,18 @@ pub(super) async fn run_broadcast(
                                             note.push_str(&format!("（已覆盖撤回旧消息 #{old_mid}）"));
                                         }
                                     }
+                                }
+                            }
+                            if cfg_arc.pin_after_send {
+                                if let Some(new_mid) = msg_id {
+                                    let pin_note = try_pin_sent_message(
+                                        &client_for_delete,
+                                        peer_ref,
+                                        new_mid,
+                                        cfg_arc.pin_silent,
+                                    )
+                                    .await;
+                                    note.push_str(pin_note);
                                 }
                             }
                             if cfg_arc.auto_delete_after_secs > 0 {

@@ -227,6 +227,16 @@ pub struct BroadcastTaskConfig {
     /// 可选 7×24 异常掉号热备替补标签池：多轮群发某账号熔断隔离时，下轮自动从该标签拉起健康号接管其目标
     #[serde(default)]
     pub standby_tag: String,
+    /// 发送成功后自动置顶该条消息（适用于自有群/频道公告；无置顶权限的群组自动降级跳过不报错）
+    #[serde(default)]
+    pub pin_after_send: bool,
+    /// 自动置顶时是否静默置顶（默认 true，避免给全群成员二次弹窗打扰）
+    #[serde(default = "default_pin_silent_true")]
+    pub pin_silent: bool,
+}
+
+fn default_pin_silent_true() -> bool {
+    true
 }
 
 /// 批量单发 / 发言者监控私发 / 关键词触发私发任务配置。

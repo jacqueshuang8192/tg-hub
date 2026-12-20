@@ -50,17 +50,32 @@ pub fn redact_account_for_role(mut acc: AccountRecord, role: &str) -> AccountRec
     acc
 }
 
-/// 获取当前面板中全部已导入账号列表（按 RBAC 角色与标签白名单过滤，并自动脱敏客服不可见的代理账密）。
+/// 带运行时统计扩展字段的账号列表响应项（向前端透出累计养号成功次数，无需修改核心表结构）。
+#[derive(Debug, serde::Serialize)]
+pub struct AccountListItem {
+    #[serde(flatten)]
+    pub account: AccountRecord,
+    pub warmup_runs: u32,
+}
+
+/// 获取当前面板中全部已导入账号列表（按 RBAC 角色与标签白名单过滤，脱敏代理账密并附带累计养号次数）。
 pub async fn list_accounts(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
-) -> AppResult<Json<Vec<AccountRecord>>> {
-    let list: Vec<AccountRecord> = state
+) -> AppResult<Json<Vec<AccountListItem>>> {
+    let warmup_map = state.storage.list_warmup_runs();
+    let list: Vec<AccountListItem> = state
         .storage
         .list_accounts()?
         .into_iter()
         .filter(|a| principal.allows_account(a))
-        .map(|a| redact_account_for_role(a, &principal.role))
+        .map(|a| {
+            let runs = warmup_map.get(&a.id).copied().unwrap_or(0);
+            AccountListItem {
+                account: redact_account_for_role(a, &principal.role),
+                warmup_runs: runs,
+            }
+        })
         .collect();
     Ok(Json(list))
 }

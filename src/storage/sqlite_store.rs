@@ -4,7 +4,7 @@
 //! - 备份打包前自动执行 `PRAGMA wal_checkpoint(TRUNCATE)`，确保快照文件完整自包含；
 //! - 私信防重账本单独存于 `detection_sent.sqlite3`，支持跨任务原子占位（`reserve` / `release` / `mark_sent`）。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -52,6 +52,8 @@ pub struct SqliteSnapshot {
     pub api_keys: Vec<ApiKeyRecord>,
     pub relay_presets: Vec<crate::models::RelayPreset>,
     pub group_annotations: Vec<crate::models::GroupAnnotation>,
+    pub warmup_runs: HashMap<String, u32>,
+    pub auto_reply_rule_stats: HashMap<String, crate::models::AutoReplyRuleHitStats>,
 }
 
 impl SqliteStore {
@@ -468,6 +470,8 @@ impl SqliteStore {
             api_keys: Vec::new(),
             relay_presets: Vec::new(),
             group_annotations: Vec::new(),
+            warmup_runs: HashMap::new(),
+            auto_reply_rule_stats: HashMap::new(),
         };
 
         if db_path.is_file() {
@@ -890,6 +894,33 @@ impl SqliteStore {
                 {
                     if let Ok(list) = serde_json::from_str::<Vec<crate::models::GroupAnnotation>>(&raw_ann) {
                         snap.group_annotations = list;
+                    }
+                }
+                if let Ok(Some(raw_wu)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'account_warmup_runs_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(map) = serde_json::from_str::<HashMap<String, u32>>(&raw_wu) {
+                        snap.warmup_runs = map;
+                    }
+                }
+                if let Ok(Some(raw_ar)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'auto_reply_rule_stats_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(map) = serde_json::from_str::<
+                        HashMap<String, crate::models::AutoReplyRuleHitStats>,
+                    >(&raw_ar)
+                    {
+                        snap.auto_reply_rule_stats = map;
                     }
                 }
             }

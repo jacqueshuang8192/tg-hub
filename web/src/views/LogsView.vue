@@ -100,6 +100,8 @@ function buildExportQuery(): string {
   const qs = new URLSearchParams()
   if (phoneFilter.value) qs.set('phone', phoneFilter.value)
   if (stateFilter.value) qs.set('state', stateFilter.value)
+  const effectiveOp = operatorFilter.value || (quickPreset.value === 'mine' ? store.username || '' : '')
+  if (effectiveOp) qs.set('operator', effectiveOp)
   if (dateFrom.value) qs.set('date_from', dateFrom.value)
   if (dateTo.value) qs.set('date_to', dateTo.value)
   if (search.value.trim()) qs.set('q', search.value.trim())
@@ -110,9 +112,11 @@ function buildExportQuery(): string {
 async function reload() {
   reloading.value = true
   try {
+    const effectiveOp = operatorFilter.value || (quickPreset.value === 'mine' ? store.username || '' : '')
     store.logs = await api.listLogs(1500, {
       phone: phoneFilter.value || undefined,
       state: stateFilter.value || undefined,
+      operator: effectiveOp || undefined,
       date_from: dateFrom.value || undefined,
       date_to: dateTo.value || undefined,
       q: search.value.trim() || undefined,

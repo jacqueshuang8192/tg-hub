@@ -108,7 +108,7 @@ function exportFilteredCsv() {
     return `"${safe.replace(/"/g, '""')}"`
   }
   const rows = [
-    ['phone', 'name', 'username', 'status', 'restriction_status', 'restriction_until', 'tags', 'proxy', 'remark'].join(','),
+    ['phone', 'name', 'username', 'status', 'restriction_status', 'restriction_until', 'warmup_runs', 'tags', 'proxy', 'remark'].join(','),
     ...filtered.value.map((a) =>
       [
         esc(a.phone),
@@ -117,6 +117,7 @@ function exportFilteredCsv() {
         esc(a.status),
         esc(a.restriction_status || ''),
         esc(a.restriction_until || ''),
+        esc(String(a.warmup_runs || 0)),
         esc((a.tags || []).join(' ')),
         esc(connectionLabel(a.connection)),
         esc(a.remark || ''),
@@ -1119,6 +1120,13 @@ async function runMuteArchive(saveExcl: boolean) {
                       :title="`综合健康分 ${accountHealth(a).score}/100（${accountHealth(a).grade}）：${accountHealth(a).reasons.join('；')}`"
                     >
                       {{ accountHealth(a).score }}分
+                    </span>
+                    <span
+                      v-if="(a.warmup_runs || 0) > 0"
+                      class="badge badge-blue tabular-nums"
+                      :title="`累计成功完成自动养号 ${a.warmup_runs} 次`"
+                    >
+                      养号 {{ a.warmup_runs }}次
                     </span>
                   </div>
                 </td>

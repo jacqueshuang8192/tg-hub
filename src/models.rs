@@ -1406,6 +1406,19 @@ pub struct ApiKeyRecord {
     pub created_at: String,
 }
 
+/// 自动回复规则累计命中统计（持久化在 `app_meta` 中，独立于规则定义避免高频竞态覆盖）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AutoReplyRuleHitStats {
+    #[serde(default)]
+    pub hit_count: u64,
+    #[serde(default)]
+    pub ai_hit_count: u64,
+    #[serde(default)]
+    pub group_hit_count: u64,
+    #[serde(default)]
+    pub last_hit_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum SseEvent {

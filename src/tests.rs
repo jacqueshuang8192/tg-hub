@@ -7213,3 +7213,223 @@ fn test_round34_warmup_graduation_rule_stats_and_followup_standby() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round35_backup_meta_log_operator_and_broadcast_pin() {
+    use std::collections::HashMap;
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::accounts::list_accounts;
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, AutoReplyRuleHitStats, SseEvent};
+    use crate::storage::{LogFilter, Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::{
+        BroadcastTaskConfig, load_auto_reply_rule_stats, record_auto_reply_rule_hit,
+        record_warmup_success_and_maybe_graduate,
+    };
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r35_{}", uuid::Uuid::new_v4()));
+    let dir_src = tmp.join("src");
+    let dir_dst = tmp.join("dst");
+    std::fs::create_dir_all(&dir_src).unwrap();
+    std::fs::create_dir_all(&dir_dst).unwrap();
+
+    let cfg_src = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: dir_src.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_jwt_secret_key".into(),
+        cookie_secure: false,
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        trust_proxy: false,
+    };
+    let st_src = Arc::new(
+        Storage::open(
+            cfg_src.db_path(),
+            cfg_src.dedup_db_path(),
+            cfg_src.logs_path(),
+        )
+        .unwrap(),
+    );
+    let now = now_str();
+    let acc1 = AccountRecord {
+        id: "r35_acc_1".into(),
+        phone: "+15551112222".into(),
+        session_path: "r35_acc_1.session".into(),
+        json_path: "r35_acc_1.json".into(),
+        fingerprint: "r35_acc_1".into(),
+        name: "Alpha".into(),
+        username: "alpha_r35".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_note: String::new(),
+        restriction_checked_at: now.clone(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        is_master: false,
+        tags: vec!["美区".into()],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st_src.upsert_account(&acc1).unwrap();
+
+    // 1. 写入养号累计次数与自动回复规则命中统计，并通过 SQLite 备份 ZIP 跨库恢复
+    record_warmup_success_and_maybe_graduate(&st_src, "r35_acc_1", 0, "", "");
+    record_warmup_success_and_maybe_graduate(&st_src, "r35_acc_1", 0, "", "");
+    record_auto_reply_rule_hit(&st_src, "rule_r35", true, true);
+    record_auto_reply_rule_hit(&st_src, "rule_r35", false, false);
+
+    let sqlite_zip = st_src.build_backup_zip_for_config(&cfg_src).unwrap();
+
+    let st_dst = Storage::open(
+        dir_dst.join("panel.sqlite3"),
+        dir_dst.join("detection_sent.sqlite3"),
+        dir_dst.join("tasks.jsonl"),
+    )
+    .unwrap();
+    // 目标库先写入更高计数的条目以验证 max-merge 不会向下覆盖
+    let mut pre_wu = HashMap::new();
+    pre_wu.insert("r35_acc_1".to_string(), 1);
+    pre_wu.insert("r35_acc_keep".to_string(), 9);
+    st_dst.merge_warmup_runs(&pre_wu).unwrap();
+
+    st_dst.restore_from_backup_zip(&sqlite_zip).unwrap();
+    let dst_wu = st_dst.list_warmup_runs();
+    assert_eq!(dst_wu.get("r35_acc_1").copied(), Some(2));
+    assert_eq!(dst_wu.get("r35_acc_keep").copied(), Some(9));
+    let dst_stats = load_auto_reply_rule_stats(&st_dst);
+    assert_eq!(dst_stats["rule_r35"].hit_count, 2);
+    assert_eq!(dst_stats["rule_r35"].ai_hit_count, 1);
+    assert_eq!(dst_stats["rule_r35"].group_hit_count, 1);
+
+    // 1b. JSON 快照 ZIP 恢复同样采用 max-merge 保留更高计数
+    let mut json_zip_buf = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut json_zip_buf));
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("backup_meta.json", opts).unwrap();
+        zw.write_all(br#"{"engine":"mysql"}"#).unwrap();
+        zw.start_file("warmup_runs.json", opts).unwrap();
+        zw.write_all(br#"{"r35_acc_1":5,"r35_acc_keep":3}"#).unwrap();
+        zw.start_file("auto_reply_rule_stats.json", opts).unwrap();
+        let mut s_map = HashMap::new();
+        s_map.insert(
+            "rule_r35".to_string(),
+            AutoReplyRuleHitStats {
+                hit_count: 1,
+                ai_hit_count: 4,
+                group_hit_count: 0,
+                last_hit_at: "2099-01-01 00:00:00".into(),
+            },
+        );
+        zw.write_all(&serde_json::to_vec(&s_map).unwrap()).unwrap();
+        zw.finish().unwrap();
+    }
+    st_dst.restore_from_backup_zip(&json_zip_buf).unwrap();
+    let merged_wu = st_dst.list_warmup_runs();
+    assert_eq!(merged_wu.get("r35_acc_1").copied(), Some(5));
+    assert_eq!(merged_wu.get("r35_acc_keep").copied(), Some(9));
+    let merged_stats = load_auto_reply_rule_stats(&st_dst);
+    assert_eq!(merged_stats["rule_r35"].hit_count, 2);
+    assert_eq!(merged_stats["rule_r35"].ai_hit_count, 4);
+    assert_eq!(merged_stats["rule_r35"].group_hit_count, 1);
+    assert_eq!(merged_stats["rule_r35"].last_hit_at, "2099-01-01 00:00:00");
+
+    // 2. 审计日志服务端 operator 筛选（忽略大小写）
+    st_src
+        .append_log_with_operator("+100", "新建群发", "成功", "a1", "Alice")
+        .unwrap();
+    st_src
+        .append_log_with_operator("+100", "新建群发", "成功", "b1", "bob")
+        .unwrap();
+    st_src
+        .append_log_with_operator("+100", "停止任务", "成功", "a2", "alice")
+        .unwrap();
+    let alice_logs = st_src
+        .query_logs(
+            &LogFilter {
+                operator: Some("alice".into()),
+                ..Default::default()
+            },
+            50,
+        )
+        .unwrap();
+    assert_eq!(alice_logs.len(), 2);
+    assert!(alice_logs.iter().all(|l| l.operator.eq_ignore_ascii_case("alice")));
+
+    // 3. BroadcastTaskConfig 发后自动置顶字段向后兼容反序列化
+    let legacy_bc = serde_json::json!({
+        "targets": [],
+        "content": { "kind": "text", "text": "hello" }
+    });
+    let cfg_legacy: BroadcastTaskConfig = serde_json::from_value(legacy_bc).unwrap();
+    assert!(!cfg_legacy.pin_after_send);
+    assert!(cfg_legacy.pin_silent);
+
+    let pin_bc = serde_json::json!({
+        "targets": [],
+        "content": { "kind": "text", "text": "hello" },
+        "pin_after_send": true,
+        "pin_silent": false
+    });
+    let cfg_pin: BroadcastTaskConfig = serde_json::from_value(pin_bc).unwrap();
+    assert!(cfg_pin.pin_after_send);
+    assert!(!cfg_pin.pin_silent);
+
+    // 4. GET /api/accounts 接口透出账号累计养号成功次数（含标签隔离过滤）
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st_src),
+        dir_src.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg_src,
+        storage: Arc::clone(&st_src),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let Json(items) = list_accounts(State(state), Extension(admin)).await.unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].account.id, "r35_acc_1");
+    assert_eq!(items[0].warmup_runs, 2);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

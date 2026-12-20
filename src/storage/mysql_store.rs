@@ -4,6 +4,7 @@
 //! - 使用事务和原子 `INSERT IGNORE` 保证多任务并发私信防重与幂等迁移；
 //! - 针对密码协议不匹配、权限拒绝、库不存在等常见连接错误提供精准中文诊断提示。
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use mysql::prelude::Queryable;
@@ -2411,6 +2412,15 @@ impl MysqlStore {
             sql.push_str(" AND state = ?");
             params.push(st.to_string().into());
         }
+        if let Some(op) = filter
+            .operator
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sql.push_str(" AND LOWER(COALESCE(operator, '')) = LOWER(?)");
+            params.push(op.to_string().into());
+        }
         if let Some(df) = filter
             .date_from
             .as_deref()
@@ -2687,6 +2697,43 @@ impl MysqlStore {
             }
             if let Ok(raw) = serde_json::to_string(&merged) {
                 let _ = self.set_meta_value("group_annotations_json", &raw);
+            }
+        }
+        if !snap.warmup_runs.is_empty() {
+            let mut merged: HashMap<String, u32> = self
+                .get_meta_value("account_warmup_runs_json")
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            for (k, &v) in &snap.warmup_runs {
+                let e = merged.entry(k.clone()).or_insert(0);
+                if v > *e {
+                    *e = v;
+                }
+            }
+            if let Ok(raw) = serde_json::to_string(&merged) {
+                let _ = self.set_meta_value("account_warmup_runs_json", &raw);
+            }
+        }
+        if !snap.auto_reply_rule_stats.is_empty() {
+            let mut merged: HashMap<String, crate::models::AutoReplyRuleHitStats> = self
+                .get_meta_value("auto_reply_rule_stats_json")
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            for (k, v) in &snap.auto_reply_rule_stats {
+                let e = merged.entry(k.clone()).or_default();
+                e.hit_count = e.hit_count.max(v.hit_count);
+                e.ai_hit_count = e.ai_hit_count.max(v.ai_hit_count);
+                e.group_hit_count = e.group_hit_count.max(v.group_hit_count);
+                if v.last_hit_at > e.last_hit_at {
+                    e.last_hit_at = v.last_hit_at.clone();
+                }
+            }
+            if let Ok(raw) = serde_json::to_string(&merged) {
+                let _ = self.set_meta_value("auto_reply_rule_stats_json", &raw);
             }
         }
 

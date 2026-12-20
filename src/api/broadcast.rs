@@ -177,6 +177,16 @@ pub struct CreateBroadcastReq {
     /// 可选 7×24 异常掉号热备替补标签池
     #[serde(default)]
     pub standby_tag: String,
+    /// 发送成功后自动置顶该条消息（无权限群自动跳过）
+    #[serde(default)]
+    pub pin_after_send: bool,
+    /// 自动置顶时是否静默置顶（默认 true）
+    #[serde(default = "default_pin_silent_req")]
+    pub pin_silent: bool,
+}
+
+fn default_pin_silent_req() -> bool {
+    true
 }
 
 pub async fn create_task(
@@ -300,6 +310,8 @@ pub async fn create_task(
         auto_delete_after_secs: req.auto_delete_after_secs.min(86_400),
         daily_limit_per_account: req.daily_limit_per_account.min(100_000),
         standby_tag,
+        pin_after_send: req.pin_after_send,
+        pin_silent: req.pin_silent,
     };
     let name = req
         .name

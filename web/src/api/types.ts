@@ -41,6 +41,7 @@ export interface AccountRecord {
   remark: string
   tags: string[]
   is_master: boolean
+  warmup_runs?: number
   created_at: string
   updated_at: string
 }

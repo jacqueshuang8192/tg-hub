@@ -80,6 +80,7 @@ const slowmodeSkipSecs = ref<number>(
 )
 const shuffleTargets = ref<boolean>(Boolean(initialDraft.shuffleTargets))
 const deletePrevious = ref<boolean>(Boolean(initialDraft.deletePrevious))
+const pinAfterSend = ref<boolean>(Boolean(initialDraft.pinAfterSend))
 const dedupGroupAcrossAccounts = ref<boolean>(Boolean(initialDraft.dedupGroupAcrossAccounts))
 const autoDeleteAfterSecs = ref<number>(
   typeof initialDraft.autoDeleteAfterSecs === 'number' ? initialDraft.autoDeleteAfterSecs : 0,
@@ -152,6 +153,7 @@ function clearBroadcastDraft() {
     silent.value = false
     shuffleTargets.value = false
     deletePrevious.value = false
+    pinAfterSend.value = false
     dedupGroupAcrossAccounts.value = false
     autoDeleteAfterSecs.value = 0
     dailyLimitPerAccount.value = 0
@@ -190,6 +192,7 @@ watch(
     slowmodeSkipSecs,
     shuffleTargets,
     deletePrevious,
+    pinAfterSend,
     dedupGroupAcrossAccounts,
     autoDeleteAfterSecs,
     dailyLimitPerAccount,
@@ -219,6 +222,7 @@ watch(
       slowmodeSkipSecs: slowmodeSkipSecs.value,
       shuffleTargets: shuffleTargets.value,
       deletePrevious: deletePrevious.value,
+      pinAfterSend: pinAfterSend.value,
       dedupGroupAcrossAccounts: dedupGroupAcrossAccounts.value,
       autoDeleteAfterSecs: autoDeleteAfterSecs.value,
       dailyLimitPerAccount: dailyLimitPerAccount.value,
@@ -369,6 +373,8 @@ function buildBroadcastPayload() {
     shuffle_targets: shuffleTargets.value,
     alt_texts: mode.value === 'forward' ? [] : parsedAltTexts.value,
     delete_previous: deletePrevious.value,
+    pin_after_send: pinAfterSend.value,
+    pin_silent: true,
     dedup_group_across_accounts: dedupGroupAcrossAccounts.value,
     auto_delete_after_secs: Math.max(0, Math.min(86400, Number(autoDeleteAfterSecs.value) || 0)),
     daily_limit_per_account: Math.max(0, Number(dailyLimitPerAccount.value) || 0),
@@ -399,6 +405,7 @@ async function createTask() {
   const extraFlags: string[] = []
   if (payload.shuffle_targets) extraFlags.push('每轮随机乱序')
   if (payload.delete_previous) extraFlags.push('覆盖发新删旧')
+  if (payload.pin_after_send) extraFlags.push('发后静默置顶')
   if (payload.dedup_group_across_accounts) extraFlags.push('跨号同群防撞车轮发')
   if (payload.auto_delete_after_secs > 0) {
     extraFlags.push(`发后 ${Math.round(payload.auto_delete_after_secs / 60)} 分钟定时自毁`)
@@ -893,6 +900,13 @@ async function del(id: string) {
           >
             <input type="checkbox" v-model="deletePrevious" />
             <span>覆盖式群发（发新删旧）</span>
+          </label>
+          <label
+            class="flex cursor-pointer items-center gap-1.5"
+            title="在拥有管理员/置顶权限的群组或频道发送成功后，自动静默置顶该条消息（无权限群自动跳过不报错）"
+          >
+            <input type="checkbox" v-model="pinAfterSend" />
+            <span>发后自动置顶</span>
           </label>
           <label
             class="flex cursor-pointer items-center gap-1.5"

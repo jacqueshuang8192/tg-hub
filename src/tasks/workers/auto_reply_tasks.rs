@@ -236,17 +236,7 @@ pub struct AutoReplyTaskConfig {
     pub group_targets: Vec<BroadcastTarget>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct AutoReplyRuleHitStats {
-    #[serde(default)]
-    pub hit_count: u64,
-    #[serde(default)]
-    pub ai_hit_count: u64,
-    #[serde(default)]
-    pub group_hit_count: u64,
-    #[serde(default)]
-    pub last_hit_at: String,
-}
+pub use crate::models::AutoReplyRuleHitStats;
 
 static RULE_HIT_STATS_LOCK: StdMutex<()> = StdMutex::new(());
 

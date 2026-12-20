@@ -16,12 +16,13 @@ use crate::storage::{
     LogFilter, Storage, clean_cache_dirs_with_protected, compute_storage_usage, format_logs_as_csv,
 };
 
-/// 日志多维查询参数（支持手机号、状态、日期起止与关键字过滤）。
+/// 日志多维查询参数（支持手机号、状态、操作人、日期起止与关键字过滤）。
 #[derive(Debug, Deserialize)]
 pub struct LogsQuery {
     pub limit: Option<usize>,
     pub phone: Option<String>,
     pub state: Option<String>,
+    pub operator: Option<String>,
     pub date_from: Option<String>,
     pub date_to: Option<String>,
     pub q: Option<String>,
@@ -31,6 +32,7 @@ fn to_log_filter(q: &LogsQuery) -> LogFilter {
     LogFilter {
         phone: q.phone.clone(),
         state: q.state.clone(),
+        operator: q.operator.clone(),
         date_from: q.date_from.clone(),
         date_to: q.date_to.clone(),
         q: q.q.clone(),
