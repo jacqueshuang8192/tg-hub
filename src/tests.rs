@@ -8971,3 +8971,255 @@ async fn test_round42_proxy_scoped_rbac_and_account_batch_audit() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round43_ai_draft_rbac_and_rule_schedule_audit() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::direct::{
+        SaveAutoReplyRuleReq, ToggleAutoReplyReq, UpdateLeadCrmReq, delete_auto_reply_rule,
+        save_auto_reply_rule, toggle_auto_reply_rule, update_lead_pool_item,
+    };
+    use crate::api::history::{AiDraftInboxReq, ai_draft_inbox_reply};
+    use crate::api::system::templates_schedules::{ToggleScheduleReq, toggle_schedule};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, LeadPoolEntry, ScheduledJob, SseEvent};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r43_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("tg_panel.sqlite3"),
+            tmp.join("detection_sent.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = now_str();
+    st.upsert_account(&AccountRecord {
+        id: "acc_us_r43".into(),
+        phone: "+12125550043".into(),
+        session_path: String::new(),
+        json_path: String::new(),
+        fingerprint: "fp_us43".into(),
+        name: "US43".into(),
+        username: "us43".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_note: String::new(),
+        restriction_checked_at: now.clone(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        is_master: false,
+        tags: vec!["北美".into()],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    st.upsert_leads(&[LeadPoolEntry {
+        user_id: 943001,
+        username: "lead43".into(),
+        name: "Lead 43".into(),
+        phone: String::new(),
+        source_group: "g43".into(),
+        source: "member".into(),
+        last_seen_label: "在线".into(),
+        is_premium: false,
+        tag: "询盘".into(),
+        status: "new".into(),
+        note: String::new(),
+        follow_up_count: 0,
+        last_contacted_at: String::new(),
+        last_variant: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    }])
+    .unwrap();
+    st.upsert_scheduled_job(&ScheduledJob {
+        id: "sched_r43".into(),
+        name: "每日午间巡检".into(),
+        job_type: "login_check".into(),
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "12:00".into(),
+        enabled: true,
+        payload: serde_json::json!({ "account_ids": ["acc_us_r43"] }),
+        last_run_at: String::new(),
+        last_status: String::new(),
+        created_at: now.clone(),
+        updated_at: now,
+    })
+    .unwrap();
+
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    let scoped_eu = AuthPrincipal {
+        username: "cs_eu".into(),
+        role: "support".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["欧洲".into()],
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 1. 标签隔离客服调用 ai_draft_inbox_reply 越权访问北美账号必须被 403 拦截
+    let err = ai_draft_inbox_reply(
+        State(state.clone()),
+        Extension(scoped_eu.clone()),
+        Json(AiDraftInboxReq {
+            account_id: "acc_us_r43".into(),
+            dialog_id: 12345,
+            access_hash: None,
+            sender_name: "Alice".into(),
+            rule_id: None,
+            custom_prompt: None,
+            recent_messages: vec![],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
+
+    // 2. 自动回复规则保存/启停/删除均记录带操作人的审计日志
+    let saved = save_auto_reply_rule(
+        State(state.clone()),
+        Extension(scoped_eu.clone()),
+        Json(SaveAutoReplyRuleReq {
+            id: None,
+            name: "价格咨询规则".into(),
+            enabled: true,
+            priority: 5,
+            match_mode: "contains".into(),
+            keywords: vec!["报价".into()],
+            exclude_keywords: vec![],
+            reply_text: "请查收最新报价表".into(),
+            parse_mode: "plain".into(),
+            image_path: None,
+            file_path: None,
+            no_webpage: false,
+            notify_on_hit: false,
+            cooldown_minutes: 30,
+            ai_enabled: false,
+            ai_prompt: String::new(),
+            auto_lead_tag: String::new(),
+            auto_lead_status: String::new(),
+            auto_assign_to: String::new(),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    let toggled_rule = toggle_auto_reply_rule(
+        State(state.clone()),
+        Extension(scoped_eu.clone()),
+        Path(saved.id.clone()),
+        Json(ToggleAutoReplyReq { enabled: false }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert!(!toggled_rule.enabled);
+    let del_rule = delete_auto_reply_rule(
+        State(state.clone()),
+        Extension(scoped_eu),
+        Path(saved.id.clone()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(del_rule["ok"], true);
+
+    // 3. 单条线索更新与定时计划启停均写入审计日志
+    let upd_lead = update_lead_pool_item(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path(943001),
+        Json(UpdateLeadCrmReq {
+            status: Some("replied".into()),
+            tag: Some("VIP".into()),
+            note: None,
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(upd_lead["ok"], true);
+    let toggled_sched = toggle_schedule(
+        State(state.clone()),
+        Extension(admin),
+        Path("sched_r43".into()),
+        Json(ToggleScheduleReq { enabled: false }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert!(!toggled_sched.job.enabled);
+
+    let logs = st.read_logs(50).unwrap();
+    assert!(logs.iter().any(|l| l.op == "保存自动回复规则" && l.operator == "cs_eu" && l.note.contains("价格咨询规则")));
+    assert!(logs.iter().any(|l| l.op == "启停自动回复规则" && l.operator == "cs_eu" && l.note.contains("停用")));
+    assert!(logs.iter().any(|l| l.op == "删除自动回复规则" && l.operator == "cs_eu" && l.note.contains("价格咨询规则")));
+    assert!(logs.iter().any(|l| l.op == "更新线索 CRM" && l.operator == "admin" && l.note.contains("943001")));
+    assert!(logs.iter().any(|l| l.op == "启停定时计划" && l.operator == "admin" && l.note.contains("每日午间巡检")));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

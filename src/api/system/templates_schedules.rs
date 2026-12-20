@@ -902,6 +902,17 @@ pub async fn toggle_schedule(
     job.enabled = req.enabled;
     job.updated_at = now_str();
     state.storage.upsert_scheduled_job(&job)?;
+    state.tasks.append_audit_log(
+        "-",
+        "启停定时计划",
+        "成功",
+        &format!(
+            "「{}」-> {}",
+            job.name,
+            if job.enabled { "启用" } else { "停用" }
+        ),
+        &principal.username,
+    );
     Ok(Json(attach_next_run(
         job,
         chrono::Local::now().naive_local(),

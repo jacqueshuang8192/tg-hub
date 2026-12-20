@@ -2003,12 +2003,18 @@ pub struct AiDraftInboxReq {
     pub recent_messages: Vec<AiDraftHistoryTurn>,
 }
 
-/// 客服收件箱 AI 辅写拟稿接口（开放给 admin / operator / support）：
+/// 客服收件箱 AI 辅写拟稿接口（开放给 admin / operator / support，严格校验账号分组隔离权限）：
 /// 读取当前对话最近上下文与可选自动回复知识库 Prompt，生成一条拟人回复草稿供人工审阅后发送。
 pub async fn ai_draft_inbox_reply(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<AiDraftInboxReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if !req.account_id.trim().is_empty() {
+        if let Some(acc) = state.storage.get_account(req.account_id.trim())? {
+            principal.ensure_account_access(&acc)?;
+        }
+    }
     let settings = state.storage.get_settings()?;
     if !settings.translate_enabled {
         return Err(AppError::bad_request(

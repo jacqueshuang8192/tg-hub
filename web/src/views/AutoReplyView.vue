@@ -12,6 +12,7 @@ import {
   BookOpen,
   Bot,
   Copy,
+  Download,
   FileUp,
   ImagePlus,
   MessageSquare,
@@ -25,6 +26,7 @@ import {
   Square,
   Tag,
   Trash2,
+  Upload,
   UserCheck,
   X,
 } from 'lucide-vue-next'
@@ -84,19 +86,139 @@ const agentAssignOptions = computed(() => [
 // AI 企业知识库页签徽标计数（主体 CRUD 与模拟器已拆分至 AutoReplyKbSection 组件）
 const enabledKbCount = ref(0)
 
-// 规则列表排序与命中统计清零
+// 规则列表排序、筛选、JSON 导入导出与命中统计清零
 const ruleSortMode = ref<'priority' | 'hits'>('priority')
+const ruleStatusFilter = ref<'all' | 'enabled' | 'disabled' | 'ai'>('all')
+const ruleSearchQuery = ref('')
 const resettingRuleStats = ref(false)
+const importingRules = ref(false)
+const rulesImportInput = ref<HTMLInputElement | null>(null)
 const totalRuleHits = computed(() =>
   store.autoReplyRules.reduce((sum, r) => sum + (r.hit_count || 0), 0),
 )
 const sortedAutoReplyRules = computed(() => {
-  const list = [...store.autoReplyRules]
+  const q = ruleSearchQuery.value.trim().toLowerCase()
+  const filtered = store.autoReplyRules.filter((r) => {
+    if (ruleStatusFilter.value === 'enabled' && !r.enabled) return false
+    if (ruleStatusFilter.value === 'disabled' && r.enabled) return false
+    if (ruleStatusFilter.value === 'ai' && !r.ai_enabled) return false
+    if (!q) return true
+    return (
+      r.name.toLowerCase().includes(q) ||
+      r.reply_text.toLowerCase().includes(q) ||
+      (r.ai_prompt || '').toLowerCase().includes(q) ||
+      r.keywords.some((k) => k.toLowerCase().includes(q)) ||
+      (r.auto_lead_tag || '').toLowerCase().includes(q)
+    )
+  })
   if (ruleSortMode.value === 'hits') {
-    return list.sort((a, b) => (b.hit_count || 0) - (a.hit_count || 0) || a.priority - b.priority)
+    return filtered.sort((a, b) => (b.hit_count || 0) - (a.hit_count || 0) || a.priority - b.priority)
   }
-  return list.sort((a, b) => a.priority - b.priority)
+  return filtered.sort((a, b) => a.priority - b.priority)
 })
+
+function exportRulesJson() {
+  if (store.autoReplyRules.length === 0) return toast('当前没有可导出的自动回复规则', 'info')
+  const payload = store.autoReplyRules.map((r) => ({
+    name: r.name,
+    enabled: r.enabled,
+    priority: r.priority,
+    match_mode: r.match_mode,
+    keywords: r.keywords,
+    exclude_keywords: r.exclude_keywords,
+    reply_text: r.reply_text,
+    parse_mode: r.parse_mode || 'plain',
+    no_webpage: r.no_webpage,
+    notify_on_hit: r.notify_on_hit,
+    cooldown_minutes: r.cooldown_minutes,
+    ai_enabled: r.ai_enabled,
+    ai_prompt: r.ai_prompt || '',
+    auto_lead_tag: r.auto_lead_tag || '',
+    auto_lead_status: r.auto_lead_status || '',
+    auto_assign_to: r.auto_assign_to || '',
+  }))
+  const blob = new Blob([JSON.stringify(payload, null, 2) + '\n'], {
+    type: 'application/json;charset=utf-8',
+  })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `tg-autoreply-rules-${Date.now()}.json`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+  toast(`已导出 ${payload.length} 条自动回复规则 JSON（不含本地附件路径）`, 'success')
+}
+
+async function onImportRulesJson(e: Event) {
+  const input = e.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  if (file.size > 1024 * 1024) {
+    toast('规则 JSON 文件请勿超过 1MB', 'error')
+    input.value = ''
+    return
+  }
+  importingRules.value = true
+  try {
+    const parsed = JSON.parse(await file.text())
+    if (!Array.isArray(parsed)) {
+      throw new Error('JSON 根节点必须是规则数组 [{ name, match_mode, keywords, reply_text, ... }]')
+    }
+    const items = parsed.slice(0, 50)
+    let imported = 0
+    let skipped = 0
+    for (const row of items) {
+      const name = String(row?.name ?? '').trim()
+      const match_mode: 'contains' | 'regex' | 'any' =
+        row?.match_mode === 'regex' || row?.match_mode === 'any' ? row.match_mode : 'contains'
+      const keywords = Array.isArray(row?.keywords)
+        ? row.keywords.map((s: unknown) => String(s ?? '').trim()).filter(Boolean)
+        : []
+      const exclude_keywords = Array.isArray(row?.exclude_keywords)
+        ? row.exclude_keywords.map((s: unknown) => String(s ?? '').trim()).filter(Boolean)
+        : []
+      const reply_text = String(row?.reply_text ?? '').trim()
+      const ai_enabled = Boolean(row?.ai_enabled)
+      if (!name || (!ai_enabled && !reply_text) || (match_mode !== 'any' && keywords.length === 0)) {
+        skipped++
+        continue
+      }
+      const parse_mode: 'plain' | 'markdown' | 'html' =
+        row?.parse_mode === 'markdown' || row?.parse_mode === 'html' ? row.parse_mode : 'plain'
+      await api.saveAutoReplyRule({
+        name,
+        enabled: row?.enabled !== false,
+        priority: Number.isFinite(Number(row?.priority)) ? Number(row.priority) : 10,
+        match_mode,
+        keywords,
+        exclude_keywords,
+        reply_text,
+        parse_mode,
+        no_webpage: Boolean(row?.no_webpage),
+        notify_on_hit: Boolean(row?.notify_on_hit),
+        cooldown_minutes: Number.isFinite(Number(row?.cooldown_minutes)) ? Number(row.cooldown_minutes) : 60,
+        ai_enabled,
+        ai_prompt: String(row?.ai_prompt ?? '').trim(),
+        auto_lead_tag: String(row?.auto_lead_tag ?? '').trim(),
+        auto_lead_status: String(row?.auto_lead_status ?? '').trim(),
+        auto_assign_to: String(row?.auto_assign_to ?? '').trim(),
+      })
+      imported++
+    }
+    await refreshAutoReplyRules()
+    toast(
+      `已导入 ${imported} 条自动回复规则${skipped > 0 ? `（跳过无效 ${skipped} 条）` : ''}`,
+      imported > 0 ? 'success' : 'info',
+    )
+  } catch (err: any) {
+    toast(err?.message || '导入自动回复规则 JSON 失败', 'error')
+  } finally {
+    importingRules.value = false
+    input.value = ''
+  }
+}
 
 async function resetRuleHitStats(rule?: AutoReplyRule) {
   const ok = await askConfirm({
@@ -815,8 +937,35 @@ function crmStatusLabel(st?: string): string {
                 (启用 {{ enabledRuleCount }} / 共 {{ store.autoReplyRules.length }} 条 · 累计命中 {{ totalRuleHits }} 次)
               </span>
             </h3>
-            <div v-if="store.autoReplyRules.length > 0" class="flex flex-wrap items-center gap-1.5">
-              <div class="segmented">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <input
+                ref="rulesImportInput"
+                type="file"
+                accept=".json,application/json"
+                class="hidden"
+                @change="onImportRulesJson"
+              />
+              <button
+                type="button"
+                class="btn btn-xs"
+                :disabled="importingRules"
+                title="从 JSON 规则包批量导入自动回复规则（单次最多 50 条）"
+                @click="rulesImportInput?.click()"
+              >
+                <Upload class="h-3 w-3" />
+                {{ importingRules ? '导入中…' : '导入 JSON' }}
+              </button>
+              <button
+                v-if="store.autoReplyRules.length > 0"
+                type="button"
+                class="btn btn-xs"
+                title="将全部自动回复规则导出为 JSON 便于备份或跨部署复用"
+                @click="exportRulesJson"
+              >
+                <Download class="h-3 w-3" />
+                导出 JSON
+              </button>
+              <div v-if="store.autoReplyRules.length > 0" class="segmented">
                 <button
                   type="button"
                   class="segmented-btn !px-2 !py-0.5 !text-[11px]"
@@ -845,6 +994,38 @@ function crmStatusLabel(st?: string): string {
                 <RotateCcw class="h-3 w-3" />
                 清零统计
               </button>
+            </div>
+          </div>
+
+          <!-- 规则检索与状态筛选栏 -->
+          <div
+            v-if="store.autoReplyRules.length > 0"
+            class="flex flex-wrap items-center justify-between gap-2 text-xs"
+          >
+            <div class="segmented">
+              <button
+                v-for="tab in [
+                  { k: 'all', l: '全部' },
+                  { k: 'enabled', l: '已启用' },
+                  { k: 'disabled', l: '已停用' },
+                  { k: 'ai', l: '含 AI' },
+                ]"
+                :key="tab.k"
+                type="button"
+                class="segmented-btn !px-2.5 !py-0.5 !text-[11px]"
+                :class="{ 'segmented-btn-active': ruleStatusFilter === tab.k }"
+                @click="ruleStatusFilter = tab.k as any"
+              >
+                {{ tab.l }}
+              </button>
+            </div>
+            <div class="relative w-56 max-w-full">
+              <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+              <input
+                v-model="ruleSearchQuery"
+                class="input !py-1 !pl-8 !text-xs"
+                placeholder="筛选规则名 / 关键词 / 话术…"
+              />
             </div>
           </div>
 
@@ -927,7 +1108,14 @@ function crmStatusLabel(st?: string): string {
             v-if="store.autoReplyRules.length === 0"
             class="rounded-[6px] bg-[var(--surface-alt)] p-6 text-center text-xs text-[var(--muted)]"
           >
-            尚未创建自动回复规则，请在上方添加关键词回复或兜底欢迎语。
+            尚未创建自动回复规则，请在上方添加关键词回复、兜底欢迎语，或点击右上角「导入 JSON」快速载入规则包。
+          </div>
+
+          <div
+            v-else-if="sortedAutoReplyRules.length === 0"
+            class="rounded-[6px] bg-[var(--surface-alt)] p-6 text-center text-xs text-[var(--muted)]"
+          >
+            当前筛选条件下没有匹配的自动回复规则。
           </div>
 
           <div v-else class="space-y-2">

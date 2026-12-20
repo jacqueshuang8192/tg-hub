@@ -1057,6 +1057,7 @@ pub struct UpdateLeadCrmReq {
 
 pub async fn update_lead_pool_item(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(user_id): Path<i64>,
     Json(req): Json<UpdateLeadCrmReq>,
 ) -> AppResult<Json<serde_json::Value>> {
@@ -1073,6 +1074,17 @@ pub async fn update_lead_pool_item(
         return Err(AppError::not_found("线索记录不存在"));
     }
     let funnel = state.storage.lead_funnel_stats()?;
+    state.tasks.append_audit_log(
+        "-",
+        "更新线索 CRM",
+        "成功",
+        &format!(
+            "用户 {user_id}（状态={}，标签={}）",
+            status.unwrap_or("不变"),
+            tag.as_deref().unwrap_or("不变")
+        ),
+        &principal.username,
+    );
     if let Some(st) = status {
         crate::notify::emit_business_event_async(
             state.storage.clone(),
@@ -1082,6 +1094,7 @@ pub async fn update_lead_pool_item(
                 "status": st,
                 "tag": tag,
                 "note": note,
+                "operator": principal.username,
             }),
         );
     }
@@ -1391,6 +1404,7 @@ fn default_ar_cooldown() -> u64 {
 
 pub async fn save_auto_reply_rule(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<SaveAutoReplyRuleReq>,
 ) -> AppResult<Json<AutoReplyRule>> {
     let name = req.name.trim();
@@ -1500,6 +1514,19 @@ pub async fn save_auto_reply_rule(
         updated_at: now,
     };
     state.storage.upsert_auto_reply_rule(&rule)?;
+    state.tasks.append_audit_log(
+        "-",
+        "保存自动回复规则",
+        "成功",
+        &format!(
+            "「{}」（P{} / {}{}）",
+            rule.name,
+            rule.priority,
+            rule.match_mode,
+            if rule.ai_enabled { " · AI" } else { "" }
+        ),
+        &principal.username,
+    );
     Ok(Json(rule))
 }
 
@@ -1510,6 +1537,7 @@ pub struct ToggleAutoReplyReq {
 
 pub async fn toggle_auto_reply_rule(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
     Json(req): Json<ToggleAutoReplyReq>,
 ) -> AppResult<Json<AutoReplyRule>> {
@@ -1517,18 +1545,43 @@ pub async fn toggle_auto_reply_rule(
         .storage
         .toggle_auto_reply_rule(&id, req.enabled)?
         .ok_or_else(|| AppError::not_found("自动回复规则不存在"))?;
+    state.tasks.append_audit_log(
+        "-",
+        "启停自动回复规则",
+        "成功",
+        &format!(
+            "「{}」-> {}",
+            updated.name,
+            if updated.enabled { "启用" } else { "停用" }
+        ),
+        &principal.username,
+    );
     Ok(Json(updated))
 }
 
 pub async fn delete_auto_reply_rule(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
+    let existing_name = state
+        .storage
+        .list_auto_reply_rules()
+        .ok()
+        .and_then(|list| list.into_iter().find(|r| r.id == id))
+        .map(|r| r.name);
     let ok = state.storage.delete_auto_reply_rule(&id)?;
     if !ok {
         return Err(AppError::not_found("自动回复规则不存在"));
     }
     let _ = crate::tasks::workers::reset_auto_reply_rule_stats(&state.storage, Some(&id));
+    state.tasks.append_audit_log(
+        "-",
+        "删除自动回复规则",
+        "成功",
+        &format!("已删除规则「{}」", existing_name.unwrap_or_else(|| id.clone())),
+        &principal.username,
+    );
     Ok(Json(json!({ "ok": true })))
 }
 
