@@ -5,7 +5,7 @@
  * 覆盖协议号/StringSession/tdata 批量导入、主号手机号登录、批量登录与双向检测、
  * 批量代理分配与测速、已加群查看与静音归档，以及活跃设备与两步验证安全管理。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import {
   Activity,
   CheckCircle2,
@@ -79,6 +79,7 @@ useEscapeKey(
 
 const search = ref('')
 const statusFilter = ref<'all' | 'valid' | 'restricted' | 'invalid' | 'unchecked' | 'low_health'>('all')
+const sortBy = ref<'default' | 'health_asc' | 'health_desc' | 'warmup_desc' | 'quota_desc'>('default')
 const tagFilter = ref('')
 const proxyHostFilter = ref('')
 const checkConcurrency = ref<number>(3)
@@ -322,9 +323,59 @@ const restrictionAccount = ref<AccountRecord | null>(null)
 // Joined groups & Mute/Archive modal
 const joinedAccount = ref<AccountRecord | null>(null)
 
+function accountTodayQuotaTotal(a: AccountRecord): number {
+  const q = todayQuotaMap.value.get(a.id)
+  if (!q) return 0
+  return q.direct_sent + q.broadcast_sent + q.group_joins + (q.group_invites || 0)
+}
+
+const hasActiveFilters = computed(
+  () =>
+    Boolean(search.value.trim()) ||
+    statusFilter.value !== 'all' ||
+    Boolean(tagFilter.value) ||
+    Boolean(proxyHostFilter.value) ||
+    sortBy.value !== 'default',
+)
+
+function resetFilters() {
+  search.value = ''
+  statusFilter.value = 'all'
+  tagFilter.value = ''
+  proxyHostFilter.value = ''
+  sortBy.value = 'default'
+  page.value = 1
+}
+
+function consumePresetFilter() {
+  const preset = store.accountsPresetFilter
+  if (!preset) return
+  store.accountsPresetFilter = null
+  search.value = preset.search ?? ''
+  statusFilter.value = preset.status ?? 'all'
+  tagFilter.value = preset.tag ?? ''
+  proxyHostFilter.value = preset.proxyHost ? preset.proxyHost.toLowerCase() : ''
+  sortBy.value = preset.sortBy ?? 'default'
+  page.value = 1
+  if (preset.openProxyPool) {
+    showProxyPool.value = true
+  }
+}
+
+onMounted(() => {
+  consumePresetFilter()
+})
+
+watch(
+  () => store.accountsPresetFilter,
+  (val) => {
+    if (val) consumePresetFilter()
+  },
+)
+
 const filtered = computed(() => {
   const q = search.value.trim().toLowerCase()
-  return store.accounts.filter((a) => {
+  const list = store.accounts.filter((a) => {
     if (statusFilter.value === 'valid' && a.status !== '可用') return false
     if (
       statusFilter.value === 'restricted' &&
@@ -354,6 +405,14 @@ const filtered = computed(() => {
       a.remark.toLowerCase().includes(q) ||
       (a.tags || []).some((t) => t.toLowerCase().includes(q))
     )
+  })
+  if (sortBy.value === 'default') return list
+  return [...list].sort((a, b) => {
+    if (sortBy.value === 'health_asc') return accountHealth(a).score - accountHealth(b).score
+    if (sortBy.value === 'health_desc') return accountHealth(b).score - accountHealth(a).score
+    if (sortBy.value === 'warmup_desc') return (b.warmup_runs || 0) - (a.warmup_runs || 0)
+    if (sortBy.value === 'quota_desc') return accountTodayQuotaTotal(b) - accountTodayQuotaTotal(a)
+    return 0
   })
 })
 
@@ -873,6 +932,27 @@ function openJoinedGroups(a: AccountRecord) {
             :menu-min-width="180"
             @change="page = 1"
           />
+          <AppSelect
+            v-model="sortBy"
+            :options="[
+              { value: 'default', label: '默认排序' },
+              { value: 'health_asc', label: '健康分：低 → 高（风险优先）' },
+              { value: 'health_desc', label: '健康分：高 → 低' },
+              { value: 'warmup_desc', label: '养号次数：高 → 低' },
+              { value: 'quota_desc', label: '今日活跃配额：高 → 低' },
+            ]"
+            fit
+            :menu-min-width="196"
+            @change="page = 1"
+          />
+          <button
+            v-if="hasActiveFilters"
+            type="button"
+            class="btn btn-ghost btn-xs"
+            @click="resetFilters"
+          >
+            重置筛选
+          </button>
         </div>
 
         <div class="flex flex-wrap items-center gap-1.5">

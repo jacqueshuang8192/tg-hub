@@ -30,7 +30,7 @@ import {
   Users,
 } from 'lucide-vue-next'
 import { api, computeAccountHealthScore, statusBadgeClass, taskKindName } from '../api/client'
-import { askConfirm, refreshDashboard, refreshPresets, store, toast } from '../stores/app'
+import { askConfirm, refreshDashboard, refreshPresets, store, toast, type AccountsPresetFilter } from '../stores/app'
 
 const emit = defineEmits<{ (e: 'navigate', tab: string): void }>()
 
@@ -55,6 +55,12 @@ function openDueFollowUps() {
   store.historyOpenInbox = true
   store.historyOpenFollowUp = true
   emit('navigate', 'history')
+}
+
+function drillAccounts(filter: AccountsPresetFilter) {
+  if (isSupportRole.value) return
+  store.accountsPresetFilter = filter
+  emit('navigate', 'accounts')
 }
 const todayQuotas = computed(() => store.dashboard?.today_quotas || [])
 const proxyOverloads = computed(() => store.dashboard?.proxy_overloads || [])
@@ -407,10 +413,29 @@ const isSupportRole = computed(() => store.role === 'support')
                 可用 {{ store.dashboard?.accounts_valid ?? 0 }}
               </span>
               <span class="text-white/30">·</span>
-              <span>受限 {{ store.dashboard?.accounts_restricted ?? 0 }}</span>
+              <span
+                :class="!isSupportRole && (store.dashboard?.accounts_restricted ?? 0) > 0 ? 'underline decoration-white/40 underline-offset-2 hover:text-amber-300' : ''"
+                :title="!isSupportRole ? '点击直达查看受限账号列表' : ''"
+                @click.stop="!isSupportRole && (store.dashboard?.accounts_restricted ?? 0) > 0 && drillAccounts({ status: 'restricted' })"
+              >
+                受限 {{ store.dashboard?.accounts_restricted ?? 0 }}
+              </span>
               <template v-if="avgAccountHealth !== null">
                 <span class="text-white/30">·</span>
-                <span class="text-emerald-300">均分 {{ avgAccountHealth }}</span>
+                <span
+                  class="text-emerald-300"
+                  :class="!isSupportRole ? 'underline decoration-emerald-300/40 underline-offset-2 hover:text-emerald-200' : ''"
+                  :title="!isSupportRole ? '点击按健康分从低到高排查风险账号' : ''"
+                  @click.stop="
+                    !isSupportRole &&
+                      drillAccounts({
+                        status: avgAccountHealth < 70 ? 'low_health' : 'all',
+                        sortBy: 'health_asc',
+                      })
+                  "
+                >
+                  均分 {{ avgAccountHealth }}
+                </span>
               </template>
             </div>
           </div>
@@ -586,7 +611,8 @@ const isSupportRole = computed(() => store.role === 'support')
         type="button"
         class="card-interactive flex flex-wrap items-center justify-between gap-4 p-5 text-left lg:col-span-5"
         :class="proxyPoolSummary.failed > 0 ? '!border-rose-400/50' : ''"
-        @click="emit('navigate', 'accounts')"
+        title="点击直达打开持久化代理资产池管理弹窗"
+        @click="drillAccounts({ openProxyPool: true })"
       >
         <div>
           <div class="flex items-center gap-2">
@@ -629,10 +655,13 @@ const isSupportRole = computed(() => store.role === 'support')
         </button>
       </div>
       <div class="mt-2.5 grid grid-cols-1 gap-2 md:grid-cols-2 lg:grid-cols-3">
-        <div
+        <button
           v-for="p in proxyOverloads.slice(0, 6)"
           :key="p.endpoint"
-          class="rounded-[9px] border border-rose-200/80 bg-[var(--surface)] px-3 py-2 text-xs dark:border-rose-500/25"
+          type="button"
+          class="cursor-pointer rounded-[9px] border border-rose-200/80 bg-[var(--surface)] px-3 py-2 text-left text-xs transition hover:border-rose-400 dark:border-rose-500/25 dark:hover:border-rose-400/60"
+          :title="`点击直达筛选挂载在 ${p.endpoint} 上的全部账号进行分流`"
+          @click="drillAccounts({ proxyHost: p.endpoint })"
         >
           <div class="flex items-center justify-between gap-2">
             <span class="mono truncate font-semibold text-[var(--ink)]" :title="p.endpoint">{{ p.endpoint }}</span>
@@ -641,7 +670,7 @@ const isSupportRole = computed(() => store.role === 'support')
           <div class="mt-1 truncate text-[11px] text-[var(--muted)]" :title="p.account_labels.join(' / ')">
             {{ p.account_labels.slice(0, 4).join(' · ') }}{{ p.account_labels.length > 4 ? ` 等 ${p.account_labels.length} 号` : '' }}
           </div>
-        </div>
+        </button>
       </div>
     </section>
 
@@ -844,10 +873,14 @@ const isSupportRole = computed(() => store.role === 'support')
           近 {{ currentDays }} 天暂无账号执行日志
         </div>
         <div v-else class="space-y-1.5">
-          <div
+          <button
             v-for="row in accountStats.slice(0, 6)"
             :key="row.phone"
-            class="flex items-center justify-between gap-3 rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3.5 py-2.5 text-xs"
+            type="button"
+            class="flex w-full items-center justify-between gap-3 rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3.5 py-2.5 text-left text-xs transition"
+            :class="!isSupportRole ? 'cursor-pointer hover:border-[var(--accent-ring)] hover:bg-[var(--surface-hover)]' : 'cursor-default'"
+            :title="!isSupportRole ? `点击在账号管理中定位 ${row.phone}` : ''"
+            @click="!isSupportRole && drillAccounts({ search: row.phone })"
           >
             <span class="mono truncate font-semibold text-[var(--ink)]">{{ row.phone }}</span>
             <div class="flex shrink-0 items-center gap-2 tabular-nums">
@@ -857,7 +890,7 @@ const isSupportRole = computed(() => store.role === 'support')
                 {{ row.total > 0 ? `${Math.round((row.succeeded / row.total) * 100)}%` : '—' }}
               </span>
             </div>
-          </div>
+          </button>
         </div>
       </div>
     </section>
@@ -914,10 +947,19 @@ const isSupportRole = computed(() => store.role === 'support')
           暂无账号分组数据
         </div>
         <div v-else class="space-y-1.5">
-          <div
+          <button
             v-for="row in tagHealth.slice(0, 6)"
             :key="row.tag"
-            class="flex items-center justify-between gap-2 rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3.5 py-2 text-xs"
+            type="button"
+            class="flex w-full items-center justify-between gap-2 rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3.5 py-2 text-left text-xs transition"
+            :class="!isSupportRole ? 'cursor-pointer hover:border-[var(--accent-ring)] hover:bg-[var(--surface-hover)]' : 'cursor-default'"
+            :title="!isSupportRole ? `点击直达筛选「${row.tag}」分组下的账号` : ''"
+            @click="
+              !isSupportRole &&
+                drillAccounts({
+                  tag: row.tag === '未分组' ? '__untagged__' : row.tag.replace(/^#/, ''),
+                })
+            "
           >
             <span class="truncate font-semibold text-[var(--ink)]">{{ row.tag }}</span>
             <div class="flex shrink-0 items-center gap-2 tabular-nums">
@@ -927,7 +969,7 @@ const isSupportRole = computed(() => store.role === 'support')
                 受限 {{ row.restricted }}
               </span>
             </div>
-          </div>
+          </button>
         </div>
 
         <div v-if="todayQuotas.length > 0" class="mt-4 border-t border-[var(--line-subtle)] pt-3">
@@ -953,10 +995,14 @@ const isSupportRole = computed(() => store.role === 'support')
             </div>
           </div>
           <div class="space-y-1.5">
-            <div
+            <button
               v-for="q in todayQuotas.slice(0, 5)"
               :key="q.account_id"
-              class="rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-2.5 py-2 text-[11px]"
+              type="button"
+              class="block w-full rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-2.5 py-2 text-left text-[11px] transition"
+              :class="!isSupportRole ? 'cursor-pointer hover:border-[var(--accent-ring)] hover:bg-[var(--surface-hover)]' : 'cursor-default'"
+              :title="!isSupportRole ? `点击在账号管理中定位 ${q.phone || q.label}` : ''"
+              @click="!isSupportRole && drillAccounts({ search: q.phone || q.label })"
             >
               <div class="flex items-center justify-between gap-1.5">
                 <div class="flex min-w-0 items-center gap-1.5">
@@ -982,7 +1028,7 @@ const isSupportRole = computed(() => store.role === 'support')
                   :style="{ width: `${quotaMaxRatio(q)}%` }"
                 ></div>
               </div>
-            </div>
+            </button>
           </div>
         </div>
       </div>

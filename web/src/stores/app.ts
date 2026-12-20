@@ -38,6 +38,15 @@ export interface ConfirmOptions {
   danger?: boolean
 }
 
+export interface AccountsPresetFilter {
+  status?: 'all' | 'valid' | 'restricted' | 'invalid' | 'unchecked' | 'low_health'
+  tag?: string
+  proxyHost?: string
+  search?: string
+  sortBy?: 'default' | 'health_asc' | 'health_desc' | 'warmup_desc' | 'quota_desc'
+  openProxyPool?: boolean
+}
+
 let toastSeq = 0
 let sse: EventSource | null = null
 let sseWasDisconnected = false
@@ -117,6 +126,8 @@ export const store = reactive({
   joinOpenTab: '' as '' | 'join' | 'invite',
   warmupOpenTab: '' as '' | 'warmup' | 'engage',
   autoReplyOpenTab: '' as '' | 'rules' | 'kb',
+  /** 由「运营驾驶舱」点击标签健康/过密代理/风险号钻取到「账号管理」的一次性预置筛选条件 */
+  accountsPresetFilter: null as AccountsPresetFilter | null,
   confirmDialog: null as ConfirmOptions | null,
 })
 
