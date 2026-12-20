@@ -665,12 +665,18 @@ fn test_mysql_storage_full_roundtrip() {
         cooldown_minutes: 30,
         ai_enabled: false,
         ai_prompt: String::new(),
+        auto_lead_tag: "高意向报价".into(),
+        auto_lead_status: "replied".into(),
+        auto_assign_to: "__round_robin__".into(),
         created_at: now.clone(),
         updated_at: now.clone(),
     };
     st.upsert_auto_reply_rule(&ar).unwrap();
     let toggled = st.toggle_auto_reply_rule("mysql_ar_1", false).unwrap().unwrap();
     assert!(!toggled.enabled);
+    assert_eq!(toggled.auto_lead_tag, "高意向报价");
+    assert_eq!(toggled.auto_lead_status, "replied");
+    assert_eq!(toggled.auto_assign_to, "__round_robin__");
     assert_eq!(st.list_auto_reply_rules().unwrap().len(), 1);
     assert!(st.delete_auto_reply_rule("mysql_ar_1").unwrap());
     assert!(
@@ -1431,6 +1437,9 @@ fn test_new_features_tags_rbac_autoreply_and_analytics() {
         cooldown_minutes: 60,
         ai_enabled: false,
         ai_prompt: String::new(),
+        auto_lead_tag: String::new(),
+        auto_lead_status: String::new(),
+        auto_assign_to: String::new(),
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -1454,6 +1463,9 @@ fn test_new_features_tags_rbac_autoreply_and_analytics() {
         cooldown_minutes: 120,
         ai_enabled: false,
         ai_prompt: String::new(),
+        auto_lead_tag: String::new(),
+        auto_lead_status: String::new(),
+        auto_assign_to: String::new(),
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -1747,6 +1759,9 @@ fn test_csrf_guard_otp_cache_audit_csv_and_vacuum_backup() {
         cooldown_minutes: 30,
         ai_enabled: false,
         ai_prompt: String::new(),
+        auto_lead_tag: String::new(),
+        auto_lead_status: String::new(),
+        auto_assign_to: String::new(),
         created_at: now.clone(),
         updated_at: now.clone(),
     })
@@ -1889,6 +1904,9 @@ fn test_upload_protection_webhook_ssrf_proxy_status_and_scheduler_guard() {
         cooldown_minutes: 60,
         ai_enabled: false,
         ai_prompt: String::new(),
+        auto_lead_tag: String::new(),
+        auto_lead_status: String::new(),
+        auto_assign_to: String::new(),
         created_at: now.clone(),
         updated_at: now.clone(),
     })
@@ -2794,6 +2812,9 @@ fn test_round9_csp_preservation_sse_rbac_and_ring_logs() {
         cooldown_minutes: 5,
         ai_enabled: false,
         ai_prompt: String::new(),
+        auto_lead_tag: String::new(),
+        auto_lead_status: String::new(),
+        auto_assign_to: String::new(),
         created_at: "2026-12-17 09:00:00".into(),
         updated_at: "2026-12-17 09:00:00".into(),
     };
@@ -2875,6 +2896,9 @@ fn test_round10_backup_restore_sanitization() {
         cooldown_minutes: 5,
         ai_enabled: false,
         ai_prompt: String::new(),
+        auto_lead_tag: String::new(),
+        auto_lead_status: String::new(),
+        auto_assign_to: String::new(),
         created_at: "2026-12-17 09:00:00".into(),
         updated_at: "2026-12-17 09:00:00".into(),
     };
@@ -3605,6 +3629,9 @@ fn test_round14_plan_b_protocol_and_business_upgrades() {
         cooldown_minutes: 30,
         ai_enabled: false,
         ai_prompt: String::new(),
+        auto_lead_tag: String::new(),
+        auto_lead_status: String::new(),
+        auto_assign_to: String::new(),
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -4489,6 +4516,9 @@ fn test_round17_resume_ai_precheck_qr_suite() {
         cooldown_minutes: 15,
         ai_enabled: true,
         ai_prompt: "你是专业跨境客服，简短礼貌回复。".into(),
+        auto_lead_tag: String::new(),
+        auto_lead_status: String::new(),
+        auto_assign_to: String::new(),
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -5635,6 +5665,221 @@ fn test_round25_relay_presets_and_backup_roundtrip() {
     assert!(role_allows_route("operator", "DELETE", "/api/relay/presets/rp-1"));
     assert!(!role_allows_route("support", "GET", "/api/relay/presets"));
     assert!(!role_allows_route("support", "POST", "/api/relay/presets"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&tmp2);
+}
+
+#[test]
+fn test_round26_broadcast_anticollision_group_dir_and_ar_crm() {
+    use std::collections::HashMap;
+    use crate::auth::role_allows_route;
+    use crate::config::AppConfig;
+    use crate::models::{
+        AutoReplyRule, BroadcastTarget, DialogNoteRecord, GroupAnnotation, LeadPoolEntry, PanelUser,
+    };
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::workers::{apply_rule_crm_and_assign_actions, is_target_assigned_in_round};
+
+    // 1. 项 A：多号同群防撞车轮换与掉号自动顶替
+    let mk_target = |acc: &str, gid: i64| BroadcastTarget {
+        account_id: acc.into(),
+        account_label: acc.into(),
+        group_id: gid,
+        group_title: format!("群{gid}"),
+        group_type: "超级群".into(),
+        access_hash: None,
+        peer_kind: "channel".into(),
+        topic_id: None,
+    };
+    let targets = vec![
+        mk_target("acc_a", -100999),
+        mk_target("acc_b", -100999),
+        mk_target("acc_c", -100999),
+    ];
+    let mut dead: HashMap<String, String> = HashMap::new();
+    // 第 1/2/3 轮依次由 acc_a / acc_b / acc_c 独发，绝不同轮撞车
+    assert!(is_target_assigned_in_round(&targets, 0, 1, &dead));
+    assert!(!is_target_assigned_in_round(&targets, 1, 1, &dead));
+    assert!(is_target_assigned_in_round(&targets, 1, 2, &dead));
+    assert!(is_target_assigned_in_round(&targets, 2, 3, &dead));
+    // acc_a 失效后，第 1 轮自动落给健康号 acc_b 顶替
+    dead.insert("acc_a".into(), "登录失效".into());
+    assert!(!is_target_assigned_in_round(&targets, 0, 1, &dead));
+    assert!(is_target_assigned_in_round(&targets, 1, 1, &dead));
+    assert!(!is_target_assigned_in_round(&targets, 2, 1, &dead));
+
+    // 2. 项 C：跨号群组资产库元数据持久化与备份还原闭环
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r26_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("tg_panel.sqlite3"),
+        tmp.join("detection_sent.sqlite3"),
+        tmp.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let now = now_str();
+    st.upsert_group_annotation(&GroupAnnotation {
+        group_id: -100888,
+        tags: vec!["欧美高转化".into(), "币圈核心".into()],
+        note: "管理员宽容，适合带图软文".into(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    let anns = st.list_group_annotations().unwrap();
+    assert_eq!(anns.len(), 1);
+    assert_eq!(anns[0].tags, vec!["欧美高转化".to_string(), "币圈核心".to_string()]);
+
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let zip_bytes = st.build_backup_zip_for_config(&cfg).unwrap();
+    let tmp2 = std::env::temp_dir().join(format!("tg_panel_r26_res_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp2).unwrap();
+    let st2 = Storage::open(
+        tmp2.join("tg_panel.sqlite3"),
+        tmp2.join("detection_sent.sqlite3"),
+        tmp2.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let _ = st2.restore_from_backup_zip(&zip_bytes).unwrap();
+    let restored_anns = st2.list_group_annotations().unwrap();
+    assert_eq!(restored_anns.len(), 1);
+    assert_eq!(restored_anns[0].note, "管理员宽容，适合带图软文");
+
+    // 3. 项 D：自动回复命中后 CRM 打标、不降级已成交客户、轮询均衡派单与备注保留
+    st.upsert_panel_user(&PanelUser {
+        id: "u_s1".into(),
+        username: "cs_alice".into(),
+        password_hash: "v3:stub".into(),
+        role: "support".into(),
+        enabled: true,
+        remark: String::new(),
+        allowed_tags: vec![],
+        token_version: 1,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    st.upsert_panel_user(&PanelUser {
+        id: "u_s2".into(),
+        username: "cs_bob".into(),
+        password_hash: "v3:stub".into(),
+        role: "support".into(),
+        enabled: true,
+        remark: String::new(),
+        allowed_tags: vec![],
+        token_version: 1,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    // 先给 cs_alice 挂一条活跃工单，使 cs_bob 负载更轻
+    st.upsert_dialog_note(&DialogNoteRecord {
+        account_id: "acc1".into(),
+        dialog_id: 7001,
+        assignee: "cs_alice".into(),
+        note: "已有历史备注".into(),
+        status: "following".into(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    // 给 7002 写一条未认领但含备注的记录，验证自动派单保留原备注
+    st.upsert_dialog_note(&DialogNoteRecord {
+        account_id: "acc1".into(),
+        dialog_id: 7002,
+        assignee: String::new(),
+        note: "老客户，询价过两次".into(),
+        status: "open".into(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+
+    let vip_rule = AutoReplyRule {
+        id: "ar-r26".into(),
+        name: "大单报价".into(),
+        enabled: true,
+        priority: 1,
+        match_mode: "contains".into(),
+        keywords: vec!["报价".into()],
+        exclude_keywords: vec![],
+        reply_text: "马上发您报价单".into(),
+        parse_mode: "plain".into(),
+        image_path: None,
+        file_path: None,
+        no_webpage: false,
+        notify_on_hit: true,
+        cooldown_minutes: 30,
+        ai_enabled: false,
+        ai_prompt: String::new(),
+        auto_lead_tag: "高意向大单".into(),
+        auto_lead_status: "replied".into(),
+        auto_assign_to: "__round_robin__".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_auto_reply_rule(&vip_rule).unwrap();
+    let loaded_rule = st.list_auto_reply_rules().unwrap();
+    assert_eq!(loaded_rule[0].auto_lead_tag, "高意向大单");
+    assert_eq!(loaded_rule[0].auto_assign_to, "__round_robin__");
+
+    let summary = apply_rule_crm_and_assign_actions(
+        &st,
+        "acc1",
+        "+10001",
+        7002,
+        "buyer_vip",
+        "VIP Buyer",
+        &vip_rule,
+    );
+    assert!(summary.contains("高意向大单"));
+    assert!(summary.contains("@cs_bob"));
+    let lead = st.get_lead_by_user_id(7002).unwrap().unwrap();
+    assert_eq!(lead.tag, "高意向大单");
+    assert_eq!(lead.status, "replied");
+    let dn = st.get_dialog_note("acc1", 7002).unwrap().unwrap();
+    assert_eq!(dn.assignee, "cs_bob");
+    assert_eq!(dn.note, "老客户，询价过两次");
+    assert_eq!(dn.status, "following");
+
+    // 已成交（converted）客户再命中 contacted/replied 规则时绝不降级
+    st.upsert_leads(&[LeadPoolEntry {
+        user_id: 7003,
+        username: "paid_vip".into(),
+        name: "Paid".into(),
+        phone: String::new(),
+        source_group: "g".into(),
+        source: "inbound_dm".into(),
+        last_seen_label: "在线".into(),
+        is_premium: true,
+        tag: "VIP".into(),
+        status: "converted".into(),
+        note: String::new(),
+        follow_up_count: 1,
+        last_contacted_at: now.clone(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    }])
+    .unwrap();
+    let _ = apply_rule_crm_and_assign_actions(&st, "acc1", "+10001", 7003, "paid_vip", "Paid", &vip_rule);
+    assert_eq!(st.get_lead_by_user_id(7003).unwrap().unwrap().status, "converted");
+
+    // 4. 群组资产库 RBAC 路由校验
+    assert!(role_allows_route("operator", "GET", "/api/groups/directory"));
+    assert!(role_allows_route("operator", "PUT", "/api/groups/directory/-100888/meta"));
+    assert!(role_allows_route("operator", "POST", "/api/groups/directory/batch-tags"));
+    assert!(!role_allows_route("support", "GET", "/api/groups/directory"));
 
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&tmp2);

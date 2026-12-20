@@ -21,7 +21,9 @@ import {
   Search,
   Sparkles,
   Square,
+  Tag,
   Trash2,
+  UserCheck,
   X,
 } from 'lucide-vue-next'
 import {
@@ -29,6 +31,7 @@ import {
   api,
   statusBadgeClass,
   type AutoReplyRule,
+  type InboxAgentInfo,
   type KnowledgeBaseEntry,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
@@ -56,10 +59,23 @@ const ruleCooldown = ref(60)
 const ruleNotifyOnHit = ref(false)
 const ruleAiEnabled = ref(false)
 const ruleAiPrompt = ref('')
+const ruleAutoLeadTag = ref('')
+const ruleAutoLeadStatus = ref<'' | 'contacted' | 'replied' | 'converted'>('')
+const ruleAutoAssignTo = ref('')
 const ruleEnabled = ref(true)
+const inboxAgents = ref<InboxAgentInfo[]>([])
 const uploadingImg = ref(false)
 const uploadingMedia = ref(false)
 const savingRule = ref(false)
+
+const agentAssignOptions = computed(() => [
+  { value: '', label: '不自动派单' },
+  { value: '__round_robin__', label: '均衡轮询派单 (Round-Robin)' },
+  ...inboxAgents.value.map((a) => ({
+    value: a.username,
+    label: `指定坐席 · @${a.username} (${a.role_label})`,
+  })),
+])
 
 // AI 企业知识库 (FAQ) 状态
 const kbEntries = ref<KnowledgeBaseEntry[]>([])
@@ -108,6 +124,12 @@ const enabledRuleCount = computed(() => store.autoReplyRules.filter((r) => r.ena
 onMounted(() => {
   refreshAutoReplyRules()
   loadKbEntries(true)
+  api
+    .listInboxAgents()
+    .then((res) => {
+      inboxAgents.value = Array.isArray(res?.agents) ? res.agents : []
+    })
+    .catch(() => {})
 })
 
 async function loadKbEntries(silent = false) {
@@ -243,6 +265,9 @@ function resetRuleForm() {
   ruleNotifyOnHit.value = false
   ruleAiEnabled.value = false
   ruleAiPrompt.value = ''
+  ruleAutoLeadTag.value = ''
+  ruleAutoLeadStatus.value = ''
+  ruleAutoAssignTo.value = ''
   ruleEnabled.value = true
 }
 
@@ -265,6 +290,14 @@ function loadRuleForEdit(r: AutoReplyRule) {
   ruleNotifyOnHit.value = r.notify_on_hit
   ruleAiEnabled.value = !!r.ai_enabled
   ruleAiPrompt.value = r.ai_prompt || ''
+  ruleAutoLeadTag.value = r.auto_lead_tag || ''
+  ruleAutoLeadStatus.value =
+    r.auto_lead_status === 'contacted' ||
+    r.auto_lead_status === 'replied' ||
+    r.auto_lead_status === 'converted'
+      ? r.auto_lead_status
+      : ''
+  ruleAutoAssignTo.value = r.auto_assign_to || ''
   ruleEnabled.value = r.enabled
 }
 
@@ -346,6 +379,9 @@ async function submitRule() {
       cooldown_minutes: Math.max(0, Number(ruleCooldown.value) || 0),
       ai_enabled: ruleAiEnabled.value,
       ai_prompt: ruleAiPrompt.value.trim(),
+      auto_lead_tag: ruleAutoLeadTag.value.trim(),
+      auto_lead_status: ruleAutoLeadStatus.value,
+      auto_assign_to: ruleAutoAssignTo.value,
     })
     toast(editingId.value ? '自动回复规则已更新（运行中任务自动热加载）' : '自动回复规则已创建', 'success')
     resetRuleForm()
@@ -481,6 +517,13 @@ function matchModeLabel(m: string): string {
   if (m === 'regex') return '正则匹配'
   if (m === 'any') return '任意兜底欢迎语'
   return '关键词包含'
+}
+
+function crmStatusLabel(st?: string): string {
+  if (st === 'converted') return '已成交'
+  if (st === 'replied') return '已回复'
+  if (st === 'contacted') return '已触达'
+  return ''
 }
 </script>
 
@@ -639,6 +682,55 @@ function matchModeLabel(m: string): string {
             ></textarea>
           </div>
 
+          <div class="rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/70 p-3 space-y-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="flex items-center gap-1.5 text-xs font-medium text-[var(--ink)]">
+                <UserCheck class="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                <span>命中后 CRM 与坐席自动联动（选填）</span>
+              </span>
+              <span class="text-[11px] text-[var(--muted)]">
+                高意向客户触发规则并回复成功后自动写入线索标签、推进阶段并派发给指定或负载最轻客服
+              </span>
+            </div>
+            <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <div>
+                <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">
+                  自动 CRM 打标
+                </label>
+                <input
+                  v-model="ruleAutoLeadTag"
+                  class="input text-xs"
+                  placeholder="例如：高意向 / 待报价"
+                />
+              </div>
+              <div>
+                <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">
+                  推进线索阶段（不降级已成交）
+                </label>
+                <AppSelect
+                  v-model="ruleAutoLeadStatus"
+                  :options="[
+                    { value: '', label: '保持不变' },
+                    { value: 'contacted', label: '推进为：已触达' },
+                    { value: 'replied', label: '推进为：已回复' },
+                    { value: 'converted', label: '推进为：已成交' },
+                  ]"
+                  size="sm"
+                />
+              </div>
+              <div>
+                <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">
+                  自动认领/指派坐席
+                </label>
+                <AppSelect
+                  v-model="ruleAutoAssignTo"
+                  :options="agentAssignOptions"
+                  size="sm"
+                />
+              </div>
+            </div>
+          </div>
+
           <div class="flex flex-wrap items-center gap-3">
             <div v-if="ruleImagePath" class="flex items-center gap-2 rounded-[6px] bg-[var(--surface-alt)] px-2.5 py-1.5 text-xs">
               <img v-if="ruleImagePreview" :src="ruleImagePreview" alt="配图" class="h-8 w-8 rounded object-cover" />
@@ -763,6 +855,17 @@ function matchModeLabel(m: string): string {
                   <span v-if="r.file_path" class="badge badge-blue">视频/文件附件</span>
                   <span v-if="r.no_webpage" class="badge badge-gray">无链接预览</span>
                   <span v-if="r.notify_on_hit" class="badge badge-amber">命中告警</span>
+                  <span v-if="r.auto_lead_tag" class="badge badge-green">
+                    <Tag class="mr-0.5 inline h-2.5 w-2.5" />{{ r.auto_lead_tag }}
+                  </span>
+                  <span v-if="r.auto_lead_status" class="badge badge-blue">
+                    阶段→{{ crmStatusLabel(r.auto_lead_status) }}
+                  </span>
+                  <span v-if="r.auto_assign_to" class="badge badge-amber">
+                    <UserCheck class="mr-0.5 inline h-2.5 w-2.5" />{{
+                      r.auto_assign_to === '__round_robin__' ? '轮询均衡派单' : `派单 @${r.auto_assign_to}`
+                    }}
+                  </span>
                   <span class="text-[11px] text-[var(--muted)]">冷却 {{ r.cooldown_minutes }} 分钟</span>
                 </div>
                 <div class="flex items-center gap-1">

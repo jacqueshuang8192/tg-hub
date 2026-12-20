@@ -29,9 +29,16 @@ const canMutateTask = computed(
 async function loadItems(id: string) {
   loading.value = true
   try {
-    const res = await api.getTaskItems(id)
+    const [latestTask, res] = await Promise.all([
+      api.getTask(id).catch(() => null),
+      api.getTaskItems(id),
+    ])
     // 防止快速切换不同任务时旧请求的慢响应覆盖当前任务明细
     if (store.detailTaskId !== id) return
+    if (latestTask) {
+      const idx = store.tasks.findIndex((t) => t.id === latestTask.id)
+      if (idx >= 0) store.tasks[idx] = latestTask
+    }
     items.value = res
     page.value = 1
   } catch (e: any) {

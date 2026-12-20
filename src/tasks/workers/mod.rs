@@ -19,7 +19,9 @@ mod warmup_tasks;
 
 pub use auto_reply_tasks::AutoReplyTaskConfig;
 #[cfg(test)]
-pub(crate) use broadcast_tasks::is_broadcast_round_fully_skipped;
+pub(crate) use auto_reply_tasks::apply_rule_crm_and_assign_actions;
+#[cfg(test)]
+pub(crate) use broadcast_tasks::{is_broadcast_round_fully_skipped, is_target_assigned_in_round};
 pub use growth_ops_tasks::{
     CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig, SpamAppealTaskConfig,
 };
@@ -202,6 +204,12 @@ pub struct BroadcastTaskConfig {
     /// 覆盖式群发（发新删旧）：多轮发送成功后自动撤回本任务上一轮发出的消息，保持群内清爽减少举报
     #[serde(default)]
     pub delete_previous: bool,
+    /// 跨号同群防撞车：同一 `(group_id, topic_id)` 在每轮仅由 1 个覆盖健康号发送，多轮时自动轮换下一覆盖号，杜绝多号刷屏同群招举报
+    #[serde(default)]
+    pub dedup_group_across_accounts: bool,
+    /// 发后定时自毁秒数（`0` = 不撤回；>0 时消息发出 N 秒后自动异步撤回，兼顾曝光与防举报）
+    #[serde(default)]
+    pub auto_delete_after_secs: u64,
     /// 单号每日群发上限（0 表示不限制，依托持久化 `account_daily_quotas` 跨任务统计）
     #[serde(default)]
     pub daily_limit_per_account: usize,

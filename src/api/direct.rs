@@ -1188,6 +1188,12 @@ pub struct SaveAutoReplyRuleReq {
     pub ai_enabled: bool,
     #[serde(default)]
     pub ai_prompt: String,
+    #[serde(default)]
+    pub auto_lead_tag: String,
+    #[serde(default)]
+    pub auto_lead_status: String,
+    #[serde(default)]
+    pub auto_assign_to: String,
 }
 
 fn default_plain_pm() -> String {
@@ -1276,6 +1282,12 @@ pub async fn save_auto_reply_rule(
         "html" => "html".to_string(),
         _ => "plain".to_string(),
     };
+    let auto_lead_status = match req.auto_lead_status.trim() {
+        "contacted" | "replied" | "converted" => req.auto_lead_status.trim().to_string(),
+        _ => String::new(),
+    };
+    let auto_lead_tag: String = req.auto_lead_tag.trim().chars().take(40).collect();
+    let auto_assign_to: String = req.auto_assign_to.trim().chars().take(64).collect();
     let rule = AutoReplyRule {
         id: rule_id,
         name: name.chars().take(80).collect(),
@@ -1299,6 +1311,9 @@ pub async fn save_auto_reply_rule(
         cooldown_minutes: req.cooldown_minutes.min(10080),
         ai_enabled: req.ai_enabled,
         ai_prompt: req.ai_prompt.trim().chars().take(4000).collect(),
+        auto_lead_tag,
+        auto_lead_status,
+        auto_assign_to,
         created_at,
         updated_at: now,
     };

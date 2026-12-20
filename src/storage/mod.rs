@@ -473,6 +473,12 @@ impl Storage {
                     .flatten()
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_default();
+                let group_annotations: Vec<crate::models::GroupAnnotation> = mysql
+                    .get_meta_value("group_annotations_json")
+                    .ok()
+                    .flatten()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
 
                 let meta = serde_json::json!({
                     "engine": "mysql",
@@ -542,6 +548,7 @@ impl Storage {
                         api_keys.iter().map(ApiKeyBackupRecord::from).collect();
                     write_json(&mut zw, opts, "api_keys.json", &api_key_records)?;
                     write_json(&mut zw, opts, "relay_presets.json", &relay_presets)?;
+                    write_json(&mut zw, opts, "group_annotations.json", &group_annotations)?;
 
                     let mut logs_jsonl = String::new();
                     for l in logs.iter().rev() {
@@ -1005,6 +1012,12 @@ impl Storage {
                 }
             }
         }
+        if !matches!(
+            rule.auto_lead_status.as_str(),
+            "" | "contacted" | "replied" | "converted"
+        ) {
+            rule.auto_lead_status.clear();
+        }
         rule
     }
 
@@ -1199,6 +1212,13 @@ impl Storage {
                     }
                 }
             }
+            if let Some(bytes) = read_entry(&mut archive, "group_annotations.json")? {
+                if let Ok(list) = serde_json::from_slice::<Vec<crate::models::GroupAnnotation>>(&bytes) {
+                    for ann in &list {
+                        let _ = self.upsert_group_annotation(ann);
+                    }
+                }
+            }
             return Ok(report);
         }
 
@@ -1304,6 +1324,9 @@ impl Storage {
                 report.relay_presets += 1;
             }
         }
+        for ann in &snap.group_annotations {
+            let _ = self.upsert_group_annotation(ann);
+        }
         Ok(report)
     }
 
@@ -1346,6 +1369,84 @@ impl Storage {
             .map_err(|e| AppError::internal(format!("序列化搬运预设失败: {e}")))?;
         self.set_meta_value("relay_presets_json", &raw)?;
         Ok(true)
+    }
+
+    // ---------- Group Asset Directory Annotations (stored in settings meta across SQLite & MySQL) ----------
+
+    pub fn list_group_annotations(&self) -> AppResult<Vec<crate::models::GroupAnnotation>> {
+        let Some(raw) = self.get_meta_value("group_annotations_json")? else {
+            return Ok(Vec::new());
+        };
+        Ok(serde_json::from_str(&raw).unwrap_or_default())
+    }
+
+    pub fn upsert_group_annotation(&self, ann: &crate::models::GroupAnnotation) -> AppResult<()> {
+        let mut list = self.list_group_annotations()?;
+        if ann.tags.is_empty() && ann.note.trim().is_empty() {
+            list.retain(|x| x.group_id != ann.group_id);
+        } else if let Some(pos) = list.iter().position(|x| x.group_id == ann.group_id) {
+            list[pos] = ann.clone();
+        } else {
+            list.push(ann.clone());
+        }
+        if list.len() > 5000 {
+            list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            list.truncate(5000);
+        }
+        let raw = serde_json::to_string(&list)
+            .map_err(|e| AppError::internal(format!("序列化群组标注失败: {e}")))?;
+        self.set_meta_value("group_annotations_json", &raw)
+    }
+
+    /// 轮询负载均衡选人（Round-Robin / Least-Loaded）：从已启用的团队客服/运营成员中挑出当前在手活跃会话最少的坐席用户名。
+    /// 若无活跃子账号则返回 `fallback_admin`（或 `None`）。
+    pub fn pick_least_loaded_agent(
+        &self,
+        candidate_usernames: Option<&[String]>,
+        fallback_admin: Option<&str>,
+    ) -> Option<String> {
+        let mut agents: Vec<String> = if let Some(explicit) = candidate_usernames {
+            explicit
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            let users = self.list_panel_users().unwrap_or_default();
+            let mut active: Vec<String> = users
+                .iter()
+                .filter(|u| u.enabled && matches!(u.role.as_str(), "support" | "operator"))
+                .map(|u| u.username.clone())
+                .collect();
+            if active.is_empty() {
+                active = users
+                    .into_iter()
+                    .filter(|u| u.enabled)
+                    .map(|u| u.username)
+                    .collect();
+            }
+            if active.is_empty() {
+                if let Some(adm) = fallback_admin.map(str::trim).filter(|s| !s.is_empty()) {
+                    active.push(adm.to_string());
+                }
+            }
+            active
+        };
+        if agents.is_empty() {
+            return None;
+        }
+        agents.sort();
+        agents.dedup();
+        let notes = self.list_dialog_notes(None).unwrap_or_default();
+        let mut load: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for n in notes {
+            if !n.assignee.trim().is_empty() && n.status != "resolved" {
+                *load.entry(n.assignee.trim().to_string()).or_insert(0) += 1;
+            }
+        }
+        agents
+            .into_iter()
+            .min_by_key(|name| (load.get(name).copied().unwrap_or(0), name.clone()))
     }
 
     // ---------- Panel Sub-Users (RBAC) ----------

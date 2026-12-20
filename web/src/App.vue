@@ -14,6 +14,7 @@ import {
   Crosshair,
   FileText,
   Flame,
+  FolderKanban,
   History,
   Home,
   Inbox,
@@ -63,6 +64,7 @@ const AutoReplyView = defineAsyncComponent(() => import('./views/AutoReplyView.v
 const BroadcastView = defineAsyncComponent(() => import('./views/BroadcastView.vue'))
 const ChannelRelayView = defineAsyncComponent(() => import('./views/ChannelRelayView.vue'))
 const DirectView = defineAsyncComponent(() => import('./views/DirectView.vue'))
+const GroupDirectoryView = defineAsyncComponent(() => import('./views/GroupDirectoryView.vue'))
 const HistoryView = defineAsyncComponent(() => import('./views/HistoryView.vue'))
 const JoinGroupsView = defineAsyncComponent(() => import('./views/JoinGroupsView.vue'))
 const LeadScrapeView = defineAsyncComponent(() => import('./views/LeadScrapeView.vue'))
@@ -162,6 +164,13 @@ const allNavGroups: NavGroup[] = [
   {
     title: '增长触达',
     items: [
+      {
+        key: 'group_directory',
+        label: '群组资产库',
+        subtitle: '跨账号群覆盖查重、发言权限与成功率分层、群标签治理与防撞车一键建群发',
+        icon: FolderKanban,
+        roles: ['admin', 'operator'],
+      },
       {
         key: 'join',
         label: '批量加群',
@@ -747,6 +756,11 @@ onBeforeUnmount(() => {
           <WarmupView v-else-if="activeTab === 'warmup'" key="warmup" />
           <HistoryView v-else-if="activeTab === 'history'" key="history" />
           <AutoReplyView v-else-if="activeTab === 'auto_reply'" key="auto_reply" />
+          <GroupDirectoryView
+            v-else-if="activeTab === 'group_directory'"
+            key="group_directory"
+            @navigate="selectTab"
+          />
           <JoinGroupsView v-else-if="activeTab === 'join'" key="join" />
           <BroadcastView v-else-if="activeTab === 'broadcast'" key="broadcast" />
           <ChannelRelayView v-else-if="activeTab === 'channel_relay'" key="channel_relay" />

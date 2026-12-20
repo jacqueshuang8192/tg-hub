@@ -2,7 +2,7 @@
 /**
  * 批量群发视图：支持纯文本/富文本、多图轮询（copy_media 复用）、隐藏来源转发、多号并发、静默窗口、定时计划与草稿暂存。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { CalendarClock, Copy, Eye, FileUp, FolderOpen, ImagePlus, RotateCcw, Send, Sparkles, X } from 'lucide-vue-next'
 import { accountLabel, api, statusBadgeClass, type BroadcastTarget } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
@@ -80,6 +80,10 @@ const slowmodeSkipSecs = ref<number>(
 )
 const shuffleTargets = ref<boolean>(Boolean(initialDraft.shuffleTargets))
 const deletePrevious = ref<boolean>(Boolean(initialDraft.deletePrevious))
+const dedupGroupAcrossAccounts = ref<boolean>(Boolean(initialDraft.dedupGroupAcrossAccounts))
+const autoDeleteAfterSecs = ref<number>(
+  typeof initialDraft.autoDeleteAfterSecs === 'number' ? initialDraft.autoDeleteAfterSecs : 0,
+)
 const dailyLimitPerAccount = ref<number>(
   typeof initialDraft.dailyLimitPerAccount === 'number' ? initialDraft.dailyLimitPerAccount : 0,
 )
@@ -129,9 +133,19 @@ function clearBroadcastDraft() {
     silent.value = false
     shuffleTargets.value = false
     deletePrevious.value = false
+    dedupGroupAcrossAccounts.value = false
+    autoDeleteAfterSecs.value = 0
     dailyLimitPerAccount.value = 0
   })
 }
+
+onMounted(() => {
+  if (store.broadcastDraftTargets.length > 0) {
+    targets.value = [...store.broadcastDraftTargets]
+    store.broadcastDraftTargets = []
+    dedupGroupAcrossAccounts.value = true
+  }
+})
 
 watch(
   [
@@ -156,6 +170,8 @@ watch(
     slowmodeSkipSecs,
     shuffleTargets,
     deletePrevious,
+    dedupGroupAcrossAccounts,
+    autoDeleteAfterSecs,
     dailyLimitPerAccount,
   ],
   () => {
@@ -182,6 +198,8 @@ watch(
       slowmodeSkipSecs: slowmodeSkipSecs.value,
       shuffleTargets: shuffleTargets.value,
       deletePrevious: deletePrevious.value,
+      dedupGroupAcrossAccounts: dedupGroupAcrossAccounts.value,
+      autoDeleteAfterSecs: autoDeleteAfterSecs.value,
       dailyLimitPerAccount: dailyLimitPerAccount.value,
     })
   },
@@ -329,6 +347,8 @@ function buildBroadcastPayload() {
     shuffle_targets: shuffleTargets.value,
     alt_texts: mode.value === 'forward' ? [] : parsedAltTexts.value,
     delete_previous: deletePrevious.value,
+    dedup_group_across_accounts: dedupGroupAcrossAccounts.value,
+    auto_delete_after_secs: Math.max(0, Math.min(86400, Number(autoDeleteAfterSecs.value) || 0)),
     daily_limit_per_account: Math.max(0, Number(dailyLimitPerAccount.value) || 0),
   }
 }
@@ -356,6 +376,10 @@ async function createTask() {
   const extraFlags: string[] = []
   if (payload.shuffle_targets) extraFlags.push('每轮随机乱序')
   if (payload.delete_previous) extraFlags.push('覆盖发新删旧')
+  if (payload.dedup_group_across_accounts) extraFlags.push('跨号同群防撞车轮发')
+  if (payload.auto_delete_after_secs > 0) {
+    extraFlags.push(`发后 ${Math.round(payload.auto_delete_after_secs / 60)} 分钟定时自毁`)
+  }
   if (payload.daily_limit_per_account > 0) extraFlags.push(`单号日上限 ${payload.daily_limit_per_account} 条`)
   if (payload.alt_texts.length > 0) extraFlags.push(`多文案轮播 ${payload.alt_texts.length + 1} 套`)
   const ok = await askConfirm({
@@ -845,6 +869,29 @@ async function del(id: string) {
           >
             <input type="checkbox" v-model="deletePrevious" />
             <span>覆盖式群发（发新删旧）</span>
+          </label>
+          <label
+            class="flex cursor-pointer items-center gap-1.5"
+            title="开启后同一群组每轮仅由 1 个覆盖健康号发送，多轮时自动轮换下一覆盖号，避免多号同群刷屏招举报"
+          >
+            <input type="checkbox" v-model="dedupGroupAcrossAccounts" />
+            <span>跨号同群防撞车</span>
+          </label>
+          <label class="flex items-center gap-1.5" title="广告曝光指定时间后自动异步撤回，不留广告痕迹大幅降低被举报概率">
+            <span>定时自毁</span>
+            <AppSelect
+              v-model="autoDeleteAfterSecs"
+              :options="[
+                { value: 0, label: '不自动撤回' },
+                { value: 180, label: '3 分钟后撤回' },
+                { value: 300, label: '5 分钟后撤回' },
+                { value: 600, label: '10 分钟后撤回' },
+                { value: 1800, label: '30 分钟后撤回' },
+                { value: 3600, label: '60 分钟后撤回' },
+              ]"
+              size="xs"
+              fit
+            />
           </label>
           <label class="flex cursor-pointer items-center gap-1.5">
             <input type="checkbox" v-model="autoLeave" />

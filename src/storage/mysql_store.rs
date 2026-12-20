@@ -293,6 +293,9 @@ impl MysqlStore {
                 cooldown_minutes BIGINT NOT NULL DEFAULT 60,
                 ai_enabled TINYINT(1) NOT NULL DEFAULT 0,
                 ai_prompt LONGTEXT NULL,
+                auto_lead_tag VARCHAR(64) NOT NULL DEFAULT '',
+                auto_lead_status VARCHAR(32) NOT NULL DEFAULT '',
+                auto_assign_to VARCHAR(64) NOT NULL DEFAULT '',
                 created_at VARCHAR(32) NOT NULL,
                 updated_at VARCHAR(32) NOT NULL,
                 KEY idx_auto_reply_priority (priority)
@@ -421,6 +424,15 @@ impl MysqlStore {
         );
         let _ = conn.query_drop(
             "ALTER TABLE auto_reply_rules ADD COLUMN no_webpage TINYINT(1) NOT NULL DEFAULT 0",
+        );
+        let _ = conn.query_drop(
+            "ALTER TABLE auto_reply_rules ADD COLUMN auto_lead_tag VARCHAR(64) NOT NULL DEFAULT ''",
+        );
+        let _ = conn.query_drop(
+            "ALTER TABLE auto_reply_rules ADD COLUMN auto_lead_status VARCHAR(32) NOT NULL DEFAULT ''",
+        );
+        let _ = conn.query_drop(
+            "ALTER TABLE auto_reply_rules ADD COLUMN auto_assign_to VARCHAR(64) NOT NULL DEFAULT ''",
         );
         let _ = conn.query_drop(
             "ALTER TABLE account_daily_quotas ADD COLUMN group_invites BIGINT NOT NULL DEFAULT 0",
@@ -1587,7 +1599,8 @@ impl MysqlStore {
             "SELECT id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
                     reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at,
                     COALESCE(parse_mode, 'plain'), COALESCE(ai_enabled, 0), COALESCE(ai_prompt, ''),
-                    file_path, COALESCE(no_webpage, 0)
+                    file_path, COALESCE(no_webpage, 0),
+                    COALESCE(auto_lead_tag, ''), COALESCE(auto_lead_status, ''), COALESCE(auto_assign_to, '')
              FROM auto_reply_rules ORDER BY priority ASC, updated_at DESC",
             map_auto_reply_rule_row,
         )?;
@@ -1631,6 +1644,9 @@ impl MysqlStore {
             (rule.cooldown_minutes as i64).into(),
             ai_en.into(),
             rule.ai_prompt.clone().into(),
+            rule.auto_lead_tag.clone().into(),
+            rule.auto_lead_status.clone().into(),
+            rule.auto_assign_to.clone().into(),
             rule.created_at.clone().into(),
             rule.updated_at.clone().into(),
             // ON DUPLICATE KEY UPDATE:
@@ -1649,6 +1665,9 @@ impl MysqlStore {
             (rule.cooldown_minutes as i64).into(),
             ai_en.into(),
             rule.ai_prompt.clone().into(),
+            rule.auto_lead_tag.clone().into(),
+            rule.auto_lead_status.clone().into(),
+            rule.auto_assign_to.clone().into(),
             rule.updated_at.clone().into(),
         ];
         let mut conn = self.conn()?;
@@ -1656,12 +1675,12 @@ impl MysqlStore {
             "INSERT INTO auto_reply_rules(
                 id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
                 reply_text, parse_mode, image_path, file_path, no_webpage, notify_on_hit, cooldown_minutes,
-                ai_enabled, ai_prompt, created_at, updated_at
-             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ai_enabled, ai_prompt, auto_lead_tag, auto_lead_status, auto_assign_to, created_at, updated_at
+             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
              ON DUPLICATE KEY UPDATE
                 name=?, enabled=?, priority=?, match_mode=?, keywords_json=?, exclude_keywords_json=?,
                 reply_text=?, parse_mode=?, image_path=?, file_path=?, no_webpage=?, notify_on_hit=?, cooldown_minutes=?,
-                ai_enabled=?, ai_prompt=?, updated_at=?",
+                ai_enabled=?, ai_prompt=?, auto_lead_tag=?, auto_lead_status=?, auto_assign_to=?, updated_at=?",
             params,
         )?;
         Ok(())
@@ -1682,7 +1701,8 @@ impl MysqlStore {
             "SELECT id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
                     reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at,
                     COALESCE(parse_mode, 'plain'), COALESCE(ai_enabled, 0), COALESCE(ai_prompt, ''),
-                    file_path, COALESCE(no_webpage, 0)
+                    file_path, COALESCE(no_webpage, 0),
+                    COALESCE(auto_lead_tag, ''), COALESCE(auto_lead_status, ''), COALESCE(auto_assign_to, '')
              FROM auto_reply_rules WHERE id = ?",
             (id,),
         )?;
@@ -2625,6 +2645,24 @@ impl MysqlStore {
                 let _ = self.set_meta_value("relay_presets_json", &raw);
             }
         }
+        if !snap.group_annotations.is_empty() {
+            let mut merged: Vec<crate::models::GroupAnnotation> = self
+                .get_meta_value("group_annotations_json")
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            for ann in &snap.group_annotations {
+                if let Some(pos) = merged.iter().position(|x| x.group_id == ann.group_id) {
+                    merged[pos] = ann.clone();
+                } else {
+                    merged.push(ann.clone());
+                }
+            }
+            if let Ok(raw) = serde_json::to_string(&merged) {
+                let _ = self.set_meta_value("group_annotations_json", &raw);
+            }
+        }
 
         if !snap.daily_quotas.is_empty() {
             let mut conn = self.conn()?;
@@ -2896,6 +2934,9 @@ fn map_auto_reply_rule_row(mut r: Row) -> AutoReplyRule {
         cooldown_minutes: col_i64(&mut r, 10).max(0) as u64,
         ai_enabled: col_bool(&mut r, 14),
         ai_prompt: col_str(&mut r, 15),
+        auto_lead_tag: col_str(&mut r, 18),
+        auto_lead_status: col_str(&mut r, 19),
+        auto_assign_to: col_str(&mut r, 20),
         created_at: col_str(&mut r, 11),
         updated_at: col_str(&mut r, 12),
     }

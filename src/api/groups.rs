@@ -290,3 +290,257 @@ pub async fn start_leave_task(
     );
     Ok(Json(task))
 }
+
+// ---------- 群组资产库（跨号聚合缓存 + 历史群发成功率 + 标签与备注治理） ----------
+
+fn normalize_group_tags(raw: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for t in raw {
+        let clean: String = t.trim().trim_start_matches('#').chars().take(24).collect();
+        if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
+            out.push(clean);
+            if out.len() >= 10 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 跨账号聚合群组资产库：自动遵守当前主体的账号标签隔离范围，统计覆盖号数、发言权限与历史群发成功率。
+pub async fn list_group_directory(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> AppResult<Json<serde_json::Value>> {
+    let storage = state.storage.clone();
+    let payload = tokio::task::spawn_blocking(move || -> AppResult<serde_json::Value> {
+        let accounts: Vec<crate::models::AccountRecord> = storage
+            .list_accounts()?
+            .into_iter()
+            .filter(|a| principal.allows_account(a))
+            .collect();
+
+        // 统计历史群发日志中各群标题的成功/失败次数（最近 5000 条）
+        let mut delivery_by_title: std::collections::HashMap<String, (usize, usize)> =
+            std::collections::HashMap::new();
+        if let Ok(logs) = storage.read_logs(5000) {
+            for log in logs {
+                if let Some(title) = log.op.strip_prefix("群发 · ") {
+                    let key = title.trim().to_ascii_lowercase();
+                    if key.is_empty() {
+                        continue;
+                    }
+                    let stat = delivery_by_title.entry(key).or_insert((0, 0));
+                    if log.state == "成功" {
+                        stat.0 += 1;
+                    } else if log.state == "失败" {
+                        stat.1 += 1;
+                    }
+                }
+            }
+        }
+
+        let ann_map: std::collections::HashMap<i64, crate::models::GroupAnnotation> = storage
+            .list_group_annotations()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| (a.group_id, a))
+            .collect();
+
+        let mut by_gid: std::collections::HashMap<i64, crate::models::GroupDirectoryEntry> =
+            std::collections::HashMap::new();
+        for acc in &accounts {
+            let Ok(Some((_fetched_at, _complete, _note, groups))) =
+                storage.get_joined_groups_cache(&acc.id)
+            else {
+                continue;
+            };
+            for g in groups {
+                let cov = crate::models::GroupCoverageAccount {
+                    account_id: acc.id.clone(),
+                    account_label: acc.display_label(),
+                    phone: acc.phone.clone(),
+                    status: acc.status.clone(),
+                    can_post: g.can_post,
+                    is_creator: g.is_creator,
+                    access_hash: g.access_hash,
+                };
+                by_gid
+                    .entry(g.id)
+                    .and_modify(|e| {
+                        if !e.covered_accounts.iter().any(|c| c.account_id == cov.account_id) {
+                            e.covered_accounts.push(cov.clone());
+                        }
+                        if g.can_post {
+                            e.can_post_any = true;
+                        }
+                        if e.participants_count.unwrap_or(0) < g.participants_count.unwrap_or(0) {
+                            e.participants_count = g.participants_count;
+                        }
+                        if e.username.is_empty() && !g.username.is_empty() {
+                            e.username = g.username.clone();
+                        }
+                        if e.link.is_empty() && !g.link.is_empty() {
+                            e.link = g.link.clone();
+                        }
+                    })
+                    .or_insert_with(|| {
+                        let (ok_n, fail_n) = delivery_by_title
+                            .get(&g.title.trim().to_ascii_lowercase())
+                            .copied()
+                            .unwrap_or((0, 0));
+                        let total_n = ok_n + fail_n;
+                        let rate = if total_n > 0 {
+                            Some(((ok_n as f64) * 1000.0 / (total_n as f64)).round() / 10.0)
+                        } else {
+                            None
+                        };
+                        let ann = ann_map.get(&g.id);
+                        crate::models::GroupDirectoryEntry {
+                            group_id: g.id,
+                            peer_kind: g.peer_kind.clone(),
+                            title: g.title.clone(),
+                            username: g.username.clone(),
+                            link: g.link.clone(),
+                            group_type: g.group_type.clone(),
+                            participants_count: g.participants_count,
+                            is_broadcast: g.is_broadcast,
+                            can_post_any: g.can_post,
+                            covered_accounts: vec![cov],
+                            sent_ok: ok_n,
+                            sent_fail: fail_n,
+                            success_rate_pct: rate,
+                            tags: ann.map(|a| a.tags.clone()).unwrap_or_default(),
+                            note: ann.map(|a| a.note.clone()).unwrap_or_default(),
+                        }
+                    });
+            }
+        }
+
+        let mut entries: Vec<crate::models::GroupDirectoryEntry> = by_gid.into_values().collect();
+        entries.sort_by(|a, b| {
+            b.covered_accounts
+                .len()
+                .cmp(&a.covered_accounts.len())
+                .then_with(|| {
+                    b.participants_count
+                        .unwrap_or(0)
+                        .cmp(&a.participants_count.unwrap_or(0))
+                })
+                .then_with(|| a.title.cmp(&b.title))
+        });
+
+        let total_groups = entries.len();
+        let postable_groups = entries.iter().filter(|e| e.can_post_any).count();
+        let overlapping_groups = entries
+            .iter()
+            .filter(|e| e.covered_accounts.len() >= 2)
+            .count();
+        let low_health_groups = entries
+            .iter()
+            .filter(|e| e.sent_ok + e.sent_fail >= 2 && e.success_rate_pct.unwrap_or(100.0) < 60.0)
+            .count();
+        let tagged_groups = entries.iter().filter(|e| !e.tags.is_empty()).count();
+
+        Ok(json!({
+            "entries": entries,
+            "summary": {
+                "total_groups": total_groups,
+                "postable_groups": postable_groups,
+                "overlapping_groups": overlapping_groups,
+                "low_health_groups": low_health_groups,
+                "tagged_groups": tagged_groups,
+            }
+        }))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("聚合群组资产库线程异常: {e}")))??;
+
+    Ok(Json(payload))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SaveGroupMetaReq {
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// 更新群组资产库中指定群组的标签与备注。
+pub async fn save_group_meta(
+    State(state): State<AppState>,
+    Path(group_id): Path<i64>,
+    Json(req): Json<SaveGroupMetaReq>,
+) -> AppResult<Json<crate::models::GroupAnnotation>> {
+    let ann = crate::models::GroupAnnotation {
+        group_id,
+        tags: normalize_group_tags(&req.tags),
+        note: req.note.trim().chars().take(200).collect(),
+        updated_at: crate::storage::now_str(),
+    };
+    state.storage.upsert_group_annotation(&ann)?;
+    Ok(Json(ann))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchGroupTagsReq {
+    pub group_ids: Vec<i64>,
+    /// `"add"` | `"set"` | `"remove"`
+    #[serde(default = "default_batch_add")]
+    pub mode: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+fn default_batch_add() -> String {
+    "add".to_string()
+}
+
+/// 批量为多个群组追加、覆盖或移除资产标签。
+pub async fn batch_update_group_tags(
+    State(state): State<AppState>,
+    Json(req): Json<BatchGroupTagsReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.group_ids.is_empty() {
+        return Err(AppError::bad_request("请先勾选需要打标的群组"));
+    }
+    let clean_tags = normalize_group_tags(&req.tags);
+    let existing_map: std::collections::HashMap<i64, crate::models::GroupAnnotation> = state
+        .storage
+        .list_group_annotations()?
+        .into_iter()
+        .map(|a| (a.group_id, a))
+        .collect();
+    let now = crate::storage::now_str();
+    let mut updated = 0usize;
+    for gid in req.group_ids {
+        let prev = existing_map.get(&gid);
+        let mut next_tags = prev.map(|a| a.tags.clone()).unwrap_or_default();
+        match req.mode.as_str() {
+            "set" => next_tags = clean_tags.clone(),
+            "remove" => {
+                let rm: HashSet<String> = clean_tags.iter().map(|t| t.to_ascii_lowercase()).collect();
+                next_tags.retain(|t| !rm.contains(&t.to_ascii_lowercase()));
+            }
+            _ => {
+                for t in &clean_tags {
+                    if !next_tags.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                        next_tags.push(t.clone());
+                    }
+                }
+                next_tags.truncate(10);
+            }
+        }
+        let ann = crate::models::GroupAnnotation {
+            group_id: gid,
+            tags: next_tags,
+            note: prev.map(|a| a.note.clone()).unwrap_or_default(),
+            updated_at: now.clone(),
+        };
+        state.storage.upsert_group_annotation(&ann)?;
+        updated += 1;
+    }
+    Ok(Json(json!({ "updated": updated })))
+}

@@ -43,6 +43,93 @@ pub(crate) fn is_broadcast_round_fully_skipped(
         && (0..per_round).all(|t_idx| skip_keys.contains(&format!("r{round}:t{t_idx}")))
 }
 
+/// 跨号同群防撞车轮值决策：收集所有覆盖同一 `(group_id, topic_id)` 且未进入隔离黑名单的目标索引，
+/// 按 `(round - 1) % candidates.len()` 确定本轮唯一负责发送的账号索引，其余覆盖账号本轮自动跳过，
+/// 多轮时自然轮换不同账号进同群，若某账号掉线隔离后余下健康账号无缝接管。
+pub(crate) fn is_target_assigned_in_round(
+    targets: &[BroadcastTarget],
+    t_idx: usize,
+    round: u32,
+    dead_accounts: &HashMap<String, String>,
+) -> bool {
+    let Some(cur) = targets.get(t_idx) else {
+        return false;
+    };
+    let candidates: Vec<usize> = targets
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            t.group_id == cur.group_id
+                && t.topic_id == cur.topic_id
+                && !dead_accounts.contains_key(&t.account_id)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if candidates.is_empty() {
+        return false;
+    }
+    let pick = ((round.saturating_sub(1)) as usize) % candidates.len();
+    candidates[pick] == t_idx
+}
+
+/// 群发定时自毁（发后 N 秒自动撤回广告消息）：独立后台协程等待到期后重新租用共享长连接执行撤回并落审计日志。
+fn spawn_timed_auto_delete(
+    mgr: Arc<TaskManager>,
+    account: crate::models::AccountRecord,
+    settings: Arc<crate::models::AppSettings>,
+    peer_ref: grammers_session::types::PeerRef,
+    msg_id: i32,
+    group_title: String,
+    delay_secs: u64,
+) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(delay_secs.min(86_400))).await;
+        match mgr.acquire_account_session(&account, &settings).await {
+            Ok(lease) => {
+                match tokio::time::timeout(
+                    Duration::from_secs(15),
+                    lease.client().delete_messages(peer_ref, &[msg_id]),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {
+                        mgr.append_log(
+                            &account.phone,
+                            &format!("定时自毁 · {group_title}"),
+                            "成功",
+                            &format!("已在曝光 {delay_secs} 秒后自动撤回消息 #{msg_id}"),
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        mgr.append_log(
+                            &account.phone,
+                            &format!("定时自毁 · {group_title}"),
+                            "失败",
+                            &format!("自动撤回消息 #{msg_id} 失败：{e}"),
+                        );
+                    }
+                    Err(_) => {
+                        mgr.append_log(
+                            &account.phone,
+                            &format!("定时自毁 · {group_title}"),
+                            "失败",
+                            &format!("自动撤回消息 #{msg_id} 超时"),
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                mgr.append_log(
+                    &account.phone,
+                    &format!("定时自毁 · {group_title}"),
+                    "失败",
+                    &format!("连接账号执行定时撤回失败：{e}"),
+                );
+            }
+        }
+    });
+}
+
 /// 生成群发目标的展示标题（包含轮次与可选论坛子话题编号）。
 fn format_broadcast_target_display(round: u32, target: &BroadcastTarget) -> String {
     match target.topic_id {
@@ -547,6 +634,27 @@ pub(super) async fn run_broadcast(
                         );
                         continue;
                     }
+                    if cfg_arc.dedup_group_across_accounts {
+                        let assigned = {
+                            let dead_guard = dead_accounts.lock().unwrap();
+                            is_target_assigned_in_round(&cfg_arc.targets, *t_idx, round, &dead_guard)
+                        };
+                        if !assigned {
+                            mgr.record_item(
+                                &task_id,
+                                &key,
+                                seq,
+                                &target.account_label,
+                                &target_display,
+                                "跳过",
+                                "跨号同群防撞车：本轮已由其他覆盖账号轮值发送",
+                            );
+                            let mut t = task_lock.lock().unwrap();
+                            mgr.recount_task_from_items(&mut t);
+                            mgr.save_task_snapshot(&mut t);
+                            continue;
+                        }
+                    }
 
                     // Quiet-hours active window check before each send
                     if !wait_for_active_window(
@@ -708,6 +816,21 @@ pub(super) async fn run_broadcast(
                                             note.push_str(&format!("（已覆盖撤回旧消息 #{old_mid}）"));
                                         }
                                     }
+                                }
+                            }
+                            if cfg_arc.auto_delete_after_secs > 0 {
+                                if let (Some(new_mid), Some(acc_ref)) = (msg_id, acc_map.get(&aid)) {
+                                    let secs = cfg_arc.auto_delete_after_secs.min(86_400);
+                                    note.push_str(&format!("（将于 {} 秒后自动撤回）", secs));
+                                    spawn_timed_auto_delete(
+                                        Arc::clone(&mgr),
+                                        acc_ref.clone(),
+                                        Arc::clone(&settings),
+                                        peer_ref,
+                                        new_mid,
+                                        target.group_title.clone(),
+                                        secs,
+                                    );
                                 }
                             }
                             mgr.record_item(
@@ -1018,6 +1141,21 @@ pub(super) async fn run_broadcast(
                                             note.push_str(&format!("（已覆盖撤回旧消息 #{old_mid}）"));
                                         }
                                     }
+                                }
+                            }
+                            if cfg_arc.auto_delete_after_secs > 0 {
+                                if let (Some(new_mid), Some(acc_ref)) = (msg_id, acc_map.get(&aid)) {
+                                    let secs = cfg_arc.auto_delete_after_secs.min(86_400);
+                                    note.push_str(&format!("（将于 {} 秒后自动撤回）", secs));
+                                    spawn_timed_auto_delete(
+                                        Arc::clone(&mgr),
+                                        acc_ref.clone(),
+                                        Arc::clone(&settings),
+                                        peer_ref,
+                                        new_mid,
+                                        target.group_title.clone(),
+                                        secs,
+                                    );
                                 }
                             }
                             mgr.record_item(

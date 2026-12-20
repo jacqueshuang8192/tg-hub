@@ -61,6 +61,34 @@ export interface JoinedGroupInfo {
   can_post: boolean
 }
 
+export interface GroupCoverageAccount {
+  account_id: string
+  account_label: string
+  phone: string
+  status: string
+  can_post: boolean
+  is_creator: boolean
+  access_hash: number | null
+}
+
+export interface GroupDirectoryEntry {
+  group_id: number
+  peer_kind: string
+  title: string
+  username: string
+  link: string
+  group_type: string
+  participants_count: number | null
+  is_broadcast: boolean
+  can_post_any: boolean
+  covered_accounts: GroupCoverageAccount[]
+  sent_ok: number
+  sent_fail: number
+  success_rate_pct: number | null
+  tags: string[]
+  note: string
+}
+
 export interface BroadcastTarget {
   account_id: string
   account_label: string
@@ -462,6 +490,9 @@ export interface AutoReplyRule {
   cooldown_minutes: number
   ai_enabled?: boolean
   ai_prompt?: string
+  auto_lead_tag?: string
+  auto_lead_status?: '' | 'contacted' | 'replied' | 'converted'
+  auto_assign_to?: string
   created_at: string
   updated_at: string
 }

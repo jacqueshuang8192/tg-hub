@@ -103,6 +103,10 @@ export const store = reactive({
   directListDraftFollowup: false as boolean,
   /** 由「线索 CRM」一键带入「批量拉人进群」的 @用户名草稿列表 */
   inviteGroupDraftTargets: '' as string,
+  /** 由「群组资产库」一键带入「批量群发」的防撞车目标列表 */
+  broadcastDraftTargets: [] as import('../api/client').BroadcastTarget[],
+  /** 由「群组资产库」一键带入「线索采集」的群组列表 */
+  leadScrapeDraftGroups: [] as import('../api/client').BroadcastTarget[],
   confirmDialog: null as ConfirmOptions | null,
 })
 
@@ -136,6 +140,8 @@ export function clearSessionState() {
   store.directListDraftTargets = ''
   store.directListDraftFollowup = false
   store.inviteGroupDraftTargets = ''
+  store.broadcastDraftTargets = []
+  store.leadScrapeDraftGroups = []
   if (confirmResolver) {
     confirmResolver(false)
     confirmResolver = null

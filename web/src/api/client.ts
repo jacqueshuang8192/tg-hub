@@ -21,6 +21,7 @@ import type {
   DedupEntry,
   DialogNoteRecord,
   DialogSummary,
+  GroupDirectoryEntry,
   InboxAgentInfo,
   InboxSummaryResult,
   JoinedGroupInfo,
@@ -917,6 +918,31 @@ export const api = {
     }),
 
   // Groups
+  listGroupDirectory: () =>
+    request<{
+      entries: GroupDirectoryEntry[]
+      summary: {
+        total_groups: number
+        postable_groups: number
+        overlapping_groups: number
+        low_health_groups: number
+        tagged_groups: number
+      }
+    }>('/api/groups/directory'),
+  saveGroupMeta: (groupId: number, payload: { tags: string[]; note: string }) =>
+    request<{ group_id: number; tags: string[]; note: string; updated_at: string }>(
+      `/api/groups/directory/${groupId}/meta`,
+      { method: 'PUT', body: JSON.stringify(payload) },
+    ),
+  batchUpdateGroupTags: (payload: {
+    group_ids: number[]
+    mode: 'add' | 'set' | 'remove'
+    tags: string[]
+  }) =>
+    request<{ updated: number }>('/api/groups/directory/batch-tags', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   parseLinks: (text: string) =>
     request<{ targets: any[]; formatted: string; count: number; folder_count: number }>(
       '/api/groups/parse',
@@ -1103,6 +1129,8 @@ export const api = {
     shuffle_targets?: boolean
     alt_texts?: string[]
     delete_previous?: boolean
+    dedup_group_across_accounts?: boolean
+    auto_delete_after_secs?: number
     daily_limit_per_account?: number
   }) =>
     request<TaskRecord>('/api/broadcast/tasks', { method: 'POST', body: JSON.stringify(payload) }),
@@ -1260,6 +1288,9 @@ export const api = {
     cooldown_minutes: number
     ai_enabled?: boolean
     ai_prompt?: string
+    auto_lead_tag?: string
+    auto_lead_status?: string
+    auto_assign_to?: string
   }) =>
     request<AutoReplyRule>('/api/auto-reply/rules', {
       method: 'POST',

@@ -165,6 +165,12 @@ pub struct CreateBroadcastReq {
     /// 覆盖式群发（发新删旧）
     #[serde(default)]
     pub delete_previous: bool,
+    /// 跨号同群防撞车（同轮同群仅派 1 健康号并按轮次自动轮换）
+    #[serde(default)]
+    pub dedup_group_across_accounts: bool,
+    /// 发后定时自毁秒数（0 表示不自动撤回，上限 86400 秒）
+    #[serde(default)]
+    pub auto_delete_after_secs: u64,
     /// 单号每日群发上限（0 表示不限制）
     #[serde(default)]
     pub daily_limit_per_account: usize,
@@ -275,6 +281,8 @@ pub async fn create_task(
         shuffle_targets: req.shuffle_targets,
         alt_texts,
         delete_previous: req.delete_previous,
+        dedup_group_across_accounts: req.dedup_group_across_accounts,
+        auto_delete_after_secs: req.auto_delete_after_secs.min(86_400),
         daily_limit_per_account: req.daily_limit_per_account.min(100_000),
     };
     let name = req

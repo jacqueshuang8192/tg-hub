@@ -19,13 +19,13 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{WaitKind, extract_wait_error, safe_invocation_error};
-use crate::models::{AutoReplyRule, LeadPoolEntry, TaskRecord};
+use crate::models::{AutoReplyRule, DialogNoteRecord, LeadPoolEntry, TaskRecord};
 use crate::notify::{
     emit_alert_async, emit_business_event_async, format_kb_context, generate_ai_auto_reply,
     select_relevant_kb_entries,
 };
 use crate::scheduler::is_within_active_window;
-use crate::storage::now_str;
+use crate::storage::{Storage, now_str};
 use crate::tasks::TaskManager;
 use crate::telegram::broadcast_ops::{
     apply_message_options, build_formatted_message, send_document_with_cache, send_photo_with_cache,
@@ -49,6 +49,116 @@ fn prune_last_seen_if_needed(map: &mut HashMap<i64, i32>) {
     for (uid, mid) in pairs {
         map.insert(uid, mid);
     }
+}
+
+/// 规则命中并成功回复后，执行该规则绑定的 CRM 自动打标、漏斗推进与坐席自动指派动作。
+///
+/// 返回用于日志和任务明细的可读动作摘要（空串表示未配置联动）。
+pub(crate) fn apply_rule_crm_and_assign_actions(
+    storage: &Storage,
+    account_id: &str,
+    account_label: &str,
+    uid: i64,
+    sender_uname: &str,
+    sender_name: &str,
+    rule: &AutoReplyRule,
+) -> String {
+    let mut actions: Vec<String> = Vec::new();
+    let rule_tag = rule.auto_lead_tag.trim();
+    let rule_status = rule.auto_lead_status.trim();
+    let rule_assign = rule.auto_assign_to.trim();
+
+    if !rule_tag.is_empty() || !rule_status.is_empty() {
+        let existing_lead = storage.get_lead_by_user_id(uid).ok().flatten();
+        if existing_lead.is_none() {
+            let now_s = now_str();
+            let _ = storage.upsert_leads(&[LeadPoolEntry {
+                user_id: uid,
+                username: sender_uname.to_string(),
+                name: sender_name.to_string(),
+                phone: String::new(),
+                source_group: account_label.to_string(),
+                source: "inbound_dm".into(),
+                last_seen_label: "在线".into(),
+                is_premium: false,
+                tag: rule_tag.chars().take(40).collect(),
+                status: "new".into(),
+                note: String::new(),
+                follow_up_count: 0,
+                last_contacted_at: String::new(),
+                created_at: now_s.clone(),
+                updated_at: now_s,
+            }]);
+        }
+        let existing_status = existing_lead.map(|e| e.status).unwrap_or_default();
+        // 永不降级已成交（converted）客户；仅按漏斗正向推进
+        let next_status: Option<&str> = match rule_status {
+            "converted" => Some("converted"),
+            "replied" if existing_status != "converted" => Some("replied"),
+            "contacted" if !matches!(existing_status.as_str(), "replied" | "converted") => {
+                Some("contacted")
+            }
+            _ => None,
+        };
+        let next_tag: Option<&str> = if rule_tag.is_empty() {
+            None
+        } else {
+            Some(rule_tag)
+        };
+        if next_tag.is_some() || next_status.is_some() {
+            let _ = storage.update_lead_crm(uid, next_status, next_tag, None);
+        }
+        if !rule_tag.is_empty() {
+            actions.push(format!("CRM打标「{rule_tag}」"));
+        }
+        if let Some(st) = next_status {
+            let st_label = match st {
+                "converted" => "已成交",
+                "replied" => "已回复",
+                "contacted" => "已触达",
+                other => other,
+            };
+            actions.push(format!("阶段→{st_label}"));
+        }
+    }
+
+    if !rule_assign.is_empty() {
+        let resolved_agent = if rule_assign == "__round_robin__" {
+            storage.pick_least_loaded_agent(None, None)
+        } else {
+            Some(rule_assign.to_string())
+        };
+        if let Some(assignee) = resolved_agent {
+            let existing = storage.get_dialog_note(account_id, uid).ok().flatten();
+            // 轮询模式不抢占已被跟进中的活跃对话；显式指定专属坐席可实现高意向升级转派并保留历史备注
+            let should_assign = match &existing {
+                None => true,
+                Some(rec) => {
+                    rec.assignee.trim().is_empty()
+                        || rec.status == "resolved"
+                        || (rule_assign != "__round_robin__" && rec.assignee.trim() != assignee)
+                }
+            };
+            if should_assign {
+                let rec = DialogNoteRecord {
+                    account_id: account_id.to_string(),
+                    dialog_id: uid,
+                    assignee: assignee.clone(),
+                    note: existing
+                        .as_ref()
+                        .map(|r| r.note.clone())
+                        .unwrap_or_default(),
+                    status: "following".to_string(),
+                    updated_at: now_str(),
+                };
+                if storage.upsert_dialog_note(&rec).is_ok() {
+                    actions.push(format!("自动派单→@{assignee}"));
+                }
+            }
+        }
+    }
+
+    actions.join(" / ")
 }
 
 /// 判断 Telegram 错误是否属于致命账号受限/掉线，需要立刻隔离当前监听账号。
@@ -816,9 +926,25 @@ pub(super) async fn run_auto_reply(
                             now_ts,
                         );
                         let _ = mark_dialog_read(&sess_client, peer_ref).await;
+                        let crm_summary = apply_rule_crm_and_assign_actions(
+                            &mgr.storage,
+                            &sess.account_id,
+                            &sess.label,
+                            uid,
+                            &sender_uname,
+                            &sender_name,
+                            rule,
+                        );
                         task.succeeded += 1;
                         let preview_in: String = incoming_text.chars().take(40).collect();
-                        let note = format!("{ai_reply_tag}命中规则「{}」· 来信：{}", rule.name, preview_in);
+                        let note = if crm_summary.is_empty() {
+                            format!("{ai_reply_tag}命中规则「{}」· 来信：{}", rule.name, preview_in)
+                        } else {
+                            format!(
+                                "{ai_reply_tag}命中规则「{}」· 来信：{} · 联动：{}",
+                                rule.name, preview_in, crm_summary
+                            )
+                        };
                         mgr.record_item(
                             &task.id,
                             &format!("ar:{}:{}:{}", sess.account_id, uid, msg_id),

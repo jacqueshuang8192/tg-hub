@@ -1,0 +1,716 @@
+<script setup lang="ts">
+/**
+ * 群组资产库（Group Directory）：跨账号聚合全部已加群缓存与历史发送成功率，
+ * 支持查看多号同群重合覆盖、自定义群业务标签/备注、以及防撞车一键带入批量群发或线索采集。
+ */
+import { computed, onMounted, ref } from 'vue'
+import {
+  Crosshair,
+  FolderKanban,
+  Pencil,
+  RefreshCw,
+  Search,
+  Send,
+  Tag,
+  Users,
+  X,
+} from 'lucide-vue-next'
+import {
+  api,
+  type BroadcastTarget,
+  type GroupCoverageAccount,
+  type GroupDirectoryEntry,
+} from '../api/client'
+import AppSelect from '../components/AppSelect.vue'
+import { store, toast } from '../stores/app'
+
+const emit = defineEmits<{ (e: 'navigate', tab: string): void }>()
+
+const loading = ref(false)
+const refreshingAll = ref(false)
+const entries = ref<GroupDirectoryEntry[]>([])
+const summary = ref({
+  total_groups: 0,
+  postable_groups: 0,
+  overlapping_groups: 0,
+  low_health_groups: 0,
+  tagged_groups: 0,
+})
+
+const search = ref('')
+const scopeFilter = ref<'all' | 'postable' | 'overlap' | 'groups' | 'channels' | 'low_health'>('all')
+const sortBy = ref<'coverage' | 'members' | 'sent' | 'rate'>('coverage')
+const tagFilter = ref('')
+const selectedIds = ref<Set<number>>(new Set())
+
+// 批量打标
+const batchTagsText = ref('')
+const batchTagMode = ref<'add' | 'set' | 'remove'>('add')
+const batchBusy = ref(false)
+
+// 单群标注编辑弹窗
+const editingEntry = ref<GroupDirectoryEntry | null>(null)
+const editTagsDraft = ref('')
+const editNoteDraft = ref('')
+const savingMeta = ref(false)
+
+// 覆盖账号展开弹窗
+const inspectEntry = ref<GroupDirectoryEntry | null>(null)
+
+async function loadDirectory(silent = false) {
+  loading.value = true
+  try {
+    const res = await api.listGroupDirectory()
+    entries.value = res.entries
+    summary.value = res.summary
+    const valid = new Set(res.entries.map((e) => e.group_id))
+    selectedIds.value = new Set(Array.from(selectedIds.value).filter((id) => valid.has(id)))
+  } catch (e: any) {
+    if (!silent) toast(e.message || '加载群组资产库失败', 'error')
+  } finally {
+    loading.value = false
+  }
+}
+
+onMounted(() => {
+  loadDirectory(true)
+})
+
+async function syncAllAccountCaches() {
+  if (refreshingAll.value) return
+  if (store.accounts.length === 0) return toast('请先导入 Telegram 账号', 'info')
+  refreshingAll.value = true
+  try {
+    const res = await api.batchRefreshGroups([])
+    const okCount = res.results.filter((r) => r.ok).length
+    toast(`已同步 ${okCount} / ${res.results.length} 个账号的已加群缓存`, 'success')
+    await loadDirectory(true)
+  } catch (e: any) {
+    toast(e.message || '同步已加群缓存失败', 'error')
+  } finally {
+    refreshingAll.value = false
+  }
+}
+
+const allTagsWithCounts = computed(() => {
+  const m = new Map<string, number>()
+  for (const e of entries.value) {
+    for (const t of e.tags || []) {
+      m.set(t, (m.get(t) || 0) + 1)
+    }
+  }
+  return Array.from(m.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([tag, count]) => ({ tag, count }))
+})
+
+const filtered = computed(() => {
+  const q = search.value.trim().toLowerCase()
+  const list = entries.value.filter((e) => {
+    if (scopeFilter.value === 'postable' && !e.can_post_any) return false
+    if (scopeFilter.value === 'overlap' && e.covered_accounts.length < 2) return false
+    if (scopeFilter.value === 'groups' && e.is_broadcast) return false
+    if (scopeFilter.value === 'channels' && !e.is_broadcast) return false
+    if (
+      scopeFilter.value === 'low_health' &&
+      !(e.sent_ok + e.sent_fail >= 2 && (e.success_rate_pct ?? 100) < 60)
+    ) {
+      return false
+    }
+    if (tagFilter.value && !(e.tags || []).includes(tagFilter.value)) return false
+    if (!q) return true
+    return (
+      e.title.toLowerCase().includes(q) ||
+      e.username.toLowerCase().includes(q) ||
+      String(e.group_id).includes(q) ||
+      e.note.toLowerCase().includes(q) ||
+      (e.tags || []).some((t) => t.toLowerCase().includes(q))
+    )
+  })
+  return [...list].sort((a, b) => {
+    if (sortBy.value === 'members') {
+      return (b.participants_count || 0) - (a.participants_count || 0)
+    }
+    if (sortBy.value === 'sent') {
+      return b.sent_ok + b.sent_fail - (a.sent_ok + a.sent_fail)
+    }
+    if (sortBy.value === 'rate') {
+      return (b.success_rate_pct ?? -1) - (a.success_rate_pct ?? -1)
+    }
+    return b.covered_accounts.length - a.covered_accounts.length
+  })
+})
+
+const selectedEntries = computed(() =>
+  filtered.value.filter((e) => selectedIds.value.has(e.group_id)),
+)
+
+function toggleRow(gid: number) {
+  const next = new Set(selectedIds.value)
+  if (next.has(gid)) next.delete(gid)
+  else next.add(gid)
+  selectedIds.value = next
+}
+
+function toggleAllVisible() {
+  if (filtered.value.length > 0 && selectedIds.value.size === filtered.value.length) {
+    selectedIds.value = new Set()
+  } else {
+    selectedIds.value = new Set(filtered.value.map((e) => e.group_id))
+  }
+}
+
+function parseTags(raw: string): string[] {
+  return raw
+    .split(/[\n,，;；\s]+/)
+    .map((s) => s.trim().replace(/^#/, ''))
+    .filter(Boolean)
+}
+
+function openMetaEditor(e: GroupDirectoryEntry) {
+  editingEntry.value = e
+  editTagsDraft.value = (e.tags || []).join(', ')
+  editNoteDraft.value = e.note || ''
+}
+
+async function saveMetaEditor() {
+  if (!editingEntry.value || savingMeta.value) return
+  savingMeta.value = true
+  try {
+    const ann = await api.saveGroupMeta(editingEntry.value.group_id, {
+      tags: parseTags(editTagsDraft.value),
+      note: editNoteDraft.value.trim(),
+    })
+    editingEntry.value.tags = ann.tags
+    editingEntry.value.note = ann.note
+    editingEntry.value = null
+    await loadDirectory(true)
+    toast('群组标签与备注已保存', 'success')
+  } catch (e: any) {
+    toast(e.message || '保存群组标注失败', 'error')
+  } finally {
+    savingMeta.value = false
+  }
+}
+
+async function applyBatchTags() {
+  const ids = Array.from(selectedIds.value)
+  if (ids.length === 0) return toast('请先勾选需要打标的群组', 'error')
+  const tags = parseTags(batchTagsText.value)
+  if (batchTagMode.value !== 'set' && tags.length === 0) {
+    return toast('请输入至少一个标签名称', 'error')
+  }
+  batchBusy.value = true
+  try {
+    const res = await api.batchUpdateGroupTags({
+      group_ids: ids,
+      mode: batchTagMode.value,
+      tags,
+    })
+    toast(`已更新 ${res.updated} 个群组的标签`, 'success')
+    batchTagsText.value = ''
+    await loadDirectory(true)
+  } catch (e: any) {
+    toast(e.message || '批量更新群标签失败', 'error')
+  } finally {
+    batchBusy.value = false
+  }
+}
+
+/** 挑选覆盖某群的最健康账号（优先「可用」且可发言），保证跨号同群零撞车。 */
+function pickBestAccount(entry: GroupDirectoryEntry, requirePost: boolean): GroupCoverageAccount | null {
+  const candidates = requirePost
+    ? entry.covered_accounts.filter((c) => c.can_post)
+    : entry.covered_accounts
+  if (candidates.length === 0) return null
+  return (
+    candidates.find((c) => c.status === '可用') ||
+    candidates.find((c) => c.status !== '登录失效') ||
+    candidates[0]
+  )
+}
+
+function sendSelectedToBroadcast() {
+  const src = selectedEntries.value.length > 0 ? selectedEntries.value : filtered.value
+  const targets: BroadcastTarget[] = []
+  let skippedNoPost = 0
+  for (const e of src) {
+    const best = pickBestAccount(e, true)
+    if (!best) {
+      skippedNoPost += 1
+      continue
+    }
+    targets.push({
+      account_id: best.account_id,
+      account_label: best.account_label,
+      group_id: e.group_id,
+      group_title: e.title,
+      group_type: e.group_type,
+      access_hash: best.access_hash,
+      peer_kind: e.peer_kind,
+    })
+  }
+  if (targets.length === 0) {
+    return toast('所选群组均无具备发言权限的健康账号', 'info')
+  }
+  store.broadcastDraftTargets = targets
+  toast(
+    `已按「每群 1 健康号防撞车」带入 ${targets.length} 个可发目标至批量群发${
+      skippedNoPost > 0 ? `（跳过禁言/只读群 ${skippedNoPost} 个）` : ''
+    }`,
+    'success',
+  )
+  emit('navigate', 'broadcast')
+}
+
+function sendSelectedToScrape() {
+  const src = (selectedEntries.value.length > 0 ? selectedEntries.value : filtered.value).filter(
+    (e) => !e.is_broadcast,
+  )
+  if (src.length === 0) {
+    return toast('所选条目中没有可采集成员的群聊（频道不支持采集普通成员）', 'info')
+  }
+  // 统计覆盖最多所选群组的同一读取账号，便于多群合并去重采集
+  const accCounts = new Map<string, number>()
+  for (const e of src) {
+    for (const c of e.covered_accounts) {
+      if (c.status === '登录失效') continue
+      accCounts.set(c.account_id, (accCounts.get(c.account_id) || 0) + 1)
+    }
+  }
+  const bestAccId = Array.from(accCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0]
+  if (!bestAccId) return toast('没有可用的读取账号覆盖这些群组', 'info')
+
+  const picked: BroadcastTarget[] = []
+  for (const e of src) {
+    const cov = e.covered_accounts.find((c) => c.account_id === bestAccId)
+    if (!cov) continue
+    picked.push({
+      account_id: cov.account_id,
+      account_label: cov.account_label,
+      group_id: e.group_id,
+      group_title: e.title,
+      group_type: e.group_type,
+      access_hash: cov.access_hash,
+      peer_kind: e.peer_kind,
+    })
+    if (picked.length >= 20) break
+  }
+  store.leadScrapeDraftGroups = picked
+  toast(`已带入 ${picked.length} 个群聊至「线索 CRM」多群合并采集`, 'success')
+  emit('navigate', 'leads')
+}
+
+function rateBadgeClass(e: GroupDirectoryEntry): string {
+  if (e.success_rate_pct === null || e.success_rate_pct === undefined) return 'badge-gray'
+  if (e.success_rate_pct >= 80) return 'badge-green'
+  if (e.success_rate_pct >= 60) return 'badge-amber'
+  return 'badge-red'
+}
+</script>
+
+<template>
+  <div class="space-y-3.5">
+    <!-- 顶部 KPI 概览卡 -->
+    <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
+      <button
+        type="button"
+        class="card cursor-pointer p-3.5 text-left transition hover:border-[var(--accent)]"
+        :class="scopeFilter === 'all' ? 'ring-1 ring-[var(--accent)]' : ''"
+        @click="scopeFilter = 'all'"
+      >
+        <div class="text-[11.5px] text-[var(--muted)]">去重群资产总数</div>
+        <div class="mt-1 tabular-nums text-xl font-bold text-[var(--ink)]">{{ summary.total_groups }}</div>
+      </button>
+      <button
+        type="button"
+        class="card cursor-pointer p-3.5 text-left transition hover:border-[var(--accent)]"
+        :class="scopeFilter === 'postable' ? 'ring-1 ring-[var(--accent)]' : ''"
+        @click="scopeFilter = 'postable'"
+      >
+        <div class="text-[11.5px] text-[var(--muted)]">允许发言 (Can Post)</div>
+        <div class="mt-1 tabular-nums text-xl font-bold text-emerald-700 dark:text-emerald-400">
+          {{ summary.postable_groups }}
+        </div>
+      </button>
+      <button
+        type="button"
+        class="card cursor-pointer p-3.5 text-left transition hover:border-[var(--accent)]"
+        :class="scopeFilter === 'overlap' ? 'ring-1 ring-[var(--accent)]' : ''"
+        @click="scopeFilter = 'overlap'"
+      >
+        <div class="text-[11.5px] text-[var(--muted)]">多号重合群 (≥2 号)</div>
+        <div class="mt-1 tabular-nums text-xl font-bold text-[var(--accent)]">{{ summary.overlapping_groups }}</div>
+      </button>
+      <button
+        type="button"
+        class="card cursor-pointer p-3.5 text-left transition hover:border-[var(--accent)]"
+        :class="scopeFilter === 'low_health' ? 'ring-1 ring-[var(--accent)]' : ''"
+        @click="scopeFilter = 'low_health'"
+      >
+        <div class="text-[11.5px] text-[var(--muted)]">低成功率预警 (&lt;60%)</div>
+        <div class="mt-1 tabular-nums text-xl font-bold text-rose-600 dark:text-rose-400">
+          {{ summary.low_health_groups }}
+        </div>
+      </button>
+      <div class="card p-3.5">
+        <div class="text-[11.5px] text-[var(--muted)]">已打业务标签</div>
+        <div class="mt-1 tabular-nums text-xl font-bold text-[var(--ink)]">{{ summary.tagged_groups }}</div>
+      </div>
+    </div>
+
+    <!-- 主工具栏 + 表格 -->
+    <div class="card overflow-hidden">
+      <div class="space-y-3 border-b border-[var(--line-subtle)] px-5 py-4">
+        <div class="flex flex-wrap items-center justify-between gap-2.5">
+          <div class="flex items-center gap-2">
+            <FolderKanban class="h-4 w-4 text-[var(--accent)]" />
+            <div>
+              <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">跨账号群组资产库</h3>
+              <p class="text-xs text-[var(--muted)]">
+                基于全部受权账号的已加群缓存与历史群发日志聚合，自动识别多号重合群与低成功率死群，支持按群标签防撞车一键建群发。
+              </p>
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              class="btn btn-xs"
+              :disabled="refreshingAll || store.accounts.length === 0"
+              title="并发刷新全部账号的已加群缓存并重新聚合群组资产库"
+              @click="syncAllAccountCaches"
+            >
+              <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': refreshingAll }" />
+              {{ refreshingAll ? '同步中…' : '全号同步群缓存' }}
+            </button>
+            <button
+              class="btn btn-xs"
+              :disabled="filtered.length === 0"
+              @click="sendSelectedToScrape"
+            >
+              <Crosshair class="h-3 w-3" />
+              {{ selectedIds.size > 0 ? `带入采集 (${selectedIds.size})` : '带入线索采集' }}
+            </button>
+            <button
+              class="btn btn-primary btn-xs"
+              :disabled="filtered.length === 0"
+              title="为每个所选群组自动分配 1 个最健康可发账号带入「批量群发」，并自动开启跨号同群防撞车"
+              @click="sendSelectedToBroadcast"
+            >
+              <Send class="h-3 w-3" />
+              {{
+                selectedIds.size > 0
+                  ? `防撞车带入群发 (${selectedIds.size})`
+                  : `全部防撞车带入群发 (${filtered.length})`
+              }}
+            </button>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="relative">
+              <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+              <input
+                v-model="search"
+                class="input !w-56 !py-1 !pl-8 !text-xs"
+                placeholder="搜群名称 / @用户名 / ID / 备注…"
+              />
+            </div>
+            <AppSelect
+              v-model="scopeFilter"
+              :options="[
+                { value: 'all', label: '全部群组/频道' },
+                { value: 'postable', label: '仅可发言' },
+                { value: 'overlap', label: '多号重合 (≥2号)' },
+                { value: 'groups', label: '仅群聊' },
+                { value: 'channels', label: '仅频道' },
+                { value: 'low_health', label: '低成功率 (<60%)' },
+              ]"
+              size="xs"
+              fit
+            />
+            <AppSelect
+              v-model="sortBy"
+              :options="[
+                { value: 'coverage', label: '按覆盖号数排序' },
+                { value: 'members', label: '按成员人数排序' },
+                { value: 'sent', label: '按历史发送量排序' },
+                { value: 'rate', label: '按发送成功率排序' },
+              ]"
+              size="xs"
+              fit
+            />
+            <button class="btn btn-xs" :disabled="loading" @click="loadDirectory(false)">
+              <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': loading }" />
+              刷新
+            </button>
+          </div>
+          <span class="tabular-nums text-xs text-[var(--muted)]">
+            展示 {{ filtered.length }} / {{ entries.length }} 个群资产
+          </span>
+        </div>
+
+        <!-- 群业务标签快捷芯片 -->
+        <div
+          v-if="allTagsWithCounts.length > 0"
+          class="flex flex-wrap items-center gap-1.5 border-t border-[var(--line-subtle)] pt-2.5 text-xs"
+        >
+          <span class="text-[11.5px] font-medium text-[var(--muted)]">群标签：</span>
+          <button
+            type="button"
+            class="cursor-pointer rounded-[4px] px-2 py-0.5 text-[11.5px] font-medium transition-colors"
+            :class="
+              tagFilter === ''
+                ? 'bg-[var(--ink-field)] text-[var(--ink-field-text)]'
+                : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
+            "
+            @click="tagFilter = ''"
+          >
+            全部
+          </button>
+          <button
+            v-for="t in allTagsWithCounts"
+            :key="t.tag"
+            type="button"
+            class="cursor-pointer rounded-[4px] px-2 py-0.5 text-[11.5px] font-medium transition-colors"
+            :class="
+              tagFilter === t.tag
+                ? 'bg-[var(--accent)] text-white'
+                : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
+            "
+            @click="tagFilter = tagFilter === t.tag ? '' : t.tag"
+          >
+            #{{ t.tag }} <span class="tabular-nums opacity-75">({{ t.count }})</span>
+          </button>
+        </div>
+
+        <!-- 多选批量打标栏 -->
+        <div
+          v-if="selectedIds.size > 0"
+          class="flex flex-wrap items-center gap-2 rounded-[6px] bg-[var(--accent-soft)] px-3 py-2 text-xs"
+        >
+          <span class="font-semibold text-[var(--accent)] tabular-nums">已选 {{ selectedIds.size }} 个群：</span>
+          <AppSelect
+            v-model="batchTagMode"
+            :options="[
+              { value: 'add', label: '追加标签' },
+              { value: 'set', label: '覆盖标签' },
+              { value: 'remove', label: '移除标签' },
+            ]"
+            size="xs"
+            surface="card"
+            fit
+          />
+          <input
+            v-model="batchTagsText"
+            class="input !w-48 !bg-[var(--surface)] !py-1 !text-xs"
+            placeholder="输入标签，逗号分隔（如：币圈高活）"
+          />
+          <button class="btn btn-primary btn-xs" :disabled="batchBusy" @click="applyBatchTags">
+            <Tag class="h-3 w-3" />
+            {{ batchBusy ? '更新中…' : '应用群标签' }}
+          </button>
+          <button class="btn btn-ghost btn-xs ml-auto" @click="selectedIds = new Set()">取消勾选</button>
+        </div>
+      </div>
+
+      <div class="table-wrap max-h-[560px] overflow-y-auto">
+        <div v-if="loading && entries.length === 0" class="py-12 text-center text-xs text-[var(--muted)]">
+          正在聚合全站群组资产…
+        </div>
+        <table v-else class="data-table">
+          <thead>
+            <tr>
+              <th class="w-9">
+                <input
+                  type="checkbox"
+                  :checked="filtered.length > 0 && selectedIds.size === filtered.length"
+                  @change="toggleAllVisible"
+                />
+              </th>
+              <th>群组 / 频道</th>
+              <th>规模与权限</th>
+              <th>覆盖账号</th>
+              <th>历史群发健康度</th>
+              <th>业务标签与备注</th>
+              <th class="w-24 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="filtered.length === 0">
+              <td colspan="7" class="py-14 text-center text-xs text-[var(--muted)]">
+                {{
+                  entries.length === 0
+                    ? '暂无已缓存的群组资产，请先在账号管理或点击右上角「全号同步群缓存」拉取各账号已加群列表。'
+                    : '当前筛选条件下没有匹配的群组资产。'
+                }}
+              </td>
+            </tr>
+            <tr v-for="e in filtered" :key="e.group_id">
+              <td>
+                <input
+                  type="checkbox"
+                  :checked="selectedIds.has(e.group_id)"
+                  @change="toggleRow(e.group_id)"
+                />
+              </td>
+              <td>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="text-xs font-semibold text-[var(--ink)]">{{ e.title }}</span>
+                  <span class="badge badge-gray !text-[10.5px]">{{ e.group_type }}</span>
+                </div>
+                <div class="mono mt-0.5 text-[11px] text-[var(--muted)]">
+                  <span v-if="e.username" class="text-[var(--accent)]">@{{ e.username }} · </span>
+                  ID {{ e.group_id }}
+                </div>
+              </td>
+              <td>
+                <div class="tabular-nums text-xs font-medium text-[var(--ink)]">
+                  {{ e.participants_count != null ? `${e.participants_count.toLocaleString()} 人` : '人数未知' }}
+                </div>
+                <span
+                  class="badge mt-0.5 !text-[10.5px]"
+                  :class="e.can_post_any ? 'badge-green' : 'badge-gray'"
+                >
+                  {{ e.can_post_any ? '允许发言' : '只读/禁言' }}
+                </span>
+              </td>
+              <td>
+                <button
+                  type="button"
+                  class="badge cursor-pointer tabular-nums transition hover:opacity-80"
+                  :class="e.covered_accounts.length >= 2 ? 'badge-blue' : 'badge-gray'"
+                  title="点击查看覆盖该群的全部账号明细"
+                  @click="inspectEntry = e"
+                >
+                  <Users class="mr-1 inline h-3 w-3" />
+                  {{ e.covered_accounts.length }} 个号
+                </button>
+              </td>
+              <td class="tabular-nums text-xs">
+                <template v-if="e.sent_ok + e.sent_fail > 0">
+                  <div class="flex items-center gap-1.5">
+                    <span class="badge" :class="rateBadgeClass(e)">
+                      {{ e.success_rate_pct }}%
+                    </span>
+                    <span class="text-[11px] text-[var(--muted)]">
+                      {{ e.sent_ok }}成 / {{ e.sent_fail }}败
+                    </span>
+                  </div>
+                </template>
+                <span v-else class="text-[11.5px] text-[var(--muted)]">暂无发送记录</span>
+              </td>
+              <td class="max-w-[240px]">
+                <div class="flex flex-wrap items-center gap-1">
+                  <span v-for="tg in e.tags" :key="tg" class="badge badge-amber !text-[10.5px]">
+                    #{{ tg }}
+                  </span>
+                  <span v-if="e.note" class="truncate text-xs text-[var(--ink-secondary)]" :title="e.note">
+                    {{ e.note }}
+                  </span>
+                  <span v-if="e.tags.length === 0 && !e.note" class="text-xs text-[var(--muted)]">—</span>
+                </div>
+              </td>
+              <td class="text-right">
+                <button class="btn btn-xs" title="编辑群业务标签与备注" @click="openMetaEditor(e)">
+                  <Pencil class="h-3 w-3" />
+                  标注
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- 单群标签与备注编辑弹窗 -->
+    <div
+      v-if="editingEntry"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="editingEntry = null"
+    >
+      <div class="modal-panel w-full max-w-md space-y-3.5 p-6">
+        <div class="flex items-start justify-between gap-2">
+          <div>
+            <h3 class="text-[15px] font-semibold text-[var(--ink)]">编辑群组资产标注</h3>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">{{ editingEntry.title }} (ID {{ editingEntry.group_id }})</p>
+          </div>
+          <button class="btn btn-ghost btn-xs" @click="editingEntry = null">
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">业务标签（逗号或空格分隔）</label>
+          <input
+            v-model="editTagsDraft"
+            class="input text-xs"
+            placeholder="例如：币圈高活, 欧美大群, 严格限流"
+          />
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">群规则 / 投放备注</label>
+          <textarea
+            v-model="editNoteDraft"
+            rows="3"
+            class="textarea text-xs"
+            placeholder="例如：禁发外链，每天早晚各发一次即可…"
+          ></textarea>
+        </div>
+        <div class="flex justify-end gap-2 pt-1">
+          <button class="btn btn-sm" @click="editingEntry = null">取消</button>
+          <button class="btn btn-primary btn-sm" :disabled="savingMeta" @click="saveMetaEditor">
+            {{ savingMeta ? '保存中…' : '保存标注' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 覆盖账号明细弹窗 -->
+    <div
+      v-if="inspectEntry"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="inspectEntry = null"
+    >
+      <div class="modal-panel w-full max-w-lg space-y-3 p-6">
+        <div class="flex items-start justify-between gap-2">
+          <div>
+            <h3 class="text-[15px] font-semibold text-[var(--ink)]">
+              覆盖「{{ inspectEntry.title }}」的账号列表 ({{ inspectEntry.covered_accounts.length }})
+            </h3>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
+              多号同群时建议在批量群发开启「跨号同群防撞车」，或在批量退群移除冗余覆盖号。
+            </p>
+          </div>
+          <button class="btn btn-ghost btn-xs" @click="inspectEntry = null">
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+        <div class="max-h-72 space-y-1.5 overflow-y-auto">
+          <div
+            v-for="c in inspectEntry.covered_accounts"
+            :key="c.account_id"
+            class="flex items-center justify-between rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2 text-xs"
+          >
+            <div>
+              <span class="font-medium text-[var(--ink)]">{{ c.account_label }}</span>
+              <span class="mono ml-2 text-[11px] text-[var(--muted)]">{{ c.phone }}</span>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <span class="badge" :class="c.status === '可用' ? 'badge-green' : 'badge-gray'">
+                {{ c.status }}
+              </span>
+              <span class="badge" :class="c.can_post ? 'badge-blue' : 'badge-gray'">
+                {{ c.can_post ? '可发言' : '只读' }}
+              </span>
+              <span v-if="c.is_creator" class="badge badge-amber">群主</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>

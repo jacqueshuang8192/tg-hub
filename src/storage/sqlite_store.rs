@@ -51,6 +51,7 @@ pub struct SqliteSnapshot {
     pub knowledge_base: Vec<KnowledgeBaseEntry>,
     pub api_keys: Vec<ApiKeyRecord>,
     pub relay_presets: Vec<crate::models::RelayPreset>,
+    pub group_annotations: Vec<crate::models::GroupAnnotation>,
 }
 
 impl SqliteStore {
@@ -195,6 +196,9 @@ impl SqliteStore {
                  cooldown_minutes INTEGER NOT NULL DEFAULT 60,
                  ai_enabled INTEGER NOT NULL DEFAULT 0,
                  ai_prompt TEXT NOT NULL DEFAULT '',
+                 auto_lead_tag TEXT NOT NULL DEFAULT '',
+                 auto_lead_status TEXT NOT NULL DEFAULT '',
+                 auto_assign_to TEXT NOT NULL DEFAULT '',
                  created_at TEXT NOT NULL,
                  updated_at TEXT NOT NULL
              );
@@ -345,6 +349,18 @@ impl SqliteStore {
             [],
         );
         let _ = conn.execute(
+            "ALTER TABLE auto_reply_rules ADD COLUMN auto_lead_tag TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE auto_reply_rules ADD COLUMN auto_lead_status TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE auto_reply_rules ADD COLUMN auto_assign_to TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
             "ALTER TABLE account_daily_quotas ADD COLUMN group_invites INTEGER NOT NULL DEFAULT 0",
             [],
         );
@@ -441,6 +457,7 @@ impl SqliteStore {
             knowledge_base: Vec::new(),
             api_keys: Vec::new(),
             relay_presets: Vec::new(),
+            group_annotations: Vec::new(),
         };
 
         if db_path.is_file() {
@@ -542,10 +559,36 @@ impl SqliteStore {
                 } else {
                     "''"
                 };
+                let fp_expr = if ar_cols.iter().any(|c| c == "file_path") {
+                    "file_path"
+                } else {
+                    "NULL"
+                };
+                let nwp_expr = if ar_cols.iter().any(|c| c == "no_webpage") {
+                    "COALESCE(no_webpage, 0)"
+                } else {
+                    "0"
+                };
+                let alt_expr = if ar_cols.iter().any(|c| c == "auto_lead_tag") {
+                    "COALESCE(auto_lead_tag, '')"
+                } else {
+                    "''"
+                };
+                let als_expr = if ar_cols.iter().any(|c| c == "auto_lead_status") {
+                    "COALESCE(auto_lead_status, '')"
+                } else {
+                    "''"
+                };
+                let aas_expr = if ar_cols.iter().any(|c| c == "auto_assign_to") {
+                    "COALESCE(auto_assign_to, '')"
+                } else {
+                    "''"
+                };
                 let sql = format!(
                     "SELECT id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
                             reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at,
-                            {pm_expr}, {ai_en_expr}, {ai_pr_expr}
+                            {pm_expr}, {ai_en_expr}, {ai_pr_expr}, {fp_expr}, {nwp_expr},
+                            {alt_expr}, {als_expr}, {aas_expr}
                      FROM auto_reply_rules ORDER BY priority ASC, updated_at DESC"
                 );
                 let mut stmt = conn.prepare(&sql)?;
@@ -807,6 +850,18 @@ impl SqliteStore {
                 {
                     if let Ok(list) = serde_json::from_str::<Vec<crate::models::RelayPreset>>(&raw_presets) {
                         snap.relay_presets = list;
+                    }
+                }
+                if let Ok(Some(raw_ann)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'group_annotations_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(list) = serde_json::from_str::<Vec<crate::models::GroupAnnotation>>(&raw_ann) {
+                        snap.group_annotations = list;
                     }
                 }
             }
@@ -1894,7 +1949,8 @@ impl SqliteStore {
             "SELECT id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
                     reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at,
                     COALESCE(parse_mode, 'plain'), COALESCE(ai_enabled, 0), COALESCE(ai_prompt, ''),
-                    file_path, COALESCE(no_webpage, 0)
+                    file_path, COALESCE(no_webpage, 0),
+                    COALESCE(auto_lead_tag, ''), COALESCE(auto_lead_status, ''), COALESCE(auto_assign_to, '')
              FROM auto_reply_rules ORDER BY priority ASC, updated_at DESC",
         )?;
         let rows = stmt.query_map([], map_auto_reply_rule_row)?;
@@ -1918,8 +1974,8 @@ impl SqliteStore {
             "INSERT INTO auto_reply_rules(
                 id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
                 reply_text, parse_mode, image_path, file_path, no_webpage, notify_on_hit, cooldown_minutes,
-                ai_enabled, ai_prompt, created_at, updated_at
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+                ai_enabled, ai_prompt, auto_lead_tag, auto_lead_status, auto_assign_to, created_at, updated_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
              ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name,
                 enabled=excluded.enabled,
@@ -1936,6 +1992,9 @@ impl SqliteStore {
                 cooldown_minutes=excluded.cooldown_minutes,
                 ai_enabled=excluded.ai_enabled,
                 ai_prompt=excluded.ai_prompt,
+                auto_lead_tag=excluded.auto_lead_tag,
+                auto_lead_status=excluded.auto_lead_status,
+                auto_assign_to=excluded.auto_assign_to,
                 updated_at=excluded.updated_at",
             params![
                 rule.id,
@@ -1954,6 +2013,9 @@ impl SqliteStore {
                 rule.cooldown_minutes as i64,
                 if rule.ai_enabled { 1 } else { 0 },
                 rule.ai_prompt,
+                rule.auto_lead_tag,
+                rule.auto_lead_status,
+                rule.auto_assign_to,
                 rule.created_at,
                 rule.updated_at,
             ],
@@ -1976,7 +2038,8 @@ impl SqliteStore {
                 "SELECT id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
                         reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at,
                         COALESCE(parse_mode, 'plain'), COALESCE(ai_enabled, 0), COALESCE(ai_prompt, ''),
-                        file_path, COALESCE(no_webpage, 0)
+                        file_path, COALESCE(no_webpage, 0),
+                        COALESCE(auto_lead_tag, ''), COALESCE(auto_lead_status, ''), COALESCE(auto_assign_to, '')
                  FROM auto_reply_rules WHERE id = ?1",
                 params![id],
                 map_auto_reply_rule_row,
@@ -2997,6 +3060,9 @@ fn map_auto_reply_rule_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AutoReplyR
     let ai_prompt: String = r.get(15).unwrap_or_default();
     let file_path: Option<String> = r.get(16).unwrap_or(None);
     let no_webpage: i32 = r.get(17).unwrap_or(0);
+    let auto_lead_tag: String = r.get(18).unwrap_or_default();
+    let auto_lead_status: String = r.get(19).unwrap_or_default();
+    let auto_assign_to: String = r.get(20).unwrap_or_default();
     Ok(AutoReplyRule {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -3018,6 +3084,9 @@ fn map_auto_reply_rule_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AutoReplyR
         cooldown_minutes: cd.max(0) as u64,
         ai_enabled: ai_enabled != 0,
         ai_prompt,
+        auto_lead_tag,
+        auto_lead_status,
+        auto_assign_to,
         created_at: r.get(11)?,
         updated_at: r.get(12)?,
     })

@@ -161,6 +161,51 @@ pub struct JoinedGroupInfo {
     pub can_post: bool,
 }
 
+/// 群组资产库持久化人工标注（跨号共享的业务标签与运营备注，存于双引擎 `settings` 元数据）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupAnnotation {
+    pub group_id: i64,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub note: String,
+    pub updated_at: String,
+}
+
+/// 群组资产库中覆盖某群组的单个账号条目。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupCoverageAccount {
+    pub account_id: String,
+    pub account_label: String,
+    pub phone: String,
+    pub status: String,
+    pub can_post: bool,
+    pub is_creator: bool,
+    pub access_hash: Option<i64>,
+}
+
+/// 跨账号聚合的群组资产库条目（覆盖号数、发言权限、历史发送成功率、标签与备注）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupDirectoryEntry {
+    pub group_id: i64,
+    pub peer_kind: String,
+    pub title: String,
+    pub username: String,
+    pub link: String,
+    pub group_type: String,
+    pub participants_count: Option<i32>,
+    pub is_broadcast: bool,
+    pub can_post_any: bool,
+    pub covered_accounts: Vec<GroupCoverageAccount>,
+    pub sent_ok: usize,
+    pub sent_fail: usize,
+    pub success_rate_pct: Option<f64>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub note: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GroupTargetKind {
@@ -1041,6 +1086,15 @@ pub struct AutoReplyRule {
     /// AI 客服角色设定与业务知识库提示词（System Prompt）
     #[serde(default)]
     pub ai_prompt: String,
+    /// 命中规则后自动写入/更新 CRM 线索的业务标签（留空则不改动标签）
+    #[serde(default)]
+    pub auto_lead_tag: String,
+    /// 命中规则后自动推进 CRM 线索阶段（`""` 不改动 | `"contacted"` | `"replied"` | `"converted"`）
+    #[serde(default)]
+    pub auto_lead_status: String,
+    /// 命中规则后自动将对话转派给指定坐席（`""` 不指派 | `"__round_robin__"` 均衡轮询派单 | 坐席用户名）
+    #[serde(default)]
+    pub auto_assign_to: String,
     pub created_at: String,
     pub updated_at: String,
 }

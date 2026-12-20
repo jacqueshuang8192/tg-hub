@@ -292,6 +292,11 @@ const selectedPoolEntries = computed(() =>
 )
 
 onMounted(() => {
+  if (store.leadScrapeDraftGroups.length > 0) {
+    pickedGroups.value = [...store.leadScrapeDraftGroups]
+    store.leadScrapeDraftGroups = []
+    activeTab.value = 'scrape'
+  }
   loadLeadPool(true)
 })
 
