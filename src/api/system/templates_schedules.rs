@@ -96,6 +96,13 @@ pub async fn save_template(
         updated_at: now,
     };
     state.storage.upsert_template(&tpl)?;
+    state.tasks.append_audit_log(
+        "-",
+        "保存话术模板",
+        "成功",
+        &format!("「{}」（分类={}）", tpl.name, tpl.category),
+        &principal.username,
+    );
     Ok(Json(tpl))
 }
 
@@ -115,6 +122,13 @@ pub async fn delete_template(
     if !ok {
         return Err(AppError::not_found("模板不存在"));
     }
+    state.tasks.append_audit_log(
+        "-",
+        "删除话术模板",
+        "成功",
+        &format!("「{}」（分类={}）", existing.name, existing.category),
+        &principal.username,
+    );
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -353,6 +367,13 @@ pub async fn save_preset(
         updated_at: now,
     };
     state.storage.upsert_target_preset(&preset)?;
+    state.tasks.append_audit_log(
+        "-",
+        "保存目标组预设",
+        "成功",
+        &format!("「{}」（{} 个目标）", preset.name, preset.targets.len()),
+        &principal.username,
+    );
     Ok(Json(preset))
 }
 
@@ -361,15 +382,15 @@ pub async fn delete_preset(
     Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
+    let prev = state
+        .storage
+        .list_target_presets()?
+        .into_iter()
+        .find(|p| p.id == id);
     if principal.is_account_scoped() {
         let allowed_ids = allowed_account_ids_for_principal(&state, &principal)?;
-        if let Some(prev) = state
-            .storage
-            .list_target_presets()?
-            .into_iter()
-            .find(|p| p.id == id)
-        {
-            if !preset_allowed_for_principal(&prev, &principal, &allowed_ids) {
+        if let Some(ref p) = prev {
+            if !preset_allowed_for_principal(p, &principal, &allowed_ids) {
                 return Err(AppError::forbidden("无权删除其他分组的目标组预设方案"));
             }
         }
@@ -378,6 +399,14 @@ pub async fn delete_preset(
     if !ok {
         return Err(AppError::not_found("目标组方案不存在"));
     }
+    let deleted_name = prev.map(|p| p.name).unwrap_or_else(|| id.clone());
+    state.tasks.append_audit_log(
+        "-",
+        "删除目标组预设",
+        "成功",
+        &format!("「{deleted_name}」"),
+        &principal.username,
+    );
     Ok(Json(json!({ "ok": true })))
 }
 

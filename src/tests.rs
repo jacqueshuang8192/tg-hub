@@ -10592,3 +10592,183 @@ async fn test_round51_groups_sync_rbac_and_dedup_group_audit() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round52_template_and_preset_crud_audit() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::system::templates_schedules::{
+        SavePresetReq, SaveTemplateReq, delete_preset, delete_template, save_preset, save_template,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, BroadcastTarget, SseEvent};
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r52_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let acc = AccountRecord {
+        id: "acc-r52".into(),
+        session_path: tmp.join("a52.session").to_string_lossy().to_string(),
+        json_path: tmp.join("a52.json").to_string_lossy().to_string(),
+        phone: "+15550005201".into(),
+        fingerprint: "fp-52".into(),
+        name: "R52号".into(),
+        username: "r52_user".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec!["华南".into()],
+        is_master: false,
+        created_at: "2026-12-21 03:00:00".into(),
+        updated_at: "2026-12-21 03:00:00".into(),
+    };
+    st.upsert_account(&acc).unwrap();
+
+    let (sse_tx, mut sse_rx) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let op = AuthPrincipal {
+        username: "op_tpl".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["华南".into()],
+    };
+
+    // 1. 保存与删除话术模板均写入实时审计事件
+    let tpl = save_template(
+        State(state.clone()),
+        Extension(op.clone()),
+        Json(SaveTemplateReq {
+            id: None,
+            name: "大促问候".into(),
+            category: "direct".into(),
+            content: "您好，本周有专属优惠".into(),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    match sse_rx.try_recv().unwrap() {
+        SseEvent::LogAdded(e) => {
+            assert_eq!(e.op, "保存话术模板");
+            assert_eq!(e.operator, "op_tpl");
+            assert!(e.note.contains("大促问候"));
+        }
+        other => panic!("expected LogAdded for save_template, got {other:?}"),
+    }
+
+    let del_tpl = delete_template(State(state.clone()), Extension(op.clone()), Path(tpl.id))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(del_tpl["ok"], true);
+    match sse_rx.try_recv().unwrap() {
+        SseEvent::LogAdded(e) => {
+            assert_eq!(e.op, "删除话术模板");
+            assert_eq!(e.operator, "op_tpl");
+            assert!(e.note.contains("大促问候"));
+        }
+        other => panic!("expected LogAdded for delete_template, got {other:?}"),
+    }
+
+    // 2. 保存与删除目标组预设均写入带方案名的实时审计事件
+    let preset = save_preset(
+        State(state.clone()),
+        Extension(op.clone()),
+        Json(SavePresetReq {
+            id: None,
+            name: "华南核心群".into(),
+            targets: vec![BroadcastTarget {
+                account_id: acc.id.clone(),
+                account_label: acc.display_label(),
+                group_id: -10052001,
+                group_title: "核心讨论群".into(),
+                group_type: "超级群".into(),
+                access_hash: Some(12345),
+                peer_kind: "channel".into(),
+                topic_id: None,
+            }],
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    match sse_rx.try_recv().unwrap() {
+        SseEvent::LogAdded(e) => {
+            assert_eq!(e.op, "保存目标组预设");
+            assert_eq!(e.operator, "op_tpl");
+            assert!(e.note.contains("华南核心群"));
+        }
+        other => panic!("expected LogAdded for save_preset, got {other:?}"),
+    }
+
+    let del_preset = delete_preset(State(state), Extension(op), Path(preset.id))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(del_preset["ok"], true);
+    match sse_rx.try_recv().unwrap() {
+        SseEvent::LogAdded(e) => {
+            assert_eq!(e.op, "删除目标组预设");
+            assert_eq!(e.operator, "op_tpl");
+            assert!(e.note.contains("华南核心群"));
+        }
+        other => panic!("expected LogAdded for delete_preset, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

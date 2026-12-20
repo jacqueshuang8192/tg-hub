@@ -289,8 +289,8 @@ async function runSqliteMigration() {
             <Database class="h-4 w-4" />
           </div>
           <div class="min-w-0 flex-1">
-            <h3 class="text-[14.5px] font-semibold text-slate-900">MySQL / MariaDB 数据库支持</h3>
-            <p class="mt-0.5 truncate text-xs text-slate-500" :title="store.dashboard?.db_label || 'SQLite'">
+            <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">MySQL / MariaDB 数据库支持</h3>
+            <p class="mt-0.5 truncate text-xs text-[var(--muted)]" :title="store.dashboard?.db_label || 'SQLite'">
               当前存储：{{ store.dashboard?.db_label || 'SQLite（内置）' }}
             </p>
           </div>
@@ -340,28 +340,28 @@ async function runSqliteMigration() {
 
       <div v-if="mysqlInputMode === 'fields'" class="surface-muted grid grid-cols-2 gap-2.5 p-3">
         <div>
-          <label class="mb-1 block text-[11px] font-medium text-slate-600">主机地址</label>
+          <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">主机地址</label>
           <input v-model="mysqlHost" class="input mono text-xs" placeholder="127.0.0.1" />
         </div>
         <div>
-          <label class="mb-1 block text-[11px] font-medium text-slate-600">端口</label>
+          <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">端口</label>
           <input v-model.number="mysqlPort" type="number" min="1" max="65535" class="input tabular-nums text-xs" />
         </div>
         <div>
-          <label class="mb-1 block text-[11px] font-medium text-slate-600">用户名</label>
+          <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">用户名</label>
           <input v-model="mysqlUser" class="input mono text-xs" placeholder="tgpanel" />
         </div>
         <div>
-          <label class="mb-1 block text-[11px] font-medium text-slate-600">密码</label>
+          <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">密码</label>
           <input v-model="mysqlPass" type="password" class="input text-xs" placeholder="数据库密码" />
         </div>
         <div class="col-span-2">
-          <label class="mb-1 block text-[11px] font-medium text-slate-600">数据库名（需预先建库）</label>
+          <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">数据库名（需预先建库）</label>
           <input v-model="mysqlDb" class="input mono text-xs" placeholder="tg_panel" />
         </div>
       </div>
       <div v-else class="surface-muted p-3">
-        <label class="mb-1 block text-[11px] font-medium text-slate-600">MySQL / MariaDB 连接地址</label>
+        <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">MySQL / MariaDB 连接地址</label>
         <input
           v-model="mysqlDsn"
           class="input mono text-xs"
@@ -404,11 +404,11 @@ async function runSqliteMigration() {
         </button>
       </div>
 
-      <p v-else class="text-[11.5px] leading-relaxed text-slate-500">
-        在 <code class="mono text-slate-700">.env</code> 设置
-        <code class="mono text-slate-700">DATABASE_URL=mysql://...</code>
+      <p v-else class="text-[11.5px] leading-relaxed text-[var(--muted)]">
+        在 <code class="mono text-[var(--ink-secondary)]">.env</code> 设置
+        <code class="mono text-[var(--ink-secondary)]">DATABASE_URL=mysql://...</code>
         重启即可自动建表并切换，或使用
-        <code class="mono text-slate-700">docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d</code>
+        <code class="mono text-[var(--ink-secondary)]">docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d</code>
         一键启动内置 MySQL 8.4。
       </p>
     </div>
@@ -421,8 +421,8 @@ async function runSqliteMigration() {
             <HardDrive class="h-4 w-4" />
           </div>
           <div class="min-w-0 flex-1">
-            <h3 class="text-[14.5px] font-semibold text-slate-900">磁盘缓存维护与整库备份</h3>
-            <p class="mt-0.5 text-xs text-slate-500">
+            <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">磁盘缓存维护与整库备份</h3>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
               支持下载 {{ isMysqlBackend ? 'MySQL 全量快照' : 'SQLite 数据库' }}备份，或上传备份 ZIP 跨库恢复设置、模板、计划与防重账本。
             </p>
           </div>
@@ -453,25 +453,25 @@ async function runSqliteMigration() {
 
       <div v-if="storageStats" class="surface-muted grid grid-cols-3 gap-2 p-3 text-center text-xs">
         <div>
-          <div class="text-[11px] text-slate-500">媒体缓存</div>
-          <div class="tabular-nums mt-0.5 font-semibold text-slate-900">
+          <div class="text-[11px] text-[var(--muted)]">媒体缓存</div>
+          <div class="tabular-nums mt-0.5 font-semibold text-[var(--ink)]">
             {{ formatBytes(storageStats.media_cache_bytes) }}
           </div>
-          <div class="tabular-nums text-[10.5px] text-slate-400">{{ storageStats.media_cache_files }} 文件</div>
+          <div class="tabular-nums text-[10.5px] text-[var(--muted)]">{{ storageStats.media_cache_files }} 文件</div>
         </div>
         <div>
-          <div class="text-[11px] text-slate-500">上传资源</div>
-          <div class="tabular-nums mt-0.5 font-semibold text-slate-900">
+          <div class="text-[11px] text-[var(--muted)]">上传资源</div>
+          <div class="tabular-nums mt-0.5 font-semibold text-[var(--ink)]">
             {{ formatBytes(storageStats.uploads_bytes) }}
           </div>
-          <div class="tabular-nums text-[10.5px] text-slate-400">{{ storageStats.uploads_files }} 文件</div>
+          <div class="tabular-nums text-[10.5px] text-[var(--muted)]">{{ storageStats.uploads_files }} 文件</div>
         </div>
         <div>
-          <div class="text-[11px] text-slate-500">数据库与日志</div>
-          <div class="tabular-nums mt-0.5 font-semibold text-slate-900">
+          <div class="text-[11px] text-[var(--muted)]">数据库与日志</div>
+          <div class="tabular-nums mt-0.5 font-semibold text-[var(--ink)]">
             {{ formatBytes(storageStats.db_bytes) }}
           </div>
-          <div class="tabular-nums text-[10.5px] text-slate-400">
+          <div class="tabular-nums text-[10.5px] text-[var(--muted)]">
             {{ isMysqlBackend ? 'MySQL InnoDB' : 'SQLite + JSONL' }}
           </div>
         </div>
@@ -479,11 +479,11 @@ async function runSqliteMigration() {
 
       <div class="grid grid-cols-2 gap-3">
         <div>
-          <label class="mb-1 block text-xs font-medium text-slate-600">缓存上限（MB）</label>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">缓存上限（MB）</label>
           <input v-model.number="draft.media_cache_max_mb" type="number" min="20" max="20480" class="input tabular-nums" />
         </div>
         <div>
-          <label class="mb-1 block text-xs font-medium text-slate-600">自动保留天数</label>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">自动保留天数</label>
           <input v-model.number="draft.media_cache_max_days" type="number" min="1" max="365" class="input tabular-nums" />
         </div>
       </div>
@@ -492,8 +492,8 @@ async function runSqliteMigration() {
       <div class="surface-muted space-y-3 rounded-[6px] p-3 text-xs">
         <label class="flex cursor-pointer items-center justify-between gap-2">
           <div>
-            <div class="font-semibold text-slate-800">容器重启 / 镜像升级自动续跑常驻任务</div>
-            <div class="text-[11px] text-slate-500">
+            <div class="font-semibold text-[var(--ink)]">容器重启 / 镜像升级自动续跑常驻任务</div>
+            <div class="text-[11px] text-[var(--muted)]">
               优雅停机时自动登记运行中的私聊自动回复、群监控私信及无限循环群发，重启后 4 秒错峰恢复并告警
             </div>
           </div>
@@ -501,7 +501,7 @@ async function runSqliteMigration() {
         </label>
         <div class="border-t border-[var(--line-subtle)] pt-2.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <label class="flex cursor-pointer items-center gap-2 font-semibold text-slate-800">
+            <label class="flex cursor-pointer items-center gap-2 font-semibold text-[var(--ink)]">
               <input v-model="draft.auto_backup_enabled" type="checkbox" class="rounded" />
               开启每日本地滚动自动备份
             </label>
@@ -516,11 +516,11 @@ async function runSqliteMigration() {
           </div>
           <div class="mt-2 grid grid-cols-2 gap-2.5">
             <div>
-              <label class="mb-1 block text-[11px] text-slate-500">每日自动备份时刻</label>
+              <label class="mb-1 block text-[11px] text-[var(--muted)]">每日自动备份时刻</label>
               <input v-model="draft.auto_backup_time" type="time" class="input !h-8 !bg-[var(--surface)] text-xs" />
             </div>
             <div>
-              <label class="mb-1 block text-[11px] text-slate-500">最多保留份数（1–30）</label>
+              <label class="mb-1 block text-[11px] text-[var(--muted)]">最多保留份数（1–30）</label>
               <input
                 v-model.number="draft.auto_backup_keep"
                 type="number"
@@ -531,7 +531,7 @@ async function runSqliteMigration() {
             </div>
           </div>
           <div v-if="localBackups.length > 0" class="mt-2.5 space-y-1.5 border-t border-[var(--line-subtle)] pt-2">
-            <div class="text-[11px] font-medium text-slate-500">
+            <div class="text-[11px] font-medium text-[var(--muted)]">
               服务端本地快照（DATA_DIR/backups · {{ localBackups.length }} 份）
             </div>
             <div
@@ -540,8 +540,8 @@ async function runSqliteMigration() {
               class="flex flex-wrap items-center justify-between gap-2 rounded bg-[var(--surface)] px-2.5 py-1.5 text-[11.5px]"
             >
               <div class="min-w-0 flex-1">
-                <div class="mono truncate font-medium text-slate-800">{{ bak.filename }}</div>
-                <div class="tabular-nums text-[10.5px] text-slate-400">
+                <div class="mono truncate font-medium text-[var(--ink)]">{{ bak.filename }}</div>
+                <div class="tabular-nums text-[10.5px] text-[var(--muted)]">
                   {{ bak.created_at }} · {{ formatBytes(bak.size_bytes) }}
                 </div>
               </div>

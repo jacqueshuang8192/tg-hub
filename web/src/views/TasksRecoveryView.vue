@@ -425,10 +425,10 @@ async function stopAll() {
         <div class="flex items-center gap-2">
           <CalendarClock class="h-4 w-4 text-[var(--accent)]" />
           <div>
-            <h3 class="text-[14px] font-semibold text-slate-900">
-              定时计划任务 <span class="tabular-nums text-xs font-normal text-slate-400">({{ store.schedules.length }})</span>
+            <h3 class="text-[14px] font-semibold text-[var(--ink)]">
+              定时计划任务 <span class="tabular-nums text-xs font-normal text-[var(--muted)]">({{ store.schedules.length }})</span>
             </h3>
-            <p class="text-[11.5px] text-slate-500">
+            <p class="text-[11.5px] text-[var(--muted)]">
               支持服务端每日定时全号体检，以及在「批量群发」中一键加入的单次/每日定时群发计划。
             </p>
           </div>
@@ -452,14 +452,14 @@ async function stopAll() {
           </thead>
           <tbody>
             <tr v-if="store.schedules.length === 0">
-              <td colspan="6" class="py-8 text-center text-xs text-slate-400">
+              <td colspan="6" class="py-8 text-center text-xs text-[var(--muted)]">
                 暂无定时计划，点击右上角「新建定时体检」或在「批量群发」点击「加入定时计划」
               </td>
             </tr>
             <tr v-for="j in store.schedules" :key="j.id">
-              <td class="font-medium text-slate-900">{{ j.name }}</td>
+              <td class="font-medium text-[var(--ink)]">{{ j.name }}</td>
               <td><span class="badge badge-blue">{{ jobTypeLabel(j.job_type) }}</span></td>
-              <td class="mono text-xs text-slate-600">
+              <td class="mono text-xs text-[var(--ink-secondary)]">
                 <div>{{ formatScheduleCycle(j) }}</div>
                 <div
                   v-if="j.enabled && j.next_run_at"
@@ -485,7 +485,7 @@ async function stopAll() {
                   {{ j.enabled ? '已启用' : '已暂停' }}
                 </span>
               </td>
-              <td class="text-xs text-slate-500">
+              <td class="text-xs text-[var(--muted)]">
                 <span v-if="j.last_run_at">{{ j.last_run_at }} · {{ j.last_status }}</span>
                 <span v-else-if="j.last_status">{{ j.last_status }}</span>
                 <span v-else>等待首次触发</span>
@@ -525,8 +525,8 @@ async function stopAll() {
     <div class="card space-y-3.5 p-5">
       <div class="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h3 class="text-[14.5px] font-semibold text-slate-900">任务管理与断点恢复中心</h3>
-          <p class="mt-0.5 text-xs text-slate-500">
+          <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">任务管理与断点恢复中心</h3>
+          <p class="mt-0.5 text-xs text-[var(--muted)]">
             所有任务进度实时持久化至 SQLite / MySQL；支持断点继续、一键克隆复用参数，以及仅重跑明确失败项（结果未知项永不误重发）。
           </p>
         </div>
@@ -590,7 +590,7 @@ async function stopAll() {
             </button>
           </div>
           <div class="relative w-60">
-            <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
             <input
               v-model="search"
               class="input !pl-8"
@@ -626,7 +626,7 @@ async function stopAll() {
             class="!w-44"
           />
         </div>
-        <span class="tabular-nums text-xs text-slate-500">共 {{ filtered.length }} 条任务</span>
+        <span class="tabular-nums text-xs text-[var(--muted)]">共 {{ filtered.length }} 条任务</span>
       </div>
     </div>
 
@@ -646,24 +646,24 @@ async function stopAll() {
           </thead>
           <tbody>
             <tr v-if="filtered.length === 0">
-              <td colspan="7" class="py-12 text-center text-xs text-slate-400">暂无匹配的任务记录</td>
+              <td colspan="7" class="py-12 text-center text-xs text-[var(--muted)]">暂无匹配的任务记录</td>
             </tr>
             <tr v-for="t in filtered" :key="t.id">
-              <td class="font-medium text-slate-900">{{ t.name }}</td>
+              <td class="font-medium text-[var(--ink)]">{{ t.name }}</td>
               <td><span class="badge badge-gray">{{ taskKindName(t.kind) }}</span></td>
               <td><span class="badge" :class="statusBadgeClass(t.status)">{{ t.status }}</span></td>
               <td class="tabular-nums text-xs">
-                <span class="font-medium text-emerald-700">{{ t.succeeded }}</span>
-                <span class="mx-1 text-slate-300">/</span>
-                <span class="text-amber-700">{{ t.skipped }}</span>
-                <span class="mx-1 text-slate-300">/</span>
-                <span class="font-medium text-rose-600">{{ t.failed }}</span>
+                <span class="font-medium text-emerald-700 dark:text-emerald-400">{{ t.succeeded }}</span>
+                <span class="mx-1 text-[var(--muted)] opacity-50">/</span>
+                <span class="text-amber-700 dark:text-amber-400">{{ t.skipped }}</span>
+                <span class="mx-1 text-[var(--muted)] opacity-50">/</span>
+                <span class="font-medium text-rose-600 dark:text-rose-400">{{ t.failed }}</span>
               </td>
-              <td class="max-w-md text-xs text-slate-600">
+              <td class="max-w-md text-xs text-[var(--ink-secondary)]">
                 <span>{{ t.summary }}</span>
-                <span v-if="t.countdown" class="ml-1.5 font-medium text-[#1e56d9]">· {{ t.countdown }}</span>
+                <span v-if="t.countdown" class="ml-1.5 font-medium text-[var(--accent)]">· {{ t.countdown }}</span>
               </td>
-              <td class="tabular-nums text-xs text-slate-400">{{ t.created_at }}</td>
+              <td class="tabular-nums text-xs text-[var(--muted)]">{{ t.created_at }}</td>
               <td>
                 <div class="flex flex-wrap justify-end gap-1.5">
                   <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
@@ -711,23 +711,23 @@ async function stopAll() {
     <div v-if="showNewSched" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="showNewSched = false">
       <div class="modal-panel w-full max-w-md space-y-4 p-6">
         <div>
-          <h3 class="text-[15.5px] font-semibold text-slate-900">新建定时巡检计划</h3>
-          <p class="mt-0.5 text-xs text-slate-500">支持全号登录体检、@SpamBot 双向体检、代理池测速自愈与定时同步已加群缓存。</p>
+          <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">新建定时巡检计划</h3>
+          <p class="mt-0.5 text-xs text-[var(--muted)]">支持全号登录体检、@SpamBot 双向体检、代理池测速自愈与定时同步已加群缓存。</p>
         </div>
         <div>
-          <label class="mb-1 block text-xs font-medium text-slate-600">计划名称</label>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">计划名称</label>
           <input v-model="newSchedName" class="input" />
         </div>
         <div class="grid grid-cols-2 gap-3">
           <div>
-            <label class="mb-1 block text-xs font-medium text-slate-600">巡检类型</label>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">巡检类型</label>
             <AppSelect
               v-model="newSchedJobType"
               :options="newSchedTypeOptions"
             />
           </div>
           <div>
-            <label class="mb-1 block text-xs font-medium text-slate-600">执行方式</label>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">执行方式</label>
             <AppSelect
               v-model="newSchedKind"
               :options="[
@@ -740,15 +740,15 @@ async function stopAll() {
         <div v-if="newSchedKind === 'daily'" class="space-y-2.5">
           <div class="grid grid-cols-3 gap-2.5">
             <div>
-              <label class="mb-1 block text-xs font-medium text-slate-600">每日时刻</label>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">每日时刻</label>
               <input v-model="newSchedDailyTime" type="time" class="input" />
             </div>
             <div>
-              <label class="mb-1 block text-xs font-medium text-slate-600">抖动(±分)</label>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">抖动(±分)</label>
               <input v-model.number="newSchedJitter" type="number" min="0" max="180" class="input tabular-nums" />
             </div>
             <div>
-              <label class="mb-1 block text-xs font-medium text-slate-600">并发数</label>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">并发数</label>
               <AppSelect
                 v-model="newSchedConcurrency"
                 :options="[
@@ -762,7 +762,7 @@ async function stopAll() {
             </div>
           </div>
           <div class="flex flex-wrap items-center gap-1.5 text-xs">
-            <span class="text-slate-500">星期（不选=每天）：</span>
+            <span class="text-[var(--muted)]">星期（不选=每天）：</span>
             <button
               v-for="d in [1, 2, 3, 4, 5, 6, 7]"
               :key="d"
@@ -776,11 +776,11 @@ async function stopAll() {
           </div>
         </div>
         <div v-else>
-          <label class="mb-1 block text-xs font-medium text-slate-600">单次执行时间</label>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">单次执行时间</label>
           <input v-model="newSchedRunAt" type="datetime-local" class="input" />
         </div>
         <div v-if="newSchedJobType === 'proxy_check'" class="rounded-[6px] bg-[var(--surface-alt)] px-3 py-2.5 text-xs">
-          <label class="flex cursor-pointer items-center gap-2 text-slate-700">
+          <label class="flex cursor-pointer items-center gap-2 text-[var(--ink-secondary)]">
             <input v-model="newSchedProxyAutoReplace" type="checkbox" class="rounded" />
             发现失效代理节点时，自动将受影响账号无缝切换至池内最轻负载健康代理
           </label>
@@ -821,18 +821,18 @@ async function stopAll() {
     >
       <div class="modal-panel w-full max-w-md space-y-3.5 p-6">
         <div class="flex items-center justify-between gap-2">
-          <h3 class="text-[15.5px] font-semibold text-slate-900">编辑定时计划</h3>
+          <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">编辑定时计划</h3>
           <span class="badge badge-blue">{{ jobTypeLabel(editingSched.job_type) }}</span>
         </div>
-        <p class="text-xs text-slate-500">
+        <p class="text-xs text-[var(--muted)]">
           保留原业务参数（如目标群组、话术文案与链接）及今日已执行记录，可随时微调名称、触发时间、抖动与动态标签。
         </p>
         <div>
-          <label class="mb-1 block text-xs font-medium text-slate-600">计划名称</label>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">计划名称</label>
           <input v-model="editSchedName" class="input" />
         </div>
         <div>
-          <label class="mb-1 block text-xs font-medium text-slate-600">调度方式</label>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">调度方式</label>
           <AppSelect
             v-model="editSchedKind"
             :options="[
@@ -844,16 +844,16 @@ async function stopAll() {
         <div v-if="editSchedKind === 'daily'" class="space-y-2.5">
           <div class="grid grid-cols-2 gap-3">
             <div>
-              <label class="mb-1 block text-xs font-medium text-slate-600">每日触发时间</label>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">每日触发时间</label>
               <input v-model="editSchedDailyTime" type="time" class="input tabular-nums" />
             </div>
             <div>
-              <label class="mb-1 block text-xs font-medium text-slate-600">随机抖动（±分）</label>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">随机抖动（±分）</label>
               <input v-model.number="editSchedJitter" type="number" min="0" max="180" class="input tabular-nums" />
             </div>
           </div>
           <div>
-            <label class="mb-1 block text-xs font-medium text-slate-600">执行星期（不选=每天）</label>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">执行星期（不选=每天）</label>
             <div class="flex flex-wrap gap-1.5">
               <button
                 v-for="d in [1, 2, 3, 4, 5, 6, 7]"
@@ -869,14 +869,14 @@ async function stopAll() {
           </div>
         </div>
         <div v-else>
-          <label class="mb-1 block text-xs font-medium text-slate-600">单次执行时间</label>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">单次执行时间</label>
           <input v-model="editSchedRunAt" type="datetime-local" class="input tabular-nums" />
         </div>
         <div
           v-if="supportsDynamicTags(editingSched.job_type) && availableSchedTags.length > 0"
           class="space-y-1"
         >
-          <label class="block text-xs font-medium text-slate-600">
+          <label class="block text-xs font-medium text-[var(--ink-secondary)]">
             动态分组标签（不选=保留原账号范围）
           </label>
           <div class="flex flex-wrap gap-1.5">

@@ -213,7 +213,12 @@ async function submitEditSubUserScope(u: PanelUser) {
   }
 }
 
+function isSelfUser(u: PanelUser): boolean {
+  return u.username.trim().toLowerCase() === (store.username || '').trim().toLowerCase()
+}
+
 async function toggleSubUserEnabled(u: PanelUser) {
+  if (isSelfUser(u)) return toast('不可禁用当前登录账号', 'error')
   updatingUserId.value = u.id
   try {
     await api.updateUser(u.id, { enabled: !u.enabled })
@@ -345,10 +350,10 @@ async function removeApiKey(k: ApiKeyRecord) {
             <Users class="h-4 w-4" />
           </div>
           <div>
-            <h3 class="text-[14.5px] font-semibold text-slate-900">团队多角色子账号（RBAC）</h3>
-            <p class="mt-0.5 text-xs text-slate-500">
-              支持 <span class="font-medium text-slate-700">运营员</span>（日常群发/采集/养号，禁导出协议号与改系统库）与
-              <span class="font-medium text-slate-700">仅客服回复</span>（仅聚合收件箱、聊天回复与自动回复）。
+            <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">团队多角色子账号（RBAC）</h3>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
+              支持 <span class="font-medium text-[var(--ink-secondary)]">运营员</span>（日常群发/采集/养号，禁导出协议号与改系统库）与
+              <span class="font-medium text-[var(--ink-secondary)]">仅客服回复</span>（仅聚合收件箱、聊天回复与自动回复）。
             </p>
           </div>
         </div>
@@ -429,6 +434,7 @@ async function removeApiKey(k: ApiKeyRecord) {
             <div class="min-w-0">
               <div class="flex items-center gap-1.5">
                 <span class="mono font-semibold text-[var(--ink)]">{{ u.username }}</span>
+                <span v-if="isSelfUser(u)" class="badge badge-blue">当前登录</span>
                 <span class="badge" :class="u.enabled ? 'badge-green' : 'badge-red'">
                   {{ u.enabled ? '启用' : '已禁用' }}
                 </span>
@@ -463,7 +469,8 @@ async function removeApiKey(k: ApiKeyRecord) {
                 size="xs"
                 fit
                 align="right"
-                :disabled="updatingUserId === u.id"
+                :disabled="updatingUserId === u.id || isSelfUser(u)"
+                :title="isSelfUser(u) ? '为防自我锁死，不可降级当前登录账号角色' : '切换成员角色'"
                 @update:model-value="changeSubUserRole(u, $event)"
               />
               <button
@@ -486,7 +493,8 @@ async function removeApiKey(k: ApiKeyRecord) {
               <button
                 type="button"
                 class="btn btn-xs"
-                :disabled="updatingUserId === u.id"
+                :disabled="updatingUserId === u.id || isSelfUser(u)"
+                :title="isSelfUser(u) ? '为防自我锁死，不可禁用当前登录账号' : ''"
                 @click="toggleSubUserEnabled(u)"
               >
                 {{ u.enabled ? '禁用' : '启用' }}
@@ -503,7 +511,13 @@ async function removeApiKey(k: ApiKeyRecord) {
               >
                 改密
               </button>
-              <button type="button" class="btn btn-danger btn-xs" @click="removeSubUser(u)">
+              <button
+                type="button"
+                class="btn btn-danger btn-xs"
+                :disabled="isSelfUser(u)"
+                :title="isSelfUser(u) ? '不可删除当前登录账号' : '删除子账号'"
+                @click="removeSubUser(u)"
+              >
                 <Trash2 class="h-3 w-3" />
               </button>
             </div>
@@ -569,8 +583,8 @@ async function removeApiKey(k: ApiKeyRecord) {
             <KeyRound class="h-4 w-4" />
           </div>
           <div>
-            <h3 class="text-[14.5px] font-semibold text-slate-900">开放 API Key（自动化集成令牌）</h3>
-            <p class="mt-0.5 text-xs text-slate-500">
+            <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">开放 API Key（自动化集成令牌）</h3>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
               支持外部脚本 / n8n / ERP 通过 <code>X-API-Key</code> 或 <code>Authorization: Bearer tghub_...</code> 直接调用本系统全部 REST API，受角色与标签隔离约束。
             </p>
           </div>

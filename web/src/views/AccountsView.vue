@@ -690,7 +690,7 @@ function openJoinedGroups(a: AccountRecord) {
             <KeyRound class="h-3.5 w-3.5" />
             {{ exportingString ? '导出中…' : '导出 StringSession' }}
           </button>
-          <div class="mx-0.5 hidden h-5 w-px bg-slate-200 sm:block"></div>
+          <div class="mx-0.5 hidden h-5 w-px bg-[var(--line-subtle)] sm:block"></div>
           <AppSelect
             v-model="checkConcurrency"
             :options="[
@@ -794,7 +794,7 @@ function openJoinedGroups(a: AccountRecord) {
       <div class="flex flex-wrap items-center justify-between gap-2.5 border-t border-[var(--line-subtle)] pt-3">
         <div class="flex flex-wrap items-center gap-2">
           <div class="relative">
-            <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
             <input
               v-model="search"
               class="input !w-60 !pl-8"
@@ -958,8 +958,8 @@ function openJoinedGroups(a: AccountRecord) {
         <div class="flex h-11 w-11 items-center justify-center rounded-[6px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
           <Users class="h-5 w-5" />
         </div>
-        <h3 class="mt-4 text-[15px] font-semibold text-slate-900">还没有接入 Telegram 账号</h3>
-        <p class="mt-1.5 max-w-md text-[13px] leading-relaxed text-slate-500">
+        <h3 class="mt-4 text-[15px] font-semibold text-[var(--ink)]">还没有接入 Telegram 账号</h3>
+        <p class="mt-1.5 max-w-md text-[13px] leading-relaxed text-[var(--muted)]">
           支持一次性批量上传配对的 Telethon <code class="mono text-xs">.session</code> 与
           <code class="mono text-xs">.json</code> 协议号，或直接通过手机号验证码登录主号。
         </p>
@@ -993,7 +993,7 @@ function openJoinedGroups(a: AccountRecord) {
             </thead>
             <tbody>
               <tr v-if="pageAccounts.length === 0">
-                <td colspan="7" class="py-12 text-center text-xs text-slate-400">
+                <td colspan="7" class="py-12 text-center text-xs text-[var(--muted)]">
                   没有匹配「{{ search }}」的账号
                 </td>
               </tr>
@@ -1003,11 +1003,11 @@ function openJoinedGroups(a: AccountRecord) {
                 </td>
                 <td>
                   <div class="flex items-center gap-1.5">
-                    <span class="mono text-[13px] font-semibold text-slate-900">{{ a.phone }}</span>
+                    <span class="mono text-[13px] font-semibold text-[var(--ink)]">{{ a.phone }}</span>
                     <span v-if="a.is_master" class="badge badge-blue">主号</span>
                   </div>
                   <button
-                    class="mt-0.5 inline-flex items-center gap-1 text-[11.5px] text-slate-500 hover:text-[#1e56d9]"
+                    class="mt-0.5 inline-flex items-center gap-1 text-[11.5px] text-[var(--muted)] hover:text-[var(--accent)]"
                     @click="openRemark(a)"
                   >
                     <span>{{ a.remark || '添加备注' }}</span>
@@ -1035,11 +1035,11 @@ function openJoinedGroups(a: AccountRecord) {
                   </div>
                 </td>
                 <td>
-                  <div class="font-medium text-slate-800">{{ a.name || '—' }}</div>
-                  <div class="mono text-[11.5px] text-slate-500">
+                  <div class="font-medium text-[var(--ink)]">{{ a.name || '—' }}</div>
+                  <div class="mono text-[11.5px] text-[var(--muted)]">
                     {{ a.username ? '@' + a.username : '未设置用户名' }}
                   </div>
-                  <div v-if="a.about" class="mt-0.5 max-w-xs truncate text-[11.5px] text-slate-400" :title="a.about">
+                  <div v-if="a.about" class="mt-0.5 max-w-xs truncate text-[11.5px] text-[var(--muted)]" :title="a.about">
                     {{ a.about }}
                   </div>
                 </td>
@@ -1080,15 +1080,15 @@ function openJoinedGroups(a: AccountRecord) {
                       解限 {{ a.restriction_until }}
                     </div>
                   </template>
-                  <span v-else class="text-xs text-slate-400">尚未检测</span>
+                  <span v-else class="text-xs text-[var(--muted)]">尚未检测</span>
                 </td>
                 <td class="whitespace-nowrap">
                   <div class="inline-flex items-center gap-1">
                     <button
-                      class="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-[#1e56d9]"
+                      class="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--accent)]"
                       @click="openConnection(a)"
                     >
-                      <Globe class="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                      <Globe class="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
                       {{ connectionLabel(a.connection) }}
                     </button>
                     <span
@@ -1127,7 +1127,7 @@ function openJoinedGroups(a: AccountRecord) {
             </tbody>
           </table>
         </div>
-        <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] bg-[var(--surface-alt)] px-4 py-3 text-xs text-slate-500">
+        <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] bg-[var(--surface-alt)] px-4 py-3 text-xs text-[var(--muted)]">
           <div class="flex flex-wrap items-center gap-2.5">
             <span class="tabular-nums">
               第 {{ page }} / {{ totalPages }} 页 · 共 {{ filtered.length }} 个账号 · 已勾选 {{ selectedIds.size }} 个
@@ -1178,7 +1178,7 @@ function openJoinedGroups(a: AccountRecord) {
     <!-- Batch Remark Modal -->
     <div v-if="showBatchRemark" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="showBatchRemark = false">
       <div class="modal-panel w-full max-w-md p-6">
-        <h3 class="text-[15px] font-semibold text-slate-900">批量修改备注（已选 {{ selectedIds.size }} 个账号）</h3>
+        <h3 class="text-[15px] font-semibold text-[var(--ink)]">批量修改备注（已选 {{ selectedIds.size }} 个账号）</h3>
         <input
           v-model="batchRemarkDraft"
           class="input mt-3.5"
@@ -1197,7 +1197,7 @@ function openJoinedGroups(a: AccountRecord) {
     <!-- Remark Modal -->
     <div v-if="remarkAccount" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="remarkAccount = null">
       <div class="modal-panel w-full max-w-md p-6">
-        <h3 class="text-[15px] font-semibold text-slate-900">修改备注 · <span class="mono">{{ remarkAccount.phone }}</span></h3>
+        <h3 class="text-[15px] font-semibold text-[var(--ink)]">修改备注 · <span class="mono">{{ remarkAccount.phone }}</span></h3>
         <input v-model="remarkDraft" class="input mt-3.5" placeholder="留空可清除备注（最多 100 字）" @keyup.enter="saveRemark" />
         <div class="mt-5 flex justify-end gap-2">
           <button class="btn" @click="remarkAccount = null">取消</button>
@@ -1209,7 +1209,7 @@ function openJoinedGroups(a: AccountRecord) {
     <!-- Connection Modal -->
     <div v-if="connAccount" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="connAccount = null">
       <div class="modal-panel w-full max-w-md p-6">
-        <h3 class="text-[15px] font-semibold text-slate-900">单账号连接设置 · {{ accountLabel(connAccount) }}</h3>
+        <h3 class="text-[15px] font-semibold text-[var(--ink)]">单账号连接设置 · {{ accountLabel(connAccount) }}</h3>
         <div class="mt-4 space-y-3">
           <div class="segmented w-full">
             <button
@@ -1280,12 +1280,12 @@ function openJoinedGroups(a: AccountRecord) {
     <div v-if="restrictionAccount" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="restrictionAccount = null">
       <div class="modal-panel w-full max-w-lg p-6">
         <div class="flex items-center justify-between gap-2">
-          <h3 class="text-[15px] font-semibold text-slate-900">双向检测详情 · <span class="mono">{{ restrictionAccount.phone }}</span></h3>
+          <h3 class="text-[15px] font-semibold text-[var(--ink)]">双向检测详情 · <span class="mono">{{ restrictionAccount.phone }}</span></h3>
           <span class="badge" :class="statusBadgeClass(restrictionAccount.restriction_status)">
             {{ restrictionAccount.restriction_status }}
           </span>
         </div>
-        <p class="mt-1 text-xs text-slate-500">
+        <p class="mt-1 text-xs text-[var(--muted)]">
           检测时间：{{ restrictionAccount.restriction_checked_at || '—' }} · {{ restrictionAccount.restriction_note }}
         </p>
         <div
@@ -1294,7 +1294,7 @@ function openJoinedGroups(a: AccountRecord) {
         >
           预计自动解限时间：<span class="mono font-semibold">{{ restrictionAccount.restriction_until }}</span>（到期后系统将自动发起 @SpamBot 复检）
         </div>
-        <div class="surface-muted mt-3.5 max-h-72 overflow-y-auto whitespace-pre-wrap p-3.5 text-xs leading-relaxed text-slate-700">
+        <div class="surface-muted mt-3.5 max-h-72 overflow-y-auto whitespace-pre-wrap p-3.5 text-xs leading-relaxed text-[var(--ink-secondary)]">
           {{ restrictionAccount.restriction_raw || '（无回复原文）' }}
         </div>
         <div class="mt-5 flex justify-end">
@@ -1311,8 +1311,8 @@ function openJoinedGroups(a: AccountRecord) {
       <div class="modal-panel flex max-h-[85dvh] w-full max-w-3xl flex-col overflow-hidden">
         <div class="flex items-center justify-between border-b border-[var(--line-subtle)] px-6 py-4">
           <div>
-            <h3 class="text-[15.5px] font-semibold text-slate-900">批量代理连通性与延迟体检</h3>
-            <p v-if="batchTestData" class="tabular-nums mt-0.5 text-xs text-slate-500">
+            <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">批量代理连通性与延迟体检</h3>
+            <p v-if="batchTestData" class="tabular-nums mt-0.5 text-xs text-[var(--muted)]">
               共测 {{ batchTestData.total }} 个账号：正常 {{ batchTestData.ok_count }} · 异常 {{ batchTestData.fail_count }}
             </p>
           </div>
@@ -1327,7 +1327,7 @@ function openJoinedGroups(a: AccountRecord) {
             <button class="btn btn-xs" @click="showBatchTest = false">关闭</button>
           </div>
         </div>
-        <div v-if="batchTesting" class="py-12 text-center text-xs text-slate-500">
+        <div v-if="batchTesting" class="py-12 text-center text-xs text-[var(--muted)]">
           正在并发测试各账号至 Telegram DC2 的代理连通性，请稍候…
         </div>
         <div v-else-if="batchTestData" class="table-wrap flex-1 overflow-y-auto px-2 pb-2">
@@ -1343,15 +1343,15 @@ function openJoinedGroups(a: AccountRecord) {
             </thead>
             <tbody>
               <tr v-for="r in batchTestData.results" :key="r.account_id">
-                <td class="mono text-xs font-medium text-slate-800">{{ r.label }}</td>
-                <td class="text-xs text-slate-600">{{ r.connection }}</td>
+                <td class="mono text-xs font-medium text-[var(--ink)]">{{ r.label }}</td>
+                <td class="text-xs text-[var(--ink-secondary)]">{{ r.connection }}</td>
                 <td>
                   <span class="badge" :class="r.ok ? 'badge-green' : 'badge-red'">
                     {{ r.ok ? '连通' : '失效' }}
                   </span>
                 </td>
                 <td class="mono tabular-nums text-xs">{{ r.ok ? `${r.latency_ms} ms` : '—' }}</td>
-                <td class="text-xs text-slate-500">{{ r.message }}</td>
+                <td class="text-xs text-[var(--muted)]">{{ r.message }}</td>
               </tr>
             </tbody>
           </table>
@@ -1472,10 +1472,10 @@ function openJoinedGroups(a: AccountRecord) {
       <div class="modal-panel w-full max-w-2xl space-y-3 p-6">
         <div class="flex items-center justify-between gap-2">
           <div>
-            <h3 class="text-[15.5px] font-semibold text-slate-900">
+            <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">
               已导出 {{ exportedStringData.count }} 条 Telethon StringSession
             </h3>
-            <p class="mt-0.5 text-xs text-slate-500">
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
               每行一条标准 Telethon v1 字符串会话，请妥善保管切勿泄露给无关人员。
             </p>
           </div>
