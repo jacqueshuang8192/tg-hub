@@ -174,7 +174,11 @@ async function cleanAllDeadGroups() {
     const group_ids = targets.map((g) => g.group_id).filter((id): id is number => id !== null)
     const group_titles = targets.map((g) => g.group_title).filter(Boolean)
     const res = await api.cleanDeadGroupsFromPresets({ group_ids, group_titles })
-    toast(`已清理 ${res.updated_presets} 套预设中共 ${res.removed_targets} 条死群目标`, 'success')
+    const deletedHint =
+      res.deleted_presets && res.deleted_presets > 0
+        ? `（并自动删除 ${res.deleted_presets} 套已空预设）`
+        : ''
+    toast(`已清理 ${res.updated_presets} 套预设中共 ${res.removed_targets} 条死群目标${deletedHint}`, 'success')
     await Promise.all([refreshPresets(), refreshDashboard()])
   } catch (e: any) {
     toast(e.message || '清理失败', 'error')

@@ -359,7 +359,7 @@ export const api = {
   deletePreset: (id: string) =>
     request<{ ok: boolean }>(`/api/presets/${id}`, { method: 'DELETE' }),
   cleanDeadGroupsFromPresets: (payload: { group_ids?: number[]; group_titles?: string[] }) =>
-    request<{ ok: boolean; updated_presets: number; removed_targets: number }>(
+    request<{ ok: boolean; updated_presets: number; deleted_presets?: number; removed_targets: number }>(
       '/api/presets/clean-dead-groups',
       { method: 'POST', body: JSON.stringify(payload) },
     ),

@@ -9,6 +9,7 @@ import { computed, ref, watch } from 'vue'
 import { CalendarClock } from 'lucide-vue-next'
 import { api } from '../../api/client'
 import { refreshSchedules, store, toast } from '../../stores/app'
+import { useEscapeKey } from '../../composables/useEscapeKey'
 import AppSelect from '../AppSelect.vue'
 import MessageTemplateBar from '../MessageTemplateBar.vue'
 
@@ -20,6 +21,10 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{ (e: 'close'): void }>()
+useEscapeKey(
+  () => props.open,
+  () => emit('close'),
+)
 
 const fuName = ref('每日沉默线索自动追单')
 const fuKind = ref<'daily' | 'once'>('daily')

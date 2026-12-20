@@ -9,6 +9,7 @@ import { computed, ref, watch } from 'vue'
 import { Activity, ArrowRightLeft, Check, Download, FileSpreadsheet, Globe, Pencil, Plus, RefreshCw, Search, Trash2, Upload, X } from 'lucide-vue-next'
 import { api, type ProxyPoolItem, type ProxyType } from '../../api/client'
 import { askConfirm, store, toast } from '../../stores/app'
+import { useEscapeKey } from '../../composables/useEscapeKey'
 import AppSelect from '../AppSelect.vue'
 
 const props = defineProps<{
@@ -17,6 +18,16 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{ (e: 'close'): void }>()
+useEscapeKey(
+  () => props.open,
+  () => {
+    if (editingNoteId.value) {
+      editingNoteId.value = null
+      return
+    }
+    emit('close')
+  },
+)
 
 const loading = ref(false)
 const testing = ref(false)

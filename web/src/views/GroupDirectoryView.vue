@@ -29,9 +29,19 @@ import {
   type GroupDirectoryEntry,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
+import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, refreshPresets, store, toast } from '../stores/app'
 
 const emit = defineEmits<{ (e: 'navigate', tab: string): void }>()
+
+useEscapeKey(
+  () => Boolean(showSavePresetModal.value || inspectEntry.value || editingEntry.value),
+  () => {
+    if (showSavePresetModal.value) showSavePresetModal.value = false
+    else if (inspectEntry.value) inspectEntry.value = null
+    else if (editingEntry.value) editingEntry.value = null
+  },
+)
 
 const loading = ref(false)
 const refreshingAll = ref(false)

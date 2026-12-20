@@ -7,6 +7,7 @@
 import { ref, watch } from 'vue'
 import { api, type AccountRecord } from '../../api/client'
 import { toast } from '../../stores/app'
+import { useEscapeKey } from '../../composables/useEscapeKey'
 
 const props = defineProps<{
   open: boolean
@@ -16,6 +17,10 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{ (e: 'close'): void }>()
+useEscapeKey(
+  () => props.open,
+  () => emit('close'),
+)
 
 const tagBatchMode = ref<'add' | 'set' | 'remove' | 'replace'>('add')
 const tagDraftText = ref('')

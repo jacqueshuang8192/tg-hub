@@ -8,6 +8,7 @@ import { computed, ref, watch } from 'vue'
 import { Upload } from 'lucide-vue-next'
 import { api, type AccountConnection, type AccountRecord } from '../../api/client'
 import { store, toast } from '../../stores/app'
+import { useEscapeKey } from '../../composables/useEscapeKey'
 import AppSelect from '../AppSelect.vue'
 
 const props = defineProps<{
@@ -15,6 +16,10 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{ (e: 'close'): void }>()
+useEscapeKey(
+  () => props.open && !importing.value,
+  () => emit('close'),
+)
 
 const importTab = ref<'files' | 'string'>('files')
 const importFiles = ref<File[]>([])

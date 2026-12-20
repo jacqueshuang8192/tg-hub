@@ -8,7 +8,10 @@ import { resolveConfirm, store } from '../stores/app'
 
 function onKey(e: KeyboardEvent) {
   if (!store.confirmDialog) return
-  if (e.key === 'Escape') resolveConfirm(false)
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    resolveConfirm(false)
+  }
 }
 
 onMounted(() => window.addEventListener('keydown', onKey))

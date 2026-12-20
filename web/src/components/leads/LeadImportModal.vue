@@ -6,6 +6,7 @@ import { computed, ref, watch } from 'vue'
 import { Upload } from 'lucide-vue-next'
 import { accountLabel, api, isAccountUnavailable, type LeadFunnelStats } from '../../api/client'
 import { store, toast } from '../../stores/app'
+import { useEscapeKey } from '../../composables/useEscapeKey'
 import AppSelect from '../AppSelect.vue'
 
 const props = defineProps<{
@@ -16,6 +17,10 @@ const emit = defineEmits<{
   (e: 'close'): void
   (e: 'imported', payload: { funnel?: LeadFunnelStats; total: number }): void
 }>()
+useEscapeKey(
+  () => props.open && !importingLeads.value,
+  () => emit('close'),
+)
 
 const importText = ref('')
 const importAccountId = ref('')

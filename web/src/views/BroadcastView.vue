@@ -21,6 +21,7 @@ import {
   removeSessionDraft,
   writeSessionDraft,
 } from '../composables/useSessionDraft'
+import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, refreshSchedules, store, toast } from '../stores/app'
 
 const DRAFT_KEY = 'tg_panel_draft_broadcast'
@@ -258,6 +259,15 @@ const showTestSend = ref(false)
 const testSendAccountId = ref('')
 const testSending = ref(false)
 const healthyAccounts = computed(() => store.accounts.filter((a) => !isAccountUnavailable(a.status)))
+
+useEscapeKey(
+  () => Boolean(renameTarget.value || showTestSend.value || showSchedule.value),
+  () => {
+    if (renameTarget.value) renameTarget.value = null
+    else if (showTestSend.value) showTestSend.value = false
+    else if (showSchedule.value) showSchedule.value = false
+  },
+)
 
 function openTestSendModal() {
   if (!testSendAccountId.value || !healthyAccounts.value.some((a) => a.id === testSendAccountId.value)) {

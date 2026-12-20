@@ -9,6 +9,7 @@ import { computed, ref, watch } from 'vue'
 import { Bookmark, Forward, RefreshCw, Search, Shield, X } from 'lucide-vue-next'
 import { api, type ChatMessageItem, type DialogSummary } from '../../api/client'
 import { toast } from '../../stores/app'
+import { useEscapeKey } from '../../composables/useEscapeKey'
 import { dialogAvatarClass, dialogTypeLabel, initialsOf } from '../../utils/chatFormat'
 
 const props = defineProps<{
@@ -21,6 +22,10 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{ (e: 'close'): void }>()
+useEscapeKey(
+  () => props.open && Boolean(props.message),
+  () => emit('close'),
+)
 
 const search = ref('')
 const dropAuthor = ref(false)

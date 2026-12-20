@@ -8,6 +8,7 @@ import { computed, onMounted, ref } from 'vue'
 import { Code2, Copy, KeyRound, Plus, Power, Trash2, UserPlus, Users } from 'lucide-vue-next'
 import { api, roleLabel, type ApiKeyRecord, type PanelUser, type UserRole } from '../../api/client'
 import { askConfirm, refreshPanelUsers, store, toast } from '../../stores/app'
+import { useEscapeKey } from '../../composables/useEscapeKey'
 import AppSelect from '../AppSelect.vue'
 
 const allKnownAccountTags = computed(() => {
@@ -52,6 +53,12 @@ const revealedPlaintextKey = ref('')
 const revealedKeyName = ref('')
 const showApiDocsModal = ref(false)
 const apiDocsTab = ref<'curl' | 'webhook'>('curl')
+useEscapeKey(
+  () => showApiDocsModal.value,
+  () => {
+    showApiDocsModal.value = false
+  },
+)
 
 const apiBaseOrigin = computed(() =>
   typeof window !== 'undefined' && window.location?.origin

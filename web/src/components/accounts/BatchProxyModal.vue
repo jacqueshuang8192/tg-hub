@@ -7,6 +7,7 @@
 import { ref, watch } from 'vue'
 import { api, type AccountConnection, type ProxyType } from '../../api/client'
 import { toast } from '../../stores/app'
+import { useEscapeKey } from '../../composables/useEscapeKey'
 import AppSelect from '../AppSelect.vue'
 
 const props = defineProps<{
@@ -17,6 +18,10 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'close'): void
 }>()
+useEscapeKey(
+  () => props.open,
+  () => emit('close'),
+)
 
 const mode = ref<'pool' | 'single'>('pool')
 const proxyLines = ref('')

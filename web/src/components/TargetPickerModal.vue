@@ -13,6 +13,7 @@ import {
   type TargetPreset,
 } from '../api/client'
 import { refreshPresets, store, toast } from '../stores/app'
+import { useEscapeKey } from '../composables/useEscapeKey'
 import AppSelect from './AppSelect.vue'
 
 const props = defineProps<{
@@ -27,6 +28,11 @@ const emit = defineEmits<{
   (e: 'close'): void
   (e: 'confirm', targets: BroadcastTarget[]): void
 }>()
+
+useEscapeKey(
+  () => props.open,
+  () => emit('close'),
+)
 
 const activeAccountId = ref('')
 const accountOptions = computed(() =>

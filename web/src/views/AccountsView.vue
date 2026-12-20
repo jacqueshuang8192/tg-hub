@@ -48,9 +48,34 @@ import BatchSecurityModal from '../components/accounts/BatchSecurityModal.vue'
 import JoinedGroupsModal from '../components/accounts/JoinedGroupsModal.vue'
 import PhoneLoginModal from '../components/accounts/PhoneLoginModal.vue'
 import ProxyPoolModal from '../components/accounts/ProxyPoolModal.vue'
+import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, store, toast } from '../stores/app'
 
 const emit = defineEmits<{ (e: 'open-history', accountId: string): void }>()
+
+useEscapeKey(
+  () =>
+    Boolean(
+      exportedStringData.value ||
+        showCleanDialogs.value ||
+        showSpamAppeal.value ||
+        showBatchTest.value ||
+        restrictionAccount.value ||
+        connAccount.value ||
+        remarkAccount.value ||
+        showBatchRemark.value,
+    ),
+  () => {
+    if (exportedStringData.value) exportedStringData.value = null
+    else if (showCleanDialogs.value) showCleanDialogs.value = false
+    else if (showSpamAppeal.value) showSpamAppeal.value = false
+    else if (showBatchTest.value) showBatchTest.value = false
+    else if (restrictionAccount.value) restrictionAccount.value = null
+    else if (connAccount.value) connAccount.value = null
+    else if (remarkAccount.value) remarkAccount.value = null
+    else if (showBatchRemark.value) showBatchRemark.value = false
+  },
+)
 
 const search = ref('')
 const statusFilter = ref<'all' | 'valid' | 'restricted' | 'invalid' | 'unchecked' | 'low_health'>('all')

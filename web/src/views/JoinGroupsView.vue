@@ -13,6 +13,7 @@ import {
   removeSessionDraft,
   writeSessionDraft,
 } from '../composables/useSessionDraft'
+import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, refreshSchedules, store, toast } from '../stores/app'
 
 const DRAFT_KEY = 'tg_panel_draft_join'
@@ -220,6 +221,14 @@ const schedAccountTags = ref('')
 const savingSched = ref(false)
 
 const healthyAccounts = computed(() => store.accounts.filter((a) => !isAccountUnavailable(a.status)))
+
+useEscapeKey(
+  () => Boolean(showSyncModal.value || showSchedModal.value),
+  () => {
+    if (showSyncModal.value) showSyncModal.value = false
+    else if (showSchedModal.value) showSchedModal.value = false
+  },
+)
 const isAccountScoped = computed(
   () => store.role !== 'admin' && store.allowedTags.length > 0,
 )

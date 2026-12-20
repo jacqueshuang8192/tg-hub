@@ -9,6 +9,7 @@ import { computed, ref, watch } from 'vue'
 import { ArrowRightLeft, CheckCircle2, X } from 'lucide-vue-next'
 import { api, type DialogNoteRecord, type InboxAgentInfo } from '../../api/client'
 import { store, toast } from '../../stores/app'
+import { useEscapeKey } from '../../composables/useEscapeKey'
 import AppSelect from '../AppSelect.vue'
 
 const props = defineProps<{
@@ -20,6 +21,10 @@ const emit = defineEmits<{
   (e: 'close'): void
   (e: 'notes-updated', notes: DialogNoteRecord[]): void
 }>()
+useEscapeKey(
+  () => props.open,
+  () => emit('close'),
+)
 
 const agents = ref<InboxAgentInfo[]>([])
 const loadingAgents = ref(false)

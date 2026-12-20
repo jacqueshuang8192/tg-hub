@@ -9,12 +9,17 @@ import { computed, ref, watch } from 'vue'
 import { Copy, Search } from 'lucide-vue-next'
 import { accountLabel, api, type AccountRecord, type JoinedGroupInfo } from '../../api/client'
 import { store, toast } from '../../stores/app'
+import { useEscapeKey } from '../../composables/useEscapeKey'
 
 const props = defineProps<{
   account: AccountRecord | null
 }>()
 
 const emit = defineEmits<{ (e: 'close'): void }>()
+useEscapeKey(
+  () => Boolean(props.account),
+  () => emit('close'),
+)
 
 const joinedMeta = ref<{
   fetched_at: string

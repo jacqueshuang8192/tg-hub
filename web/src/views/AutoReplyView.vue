@@ -731,7 +731,7 @@ function crmStatusLabel(st?: string): string {
             </div>
           </div>
 
-          <div class="rounded-[6px] border border-[var(--border)] bg-[var(--surface-alt)]/70 p-3 space-y-2">
+          <div class="rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/70 p-3 space-y-2">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <label class="flex cursor-pointer items-center gap-2 text-xs font-medium text-[var(--ink)]">
                 <input v-model="ruleAiEnabled" type="checkbox" />

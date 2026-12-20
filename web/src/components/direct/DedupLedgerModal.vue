@@ -8,12 +8,17 @@ import { ref, watch } from 'vue'
 import { Ban, Download, Search, Upload } from 'lucide-vue-next'
 import { api, type DedupEntry } from '../../api/client'
 import { refreshDashboard, store, toast } from '../../stores/app'
+import { useEscapeKey } from '../../composables/useEscapeKey'
 
 const props = defineProps<{
   open: boolean
 }>()
 
 const emit = defineEmits<{ (e: 'close'): void }>()
+useEscapeKey(
+  () => props.open,
+  () => emit('close'),
+)
 
 const dedupSearch = ref('')
 const dedupEntries = ref<DedupEntry[]>([])

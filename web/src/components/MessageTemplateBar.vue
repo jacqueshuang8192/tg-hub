@@ -5,6 +5,7 @@
 import { computed, ref } from 'vue'
 import { BookmarkPlus, BookOpen, Download, Pencil, Shuffle, Sparkles, Trash2, Upload, X } from 'lucide-vue-next'
 import { api, type MessageTemplate } from '../api/client'
+import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, refreshTemplates, store, toast } from '../stores/app'
 import AppSelect from './AppSelect.vue'
 
@@ -19,6 +20,13 @@ const emit = defineEmits<{
 
 const showSaveModal = ref(false)
 const showManageModal = ref(false)
+useEscapeKey(
+  () => showSaveModal.value || showManageModal.value,
+  () => {
+    if (showSaveModal.value) showSaveModal.value = false
+    else if (showManageModal.value) showManageModal.value = false
+  },
+)
 const editingTemplateId = ref<string | null>(null)
 const tplName = ref('')
 const tplCategory = ref<'all' | 'broadcast' | 'direct'>(props.category)

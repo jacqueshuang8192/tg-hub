@@ -18,6 +18,7 @@ import {
   Upload,
 } from 'lucide-vue-next'
 import { api, type KnowledgeBaseEntry } from '../../api/client'
+import { useEscapeKey } from '../../composables/useEscapeKey'
 import { askConfirm, store, toast } from '../../stores/app'
 
 const emit = defineEmits<{ (e: 'update:enabled-count', count: number): void }>()
@@ -39,6 +40,12 @@ const showKbImportModal = ref(false)
 const kbImportText = ref('')
 const kbImportCategory = ref('产品与定价')
 const kbImporting = ref(false)
+useEscapeKey(
+  () => showKbImportModal.value,
+  () => {
+    showKbImportModal.value = false
+  },
+)
 
 // 知识库在线匹配模拟器状态
 const kbTestQuery = ref('')
@@ -345,7 +352,7 @@ async function runKbTest() {
                   <button
                     type="button"
                     class="btn btn-xs"
-                    :class="k.enabled ? '!bg-[#dcf2e7] !text-[#0a6b48]' : ''"
+                    :class="k.enabled ? '!bg-[#dcf2e7] !text-[#0a6b48] dark:!bg-emerald-500/20 dark:!text-emerald-200' : ''"
                     @click="toggleKbEntry(k)"
                   >
                     <Power class="h-3 w-3" />

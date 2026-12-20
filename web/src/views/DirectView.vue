@@ -39,6 +39,7 @@ import {
   removeSessionDraft,
   writeSessionDraft,
 } from '../composables/useSessionDraft'
+import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, refreshDashboard, store, toast } from '../stores/app'
 
 type DirectMode = 'batch' | 'watch' | 'keyword' | 'list'
@@ -166,6 +167,13 @@ const testSendAccountId = ref('')
 const testSending = ref(false)
 const healthyAccounts = computed(() => store.accounts.filter((a) => !isAccountUnavailable(a.status)))
 const canClearDedup = computed(() => store.role === 'admin' || store.allowedTags.length === 0)
+
+useEscapeKey(
+  () => showTestSend.value,
+  () => {
+    showTestSend.value = false
+  },
+)
 
 function openTestSendModal() {
   if (!testSendAccountId.value || !healthyAccounts.value.some((a) => a.id === testSendAccountId.value)) {
