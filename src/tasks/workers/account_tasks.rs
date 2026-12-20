@@ -234,6 +234,8 @@ pub(super) async fn run_restriction_check(
                 fresh_acc.restriction_until = res.until;
                 if res.status == "登录失效" {
                     fresh_acc.status = "登录失效".into();
+                } else if res.status == "疑似冻结" {
+                    fresh_acc.status = "疑似冻结".into();
                 }
                 fresh_acc.updated_at = now_str();
                 let _ = mgr.storage.upsert_account(&fresh_acc);

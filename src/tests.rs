@@ -15190,3 +15190,230 @@ async fn test_round82_rfc6750_bearer_referer_csrf_parser_proxy80_session_and_lim
     cancel.cancel();
     assert!(!sleep_with_countdown(u64::MAX, &cancel, |_| {}).await);
 }
+
+#[tokio::test]
+async fn test_round84_scoped_dashboard_analytics_isolation_and_frozen_recount() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, Query, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::groups::{PrecheckLinksReq, precheck_links};
+    use crate::api::system::{DashboardQuery, dashboard_handler};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, ConnectionMode, ProxyType, SseEvent, TaskKind,
+        TaskRecord,
+    };
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r84_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _sse_rx) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks: Arc::clone(&tasks),
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    let now = now_str();
+    let shared_proxy = AccountConnection {
+        mode: ConnectionMode::Proxy,
+        proxy_type: ProxyType::Socks5,
+        addr: "10.0.84.1".into(),
+        port: 1080,
+        username: String::new(),
+        password: String::new(),
+        password_required: false,
+    };
+    let mk_acc = |id: &str, phone: &str, status: &str, tag: &str| AccountRecord {
+        id: id.into(),
+        session_path: tmp.join(format!("{id}.session")).to_string_lossy().to_string(),
+        json_path: tmp.join(format!("{id}.json")).to_string_lossy().to_string(),
+        phone: phone.into(),
+        fingerprint: format!("fp-{id}"),
+        name: id.into(),
+        username: id.into(),
+        status: status.into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: shared_proxy.clone(),
+        remark: String::new(),
+        tags: vec![tag.into()],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let acc_a = mk_acc("acc_r84_a", "+8613800008401", "可用", "team_a");
+    let acc_b = mk_acc("acc_r84_b", "+8613800008402", "可用", "team_b");
+    let acc_frozen1 = mk_acc("acc_r84_f1", "+8613800008403", "疑似冻结", "team_a");
+    let acc_frozen2 = mk_acc("acc_r84_f2", "+8613800008404", "疑似冻结", "team_a");
+    let acc_frozen3 = mk_acc("acc_r84_f3", "+8613800008405", "疑似冻结", "team_a");
+    for a in [&acc_a, &acc_b, &acc_frozen1, &acc_frozen2, &acc_frozen3] {
+        storage.upsert_account(a).unwrap();
+    }
+
+    // 写入 team_a 与 team_b 的日志（含 team_a 的疑似冻结登录检测日志与 team_b 的群发失败明细）
+    storage
+        .append_log_with_operator(&acc_a.phone, "批量群发 · A组", "成功", "ok", "op_a")
+        .unwrap();
+    storage
+        .append_log_with_operator(&acc_frozen1.phone, "登录检测", "疑似冻结", "FROZEN_METHOD_INVALID", "op_a")
+        .unwrap();
+    storage
+        .append_log_with_operator(&acc_b.phone, "批量群发 · B组私密", "失败", "CHAT_WRITE_FORBIDDEN", "op_b")
+        .unwrap();
+
+    // 为 team_b 创建含 2 次失败的群发任务（形成死群诊断）
+    let mut task_b = TaskRecord {
+        id: "task_r84_b".into(),
+        name: "B组私密群发".into(),
+        kind: TaskKind::Broadcast,
+        status: "完成（有失败）".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 2,
+        processed: 2,
+        succeeded: 0,
+        failed: 2,
+        skipped: 0,
+        config: serde_json::json!({
+            "targets": [{
+                "account_id": acc_b.id,
+                "account_label": acc_b.phone,
+                "group_id": -100840099,
+                "group_title": "B组绝密群",
+                "group_type": "超级群"
+            }]
+        }),
+        stats: serde_json::json!({}),
+    };
+    storage.create_task(&task_b).unwrap();
+    tasks.record_item(&task_b.id, "r1", 1, &acc_b.phone, "第1轮 · B组绝密群", "失败", "CHAT_WRITE_FORBIDDEN");
+    tasks.record_item(&task_b.id, "r2", 2, &acc_b.phone, "第2轮 · B组绝密群", "失败", "CHAT_WRITE_FORBIDDEN");
+
+    // 1. 标签隔离主体 op_a 访问 dashboard_handler：
+    //    绝不泄露 team_b 手机号（account_stats）、op_b 工作量（operator_workload）与 B组绝密群（dead_groups）；
+    //    同时疑似冻结账号不计入 proxy_overloads（仅 1 个可用号，未达 4 号阈值），且疑似冻结日志计入 failure_reasons！
+    let scoped_a = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["team_a".into()],
+    };
+    let dash = dashboard_handler(
+        State(state.clone()),
+        Extension(scoped_a.clone()),
+        Query(DashboardQuery { days: Some(7) }),
+    )
+    .await
+    .unwrap()
+    .0;
+
+    let acc_stats_str = dash["account_stats"].to_string();
+    assert!(acc_stats_str.contains(&acc_a.phone));
+    assert!(
+        !acc_stats_str.contains(&acc_b.phone),
+        "scoped dashboard must not leak team_b phone in account_stats: {acc_stats_str}"
+    );
+    let ops_str = dash["operator_workload"].to_string();
+    assert!(
+        !ops_str.contains("op_b"),
+        "scoped dashboard must not leak team_b operator_workload: {ops_str}"
+    );
+    let dead_str = dash["dead_groups"].to_string();
+    assert!(
+        !dead_str.contains("B组绝密群"),
+        "scoped dashboard must not leak team_b dead_groups: {dead_str}"
+    );
+    assert_eq!(
+        dash["proxy_overloads"].as_array().unwrap().len(),
+        0,
+        "frozen accounts must not inflate proxy_overloads"
+    );
+    let fail_reasons_str = dash["failure_reasons"].to_string();
+    assert!(
+        fail_reasons_str.contains("账号失效 / 掉线"),
+        "frozen login check log must be classified into failure_reasons: {fail_reasons_str}"
+    );
+
+    // 2. recount_task_from_items 将「疑似冻结」计入 processed 与 failed
+    task_b.id = "task_r84_login".into();
+    task_b.kind = TaskKind::LoginCheck;
+    task_b.total = 2;
+    task_b.processed = 0;
+    task_b.succeeded = 0;
+    task_b.failed = 0;
+    storage.create_task(&task_b).unwrap();
+    tasks.record_item(&task_b.id, "acc:1", 0, "ok_acc", "登录检测", "可用", "有效");
+    tasks.record_item(&task_b.id, "acc:2", 1, "fr_acc", "登录检测", "疑似冻结", "FROZEN");
+    tasks.recount_task_from_items(&mut task_b);
+    assert_eq!(task_b.processed, 2);
+    assert_eq!(task_b.succeeded, 1);
+    assert_eq!(task_b.failed, 1);
+
+    // 3. precheck_links 拒绝「疑似冻结」探测号
+    let pre_err = precheck_links(
+        State(state),
+        Extension(scoped_a),
+        Json(PrecheckLinksReq {
+            account_id: acc_frozen1.id.clone(),
+            text: "@testgroup_r84".into(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(pre_err.into_response().status(), StatusCode::BAD_REQUEST);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

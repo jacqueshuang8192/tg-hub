@@ -109,7 +109,22 @@ pub async fn dashboard_handler(
                 .collect()
         };
         let (dedup_sent, dedup_pending) = storage.dedup_stats()?;
-        let mut analytics = storage.compute_dashboard_analytics(days, &accounts, &presets)?;
+        let allowed_task_ids: std::collections::HashSet<String> =
+            tasks.iter().map(|t| t.id.clone()).collect();
+        let analytics_scope = if principal_for_dash.is_account_scoped() {
+            Some(crate::storage::DashboardAnalyticsScope {
+                principal_username: &principal_for_dash.username,
+                allowed_task_ids: &allowed_task_ids,
+            })
+        } else {
+            None
+        };
+        let mut analytics = storage.compute_dashboard_analytics_scoped(
+            days,
+            &accounts,
+            &presets,
+            analytics_scope,
+        )?;
         if is_support {
             analytics.dead_groups.clear();
         }

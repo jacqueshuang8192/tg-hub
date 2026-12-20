@@ -200,7 +200,7 @@ pub(super) async fn run_profile_edit(
             fresh.name = u.name;
             fresh.username = u.username;
             fresh.about = u.about;
-            if fresh.status != "登录失效" {
+            if !matches!(fresh.status.as_str(), "登录失效" | "疑似冻结") {
                 fresh.status = u.status;
             }
             fresh.updated_at = now_str();

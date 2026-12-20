@@ -61,8 +61,10 @@ pub async fn precheck_links(
         .get_account(acc_id)?
         .ok_or_else(|| AppError::not_found("指定的探测账号不存在"))?;
     principal.ensure_account_access(&account)?;
-    if account.status == "登录失效" {
-        return Err(AppError::bad_request("该探测账号已登录失效，请换一个健康账号。"));
+    if matches!(account.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request(
+            "该探测账号已登录失效或疑似冻结，请换一个健康账号。",
+        ));
     }
     let settings = state.storage.get_settings()?;
     let lease = match state

@@ -1059,13 +1059,18 @@ pub async fn import_lead_pool(
                 .storage
                 .list_accounts()?
                 .into_iter()
-                .find(|a| a.status != "登录失效" && principal.allows_account(a))
+                .find(|a| {
+                    !matches!(a.status.as_str(), "登录失效" | "疑似冻结")
+                        && principal.allows_account(a)
+                })
                 .ok_or_else(|| {
                     AppError::bad_request("解析 @用户名需要至少一个授权范围内的健康账号，请先导入可用账号。")
                 })?
         };
-        if probe_acc.status == "登录失效" {
-            return Err(AppError::bad_request("所选解析账号已登录失效，请换一个健康账号。"));
+        if matches!(probe_acc.status.as_str(), "登录失效" | "疑似冻结") {
+            return Err(AppError::bad_request(
+                "所选解析账号已登录失效或疑似冻结，请换一个健康账号。",
+            ));
         }
         let settings = state.storage.get_settings()?;
         let lease = match state
@@ -2382,7 +2387,11 @@ pub async fn dedup_add_blacklist(
                 .iter()
                 .find(|a| a.status == "可用")
                 .cloned()
-                .or_else(|| scoped_accs.into_iter().find(|a| a.status != "登录失效"))
+                .or_else(|| {
+                    scoped_accs
+                        .into_iter()
+                        .find(|a| !matches!(a.status.as_str(), "登录失效" | "疑似冻结"))
+                })
         };
         if let Some(acc) = resolver_acc {
             let settings = state.storage.get_settings()?;

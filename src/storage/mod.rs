@@ -2201,7 +2201,16 @@ impl Storage {
             let is_ok = matches!(entry.state.as_str(), "成功" | "正常" | "可用");
             let is_fail = matches!(
                 entry.state.as_str(),
-                "失败" | "结果未知" | "未完成" | "登录失效" | "双向受限" | "永久受限" | "检测失败"
+                "失败"
+                    | "结果未知"
+                    | "未完成"
+                    | "登录失效"
+                    | "疑似冻结"
+                    | "双向受限"
+                    | "永久受限"
+                    | "检测失败"
+                    | "连接失败"
+                    | "连接超时"
             );
             if let Some(slot) = by_day.get_mut(day) {
                 slot.0 += 1;
@@ -2258,12 +2267,35 @@ impl Storage {
         accounts: &[AccountRecord],
         presets: &[TargetPreset],
     ) -> AppResult<DashboardAnalytics> {
+        self.compute_dashboard_analytics_scoped(days, accounts, presets, None)
+    }
+
+    /// 带可选标签隔离租户上下文的首页深度运营报表聚合：
+    /// 当 `scope` 非空时，严格将趋势日志、账号榜单、操作人工作量、失败根因与死群诊断限定在当前租户授权的账号与任务范围内。
+    pub fn compute_dashboard_analytics_scoped(
+        &self,
+        days: usize,
+        accounts: &[AccountRecord],
+        presets: &[TargetPreset],
+        scope: Option<DashboardAnalyticsScope<'_>>,
+    ) -> AppResult<DashboardAnalytics> {
         let logs = self.read_logs(15000)?;
         let settings = self.get_settings().unwrap_or_default();
         let n = days.clamp(1, 30);
         let now_dt = Local::now().naive_local();
         let today = now_dt.date();
         let today_str = today.format("%Y-%m-%d").to_string();
+
+        let scoped_phones: Option<HashSet<String>> = scope.as_ref().map(|_| {
+            accounts
+                .iter()
+                .map(|a| a.phone.trim().to_ascii_lowercase())
+                .filter(|p| !p.is_empty())
+                .collect()
+        });
+        let scoped_user_lower: Option<String> = scope
+            .as_ref()
+            .map(|s| s.principal_username.trim().to_ascii_lowercase());
 
         let mut date_order = Vec::with_capacity(n);
         let mut by_day: HashMap<String, (usize, usize, usize)> = HashMap::new();
@@ -2287,10 +2319,33 @@ impl Storage {
             if !by_day.contains_key(day) {
                 continue;
             }
+            if let Some(ref phones) = scoped_phones {
+                let p = entry.phone.trim().to_ascii_lowercase();
+                let visible = if p.is_empty() || p == "-" {
+                    scoped_user_lower
+                        .as_deref()
+                        .filter(|u| !u.is_empty())
+                        .is_some_and(|u| entry.operator.trim().to_ascii_lowercase() == u)
+                } else {
+                    phones.contains(&p)
+                };
+                if !visible {
+                    continue;
+                }
+            }
             let is_ok = matches!(entry.state.as_str(), "成功" | "正常" | "可用");
             let is_fail = matches!(
                 entry.state.as_str(),
-                "失败" | "结果未知" | "未完成" | "登录失效" | "双向受限" | "永久受限" | "检测失败"
+                "失败"
+                    | "结果未知"
+                    | "未完成"
+                    | "登录失效"
+                    | "疑似冻结"
+                    | "双向受限"
+                    | "永久受限"
+                    | "检测失败"
+                    | "连接失败"
+                    | "连接超时"
             );
             if let Some(slot) = by_day.get_mut(day) {
                 slot.0 += 1;
@@ -2548,6 +2603,11 @@ impl Storage {
         let mut fail_groups: HashMap<String, (String, usize, String, String)> = HashMap::new();
         if let Ok(failed_items) = self.list_failed_broadcast_items(&since_ts, 40) {
             for it in failed_items {
+                if let Some(ref sc) = scope {
+                    if !sc.allowed_task_ids.contains(&it.task_id) {
+                        continue;
+                    }
+                }
                 let clean_title = strip_broadcast_round_prefix(&it.target_label).trim();
                 if clean_title.is_empty() {
                     continue;
@@ -2760,7 +2820,7 @@ impl Storage {
             .collect();
         let mut ep_accounts: HashMap<String, Vec<String>> = HashMap::new();
         for acc in accounts {
-            if acc.status == "登录失效" {
+            if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
                 continue;
             }
             let ep_opt = match acc.connection.mode {
@@ -2828,6 +2888,13 @@ impl Storage {
             proxy_overloads,
         })
     }
+}
+
+/// 首页深度运营分析的租户标签隔离上下文（限定日志、死群诊断与工作量仅统计授权账号与任务）。
+#[derive(Debug, Clone, Copy)]
+pub struct DashboardAnalyticsScope<'a> {
+    pub principal_username: &'a str,
+    pub allowed_task_ids: &'a HashSet<String>,
 }
 
 /// 首页深度运营分析汇总结果。
