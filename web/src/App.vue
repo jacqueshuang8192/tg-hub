@@ -292,6 +292,7 @@ const currentGroupTitle = computed(
 const runningCount = computed(
   () => store.tasks.filter((t) => ['执行中', '正在停止'].includes(t.status)).length,
 )
+const dueFollowUpsCount = computed(() => store.dashboard?.due_follow_ups || 0)
 
 function readTabFromHash(): string {
   const raw = window.location.hash.replace(/^#\/?/, '').trim()
@@ -564,6 +565,18 @@ onBeforeUnmount(() => {
               <span
                 v-if="item.key === 'tasks' && runningCount > 0 && railCollapsed"
                 class="hidden h-2 w-2 rounded-full bg-[var(--accent)] lg:absolute lg:right-2.5 lg:top-2.5 lg:block"
+              ></span>
+              <span
+                v-if="item.key === 'history' && dueFollowUpsCount > 0 && !railCollapsed"
+                class="tabular-nums rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-white"
+                :title="`${dueFollowUpsCount} 条预约回访已到期`"
+              >
+                {{ dueFollowUpsCount > 99 ? '99+' : dueFollowUpsCount }}
+              </span>
+              <span
+                v-if="item.key === 'history' && dueFollowUpsCount > 0 && railCollapsed"
+                class="hidden h-2 w-2 rounded-full bg-amber-500 lg:absolute lg:right-2.5 lg:top-2.5 lg:block"
+                :title="`${dueFollowUpsCount} 条预约回访已到期`"
               ></span>
             </button>
           </div>

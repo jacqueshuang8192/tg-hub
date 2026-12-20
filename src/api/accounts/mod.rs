@@ -355,6 +355,29 @@ pub struct UpdateTagsReq {
     pub tags: Vec<String>,
 }
 
+/// 校验标签隔离主体修改账号标签后，账号仍至少保留一个授权标签，防止误删导致账号脱离当前分组视野。
+pub fn ensure_scoped_tags_retained(
+    principal: &AuthPrincipal,
+    next_tags: &[String],
+) -> AppResult<()> {
+    if !principal.is_account_scoped() {
+        return Ok(());
+    }
+    let has_allowed = next_tags.iter().any(|t| {
+        principal
+            .allowed_tags
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(t))
+    });
+    if !has_allowed {
+        return Err(AppError::forbidden(format!(
+            "账号标签隔离模式下，修改后至少须保留一个授权标签（{}），防止账号脱离当前分组视野",
+            principal.allowed_tags.join(" / ")
+        )));
+    }
+    Ok(())
+}
+
 /// 更新单个账号的分组标签。
 pub async fn update_tags(
     State(state): State<AppState>,
@@ -367,7 +390,9 @@ pub async fn update_tags(
         .get_account(&id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
-    acc.tags = normalize_tags(&req.tags);
+    let next_tags = normalize_tags(&req.tags);
+    ensure_scoped_tags_retained(&principal, &next_tags)?;
+    acc.tags = next_tags;
     acc.updated_at = now_str();
     state.storage.upsert_account(&acc)?;
     state.tasks.emit_account(&acc);
@@ -438,16 +463,27 @@ pub async fn batch_update_tags(
         return Err(AppError::bad_request("标签流转请至少填写要移除的旧标签或要追加的新标签"));
     }
     principal.ensure_account_ids_access(&state.storage, &req.account_ids)?;
-    let mut updated = 0usize;
+    // 先预计算全部账号的新标签并做标签隔离保留校验，保证批量修改原子通过或原子拒绝
+    let mut planned: Vec<(AccountRecord, Vec<String>)> = Vec::with_capacity(req.account_ids.len());
     for id in &req.account_ids {
-        if let Some(mut acc) = state.storage.get_account(id)? {
-            acc.tags =
-                apply_account_tag_mutation(acc.tags, &req.mode, &req.tags, &req.remove_tags);
-            acc.updated_at = now_str();
-            state.storage.upsert_account(&acc)?;
-            state.tasks.emit_account(&acc);
-            updated += 1;
+        if let Some(acc) = state.storage.get_account(id)? {
+            let next_tags = apply_account_tag_mutation(
+                acc.tags.clone(),
+                &req.mode,
+                &req.tags,
+                &req.remove_tags,
+            );
+            ensure_scoped_tags_retained(&principal, &next_tags)?;
+            planned.push((acc, next_tags));
         }
+    }
+    let mut updated = 0usize;
+    for (mut acc, next_tags) in planned {
+        acc.tags = next_tags;
+        acc.updated_at = now_str();
+        state.storage.upsert_account(&acc)?;
+        state.tasks.emit_account(&acc);
+        updated += 1;
     }
     Ok(Json(json!({ "updated": updated })))
 }

@@ -468,12 +468,44 @@ pub struct SaveGroupMetaReq {
     pub note: String,
 }
 
+/// 校验标签隔离主体是否拥有修改指定群组资产标注的权限（仅允许修改受权账号已加入的群组）。
+pub fn ensure_scoped_group_ids_access(
+    storage: &crate::storage::Storage,
+    principal: &AuthPrincipal,
+    group_ids: &[i64],
+) -> AppResult<()> {
+    if !principal.is_account_scoped() {
+        return Ok(());
+    }
+    let mut allowed_gids: HashSet<i64> = HashSet::new();
+    for acc in storage.list_accounts()? {
+        if !principal.allows_account(&acc) {
+            continue;
+        }
+        if let Ok(Some((_, _, _, groups))) = storage.get_joined_groups_cache(&acc.id) {
+            for g in groups {
+                allowed_gids.insert(g.id);
+            }
+        }
+    }
+    for &gid in group_ids {
+        if !allowed_gids.contains(&gid) {
+            return Err(AppError::forbidden(format!(
+                "账号标签隔离模式下无权修改未授权群组 ({gid}) 的资产标注"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// 更新群组资产库中指定群组的标签与备注。
 pub async fn save_group_meta(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(group_id): Path<i64>,
     Json(req): Json<SaveGroupMetaReq>,
 ) -> AppResult<Json<crate::models::GroupAnnotation>> {
+    ensure_scoped_group_ids_access(&state.storage, &principal, &[group_id])?;
     let ann = crate::models::GroupAnnotation {
         group_id,
         tags: normalize_group_tags(&req.tags),
@@ -501,11 +533,13 @@ fn default_batch_add() -> String {
 /// 批量为多个群组追加、覆盖或移除资产标签。
 pub async fn batch_update_group_tags(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchGroupTagsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     if req.group_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选需要打标的群组"));
     }
+    ensure_scoped_group_ids_access(&state.storage, &principal, &req.group_ids)?;
     let clean_tags = normalize_group_tags(&req.tags);
     let existing_map: std::collections::HashMap<i64, crate::models::GroupAnnotation> = state
         .storage

@@ -84,6 +84,19 @@ fn auto_claim_and_advance_crm(
     } else {
         false
     };
+    if crm_advanced {
+        crate::notify::emit_business_event_async(
+            state.storage.clone(),
+            "lead_status_changed",
+            json!({
+                "user_id": dialog_id,
+                "status": "replied",
+                "source": "inbox_reply",
+                "account_id": account_id,
+                "operator": op,
+            }),
+        );
+    }
     (auto_claimed, crm_advanced)
 }
 

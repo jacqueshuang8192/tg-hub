@@ -15,6 +15,7 @@ import {
   Download,
   FileSpreadsheet,
   FolderOpen,
+  MessageSquare,
   Pencil,
   RefreshCw,
   RotateCcw,
@@ -472,6 +473,20 @@ async function updateLeadStatus(e: LeadPoolEntry, nextStatus: LeadCrmStatus) {
     e.status = prev
     toast(err.message || '更新线索状态失败', 'error')
   }
+}
+
+function openChatWithLead(e: LeadPoolEntry) {
+  const uname = (e.username || '').trim().replace(/^@/, '')
+  if (!uname) return toast('该线索无 @用户名，无法直接解析对话', 'info')
+  const acc =
+    store.accounts.find((a) => a.status === '可用') ||
+    store.accounts.find((a) => a.status !== '登录失效') ||
+    store.accounts[0]
+  if (!acc) return toast('请先导入至少一个可用账号后再发起私聊', 'error')
+  store.historyOpenInbox = false
+  store.historyAccountId = acc.id
+  store.historyResolveUsername = uname
+  emit('navigate', 'history')
 }
 
 function openNoteEditor(e: LeadPoolEntry) {
@@ -1343,6 +1358,14 @@ function activityBadgeClass(label?: string): string {
                 </td>
                 <td class="text-right">
                   <div class="inline-flex items-center gap-1">
+                    <button
+                      v-if="e.username"
+                      class="btn btn-xs"
+                      :title="`携带 @${e.username} 直达聊天窗发起 1 对 1 私聊`"
+                      @click="openChatWithLead(e)"
+                    >
+                      <MessageSquare class="h-3 w-3" />
+                    </button>
                     <button class="btn btn-xs" title="编辑标签与跟进备注" @click="openNoteEditor(e)">
                       <Pencil class="h-3 w-3" />
                     </button>

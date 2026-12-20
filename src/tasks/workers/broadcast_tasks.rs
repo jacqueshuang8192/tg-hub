@@ -72,62 +72,30 @@ pub(crate) fn is_target_assigned_in_round(
     candidates[pick] == t_idx
 }
 
-/// 群发定时自毁（发后 N 秒自动撤回广告消息）：独立后台协程等待到期后重新租用共享长连接执行撤回并落审计日志。
-fn spawn_timed_auto_delete(
-    mgr: Arc<TaskManager>,
-    account: crate::models::AccountRecord,
-    settings: Arc<crate::models::AppSettings>,
-    peer_ref: grammers_session::types::PeerRef,
+/// 群发定时自毁（发后 N 秒自动撤回广告消息）：持久化写入调度器待撤回队列，容器重启后仍按期执行不丢失。
+fn schedule_durable_auto_delete(
+    mgr: &TaskManager,
+    account_id: &str,
+    group_id: i64,
+    access_hash: Option<i64>,
     msg_id: i32,
-    group_title: String,
+    group_title: &str,
     delay_secs: u64,
 ) {
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(delay_secs.min(86_400))).await;
-        match mgr.acquire_account_session(&account, &settings).await {
-            Ok(lease) => {
-                match tokio::time::timeout(
-                    Duration::from_secs(15),
-                    lease.client().delete_messages(peer_ref, &[msg_id]),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => {
-                        mgr.append_log(
-                            &account.phone,
-                            &format!("定时自毁 · {group_title}"),
-                            "成功",
-                            &format!("已在曝光 {delay_secs} 秒后自动撤回消息 #{msg_id}"),
-                        );
-                    }
-                    Ok(Err(e)) => {
-                        mgr.append_log(
-                            &account.phone,
-                            &format!("定时自毁 · {group_title}"),
-                            "失败",
-                            &format!("自动撤回消息 #{msg_id} 失败：{e}"),
-                        );
-                    }
-                    Err(_) => {
-                        mgr.append_log(
-                            &account.phone,
-                            &format!("定时自毁 · {group_title}"),
-                            "失败",
-                            &format!("自动撤回消息 #{msg_id} 超时"),
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                mgr.append_log(
-                    &account.phone,
-                    &format!("定时自毁 · {group_title}"),
-                    "失败",
-                    &format!("连接账号执行定时撤回失败：{e}"),
-                );
-            }
-        }
-    });
+    let secs = delay_secs.min(86_400);
+    let delete_at_ts = Utc::now().timestamp().saturating_add(secs as i64);
+    crate::scheduler::enqueue_pending_auto_delete(
+        &mgr.storage,
+        crate::scheduler::PendingAutoDelete {
+            account_id: account_id.to_string(),
+            group_id,
+            access_hash,
+            group_title: group_title.to_string(),
+            msg_id,
+            delay_secs: secs,
+            delete_at_ts,
+        },
+    );
 }
 
 /// 生成群发目标的展示标题（包含轮次与可选论坛子话题编号）。
@@ -819,16 +787,16 @@ pub(super) async fn run_broadcast(
                                 }
                             }
                             if cfg_arc.auto_delete_after_secs > 0 {
-                                if let (Some(new_mid), Some(acc_ref)) = (msg_id, acc_map.get(&aid)) {
+                                if let Some(new_mid) = msg_id {
                                     let secs = cfg_arc.auto_delete_after_secs.min(86_400);
                                     note.push_str(&format!("（将于 {} 秒后自动撤回）", secs));
-                                    spawn_timed_auto_delete(
-                                        Arc::clone(&mgr),
-                                        acc_ref.clone(),
-                                        Arc::clone(&settings),
-                                        peer_ref,
+                                    schedule_durable_auto_delete(
+                                        &mgr,
+                                        &aid,
+                                        target.group_id,
+                                        target.access_hash,
                                         new_mid,
-                                        target.group_title.clone(),
+                                        &target.group_title,
                                         secs,
                                     );
                                 }
@@ -1144,16 +1112,16 @@ pub(super) async fn run_broadcast(
                                 }
                             }
                             if cfg_arc.auto_delete_after_secs > 0 {
-                                if let (Some(new_mid), Some(acc_ref)) = (msg_id, acc_map.get(&aid)) {
+                                if let Some(new_mid) = msg_id {
                                     let secs = cfg_arc.auto_delete_after_secs.min(86_400);
                                     note.push_str(&format!("（将于 {} 秒后自动撤回）", secs));
-                                    spawn_timed_auto_delete(
-                                        Arc::clone(&mgr),
-                                        acc_ref.clone(),
-                                        Arc::clone(&settings),
-                                        peer_ref,
+                                    schedule_durable_auto_delete(
+                                        &mgr,
+                                        &aid,
+                                        target.group_id,
+                                        target.access_hash,
                                         new_mid,
-                                        target.group_title.clone(),
+                                        &target.group_title,
                                         secs,
                                     );
                                 }

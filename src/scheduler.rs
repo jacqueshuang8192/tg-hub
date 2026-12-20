@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDateTime, NaiveTime, Timelike};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -151,6 +152,82 @@ pub fn find_due_dialog_follow_ups(
         .collect()
 }
 
+/// 持久化存储的群发定时自毁（发后 N 秒自动撤回）条目，确保容器重启后仍按期撤回不丢失。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingAutoDelete {
+    pub account_id: String,
+    pub group_id: i64,
+    #[serde(default)]
+    pub access_hash: Option<i64>,
+    pub group_title: String,
+    pub msg_id: i32,
+    pub delay_secs: u64,
+    pub delete_at_ts: i64,
+}
+
+static PENDING_AUTO_DELETE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+const PENDING_AUTO_DELETES_META_KEY: &str = "pending_auto_deletes_json";
+
+/// 将一条群发定时自毁撤回记录原子写入持久化队列（按 `(account_id, group_id, msg_id)` 去重，上限 5000 条）。
+pub fn enqueue_pending_auto_delete(storage: &Storage, entry: PendingAutoDelete) {
+    let lock = PENDING_AUTO_DELETE_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().unwrap();
+    let mut list: Vec<PendingAutoDelete> = storage
+        .get_meta_value(PENDING_AUTO_DELETES_META_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    list.retain(|x| {
+        !(x.account_id == entry.account_id
+            && x.group_id == entry.group_id
+            && x.msg_id == entry.msg_id)
+    });
+    list.push(entry);
+    list.sort_by_key(|x| x.delete_at_ts);
+    if list.len() > 5000 {
+        let drop_n = list.len() - 5000;
+        list.drain(..drop_n);
+    }
+    if let Ok(raw) = serde_json::to_string(&list) {
+        let _ = storage.set_meta_value(PENDING_AUTO_DELETES_META_KEY, &raw);
+    }
+}
+
+/// 原子取出当前已到期（`delete_at_ts <= now_ts`）的待撤回群发消息（单批最多 `max_batch` 条）。
+pub fn pop_due_auto_deletes(
+    storage: &Storage,
+    now_ts: i64,
+    max_batch: usize,
+) -> Vec<PendingAutoDelete> {
+    let lock = PENDING_AUTO_DELETE_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().unwrap();
+    let list: Vec<PendingAutoDelete> = storage
+        .get_meta_value(PENDING_AUTO_DELETES_META_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    if list.is_empty() {
+        return Vec::new();
+    }
+    let mut due = Vec::new();
+    let mut remain = Vec::with_capacity(list.len());
+    for item in list {
+        if item.delete_at_ts <= now_ts && due.len() < max_batch {
+            due.push(item);
+        } else {
+            remain.push(item);
+        }
+    }
+    if !due.is_empty() {
+        if let Ok(raw) = serde_json::to_string(&remain) {
+            let _ = storage.set_meta_value(PENDING_AUTO_DELETES_META_KEY, &raw);
+        }
+    }
+    due
+}
+
 /// 启动后台常驻调度器协程，每 20 秒巡检一次：
 /// 1. 触发到期的一次性或每日循环计划任务（群发 / 登录检测 / 双向检测）；
 /// 2. 主动回收闲置超过 180 秒的聊天连接池会话与过期手机号登录态；
@@ -188,6 +265,73 @@ pub fn spawn_scheduler(
                 info!("reaped {evicted} idle history Telegram connection(s)");
             }
             phone_logins.cleanup_expired().await;
+
+            // 1.5 消费持久化队列中已到期的群发定时自毁撤回（跨容器重启不丢失）
+            let due_deletes = pop_due_auto_deletes(&storage, chrono::Utc::now().timestamp(), 24);
+            if !due_deletes.is_empty() {
+                let st_del = Arc::clone(&storage);
+                let tasks_del = Arc::clone(&tasks);
+                tokio::spawn(async move {
+                    let settings = st_del.get_settings().unwrap_or_default();
+                    for item in due_deletes {
+                        let Ok(Some(acc)) = st_del.get_account(&item.account_id) else {
+                            continue;
+                        };
+                        let Some(peer_ref) = crate::telegram::group_ops::peer_ref_from_parts(
+                            item.group_id,
+                            item.access_hash,
+                        ) else {
+                            continue;
+                        };
+                        match tasks_del.acquire_account_session(&acc, &settings).await {
+                            Ok(lease) => {
+                                match tokio::time::timeout(
+                                    Duration::from_secs(15),
+                                    lease.client().delete_messages(peer_ref, &[item.msg_id]),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(_)) => {
+                                        tasks_del.append_log(
+                                            &acc.phone,
+                                            &format!("定时自毁 · {}", item.group_title),
+                                            "成功",
+                                            &format!(
+                                                "已在曝光 {} 秒后自动撤回消息 #{}",
+                                                item.delay_secs, item.msg_id
+                                            ),
+                                        );
+                                    }
+                                    Ok(Err(e)) => {
+                                        tasks_del.append_log(
+                                            &acc.phone,
+                                            &format!("定时自毁 · {}", item.group_title),
+                                            "失败",
+                                            &format!("自动撤回消息 #{} 失败：{e}", item.msg_id),
+                                        );
+                                    }
+                                    Err(_) => {
+                                        tasks_del.append_log(
+                                            &acc.phone,
+                                            &format!("定时自毁 · {}", item.group_title),
+                                            "失败",
+                                            &format!("自动撤回消息 #{} 超时", item.msg_id),
+                                        );
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                tasks_del.append_log(
+                                    &acc.phone,
+                                    &format!("定时自毁 · {}", item.group_title),
+                                    "失败",
+                                    &format!("连接账号执行定时撤回失败：{e}"),
+                                );
+                            }
+                        }
+                    }
+                });
+            }
 
             // 2. Check due scheduled jobs
             if let Ok(jobs) = storage.list_scheduled_jobs() {

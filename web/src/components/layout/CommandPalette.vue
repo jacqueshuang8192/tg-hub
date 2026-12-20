@@ -94,6 +94,20 @@ const items = computed<PaletteEntry[]>(() => {
   if (store.role !== 'support') {
     list.push(
       {
+        id: 'sub:group_dir',
+        group: '子模块直达',
+        title: '群组资产库（重合群精简 & 防撞车群发）',
+        desc: '跨账号聚合去重查看已加群健康度、批量退群、重合留 1 健康号与导出 CSV',
+        run: () => emit('select-tab', 'group_directory'),
+      },
+      {
+        id: 'sub:relay',
+        group: '子模块直达',
+        title: '7×24 频道/群组搬运与 AI 洗稿',
+        desc: '多源监听搬运、相册合并、可复用预设与读取号/发布号双热备自动接管',
+        run: () => emit('select-tab', 'channel_relay'),
+      },
+      {
         id: 'sub:kb',
         group: '子模块直达',
         title: 'AI 企业知识库 (FAQ) 与在线模拟器',
@@ -150,6 +164,20 @@ const items = computed<PaletteEntry[]>(() => {
       desc: '并发汇总多账号未读私聊与 777000 官方验证码，点击卡片就地回复',
       run: () => {
         store.historyOpenInbox = true
+        emit('select-tab', 'history')
+      },
+    },
+    {
+      id: 'act:followup',
+      group: '快捷操作',
+      title:
+        (store.dashboard?.due_follow_ups || 0) > 0
+          ? `打开待回访队列（${store.dashboard?.due_follow_ups} 条已到期）`
+          : '打开待回访队列（SLA 等待最久优先）',
+      desc: '切入全号聚合收件箱并自动筛选已设定预约回访的客户对话',
+      run: () => {
+        store.historyOpenInbox = true
+        store.historyOpenFollowUp = true
         emit('select-tab', 'history')
       },
     },

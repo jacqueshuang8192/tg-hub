@@ -69,9 +69,14 @@ function toggleEditSchedTag(t: string) {
 }
 
 function supportsDynamicTags(jobType: ScheduledJob['job_type']) {
-  return ['login_check', 'restriction_check', 'warmup', 'join_groups', 'lead_followup'].includes(
-    jobType,
-  )
+  return [
+    'login_check',
+    'restriction_check',
+    'sync_groups',
+    'warmup',
+    'join_groups',
+    'lead_followup',
+  ].includes(jobType)
 }
 
 async function saveEditedSchedule() {

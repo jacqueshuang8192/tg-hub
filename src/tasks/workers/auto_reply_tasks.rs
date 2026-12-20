@@ -449,7 +449,7 @@ pub(super) async fn run_auto_reply(
         }
 
         let mut active_sessions = 0usize;
-        let mut standby_replacements_needed: Vec<String> = Vec::new();
+        let mut standby_replacements_needed: Vec<(String, Vec<BroadcastTarget>)> = Vec::new();
         for sess in sessions.iter_mut() {
             if cancel.is_cancelled()
                 || sess.consecutive_errors >= 8
@@ -581,6 +581,10 @@ pub(super) async fn run_auto_reply(
                 mgr.record_account_runtime_issue_from_note(&sess.account_id, &fatal);
                 sess.retired_reason = Some(fatal.clone());
                 active_sessions = active_sessions.saturating_sub(1);
+                standby_replacements_needed.push((
+                    sess.label.clone(),
+                    sess.group_peers.iter().map(|(gt, _)| gt.clone()).collect(),
+                ));
                 mgr.append_log(&sess.phone, "私聊自动回复", "失败", &fatal);
                 emit_alert_async(
                     Arc::clone(&mgr.storage),
@@ -608,7 +612,10 @@ pub(super) async fn run_auto_reply(
                         "失败",
                         "连续 8 次拉取私聊失败，已自动隔离并断开该监听账号",
                     );
-                    standby_replacements_needed.push(sess.label.clone());
+                    standby_replacements_needed.push((
+                        sess.label.clone(),
+                        sess.group_peers.iter().map(|(gt, _)| gt.clone()).collect(),
+                    ));
                 }
                 continue;
             }
@@ -651,7 +658,23 @@ pub(super) async fn run_auto_reply(
                         updated_at: now_ts_str,
                     }]);
                 }
-                let _ = mgr.storage.advance_lead_status_if_present(uid, "replied");
+                if mgr
+                    .storage
+                    .advance_lead_status_if_present(uid, "replied")
+                    .unwrap_or(false)
+                {
+                    emit_business_event_async(
+                        mgr.storage.clone(),
+                        "lead_status_changed",
+                        serde_json::json!({
+                            "user_id": uid,
+                            "status": "replied",
+                            "source": "auto_reply_inbound",
+                            "account_id": sess.account_id,
+                            "account_phone": sess.phone,
+                        }),
+                    );
+                }
                 emit_business_event_async(
                     mgr.storage.clone(),
                     "inbound_dm",
@@ -1020,6 +1043,13 @@ pub(super) async fn run_auto_reply(
                             now_ts,
                         );
                         let _ = mark_dialog_read(&sess_client, peer_ref).await;
+                        let prev_lead_status = mgr
+                            .storage
+                            .get_lead_by_user_id(uid)
+                            .ok()
+                            .flatten()
+                            .map(|l| l.status)
+                            .unwrap_or_default();
                         let crm_summary = apply_rule_crm_and_assign_actions(
                             &mgr.storage,
                             &sess.account_id,
@@ -1029,6 +1059,25 @@ pub(super) async fn run_auto_reply(
                             &sender_name,
                             rule,
                         );
+                        if !rule.auto_lead_status.trim().is_empty() {
+                            if let Ok(Some(after_lead)) = mgr.storage.get_lead_by_user_id(uid) {
+                                if after_lead.status != prev_lead_status {
+                                    emit_business_event_async(
+                                        mgr.storage.clone(),
+                                        "lead_status_changed",
+                                        serde_json::json!({
+                                            "user_id": uid,
+                                            "previous_status": prev_lead_status,
+                                            "status": after_lead.status,
+                                            "tag": after_lead.tag,
+                                            "source": "auto_reply_rule",
+                                            "rule_name": rule.name,
+                                            "account_id": sess.account_id,
+                                        }),
+                                    );
+                                }
+                            }
+                        }
                         task.succeeded += 1;
                         let preview_in: String = incoming_text.chars().take(40).collect();
                         let note = if crm_summary.is_empty() {
@@ -1081,7 +1130,10 @@ pub(super) async fn run_auto_reply(
                             }
                             sess.retired_reason = Some(fatal.clone());
                             active_sessions = active_sessions.saturating_sub(1);
-                            standby_replacements_needed.push(sess.label.clone());
+                            standby_replacements_needed.push((
+                                sess.label.clone(),
+                                sess.group_peers.iter().map(|(gt, _)| gt.clone()).collect(),
+                            ));
                             emit_alert_async(
                                 Arc::clone(&mgr.storage),
                                 "account_error",
@@ -1446,6 +1498,16 @@ pub(super) async fn run_auto_reply(
                                     &rule.id,
                                     now_ts,
                                 );
+                                let prev_grp_lead_status = if s_uid > 0 {
+                                    mgr.storage
+                                        .get_lead_by_user_id(s_uid)
+                                        .ok()
+                                        .flatten()
+                                        .map(|l| l.status)
+                                        .unwrap_or_default()
+                                } else {
+                                    String::new()
+                                };
                                 let crm_summary = if s_uid > 0 {
                                     apply_rule_crm_and_assign_actions(
                                         &mgr.storage,
@@ -1459,6 +1521,26 @@ pub(super) async fn run_auto_reply(
                                 } else {
                                     String::new()
                                 };
+                                if s_uid > 0 && !rule.auto_lead_status.trim().is_empty() {
+                                    if let Ok(Some(after_lead)) = mgr.storage.get_lead_by_user_id(s_uid) {
+                                        if after_lead.status != prev_grp_lead_status {
+                                            emit_business_event_async(
+                                                mgr.storage.clone(),
+                                                "lead_status_changed",
+                                                serde_json::json!({
+                                                    "user_id": s_uid,
+                                                    "previous_status": prev_grp_lead_status,
+                                                    "status": after_lead.status,
+                                                    "tag": after_lead.tag,
+                                                    "source": "auto_reply_group_rule",
+                                                    "rule_name": rule.name,
+                                                    "group_title": gt.group_title,
+                                                    "account_id": sess.account_id,
+                                                }),
+                                            );
+                                        }
+                                    }
+                                }
                                 task.succeeded += 1;
                                 let preview_in: String = g_text.chars().take(40).collect();
                                 let note = if crm_summary.is_empty() {
@@ -1513,7 +1595,10 @@ pub(super) async fn run_auto_reply(
                                     }
                                     sess.retired_reason = Some(fatal.clone());
                                     active_sessions = active_sessions.saturating_sub(1);
-                                    standby_replacements_needed.push(sess.label.clone());
+                                    standby_replacements_needed.push((
+                                        sess.label.clone(),
+                                        sess.group_peers.iter().map(|(gt, _)| gt.clone()).collect(),
+                                    ));
                                     emit_alert_async(
                                         Arc::clone(&mgr.storage),
                                         "account_error",
@@ -1538,10 +1623,10 @@ pub(super) async fn run_auto_reply(
             }
         }
 
-        // 7×24 热备池自动接管：若有监听账号因异常隔离且配置了热备标签池，立即拉起健康替补号无缝接入
+        // 7×24 热备池自动接管：若有监听账号因异常隔离且配置了热备标签池，立即拉起健康替补号无缝接入（并继承原号群答疑目标）
         if !standby_replacements_needed.is_empty() && !cfg.standby_tag.trim().is_empty() {
             let cur_settings = mgr.storage.get_settings().unwrap_or_default();
-            for dead_label in standby_replacements_needed {
+            for (dead_label, dead_groups) in standby_replacements_needed {
                 if cancel.is_cancelled() {
                     break;
                 }
@@ -1551,15 +1636,39 @@ pub(super) async fn run_auto_reply(
                     break;
                 };
                 used_account_ids.insert(standby_acc.id.clone());
-                match open_auto_reply_session(mgr, &standby_acc, &cur_settings, &cfg.group_targets).await {
+                let standby_label = standby_acc.display_label();
+                let mut rebound_groups: Vec<BroadcastTarget> = dead_groups
+                    .into_iter()
+                    .map(|mut gt| {
+                        gt.account_id = standby_acc.id.clone();
+                        gt.account_label = standby_label.clone();
+                        // 清除旧号的 access_hash，迫使新号按自身已加群对话解析真实 PeerRef
+                        gt.access_hash = None;
+                        gt
+                    })
+                    .collect();
+                for gt in &cfg.group_targets {
+                    if gt.account_id == standby_acc.id
+                        && !rebound_groups.iter().any(|x| x.group_id == gt.group_id)
+                    {
+                        rebound_groups.push(gt.clone());
+                    }
+                }
+                match open_auto_reply_session(mgr, &standby_acc, &cur_settings, &rebound_groups).await {
                     Ok(new_sess) => {
                         let new_label = new_sess.label.clone();
                         let new_phone = new_sess.phone.clone();
+                        let inherited_groups = new_sess.group_peers.len();
                         sessions.push(new_sess);
                         active_sessions += 1;
                         item_seq += 1;
+                        let grp_suffix = if inherited_groups > 0 {
+                            format!("（已同步接管 {inherited_groups} 个答疑群）")
+                        } else {
+                            String::new()
+                        };
                         let note = format!(
-                            "原号 {dead_label} 异常隔离，热备池「#{}」已自动拉起 {new_label} 接管监听",
+                            "原号 {dead_label} 异常隔离，热备池「#{}」已自动拉起 {new_label} 接管监听{grp_suffix}",
                             cfg.standby_tag.trim()
                         );
                         mgr.record_item(

@@ -6435,3 +6435,150 @@ fn test_round29_group_autoreply_sync_groups_schedule_and_tag_transition() {
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&tmp2);
 }
+
+#[test]
+fn test_round30_durable_auto_delete_and_scoped_rbac_closure() {
+    use crate::api::accounts::ensure_scoped_tags_retained;
+    use crate::api::groups::ensure_scoped_group_ids_access;
+    use crate::auth::AuthPrincipal;
+    use crate::models::{AccountConnection, AccountRecord, JoinedGroupInfo};
+    use crate::scheduler::{PendingAutoDelete, enqueue_pending_auto_delete, pop_due_auto_deletes};
+    use crate::storage::{Storage, now_str};
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r30_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("tg_panel.sqlite3"),
+        tmp.join("detection_sent.sqlite3"),
+        tmp.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let now = now_str();
+
+    // 1. 项 A：群发定时自毁撤回持久化队列（写入、按 (acc, gid, mid) 去重、按到期时间原子弹出、容器重开可读）
+    enqueue_pending_auto_delete(
+        &st,
+        PendingAutoDelete {
+            account_id: "acc1".into(),
+            group_id: -100111,
+            access_hash: Some(42),
+            group_title: "测试群A".into(),
+            msg_id: 501,
+            delay_secs: 180,
+            delete_at_ts: 1000,
+        },
+    );
+    // 同一消息重复入队只保留最新一条
+    enqueue_pending_auto_delete(
+        &st,
+        PendingAutoDelete {
+            account_id: "acc1".into(),
+            group_id: -100111,
+            access_hash: Some(42),
+            group_title: "测试群A".into(),
+            msg_id: 501,
+            delay_secs: 180,
+            delete_at_ts: 1005,
+        },
+    );
+    enqueue_pending_auto_delete(
+        &st,
+        PendingAutoDelete {
+            account_id: "acc1".into(),
+            group_id: -100222,
+            access_hash: Some(99),
+            group_title: "测试群B".into(),
+            msg_id: 601,
+            delay_secs: 600,
+            delete_at_ts: 2000,
+        },
+    );
+    // 模拟重启重新打开数据库，验证仅弹出已到期的一条，未到期的仍持久保留
+    let st_reopened = Storage::open(
+        tmp.join("tg_panel.sqlite3"),
+        tmp.join("detection_sent.sqlite3"),
+        tmp.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let due_batch = pop_due_auto_deletes(&st_reopened, 1500, 10);
+    assert_eq!(due_batch.len(), 1);
+    assert_eq!(due_batch[0].msg_id, 501);
+    assert_eq!(due_batch[0].delete_at_ts, 1005);
+    assert!(pop_due_auto_deletes(&st_reopened, 1500, 10).is_empty());
+    let later_batch = pop_due_auto_deletes(&st_reopened, 2500, 10);
+    assert_eq!(later_batch.len(), 1);
+    assert_eq!(later_batch[0].msg_id, 601);
+
+    // 2. 项 B1：群组资产标注写接口标签隔离校验（只允许修改受权账号覆盖的群组）
+    let mk_acc = |id: &str, tag: &str| AccountRecord {
+        id: id.into(),
+        session_path: format!("/tmp/{id}.session"),
+        json_path: String::new(),
+        phone: format!("+1000{id}"),
+        fingerprint: id.into(),
+        name: id.into(),
+        username: id.into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        is_master: false,
+        tags: vec![tag.into()],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_account(&mk_acc("a_us", "北美组")).unwrap();
+    st.upsert_account(&mk_acc("a_eu", "欧洲组")).unwrap();
+    let mk_grp = |gid: i64, title: &str| JoinedGroupInfo {
+        id: gid,
+        peer_kind: "channel".into(),
+        access_hash: Some(1),
+        title: title.into(),
+        username: String::new(),
+        link: String::new(),
+        group_type: "超级群".into(),
+        participants_count: Some(100),
+        is_creator: false,
+        role: "成员".into(),
+        is_broadcast: false,
+        can_post: true,
+        archived: false,
+    };
+    st.save_joined_groups("a_us", true, "ok", &[mk_grp(-1007001, "北美群")])
+        .unwrap();
+    st.save_joined_groups("a_eu", true, "ok", &[mk_grp(-1007002, "欧洲群")])
+        .unwrap();
+
+    let scoped_us = AuthPrincipal {
+        username: "op_us".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["北美组".into()],
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    assert!(ensure_scoped_group_ids_access(&st, &scoped_us, &[-1007001]).is_ok());
+    assert!(ensure_scoped_group_ids_access(&st, &scoped_us, &[-1007002]).is_err());
+    assert!(ensure_scoped_group_ids_access(&st, &admin, &[-1007002]).is_ok());
+
+    // 3. 项 B2：标签隔离主体修改账号标签防「自我孤立」保护
+    assert!(ensure_scoped_tags_retained(&scoped_us, &["北美组".into(), "主力".into()]).is_ok());
+    assert!(ensure_scoped_tags_retained(&scoped_us, &["主力".into()]).is_err());
+    assert!(ensure_scoped_tags_retained(&scoped_us, &[]).is_err());
+    assert!(ensure_scoped_tags_retained(&admin, &[]).is_ok());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

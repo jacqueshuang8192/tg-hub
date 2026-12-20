@@ -1011,7 +1011,44 @@ watch(
   },
 )
 
+/** 消费来自线索 CRM「去私聊」的外部 @username 直开对话指令。 */
+async function consumeResolveUsername() {
+  const uname = store.historyResolveUsername.trim()
+  if (!uname) return
+  store.historyResolveUsername = ''
+  sidebarMode.value = 'single'
+  let accId = selectedAccountId.value
+  if (!accId || !store.accounts.some((a) => a.id === accId)) {
+    const preferred =
+      (store.historyAccountId && store.accounts.find((a) => a.id === store.historyAccountId)) ||
+      store.accounts.find((a) => a.status === '可用') ||
+      store.accounts[0]
+    if (!preferred) {
+      toast('暂无可用账号发起私聊', 'error')
+      return
+    }
+    accId = preferred.id
+    selectedAccountId.value = accId
+  }
+  try {
+    const res = await api.resolveAccountDialog(accId, uname)
+    await onDialogResolved(res.dialog)
+    toast(`已打开与 ${res.dialog.title} 的私聊对话`, 'success')
+  } catch (e: any) {
+    toast(e.message || `解析 @${uname} 发起对话失败`, 'error')
+  }
+}
+
 /** 监听来自 ⌘K 命令面板的直达聚合收件箱指令（已在收件箱页停留时立即刷新一次）。 */
+watch(
+  () => store.historyResolveUsername,
+  (val) => {
+    if (val && val.trim()) {
+      void consumeResolveUsername()
+    }
+  },
+)
+
 watch(
   () => store.historyOpenInbox,
   (flag) => {
@@ -1043,6 +1080,9 @@ onMounted(() => {
     } else if (store.accounts.length > 0) {
       const valid = store.accounts.find((a) => a.status === '可用')
       selectedAccountId.value = (valid || store.accounts[0]).id
+    }
+    if (store.historyResolveUsername.trim()) {
+      void consumeResolveUsername()
     }
   }
 })
