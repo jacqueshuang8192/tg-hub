@@ -13522,3 +13522,105 @@ fn test_round74_invite_username_parser() {
     assert_eq!(extract_clean_username("_badstart"), None);
     assert_eq!(extract_clean_username("abc"), None);
 }
+
+#[test]
+fn test_round75_snapshot_preserves_rbac_tags_and_like_escape() {
+    use crate::models::{LeadPoolEntry, PanelUser};
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r75_{}", uuid::Uuid::new_v4()));
+    let dst = std::env::temp_dir().join(format!("tg_panel_r75_dst_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+
+    let src_db = tmp.join("panel.sqlite3");
+    let src_dedup = tmp.join("dedup.sqlite3");
+    let src_logs = tmp.join("logs.jsonl");
+    let src = Storage::open(src_db.clone(), src_dedup.clone(), src_logs.clone()).unwrap();
+
+    // 1. SQLite ZIP 备份与还原完整保留 panel_users.allowed_tags（彻底杜绝跨引擎迁移/恢复导致越权提权）
+    let now = "2026-12-21 15:00:00".to_string();
+    src.upsert_panel_user(&PanelUser {
+        id: "u_scoped_r75".into(),
+        username: "op_scoped".into(),
+        password_hash: crate::auth::hash_password("TestPass123!"),
+        role: "operator".into(),
+        enabled: true,
+        remark: "限定分组运营".into(),
+        token_version: 3,
+        allowed_tags: vec!["东南亚".into(), "VIP线".into()],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+
+    src.checkpoint_wal();
+    let zip_bytes = crate::storage::build_backup_zip(&src_db, &src_dedup, &src_logs).unwrap();
+    let restored = Storage::open(
+        dst.join("panel.sqlite3"),
+        dst.join("dedup.sqlite3"),
+        dst.join("logs.jsonl"),
+    )
+    .unwrap();
+    let rep = restored
+        .restore_from_backup_zip_safe(&zip_bytes, None, "admin")
+        .unwrap();
+    assert_eq!(rep.panel_users, 1);
+    let restored_user = restored
+        .get_panel_user("u_scoped_r75")
+        .unwrap()
+        .expect("restored scoped panel user");
+    assert_eq!(restored_user.token_version, 3);
+    assert_eq!(
+        restored_user.allowed_tags,
+        vec!["东南亚".to_string(), "VIP线".to_string()]
+    );
+
+    // 2. LIKE 通配符转义：搜索 vip_alice 与 50% 不误匹配 vipXalice 或 500
+    let mk_lead = |uid: i64, uname: &str, note: &str| LeadPoolEntry {
+        user_id: uid,
+        username: uname.into(),
+        name: uname.into(),
+        phone: String::new(),
+        source_group: "测试群".into(),
+        source: "member".into(),
+        last_seen_label: "在线".into(),
+        is_premium: false,
+        tag: "测试".into(),
+        status: "new".into(),
+        note: note.into(),
+        follow_up_count: 0,
+        last_contacted_at: String::new(),
+        last_variant: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    src.upsert_leads(&[
+        mk_lead(75001, "vip_alice", "折扣50%"),
+        mk_lead(75002, "vipXalice", "折扣500"),
+    ])
+    .unwrap();
+    let under_hits = src.list_leads(None, None, Some("vip_alice"), 20).unwrap();
+    assert_eq!(under_hits.len(), 1);
+    assert_eq!(under_hits[0].user_id, 75001);
+    let pct_hits = src.list_leads(None, None, Some("50%"), 20).unwrap();
+    assert_eq!(pct_hits.len(), 1);
+    assert_eq!(pct_hits[0].user_id, 75001);
+
+    // 3. prune_old_logs 原子裁剪且无残留 .tmp 文件
+    for i in 0..5 {
+        src.append_log("+100", "测试操作", "成功", &format!("log-{i}"))
+            .unwrap();
+    }
+    let dropped = src.prune_old_logs(2).unwrap();
+    assert_eq!(dropped, 3);
+    assert_eq!(src.read_logs(10).unwrap().len(), 2);
+    let tmp_leftovers: Vec<_> = std::fs::read_dir(&tmp)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(tmp_leftovers.is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&dst);
+}

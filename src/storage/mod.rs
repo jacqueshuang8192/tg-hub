@@ -32,6 +32,21 @@ pub use mysql_store::{normalize_mysql_dsn, test_mysql_dsn};
 use mysql_store::MysqlStore;
 use sqlite_store::SqliteStore;
 
+/// 转义 SQL `LIKE` 通配符（配合 `ESCAPE '!'`，在 SQLite 与 MySQL 任意 SQL 模式下行为 100% 一致），
+/// 避免搜索含下划线 `_` 的 Telegram 用户名（如 `vip_alice`）或百分号 `%` 时触发模糊通配误匹配。
+pub(crate) fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    out.push('%');
+    for ch in raw.chars() {
+        if matches!(ch, '!' | '%' | '_') {
+            out.push('!');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MysqlTestResult {
     pub ok: bool,

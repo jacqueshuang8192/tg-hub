@@ -19,7 +19,7 @@ use crate::models::{
 };
 
 use super::sqlite_store::SqliteSnapshot;
-use super::{MysqlTestResult, SqliteMigrationReport, now_str};
+use super::{MysqlTestResult, SqliteMigrationReport, escape_like_pattern, now_str};
 
 pub struct MysqlStore {
     pool: Pool,
@@ -1444,10 +1444,10 @@ impl MysqlStore {
         let cap = limit.clamp(1, 50_000) as i64;
         let q = search.map(str::trim).filter(|s| !s.is_empty());
         let rows: Vec<DedupEntry> = if let Some(kw) = q {
-            let pat = format!("%{kw}%");
+            let pat = escape_like_pattern(kw);
             conn.exec_map(
                 "SELECT user_id, status, sender_id, updated FROM dedup_recipients
-                 WHERE CAST(user_id AS CHAR) LIKE ? OR status LIKE ? OR CAST(sender_id AS CHAR) LIKE ?
+                 WHERE CAST(user_id AS CHAR) LIKE ? ESCAPE '!' OR status LIKE ? ESCAPE '!' OR CAST(sender_id AS CHAR) LIKE ? ESCAPE '!'
                  ORDER BY updated DESC LIMIT ?",
                 (&pat, &pat, &pat, cap),
                 |mut r: Row| DedupEntry {
@@ -1861,9 +1861,9 @@ impl MysqlStore {
             params.push(st.to_string().into());
         }
         if let Some(kw) = q.map(str::trim).filter(|s| !s.is_empty()) {
-            let pat = format!("%{kw}%");
+            let pat = escape_like_pattern(kw);
             sql.push_str(
-                " AND (CAST(user_id AS CHAR) LIKE ? OR username LIKE ? OR name LIKE ? OR source_group LIKE ? OR tag LIKE ? OR note LIKE ?)",
+                " AND (CAST(user_id AS CHAR) LIKE ? ESCAPE '!' OR username LIKE ? ESCAPE '!' OR name LIKE ? ESCAPE '!' OR source_group LIKE ? ESCAPE '!' OR tag LIKE ? ESCAPE '!' OR note LIKE ? ESCAPE '!')",
             );
             for _ in 0..6 {
                 params.push(pat.clone().into());
@@ -2355,19 +2355,20 @@ impl MysqlStore {
 
     pub fn bump_token_version(&self) -> AppResult<i64> {
         let mut conn = self.conn()?;
-        let cur: i64 = conn
+        let mut tx = conn.start_transaction(TxOpts::default())?;
+        // 单条原子语句递增版本（利用 InnoDB 行排他锁防并发丢失递增）
+        tx.query_drop(
+            "INSERT INTO settings(`key`, value) VALUES('auth_token_version', '2')
+             ON DUPLICATE KEY UPDATE
+                value = CAST(GREATEST(1, COALESCE(CAST(value AS SIGNED), 1)) + 1 AS CHAR)",
+        )?;
+        let next: i64 = tx
             .query_first::<String, _>(
                 "SELECT value FROM settings WHERE `key` = 'auth_token_version'",
             )?
             .and_then(|s| s.trim().parse::<i64>().ok())
-            .unwrap_or(1);
-        let next = cur.saturating_add(1);
-        let next_str = next.to_string();
-        conn.exec_drop(
-            "INSERT INTO settings(`key`, value) VALUES('auth_token_version', ?)
-             ON DUPLICATE KEY UPDATE value = ?",
-            (&next_str, &next_str),
-        )?;
+            .unwrap_or(2);
+        tx.commit()?;
         Ok(next)
     }
 
@@ -2384,12 +2385,14 @@ impl MysqlStore {
         if targets.is_empty() {
             return Ok(Vec::new());
         }
-        // 单事务原子批量删除已结束任务及其明细，避免半删状态并显著减少往返开销
+        // 单事务 + 预编译语句原子批量删除已结束任务及其明细，避免半删状态并显著减少往返开销
         let mut tx = conn.start_transaction(TxOpts::default())?;
+        let del_items = tx.prep("DELETE FROM task_items WHERE task_id = ?")?;
+        let del_task = tx.prep("DELETE FROM tasks WHERE id = ?")?;
         let mut deleted = Vec::new();
         for id in targets {
-            tx.exec_drop("DELETE FROM task_items WHERE task_id=?", (&id,))?;
-            tx.exec_drop("DELETE FROM tasks WHERE id=?", (&id,))?;
+            tx.exec_drop(&del_items, (&id,))?;
+            tx.exec_drop(&del_task, (&id,))?;
             if tx.affected_rows() > 0 {
                 deleted.push(id);
             }
@@ -2409,8 +2412,8 @@ impl MysqlStore {
         let mut params: Vec<Value> = Vec::new();
 
         if let Some(p) = filter.phone.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            sql.push_str(" AND phone LIKE ?");
-            params.push(format!("%{p}%").into());
+            sql.push_str(" AND phone LIKE ? ESCAPE '!'");
+            params.push(escape_like_pattern(p).into());
         }
         if let Some(st) = filter.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             sql.push_str(" AND state = ?");
@@ -2444,9 +2447,9 @@ impl MysqlStore {
             params.push(format!("{dt} 23:59:59").into());
         }
         if let Some(kw) = filter.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let pat = format!("%{kw}%");
+            let pat = escape_like_pattern(kw);
             sql.push_str(
-                " AND (phone LIKE ? OR op LIKE ? OR state LIKE ? OR note LIKE ? OR operator LIKE ?)",
+                " AND (phone LIKE ? ESCAPE '!' OR op LIKE ? ESCAPE '!' OR state LIKE ? ESCAPE '!' OR note LIKE ? ESCAPE '!' OR operator LIKE ? ESCAPE '!')",
             );
             params.push(pat.clone().into());
             params.push(pat.clone().into());
@@ -2529,15 +2532,27 @@ impl MysqlStore {
         }
 
         for user in &snap.panel_users {
-            if user.username.trim().is_empty() || user.password_hash.trim().is_empty() {
+            let uname = user.username.trim();
+            if uname.is_empty()
+                || uname.eq_ignore_ascii_case("admin")
+                || user.password_hash.trim().is_empty()
+            {
                 continue;
             }
-            if let Ok(Some(existing)) = self.get_panel_user_by_username(&user.username) {
+            if let Ok(Some(existing)) = self.get_panel_user_by_username(uname) {
                 if existing.id != user.id {
                     continue;
                 }
             }
-            self.upsert_panel_user(user)?;
+            let mut clean_user = user.clone();
+            let mut seen_tags = std::collections::HashSet::new();
+            clean_user.allowed_tags = user
+                .allowed_tags
+                .iter()
+                .map(|t| t.trim().trim_start_matches('#').trim().to_string())
+                .filter(|t| !t.is_empty() && seen_tags.insert(t.to_lowercase()))
+                .collect();
+            self.upsert_panel_user(&clean_user)?;
             report.panel_users += 1;
         }
 
@@ -2661,7 +2676,19 @@ impl MysqlStore {
             }
         }
         for k in &snap.api_keys {
-            if self.upsert_api_key(k).is_ok() {
+            let kh = k.key_hash.trim();
+            if kh.len() != 64 || !kh.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let mut clean_key = k.clone();
+            let mut seen_tags = std::collections::HashSet::new();
+            clean_key.allowed_tags = k
+                .allowed_tags
+                .iter()
+                .map(|t| t.trim().trim_start_matches('#').trim().to_string())
+                .filter(|t| !t.is_empty() && seen_tags.insert(t.to_lowercase()))
+                .collect();
+            if self.upsert_api_key(&clean_key).is_ok() {
                 report.api_keys += 1;
             }
         }

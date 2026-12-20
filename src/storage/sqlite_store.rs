@@ -20,7 +20,7 @@ use crate::models::{
     ProxyPoolEntry, ProxyType, ScheduledJob, TargetPreset, TaskItemRecord, TaskKind, TaskRecord,
 };
 
-use super::now_str;
+use super::{escape_like_pattern, now_str};
 
 pub struct SqliteStore {
     db: Mutex<Connection>,
@@ -57,6 +57,18 @@ pub struct SqliteSnapshot {
 }
 
 impl SqliteStore {
+    fn db_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.db.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn dedup_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.dedup_db.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn logs_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.logs_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn open(db_path: PathBuf, dedup_db_path: PathBuf, logs_path: PathBuf) -> AppResult<Self> {
         let conn = Connection::open(&db_path)?;
         conn.execute_batch(
@@ -612,23 +624,30 @@ impl SqliteStore {
             }
 
             if table_exists("panel_users") {
-                let has_token_ver_col = conn
+                let pu_cols: std::collections::HashSet<String> = conn
                     .prepare("PRAGMA table_info(panel_users)")
                     .ok()
                     .and_then(|mut s| {
                         s.query_map([], |r| r.get::<_, String>(1))
                             .ok()
-                            .map(|it| it.flatten().any(|c| c == "token_version"))
+                            .map(|it| it.flatten().collect())
                     })
-                    .unwrap_or(false);
-                let sql = if has_token_ver_col {
-                    "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at, COALESCE(token_version, 1)
-                     FROM panel_users ORDER BY created_at ASC"
+                    .unwrap_or_default();
+                let tv_expr = if pu_cols.contains("token_version") {
+                    "COALESCE(token_version, 1)"
                 } else {
-                    "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at
-                     FROM panel_users ORDER BY created_at ASC"
+                    "1"
                 };
-                let mut stmt = conn.prepare(sql)?;
+                let tags_expr = if pu_cols.contains("allowed_tags_json") {
+                    "COALESCE(allowed_tags_json, '[]')"
+                } else {
+                    "'[]'"
+                };
+                let sql = format!(
+                    "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at, {tv_expr}, {tags_expr}
+                     FROM panel_users ORDER BY created_at ASC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
                 for row in stmt.query_map([], map_panel_user_row)? {
                     snap.panel_users.push(row?);
                 }
@@ -971,7 +990,7 @@ impl SqliteStore {
     // ---------- Settings ----------
 
     pub fn get_settings(&self) -> AppResult<AppSettings> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let val: Option<String> = conn
             .query_row(
                 "SELECT value FROM settings WHERE key = 'app_settings'",
@@ -991,7 +1010,7 @@ impl SqliteStore {
             to_save.proxy_pass.clear();
         }
         let json = serde_json::to_string(&to_save).unwrap_or_else(|_| "{}".into());
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         conn.execute(
             "INSERT OR REPLACE INTO settings(key, value) VALUES('app_settings', ?1)",
             params![json],
@@ -1000,7 +1019,7 @@ impl SqliteStore {
     }
 
     pub fn get_admin_password_hash(&self) -> AppResult<Option<String>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let val: Option<String> = conn
             .query_row(
                 "SELECT value FROM settings WHERE key = 'admin_password_hash'",
@@ -1012,7 +1031,7 @@ impl SqliteStore {
     }
 
     pub fn set_admin_password_hash(&self, hash: &str) -> AppResult<()> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         conn.execute(
             "INSERT OR REPLACE INTO settings(key, value) VALUES('admin_password_hash', ?1)",
             params![hash],
@@ -1023,7 +1042,7 @@ impl SqliteStore {
     // ---------- Message Templates ----------
 
     pub fn list_templates(&self) -> AppResult<Vec<MessageTemplate>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let mut stmt = conn.prepare(
             "SELECT id, name, category, content, created_at, updated_at
              FROM message_templates
@@ -1047,7 +1066,7 @@ impl SqliteStore {
     }
 
     pub fn upsert_template(&self, tpl: &MessageTemplate) -> AppResult<()> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         conn.execute(
             "INSERT INTO message_templates (id, name, category, content, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -1069,7 +1088,7 @@ impl SqliteStore {
     }
 
     pub fn delete_template(&self, id: &str) -> AppResult<bool> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let n = conn.execute("DELETE FROM message_templates WHERE id = ?1", params![id])?;
         Ok(n > 0)
     }
@@ -1077,7 +1096,7 @@ impl SqliteStore {
     // ---------- Target Presets ----------
 
     pub fn list_target_presets(&self) -> AppResult<Vec<TargetPreset>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let mut stmt = conn.prepare(
             "SELECT id, name, targets_json, created_at, updated_at
              FROM target_presets ORDER BY updated_at DESC",
@@ -1102,7 +1121,7 @@ impl SqliteStore {
 
     pub fn upsert_target_preset(&self, preset: &TargetPreset) -> AppResult<()> {
         let tj = serde_json::to_string(&preset.targets).unwrap_or_else(|_| "[]".into());
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         conn.execute(
             "INSERT INTO target_presets (id, name, targets_json, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -1122,7 +1141,7 @@ impl SqliteStore {
     }
 
     pub fn delete_target_preset(&self, id: &str) -> AppResult<bool> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let n = conn.execute("DELETE FROM target_presets WHERE id = ?1", params![id])?;
         Ok(n > 0)
     }
@@ -1130,7 +1149,7 @@ impl SqliteStore {
     // ---------- Scheduled Jobs ----------
 
     pub fn list_scheduled_jobs(&self) -> AppResult<Vec<ScheduledJob>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let mut stmt = conn.prepare(
             "SELECT id, name, job_type, schedule_kind, run_at, daily_time, enabled,
                     payload_json, last_run_at, last_status, created_at, updated_at
@@ -1145,7 +1164,7 @@ impl SqliteStore {
     }
 
     pub fn get_scheduled_job(&self, id: &str) -> AppResult<Option<ScheduledJob>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let row = conn
             .query_row(
                 "SELECT id, name, job_type, schedule_kind, run_at, daily_time, enabled,
@@ -1160,7 +1179,7 @@ impl SqliteStore {
 
     pub fn upsert_scheduled_job(&self, job: &ScheduledJob) -> AppResult<()> {
         let pj = serde_json::to_string(&job.payload).unwrap_or_else(|_| "{}".into());
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         conn.execute(
             "INSERT INTO scheduled_jobs (
                 id, name, job_type, schedule_kind, run_at, daily_time, enabled,
@@ -1196,7 +1215,7 @@ impl SqliteStore {
     }
 
     pub fn delete_scheduled_job(&self, id: &str) -> AppResult<bool> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let n = conn.execute("DELETE FROM scheduled_jobs WHERE id = ?1", params![id])?;
         Ok(n > 0)
     }
@@ -1208,7 +1227,7 @@ impl SqliteStore {
         last_status: &str,
         disable_after: bool,
     ) -> AppResult<()> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         if disable_after {
             conn.execute(
                 "UPDATE scheduled_jobs SET last_run_at=?2, last_status=?3, enabled=0, updated_at=?4 WHERE id=?1",
@@ -1226,7 +1245,7 @@ impl SqliteStore {
     // ---------- Accounts ----------
 
     pub fn list_accounts(&self) -> AppResult<Vec<AccountRecord>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let mut stmt = conn.prepare(
             "SELECT id, session_path, json_path, phone, fingerprint, name, username, status, about,
                     restriction_status, restriction_checked_at, restriction_note, restriction_raw,
@@ -1244,7 +1263,7 @@ impl SqliteStore {
     }
 
     pub fn get_account(&self, id: &str) -> AppResult<Option<AccountRecord>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let res = conn
             .query_row(
                 "SELECT id, session_path, json_path, phone, fingerprint, name, username, status, about,
@@ -1264,7 +1283,7 @@ impl SqliteStore {
         phone: &str,
         session_path: &str,
     ) -> AppResult<Option<AccountRecord>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let res = conn
             .query_row(
                 "SELECT id, session_path, json_path, phone, fingerprint, name, username, status, about,
@@ -1283,7 +1302,7 @@ impl SqliteStore {
         let conn_json =
             serde_json::to_string(&acc.connection).unwrap_or_else(|_| r#"{"mode":"global"}"#.into());
         let tags_json = serde_json::to_string(&acc.tags).unwrap_or_else(|_| "[]".into());
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         conn.execute(
             "INSERT INTO accounts (
                 id, session_path, json_path, phone, fingerprint, name, username, status, about,
@@ -1340,7 +1359,7 @@ impl SqliteStore {
             return Ok(0);
         }
         // 单事务原子批量删除账号、已加群缓存、每日配额、收件箱会话标注与自动回复冷却记录，彻底杜绝孤儿数据与幽灵坐席负载
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let tx = conn.unchecked_transaction()?;
         let mut count = 0usize;
         {
@@ -1382,7 +1401,7 @@ impl SqliteStore {
         let d_join = if kind == DailyQuotaKind::GroupJoin { delta as i64 } else { 0 };
         let d_invite = if kind == DailyQuotaKind::GroupInvite { delta as i64 } else { 0 };
         let now = now_str();
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         conn.execute(
             "INSERT INTO account_daily_quotas(account_id, day, direct_sent, broadcast_sent, group_joins, group_invites, updated_at)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -1414,7 +1433,7 @@ impl SqliteStore {
         &self,
         day: &str,
     ) -> AppResult<std::collections::HashMap<String, DailyQuotaRow>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let mut stmt = conn.prepare(
             "SELECT account_id, day, direct_sent, broadcast_sent, group_joins, COALESCE(group_invites, 0), updated_at
              FROM account_daily_quotas WHERE day = ?1",
@@ -1439,7 +1458,7 @@ impl SqliteStore {
     }
 
     pub fn prune_old_daily_quotas(&self, cutoff_day: &str) -> AppResult<usize> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let n = conn.execute(
             "DELETE FROM account_daily_quotas WHERE day < ?1",
             params![cutoff_day],
@@ -1448,7 +1467,7 @@ impl SqliteStore {
     }
 
     pub fn list_all_daily_quotas(&self) -> AppResult<Vec<DailyQuotaRow>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let mut stmt = conn.prepare(
             "SELECT account_id, day, direct_sent, broadcast_sent, group_joins, COALESCE(group_invites, 0), updated_at
              FROM account_daily_quotas ORDER BY day DESC",
@@ -1475,7 +1494,7 @@ impl SqliteStore {
         if row.account_id.trim().is_empty() || row.day.trim().is_empty() {
             return Ok(());
         }
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         conn.execute(
             "INSERT INTO account_daily_quotas(account_id, day, direct_sent, broadcast_sent, group_joins, group_invites, updated_at)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -1508,7 +1527,7 @@ impl SqliteStore {
         groups: &[JoinedGroupInfo],
     ) -> AppResult<()> {
         let json = serde_json::to_string(groups).unwrap_or_else(|_| "[]".into());
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         conn.execute(
             "INSERT OR REPLACE INTO joined_groups_cache(account_id, fetched_at, complete, note, groups_json)
              VALUES(?1, ?2, ?3, ?4, ?5)",
@@ -1521,7 +1540,7 @@ impl SqliteStore {
         &self,
         account_id: &str,
     ) -> AppResult<Option<(String, bool, String, Vec<JoinedGroupInfo>)>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let row = conn
             .query_row(
                 "SELECT fetched_at, complete, note, groups_json FROM joined_groups_cache WHERE account_id = ?1",
@@ -1545,7 +1564,7 @@ impl SqliteStore {
     pub fn create_task(&self, task: &TaskRecord) -> AppResult<()> {
         let cfg = serde_json::to_string(&task.config).unwrap_or_else(|_| "{}".into());
         let stats = serde_json::to_string(&task.stats).unwrap_or_else(|_| "{}".into());
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         conn.execute(
             "INSERT INTO tasks(
                 id, name, kind, status, created_at, updated_at, hold_until, summary, countdown,
@@ -1576,7 +1595,7 @@ impl SqliteStore {
     pub fn update_task(&self, task: &TaskRecord) -> AppResult<()> {
         let cfg = serde_json::to_string(&task.config).unwrap_or_else(|_| "{}".into());
         let stats = serde_json::to_string(&task.stats).unwrap_or_else(|_| "{}".into());
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         conn.execute(
             "UPDATE tasks SET
                 name=?2, status=?3, updated_at=?4, hold_until=?5, summary=?6, countdown=?7,
@@ -1604,7 +1623,7 @@ impl SqliteStore {
     }
 
     pub fn rename_task(&self, id: &str, name: &str) -> AppResult<bool> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let n = conn.execute(
             "UPDATE tasks SET name=?2, updated_at=?3 WHERE id=?1",
             params![id, name, now_str()],
@@ -1613,7 +1632,7 @@ impl SqliteStore {
     }
 
     pub fn get_task(&self, id: &str) -> AppResult<Option<TaskRecord>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let row = conn
             .query_row(
                 "SELECT id, name, kind, status, created_at, updated_at, hold_until, summary, countdown,
@@ -1627,7 +1646,7 @@ impl SqliteStore {
     }
 
     pub fn list_tasks(&self, kinds: Option<&[TaskKind]>) -> AppResult<Vec<TaskRecord>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let mut stmt = conn.prepare(
             "SELECT id, name, kind, status, created_at, updated_at, hold_until, summary, countdown,
                     total, processed, succeeded, failed, skipped, config_json, stats_json
@@ -1649,7 +1668,7 @@ impl SqliteStore {
 
     pub fn delete_task(&self, id: &str) -> AppResult<bool> {
         // 单事务同步删除任务明细与主记录，保证一致性
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let tx = conn.unchecked_transaction()?;
         tx.execute("DELETE FROM task_items WHERE task_id=?1", params![id])?;
         let n = tx.execute("DELETE FROM tasks WHERE id=?1", params![id])?;
@@ -1658,7 +1677,7 @@ impl SqliteStore {
     }
 
     pub fn upsert_task_item(&self, item: &TaskItemRecord) -> AppResult<()> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         conn.execute(
             "INSERT INTO task_items(task_id, item_key, seq, account_label, target_label, state, note, updated_at)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
@@ -1684,7 +1703,7 @@ impl SqliteStore {
     }
 
     pub fn list_task_items(&self, task_id: &str) -> AppResult<Vec<TaskItemRecord>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let mut stmt = conn.prepare(
             "SELECT task_id, item_key, seq, account_label, target_label, state, note, updated_at
              FROM task_items WHERE task_id=?1 ORDER BY seq ASC, updated_at ASC",
@@ -1714,7 +1733,7 @@ impl SqliteStore {
         since_ts: &str,
         max_tasks: usize,
     ) -> AppResult<Vec<TaskItemRecord>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let cap = max_tasks.clamp(1, 200) as i64;
         let mut stmt = conn.prepare(
             "SELECT ti.task_id, ti.item_key, ti.seq, ti.account_label, ti.target_label, ti.state, ti.note, ti.updated_at
@@ -1750,7 +1769,7 @@ impl SqliteStore {
     // ---------- Direct Message Dedup Ledger ----------
 
     pub fn dedup_contains(&self, user_id: i64) -> AppResult<bool> {
-        let conn = self.dedup_db.lock().unwrap();
+        let conn = self.dedup_conn();
         let found: Option<i32> = conn
             .query_row(
                 "SELECT 1 FROM recipients WHERE user_id=?1",
@@ -1762,7 +1781,7 @@ impl SqliteStore {
     }
 
     pub fn dedup_is_blacklisted(&self, user_id: i64) -> AppResult<bool> {
-        let conn = self.dedup_db.lock().unwrap();
+        let conn = self.dedup_conn();
         let found: Option<i32> = conn
             .query_row(
                 "SELECT 1 FROM recipients WHERE user_id=?1 AND status='blacklist'",
@@ -1774,7 +1793,7 @@ impl SqliteStore {
     }
 
     pub fn dedup_reserve(&self, user_id: i64, sender_id: i64) -> AppResult<bool> {
-        let conn = self.dedup_db.lock().unwrap();
+        let conn = self.dedup_conn();
         let n = conn.execute(
             "INSERT OR IGNORE INTO recipients(user_id, status, sender_id, updated) VALUES(?1, 'sending', ?2, ?3)",
             params![user_id, sender_id, now_str()],
@@ -1783,7 +1802,7 @@ impl SqliteStore {
     }
 
     pub fn dedup_mark_sent(&self, user_id: i64) -> AppResult<()> {
-        let conn = self.dedup_db.lock().unwrap();
+        let conn = self.dedup_conn();
         conn.execute(
             "UPDATE recipients SET status='sent', updated=?2 WHERE user_id=?1",
             params![user_id, now_str()],
@@ -1792,7 +1811,7 @@ impl SqliteStore {
     }
 
     pub fn dedup_release(&self, user_id: i64) -> AppResult<()> {
-        let conn = self.dedup_db.lock().unwrap();
+        let conn = self.dedup_conn();
         conn.execute(
             "DELETE FROM recipients WHERE user_id=?1 AND status='sending'",
             params![user_id],
@@ -1801,7 +1820,7 @@ impl SqliteStore {
     }
 
     pub fn dedup_stats(&self) -> AppResult<(usize, usize)> {
-        let conn = self.dedup_db.lock().unwrap();
+        let conn = self.dedup_conn();
         let sent: i64 = conn.query_row(
             "SELECT COUNT(*) FROM recipients WHERE status='sent'",
             [],
@@ -1816,21 +1835,21 @@ impl SqliteStore {
     }
 
     pub fn dedup_clear(&self) -> AppResult<usize> {
-        let conn = self.dedup_db.lock().unwrap();
+        let conn = self.dedup_conn();
         let n = conn.execute("DELETE FROM recipients", [])?;
         Ok(n)
     }
 
     pub fn dedup_list(&self, search: Option<&str>, limit: usize) -> AppResult<Vec<DedupEntry>> {
-        let conn = self.dedup_db.lock().unwrap();
+        let conn = self.dedup_conn();
         let cap = limit.clamp(1, 5000) as i64;
         let q = search.map(str::trim).filter(|s| !s.is_empty());
         let mut out = Vec::new();
         if let Some(kw) = q {
-            let pat = format!("%{kw}%");
+            let pat = escape_like_pattern(kw);
             let mut stmt = conn.prepare(
                 "SELECT user_id, status, sender_id, updated FROM recipients
-                 WHERE CAST(user_id AS TEXT) LIKE ?1 OR status LIKE ?1 OR CAST(sender_id AS TEXT) LIKE ?1
+                 WHERE CAST(user_id AS TEXT) LIKE ?1 ESCAPE '!' OR status LIKE ?1 ESCAPE '!' OR CAST(sender_id AS TEXT) LIKE ?1 ESCAPE '!'
                  ORDER BY updated DESC LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![pat, cap], |r| {
@@ -1869,7 +1888,7 @@ impl SqliteStore {
             return Ok(0);
         }
         // 单事务 + 预编译语句批量写入黑名单，避免千条级导入触发千次 WAL 提交
-        let conn = self.dedup_db.lock().unwrap();
+        let conn = self.dedup_conn();
         let tx = conn.unchecked_transaction()?;
         let now = now_str();
         let mut added = 0usize;
@@ -1890,7 +1909,7 @@ impl SqliteStore {
     }
 
     pub fn dedup_remove(&self, user_id: i64) -> AppResult<bool> {
-        let conn = self.dedup_db.lock().unwrap();
+        let conn = self.dedup_conn();
         let n = conn.execute("DELETE FROM recipients WHERE user_id=?1", params![user_id])?;
         Ok(n > 0)
     }
@@ -1900,7 +1919,7 @@ impl SqliteStore {
         if entries.is_empty() {
             return Ok(0);
         }
-        let conn = self.dedup_db.lock().unwrap();
+        let conn = self.dedup_conn();
         let tx = conn.unchecked_transaction()?;
         let mut inserted = 0usize;
         {
@@ -1926,7 +1945,7 @@ impl SqliteStore {
     // ---------- Panel Sub-Users (RBAC) ----------
 
     pub fn list_panel_users(&self) -> AppResult<Vec<PanelUser>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let mut stmt = conn.prepare(
             "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at,
                     COALESCE(token_version, 1), COALESCE(allowed_tags_json, '[]')
@@ -1941,7 +1960,7 @@ impl SqliteStore {
     }
 
     pub fn get_panel_user(&self, id: &str) -> AppResult<Option<PanelUser>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let res = conn
             .query_row(
                 "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at,
@@ -1955,7 +1974,7 @@ impl SqliteStore {
     }
 
     pub fn get_panel_user_by_username(&self, username: &str) -> AppResult<Option<PanelUser>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let res = conn
             .query_row(
                 "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at,
@@ -1969,7 +1988,7 @@ impl SqliteStore {
     }
 
     pub fn upsert_panel_user(&self, user: &PanelUser) -> AppResult<()> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let ver = user.token_version.max(1);
         let tags_json = serde_json::to_string(&user.allowed_tags).unwrap_or_else(|_| "[]".into());
         conn.execute(
@@ -2001,7 +2020,7 @@ impl SqliteStore {
     }
 
     pub fn delete_panel_user(&self, id: &str) -> AppResult<bool> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let n = conn.execute("DELETE FROM panel_users WHERE id = ?1", params![id])?;
         Ok(n > 0)
     }
@@ -2009,7 +2028,7 @@ impl SqliteStore {
     // ---------- Auto-Reply Rules ----------
 
     pub fn list_auto_reply_rules(&self) -> AppResult<Vec<AutoReplyRule>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let mut stmt = conn.prepare(
             "SELECT id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
                     reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at,
@@ -2034,7 +2053,7 @@ impl SqliteStore {
         } else {
             "plain"
         };
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         conn.execute(
             "INSERT INTO auto_reply_rules(
                 id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
@@ -2089,7 +2108,7 @@ impl SqliteStore {
     }
 
     pub fn toggle_auto_reply_rule(&self, id: &str, enabled: bool) -> AppResult<Option<AutoReplyRule>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let n = conn.execute(
             "UPDATE auto_reply_rules SET enabled = ?2, updated_at = ?3 WHERE id = ?1",
             params![id, if enabled { 1 } else { 0 }, now_str()],
@@ -2114,7 +2133,7 @@ impl SqliteStore {
     }
 
     pub fn delete_auto_reply_rule(&self, id: &str) -> AppResult<bool> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let _ = conn.execute("DELETE FROM auto_reply_cooldowns WHERE rule_id = ?1", params![id]);
         let n = conn.execute("DELETE FROM auto_reply_rules WHERE id = ?1", params![id])?;
         Ok(n > 0)
@@ -2128,7 +2147,7 @@ impl SqliteStore {
         user_id: i64,
         rule_id: &str,
     ) -> AppResult<Option<i64>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let res = conn
             .query_row(
                 "SELECT last_replied_at_ts FROM auto_reply_cooldowns
@@ -2147,7 +2166,7 @@ impl SqliteStore {
         rule_id: &str,
         ts: i64,
     ) -> AppResult<()> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         conn.execute(
             "INSERT INTO auto_reply_cooldowns(account_id, user_id, rule_id, last_replied_at_ts)
              VALUES(?1, ?2, ?3, ?4)
@@ -2158,7 +2177,7 @@ impl SqliteStore {
     }
 
     pub fn prune_old_auto_reply_cooldowns(&self, cutoff_ts: i64) -> AppResult<usize> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let n = conn.execute(
             "DELETE FROM auto_reply_cooldowns WHERE last_replied_at_ts < ?1",
             params![cutoff_ts],
@@ -2172,7 +2191,7 @@ impl SqliteStore {
         if entries.is_empty() {
             return Ok(0);
         }
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let tx = conn.unchecked_transaction()?;
         let mut count = 0usize;
         {
@@ -2238,7 +2257,7 @@ impl SqliteStore {
         q: Option<&str>,
         limit: usize,
     ) -> AppResult<Vec<LeadPoolEntry>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let cap = limit.clamp(1, 50_000) as i64;
         let tag_f = tag.map(str::trim).filter(|s| !s.is_empty());
         let status_f = status.map(str::trim).filter(|s| !s.is_empty() && *s != "all");
@@ -2259,9 +2278,9 @@ impl SqliteStore {
             dyn_params.push(rusqlite::types::Value::Text(st.to_string()));
         }
         if let Some(kw) = q_f {
-            let pat = format!("%{kw}%");
+            let pat = escape_like_pattern(kw);
             sql.push_str(
-                " AND (CAST(user_id AS TEXT) LIKE ? OR username LIKE ? OR name LIKE ? OR source_group LIKE ? OR tag LIKE ? OR note LIKE ?)",
+                " AND (CAST(user_id AS TEXT) LIKE ? ESCAPE '!' OR username LIKE ? ESCAPE '!' OR name LIKE ? ESCAPE '!' OR source_group LIKE ? ESCAPE '!' OR tag LIKE ? ESCAPE '!' OR note LIKE ? ESCAPE '!')",
             );
             for _ in 0..6 {
                 dyn_params.push(rusqlite::types::Value::Text(pat.clone()));
@@ -2286,7 +2305,7 @@ impl SqliteStore {
         tag: Option<&str>,
         note: Option<&str>,
     ) -> AppResult<bool> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let now = now_str();
         let mut sets = vec!["updated_at = ?".to_string()];
         let mut vals: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(now)];
@@ -2317,7 +2336,7 @@ impl SqliteStore {
         if user_ids.is_empty() || (status.is_none() && tag.is_none()) {
             return Ok(0);
         }
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let tx = conn.unchecked_transaction()?;
         let now = now_str();
         let mut updated = 0usize;
@@ -2345,7 +2364,7 @@ impl SqliteStore {
         if user_id <= 0 {
             return Ok(None);
         }
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let res = conn
             .query_row(
                 "SELECT user_id, username, name, phone, source_group, source, last_seen_label,
@@ -2369,7 +2388,7 @@ impl SqliteStore {
         if user_id <= 0 {
             return Ok(false);
         }
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let now = now_str();
         let clean_variant: String = variant
             .map(|s| s.trim().chars().take(80).collect())
@@ -2399,7 +2418,7 @@ impl SqliteStore {
         if user_id <= 0 {
             return Ok(false);
         }
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let now = now_str();
         let sql = match next_status {
             "contacted" => "UPDATE lead_pool SET status = 'contacted', last_contacted_at = ?1, updated_at = ?1 WHERE user_id = ?2 AND status = 'new'",
@@ -2411,7 +2430,7 @@ impl SqliteStore {
     }
 
     pub fn lead_funnel_stats(&self) -> AppResult<LeadFunnelStats> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM lead_pool GROUP BY status")?;
         let mut stats = LeadFunnelStats::default();
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
@@ -2438,7 +2457,7 @@ impl SqliteStore {
     }
 
     pub fn count_leads(&self) -> AppResult<usize> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM lead_pool", [], |r| r.get(0))?;
         Ok(n.max(0) as usize)
     }
@@ -2447,7 +2466,7 @@ impl SqliteStore {
         if user_ids.is_empty() {
             return Ok(0);
         }
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let tx = conn.unchecked_transaction()?;
         let mut removed = 0usize;
         {
@@ -2461,7 +2480,7 @@ impl SqliteStore {
     }
 
     pub fn clear_leads(&self) -> AppResult<usize> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let n = conn.execute("DELETE FROM lead_pool", [])?;
         Ok(n)
     }
@@ -2469,7 +2488,7 @@ impl SqliteStore {
     // ---------- Support Inbox Dialog Claims & Notes ----------
 
     pub fn list_dialog_notes(&self, account_id: Option<&str>) -> AppResult<Vec<DialogNoteRecord>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let mut out = Vec::new();
         if let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
             let mut stmt = conn.prepare(
@@ -2516,7 +2535,7 @@ impl SqliteStore {
         account_id: &str,
         dialog_id: i64,
     ) -> AppResult<Option<DialogNoteRecord>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let res = conn
             .query_row(
                 "SELECT account_id, dialog_id, assignee, note, status, follow_up_at, updated_at
@@ -2539,7 +2558,7 @@ impl SqliteStore {
     }
 
     pub fn upsert_dialog_note(&self, rec: &DialogNoteRecord) -> AppResult<()> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         conn.execute(
             "INSERT INTO dialog_notes(account_id, dialog_id, assignee, note, status, follow_up_at, updated_at)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -2563,7 +2582,7 @@ impl SqliteStore {
     }
 
     pub fn delete_dialog_note(&self, account_id: &str, dialog_id: i64) -> AppResult<bool> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let n = conn.execute(
             "DELETE FROM dialog_notes WHERE account_id = ?1 AND dialog_id = ?2",
             params![account_id, dialog_id],
@@ -2574,7 +2593,7 @@ impl SqliteStore {
     // ---------- Persistent Proxy Asset Pool ----------
 
     pub fn list_proxy_pool(&self) -> AppResult<Vec<ProxyPoolEntry>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let mut stmt = conn.prepare(
             "SELECT id, name, proxy_type, addr, port, username, password,
                     status, latency_ms, last_checked_at, last_error, note, created_at, updated_at
@@ -2589,7 +2608,7 @@ impl SqliteStore {
     }
 
     pub fn get_proxy_pool_entry(&self, id: &str) -> AppResult<Option<ProxyPoolEntry>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let row = conn
             .query_row(
                 "SELECT id, name, proxy_type, addr, port, username, password,
@@ -2606,7 +2625,7 @@ impl SqliteStore {
         if entries.is_empty() {
             return Ok(0);
         }
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let tx = conn.unchecked_transaction()?;
         let mut count = 0usize;
         {
@@ -2660,7 +2679,7 @@ impl SqliteStore {
         latency_ms: u64,
         last_error: &str,
     ) -> AppResult<()> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let now = now_str();
         conn.execute(
             "UPDATE proxy_pool
@@ -2672,7 +2691,7 @@ impl SqliteStore {
     }
 
     pub fn delete_proxy_pool_entry(&self, id: &str) -> AppResult<bool> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let n = conn.execute("DELETE FROM proxy_pool WHERE id = ?1", params![id])?;
         Ok(n > 0)
     }
@@ -2680,7 +2699,7 @@ impl SqliteStore {
     // ---------- AI Knowledge Base (FAQ) ----------
 
     pub fn list_kb_entries(&self) -> AppResult<Vec<KnowledgeBaseEntry>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let mut stmt = conn.prepare(
             "SELECT id, title, category, keywords_json, content, always_include, enabled, priority, created_at, updated_at
              FROM knowledge_base ORDER BY priority ASC, updated_at DESC",
@@ -2695,7 +2714,7 @@ impl SqliteStore {
 
     pub fn upsert_kb_entry(&self, entry: &KnowledgeBaseEntry) -> AppResult<()> {
         let kw_json = serde_json::to_string(&entry.keywords).unwrap_or_else(|_| "[]".into());
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         conn.execute(
             "INSERT INTO knowledge_base(
                 id, title, category, keywords_json, content, always_include, enabled, priority, created_at, updated_at
@@ -2726,7 +2745,7 @@ impl SqliteStore {
     }
 
     pub fn delete_kb_entry(&self, id: &str) -> AppResult<bool> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let n = conn.execute("DELETE FROM knowledge_base WHERE id = ?1", params![id])?;
         Ok(n > 0)
     }
@@ -2734,7 +2753,7 @@ impl SqliteStore {
     // ---------- Open API Keys ----------
 
     pub fn list_api_keys(&self) -> AppResult<Vec<ApiKeyRecord>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let mut stmt = conn.prepare(
             "SELECT id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at
              FROM api_keys ORDER BY created_at DESC",
@@ -2749,7 +2768,7 @@ impl SqliteStore {
 
     pub fn upsert_api_key(&self, rec: &ApiKeyRecord) -> AppResult<()> {
         let tags_json = serde_json::to_string(&rec.allowed_tags).unwrap_or_else(|_| "[]".into());
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         conn.execute(
             "INSERT INTO api_keys(id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
@@ -2774,7 +2793,7 @@ impl SqliteStore {
     }
 
     pub fn get_api_key_by_hash(&self, key_hash: &str) -> AppResult<Option<ApiKeyRecord>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let row = conn
             .query_row(
                 "SELECT id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at
@@ -2787,7 +2806,7 @@ impl SqliteStore {
     }
 
     pub fn touch_api_key_last_used(&self, id: &str) -> AppResult<()> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         conn.execute(
             "UPDATE api_keys SET last_used_at = ?2 WHERE id = ?1",
             params![id, now_str()],
@@ -2796,7 +2815,7 @@ impl SqliteStore {
     }
 
     pub fn toggle_api_key(&self, id: &str, enabled: bool) -> AppResult<Option<ApiKeyRecord>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let n = conn.execute(
             "UPDATE api_keys SET enabled = ?2 WHERE id = ?1",
             params![id, if enabled { 1 } else { 0 }],
@@ -2816,7 +2835,7 @@ impl SqliteStore {
     }
 
     pub fn delete_api_key(&self, id: &str) -> AppResult<bool> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let n = conn.execute("DELETE FROM api_keys WHERE id = ?1", params![id])?;
         Ok(n > 0)
     }
@@ -2845,7 +2864,7 @@ impl SqliteStore {
             operator: operator.to_string(),
         };
         let line = serde_json::to_string(&entry).unwrap_or_else(|_| "{}".into());
-        let _guard = self.logs_lock.lock().unwrap();
+        let _guard = self.logs_guard();
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
@@ -2855,7 +2874,7 @@ impl SqliteStore {
     }
 
     pub fn read_logs(&self, limit: usize) -> AppResult<Vec<LogEntry>> {
-        let _guard = self.logs_lock.lock().unwrap();
+        let _guard = self.logs_guard();
         if !self.logs_path.is_file() {
             return Ok(Vec::new());
         }
@@ -2896,13 +2915,13 @@ impl SqliteStore {
     }
 
     pub fn clear_logs(&self) -> AppResult<()> {
-        let _guard = self.logs_lock.lock().unwrap();
+        let _guard = self.logs_guard();
         std::fs::write(&self.logs_path, "")?;
         Ok(())
     }
 
     pub fn ping(&self) -> AppResult<()> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let _: i64 = conn.query_row("SELECT 1", [], |r| r.get(0))?;
         Ok(())
     }
@@ -2910,11 +2929,11 @@ impl SqliteStore {
     /// 刷新 SQLite WAL 日志页到主 `.sqlite3` 文件。
     pub fn checkpoint_wal(&self) -> AppResult<()> {
         {
-            let conn = self.db.lock().unwrap();
+            let conn = self.db_conn();
             let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
         }
         {
-            let dedup = self.dedup_db.lock().unwrap();
+            let dedup = self.dedup_conn();
             let _ = dedup.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
         }
         Ok(())
@@ -2927,14 +2946,14 @@ impl SqliteStore {
         let _ = std::fs::remove_file(panel_dest);
         let _ = std::fs::remove_file(dedup_dest);
         {
-            let conn = self.db.lock().unwrap();
+            let conn = self.db_conn();
             conn.execute(
                 "VACUUM INTO ?1",
                 params![panel_dest.to_string_lossy().as_ref()],
             )?;
         }
         {
-            let dedup = self.dedup_db.lock().unwrap();
+            let dedup = self.dedup_conn();
             dedup.execute(
                 "VACUUM INTO ?1",
                 params![dedup_dest.to_string_lossy().as_ref()],
@@ -2944,7 +2963,7 @@ impl SqliteStore {
     }
 
     pub fn get_meta_value(&self, key: &str) -> AppResult<Option<String>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let val: Option<String> = conn
             .query_row(
                 "SELECT value FROM settings WHERE key = ?1",
@@ -2956,7 +2975,7 @@ impl SqliteStore {
     }
 
     pub fn set_meta_value(&self, key: &str, value: &str) -> AppResult<()> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         if value.is_empty() {
             conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
         } else {
@@ -2969,7 +2988,7 @@ impl SqliteStore {
     }
 
     pub fn get_token_version(&self) -> AppResult<i64> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let val: Option<String> = conn
             .query_row(
                 "SELECT value FROM settings WHERE key = 'auth_token_version'",
@@ -2981,7 +3000,7 @@ impl SqliteStore {
     }
 
     pub fn bump_token_version(&self) -> AppResult<i64> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let cur: i64 = conn
             .query_row(
                 "SELECT value FROM settings WHERE key = 'auth_token_version'",
@@ -3000,7 +3019,7 @@ impl SqliteStore {
     }
 
     pub fn delete_finished_tasks(&self, protected_ids: &[String]) -> AppResult<Vec<String>> {
-        let conn = self.db.lock().unwrap();
+        let conn = self.db_conn();
         let mut stmt = conn.prepare(
             "SELECT id FROM tasks WHERE status NOT IN ('执行中', '正在停止', '已中断，待继续')",
         )?;
@@ -3053,7 +3072,7 @@ impl SqliteStore {
         if max_keep == 0 {
             return Ok(0);
         }
-        let _guard = self.logs_lock.lock().unwrap();
+        let _guard = self.logs_guard();
         if !self.logs_path.is_file() {
             return Ok(0);
         }
@@ -3067,14 +3086,25 @@ impl SqliteStore {
             return Ok(0);
         }
         let drop_count = lines.len() - max_keep;
-        let tmp = self.logs_path.with_extension("jsonl.tmp");
-        {
+        let tmp = self
+            .logs_path
+            .with_extension(format!("jsonl.{}.tmp", uuid::Uuid::new_v4()));
+        let write_res = (|| -> std::io::Result<()> {
             let mut out = File::create(&tmp)?;
             for line in &lines[drop_count..] {
                 writeln!(out, "{line}")?;
             }
+            out.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
         }
-        std::fs::rename(&tmp, &self.logs_path)?;
+        if let Err(e) = std::fs::rename(&tmp, &self.logs_path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(drop_count)
     }
 }
