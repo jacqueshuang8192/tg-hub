@@ -33,36 +33,45 @@ const twoFaCurPass = ref('')
 const twoFaNewPass = ref('')
 const twoFaHint = ref('')
 const twoFaBusy = ref(false)
+let devicesSeq = 0
+let twoFaSeq = 0
 
 watch(
   () => props.account,
   (acc) => {
-    if (!acc) return
-    activeTab.value = 'devices'
-    devicesList.value = []
-    twoFaStatus.value = null
+    devicesSeq += 1
+    twoFaSeq += 1
     twoFaCurPass.value = ''
     twoFaNewPass.value = ''
     twoFaHint.value = ''
+    if (!acc) {
+      devicesLoading.value = false
+      twoFaLoading.value = false
+      return
+    }
+    activeTab.value = 'devices'
+    devicesList.value = []
+    twoFaStatus.value = null
     loadDevices()
   },
 )
 
-/** 查询当前账号在 Telegram 服务器的全部活跃登录设备列表（含切号竞态保护）。 */
+/** 查询当前账号在 Telegram 服务器的全部活跃登录设备列表（含切号与连点竞态保护）。 */
 async function loadDevices() {
   if (!props.account) return
   const targetId = props.account.id
+  const seq = ++devicesSeq
   devicesLoading.value = true
   try {
     const res = await api.listAccountDevices(targetId)
-    if (props.account?.id !== targetId) return
+    if (seq !== devicesSeq || props.account?.id !== targetId) return
     devicesList.value = res.devices
   } catch (e: any) {
-    if (props.account?.id === targetId) {
+    if (seq === devicesSeq && props.account?.id === targetId) {
       toast(e.message || '读取登录设备失败', 'error')
     }
   } finally {
-    if (props.account?.id === targetId || !props.account) {
+    if (seq === devicesSeq) {
       devicesLoading.value = false
     }
   }
@@ -71,6 +80,7 @@ async function loadDevices() {
 /** 踢出单个设备或一键强制下线除当前会话外的全部其他设备。 */
 async function kickDevice(hash?: string | null) {
   if (!props.account || kickingDevice.value) return
+  const targetId = props.account.id
   const ok = await askConfirm({
     title: hash ? '踢出该登录设备' : '踢出全部其他设备',
     message: hash
@@ -79,12 +89,14 @@ async function kickDevice(hash?: string | null) {
     confirmText: '确认踢出',
     danger: true,
   })
-  if (!ok) return
+  if (!ok || !props.account || props.account.id !== targetId) return
   kickingDevice.value = true
   try {
-    const res = await api.kickAccountDevices(props.account.id, hash)
+    const res = await api.kickAccountDevices(targetId, hash)
     toast(res.message, 'success')
-    await loadDevices()
+    if (props.account?.id === targetId) {
+      await loadDevices()
+    }
   } catch (e: any) {
     toast(e.message || '踢出设备失败', 'error')
   } finally {
@@ -92,22 +104,23 @@ async function kickDevice(hash?: string | null) {
   }
 }
 
-/** 查询账号两步验证（2FA）开启状态与密码提示（含切号竞态保护）。 */
+/** 查询账号两步验证（2FA）开启状态与密码提示（含切号与连点竞态保护）。 */
 async function loadTwoFa() {
   if (!props.account) return
   const targetId = props.account.id
+  const seq = ++twoFaSeq
   twoFaLoading.value = true
   try {
     const res = await api.getAccountTwoFa(targetId)
-    if (props.account?.id !== targetId) return
+    if (seq !== twoFaSeq || props.account?.id !== targetId) return
     twoFaStatus.value = res
     twoFaHint.value = res.hint || ''
   } catch (e: any) {
-    if (props.account?.id === targetId) {
+    if (seq === twoFaSeq && props.account?.id === targetId) {
       toast(e.message || '读取 2FA 状态失败', 'error')
     }
   } finally {
-    if (props.account?.id === targetId || !props.account) {
+    if (seq === twoFaSeq) {
       twoFaLoading.value = false
     }
   }
@@ -116,6 +129,7 @@ async function loadTwoFa() {
 /** 设置、修改或清除账号两步验证云密码。 */
 async function submitTwoFaUpdate(disable = false) {
   if (!props.account || twoFaBusy.value) return
+  const targetId = props.account.id
   if (twoFaStatus.value?.has_password && !twoFaCurPass.value) {
     return toast('该账号已开启 2FA，请先输入当前两步验证密码', 'error')
   }
@@ -130,10 +144,10 @@ async function submitTwoFaUpdate(disable = false) {
     confirmText: disable ? '确认关闭' : '确认更新',
     danger: disable,
   })
-  if (!ok) return
+  if (!ok || !props.account || props.account.id !== targetId) return
   twoFaBusy.value = true
   try {
-    const res = await api.updateAccountTwoFa(props.account.id, {
+    const res = await api.updateAccountTwoFa(targetId, {
       current_password: twoFaCurPass.value,
       new_password: disable ? '' : twoFaNewPass.value,
       hint: disable ? '' : twoFaHint.value,
@@ -141,7 +155,9 @@ async function submitTwoFaUpdate(disable = false) {
     toast(res.message, 'success')
     twoFaCurPass.value = ''
     twoFaNewPass.value = ''
-    await loadTwoFa()
+    if (props.account?.id === targetId) {
+      await loadTwoFa()
+    }
   } catch (e: any) {
     toast(e.message || '更新两步验证失败', 'error')
   } finally {
@@ -284,15 +300,20 @@ useEscapeKey(
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div v-if="twoFaStatus.has_password" class="sm:col-span-2">
               <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">当前两步验证密码（必填）</label>
-              <input v-model="twoFaCurPass" type="password" class="input" placeholder="输入原 2FA 密码" />
+              <input v-model="twoFaCurPass" type="password" autocomplete="current-password" class="input" placeholder="输入原 2FA 密码" />
             </div>
             <div>
               <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">新两步验证密码</label>
-              <input v-model="twoFaNewPass" type="password" class="input" placeholder="输入新密码（至少 4 位）" />
+              <input v-model="twoFaNewPass" type="password" autocomplete="new-password" class="input" placeholder="输入新密码（至少 4 位）" />
             </div>
             <div>
               <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">密码提示（可选）</label>
-              <input v-model="twoFaHint" class="input" placeholder="方便记忆的提示词" />
+              <input
+                v-model="twoFaHint"
+                class="input"
+                placeholder="方便记忆的提示词"
+                @keyup.enter="(e) => { if (!e.isComposing) submitTwoFaUpdate(false) }"
+              />
             </div>
           </div>
 
@@ -311,6 +332,10 @@ useEscapeKey(
             </button>
           </div>
         </template>
+        <div v-else class="flex flex-col items-center gap-2.5 py-10 text-center text-xs text-[var(--muted)]">
+          <span>未能读取到该账号的两步验证状态，请检查网络或代理连通性后重试。</span>
+          <button type="button" class="btn btn-xs" @click="loadTwoFa">重新读取 2FA 状态</button>
+        </div>
       </div>
     </div>
   </div>

@@ -35,7 +35,12 @@ watch(
   (val) => {
     if (!val) return
     importFailedList.value = []
-    if (!importAccountId.value && healthyAccounts.value.length > 0) {
+    if (healthyAccounts.value.length === 0) {
+      importAccountId.value = ''
+    } else if (
+      !importAccountId.value ||
+      !healthyAccounts.value.some((a) => a.id === importAccountId.value)
+    ) {
       importAccountId.value = healthyAccounts.value[0].id
     }
   },

@@ -29,6 +29,14 @@ const mode = ref<'transfer' | 'resolve'>('transfer')
 const fromAssignee = ref('')
 const toAssignee = ref('')
 const includeResolved = ref(false)
+let loadAgentsSeq = 0
+
+watch(fromAssignee, (nextFrom) => {
+  const fromLower = nextFrom.trim().toLowerCase()
+  if (fromLower && toAssignee.value.trim().toLowerCase() === fromLower) {
+    toAssignee.value = ''
+  }
+})
 
 useEscapeKey(
   () => props.open && !submitting.value,
@@ -112,26 +120,34 @@ const estimatedCount = computed(() => {
   return countForAgent(from)
 })
 
-async function loadAgents() {
+async function loadAgents(seq: number): Promise<boolean> {
   loadingAgents.value = true
   try {
     const res = await api.listInboxAgents()
+    if (seq !== loadAgentsSeq || !props.open) return false
     agents.value = res.agents || []
+    return true
   } catch {
-    agents.value = []
+    if (seq === loadAgentsSeq) agents.value = []
+    return seq === loadAgentsSeq && props.open
   } finally {
-    loadingAgents.value = false
+    if (seq === loadAgentsSeq) loadingAgents.value = false
   }
 }
 
 watch(
   () => props.open,
   async (val) => {
-    if (!val) return
+    const seq = ++loadAgentsSeq
+    if (!val) {
+      loadingAgents.value = false
+      return
+    }
     mode.value = 'transfer'
     includeResolved.value = false
     toAssignee.value = ''
-    await loadAgents()
+    const current = await loadAgents(seq)
+    if (!current || seq !== loadAgentsSeq || !props.open) return
     if (isSupportOnly.value) {
       fromAssignee.value = store.username || ''
     } else if (

@@ -229,6 +229,7 @@ async function submitDeleteTag(tag: string, count: number) {
           type="button"
           class="segmented-btn flex-1"
           :class="{ 'segmented-btn-active': activePanel === 'batch' }"
+          :disabled="tagBusy || manageBusy"
           @click="activePanel = 'batch'"
         >
           已选账号批量 ({{ selectedAccountIds.length }})
@@ -237,6 +238,7 @@ async function submitDeleteTag(tag: string, count: number) {
           type="button"
           class="segmented-btn flex-1"
           :class="{ 'segmented-btn-active': activePanel === 'manage' }"
+          :disabled="tagBusy || manageBusy"
           @click="activePanel = 'manage'"
         >
           全库标签治理 ({{ allTagsWithCounts.length }})
@@ -371,7 +373,7 @@ async function submitDeleteTag(tag: string, count: number) {
         </template>
 
         <div class="flex justify-end pt-1">
-          <button type="button" class="btn" @click="emit('close')">关闭</button>
+          <button type="button" class="btn" :disabled="manageBusy" @click="emit('close')">关闭</button>
         </div>
       </div>
 

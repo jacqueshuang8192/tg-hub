@@ -29,7 +29,7 @@ useEscapeKey(
       return
     }
     if (editingNoteId.value) {
-      if (!savingNote.value) editingNoteId.value = null
+      if (!savingNote.value) cancelEditNote()
       return
     }
     if (showImport.value) {
@@ -333,12 +333,17 @@ function exportProxiesCsv(customList?: ProxyPoolItem[]) {
 watch(
   () => props.open,
   (val) => {
+    editingNoteId.value = null
+    editingNoteDraft.value = ''
+    showToolbarMenu.value = false
     if (val) {
       showImport.value = false
-      showToolbarMenu.value = false
       selectedProxyIds.value = []
       batchNoteDraft.value = ''
       loadProxies()
+    } else {
+      loadProxySeq += 1
+      loading.value = false
     }
   },
 )
@@ -348,13 +353,13 @@ async function loadProxies() {
   loading.value = true
   try {
     const res = await api.listProxies()
-    if (seq !== loadProxySeq) return
+    if (!props.open || seq !== loadProxySeq) return
     proxies.value = res.proxies
     summary.value = res.summary
     const liveIds = new Set(res.proxies.map((p) => p.id))
     selectedProxyIds.value = selectedProxyIds.value.filter((id) => liveIds.has(id))
   } catch (e: any) {
-    if (seq === loadProxySeq) toast(e.message || '加载代理资产池失败', 'error')
+    if (props.open && seq === loadProxySeq) toast(e.message || '加载代理资产池失败', 'error')
   } finally {
     if (seq === loadProxySeq) loading.value = false
   }
@@ -582,6 +587,7 @@ async function removeProxy(p: ProxyPoolItem) {
   try {
     await api.deleteProxy(p.id)
     proxies.value = proxies.value.filter((x) => x.id !== p.id)
+    selectedProxyIds.value = selectedProxyIds.value.filter((id) => id !== p.id)
     await loadProxies()
     toast(`已移除代理 ${p.endpoint}`, 'info')
   } catch (e: any) {
@@ -894,7 +900,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
           placeholder="socks5://user:pass@1.2.3.4:1080&#10;5.6.7.8:1080:user:pass"
         ></textarea>
         <div class="flex justify-end gap-2">
-          <button class="btn btn-xs" @click="showImport = false">取消</button>
+          <button class="btn btn-xs" :disabled="importing" @click="showImport = false">取消</button>
           <button class="btn btn-primary btn-xs" :disabled="importing" @click="doImport">
             {{ importing ? '入库中…' : '解析并入库' }}
           </button>
@@ -1066,7 +1072,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
                     class="input !w-40 !py-0.5 !text-xs"
                     placeholder="供应商 / 地区 / 到期日…"
                     @keyup.enter="(e) => { if (!e.isComposing) saveEditNote(p) }"
-                    @keyup.esc="cancelEditNote"
+                    @keydown.escape.stop="!savingNote && cancelEditNote()"
                   />
                   <button
                     type="button"

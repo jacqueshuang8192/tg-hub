@@ -79,6 +79,8 @@ const nowEpochSec = ref(Math.floor(Date.now() / 1000))
 let pollTimer: number | null = null
 let tickTimer: number | null = null
 let pollInFlight = false
+let qrPollGen = 0
+let openSeq = 0
 
 const qrSvgHtml = computed(() => {
   if (!qrUrl.value) return ''
@@ -143,10 +145,11 @@ function pickBestPoolProxy() {
   }
 }
 
-async function loadPoolProxies() {
+async function loadPoolProxies(seq = openSeq) {
   loadingPool.value = true
   try {
     const res = await api.listProxies()
+    if (seq !== openSeq || !props.open) return
     poolProxies.value = res.proxies || []
     if (selectedProxyId.value && !poolProxies.value.some((p) => p.id === selectedProxyId.value)) {
       selectedProxyId.value = ''
@@ -155,9 +158,9 @@ async function loadPoolProxies() {
       pickBestPoolProxy()
     }
   } catch {
-    poolProxies.value = []
+    if (seq === openSeq) poolProxies.value = []
   } finally {
-    loadingPool.value = false
+    if (seq === openSeq) loadingPool.value = false
   }
 }
 
@@ -173,6 +176,7 @@ function selectNetChoice(next: 'global' | 'direct' | 'pool' | 'proxy') {
 }
 
 function stopQrTimers() {
+  qrPollGen += 1
   if (pollTimer !== null) {
     window.clearInterval(pollTimer)
     pollTimer = null
@@ -204,8 +208,11 @@ function defaultNoteForMode(m: 'phone' | 'qr') {
 watch(
   () => props.open,
   async (val) => {
+    const seq = ++openSeq
     if (!val) {
       stopQrTimers()
+      secret.value = ''
+      conn.value.password = ''
       return
     }
     stopQrTimers()
@@ -228,11 +235,14 @@ watch(
       password_required: false,
     }
     note.value = defaultNoteForMode(loginMode.value)
-    void loadPoolProxies()
+    const initApiId = apiId.value
+    const initApiHash = apiHash.value
+    void loadPoolProxies(seq)
     try {
       const def = await api.getApiDefaults()
-      if (def.api_id) apiId.value = def.api_id
-      if (def.api_hash) apiHash.value = def.api_hash
+      if (seq !== openSeq || !props.open) return
+      if (def.api_id && apiId.value === initApiId) apiId.value = def.api_id
+      if (def.api_hash && apiHash.value === initApiHash) apiHash.value = def.api_hash
     } catch {
       // 忽略默认值加载失败
     }
@@ -300,6 +310,7 @@ async function testProxy() {
 
 /** 取消后端临时会话并重置表单回到初始步骤。 */
 async function resetFlow() {
+  if (busy.value) return
   stopQrTimers()
   if (loginId.value) {
     const id = loginId.value
@@ -315,6 +326,7 @@ async function resetFlow() {
 
 /** 关闭弹窗时若存在未完成登录会话则主动通知服务端清理释放。 */
 async function closeModal() {
+  if (busy.value) return
   stopQrTimers()
   if (loginId.value) {
     const id = loginId.value
@@ -326,18 +338,28 @@ async function closeModal() {
 
 async function startPhoneLogin() {
   if (busy.value) return
+  if (!phone.value.trim()) {
+    return toast('请输入带国家区号的手机号（例如 +8613800000000）', 'error')
+  }
+  if (!Number(apiId.value) || !apiHash.value.trim()) {
+    return toast('请先填写有效的 API ID 和 API Hash（或点击右上角填入默认值）', 'error')
+  }
   if (netChoice.value === 'pool' && !selectedProxyId.value) {
     return toast('请先从代理资产池选择一个节点，或切换为其他网络模式', 'error')
   }
   busy.value = true
   try {
     const res = await api.phoneLoginStart(
-      phone.value,
+      phone.value.trim(),
       Number(apiId.value),
-      apiHash.value,
+      apiHash.value.trim(),
       netChoice.value === 'pool' ? undefined : conn.value,
       netChoice.value === 'pool' ? selectedProxyId.value : undefined,
     )
+    if (!props.open) {
+      void api.phoneLoginCancel(res.login_id).catch(() => {})
+      return
+    }
     loginId.value = res.login_id
     stage.value = 'code_sent'
     note.value = res.note
@@ -366,10 +388,14 @@ async function startQrLogin() {
     }
     const res = await api.qrLoginStart(
       Number(apiId.value),
-      apiHash.value,
+      apiHash.value.trim(),
       netChoice.value === 'pool' ? undefined : conn.value,
       netChoice.value === 'pool' ? selectedProxyId.value : undefined,
     )
+    if (!props.open) {
+      void api.qrLoginCancel(res.login_id).catch(() => {})
+      return
+    }
     loginId.value = res.login_id
     qrUrl.value = res.qr_url || ''
     qrExpiresAt.value = res.expires_at ?? null
@@ -384,11 +410,13 @@ async function startQrLogin() {
 }
 
 async function pollQrOnce() {
-  if (!loginId.value || stage.value !== 'qr_waiting' || pollInFlight) return
+  const targetLoginId = loginId.value
+  if (!targetLoginId || stage.value !== 'qr_waiting' || pollInFlight) return
+  const gen = qrPollGen
   pollInFlight = true
   try {
-    const res = await api.qrLoginPoll(loginId.value, remark.value, parsedTagList())
-    if (!props.open || stage.value !== 'qr_waiting') return
+    const res = await api.qrLoginPoll(targetLoginId, remark.value, parsedTagList())
+    if (gen !== qrPollGen || !props.open || loginId.value !== targetLoginId || stage.value !== 'qr_waiting') return
     if (res.stage === 'waiting') {
       if (res.qr_url) qrUrl.value = res.qr_url
       if (res.expires_at) qrExpiresAt.value = res.expires_at
@@ -406,16 +434,20 @@ async function pollQrOnce() {
       emit('close')
     }
   } catch (e: any) {
+    if (gen !== qrPollGen || !props.open || loginId.value !== targetLoginId) return
     // 若会话已过期或服务端报错，暂停轮询并提示用户重新生成
     stopQrTimers()
-    note.value = `扫码轮询中断：${e.message || '连接异常'}，可点击下方「刷新二维码」重试。`
+    note.value = `扫码轮询中断：${e.message || '连接异常'}，可点击下方「手动刷新二维码」重试。`
   } finally {
-    pollInFlight = false
+    if (gen === qrPollGen) pollInFlight = false
   }
 }
 
 async function submitSecret() {
   if (!loginId.value || busy.value) return
+  if (!secret.value.trim()) {
+    return toast(stage.value === 'password_required' ? '请输入两步验证密码' : '请输入 Telegram 验证码', 'error')
+  }
   busy.value = true
   try {
     if (loginMode.value === 'qr') {
@@ -462,7 +494,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="open" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="closeModal">
+  <div v-if="open" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!busy && closeModal()">
     <div class="modal-panel max-h-[90dvh] w-full max-w-lg overflow-y-auto p-6">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <h3 class="text-[16px] font-semibold text-[var(--ink)]">在线登录主号</h3>
@@ -720,10 +752,10 @@ onBeforeUnmount(() => {
 
       <div class="mt-6 flex items-center justify-between gap-2">
         <div>
-          <button v-if="stage !== 'init'" class="btn btn-ghost btn-sm" @click="resetFlow">重新开始</button>
+          <button v-if="stage !== 'init'" class="btn btn-ghost btn-sm" :disabled="busy" @click="resetFlow">重新开始</button>
         </div>
         <div class="flex gap-2">
-          <button class="btn" @click="closeModal">取消</button>
+          <button class="btn" :disabled="busy" @click="closeModal">取消</button>
           <button
             v-if="stage === 'init' && loginMode === 'qr'"
             class="btn btn-primary"

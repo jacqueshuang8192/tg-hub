@@ -15,8 +15,11 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{ (e: 'close'): void }>()
+const isMutating = computed(
+  () => blacklistBusy.value || batchRemoving.value || removingUserId.value !== null,
+)
 useEscapeKey(
-  () => props.open,
+  () => props.open && !isMutating.value,
   () => emit('close'),
 )
 
@@ -79,12 +82,12 @@ async function loadDedupList() {
   dedupLoading.value = true
   try {
     const res = await api.dedupList(dedupSearch.value.trim(), 200, dedupStatusFilter.value)
-    if (seq !== dedupLoadSeq) return
+    if (!props.open || seq !== dedupLoadSeq) return
     dedupEntries.value = res.entries
     const liveIds = new Set(res.entries.map((e) => e.user_id))
     selectedUserIds.value = selectedUserIds.value.filter((id) => liveIds.has(id))
   } catch (e: any) {
-    if (seq === dedupLoadSeq) toast(e.message || '读取去重账本失败', 'error')
+    if (props.open && seq === dedupLoadSeq) toast(e.message || '读取去重账本失败', 'error')
   } finally {
     if (seq === dedupLoadSeq) dedupLoading.value = false
   }
@@ -117,6 +120,9 @@ watch(
     if (val) {
       selectedUserIds.value = []
       void loadDedupList()
+    } else {
+      dedupLoadSeq += 1
+      dedupLoading.value = false
     }
   },
 )
@@ -136,6 +142,9 @@ function onLoadBlacklistFile(e: Event) {
       ? `${blacklistInput.value.trim()}\n${content}`
       : content
     toast(`已载入黑名单文件 ${f.name}，点击「加入黑名单」确认导入`, 'info')
+  }
+  reader.onerror = () => {
+    toast('读取黑名单文件失败，请确认文件编码为 UTF-8', 'error')
   }
   reader.readAsText(f)
   input.value = ''
@@ -260,7 +269,7 @@ async function exportDedupCsv() {
     class="modal-backdrop"
     role="dialog"
     aria-modal="true"
-    @click.self="emit('close')"
+    @click.self="!isMutating && emit('close')"
   >
     <div class="modal-panel flex max-h-[88dvh] w-full max-w-3xl flex-col overflow-hidden">
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-6 py-4">
@@ -275,7 +284,7 @@ async function exportDedupCsv() {
             <Download class="h-3 w-3" />
             {{ exportingCsv ? '导出中…' : hasActiveDedupFilter ? '导出筛选 CSV' : '导出 CSV' }}
           </button>
-          <button class="btn btn-xs" @click="emit('close')">关闭</button>
+          <button class="btn btn-xs" :disabled="isMutating" @click="emit('close')">关闭</button>
         </div>
       </div>
 
@@ -330,6 +339,7 @@ async function exportDedupCsv() {
             v-model="blacklistInput"
             class="input flex-1 !bg-[var(--surface)] !text-xs mono"
             placeholder="批量导入黑名单：支持数字 User ID 或 @用户名 / t.me/username（空格或逗号分隔）"
+            @keyup.enter="(e) => { if (!e.isComposing) addBlacklist() }"
           />
           <label class="btn btn-xs cursor-pointer" title="从本地 TXT 或 CSV 文件载入黑名单">
             <Upload class="h-3 w-3" />

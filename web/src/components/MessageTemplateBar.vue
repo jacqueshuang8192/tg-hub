@@ -231,6 +231,7 @@ async function onImportTemplatesJson(e: Event) {
     return
   }
   importingTemplates.value = true
+  let imported = 0
   try {
     const raw = await file.text()
     const parsed = JSON.parse(raw)
@@ -238,7 +239,6 @@ async function onImportTemplatesJson(e: Event) {
       throw new Error('JSON 根节点必须是模板数组 [{ name, category, content }]')
     }
     const items = parsed.slice(0, 50)
-    let imported = 0
     let skipped = 0
     for (const row of items) {
       const name = String(row?.name ?? '').trim()
@@ -262,6 +262,7 @@ async function onImportTemplatesJson(e: Event) {
       imported > 0 ? 'success' : 'info',
     )
   } catch (err: any) {
+    if (imported > 0) await refreshTemplates().catch(() => {})
     toast(err?.message || '导入模板 JSON 失败', 'error')
   } finally {
     importingTemplates.value = false
@@ -281,6 +282,7 @@ async function removeTemplate(tpl: MessageTemplate) {
   deletingTemplateId.value = tpl.id
   try {
     await api.deleteTemplate(tpl.id)
+    selectedTemplateIds.value = selectedTemplateIds.value.filter((id) => id !== tpl.id)
     await refreshTemplates()
     toast('模板已删除', 'success')
   } catch (e: any) {
@@ -617,6 +619,7 @@ function insertExample() {
                 @click="
                   () => {
                     emit('update:modelValue', t.content)
+                    previews = []
                     showManageModal = false
                     toast(`已套用「${t.name}」`, 'info')
                   }

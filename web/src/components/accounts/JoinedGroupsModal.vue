@@ -17,7 +17,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{ (e: 'close'): void }>()
 useEscapeKey(
-  () => Boolean(props.account),
+  () => Boolean(props.account) && !runningArchive.value,
   () => emit('close'),
 )
 
@@ -27,6 +27,7 @@ const joinedMeta = ref<{
   note: string
   groups: JoinedGroupInfo[]
 } | null>(null)
+const cacheLoading = ref(false)
 const joinedLoading = ref(false)
 const joinedSearch = ref('')
 const onlyPostable = ref(false)
@@ -34,26 +35,35 @@ const hideArchived = ref(false)
 const showExclEditor = ref(false)
 const exclText = ref('')
 const runningArchive = ref(false)
+let loadSeq = 0
 
 const isAdmin = computed(() => store.role === 'admin')
 
 watch(
   () => props.account,
   async (acc) => {
+    const seq = ++loadSeq
     joinedMeta.value = null
     joinedSearch.value = ''
     onlyPostable.value = false
     hideArchived.value = false
     showExclEditor.value = false
+    joinedLoading.value = false
     exclText.value = (store.settings?.archive_exclusions || []).join('\n')
-    if (!acc) return
+    if (!acc) {
+      cacheLoading.value = false
+      return
+    }
     const targetId = acc.id
+    cacheLoading.value = true
     try {
       const res = await api.getJoinedGroups(targetId)
-      if (props.account?.id !== targetId) return
+      if (seq !== loadSeq || props.account?.id !== targetId) return
       joinedMeta.value = res
     } catch (e: any) {
-      if (props.account?.id === targetId) toast(e.message, 'error')
+      if (seq === loadSeq && props.account?.id === targetId) toast(e.message, 'error')
+    } finally {
+      if (seq === loadSeq) cacheLoading.value = false
     }
   },
   { immediate: true },
@@ -61,17 +71,18 @@ watch(
 
 async function refreshJoined() {
   const targetId = props.account?.id
-  if (!targetId) return
+  if (!targetId || joinedLoading.value) return
+  const seq = ++loadSeq
   joinedLoading.value = true
   try {
     const res = await api.refreshJoinedGroups(targetId)
-    if (props.account?.id !== targetId) return
+    if (seq !== loadSeq || props.account?.id !== targetId) return
     joinedMeta.value = res
     toast(`已刷新，共 ${res.groups.length} 个群组/频道`, 'success')
   } catch (e: any) {
-    if (props.account?.id === targetId) toast(e.message, 'error')
+    if (seq === loadSeq && props.account?.id === targetId) toast(e.message, 'error')
   } finally {
-    if (props.account?.id === targetId || !props.account) {
+    if (seq === loadSeq) {
       joinedLoading.value = false
     }
   }
@@ -162,7 +173,7 @@ async function runMuteArchive(saveExcl: boolean) {
     class="modal-backdrop"
     role="dialog"
     aria-modal="true"
-    @click.self="emit('close')"
+    @click.self="!runningArchive && emit('close')"
   >
     <div class="modal-panel flex max-h-[88dvh] w-full max-w-5xl flex-col overflow-hidden">
       <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line-subtle)] px-6 py-4">
@@ -180,7 +191,7 @@ async function runMuteArchive(saveExcl: boolean) {
             {{ joinedLoading ? '读取中…' : '刷新群组 / 频道' }}
           </button>
           <button class="btn btn-sm" @click="showExclEditor = !showExclEditor">全部静音并归档</button>
-          <button class="btn btn-ghost btn-sm" @click="emit('close')">关闭</button>
+          <button class="btn btn-ghost btn-sm" :disabled="runningArchive" @click="emit('close')">关闭</button>
         </div>
       </div>
 
@@ -272,7 +283,10 @@ async function runMuteArchive(saveExcl: boolean) {
             </tr>
           </thead>
           <tbody>
-            <tr v-if="filteredJoined.length === 0">
+            <tr v-if="cacheLoading && !joinedMeta">
+              <td colspan="6" class="py-10 text-center text-xs text-[var(--muted)]">正在加载已缓存群组列表…</td>
+            </tr>
+            <tr v-else-if="filteredJoined.length === 0">
               <td colspan="6" class="py-10 text-center text-xs text-[var(--muted)]">暂无数据，请点击“刷新群组 / 频道”</td>
             </tr>
             <tr v-for="g in filteredJoined" :key="g.id">

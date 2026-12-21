@@ -47,14 +47,14 @@ useEscapeKey(
   () => props.open,
   () => {
     if (editingPresetId.value) {
-      editingPresetId.value = ''
+      if (!renamingPreset.value) editingPresetId.value = ''
       return
     }
     if (showPresets.value) {
-      showPresets.value = false
+      if (!isPresetMutationBusy.value) showPresets.value = false
       return
     }
-    emit('close')
+    if (!isPresetMutationBusy.value) emit('close')
   },
 )
 
@@ -119,7 +119,16 @@ const presetImportInput = ref<HTMLInputElement | null>(null)
 const editingPresetId = ref('')
 const editingPresetName = ref('')
 const renamingPreset = ref(false)
+const isPresetMutationBusy = computed(
+  () =>
+    savingPreset.value ||
+    renamingPreset.value ||
+    batchDeletingPresets.value ||
+    importingPresets.value ||
+    Boolean(deletingPresetId.value),
+)
 let loadCachedSeq = 0
+let skipNextAccountWatch = false
 
 /** 统一目标唯一键（包含可选论坛子话题 ID，避免同群多子话题在打开弹窗或套用预设时互相覆盖丢失）。 */
 function targetKey(aid: string, gid: number, topicId?: number | null): string {
@@ -151,15 +160,17 @@ watch(
     }
     selectedMap.value = nextMap
     // 若当前选中账号为空或已被删除，则自动回退至首个可用账号，避免触发 404
+    const prevAid = activeAccountId.value
     if (
       store.accounts.length > 0 &&
       (!activeAccountId.value || !store.accounts.some((a) => a.id === activeAccountId.value))
     ) {
+      skipNextAccountWatch = true
       activeAccountId.value = store.accounts[0].id
     } else if (store.accounts.length === 0) {
       activeAccountId.value = ''
     }
-    if (activeAccountId.value) {
+    if (activeAccountId.value && (activeAccountId.value === prevAid || skipNextAccountWatch)) {
       await loadCached(activeAccountId.value)
     }
   },
@@ -177,6 +188,10 @@ watch(accountTagFilter, () => {
 })
 
 watch(activeAccountId, async (aid) => {
+  if (skipNextAccountWatch) {
+    skipNextAccountWatch = false
+    return
+  }
   if (props.open && aid) await loadCached(aid)
 })
 
@@ -185,10 +200,10 @@ async function loadCached(aid: string) {
   loadingCached.value = true
   try {
     const res = await api.getJoinedGroups(aid)
-    if (seq !== loadCachedSeq && activeAccountId.value !== aid) return
+    if (!props.open || seq !== loadCachedSeq) return
     groupsByAccount.value[aid] = res
   } catch (e: any) {
-    if (seq === loadCachedSeq) toast(e.message, 'error')
+    if (props.open && seq === loadCachedSeq) toast(e.message, 'error')
   } finally {
     if (seq === loadCachedSeq) loadingCached.value = false
   }
@@ -404,13 +419,13 @@ async function onImportPresetsJson(e: Event) {
     return
   }
   importingPresets.value = true
+  let imported = 0
   try {
     const parsed = JSON.parse(await file.text())
     if (!Array.isArray(parsed)) {
       throw new Error('JSON 根节点必须是目标组方案数组 [{ name, targets }]')
     }
     const validAccIds = new Set(store.accounts.map((a) => a.id))
-    let imported = 0
     let skipped = 0
     for (const row of parsed.slice(0, 50)) {
       const name = String(row?.name ?? '').trim()
@@ -420,7 +435,9 @@ async function onImportPresetsJson(e: Event) {
           t &&
           typeof t.account_id === 'string' &&
           validAccIds.has(t.account_id) &&
-          typeof t.group_id === 'number',
+          typeof t.group_id === 'number' &&
+          Number.isFinite(t.group_id) &&
+          t.group_id !== 0,
       )
       if (!name || cleanTargets.length === 0) {
         skipped += 1
@@ -435,6 +452,7 @@ async function onImportPresetsJson(e: Event) {
       imported > 0 ? 'success' : 'info',
     )
   } catch (err: any) {
+    if (imported > 0) await refreshPresets().catch(() => {})
     toast(err?.message || '导入目标组方案 JSON 失败', 'error')
   } finally {
     importingPresets.value = false
@@ -454,6 +472,7 @@ async function removePreset(preset: TargetPreset) {
   deletingPresetId.value = preset.id
   try {
     await api.deletePreset(preset.id)
+    selectedPresetIds.value = selectedPresetIds.value.filter((id) => id !== preset.id)
     if (activePresetId.value === preset.id) {
       activePresetId.value = ''
       presetName.value = ''
@@ -692,7 +711,7 @@ function confirm() {
 </script>
 
 <template>
-  <div v-if="open" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="emit('close')">
+  <div v-if="open" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!isPresetMutationBusy && emit('close')">
     <div class="modal-panel flex max-h-[90dvh] w-full max-w-5xl flex-col overflow-hidden">
       <div class="flex items-center justify-between border-b border-[var(--line-subtle)] px-6 py-4">
         <div>

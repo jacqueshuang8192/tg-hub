@@ -86,27 +86,35 @@ const canMutateTask = computed(
   () => Boolean(task.value) && (store.role !== 'support' || task.value?.kind === 'auto_reply'),
 )
 
+let loadItemsSeq = 0
+
+function upsertTaskInStore(record: typeof store.tasks[number]) {
+  const idx = store.tasks.findIndex((t) => t.id === record.id)
+  if (idx >= 0) store.tasks[idx] = record
+  else store.tasks.unshift(record)
+}
+
 async function loadItems(id: string) {
+  const seq = ++loadItemsSeq
   loading.value = true
   try {
     const [latestTask, res] = await Promise.all([
       api.getTask(id).catch(() => null),
       api.getTaskItems(id),
     ])
-    // 防止快速切换不同任务时旧请求的慢响应覆盖当前任务明细
-    if (store.detailTaskId !== id) return
+    // 防止快速切换不同任务或连点刷新时旧请求的慢响应覆盖当前任务明细
+    if (seq !== loadItemsSeq || store.detailTaskId !== id) return
     if (latestTask) {
-      const idx = store.tasks.findIndex((t) => t.id === latestTask.id)
-      if (idx >= 0) store.tasks[idx] = latestTask
+      upsertTaskInStore(latestTask)
     }
     items.value = res
     page.value = 1
   } catch (e: any) {
-    if (store.detailTaskId === id) {
+    if (seq === loadItemsSeq && store.detailTaskId === id) {
       toast(e.message || '加载明细失败', 'error')
     }
   } finally {
-    if (store.detailTaskId === id) {
+    if (seq === loadItemsSeq) {
       loading.value = false
     }
   }
@@ -115,13 +123,18 @@ async function loadItems(id: string) {
 watch(
   () => store.detailTaskId,
   (id) => {
+    loadItemsSeq += 1
     query.value = ''
     stateFilter.value = '全部'
     editingName.value = false
     showConfig.value = false
     showRawConfig.value = false
-    if (id) loadItems(id)
-    else items.value = []
+    if (id) {
+      loadItems(id)
+    } else {
+      loading.value = false
+      items.value = []
+    }
   },
   { immediate: true },
 )
@@ -376,6 +389,9 @@ const filtered = computed(() => {
   return items.value.filter((it) => {
     if (stateFilter.value !== '全部' && it.state !== stateFilter.value) return false
     if (!q) return true
+    if (q === '未知原因' && !(it.note || '').trim() && (it.state === '失败' || it.state === '结果未知')) {
+      return true
+    }
     return (
       it.account_label.toLowerCase().includes(q) ||
       it.target_label.toLowerCase().includes(q) ||
@@ -406,16 +422,21 @@ const failedItems = computed(() =>
   items.value.filter((it) => it.state === '失败' || it.state === '结果未知'),
 )
 
-const failureBreakdown = computed(() => {
-  const counts = new Map<string, number>()
-  for (const it of failedItems.value) {
-    const raw = (it.note || '未知原因').trim()
-    // 归一化带秒数/动态数字后缀的报错（如 FLOOD_WAIT_35 / SLOWMODE_WAIT_120），便于汇总归因
-    const norm = raw
+function normalizeFailureReason(note: string | null | undefined): string {
+  const raw = (note || '未知原因').trim()
+  return (
+    raw
       .replace(/\b(FLOOD_WAIT|SLOWMODE_WAIT)_\d+\b/gi, '$1')
       .split(/\r?\n/)[0]
       .trim()
       .slice(0, 42) || '未知原因'
+  )
+}
+
+const failureBreakdown = computed(() => {
+  const counts = new Map<string, number>()
+  for (const it of failedItems.value) {
+    const norm = normalizeFailureReason(it.note)
     counts.set(norm, (counts.get(norm) || 0) + 1)
   }
   return Array.from(counts.entries())
@@ -425,13 +446,21 @@ const failureBreakdown = computed(() => {
 })
 
 function filterByFailureReason(reason: string) {
-  if (query.value === reason && stateFilter.value === '失败') {
+  if (query.value === reason) {
     query.value = ''
     stateFilter.value = '全部'
   } else {
     query.value = reason
-    if (distinctStates.value.includes('失败')) {
-      stateFilter.value = '失败'
+    const matchedStates = new Set(
+      failedItems.value
+        .filter((it) => normalizeFailureReason(it.note) === reason)
+        .map((it) => it.state),
+    )
+    if (matchedStates.size === 1) {
+      const onlyState = Array.from(matchedStates)[0]
+      stateFilter.value = distinctStates.value.includes(onlyState) ? onlyState : '全部'
+    } else {
+      stateFilter.value = '全部'
     }
   }
   page.value = 1
@@ -501,6 +530,7 @@ async function cloneCurrent() {
   actionBusy.value = true
   try {
     const next = await api.cloneTask(task.value.id)
+    upsertTaskInStore(next)
     toast('已复刻当前任务配置并启动新任务', 'success')
     store.detailTaskId = next.id
   } catch (e: any) {
@@ -515,6 +545,7 @@ async function retryFailedCurrent() {
   actionBusy.value = true
   try {
     const next = await api.retryFailedTask(task.value.id)
+    upsertTaskInStore(next)
     toast('已启动「仅重跑失败项」任务', 'success')
     store.detailTaskId = next.id
   } catch (e: any) {

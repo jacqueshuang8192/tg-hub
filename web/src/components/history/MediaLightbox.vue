@@ -2,7 +2,10 @@
 /**
  * 聊天图片全屏灯箱预览组件（支持查看原图、展示配文与一键下载）。
  */
+import { ref } from 'vue'
 import { Download, X } from 'lucide-vue-next'
+import { downloadAuthenticatedFile } from '../../api/client'
+import { toast } from '../../stores/app'
 import { useEscapeKey } from '../../composables/useEscapeKey'
 
 export interface LightboxPayload {
@@ -20,6 +23,20 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'close'): void
 }>()
+
+const downloading = ref(false)
+
+async function downloadOriginal() {
+  if (!props.item || downloading.value) return
+  downloading.value = true
+  try {
+    await downloadAuthenticatedFile(props.item.downloadUrl, props.item.title || 'image.jpg')
+  } catch (e: any) {
+    toast(e?.message || '下载原图失败', 'error')
+  } finally {
+    downloading.value = false
+  }
+}
 
 useEscapeKey(
   () => Boolean(props.item),
@@ -42,15 +59,15 @@ useEscapeKey(
           <div class="text-[11px] text-white/65">{{ item.time }}</div>
         </div>
         <div class="flex shrink-0 items-center gap-2">
-          <a
-            :href="item.downloadUrl"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="btn btn-xs !bg-white/15 !text-white hover:!bg-white/25"
+          <button
+            type="button"
+            class="btn btn-xs !bg-white/15 !text-white hover:!bg-white/25 disabled:opacity-50"
+            :disabled="downloading"
+            @click="downloadOriginal"
           >
             <Download class="h-3.5 w-3.5" />
-            下载原图
-          </a>
+            {{ downloading ? '下载中…' : '下载原图' }}
+          </button>
           <button
             type="button"
             class="btn btn-xs !bg-white/15 !text-white hover:!bg-white/25"

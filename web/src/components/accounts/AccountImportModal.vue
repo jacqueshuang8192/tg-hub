@@ -78,23 +78,27 @@ function toggleQuickImportTag(tag: string) {
 watch(
   () => props.open,
   (val) => {
+    importDragging.value = false
+    importPasscode.value = ''
+    importConn.value.password = ''
     if (!val) return
     importErrors.value = []
     importFiles.value = []
     importStringText.value = ''
     // 标签隔离运营员打开导入弹窗时自动预填首个授权标签，防止导入后账号脱离视野
     importTagsText.value = store.allowedTags.length > 0 ? store.allowedTags[0] : ''
-    importPasscode.value = ''
     importTab.value = 'files'
   },
 )
 
 function onPickFiles(e: Event) {
   const input = e.target as HTMLInputElement
-  if (input.files) {
+  if (input.files && input.files.length > 0) {
     importFiles.value = Array.from(input.files)
     importErrors.value = []
   }
+  // 清空原生 file input 值，确保再次选择同名文件时依然触发 change 事件
+  input.value = ''
 }
 
 function onDropFiles(e: DragEvent) {
@@ -106,6 +110,16 @@ function onDropFiles(e: DragEvent) {
 }
 
 async function doImport() {
+  if (importing.value) return
+  if (importConn.value.mode === 'proxy') {
+    if (!importConn.value.addr.trim()) {
+      return toast('独立代理模式下请填写代理服务器 IP 或域名', 'error')
+    }
+    const port = Number(importConn.value.port)
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return toast('代理端口需为 1–65535 之间的整数', 'error')
+    }
+  }
   importing.value = true
   importErrors.value = []
   try {

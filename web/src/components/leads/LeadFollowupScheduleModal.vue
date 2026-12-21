@@ -76,6 +76,8 @@ watch(
   () => props.open,
   (val) => {
     if (!val) return
+    const validSet = new Set(availableAccountTags.value)
+    fuAccountTags.value = new Set(Array.from(fuAccountTags.value).filter((t) => validSet.has(t)))
     if (isAccountScoped.value && fuAccountTags.value.size === 0 && store.allowedTags.length > 0) {
       fuAccountTags.value = new Set(store.allowedTags)
     }
@@ -92,7 +94,8 @@ watch(
       props.initialMaxFollowups !== undefined && props.initialMaxFollowups >= 0
         ? props.initialMaxFollowups
         : 1
-    if (!fuRunAt.value) {
+    const parsedRunAt = fuRunAt.value ? new Date(fuRunAt.value).getTime() : NaN
+    if (!fuRunAt.value || !Number.isFinite(parsedRunAt) || parsedRunAt <= Date.now()) {
       const next = new Date(Date.now() + 30 * 60000)
       const pad = (n: number) => String(n).padStart(2, '0')
       fuRunAt.value = `${next.getFullYear()}-${pad(next.getMonth() + 1)}-${pad(next.getDate())}T${pad(next.getHours())}:${pad(next.getMinutes())}`
