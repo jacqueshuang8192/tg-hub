@@ -31543,3 +31543,350 @@ async fn test_r186_history_api_prevalidation_blank_guards_and_filename_sanitize(
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r187_zero_gid_guards_relay_trim_and_username_check_noop() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    use crate::api::AppState;
+    use crate::api::broadcast::{CreateBroadcastReq, create_task};
+    use crate::api::groups::{
+        BatchGroupTagsReq, SaveGroupMetaReq, StartLeaveReq, batch_update_group_tags,
+        save_group_meta, start_leave_task,
+    };
+    use crate::api::growth::{
+        CreateRelayReq, SaveRelayPresetReq, create_relay_task, save_relay_preset,
+    };
+    use crate::api::profile::{CheckUsernamesReq, check_usernames};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, BroadcastContent, BroadcastTarget};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r187_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18187,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "r187-jwt-secret-0123456789abcdef".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 25,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let now = now_str();
+    storage
+        .upsert_account(&AccountRecord {
+            id: "acc-r187".into(),
+            phone: "+15551870001".into(),
+            name: "R187".into(),
+            username: "r187".into(),
+            about: None,
+            remark: String::new(),
+            session_path: tmp.join("missing.session").to_string_lossy().to_string(),
+            json_path: String::new(),
+            status: "可用".into(),
+            restriction_status: "正常".into(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            restriction_checked_at: String::new(),
+            is_master: false,
+            connection: AccountConnection::default(),
+            fingerprint: String::new(),
+            tags: vec!["vip".into()],
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks: tasks.clone(),
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 1. group_id == 0 在 save_group_meta / batch_update_group_tags / start_leave_task / broadcast / relay 中均被拦截
+    assert_eq!(
+        save_group_meta(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Path(0),
+            Json(SaveGroupMetaReq {
+                tags: vec!["a".into()],
+                note: String::new(),
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        batch_update_group_tags(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(BatchGroupTagsReq {
+                group_ids: vec![0, 0],
+                mode: "add".into(),
+                tags: vec!["a".into()],
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let zero_target = BroadcastTarget {
+        account_id: "acc-r187".into(),
+        account_label: "R187".into(),
+        group_id: 0,
+        group_title: "Bad".into(),
+        group_type: "group".into(),
+        peer_kind: "channel".into(),
+        access_hash: None,
+        topic_id: None,
+    };
+    assert_eq!(
+        start_leave_task(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(StartLeaveReq {
+                name: None,
+                targets: vec![zero_target.clone()],
+                interval: Some(5),
+                interval_max: None,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        create_task(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(CreateBroadcastReq {
+                name: None,
+                targets: vec![zero_target.clone()],
+                content: BroadcastContent {
+                    kind: "text".into(),
+                    text: "hello".into(),
+                    image_path: None,
+                    image_paths: vec![],
+                    file_path: None,
+                    file_name: String::new(),
+                    link: String::new(),
+                    parse_mode: "plain".into(),
+                    drop_author: false,
+                    no_webpage: false,
+                    silent: false,
+                },
+                interval: Some(10),
+                interval_max: None,
+                rounds: Some(1),
+                round_interval: Some(60),
+                auto_leave: false,
+                concurrency: Some(1),
+                active_start: None,
+                active_end: None,
+                slowmode_skip_secs: None,
+                shuffle_targets: false,
+                alt_texts: vec![],
+                delete_previous: false,
+                dedup_group_across_accounts: false,
+                auto_delete_after_secs: 0,
+                daily_limit_per_account: 0,
+                standby_tag: String::new(),
+                pin_after_send: false,
+                pin_silent: true,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        create_relay_task(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(CreateRelayReq {
+                name: None,
+                sources: vec![zero_target.clone()],
+                targets: vec![BroadcastTarget {
+                    group_id: -100123456,
+                    ..zero_target.clone()
+                }],
+                poll_interval_secs: 15,
+                send_interval: 3,
+                send_interval_max: None,
+                include_keywords: vec![],
+                exclude_keywords: vec![],
+                replacements: vec![],
+                strip_links: false,
+                append_footer: String::new(),
+                drop_author: true,
+                ai_rewrite: false,
+                ai_prompt: String::new(),
+                no_webpage: false,
+                silent: false,
+                active_start: None,
+                active_end: None,
+                standby_tag: String::new(),
+                backfill_count: 0,
+                skip_forwarded: false,
+                skip_media_only: false,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 2. save_relay_preset 正确清洗带首尾空白的 account_id 再做权限检查，并过滤 group_id=0
+    let saved = save_relay_preset(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(SaveRelayPresetReq {
+            id: None,
+            name: "R187 搬运预设".into(),
+            sources: vec![
+                BroadcastTarget {
+                    account_id: "  acc-r187  ".into(),
+                    group_id: -100111,
+                    ..zero_target.clone()
+                },
+                BroadcastTarget {
+                    account_id: "  acc-r187  ".into(),
+                    group_id: 0,
+                    ..zero_target.clone()
+                },
+            ],
+            targets: vec![BroadcastTarget {
+                account_id: " acc-r187 ".into(),
+                group_id: -100222,
+                ..zero_target.clone()
+            }],
+            poll_interval_secs: 15,
+            send_interval: 3,
+            send_interval_max: None,
+            include_keywords: vec![],
+            exclude_keywords: vec![],
+            replacements: vec![],
+            strip_links: false,
+            append_footer: String::new(),
+            drop_author: true,
+            ai_rewrite: false,
+            ai_prompt: String::new(),
+            no_webpage: false,
+            silent: false,
+            active_start: None,
+            active_end: None,
+            standby_tag: String::new(),
+            backfill_count: 0,
+            skip_forwarded: false,
+            skip_media_only: false,
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(saved.sources.len(), 1);
+    assert_eq!(saved.sources[0].account_id, "acc-r187");
+    assert_eq!(saved.sources[0].group_id, -100111);
+    assert_eq!(saved.targets.len(), 1);
+    assert_eq!(saved.targets[0].account_id, "acc-r187");
+
+    // 3. check_usernames 拦截 rule=None 且无有效候选用户名的空跑请求，同时规范化带空白/@ 的候选映射
+    let mut bad_cands = HashMap::new();
+    bad_cands.insert("other-acc".into(), "valid_name".into());
+    bad_cands.insert("acc-r187".into(), "  @  ".into());
+    assert_eq!(
+        check_usernames(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(CheckUsernamesReq {
+                account_ids: vec!["acc-r187".into()],
+                candidates: bad_cands,
+                rule: None,
+                interval: Some(1),
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let mut good_cands = HashMap::new();
+    good_cands.insert("  acc-r187  ".into(), "  @r187_demo_name  ".into());
+    let task = check_usernames(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(CheckUsernamesReq {
+            account_ids: vec!["acc-r187".into()],
+            candidates: good_cands,
+            rule: None,
+            interval: Some(1),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(task.config["candidates"]["acc-r187"], "r187_demo_name");
+    let _ = tasks.stop_task(&task.id);
+    let _ = tasks.wait_all_stopped(std::time::Duration::from_secs(3)).await;
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

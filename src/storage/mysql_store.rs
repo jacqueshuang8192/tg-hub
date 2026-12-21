@@ -2808,7 +2808,7 @@ impl MysqlStore {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            sql.push_str(" AND LOWER(COALESCE(operator, '')) = LOWER(?)");
+            sql.push_str(" AND LOWER(TRIM(COALESCE(operator, ''))) = LOWER(?)");
             params.push(op.to_string().into());
         }
         if let Some(df) = filter

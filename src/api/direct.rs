@@ -18,7 +18,8 @@ use crate::models::{
 use crate::storage::{format_dedup_as_csv, now_str};
 use crate::tasks::workers::{AutoReplyTaskConfig, DirectTaskConfig};
 use crate::telegram::direct_ops::{
-    KeywordMatcher, ScrapeOptions, ScrapeStats, find_group_in_dialogs, scrape_group_leads,
+    KeywordMatcher, ScrapeOptions, ScrapeStats, find_group_in_dialogs_with_cancel,
+    scrape_group_leads,
 };
 use crate::telegram::group_ops::load_dialog_map;
 use crate::telegram::history_ops::normalize_telegram_username_input;
@@ -549,7 +550,7 @@ pub async fn scrape_leads(
     let own_id = me.id().bare_id().unwrap_or(0);
 
     let require_members = !req.source.eq_ignore_ascii_case("active_senders");
-    let cancel = tokio_util::sync::CancellationToken::new();
+    let cancel = state.shutdown_cancel.clone();
 
     let opts = ScrapeOptions {
         source: req.source,
@@ -591,7 +592,18 @@ pub async fn scrape_leads(
     };
 
     for gid in &target_gids {
-        match find_group_in_dialogs(&client, &dialogs, *gid, require_members).await {
+        if cancel.is_cancelled() {
+            return Err(AppError::bad_request("服务正在关闭，已中止线索采集"));
+        }
+        match find_group_in_dialogs_with_cancel(
+            &client,
+            &dialogs,
+            *gid,
+            require_members,
+            Some(&cancel),
+        )
+        .await
+        {
             Ok((info, peer_ref)) => {
                 if group_titles.is_empty() {
                     first_gid = info.id;
@@ -605,6 +617,7 @@ pub async fn scrape_leads(
                     &opts,
                     &state.storage,
                     &mut seen_users,
+                    &cancel,
                 )
                 .await
                 {

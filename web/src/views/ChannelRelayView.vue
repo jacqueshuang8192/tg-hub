@@ -146,10 +146,24 @@ function validateRelayTiming(): string | null {
   if ((aStart && !aEnd) || (!aStart && aEnd)) {
     return '活跃搬运时段需同时填写开始与结束时间（或同时留空表示全天 7×24）'
   }
-  const iv = Math.max(0, Number(sendInterval.value) || 0)
+  const poll = Number(pollIntervalSecs.value)
+  if (!Number.isFinite(poll) || poll < 5 || poll > 3600) {
+    return '监听轮询间隔需在 5–3600 秒之间'
+  }
+  const rawIv = sendInterval.value as number | string
+  if (rawIv !== '' && rawIv !== null && rawIv !== undefined) {
+    const parsedIv = Number(rawIv)
+    if (!Number.isFinite(parsedIv) || parsedIv < 0 || parsedIv > 3600) {
+      return '多目标发布间隔需在 0–3600 秒之间'
+    }
+  }
+  const iv = resolveRelaySendInterval()
   if (sendIntervalMax.value !== '' && sendIntervalMax.value !== null) {
     const mx = Number(sendIntervalMax.value)
-    if (!Number.isNaN(mx) && mx > 0 && mx < iv) {
+    if (!Number.isFinite(mx) || mx < 0 || mx > 3600) {
+      return '多目标随机间隔上限需在 0–3600 秒之间'
+    }
+    if (mx > 0 && mx < iv) {
       return `多目标随机间隔上限 (${mx}s) 不能小于最小间隔 (${iv}s)`
     }
   }

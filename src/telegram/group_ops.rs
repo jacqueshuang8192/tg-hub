@@ -1154,11 +1154,18 @@ fn chat_meta_from_tl(chat: &tl::enums::Chat) -> (String, String, bool, Option<i3
 }
 
 /// 使用单个探测账号的共享 `Client` 批量轻量化验活目标链接（不实际加群），
-/// 识别公开/私有群组、广播频道、管理员审批群、付费订阅频道及失效链接。
-pub async fn precheck_group_targets(client: &Client, targets: &[GroupTarget]) -> Vec<LinkPrecheckItem> {
+/// 识别公开/私有群组、广播频道、管理员审批群、付费订阅频道及失效链接；监听 `cancel` 以便服务关闭时立即中止。
+pub async fn precheck_group_targets(
+    client: &Client,
+    targets: &[GroupTarget],
+    cancel: &CancellationToken,
+) -> Vec<LinkPrecheckItem> {
     let mut out = Vec::with_capacity(targets.len());
     let mut abort_reason: Option<String> = None;
     for (idx, target) in targets.iter().enumerate() {
+        if cancel.is_cancelled() && abort_reason.is_none() {
+            abort_reason = Some("服务正在关闭，已中止后续验活".into());
+        }
         let target_kind = match target.kind {
             GroupTargetKind::Public => "public",
             GroupTargetKind::Invite => "invite",
@@ -1186,17 +1193,63 @@ pub async fn precheck_group_targets(client: &Client, targets: &[GroupTarget]) ->
             continue;
         }
         if idx > 0 {
-            tokio::time::sleep(Duration::from_millis(350)).await;
+            let cancelled = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => true,
+                _ = tokio::time::sleep(Duration::from_millis(350)) => false,
+            };
+            if cancelled {
+                let reason = "服务正在关闭，已中止后续验活".to_string();
+                abort_reason = Some(reason.clone());
+                out.push(LinkPrecheckItem {
+                    link: target.link.clone(),
+                    label: target.label.clone(),
+                    target_kind,
+                    status: "error".into(),
+                    entity_type: if target.kind == GroupTargetKind::Folder {
+                        "文件夹"
+                    } else {
+                        "未知"
+                    }
+                    .into(),
+                    title: String::new(),
+                    participants_count: None,
+                    request_needed: false,
+                    is_broadcast: false,
+                    note: reason,
+                });
+                continue;
+            }
         }
 
         let item = match target.kind {
             GroupTargetKind::Public => {
-                match tokio::time::timeout(
-                    Duration::from_secs(15),
-                    client.resolve_username(&target.value),
-                )
-                .await
-                {
+                let res = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    r = tokio::time::timeout(
+                        Duration::from_secs(15),
+                        client.resolve_username(&target.value),
+                    ) => Some(r),
+                };
+                let Some(res) = res else {
+                    let reason = "服务正在关闭，已中止后续验活".to_string();
+                    abort_reason = Some(reason.clone());
+                    out.push(LinkPrecheckItem {
+                        link: target.link.clone(),
+                        label: target.label.clone(),
+                        target_kind,
+                        status: "error".into(),
+                        entity_type: "未知".into(),
+                        title: String::new(),
+                        participants_count: None,
+                        request_needed: false,
+                        is_broadcast: false,
+                        note: reason,
+                    });
+                    continue;
+                };
+                match res {
                     Ok(Ok(Some(Peer::Channel(c)))) => {
                         let is_bc = c.raw.broadcast;
                         let et = if is_bc { "频道" } else { "群组" };
@@ -1320,7 +1373,29 @@ pub async fn precheck_group_targets(client: &Client, targets: &[GroupTarget]) ->
                 let req = tl::functions::messages::CheckChatInvite {
                     hash: target.value.clone(),
                 };
-                match tokio::time::timeout(Duration::from_secs(15), client.invoke(&req)).await {
+                let res = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    r = tokio::time::timeout(Duration::from_secs(15), client.invoke(&req)) => Some(r),
+                };
+                let Some(res) = res else {
+                    let reason = "服务正在关闭，已中止后续验活".to_string();
+                    abort_reason = Some(reason.clone());
+                    out.push(LinkPrecheckItem {
+                        link: target.link.clone(),
+                        label: target.label.clone(),
+                        target_kind,
+                        status: "error".into(),
+                        entity_type: "未知".into(),
+                        title: String::new(),
+                        participants_count: None,
+                        request_needed: false,
+                        is_broadcast: false,
+                        note: reason,
+                    });
+                    continue;
+                };
+                match res {
                     Ok(Ok(tl::enums::ChatInvite::Already(a))) => {
                         let (title, et, is_bc, cnt) = chat_meta_from_tl(&a.chat);
                         LinkPrecheckItem {
@@ -1425,7 +1500,29 @@ pub async fn precheck_group_targets(client: &Client, targets: &[GroupTarget]) ->
                 let req = tl::functions::chatlists::CheckChatlistInvite {
                     slug: target.value.clone(),
                 };
-                match tokio::time::timeout(Duration::from_secs(15), client.invoke(&req)).await {
+                let res = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    r = tokio::time::timeout(Duration::from_secs(15), client.invoke(&req)) => Some(r),
+                };
+                let Some(res) = res else {
+                    let reason = "服务正在关闭，已中止后续验活".to_string();
+                    abort_reason = Some(reason.clone());
+                    out.push(LinkPrecheckItem {
+                        link: target.link.clone(),
+                        label: target.label.clone(),
+                        target_kind,
+                        status: "error".into(),
+                        entity_type: "文件夹".into(),
+                        title: String::new(),
+                        participants_count: None,
+                        request_needed: false,
+                        is_broadcast: false,
+                        note: reason,
+                    });
+                    continue;
+                };
+                match res {
                     Ok(Ok(tl::enums::chatlists::ChatlistInvite::Already(a))) => {
                         let total = a.chats.len();
                         let missing = a.missing_peers.len();

@@ -86,18 +86,7 @@ pub struct ReadProgress {
     pub read_complete: bool,
 }
 
-/// Find target group in an already-loaded dialog map and verify permissions (refuses broadcast channels;
-/// when `require_members` is true, verifies `can_view_participants` without bypassing hidden lists).
-pub async fn find_group_in_dialogs(
-    client: &Client,
-    dialogs: &HashMap<i64, (JoinedGroupInfo, PeerRef)>,
-    group_id: i64,
-    require_members: bool,
-) -> AppResult<(JoinedGroupInfo, PeerRef)> {
-    find_group_in_dialogs_with_cancel(client, dialogs, group_id, require_members, None).await
-}
-
-/// 带可选取消信号的群组权限校验（供后台单发/监控任务在 `GetFullChannel` 阶段支持秒级停止）。
+/// 带可选取消信号的群组权限校验（校验目标群组存在、拒绝广播频道，并在 `require_members` 为真时检查 `can_view_participants`；支持秒级取消）。
 pub async fn find_group_in_dialogs_with_cancel(
     client: &Client,
     dialogs: &HashMap<i64, (JoinedGroupInfo, PeerRef)>,
@@ -1344,7 +1333,11 @@ pub async fn scrape_group_leads(
     opts: &ScrapeOptions,
     storage: &Storage,
     seen: &mut HashSet<i64>,
+    cancel: &CancellationToken,
 ) -> AppResult<(Vec<ScrapedLead>, ScrapeStats)> {
+    if cancel.is_cancelled() {
+        return Err(AppError::bad_request("服务正在关闭，已中止线索采集"));
+    }
     let limit = opts.limit.clamp(1, 1000);
     let mut leads = Vec::new();
     let mut stats = ScrapeStats::default();
@@ -1361,10 +1354,31 @@ pub async fn scrape_group_leads(
     };
 
     if opts.source.eq_ignore_ascii_case("active_senders") {
-        let admin_ids = fetch_group_admin_ids(client, group_peer).await;
+        let admin_ids = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中止线索采集")),
+            ids = fetch_group_admin_ids(client, group_peer) => ids,
+        };
         let mut iter = client.iter_messages(group_peer).limit(limit.saturating_mul(3).min(2000));
         while leads.len() < limit {
-            match tokio::time::timeout(Duration::from_secs(20), iter.next()).await {
+            if cancel.is_cancelled() {
+                if leads.is_empty() {
+                    return Err(AppError::bad_request("服务正在关闭，已中止线索采集"));
+                }
+                break;
+            }
+            let next_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                r = tokio::time::timeout(Duration::from_secs(20), iter.next()) => Some(r),
+            };
+            let Some(next_res) = next_res else {
+                if leads.is_empty() {
+                    return Err(AppError::bad_request("服务正在关闭，已中止线索采集"));
+                }
+                break;
+            };
+            match next_res {
                 Ok(Ok(Some(msg))) => {
                     stats.scanned += 1;
                     // 跳过入群/退群/置顶等系统服务消息，仅采集真实活跃发言者
@@ -1446,7 +1460,24 @@ pub async fn scrape_group_leads(
     } else {
         let mut iter = client.iter_participants(group_peer);
         while leads.len() < limit && stats.scanned < limit.saturating_mul(4).min(4000) {
-            match tokio::time::timeout(Duration::from_secs(20), iter.next()).await {
+            if cancel.is_cancelled() {
+                if leads.is_empty() {
+                    return Err(AppError::bad_request("服务正在关闭，已中止线索采集"));
+                }
+                break;
+            }
+            let next_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                r = tokio::time::timeout(Duration::from_secs(20), iter.next()) => Some(r),
+            };
+            let Some(next_res) = next_res else {
+                if leads.is_empty() {
+                    return Err(AppError::bad_request("服务正在关闭，已中止线索采集"));
+                }
+                break;
+            };
+            match next_res {
                 Ok(Ok(Some(part))) => {
                     stats.scanned += 1;
                     let u = &part.user;

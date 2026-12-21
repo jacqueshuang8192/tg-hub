@@ -86,7 +86,12 @@ pub async fn precheck_links(
             return Err(e);
         }
     };
-    let items = crate::telegram::group_ops::precheck_group_targets(lease.client(), &targets).await;
+    let items = crate::telegram::group_ops::precheck_group_targets(
+        lease.client(),
+        &targets,
+        &state.shutdown_cancel,
+    )
+    .await;
     if let Some(fatal_item) = items.iter().find(|i| {
         i.status == "error"
             && matches!(
@@ -325,14 +330,21 @@ pub async fn start_leave_task(
             t
         })
         .filter(|t| {
-            !t.account_id.is_empty() && seen_targets.insert((t.account_id.clone(), t.group_id))
+            !t.account_id.is_empty()
+                && t.group_id != 0
+                && seen_targets.insert((t.account_id.clone(), t.group_id))
         })
         .take(10_000)
         .collect();
     if targets.is_empty() {
         return Err(AppError::bad_request("请选择需要退出的群组。"));
     }
-    let target_acc_ids: Vec<String> = targets.iter().map(|t| t.account_id.clone()).collect();
+    let mut seen_acc = HashSet::new();
+    let target_acc_ids: Vec<String> = targets
+        .iter()
+        .filter(|t| seen_acc.insert(t.account_id.as_str()))
+        .map(|t| t.account_id.clone())
+        .collect();
     principal.ensure_account_ids_access(&state.storage, &target_acc_ids)?;
     let interval = req.interval.unwrap_or(5);
     if !(1..=86400).contains(&interval) {
@@ -632,6 +644,9 @@ pub async fn save_group_meta(
     Path(group_id): Path<i64>,
     Json(req): Json<SaveGroupMetaReq>,
 ) -> AppResult<Json<crate::models::GroupAnnotation>> {
+    if group_id == 0 {
+        return Err(AppError::bad_request("无效的群组 ID"));
+    }
     ensure_scoped_group_ids_access(&state.storage, &principal, &[group_id])?;
     let ann = crate::models::GroupAnnotation {
         group_id,
@@ -681,10 +696,10 @@ pub async fn batch_update_group_tags(
     let group_ids: Vec<i64> = req
         .group_ids
         .into_iter()
-        .filter(|gid| seen_gids.insert(*gid))
+        .filter(|&gid| gid != 0 && seen_gids.insert(gid))
         .collect();
     if group_ids.is_empty() {
-        return Err(AppError::bad_request("请先勾选需要打标的群组"));
+        return Err(AppError::bad_request("请先勾选需要打标的有效群组"));
     }
     if group_ids.len() > 5_000 {
         return Err(AppError::bad_request("单次批量打标最多支持 5000 个群组"));

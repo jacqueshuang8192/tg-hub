@@ -233,6 +233,7 @@ pub async fn create_task(
         })
         .filter(|t| {
             !t.account_id.is_empty()
+                && t.group_id != 0
                 && seen_targets.insert((t.account_id.clone(), t.group_id, t.topic_id))
         })
         .take(10_000)
@@ -541,8 +542,7 @@ pub async fn test_send_to_saved_messages(
                 // 仅私有频道 `/c/<id>/<msg>` 链接需要加载全量对话表；公开用户名频道直接 resolve_username，免去无谓拉取数百对话的开销与限频
                 let dialogs = match parse_message_link(&req.content.link) {
                     Ok(MessageSource::ChannelId { .. }) => {
-                        let dummy_cancel = tokio_util::sync::CancellationToken::new();
-                        load_dialog_map(client, &dummy_cancel)
+                        load_dialog_map(client, &state.shutdown_cancel)
                             .await
                             .unwrap_or_default()
                     }

@@ -136,8 +136,24 @@ pub async fn check_usernames(
     let candidates: HashMap<String, String> = req
         .candidates
         .into_iter()
-        .filter(|(k, _)| allowed_set.contains(k.as_str()))
+        .filter_map(|(k, v)| {
+            let clean_k = k.trim().to_string();
+            if !allowed_set.contains(clean_k.as_str()) {
+                return None;
+            }
+            let clean_v = v.trim().trim_start_matches('@').trim().to_string();
+            if clean_v.is_empty() {
+                None
+            } else {
+                Some((clean_k, clean_v))
+            }
+        })
         .collect();
+    if req.rule.is_none() && candidates.is_empty() {
+        return Err(AppError::bad_request(
+            "请提供随机用户名生成规则或为所选账号填写有效的候选用户名。",
+        ));
+    }
     let cfg = UsernameCheckTaskConfig {
         account_ids,
         candidates,

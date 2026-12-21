@@ -199,12 +199,13 @@ pub async fn save_relay_preset(
     if name.is_empty() {
         return Err(AppError::bad_request("请填写搬运预设方案名称"));
     }
+    let mut seen_acc = HashSet::new();
     let all_acc_ids: Vec<String> = req
         .sources
         .iter()
         .chain(req.targets.iter())
-        .map(|x| x.account_id.clone())
-        .filter(|s| !s.trim().is_empty())
+        .map(|x| x.account_id.trim().to_string())
+        .filter(|s| !s.is_empty() && seen_acc.insert(s.clone()))
         .collect();
     principal.ensure_account_ids_access(&state.storage, &all_acc_ids)?;
 
@@ -264,7 +265,11 @@ pub async fn save_relay_preset(
             }
             s
         })
-        .filter(|s| !s.account_id.is_empty() && seen_src.insert((s.account_id.clone(), s.group_id)))
+        .filter(|s| {
+            !s.account_id.is_empty()
+                && s.group_id != 0
+                && seen_src.insert((s.account_id.clone(), s.group_id))
+        })
         .take(20)
         .collect();
     let mut seen_tgt = HashSet::new();
@@ -280,6 +285,7 @@ pub async fn save_relay_preset(
         })
         .filter(|t| {
             !t.account_id.is_empty()
+                && t.group_id != 0
                 && seen_tgt.insert((t.account_id.clone(), t.group_id, t.topic_id))
         })
         .take(50)
@@ -491,7 +497,7 @@ pub async fn create_relay_task(
             }
             s
         })
-        .filter(|s| !s.account_id.is_empty())
+        .filter(|s| !s.account_id.is_empty() && s.group_id != 0)
         .collect();
     let Some(primary_reader) = normalized_sources.first().map(|s| s.account_id.clone()) else {
         return Err(AppError::bad_request("请至少选择一个监听源频道 / 群组"));
@@ -517,6 +523,7 @@ pub async fn create_relay_task(
         })
         .filter(|t| {
             !t.account_id.is_empty()
+                && t.group_id != 0
                 && seen_tgt.insert((t.account_id.clone(), t.group_id, t.topic_id))
         })
         .take(50)
