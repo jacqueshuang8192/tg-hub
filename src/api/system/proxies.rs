@@ -177,49 +177,66 @@ pub async fn import_proxies(
             "账号标签隔离模式下无权向全局共享代理池导入代理节点",
         ));
     }
-    let parsed = parse_proxy_lines(&req.proxy_lines, req.default_proxy_type)?;
-    let existing = state.storage.list_proxy_pool()?;
-    let mut existing_keys: HashSet<String> = existing
-        .iter()
-        .map(|p| format!("{}|{}", p.endpoint_key(), p.username))
-        .collect();
-
-    let now = now_str();
-    let note_clean: String = req.note.trim().chars().take(120).collect();
-    let mut to_insert = Vec::new();
-    let mut skipped = 0usize;
-
-    for p in parsed {
-        let ep = format!(
-            "{}://{}:{}",
-            p.proxy_type.as_str(),
-            p.addr.trim().to_ascii_lowercase(),
-            p.port
-        );
-        let dedup_key = format!("{ep}|{}", p.username);
-        if !existing_keys.insert(dedup_key) {
-            skipped += 1;
-            continue;
-        }
-        to_insert.push(ProxyPoolEntry {
-            id: uuid::Uuid::new_v4().to_string(),
-            name: format!("{}:{}", p.addr, p.port),
-            proxy_type: p.proxy_type,
-            addr: p.addr,
-            port: p.port,
-            username: p.username,
-            password: p.password,
-            status: "untested".to_string(),
-            latency_ms: 0,
-            last_checked_at: String::new(),
-            last_error: String::new(),
-            note: note_clean.clone(),
-            created_at: now.clone(),
-            updated_at: now.clone(),
-        });
+    if req.proxy_lines.len() > 2 * 1024 * 1024 {
+        return Err(AppError::bad_request("单次导入代理文本不能超过 2 MB，请分批导入"));
     }
+    let storage = state.storage.clone();
+    let proxy_lines = req.proxy_lines;
+    let default_proxy_type = req.default_proxy_type;
+    let note_clean: String = req.note.trim().chars().take(120).collect();
 
-    let added = state.storage.upsert_proxy_pool_entries(&to_insert)?;
+    let (added, skipped, total) =
+        tokio::task::spawn_blocking(move || -> AppResult<(usize, usize, usize)> {
+            let parsed = parse_proxy_lines(&proxy_lines, default_proxy_type)?;
+            if parsed.len() > 5_000 {
+                return Err(AppError::bad_request("单次最多批量导入 5000 条代理节点"));
+            }
+            let existing = storage.list_proxy_pool()?;
+            let mut existing_keys: HashSet<String> = existing
+                .iter()
+                .map(|p| format!("{}|{}", p.endpoint_key(), p.username))
+                .collect();
+
+            let now = now_str();
+            let mut to_insert = Vec::new();
+            let mut skipped = 0usize;
+
+            for p in parsed {
+                let ep = format!(
+                    "{}://{}:{}",
+                    p.proxy_type.as_str(),
+                    p.addr.trim().to_ascii_lowercase(),
+                    p.port
+                );
+                let dedup_key = format!("{ep}|{}", p.username);
+                if !existing_keys.insert(dedup_key) {
+                    skipped += 1;
+                    continue;
+                }
+                to_insert.push(ProxyPoolEntry {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    name: format!("{}:{}", p.addr, p.port),
+                    proxy_type: p.proxy_type,
+                    addr: p.addr,
+                    port: p.port,
+                    username: p.username,
+                    password: p.password,
+                    status: "untested".to_string(),
+                    latency_ms: 0,
+                    last_checked_at: String::new(),
+                    last_error: String::new(),
+                    note: note_clean.clone(),
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                });
+            }
+
+            let added = storage.upsert_proxy_pool_entries(&to_insert)?;
+            Ok((added, skipped, existing.len() + added))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("导入代理资产池线程异常: {e}")))??;
+
     if added > 0 {
         state.tasks.append_audit_log(
             "-",
@@ -232,7 +249,7 @@ pub async fn import_proxies(
     Ok(Json(json!({
         "added": added,
         "skipped": skipped,
-        "total": existing.len() + added,
+        "total": total,
     })))
 }
 
@@ -435,62 +452,80 @@ pub async fn assign_proxies_from_pool(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选需要分配代理的账号"));
     }
-    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
-    let pool = state.storage.list_proxy_pool()?;
-    let healthy: Vec<ProxyPoolEntry> = if req.prefer_healthy {
-        let ok_only: Vec<ProxyPoolEntry> = pool
-            .iter()
-            .filter(|p| p.status == "ok")
-            .cloned()
-            .collect();
-        if ok_only.is_empty() {
-            pool.iter()
-                .filter(|p| p.status != "failed")
-                .cloned()
-                .collect()
-        } else {
-            ok_only
-        }
-    } else {
-        pool.into_iter().filter(|p| p.status != "failed").collect()
-    };
-    if healthy.is_empty() {
-        return Err(AppError::bad_request(
-            "代理资产池中没有可用代理（请先导入并执行测速）",
-        ));
+    if account_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次最多为 5000 个账号批量分配代理"));
     }
+    let storage = state.storage.clone();
+    let principal_for_blocking = principal.clone();
+    let prefer_healthy = req.prefer_healthy;
 
-    let all_accounts = state.storage.list_accounts()?;
-    let mut bound_counts = compute_proxy_bound_counts(&all_accounts);
-    let mut updated = 0usize;
-
-    for aid in &account_ids {
-        let Some(mut acc) = state.storage.get_account(aid)? else {
-            continue;
-        };
-        if let Some(old_ep) = account_proxy_endpoint_key(&acc.connection) {
-            if let Some(c) = bound_counts.get_mut(&old_ep) {
-                *c = c.saturating_sub(1);
+    let updated_accounts =
+        tokio::task::spawn_blocking(move || -> AppResult<Vec<crate::models::AccountRecord>> {
+            principal_for_blocking.ensure_account_ids_access(&storage, &account_ids)?;
+            let pool = storage.list_proxy_pool()?;
+            let healthy: Vec<ProxyPoolEntry> = if prefer_healthy {
+                let ok_only: Vec<ProxyPoolEntry> = pool
+                    .iter()
+                    .filter(|p| p.status == "ok")
+                    .cloned()
+                    .collect();
+                if ok_only.is_empty() {
+                    pool.iter()
+                        .filter(|p| p.status != "failed")
+                        .cloned()
+                        .collect()
+                } else {
+                    ok_only
+                }
+            } else {
+                pool.into_iter().filter(|p| p.status != "failed").collect()
+            };
+            if healthy.is_empty() {
+                return Err(AppError::bad_request(
+                    "代理资产池中没有可用代理（请先导入并执行测速）",
+                ));
             }
-        }
-        let Some(chosen) = pick_least_loaded_proxy(&healthy, &bound_counts) else {
-            break;
-        };
-        acc.connection = AccountConnection {
-            mode: ConnectionMode::Proxy,
-            proxy_type: chosen.proxy_type,
-            addr: chosen.addr.clone(),
-            port: chosen.port,
-            username: chosen.username.clone(),
-            password: chosen.password.clone(),
-            password_required: false,
-        };
-        acc.updated_at = now_str();
-        state.storage.upsert_account(&acc)?;
+
+            let all_accounts = storage.list_accounts()?;
+            let mut bound_counts = compute_proxy_bound_counts(&all_accounts);
+            let now = now_str();
+            let mut updated_accounts = Vec::with_capacity(account_ids.len());
+
+            for aid in &account_ids {
+                let Some(mut acc) = storage.get_account(aid)? else {
+                    continue;
+                };
+                if let Some(old_ep) = account_proxy_endpoint_key(&acc.connection) {
+                    if let Some(c) = bound_counts.get_mut(&old_ep) {
+                        *c = c.saturating_sub(1);
+                    }
+                }
+                let Some(chosen) = pick_least_loaded_proxy(&healthy, &bound_counts) else {
+                    break;
+                };
+                acc.connection = AccountConnection {
+                    mode: ConnectionMode::Proxy,
+                    proxy_type: chosen.proxy_type,
+                    addr: chosen.addr.clone(),
+                    port: chosen.port,
+                    username: chosen.username.clone(),
+                    password: chosen.password.clone(),
+                    password_required: false,
+                };
+                acc.updated_at = now.clone();
+                storage.upsert_account(&acc)?;
+                *bound_counts.entry(chosen.endpoint_key()).or_insert(0) += 1;
+                updated_accounts.push(acc);
+            }
+            Ok(updated_accounts)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("代理池均衡分配线程异常: {e}")))??;
+
+    let updated = updated_accounts.len();
+    for acc in &updated_accounts {
         state.history_pool.force_evict(&acc.id).await;
-        state.tasks.emit_account(&acc);
-        *bound_counts.entry(chosen.endpoint_key()).or_insert(0) += 1;
-        updated += 1;
+        state.tasks.emit_account(acc);
     }
 
     state.tasks.append_audit_log(
@@ -629,24 +664,31 @@ pub async fn prune_failed_proxies(
             "账号标签隔离模式下无权批量清理全局共享代理池",
         ));
     }
-    let pool = state.storage.list_proxy_pool()?;
-    let accounts = state.storage.list_accounts()?;
-    let bound_counts = compute_proxy_bound_counts(&accounts);
-    let mut removed = 0usize;
-    let mut skipped_bound = 0usize;
-    for p in pool {
-        if p.status != "failed" {
-            continue;
-        }
-        let bound = bound_counts.get(&p.endpoint_key()).copied().unwrap_or(0);
-        if bound > 0 {
-            skipped_bound += 1;
-            continue;
-        }
-        if state.storage.delete_proxy_pool_entry(&p.id)? {
-            removed += 1;
-        }
-    }
+    let storage = state.storage.clone();
+    let (removed, skipped_bound) =
+        tokio::task::spawn_blocking(move || -> AppResult<(usize, usize)> {
+            let pool = storage.list_proxy_pool()?;
+            let accounts = storage.list_accounts()?;
+            let bound_counts = compute_proxy_bound_counts(&accounts);
+            let mut removed = 0usize;
+            let mut skipped_bound = 0usize;
+            for p in pool {
+                if p.status != "failed" {
+                    continue;
+                }
+                let bound = bound_counts.get(&p.endpoint_key()).copied().unwrap_or(0);
+                if bound > 0 {
+                    skipped_bound += 1;
+                    continue;
+                }
+                if storage.delete_proxy_pool_entry(&p.id)? {
+                    removed += 1;
+                }
+            }
+            Ok((removed, skipped_bound))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("批量清理失效代理线程异常: {e}")))??;
     if removed > 0 {
         state.tasks.append_audit_log(
             "-",

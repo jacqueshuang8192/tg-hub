@@ -18505,3 +18505,229 @@ async fn test_round110_dedup_list_status_filter_and_blacklist_size_guard() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round111_autoreply_tenant_aware_assignment_and_proxy_bounds() {
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use crate::api::AppState;
+    use crate::api::system::proxies::{
+        AssignFromPoolReq, ImportProxiesReq, assign_proxies_from_pool, import_proxies,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, AutoReplyRule, DialogNoteRecord, PanelUser, ProxyType,
+    };
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::apply_rule_crm_and_assign_actions;
+    use crate::{HistoryClientPool, PhoneLoginManager};
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_round111_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("logs.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = now_str();
+    let mk_acc = |id: &str, tags: Vec<String>| AccountRecord {
+        id: id.into(),
+        session_path: tmp.join(format!("{id}.session")).to_string_lossy().into(),
+        json_path: tmp.join(format!("{id}.json")).to_string_lossy().into(),
+        phone: format!("+861380011100{id}"),
+        fingerprint: format!("fp_{id}"),
+        name: id.into(),
+        username: String::new(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags,
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_account(&mk_acc("acc_eu", vec!["EU".into()]))
+        .unwrap();
+    st.upsert_account(&mk_acc("acc_asia", vec!["ASIA".into()]))
+        .unwrap();
+
+    let mk_user = |id: &str, uname: &str, enabled: bool, tags: Vec<String>| PanelUser {
+        id: id.into(),
+        username: uname.into(),
+        password_hash: "h".into(),
+        role: "support".into(),
+        enabled,
+        token_version: 1,
+        remark: String::new(),
+        allowed_tags: tags,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_panel_user(&mk_user("u_eu", "cs_eu", true, vec!["EU".into()]))
+        .unwrap();
+    st.upsert_panel_user(&mk_user("u_asia", "cs_asia", true, vec!["ASIA".into()]))
+        .unwrap();
+    st.upsert_panel_user(&mk_user("u_dis", "cs_disabled", false, vec!["EU".into()]))
+        .unwrap();
+
+    // 即使 cs_eu 当前已背负 3 条跟进中会话而 cs_asia 负载为 0，EU 账号触发轮询也绝不可跨组派给 cs_asia
+    for did in 1..=3 {
+        st.upsert_dialog_note(&DialogNoteRecord {
+            account_id: "acc_eu".into(),
+            dialog_id: did,
+            assignee: "cs_eu".into(),
+            note: String::new(),
+            status: "following".into(),
+            follow_up_at: String::new(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    }
+
+    let mk_rule = |assign: &str| AutoReplyRule {
+        id: format!("r_{assign}"),
+        name: "测试自动派单".into(),
+        enabled: true,
+        priority: 10,
+        match_mode: "contains".into(),
+        keywords: vec!["hi".into()],
+        exclude_keywords: vec![],
+        reply_text: "hello".into(),
+        parse_mode: "plain".into(),
+        image_path: None,
+        file_path: None,
+        no_webpage: false,
+        notify_on_hit: false,
+        cooldown_minutes: 0,
+        ai_enabled: false,
+        ai_prompt: String::new(),
+        auto_lead_tag: String::new(),
+        auto_lead_status: String::new(),
+        auto_assign_to: assign.into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+
+    // 1. 轮询模式遵守账号标签租户隔离
+    let s1 = apply_rule_crm_and_assign_actions(
+        &st,
+        "acc_eu",
+        "EU-1",
+        9001,
+        "cust_eu_1",
+        "EU Cust",
+        &mk_rule("__round_robin__"),
+    );
+    assert!(s1.contains("@cs_eu"), "expected cs_eu, got: {s1}");
+    assert_eq!(st.get_dialog_note("acc_eu", 9001).unwrap().unwrap().assignee, "cs_eu");
+
+    // 2. 显式指向已禁用或跨租户坐席时自动降级到本租户内健康坐席（不把客户派给已离职/跨组坐席）
+    let s2 = apply_rule_crm_and_assign_actions(
+        &st,
+        "acc_eu",
+        "EU-1",
+        9002,
+        "cust_eu_2",
+        "EU Cust 2",
+        &mk_rule("cs_disabled"),
+    );
+    assert!(s2.contains("@cs_eu"), "disabled agent must fall back to cs_eu, got: {s2}");
+    assert_eq!(st.get_dialog_note("acc_eu", 9002).unwrap().unwrap().assignee, "cs_eu");
+
+    let s3 = apply_rule_crm_and_assign_actions(
+        &st,
+        "acc_eu",
+        "EU-1",
+        9003,
+        "cust_eu_3",
+        "EU Cust 3",
+        &mk_rule("cs_asia"),
+    );
+    assert!(s3.contains("@cs_eu"), "out-of-scope agent must fall back to cs_eu, got: {s3}");
+    assert_eq!(st.get_dialog_note("acc_eu", 9003).unwrap().unwrap().assignee, "cs_eu");
+
+    // 3. 代理导入 2 MB 体积上限与代理批量分配 5000 账号上限校验
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "round111_test_secret_123456789012345".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        allowed_tags: vec![],
+        api_key_id: None,
+    };
+    let huge_proxies = "socks5://1.2.3.4:1080\n".repeat(120_000); // > 2 MB
+    let imp_err = import_proxies(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(ImportProxiesReq {
+            proxy_lines: huge_proxies,
+            default_proxy_type: ProxyType::Socks5,
+            note: String::new(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(imp_err.to_string().contains("2 MB"));
+
+    let assign_err = assign_proxies_from_pool(
+        State(state),
+        Extension(admin),
+        Json(AssignFromPoolReq {
+            account_ids: (0..5_001).map(|i| format!("a_{i}")).collect(),
+            prefer_healthy: true,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(assign_err.to_string().contains("5000"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

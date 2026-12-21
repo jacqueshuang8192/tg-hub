@@ -52,6 +52,82 @@ fn prune_last_seen_if_needed(map: &mut HashMap<i64, i32>) {
     }
 }
 
+/// 判断子账号坐席是否启用且有权查看指定 Telegram 账号（防止标签隔离多租户模式下跨组派单导致客服看不到客户）。
+fn panel_user_can_access_account(
+    user: &crate::models::PanelUser,
+    account: Option<&crate::models::AccountRecord>,
+) -> bool {
+    if !user.enabled {
+        return false;
+    }
+    if user.role == "admin" || user.allowed_tags.is_empty() {
+        return true;
+    }
+    let Some(acc) = account else {
+        return true;
+    };
+    acc.tags.iter().any(|acc_tag| {
+        let norm_acc = acc_tag.trim().trim_start_matches('#').trim();
+        !norm_acc.is_empty()
+            && user.allowed_tags.iter().any(|allowed| {
+                let norm_allow = allowed.trim().trim_start_matches('#').trim();
+                !norm_allow.is_empty() && norm_allow.eq_ignore_ascii_case(norm_acc)
+            })
+    })
+}
+
+/// 解析自动回复规则触发后的合法目标坐席：
+/// - `__round_robin__`：仅在启用且有权访问 `account_id` 所属标签组的坐席间按最轻负载均衡轮询（优先 `support`/`operator`，无则回退 `admin`）；
+/// - 显式指定坐席名：若该用户存在于 `panel_users`，必须处于启用状态且对该账号拥有标签访问权限，否则自动降级到本租户内最轻负载健康坐席避免客诉悬空。
+pub(crate) fn resolve_auto_reply_assignee(
+    storage: &Storage,
+    account_id: &str,
+    rule_assign: &str,
+) -> Option<String> {
+    let assign_clean = rule_assign.trim().trim_start_matches('@').trim();
+    if assign_clean.is_empty() {
+        return None;
+    }
+    let account = storage.get_account(account_id).ok().flatten();
+    let users = storage.list_panel_users().unwrap_or_default();
+
+    let pick_scoped_round_robin = || -> Option<String> {
+        let mut eligible: Vec<String> = users
+            .iter()
+            .filter(|u| {
+                matches!(u.role.as_str(), "support" | "operator")
+                    && panel_user_can_access_account(u, account.as_ref())
+            })
+            .map(|u| u.username.clone())
+            .collect();
+        if eligible.is_empty() {
+            eligible = users
+                .iter()
+                .filter(|u| panel_user_can_access_account(u, account.as_ref()))
+                .map(|u| u.username.clone())
+                .collect();
+        }
+        if eligible.is_empty() {
+            return None;
+        }
+        storage.pick_least_loaded_agent(Some(&eligible), None)
+    };
+
+    if assign_clean == "__round_robin__" {
+        return pick_scoped_round_robin();
+    }
+    if let Some(found) = users
+        .iter()
+        .find(|u| u.username.trim().eq_ignore_ascii_case(assign_clean))
+    {
+        if panel_user_can_access_account(found, account.as_ref()) {
+            return Some(found.username.clone());
+        }
+        return pick_scoped_round_robin();
+    }
+    Some(assign_clean.to_string())
+}
+
 /// 规则命中并成功回复后，执行该规则绑定的 CRM 自动打标、漏斗推进与坐席自动指派动作。
 ///
 /// 返回用于日志和任务明细的可读动作摘要（空串表示未配置联动）。
@@ -132,11 +208,7 @@ pub(crate) fn apply_rule_crm_and_assign_actions(
     }
 
     if !rule_assign.is_empty() {
-        let resolved_agent = if rule_assign == "__round_robin__" {
-            storage.pick_least_loaded_agent(None, None)
-        } else {
-            Some(rule_assign.to_string())
-        };
+        let resolved_agent = resolve_auto_reply_assignee(storage, account_id, rule_assign);
         if let Some(assignee) = resolved_agent {
             let existing = storage.get_dialog_note(account_id, uid).ok().flatten();
             // 轮询模式不抢占已被跟进中的活跃对话；显式指定专属坐席可实现高意向升级转派并保留历史备注
