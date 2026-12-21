@@ -4,7 +4,7 @@
  * 为保持现有组件导入路径简洁稳定，本文件统一再导出 `types.ts`、`http.ts` 与 `formatters.ts`。
  */
 
-import { ApiError, notifyUnauthorized, request } from './http'
+import { ApiError, notifyUnauthorized, parseContentDispositionFilename, request } from './http'
 import type {
   AccountConnection,
   AccountRecord,
@@ -111,9 +111,9 @@ export const api = {
       password?: string
       allowed_tags?: string[]
     },
-  ) => request<PanelUser>(`/api/users/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  ) => request<PanelUser>(`/api/users/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   deleteUser: (id: string) =>
-    request<{ ok: boolean; released_dialogs?: number }>(`/api/users/${id}`, { method: 'DELETE' }),
+    request<{ ok: boolean; released_dialogs?: number }>(`/api/users/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   // Dashboard & System
   dashboard: (days = 7) => request<DashboardData>(`/api/dashboard?days=${days}`),
@@ -167,14 +167,14 @@ export const api = {
     }),
   updateProxy: (id: string, payload: { name?: string; note?: string }) =>
     request<{ ok: boolean; id: string; name: string; note: string; updated_at: string }>(
-      `/api/proxies/${id}`,
+      `/api/proxies/${encodeURIComponent(id)}`,
       {
         method: 'PATCH',
         body: JSON.stringify(payload),
       },
     ),
   deleteProxy: (id: string) =>
-    request<{ ok: boolean }>(`/api/proxies/${id}`, { method: 'DELETE' }),
+    request<{ ok: boolean }>(`/api/proxies/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   testProxies: (ids: string[] = []) =>
     request<{
       total: number
@@ -229,7 +229,7 @@ export const api = {
   saveTemplate: (payload: { id?: string; name: string; category: string; content: string }) =>
     request<MessageTemplate>('/api/templates', { method: 'POST', body: JSON.stringify(payload) }),
   deleteTemplate: (id: string) =>
-    request<{ ok: boolean }>(`/api/templates/${id}`, { method: 'DELETE' }),
+    request<{ ok: boolean }>(`/api/templates/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   batchDeleteTemplates: (ids: string[]) =>
     request<{ ok: boolean; deleted: number }>('/api/templates/batch-delete', {
       method: 'POST',
@@ -342,7 +342,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  deleteKb: (id: string) => request<{ ok: boolean }>(`/api/kb/${id}`, { method: 'DELETE' }),
+  deleteKb: (id: string) => request<{ ok: boolean }>(`/api/kb/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   testKb: (payload: { query: string; with_ai?: boolean; rule_prompt?: string }) =>
     request<{ matched: KnowledgeBaseEntry[]; context: string; ai_reply: string | null }>(
       '/api/kb/test',
@@ -362,21 +362,21 @@ export const api = {
     id: string,
     payload: { name?: string; role?: UserRole; allowed_tags?: string[]; enabled?: boolean },
   ) =>
-    request<ApiKeyRecord>(`/api/api-keys/${id}`, {
+    request<ApiKeyRecord>(`/api/api-keys/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
   rotateApiKey: (id: string) =>
-    request<{ record: ApiKeyRecord; plaintext_key: string }>(`/api/api-keys/${id}/rotate`, {
+    request<{ record: ApiKeyRecord; plaintext_key: string }>(`/api/api-keys/${encodeURIComponent(id)}/rotate`, {
       method: 'POST',
     }),
   toggleApiKey: (id: string, enabled: boolean) =>
-    request<ApiKeyRecord>(`/api/api-keys/${id}/toggle`, {
+    request<ApiKeyRecord>(`/api/api-keys/${encodeURIComponent(id)}/toggle`, {
       method: 'PATCH',
       body: JSON.stringify({ enabled }),
     }),
   deleteApiKey: (id: string) =>
-    request<{ ok: boolean }>(`/api/api-keys/${id}`, { method: 'DELETE' }),
+    request<{ ok: boolean }>(`/api/api-keys/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   testTranslate: (payload: {
     translate_provider?: string
     translate_api_url?: string
@@ -497,7 +497,7 @@ export const api = {
   savePreset: (payload: { id?: string; name: string; targets: BroadcastTarget[] }) =>
     request<TargetPreset>('/api/presets', { method: 'POST', body: JSON.stringify(payload) }),
   deletePreset: (id: string) =>
-    request<{ ok: boolean }>(`/api/presets/${id}`, { method: 'DELETE' }),
+    request<{ ok: boolean }>(`/api/presets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   batchDeletePresets: (ids: string[]) =>
     request<{ ok: boolean; deleted: number }>('/api/presets/batch-delete', {
       method: 'POST',
@@ -538,7 +538,7 @@ export const api = {
     payload: Record<string, any>
   }) => request<ScheduledJob>('/api/schedules', { method: 'POST', body: JSON.stringify(payload) }),
   toggleSchedule: (id: string, enabled: boolean) =>
-    request<ScheduledJob>(`/api/schedules/${id}/toggle`, {
+    request<ScheduledJob>(`/api/schedules/${encodeURIComponent(id)}/toggle`, {
       method: 'PATCH',
       body: JSON.stringify({ enabled }),
     }),
@@ -551,14 +551,14 @@ export const api = {
       },
     ),
   deleteSchedule: (id: string) =>
-    request<{ ok: boolean }>(`/api/schedules/${id}`, { method: 'DELETE' }),
+    request<{ ok: boolean }>(`/api/schedules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   batchDeleteSchedules: (ids: string[]) =>
     request<{ ok: boolean; deleted: number }>('/api/schedules/batch-delete', {
       method: 'POST',
       body: JSON.stringify({ ids }),
     }),
   runScheduleNow: (id: string) =>
-    request<{ ok: boolean; message: string }>(`/api/schedules/${id}/run-now`, { method: 'POST' }),
+    request<{ ok: boolean; message: string }>(`/api/schedules/${encodeURIComponent(id)}/run-now`, { method: 'POST' }),
   listLogs: (
     limit = 500,
     filters?: {
@@ -587,16 +587,16 @@ export const api = {
   // Tasks
   listTasks: (kinds?: TaskKind[]) =>
     request<TaskRecord[]>(kinds?.length ? `/api/tasks?kind=${kinds.join(',')}` : '/api/tasks'),
-  getTask: (id: string) => request<TaskRecord>(`/api/tasks/${id}`),
-  getTaskItems: (id: string) => request<TaskItemRecord[]>(`/api/tasks/${id}/items`),
+  getTask: (id: string) => request<TaskRecord>(`/api/tasks/${encodeURIComponent(id)}`),
+  getTaskItems: (id: string) => request<TaskItemRecord[]>(`/api/tasks/${encodeURIComponent(id)}/items`),
   renameTask: (id: string, name: string) =>
-    request<TaskRecord>(`/api/tasks/${id}`, { method: 'PATCH', body: JSON.stringify({ name }) }),
-  stopTask: (id: string) => request<{ stopped: boolean }>(`/api/tasks/${id}/stop`, { method: 'POST' }),
-  resumeTask: (id: string) => request<TaskRecord>(`/api/tasks/${id}/resume`, { method: 'POST' }),
-  cloneTask: (id: string) => request<TaskRecord>(`/api/tasks/${id}/clone`, { method: 'POST' }),
+    request<TaskRecord>(`/api/tasks/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ name }) }),
+  stopTask: (id: string) => request<{ stopped: boolean }>(`/api/tasks/${encodeURIComponent(id)}/stop`, { method: 'POST' }),
+  resumeTask: (id: string) => request<TaskRecord>(`/api/tasks/${encodeURIComponent(id)}/resume`, { method: 'POST' }),
+  cloneTask: (id: string) => request<TaskRecord>(`/api/tasks/${encodeURIComponent(id)}/clone`, { method: 'POST' }),
   retryFailedTask: (id: string) =>
-    request<TaskRecord>(`/api/tasks/${id}/retry-failed`, { method: 'POST' }),
-  deleteTask: (id: string) => request<{ ok: boolean }>(`/api/tasks/${id}`, { method: 'DELETE' }),
+    request<TaskRecord>(`/api/tasks/${encodeURIComponent(id)}/retry-failed`, { method: 'POST' }),
+  deleteTask: (id: string) => request<{ ok: boolean }>(`/api/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   batchTasks: (action: 'stop' | 'delete' | 'resume', task_ids: string[]) =>
     request<{ action: string; succeeded: number; skipped: number; not_found: number }>('/api/tasks/batch', {
       method: 'POST',
@@ -681,18 +681,18 @@ export const api = {
       body: JSON.stringify({ account_ids }),
     }),
   listAccountDevices: (id: string) =>
-    request<{ devices: ActiveDeviceInfo[] }>(`/api/accounts/${id}/devices`),
+    request<{ devices: ActiveDeviceInfo[] }>(`/api/accounts/${encodeURIComponent(id)}/devices`),
   kickAccountDevices: (id: string, hash?: string | null) =>
-    request<{ ok: boolean; message: string }>(`/api/accounts/${id}/devices/kick`, {
+    request<{ ok: boolean; message: string }>(`/api/accounts/${encodeURIComponent(id)}/devices/kick`, {
       method: 'POST',
       body: JSON.stringify({ hash: hash || null }),
     }),
-  getAccountTwoFa: (id: string) => request<TwoFaStatus>(`/api/accounts/${id}/2fa`),
+  getAccountTwoFa: (id: string) => request<TwoFaStatus>(`/api/accounts/${encodeURIComponent(id)}/2fa`),
   updateAccountTwoFa: (
     id: string,
     payload: { current_password: string; new_password: string; hint: string },
   ) =>
-    request<{ ok: boolean; message: string }>(`/api/accounts/${id}/2fa`, {
+    request<{ ok: boolean; message: string }>(`/api/accounts/${encodeURIComponent(id)}/2fa`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -717,9 +717,10 @@ export const api = {
       throw new ApiError(resp.status, msg)
     }
     const blob = await resp.blob()
-    const cd = resp.headers.get('content-disposition') || ''
-    const match = cd.match(/filename="([^"]+)"/)
-    const filename = match?.[1] || 'tg-accounts-export.zip'
+    const filename = parseContentDispositionFilename(
+      resp.headers.get('content-disposition'),
+      'tg-accounts-export.zip',
+    )
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
@@ -748,7 +749,7 @@ export const api = {
       body: JSON.stringify({ account_ids, remark }),
     }),
   updateAccountTags: (id: string, tags: string[]) =>
-    request<AccountRecord>(`/api/accounts/${id}/tags`, {
+    request<AccountRecord>(`/api/accounts/${encodeURIComponent(id)}/tags`, {
       method: 'PATCH',
       body: JSON.stringify({ tags }),
     }),
@@ -817,12 +818,12 @@ export const api = {
       body: JSON.stringify({ ids, remove_files }),
     }),
   updateRemark: (id: string, remark: string) =>
-    request<AccountRecord>(`/api/accounts/${id}/remark`, {
+    request<AccountRecord>(`/api/accounts/${encodeURIComponent(id)}/remark`, {
       method: 'PATCH',
       body: JSON.stringify({ remark }),
     }),
   updateConnection: (id: string, conn: AccountConnection) =>
-    request<AccountRecord>(`/api/accounts/${id}/connection`, {
+    request<AccountRecord>(`/api/accounts/${encodeURIComponent(id)}/connection`, {
       method: 'PATCH',
       body: JSON.stringify(conn),
     }),
@@ -854,7 +855,7 @@ export const api = {
       { method: 'POST', body: JSON.stringify({ login_id, secret, remark, tags }) },
     ),
   phoneLoginCancel: (login_id: string) =>
-    request<{ ok: boolean }>(`/api/accounts/phone-login/${login_id}`, { method: 'DELETE' }),
+    request<{ ok: boolean }>(`/api/accounts/phone-login/${encodeURIComponent(login_id)}`, { method: 'DELETE' }),
   qrLoginStart: (
     api_id: number,
     api_hash: string,
@@ -900,18 +901,18 @@ export const api = {
       body: JSON.stringify({ login_id, password, remark, tags }),
     }),
   qrLoginCancel: (login_id: string) =>
-    request<{ ok: boolean }>(`/api/accounts/qr-login/${login_id}`, { method: 'DELETE' }),
+    request<{ ok: boolean }>(`/api/accounts/qr-login/${encodeURIComponent(login_id)}`, { method: 'DELETE' }),
   getJoinedGroups: (id: string) =>
     request<{ cached: boolean; fetched_at: string; complete: boolean; note: string; groups: JoinedGroupInfo[] }>(
-      `/api/accounts/${id}/joined-groups`,
+      `/api/accounts/${encodeURIComponent(id)}/joined-groups`,
     ),
   refreshJoinedGroups: (id: string) =>
     request<{ cached: boolean; fetched_at: string; complete: boolean; note: string; groups: JoinedGroupInfo[] }>(
-      `/api/accounts/${id}/joined-groups`,
+      `/api/accounts/${encodeURIComponent(id)}/joined-groups`,
       { method: 'POST' },
     ),
   startMuteArchive: (id: string, exclusions: string[], save_exclusions: boolean) =>
-    request<TaskRecord>(`/api/accounts/${id}/mute-archive`, {
+    request<TaskRecord>(`/api/accounts/${encodeURIComponent(id)}/mute-archive`, {
       method: 'POST',
       body: JSON.stringify({ exclusions, save_exclusions }),
     }),
@@ -1032,7 +1033,7 @@ export const api = {
       dialog_title?: string
     },
   ) =>
-    request<{ ok: boolean; text: string }>(`/api/accounts/${id}/messages/${msgId}`, {
+    request<{ ok: boolean; text: string }>(`/api/accounts/${encodeURIComponent(id)}/messages/${msgId}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
@@ -1049,7 +1050,7 @@ export const api = {
       to_title?: string
     },
   ) =>
-    request<{ ok: boolean; sent_msg_id: number | null }>(`/api/accounts/${id}/messages/forward`, {
+    request<{ ok: boolean; sent_msg_id: number | null }>(`/api/accounts/${encodeURIComponent(id)}/messages/forward`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -1063,7 +1064,7 @@ export const api = {
       dialog_title?: string
     },
   ) =>
-    request<{ ok: boolean; msg_id: number; emoji: string }>(`/api/accounts/${id}/messages/react`, {
+    request<{ ok: boolean; msg_id: number; emoji: string }>(`/api/accounts/${encodeURIComponent(id)}/messages/react`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -1079,7 +1080,7 @@ export const api = {
       dialog_title?: string
     },
   ) =>
-    request<{ ok: boolean; msg_id: number; pinned: boolean }>(`/api/accounts/${id}/messages/pin`, {
+    request<{ ok: boolean; msg_id: number; pinned: boolean }>(`/api/accounts/${encodeURIComponent(id)}/messages/pin`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -1093,7 +1094,7 @@ export const api = {
       account_phone: string
       dialogs: DialogSummary[]
       counts: { all: number; private: number; group: number; channel: number; bot: number }
-    }>(`/api/accounts/${id}/dialogs${suffix}`)
+    }>(`/api/accounts/${encodeURIComponent(id)}/dialogs${suffix}`)
   },
   listAccountMessages: (
     id: string,
@@ -1119,15 +1120,15 @@ export const api = {
     if (params.q?.trim()) qs.set('q', params.q.trim())
     if (params.date_from) qs.set('date_from', String(params.date_from))
     if (params.date_to) qs.set('date_to', String(params.date_to))
-    return request<MessagesPage>(`/api/accounts/${id}/messages?${qs.toString()}`)
+    return request<MessagesPage>(`/api/accounts/${encodeURIComponent(id)}/messages?${qs.toString()}`)
   },
   markDialogRead: (id: string, dialog_id: number, access_hash?: string | null) =>
-    request<{ ok: boolean }>(`/api/accounts/${id}/dialogs/read`, {
+    request<{ ok: boolean }>(`/api/accounts/${encodeURIComponent(id)}/dialogs/read`, {
       method: 'POST',
       body: JSON.stringify({ dialog_id, access_hash: access_hash || null }),
     }),
   resolveAccountDialog: (id: string, username: string) =>
-    request<{ dialog: DialogSummary }>(`/api/accounts/${id}/dialogs/resolve`, {
+    request<{ dialog: DialogSummary }>(`/api/accounts/${encodeURIComponent(id)}/dialogs/resolve`, {
       method: 'POST',
       body: JSON.stringify({ username }),
     }),
@@ -1140,7 +1141,7 @@ export const api = {
     const qs = new URLSearchParams()
     qs.set('dialog_id', String(dialogId))
     if (accessHash) qs.set('access_hash', accessHash)
-    return request<{ deleted: number }>(`/api/accounts/${id}/messages/${msgId}?${qs.toString()}`, {
+    return request<{ deleted: number }>(`/api/accounts/${encodeURIComponent(id)}/messages/${msgId}?${qs.toString()}`, {
       method: 'DELETE',
     })
   },
@@ -1158,7 +1159,7 @@ export const api = {
       message: ChatMessageItem
       auto_claimed?: DialogNoteRecord | null
       crm_advanced?: boolean
-    }>(`/api/accounts/${id}/messages/send`, {
+    }>(`/api/accounts/${encodeURIComponent(id)}/messages/send`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -1167,7 +1168,7 @@ export const api = {
       message: ChatMessageItem
       auto_claimed?: DialogNoteRecord | null
       crm_advanced?: boolean
-    }>(`/api/accounts/${id}/messages/send-media`, {
+    }>(`/api/accounts/${encodeURIComponent(id)}/messages/send-media`, {
       method: 'POST',
       body: form,
     }),
@@ -1184,7 +1185,7 @@ export const api = {
       qs.set('access_hash', accessHash)
     }
     if (download) qs.set('download', '1')
-    return `/api/accounts/${id}/messages/${msgId}/media?${qs.toString()}`
+    return `/api/accounts/${encodeURIComponent(id)}/messages/${msgId}/media?${qs.toString()}`
   },
   buildExportMessagesUrl: (
     id: string,
@@ -1210,7 +1211,7 @@ export const api = {
     if (params.date_from) qs.set('date_from', String(params.date_from))
     if (params.date_to) qs.set('date_to', String(params.date_to))
     if (params.title) qs.set('title', params.title)
-    return `/api/accounts/${id}/messages/export?${qs.toString()}`
+    return `/api/accounts/${encodeURIComponent(id)}/messages/export?${qs.toString()}`
   },
 
   // Profile
@@ -1287,7 +1288,7 @@ export const api = {
     }),
   syncFromMaster: (account_id: string, include_channels: boolean) =>
     request<{ master_account_id: string; syncable_count: number; skipped_no_link: number; formatted: string }>(
-      `/api/groups/sync/${account_id}?include_channels=${include_channels}`,
+      `/api/groups/sync/${encodeURIComponent(account_id)}?include_channels=${include_channels}`,
     ),
   startJoinTask: (payload: {
     name?: string
@@ -1395,7 +1396,7 @@ export const api = {
     skip_media_only?: boolean
   }) => request<RelayPreset>('/api/relay/presets', { method: 'POST', body: JSON.stringify(payload) }),
   deleteRelayPreset: (id: string) =>
-    request<{ ok: boolean }>(`/api/relay/presets/${id}`, { method: 'DELETE' }),
+    request<{ ok: boolean }>(`/api/relay/presets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   createRelayTask: (payload: {
     name?: string
     sources: BroadcastTarget[]
@@ -1707,7 +1708,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   toggleAutoReplyRule: (id: string, enabled: boolean) =>
-    request<AutoReplyRule>(`/api/auto-reply/rules/${id}/toggle`, {
+    request<AutoReplyRule>(`/api/auto-reply/rules/${encodeURIComponent(id)}/toggle`, {
       method: 'PATCH',
       body: JSON.stringify({ enabled }),
     }),
@@ -1720,7 +1721,7 @@ export const api = {
       },
     ),
   deleteAutoReplyRule: (id: string) =>
-    request<{ ok: boolean }>(`/api/auto-reply/rules/${id}`, { method: 'DELETE' }),
+    request<{ ok: boolean }>(`/api/auto-reply/rules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   batchDeleteAutoReplyRules: (ids: string[]) =>
     request<{ ok: boolean; deleted: number }>('/api/auto-reply/rules/batch-delete', {
       method: 'POST',

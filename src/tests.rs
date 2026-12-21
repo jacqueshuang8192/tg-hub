@@ -36154,3 +36154,126 @@ async fn test_round214_webhook_logs_profile_autoclaim_and_autodelete_guards() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round215_worker_semaphore_cancel_and_twofa_cleanup() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::models::{SseEvent, TaskKind, TaskRecord};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::{run_join_groups, run_security_harden};
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r215_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("tg_panel.sqlite3"),
+            tmp.join("detection_sent.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let mgr = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx,
+    );
+
+    // 1. Ephemeral 2FA secret immediate cleanup on explicit removal
+    let tok = mgr.store_ephemeral_twofa_secret("old_pass".into(), "new_pass_1234".into());
+    assert_eq!(
+        mgr.get_ephemeral_twofa_secret(&tok),
+        Some(("old_pass".to_string(), "new_pass_1234".to_string()))
+    );
+    mgr.remove_ephemeral_twofa_secret(&tok);
+    assert!(mgr.get_ephemeral_twofa_secret(&tok).is_none());
+
+    // 2. Pre-cancelled SecurityHarden with many accounts & concurrency=1 exits immediately and cleans up 2FA secret
+    let now = now_str();
+    let tok2 = mgr.store_ephemeral_twofa_secret(String::new(), "new_secret_9999".into());
+    let mut sec_task = TaskRecord {
+        id: "r215-sec-1".into(),
+        name: "R215 SecurityHarden Cancel".into(),
+        kind: TaskKind::SecurityHarden,
+        status: "执行中".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 3,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::json!({
+            "account_ids": ["a1", "a2", "a3"],
+            "hide_phone": true,
+            "set_twofa": true,
+            "twofa_secret_id": tok2,
+            "interval": 60,
+            "concurrency": 1,
+        }),
+        stats: serde_json::json!({}),
+    };
+    st.create_task(&sec_task).unwrap();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        run_security_harden(&mgr, &mut sec_task, &HashSet::new(), &cancel),
+    )
+    .await
+    .expect("cancelled run_security_harden must exit immediately");
+    assert_eq!(sec_task.status, "已停止");
+    assert!(
+        mgr.get_ephemeral_twofa_secret(&tok2).is_none(),
+        "TwofaSecretGuard must erase ephemeral 2FA secret even on early cancellation"
+    );
+
+    // 3. Pre-cancelled JoinGroups exits immediately without blocking on semaphore or interval
+    let mut join_task = TaskRecord {
+        id: "r215-join-1".into(),
+        name: "R215 JoinGroups Cancel".into(),
+        kind: TaskKind::JoinGroups,
+        status: "执行中".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 2,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::json!({
+            "account_ids": ["a1", "a2"],
+            "targets": [{ "link": "https://t.me/demo", "label": "@demo", "kind": "public", "value": "demo" }],
+            "group_interval": 60,
+            "account_interval": 60,
+            "concurrency": 1,
+        }),
+        stats: serde_json::json!({}),
+    };
+    st.create_task(&join_task).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        run_join_groups(&mgr, &mut join_task, &HashSet::new(), &cancel),
+    )
+    .await
+    .expect("cancelled run_join_groups must exit immediately");
+    assert_eq!(join_task.status, "已停止");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

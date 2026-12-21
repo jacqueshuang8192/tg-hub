@@ -452,8 +452,13 @@ pub(crate) async fn run_broadcast(
             let cancel = cancel.clone();
 
             handles.push(tokio::spawn(async move {
-                let Ok(_permit) = sem.acquire_owned().await else {
-                    return;
+                let _permit = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    p = sem.acquire_owned() => match p {
+                        Ok(v) => v,
+                        Err(_) => return,
+                    }
                 };
                 if cancel.is_cancelled() {
                     return;

@@ -710,8 +710,8 @@ async function leaveAllDeadGroups() {
                 :key="acc.id"
                 type="button"
                 class="-mx-2 flex w-[calc(100%+1rem)] cursor-pointer items-center justify-between gap-2 rounded-[7px] px-2 py-2 text-left text-xs transition-colors hover:bg-[var(--surface-alt)]"
-                :title="`点击在账号管理中定位 ${acc.label}`"
-                @click="drillAccounts({ search: acc.label })"
+                :title="`点击在账号管理中定位 ${acc.phone || acc.label}`"
+                @click="drillAccounts({ search: acc.phone || acc.label })"
               >
                 <div class="flex min-w-0 items-center gap-1.5">
                   <span class="truncate font-medium text-[var(--ink)]">{{ acc.label }}</span>

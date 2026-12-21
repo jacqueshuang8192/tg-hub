@@ -115,8 +115,13 @@ pub(super) async fn run_login_check(
         let interval = cfg.interval;
 
         handles.push(tokio::spawn(async move {
-            let Ok(_permit) = sem.acquire_owned().await else {
-                return;
+            let _permit = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                p = sem.acquire_owned() => match p {
+                    Ok(v) => v,
+                    Err(_) => return,
+                }
             };
             if cancel.is_cancelled() {
                 return;
@@ -270,8 +275,13 @@ pub(super) async fn run_restriction_check(
         let interval = cfg.interval;
 
         handles.push(tokio::spawn(async move {
-            let Ok(_permit) = sem.acquire_owned().await else {
-                return;
+            let _permit = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                p = sem.acquire_owned() => match p {
+                    Ok(v) => v,
+                    Err(_) => return,
+                }
             };
             if cancel.is_cancelled() {
                 return;
@@ -460,7 +470,12 @@ pub(super) async fn run_username_check(
         mgr.save_task_snapshot(task);
 
         if idx + 1 < cfg.account_ids.len() && cfg.interval > 0 {
-            if !sleep_with_countdown(cfg.interval, cancel, |_| {}).await {
+            if !sleep_with_countdown(cfg.interval, cancel, |rem| {
+                task.countdown = if rem > 0 { format!("{rem} 秒") } else { String::new() };
+                mgr.emit_task_countdown(task);
+            })
+            .await
+            {
                 task.stats = serde_json::json!({ "results": resolved_map });
                 mgr.finish_worker(task, "已停止", "用户名检测已停止，未修改资料");
                 return;
@@ -518,8 +533,13 @@ pub(super) async fn run_proxy_check(
         let task_lock = Arc::clone(&task_lock);
         let cancel = cancel.clone();
         handles.push(tokio::spawn(async move {
-            let Ok(_permit) = sem.acquire_owned().await else {
-                return None;
+            let _permit = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                p = sem.acquire_owned() => match p {
+                    Ok(v) => v,
+                    Err(_) => return None,
+                }
             };
             if cancel.is_cancelled() {
                 return None;
@@ -810,8 +830,13 @@ pub(crate) async fn run_security_harden(
         let cancel = cancel.clone();
 
         handles.push(tokio::spawn(async move {
-            let Ok(_permit) = sem.acquire_owned().await else {
-                return;
+            let _permit = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                p = sem.acquire_owned() => match p {
+                    Ok(v) => v,
+                    Err(_) => return,
+                }
             };
             if cancel.is_cancelled() {
                 return;

@@ -17,6 +17,7 @@ const loggingIn = ref(false)
 
 /** 提交管理端或团队子账号凭据，登录成功后初始化全局状态并建立 SSE 实时通道。 */
 async function doLogin() {
+  if (loggingIn.value) return
   loginError.value = ''
   loggingIn.value = true
   try {
@@ -27,9 +28,15 @@ async function doLogin() {
     store.allowedTags = Array.isArray(res.allowed_tags) ? res.allowed_tags : []
     store.isDefaultPassword = res.is_default_password
     loginPass.value = ''
-    await refreshAll()
-    connectSse()
-    toast('已进入 TG-Hub 控制台', 'success')
+    try {
+      await refreshAll()
+    } catch {
+      toast('初始化数据同步失败，请稍后点击顶部「同步」重试', 'error')
+    }
+    if (store.authenticated) {
+      connectSse()
+      toast('已进入 TG-Hub 控制台', 'success')
+    }
   } catch (e: any) {
     loginError.value = e.message || '用户名或密码不正确'
   } finally {

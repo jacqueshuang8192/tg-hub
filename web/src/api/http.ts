@@ -65,7 +65,7 @@ export interface DownloadedFileMeta {
   truncated: boolean
 }
 
-function parseContentDispositionFilename(headerVal: string | null, fallback: string): string {
+export function parseContentDispositionFilename(headerVal: string | null, fallback: string): string {
   if (!headerVal) return fallback
   const utf8Match = headerVal.match(/filename\*\s*=\s*UTF-8''([^;]+)/i)
   if (utf8Match?.[1]) {

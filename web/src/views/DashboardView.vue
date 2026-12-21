@@ -140,12 +140,18 @@ async function selectDays(d: 7 | 14 | 30) {
   if (switchingDays.value || currentDays.value === d) return
   switchingDays.value = true
   try {
-    await refreshDashboard(d)
+    await refreshDashboard(d, true)
   } catch (e: any) {
     toast(e?.message || '切换统计周期失败', 'error')
   } finally {
     switchingDays.value = false
   }
+}
+
+function focusAnalyticsTab(tab: AnalyticsTabKey) {
+  activeAnalyticsTab.value = tab
+  const el = document.getElementById('dashboard-analytics-deck')
+  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
 
 async function rebalanceOverloadedProxies() {
@@ -517,7 +523,7 @@ async function rebalanceOverloadedProxies() {
             <span>·</span>
             <span
               :class="deadGroups.length > 0 ? 'font-medium text-amber-600 dark:text-amber-400' : ''"
-              @click.stop="activeAnalyticsTab = 'risk'"
+              @click.stop="focusAnalyticsTab('risk')"
             >
               死群 {{ deadGroups.length }}
             </span>
@@ -710,6 +716,7 @@ async function rebalanceOverloadedProxies() {
     <!-- Zone 3: 深度分析分页签工作台（4 主题按需切换，告别千字长瀑流）       -->
     <!-- ================================================================ -->
     <DashboardAnalyticsDeck
+      id="dashboard-analytics-deck"
       v-model:active-tab="activeAnalyticsTab"
       :current-days="currentDays"
       :is-support-role="isSupportRole"

@@ -343,7 +343,11 @@ export async function refreshAll() {
 }
 
 export async function refreshAutoReplyRules() {
-  store.autoReplyRules = await api.listAutoReplyRules().catch(() => [] as AutoReplyRule[])
+  const seq = refreshAllSeq
+  const next = await api.listAutoReplyRules().catch(() => null)
+  if (next && seq === refreshAllSeq && store.authenticated) {
+    store.autoReplyRules = next
+  }
 }
 
 export async function refreshPanelUsers() {
@@ -351,22 +355,39 @@ export async function refreshPanelUsers() {
     store.panelUsers = []
     return
   }
-  store.panelUsers = await api.listUsers().catch(() => [] as PanelUser[])
+  const seq = refreshAllSeq
+  const next = await api.listUsers().catch(() => null)
+  if (next && seq === refreshAllSeq && store.authenticated) {
+    store.panelUsers = next
+  }
 }
 
 export async function refreshPresets() {
-  store.presets = await api.listPresets()
+  const seq = refreshAllSeq
+  const next = await api.listPresets()
+  if (seq === refreshAllSeq && store.authenticated) {
+    store.presets = next
+  }
 }
 
 export async function refreshSchedules() {
-  store.schedules = await api.listSchedules()
+  const seq = refreshAllSeq
+  const next = await api.listSchedules()
+  if (seq === refreshAllSeq && store.authenticated) {
+    store.schedules = next
+  }
 }
 
 export async function refreshTemplates() {
-  store.templates = await api.listTemplates()
+  const seq = refreshAllSeq
+  const next = await api.listTemplates()
+  if (seq === refreshAllSeq && store.authenticated) {
+    store.templates = next
+  }
 }
 
-export async function refreshDashboard(days?: 7 | 14 | 30) {
+export async function refreshDashboard(days?: 7 | 14 | 30, throwOnError = false) {
+  const prevDays = store.dashboardDays
   if (days) store.dashboardDays = days
   const seq = ++dashboardRefreshSeq
   try {
@@ -377,8 +398,11 @@ export async function refreshDashboard(days?: 7 | 14 | 30) {
     if (seq !== dashboardRefreshSeq || !store.authenticated) return
     store.dashboard = d
     store.dedup = dedup
-  } catch {
-    // ignore transient error
+  } catch (err) {
+    if (days && seq === dashboardRefreshSeq) {
+      store.dashboardDays = prevDays
+    }
+    if (throwOnError) throw err
   }
 }
 
@@ -474,8 +498,15 @@ export function connectSse() {
         case 'account_updated': {
           const acc: AccountRecord = msg.data
           const idx = store.accounts.findIndex((a) => a.id === acc.id)
-          if (idx >= 0) store.accounts[idx] = acc
-          else store.accounts.unshift(acc)
+          if (idx >= 0) {
+            // SSE AccountUpdated 不含 listAccounts 拼装的 warmup_runs 字段，原位合并防止清空累计养号次数
+            store.accounts[idx] = {
+              ...acc,
+              warmup_runs: acc.warmup_runs ?? store.accounts[idx].warmup_runs,
+            }
+          } else {
+            store.accounts.unshift(acc)
+          }
           scheduleRefreshDashboard()
           break
         }

@@ -948,7 +948,7 @@ pub async fn start_batch_security_harden(
         hide_forwards: req.hide_forwards,
         kick_other_devices: req.kick_other_devices,
         set_twofa: req.set_twofa,
-        twofa_secret_id,
+        twofa_secret_id: twofa_secret_id.clone(),
         twofa_hint: req.twofa_hint.trim().chars().take(64).collect(),
         interval,
         concurrency,
@@ -978,13 +978,27 @@ pub async fn start_batch_security_harden(
         actions.join("/"),
         chrono::Local::now().format("%H:%M:%S")
     );
-    let task = state.tasks.start_task(
-        name.clone(),
-        TaskKind::SecurityHarden,
-        serde_json::to_value(cfg)
-            .map_err(|e| AppError::internal(format!("序列化任务配置失败: {e}")))?,
-        total,
-    )?;
+    let cfg_json = match serde_json::to_value(cfg) {
+        Ok(v) => v,
+        Err(e) => {
+            if let Some(ref tok) = twofa_secret_id {
+                state.tasks.remove_ephemeral_twofa_secret(tok);
+            }
+            return Err(AppError::internal(format!("序列化任务配置失败: {e}")));
+        }
+    };
+    let task = match state
+        .tasks
+        .start_task(name.clone(), TaskKind::SecurityHarden, cfg_json, total)
+    {
+        Ok(t) => t,
+        Err(e) => {
+            if let Some(ref tok) = twofa_secret_id {
+                state.tasks.remove_ephemeral_twofa_secret(tok);
+            }
+            return Err(e);
+        }
+    };
     state.tasks.append_audit_log(
         "-",
         "启动批量安全加固",

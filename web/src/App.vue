@@ -339,8 +339,14 @@ async function bootstrapAuth() {
       if (!validTabs.value.has(activeTab.value)) {
         activeTab.value = 'dashboard'
       }
-      await refreshAll()
-      connectSse()
+      try {
+        await refreshAll()
+      } catch {
+        toast('初始化数据同步失败，请点击右上角「同步」重试', 'error')
+      }
+      if (store.authenticated) {
+        connectSse()
+      }
     }
   } finally {
     store.authChecked = true
