@@ -2144,6 +2144,23 @@ pub async fn save_auto_reply_rule(
             "请填写回复文案或上传配图/附件（或启用 AI 智能回复）",
         ));
     }
+    let clean_image_path = req
+        .image_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let clean_file_path = req
+        .file_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if clean_image_path.is_some() && clean_file_path.is_some() {
+        return Err(AppError::bad_request(
+            "单条自动回复规则不能同时附加配图和视频/PDF 附件（Telegram 单条回复仅支持一种媒体类型），请保留其中一项",
+        ));
+    }
     let match_mode = match req.match_mode.trim().to_ascii_lowercase().as_str() {
         "regex" => "regex".to_string(),
         "any" => "any".to_string(),
@@ -2184,10 +2201,10 @@ pub async fn save_auto_reply_rule(
         };
         KeywordMatcher::build(&wo)?;
     }
-    if let Some(p) = req.image_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(ref p) = clean_image_path {
         crate::config::resolve_safe_upload_path(&state.config.uploads_dir(), p)?;
     }
-    if let Some(p) = req.file_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(ref p) = clean_file_path {
         crate::config::resolve_safe_upload_path(&state.config.uploads_dir(), p)?;
     }
 
@@ -2286,14 +2303,8 @@ pub async fn save_auto_reply_rule(
         exclude_keywords,
         reply_text: reply_text.to_string(),
         parse_mode,
-        image_path: req
-            .image_path
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
-        file_path: req
-            .file_path
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
+        image_path: clean_image_path,
+        file_path: clean_file_path,
         no_webpage: req.no_webpage,
         notify_on_hit: req.notify_on_hit,
         cooldown_minutes: req.cooldown_minutes.min(10080),
@@ -2965,13 +2976,17 @@ pub async fn dedup_export_csv(
         tokio::task::spawn_blocking(move || -> AppResult<(String, usize, usize, bool)> {
             let (sent, pending) = storage.dedup_stats()?;
             let all_total = sent + pending;
-            let entries =
-                storage.dedup_list_filtered(q_clone.as_deref(), st_clone.as_deref(), 50_000)?;
+            let mut entries =
+                storage.dedup_list_filtered(q_clone.as_deref(), st_clone.as_deref(), 50_001)?;
+            let exceeded_limit = entries.len() > 50_000;
+            if exceeded_limit {
+                entries.truncate(50_000);
+            }
             let exported = entries.len();
             let (reported_total, truncated) = if is_filtered {
-                (exported, exported >= 50_000)
+                (exported, exceeded_limit)
             } else {
-                (all_total, all_total > exported)
+                (all_total, exceeded_limit || all_total > exported)
             };
             Ok((format_dedup_as_csv(&entries), exported, reported_total, truncated))
         })
@@ -3025,32 +3040,51 @@ pub struct DedupBlacklistReq {
     pub account_id: Option<String>,
 }
 
-/// 批量导入防重黑名单（同时支持数字 `user_id` 与 `@username` / `t.me/username` 自动解析）。
-pub async fn dedup_add_blacklist(
-    State(state): State<AppState>,
-    Extension(principal): Extension<AuthPrincipal>,
-    Json(req): Json<DedupBlacklistReq>,
-) -> AppResult<Json<serde_json::Value>> {
-    if req.user_ids_text.len() > 2 * 1024 * 1024 {
-        return Err(AppError::bad_request("单次导入黑名单文本不能超过 2 MB，请分批提交。"));
-    }
+/// 容错清洗黑名单导入文本中的数字 user_id 与 `@username`/`t.me/username`（自动忽略 `1.` / `2)` / `3、` 列表序号并剥离外层括号、反引号与常见尾标点）。
+pub(crate) fn parse_dedup_blacklist_tokens(text: &str) -> (Vec<i64>, Vec<String>) {
     let mut seen_ids = HashSet::new();
     let mut ids: Vec<i64> = Vec::new();
     let mut usernames: Vec<String> = Vec::new();
     let mut seen_unames = HashSet::new();
 
-    for raw in req
-        .user_ids_text
-        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；'))
-        .map(|s| {
-            s.trim()
-                .trim_matches(|c: char| matches!(c, '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}'))
-                .trim_matches('"')
-                .trim_matches('\'')
-                .trim()
-        })
-        .filter(|s| !s.is_empty())
+    for raw_piece in text.split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；'))
     {
+        let piece = raw_piece
+            .trim()
+            .trim_matches(|c: char| {
+                matches!(c, '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}')
+            });
+        if piece.is_empty() {
+            continue;
+        }
+        // 识别并跳过常见有序列表序号（如 `1.`、`2)`、`3、`、`10）`），防止误当成数字用户 ID 入库
+        if let Some(last_ch) = piece.chars().last() {
+            if matches!(last_ch, '.' | ')' | '、' | '）' | ']') {
+                let prefix = &piece[..piece.len() - last_ch.len_utf8()];
+                if !prefix.is_empty()
+                    && prefix.len() <= 4
+                    && prefix.bytes().all(|b| b.is_ascii_digit())
+                {
+                    continue;
+                }
+            }
+        }
+        let mut t = piece;
+        let raw = loop {
+            let next = t
+                .trim()
+                .trim_start_matches(['"', '\'', '`', '(', '（', '<', '[', '【', '•', '·'])
+                .trim_end_matches([
+                    '"', '\'', '`', ')', '）', '>', ']', '】', '.', '。', '!', '！', '?', '？',
+                ]);
+            if next.len() == t.len() {
+                break next;
+            }
+            t = next;
+        };
+        if raw.is_empty() {
+            continue;
+        }
         if let Ok(uid) = raw.parse::<i64>() {
             if uid > 0 && seen_ids.insert(uid) {
                 ids.push(uid);
@@ -3068,6 +3102,20 @@ pub async fn dedup_add_blacklist(
             }
         }
     }
+    (ids, usernames)
+}
+
+/// 批量导入防重黑名单（同时支持数字 `user_id` 与 `@username` / `t.me/username` 自动解析）。
+pub async fn dedup_add_blacklist(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<DedupBlacklistReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.user_ids_text.len() > 2 * 1024 * 1024 {
+        return Err(AppError::bad_request("单次导入黑名单文本不能超过 2 MB，请分批提交。"));
+    }
+    let (mut ids, usernames) = parse_dedup_blacklist_tokens(&req.user_ids_text);
+    let mut seen_ids: HashSet<i64> = ids.iter().copied().collect();
 
     if usernames.len() > 50 {
         return Err(AppError::bad_request(

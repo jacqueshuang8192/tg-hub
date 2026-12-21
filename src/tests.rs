@@ -27613,3 +27613,215 @@ async fn test_r163_batch_group_tags_rejects_empty_add_or_remove_but_allows_set_c
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r164_auto_reply_rejects_dual_media_and_blacklist_parser_strips_wrappers() {
+    use crate::api::AppState;
+    use crate::api::direct::{
+        SaveAutoReplyRuleReq, parse_dedup_blacklist_tokens, save_auto_reply_rule,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::{HistoryClientPool, PhoneLoginManager, TaskManager};
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use tokio_util::sync::CancellationToken;
+
+    // 1. 黑名单解析容错清洗外层括号、反引号与尾标点，跳过列表序号与负数，且大小写不敏感去重
+    let (ids, unames) = parse_dedup_blacklist_tokens(
+        "1. (@Spam_Bot), 2) [https://t.me/Promo_User]! • (987654321)\n3、 `spam_bot` 【123456】 -5",
+    );
+    assert_eq!(ids, vec![987654321, 123456]);
+    assert_eq!(unames, vec!["Spam_Bot".to_string(), "Promo_User".to_string()]);
+
+    // 2. 自动回复规则不允许同时附加 image_path 与 file_path（防止运行时静默丢弃视频/PDF）
+    let tmp = std::env::temp_dir().join(format!("tg_r164_ar_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_key_r164".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage,
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let req: SaveAutoReplyRuleReq = serde_json::from_value(serde_json::json!({
+        "name": "双附件冲突规则",
+        "match_mode": "contains",
+        "keywords": ["报价"],
+        "reply_text": "您好",
+        "image_path": "img.jpg",
+        "file_path": "price.pdf"
+    }))
+    .unwrap();
+    let err = save_auto_reply_rule(State(state), Extension(admin), Json(req))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("不能同时附加配图和视频/PDF"),
+        "unexpected error: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_r164_apply_profile_rejects_stale_foreign_usernames_before_creating_noop_task() {
+    use crate::api::AppState;
+    use crate::api::profile::{ApplyProfileReq, apply_profile};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, ProfilePlan};
+    use crate::{HistoryClientPool, PhoneLoginManager, TaskManager};
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tg_r164_prof_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_key_r164_p".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let now = now_str();
+    storage
+        .upsert_account(&AccountRecord {
+            id: "acc-b".into(),
+            session_path: "acc-b.session".into(),
+            json_path: String::new(),
+            phone: "+15550002222".into(),
+            fingerprint: String::new(),
+            name: "B".into(),
+            username: String::new(),
+            status: "可用".into(),
+            about: None,
+            restriction_status: String::new(),
+            restriction_checked_at: String::new(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            connection: AccountConnection::default(),
+            remark: String::new(),
+            tags: vec![],
+            is_master: false,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .unwrap();
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage,
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 仅传了非当前勾选账号（acc-other）与空白值（acc-b: " @ "）的 usernames，裁剪后为空必须直接拒绝 400
+    let mut unames = HashMap::new();
+    unames.insert("acc-other".to_string(), "valid_handle".to_string());
+    unames.insert("acc-b".to_string(), " @  ".to_string());
+    let plan = ProfilePlan {
+        first_name: None,
+        last_name: String::new(),
+        first_names: vec![],
+        about: None,
+        abouts: vec![],
+        avatar_path: None,
+        avatar_paths: vec![],
+        clear_old_avatars: false,
+        randomize_order: false,
+        usernames: unames,
+    };
+    let err = apply_profile(
+        State(state),
+        Extension(admin),
+        Json(ApplyProfileReq {
+            name: Some("空跑防护测试".into()),
+            account_ids: vec!["acc-b".into()],
+            plan,
+            interval: Some(2),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("至少勾选一个有效修改项目"),
+        "unexpected error: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}

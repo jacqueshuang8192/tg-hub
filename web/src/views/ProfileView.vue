@@ -139,6 +139,22 @@ const aboutPoolOver70Count = computed(
       .map((s) => s.trim())
       .filter((s) => Array.from(s).length > 70).length,
 )
+const aboutPoolOver200Count = computed(
+  () =>
+    aboutPoolText.value
+      .split('\n')
+      .map((s) => s.trim())
+      .filter((s) => Array.from(s).length > 200).length,
+)
+const profileEstimateLabel = computed(() => {
+  const n = selectedIds.value.size
+  if (n === 0) return ''
+  const iv = Math.max(0, Math.min(86400, Math.round(Number(intervalSecs.value) || 0)))
+  const totalSecs = Math.max(0, (n - 1) * iv) + n * 2
+  if (totalSecs < 60) return `预计约 ${totalSecs} 秒`
+  if (totalSecs < 3600) return `预计约 ${Math.ceil(totalSecs / 60)} 分钟`
+  return `预计约 ${(totalSecs / 3600).toFixed(1)} 小时`
+})
 
 function onLoadPoolFile(kind: 'name' | 'about', e: Event) {
   const input = e.target as HTMLInputElement
@@ -181,21 +197,29 @@ const exampleUsername = computed(() => {
 async function onUploadAvatars(e: Event) {
   const files = Array.from((e.target as HTMLInputElement).files || [])
   if (files.length === 0) return
-  const oversized = files.find((f) => f.size > 20 * 1024 * 1024)
+  const remaining = Math.max(0, 500 - uploadedAvatars.value.length)
+  if (remaining === 0) {
+    ;(e.target as HTMLInputElement).value = ''
+    return toast('批量轮换头像库最多支持 500 张图片，请先移除旧图再上传', 'info')
+  }
+  const batch = files.slice(0, Math.min(20, remaining))
+  const oversized = batch.find((f) => f.size > 20 * 1024 * 1024)
   if (oversized) {
     ;(e.target as HTMLInputElement).value = ''
     return toast(`头像文件「${oversized.name}」超过 20 MB 上限`, 'error')
   }
   uploadingAvatar.value = true
   try {
-    for (const f of files.slice(0, 20)) {
+    for (const f of batch) {
       const fd = new FormData()
       fd.append('file', f, f.name)
       const res = await api.uploadAvatar(fd)
       uploadedAvatars.value.push({ path: res.path, preview: res.preview_data_url })
     }
     enableAvatar.value = true
-    toast(`已上传 ${Math.min(files.length, 20)} 张头像（自动裁切为正方形 JPEG，多图自动分发防关联）`, 'success')
+    const clipped =
+      files.length > batch.length ? `（单批最多 20 张且总库上限 500 张，已忽略其余 ${files.length - batch.length} 张）` : ''
+    toast(`已上传 ${batch.length} 张头像（自动裁切为正方形 JPEG，多图自动分发防关联）${clipped}`, 'success')
   } catch (e: any) {
     toast(e.message || '头像上传失败', 'error')
   } finally {
@@ -269,6 +293,9 @@ async function startApply() {
   }
   if (enableAbout.value && aboutPoolMode.value && aboutLines.length === 0) {
     return toast('已开启多行简介库，请至少录入一条简介素材', 'error')
+  }
+  if (enableAbout.value && aboutPoolMode.value && aboutPoolOver200Count.value > 0) {
+    return toast(`多行简介库中有 ${aboutPoolOver200Count.value} 条超过 200 字上限，请精简后再提交`, 'error')
   }
   if (enableAvatar.value && uploadedAvatars.value.length === 0 && !clearOldAvatars.value) {
     return toast('已勾选头像模块，请上传新头像或勾选「清理历史旧头像」', 'error')
@@ -421,8 +448,20 @@ async function deleteProfileTask(id: string) {
       </div>
 
       <div class="mt-3 max-h-[560px] flex-1 space-y-1.5 overflow-y-auto pr-1">
-        <div v-if="filteredAccounts.length === 0" class="py-12 text-center text-xs text-[var(--muted)]">
-          暂无可选账号，请先在「账号管理」导入
+        <div
+          v-if="filteredAccounts.length === 0"
+          class="flex flex-col items-center justify-center gap-2 py-12 text-center text-xs text-[var(--muted)]"
+        >
+          <span>
+            {{
+              store.accounts.length === 0
+                ? '暂无可选账号，请先在「账号管理」导入'
+                : `未找到匹配「${search.trim()}」的账号`
+            }}
+          </span>
+          <button v-if="search.trim()" type="button" class="btn btn-xs" @click="search = ''">
+            清空搜索
+          </button>
         </div>
         <label
           v-for="a in filteredAccounts"
@@ -585,7 +624,13 @@ async function deleteProfileTask(id: string) {
               <span>
                 已录入 <strong class="tabular-nums text-[var(--ink)]">{{ aboutPoolCount }}</strong> 条简介素材（普通号每条建议 ≤ 70 字）
                 <span
-                  v-if="aboutPoolOver70Count > 0"
+                  v-if="aboutPoolOver200Count > 0"
+                  class="ml-1 font-semibold text-rose-600 dark:text-rose-400"
+                >
+                  · 其中 {{ aboutPoolOver200Count }} 条超过 200 字提交上限
+                </span>
+                <span
+                  v-else-if="aboutPoolOver70Count > 0"
                   class="ml-1 font-medium text-amber-600 dark:text-amber-400"
                 >
                   · 其中 {{ aboutPoolOver70Count }} 条超过 70 字
@@ -725,9 +770,14 @@ async function deleteProfileTask(id: string) {
               <span>秒</span>
             </label>
           </div>
-          <button class="btn btn-primary" :disabled="selectedIds.size === 0 || applying" @click="startApply">
-            {{ applying ? '提交中…' : `开始批量修改资料（${selectedIds.size} 个账号）` }}
-          </button>
+          <div class="flex flex-wrap items-center gap-2">
+            <span v-if="profileEstimateLabel" class="badge badge-gray tabular-nums">
+              {{ profileEstimateLabel }}
+            </span>
+            <button class="btn btn-primary" :disabled="selectedIds.size === 0 || applying" @click="startApply">
+              {{ applying ? '提交中…' : `开始批量修改资料（${selectedIds.size} 个账号）` }}
+            </button>
+          </div>
         </div>
       </div>
 

@@ -191,27 +191,47 @@ pub async fn apply_profile(
         return Err(AppError::bad_request("批量轮换头像库单次最多包含 500 张图片。"));
     }
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
-    let has_name_pool = req.plan.first_names.iter().any(|s| !s.trim().is_empty());
-    let has_about_pool = req.plan.abouts.iter().any(|s| !s.trim().is_empty());
-    let has_avatar_pool = req.plan.avatar_paths.iter().any(|s| !s.trim().is_empty());
-    let has_any = req.plan.first_name.is_some()
+    // 先按已勾选账号集合裁剪并规范化候选用户名（去除前导 @ 与空白），再校验是否至少存在一项有效修改，
+    // 防止因前端遗留其他账号的候选用户名而误创建空跑任务。
+    let allowed_set: HashSet<&str> = account_ids.iter().map(String::as_str).collect();
+    let mut plan = req.plan;
+    plan.usernames = plan
+        .usernames
+        .into_iter()
+        .filter_map(|(k, v)| {
+            if !allowed_set.contains(k.as_str()) {
+                return None;
+            }
+            let cleaned = v.trim().trim_start_matches('@').trim().to_string();
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some((k, cleaned))
+            }
+        })
+        .collect();
+    let has_name_pool = plan.first_names.iter().any(|s| !s.trim().is_empty());
+    let has_about_pool = plan.abouts.iter().any(|s| !s.trim().is_empty());
+    let has_avatar_pool = plan.avatar_paths.iter().any(|s| !s.trim().is_empty());
+    let has_any = plan.first_name.is_some()
         || has_name_pool
-        || req.plan.about.is_some()
+        || plan.about.is_some()
         || has_about_pool
-        || req
-            .plan
+        || plan
             .avatar_path
             .as_deref()
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false)
         || has_avatar_pool
-        || req.plan.clear_old_avatars
-        || !req.plan.usernames.is_empty();
+        || plan.clear_old_avatars
+        || !plan.usernames.is_empty();
     if !has_any {
-        return Err(AppError::bad_request("请至少勾选一个修改项目。"));
+        return Err(AppError::bad_request(
+            "请至少勾选一个有效修改项目（若仅修改用户名，请先为当前所选账号生成候选用户名）。",
+        ));
     }
     if !has_name_pool {
-        if let Some(ref fnm) = req.plan.first_name {
+        if let Some(ref fnm) = plan.first_name {
             if fnm.trim().is_empty() {
                 return Err(AppError::bad_request("已勾选姓名，请输入名字或姓名库。"));
             }
@@ -220,28 +240,28 @@ pub async fn apply_profile(
             }
         }
     }
-    if req.plan.last_name.chars().count() > 128 {
+    if plan.last_name.chars().count() > 128 {
         return Err(AppError::bad_request("姓氏长度不能超过 128 字符。"));
     }
     // 校验统一简介与多行简介池中每一条的长度上限，避免超长模板入库
-    if let Some(ref about) = req.plan.about {
+    if let Some(ref about) = plan.about {
         if about.chars().count() > 200 {
             return Err(AppError::bad_request(
                 "简介模板请控制在合理长度内（渲染后普通号限 70 字，大会员 140 字）。",
             ));
         }
     }
-    if req.plan.abouts.iter().any(|s| s.chars().count() > 200) {
+    if plan.abouts.iter().any(|s| s.chars().count() > 200) {
         return Err(AppError::bad_request(
             "多行简介库中存在超过 200 字的条目，请精简后再提交。",
         ));
     }
-    if req.plan.first_names.iter().any(|s| s.chars().count() > 128) {
+    if plan.first_names.iter().any(|s| s.chars().count() > 128) {
         return Err(AppError::bad_request(
             "多行姓名库中存在超过 128 字符的条目，请检查后重试。",
         ));
     }
-    crate::config::validate_profile_upload_paths(&state.config.uploads_dir(), &req.plan)?;
+    crate::config::validate_profile_upload_paths(&state.config.uploads_dir(), &plan)?;
 
     let settings = state.storage.get_settings()?;
     let interval = req.interval.unwrap_or(settings.account_interval);
@@ -249,9 +269,6 @@ pub async fn apply_profile(
         return Err(AppError::bad_request("资料修改间隔不能超过 86400 秒。"));
     }
     let count = account_ids.len();
-    let allowed_set: HashSet<&str> = account_ids.iter().map(String::as_str).collect();
-    let mut plan = req.plan;
-    plan.usernames.retain(|k, _| allowed_set.contains(k.as_str()));
     let cfg = ProfileEditTaskConfig {
         account_ids,
         plan,

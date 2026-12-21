@@ -90,6 +90,20 @@ const uploadingImg = ref(false)
 const uploadingMedia = ref(false)
 const savingRule = ref(false)
 
+/** 自动回复正文 UTF-16 实时计长：附带配图/文件时 Telegram 配文上限 1024，纯文本上限 4096。 */
+const ruleHasAttachment = computed(() => Boolean(ruleImagePath.value || ruleFilePath.value))
+const ruleReplyUtf16Limit = computed(() => (ruleHasAttachment.value ? 1024 : 4096))
+const ruleReplyUtf16Len = computed(() => ruleReplyText.value.length)
+const ruleReplyCounterClass = computed(() => {
+  if (ruleReplyUtf16Len.value > ruleReplyUtf16Limit.value) {
+    return 'font-semibold text-amber-600 dark:text-amber-400'
+  }
+  if (ruleReplyUtf16Len.value > ruleReplyUtf16Limit.value * 0.88) {
+    return 'font-medium text-amber-600 dark:text-amber-400'
+  }
+  return 'text-[var(--muted)]'
+})
+
 const agentAssignOptions = computed(() => [
   { value: '', label: '不自动派单' },
   { value: '__round_robin__', label: '均衡轮询派单 (Round-Robin)' },
@@ -594,6 +608,7 @@ function loadRuleForEdit(r: AutoReplyRule) {
       : ''
   ruleAutoAssignTo.value = r.auto_assign_to || ''
   ruleEnabled.value = r.enabled
+  window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
 /** 一键复刻既有自动回复规则的全部配置到新建表单（方便多语种/多产品线快速复制微调）。 */
@@ -613,9 +628,17 @@ async function onUploadRuleMedia(e: Event) {
     const fd = new FormData()
     fd.append('file', f, f.name)
     const res = await api.uploadBroadcastMedia(fd)
+    const replacedImg = Boolean(ruleImagePath.value)
+    ruleImagePath.value = null
+    ruleImagePreview.value = ''
     ruleFilePath.value = res.path
     ruleFileName.value = res.filename || f.name
-    toast(`规则附件「${ruleFileName.value}」上传成功`, 'success')
+    toast(
+      replacedImg
+        ? `规则附件「${ruleFileName.value}」上传成功（已自动替换原配图，单条规则仅支持配图或视频/PDF 二选一）`
+        : `规则附件「${ruleFileName.value}」上传成功`,
+      'success',
+    )
   } catch (err: any) {
     toast(err.message || '附件上传失败', 'error')
   } finally {
@@ -632,9 +655,17 @@ async function onUploadRuleImage(e: Event) {
     const fd = new FormData()
     fd.append('file', f, f.name)
     const res = await api.uploadBroadcastImage(fd)
+    const replacedFile = Boolean(ruleFilePath.value)
+    ruleFilePath.value = null
+    ruleFileName.value = ''
     ruleImagePath.value = res.path
     ruleImagePreview.value = res.preview_data_url
-    toast('规则配图上传成功', 'success')
+    toast(
+      replacedFile
+        ? '规则配图上传成功（已自动替换原视频/PDF 附件，单条规则仅支持二选一）'
+        : '规则配图上传成功',
+      'success',
+    )
   } catch (err: any) {
     toast(err.message || '图片上传失败', 'error')
   } finally {
@@ -1020,6 +1051,18 @@ function crmStatusLabel(st?: string): string {
               class="textarea"
               placeholder="{您好|你好} {{name}}，收到您的咨询！最新价格表与开通说明如下…"
             ></textarea>
+            <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
+              <span class="text-[var(--muted)]">
+                {{
+                  ruleHasAttachment
+                    ? '附带配图或视频/PDF 时配文上限 1024 UTF-16 单位（含 Spintax 时按渲染后长度计量）'
+                    : '纯文本回复上限 4096 UTF-16 单位（单条规则配图与视频/PDF 附件二选一）'
+                }}
+              </span>
+              <span :class="ruleReplyCounterClass">
+                {{ ruleReplyUtf16Len }} / {{ ruleReplyUtf16Limit }}
+              </span>
+            </div>
           </div>
 
           <div class="rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/70 p-3 space-y-2.5">
@@ -1435,17 +1478,23 @@ function crmStatusLabel(st?: string): string {
 
           <div
             v-else-if="sortedAutoReplyRules.length === 0"
-            class="rounded-[6px] bg-[var(--surface-alt)] p-6 text-center text-xs text-[var(--muted)]"
+            class="flex flex-col items-center justify-center gap-2 rounded-[6px] bg-[var(--surface-alt)] p-6 text-center text-xs text-[var(--muted)]"
           >
-            当前筛选条件下没有匹配的自动回复规则。
+            <span>当前筛选条件下没有匹配的自动回复规则。</span>
+            <button v-if="hasRuleFilters" type="button" class="btn btn-xs" @click="resetRuleFilters">
+              重置筛选
+            </button>
           </div>
 
           <div v-else class="space-y-2">
             <div
               v-for="r in sortedAutoReplyRules"
               :key="r.id"
-              class="rounded-[6px] bg-[var(--surface-alt)] p-3.5 text-xs"
-              :class="!r.enabled ? 'opacity-60' : ''"
+              class="rounded-[6px] bg-[var(--surface-alt)] p-3.5 text-xs transition"
+              :class="[
+                !r.enabled ? 'opacity-60' : '',
+                editingId === r.id ? 'ring-1 ring-[var(--accent)]' : '',
+              ]"
             >
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex flex-wrap items-center gap-1.5">
@@ -1464,6 +1513,7 @@ function crmStatusLabel(st?: string): string {
                   <span v-if="r.parse_mode && r.parse_mode !== 'plain'" class="badge badge-gray uppercase">
                     {{ r.parse_mode }}
                   </span>
+                  <span v-if="r.image_path" class="badge badge-blue">含配图</span>
                   <span v-if="r.file_path" class="badge badge-blue">视频/文件附件</span>
                   <span v-if="r.no_webpage" class="badge badge-gray">无链接预览</span>
                   <span v-if="r.notify_on_hit" class="badge badge-amber">命中告警</span>
@@ -1535,7 +1585,7 @@ function crmStatusLabel(st?: string): string {
                   <span v-if="r.reply_text" class="text-[var(--muted)]"> · 兜底：{{ r.reply_text }}</span>
                 </template>
                 <template v-else>
-                  {{ r.reply_text || '（仅发送配图）' }}
+                  {{ r.reply_text || (r.file_path ? '（仅发送视频/文件附件）' : '（仅发送配图）') }}
                 </template>
               </p>
             </div>
