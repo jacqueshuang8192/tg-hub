@@ -17,8 +17,14 @@ const props = defineProps<{
 
 const emit = defineEmits<{ (e: 'close'): void }>()
 useEscapeKey(
-  () => Boolean(props.account) && !runningArchive.value,
-  () => emit('close'),
+  () => Boolean(props.account),
+  () => {
+    if (showExclEditor.value) {
+      if (!runningArchive.value) showExclEditor.value = false
+      return
+    }
+    if (!runningArchive.value) emit('close')
+  },
 )
 
 const joinedMeta = ref<{
@@ -187,10 +193,10 @@ async function runMuteArchive(saveExcl: boolean) {
           </p>
         </div>
         <div class="flex flex-wrap gap-2">
-          <button class="btn btn-primary btn-sm" :disabled="joinedLoading" @click="refreshJoined">
+          <button class="btn btn-primary btn-sm" :disabled="joinedLoading || runningArchive" @click="refreshJoined">
             {{ joinedLoading ? '读取中…' : '刷新群组 / 频道' }}
           </button>
-          <button class="btn btn-sm" @click="showExclEditor = !showExclEditor">全部静音并归档</button>
+          <button class="btn btn-sm" :disabled="runningArchive" @click="showExclEditor = !showExclEditor">全部静音并归档</button>
           <button class="btn btn-ghost btn-sm" :disabled="runningArchive" @click="emit('close')">关闭</button>
         </div>
       </div>
@@ -206,7 +212,7 @@ async function runMuteArchive(saveExcl: boolean) {
           placeholder="@群组用户名 或 https://t.me/用户名 或私有邀请链接"
         ></textarea>
         <div class="mt-2.5 flex flex-wrap justify-end gap-2">
-          <button class="btn btn-xs" @click="showExclEditor = false">收起</button>
+          <button class="btn btn-xs" :disabled="runningArchive" @click="showExclEditor = false">收起</button>
           <button
             class="btn btn-xs"
             :class="{ 'btn-primary': !isAdmin }"

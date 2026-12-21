@@ -52,10 +52,10 @@ async function ensureDialogsLoaded() {
   loadingDialogs.value = true
   try {
     const res = await api.listAccountDialogs(reqAccId, { limit: 150 })
-    if (seq !== loadDialogSeq || props.accountId !== reqAccId) return
+    if (!props.open || seq !== loadDialogSeq || props.accountId !== reqAccId) return
     localDialogs.value = res.dialogs || []
   } catch (e: any) {
-    if (seq === loadDialogSeq) toast(e.message || '加载目标对话列表失败', 'error')
+    if (props.open && seq === loadDialogSeq) toast(e.message || '加载目标对话列表失败', 'error')
   } finally {
     if (seq === loadDialogSeq) loadingDialogs.value = false
   }
@@ -64,7 +64,11 @@ async function ensureDialogsLoaded() {
 watch(
   () => props.open,
   (val) => {
-    if (!val) return
+    if (!val) {
+      loadDialogSeq += 1
+      loadingDialogs.value = false
+      return
+    }
     search.value = ''
     dropAuthor.value = false
     silent.value = false
@@ -146,11 +150,11 @@ async function forwardTo(target: DialogSummary) {
       <div class="mt-3 space-y-2.5">
         <div class="flex flex-wrap items-center gap-4 text-xs text-[var(--ink-secondary)]">
           <label class="flex cursor-pointer items-center gap-1.5">
-            <input v-model="dropAuthor" type="checkbox" />
+            <input v-model="dropAuthor" type="checkbox" :disabled="forwardingId !== null" />
             <span>无痕转发（隐藏原发送者）</span>
           </label>
           <label class="flex cursor-pointer items-center gap-1.5">
-            <input v-model="silent" type="checkbox" />
+            <input v-model="silent" type="checkbox" :disabled="forwardingId !== null" />
             <span>静默发送（无提示音）</span>
           </label>
         </div>

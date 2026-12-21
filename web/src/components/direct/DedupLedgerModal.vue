@@ -118,6 +118,8 @@ watch(
   () => props.open,
   (val) => {
     if (val) {
+      dedupSearch.value = ''
+      dedupStatusFilter.value = 'all'
       selectedUserIds.value = []
       void loadDedupList()
     } else {
@@ -341,14 +343,24 @@ async function exportDedupCsv() {
             placeholder="批量导入黑名单：支持数字 User ID 或 @用户名 / t.me/username（空格或逗号分隔）"
             @keyup.enter="(e) => { if (!e.isComposing) addBlacklist() }"
           />
-          <label class="btn btn-xs cursor-pointer" title="从本地 TXT 或 CSV 文件载入黑名单">
+          <label
+            class="btn btn-xs"
+            :class="blacklistBusy ? 'pointer-events-none opacity-50' : 'cursor-pointer'"
+            title="从本地 TXT 或 CSV 文件载入黑名单"
+          >
             <Upload class="h-3 w-3" />
             载入文件
-            <input type="file" accept=".txt,.csv,text/plain,text/csv" class="hidden" @change="onLoadBlacklistFile" />
+            <input
+              type="file"
+              accept=".txt,.csv,text/plain,text/csv"
+              class="hidden"
+              :disabled="blacklistBusy"
+              @change="onLoadBlacklistFile"
+            />
           </label>
           <button class="btn btn-xs" :disabled="blacklistBusy" @click="addBlacklist">
             <Ban class="h-3 w-3" />
-            加入黑名单
+            {{ blacklistBusy ? '加入中…' : '加入黑名单' }}
           </button>
         </div>
         <div
@@ -446,7 +458,7 @@ async function exportDedupCsv() {
                 <button
                   v-if="!isAccountScoped"
                   class="btn btn-ghost btn-xs"
-                  :disabled="removingUserId === e.user_id"
+                  :disabled="removingUserId !== null || batchRemoving"
                   @click="removeDedupItem(e)"
                 >
                   移除

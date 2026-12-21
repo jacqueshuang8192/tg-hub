@@ -298,7 +298,7 @@ async function saveEditNote(p: ProxyPoolItem) {
 
 function safeCsvCell(raw: string | number | null | undefined): string {
   const s = String(raw ?? '')
-  const neutralized = /^[=+\-@\t\r]/.test(s.replace(/^ +/, '')) ? `'${s}` : s
+  const neutralized = /^[=+\-@\t\r]/.test(s.replace(/^[^\S\t]+/u, '')) ? `'${s}` : s
   return `"${neutralized.replace(/"/g, '""')}"`
 }
 
@@ -340,6 +340,7 @@ watch(
       showImport.value = false
       selectedProxyIds.value = []
       batchNoteDraft.value = ''
+      resetProxyFilters()
       loadProxies()
     } else {
       loadProxySeq += 1
@@ -636,6 +637,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
           <button
             v-if="!isAccountScoped"
             class="btn btn-primary btn-xs"
+            :disabled="importing"
             @click="showImport = !showImport"
           >
             <Plus class="h-3.5 w-3.5" />
@@ -874,6 +876,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
             <button
               type="button"
               class="btn btn-xs"
+              :disabled="importing"
               title="从本地 TXT/CSV 文件批量载入代理节点清单"
               @click="proxyFileInput?.click()"
             >
@@ -1056,8 +1059,9 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
                 <button
                   v-if="p.bound_accounts > 0"
                   type="button"
-                  class="badge cursor-pointer tabular-nums transition hover:opacity-80"
+                  class="badge cursor-pointer tabular-nums transition hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-50"
                   :class="p.bound_accounts >= 5 ? 'badge-amber' : 'badge-blue'"
+                  :disabled="isProxyModalBusy"
                   :title="`点击在账号列表中筛选绑定在 ${p.endpoint} 上的 ${p.bound_accounts} 个账号`"
                   @click="emit('filter-proxy', p.endpoint)"
                 >
@@ -1072,7 +1076,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
                     class="input !w-40 !py-0.5 !text-xs"
                     placeholder="供应商 / 地区 / 到期日…"
                     @keyup.enter="(e) => { if (!e.isComposing) saveEditNote(p) }"
-                    @keydown.escape.stop="!savingNote && cancelEditNote()"
+                    @keydown.escape.stop="(e) => { if (!e.isComposing && !savingNote) cancelEditNote() }"
                   />
                   <button
                     type="button"
@@ -1086,6 +1090,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
                   <button
                     type="button"
                     class="btn btn-ghost btn-xs !px-1.5"
+                    :disabled="savingNote"
                     title="取消"
                     @click="cancelEditNote"
                   >

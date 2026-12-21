@@ -459,6 +459,7 @@ function intentLabel(level: string): string {
     <div v-else-if="!loadingActiveLead" class="flex shrink-0 flex-wrap items-center gap-1.5">
       <input
         v-model="crmQuickTagDraft"
+        maxlength="40"
         class="input !h-6 !w-28 !bg-[var(--surface)] !px-2 !py-0 !text-[11px]"
         placeholder="客户标签(选填)"
         @keyup.enter="(e) => { if (!e.isComposing) quickSaveCustomerToPool('replied') }"
@@ -493,7 +494,7 @@ function intentLabel(level: string): string {
       class="input !h-7 !w-36 !bg-[var(--surface)] !py-0 !text-xs"
       placeholder="CRM 标签（留空清空）"
       @keyup.enter="(e) => { if (!e.isComposing) saveLeadProfileInline() }"
-      @keydown.escape.stop="!quickSavingLead && (editingLeadProfile = false)"
+      @keydown.escape.stop="(e) => { if (!e.isComposing && !quickSavingLead) editingLeadProfile = false }"
     />
     <input
       v-model="leadNoteDraft"
@@ -501,7 +502,7 @@ function intentLabel(level: string): string {
       class="input !h-7 min-w-[200px] flex-1 !bg-[var(--surface)] !py-0 !text-xs"
       placeholder="CRM 客户档案备注（留空清空，回车保存）…"
       @keyup.enter="(e) => { if (!e.isComposing) saveLeadProfileInline() }"
-      @keydown.escape.stop="!quickSavingLead && (editingLeadProfile = false)"
+      @keydown.escape.stop="(e) => { if (!e.isComposing && !quickSavingLead) editingLeadProfile = false }"
     />
     <button
       type="button"
@@ -577,6 +578,7 @@ function intentLabel(level: string): string {
       <div class="flex min-w-[220px] flex-1 items-center gap-1.5">
         <input
           v-model="crmNoteDraft"
+          maxlength="480"
           class="input flex-1 !bg-[var(--surface)] !py-1 !text-xs"
           placeholder="输入客户跟进备注（所有客服可见）…"
           @keyup.enter="(e) => { if (!e.isComposing) saveDialogCrmNote() }"

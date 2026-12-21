@@ -346,7 +346,16 @@ let inboxReqGen = 0
 let isUnmounted = false
 
 async function loadUnifiedInbox(silent = false) {
-  if (isUnmounted || store.accounts.length === 0) return
+  if (isUnmounted) return
+  if (store.accounts.length === 0) {
+    inboxItems.value = []
+    inboxScanned.value = 0
+    inboxEligibleTotal.value = 0
+    inboxFailed.value = []
+    inboxTotalUnread.value = 0
+    syncDocumentTitleUnread(0)
+    return
+  }
   if (inboxLoading.value) {
     if (!silent) {
       inboxReqGen += 1
@@ -492,6 +501,10 @@ onBeforeUnmount(() => {
     clearInterval(slaTickTimer)
     slaTickTimer = null
   }
+  if (sharedAudioCtx && sharedAudioCtx.state !== 'closed') {
+    void sharedAudioCtx.close().catch(() => {})
+  }
+  sharedAudioCtx = null
   syncDocumentTitleUnread(0)
 })
 
@@ -672,6 +685,7 @@ defineExpose({ stepDialog })
             class="input flex-1 !bg-[var(--surface)] !py-1 !text-xs mono"
             placeholder="输入 @用户名 或 t.me/xxx 回车打开…"
             @keyup.enter="(e) => { if (!e.isComposing) startNewChatByUsername() }"
+            @keydown.escape.stop="(e) => { if (!e.isComposing && !resolvingChat) showNewChat = false }"
           />
           <button
             type="button"

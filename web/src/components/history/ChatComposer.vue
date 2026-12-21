@@ -227,6 +227,7 @@ watch(
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
 
 function setPendingAttachment(file: File, asFile = false) {
+  if (sending.value) return
   if (file.size > MAX_ATTACHMENT_BYTES) {
     toast('附件体积超过 25 MB 上限，请压缩后再发送', 'error')
     if (fileInputRef.value) fileInputRef.value.value = ''
@@ -263,6 +264,7 @@ function onPickDocument(e: Event) {
 }
 
 function onComposerPaste(e: ClipboardEvent) {
+  if (sending.value) return
   const items = e.clipboardData?.items
   if (items) {
     for (const item of Array.from(items)) {
@@ -291,7 +293,7 @@ function onComposerPaste(e: ClipboardEvent) {
 
 function onComposerDrop(e: DragEvent) {
   dragOver.value = false
-  if (!props.dialog.can_send) return
+  if (!props.dialog.can_send || sending.value) return
   const f = e.dataTransfer?.files?.[0]
   if (!f) return
   setPendingAttachment(f, !f.type.startsWith('image/'))
@@ -396,6 +398,7 @@ function pickSlashTemplate(content: string) {
 }
 
 function onComposerKeydown(e: KeyboardEvent) {
+  if (e.isComposing) return
   if (showSlashMenu.value) {
     if (e.key === 'ArrowDown') {
       e.preventDefault()
@@ -408,7 +411,7 @@ function onComposerKeydown(e: KeyboardEvent) {
         (slashActiveIdx.value - 1 + slashMatches.value.length) % slashMatches.value.length
       return
     }
-    if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey && !e.isComposing) {
+    if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey) {
       e.preventDefault()
       const picked = slashMatches.value[slashActiveIdx.value]
       if (picked) pickSlashTemplate(picked.content)
@@ -420,7 +423,7 @@ function onComposerKeydown(e: KeyboardEvent) {
       return
     }
   }
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+  if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault()
     sendReply()
   }
@@ -481,7 +484,8 @@ onBeforeUnmount(() => {
       </div>
       <button
         type="button"
-        class="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[4px] text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+        class="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[4px] text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-40"
+        :disabled="sending"
         title="移除附件"
         @click="clearPendingAttachment"
       >
@@ -540,17 +544,21 @@ onBeforeUnmount(() => {
       >
         <input
           v-model="newQuickTplName"
+          maxlength="120"
           class="input !py-1 !text-xs"
           placeholder="话术简名（如：付款方式 / 售后说明，支持 / 匹配）"
+          @keydown.escape.stop="(e) => { if (!e.isComposing && !savingQuickTpl) showAddQuickTpl = false }"
         />
         <textarea
           v-model="newQuickTplContent"
           rows="2"
+          maxlength="8192"
           class="textarea !py-1.5 !text-xs"
           placeholder="输入完整客服快捷回复正文…"
+          @keydown.escape.stop="(e) => { if (!e.isComposing && !savingQuickTpl) showAddQuickTpl = false }"
         ></textarea>
         <div class="flex justify-end gap-1.5">
-          <button type="button" class="btn btn-xs" @click="showAddQuickTpl = false">取消</button>
+          <button type="button" class="btn btn-xs" :disabled="savingQuickTpl" @click="showAddQuickTpl = false">取消</button>
           <button
             type="button"
             class="btn btn-primary btn-xs"
@@ -638,6 +646,7 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="btn h-10 w-10 shrink-0 !p-0"
+        :disabled="sending"
         title="选择图片发送（也支持直接粘贴截图）"
         @click="fileInputRef?.click()"
       >
@@ -646,6 +655,7 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="btn h-10 w-10 shrink-0 !p-0"
+        :disabled="sending"
         title="发送文件附件（最大 25 MB）"
         @click="docInputRef?.click()"
       >

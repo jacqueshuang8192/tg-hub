@@ -62,6 +62,15 @@ const testingMysql = ref(false)
 const mysqlTestResult = ref<MysqlTestResult | null>(null)
 const migratingSqlite = ref(false)
 
+const isBackupMutationBusy = computed(
+  () =>
+    runningLocalBackup.value ||
+    Boolean(busyBackupName.value) ||
+    Boolean(inspectingBackupName.value) ||
+    restoringBackup.value ||
+    batchDeletingBackups.value,
+)
+
 const isMysqlBackend = computed(() => store.dashboard?.db_backend === 'mysql')
 
 function formatBytes(bytes: number): string {
@@ -115,7 +124,7 @@ function toggleSelectAllBackups() {
 }
 
 async function batchDeleteSelectedBackups() {
-  if (batchDeletingBackups.value || selectedBackupNames.value.size === 0) return
+  if (isBackupMutationBusy.value || selectedBackupNames.value.size === 0) return
   const filenames = Array.from(selectedBackupNames.value)
   const ok = await askConfirm({
     title: `批量删除 ${filenames.length} 份本地快照`,
@@ -153,7 +162,7 @@ onMounted(() => {
 })
 
 async function createLocalBackupNow() {
-  if (runningLocalBackup.value) return
+  if (isBackupMutationBusy.value) return
   runningLocalBackup.value = true
   try {
     const res = await api.runLocalBackup()
@@ -209,7 +218,7 @@ function formatInspectSummary(r: BackupInspectReport): string {
 }
 
 async function inspectLocalBackupFile(filename: string) {
-  if (inspectingBackupName.value) return
+  if (isBackupMutationBusy.value) return
   if (inspectedBackup.value?.filename === filename) {
     inspectedBackup.value = null
     return
@@ -226,7 +235,7 @@ async function inspectLocalBackupFile(filename: string) {
 }
 
 async function runCompactDb() {
-  if (compactingDb.value) return
+  if (compactingDb.value || isBackupMutationBusy.value) return
   compactingDb.value = true
   try {
     const res = await api.compactStorageDb()
@@ -240,7 +249,7 @@ async function runCompactDb() {
 }
 
 async function restoreLocalBackupFile(filename: string) {
-  if (busyBackupName.value || inspectingBackupName.value || restoringBackup.value) return
+  if (isBackupMutationBusy.value || compactingDb.value) return
   let previewNote = ''
   if (inspectedBackup.value?.filename === filename) {
     previewNote = `\n预检内容：${formatInspectSummary(inspectedBackup.value.report)}`
@@ -276,7 +285,7 @@ async function restoreLocalBackupFile(filename: string) {
 }
 
 async function deleteLocalBackupFile(filename: string) {
-  if (busyBackupName.value) return
+  if (isBackupMutationBusy.value) return
   const ok = await askConfirm({
     title: '删除本地备份快照',
     message: `确定永久删除服务端备份文件「${filename}」？`,
@@ -351,6 +360,7 @@ async function downloadBackup() {
 }
 
 function triggerRestoreUpload() {
+  if (isBackupMutationBusy.value || compactingDb.value) return
   restoreInputRef.value?.click()
 }
 
@@ -358,7 +368,10 @@ async function onRestoreFileSelected(e: Event) {
   const input = e.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
-  if (!file || restoringBackup.value) return
+  if (!file || isBackupMutationBusy.value || compactingDb.value) return
+  if (file.size > 128 * 1024 * 1024) {
+    return toast('备份 ZIP 文件不能超过 128 MB', 'error')
+  }
   restoringBackup.value = true
   try {
     let previewSummary = ''
@@ -466,7 +479,12 @@ async function copyMysqlEnv() {
 }
 
 async function copyCreateDbSql() {
-  const db = (mysqlDb.value.trim().replace(/[^a-zA-Z0-9_]/g, '') || 'tg_panel')
+  let rawDb = mysqlDb.value.trim()
+  if (mysqlInputMode.value === 'dsn' && mysqlDsn.value.trim()) {
+    const m = mysqlDsn.value.trim().match(/\/([^/?#]+)(?:[?#]|$)/)
+    if (m?.[1]) rawDb = decodeURIComponent(m[1])
+  }
+  const db = rawDb.replace(/[^a-zA-Z0-9_]/g, '') || 'tg_panel'
   const sql = `CREATE DATABASE IF NOT EXISTS \`${db}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;`
   try {
     await navigator.clipboard.writeText(sql)
@@ -655,7 +673,7 @@ async function runSqliteMigration() {
           />
           <button
             class="btn btn-xs"
-            :disabled="restoringBackup"
+            :disabled="isBackupMutationBusy || compactingDb"
             title="上传本系统导出的 SQLite 或 MySQL 备份 ZIP 进行一键恢复"
             @click="triggerRestoreUpload"
           >
@@ -726,7 +744,7 @@ async function runSqliteMigration() {
             <button
               type="button"
               class="btn btn-xs"
-              :disabled="runningLocalBackup"
+              :disabled="isBackupMutationBusy"
               @click="createLocalBackupNow"
             >
               {{ runningLocalBackup ? '生成中…' : '立即生成服务端快照' }}
@@ -762,7 +780,7 @@ async function runSqliteMigration() {
                 v-if="selectedBackupNames.size > 0"
                 type="button"
                 class="btn btn-danger btn-xs"
-                :disabled="batchDeletingBackups"
+                :disabled="isBackupMutationBusy"
                 @click="batchDeleteSelectedBackups"
               >
                 <Trash2 class="h-3 w-3" />
@@ -792,7 +810,7 @@ async function runSqliteMigration() {
                 <button
                   type="button"
                   class="btn btn-xs"
-                  :disabled="inspectingBackupName === bak.filename"
+                  :disabled="isBackupMutationBusy"
                   title="只读预检该快照内含数据条数"
                   @click="inspectLocalBackupFile(bak.filename)"
                 >
@@ -802,7 +820,7 @@ async function runSqliteMigration() {
                 <button
                   type="button"
                   class="btn btn-xs"
-                  :disabled="downloadingLocalName === bak.filename"
+                  :disabled="Boolean(downloadingLocalName)"
                   @click="downloadLocalBackupFile(bak.filename)"
                 >
                   {{ downloadingLocalName === bak.filename ? '下载中…' : '下载' }}
@@ -810,15 +828,15 @@ async function runSqliteMigration() {
                 <button
                   type="button"
                   class="btn btn-xs"
-                  :disabled="busyBackupName === bak.filename"
+                  :disabled="isBackupMutationBusy || compactingDb"
                   @click="restoreLocalBackupFile(bak.filename)"
                 >
-                  恢复
+                  {{ busyBackupName === bak.filename ? '恢复中…' : '恢复' }}
                 </button>
                 <button
                   type="button"
                   class="btn btn-danger btn-xs"
-                  :disabled="busyBackupName === bak.filename"
+                  :disabled="isBackupMutationBusy"
                   @click="deleteLocalBackupFile(bak.filename)"
                 >
                   删
@@ -862,7 +880,7 @@ async function runSqliteMigration() {
         <button
           type="button"
           class="btn btn-xs"
-          :disabled="compactingDb"
+          :disabled="compactingDb || isBackupMutationBusy"
           :title="isMysqlBackend ? '对核心表执行 ANALYZE TABLE 刷新索引统计信息' : '执行 WAL 截断、VACUUM 碎片压缩与查询优化'"
           @click="runCompactDb"
         >

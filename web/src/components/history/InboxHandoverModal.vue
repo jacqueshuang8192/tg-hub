@@ -45,12 +45,16 @@ useEscapeKey(
 
 const isSupportOnly = computed(() => store.role === 'support')
 
+const effectiveIncludeResolved = computed(
+  () => mode.value === 'transfer' && includeResolved.value,
+)
+
 const activeCountsByAgent = computed(() => {
   const map: Record<string, number> = {}
   for (const dn of Object.values(props.dialogNotesMap || {})) {
     const a = (dn.assignee || '').trim().toLowerCase()
     if (!a) continue
-    if (!includeResolved.value && dn.status === 'resolved') continue
+    if (!effectiveIncludeResolved.value && dn.status === 'resolved') continue
     map[a] = (map[a] || 0) + 1
   }
   return map
@@ -80,7 +84,7 @@ const fromOptions = computed(() => {
   for (const dn of Object.values(props.dialogNotesMap || {})) {
     const a = (dn.assignee || '').trim()
     if (!a) continue
-    if (!includeResolved.value && dn.status === 'resolved') continue
+    if (!effectiveIncludeResolved.value && dn.status === 'resolved') continue
     const lower = a.toLowerCase()
     if (!canonicalByLower.has(lower)) canonicalByLower.set(lower, a)
   }
@@ -173,7 +177,7 @@ async function submitHandover() {
       from_assignee: fromAssignee.value.trim(),
       mode: mode.value,
       to_assignee: mode.value === 'transfer' ? toAssignee.value.trim() : '',
-      include_resolved: includeResolved.value,
+      include_resolved: effectiveIncludeResolved.value,
     })
     if (res.updated_notes?.length) {
       emit('notes-updated', res.updated_notes)
@@ -222,12 +226,13 @@ async function submitHandover() {
       <div class="grid grid-cols-2 gap-1 rounded-[6px] bg-[var(--surface-alt)] p-1 text-xs">
         <button
           type="button"
-          class="flex cursor-pointer items-center justify-center gap-1.5 rounded-[4px] py-1.5 font-medium transition-colors"
+          class="flex cursor-pointer items-center justify-center gap-1.5 rounded-[4px] py-1.5 font-medium transition-colors disabled:opacity-50"
           :class="
             mode === 'transfer'
               ? 'bg-[var(--ink-field)] text-[var(--ink-field-text)]'
               : 'text-[var(--muted)] hover:text-[var(--ink)]'
           "
+          :disabled="submitting"
           @click="mode = 'transfer'"
         >
           <ArrowRightLeft class="h-3.5 w-3.5" />
@@ -235,12 +240,13 @@ async function submitHandover() {
         </button>
         <button
           type="button"
-          class="flex cursor-pointer items-center justify-center gap-1.5 rounded-[4px] py-1.5 font-medium transition-colors"
+          class="flex cursor-pointer items-center justify-center gap-1.5 rounded-[4px] py-1.5 font-medium transition-colors disabled:opacity-50"
           :class="
             mode === 'resolve'
               ? 'bg-[var(--ink-field)] text-[var(--ink-field-text)]'
               : 'text-[var(--muted)] hover:text-[var(--ink)]'
           "
+          :disabled="submitting"
           @click="mode = 'resolve'"
         >
           <CheckCircle2 class="h-3.5 w-3.5" />
@@ -254,7 +260,7 @@ async function submitHandover() {
           <AppSelect
             v-model="fromAssignee"
             :options="fromOptions.length ? fromOptions : [{ value: '', label: loadingAgents ? '加载坐席中…' : '暂无坐席' }]"
-            :disabled="isSupportOnly || loadingAgents"
+            :disabled="isSupportOnly || loadingAgents || submitting"
           />
           <p v-if="isSupportOnly" class="mt-1 text-[11px] text-[var(--muted)]">
             客服角色仅可交接本人名下的跟进会话。
@@ -266,12 +272,12 @@ async function submitHandover() {
           <AppSelect
             v-model="toAssignee"
             :options="toOptions"
-            :disabled="loadingAgents"
+            :disabled="loadingAgents || submitting"
           />
         </div>
 
         <label v-if="mode === 'transfer'" class="flex cursor-pointer items-center gap-2 text-[var(--ink-secondary)]">
-          <input v-model="includeResolved" type="checkbox" />
+          <input v-model="includeResolved" type="checkbox" :disabled="submitting" />
           <span>同时移交已标记「已解决」的历史归档会话</span>
         </label>
 
