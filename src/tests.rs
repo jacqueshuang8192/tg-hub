@@ -21765,3 +21765,161 @@ fn test_round124_fragment_usernames_tg_deeplinks_singlepass_template_and_special
     // 缺少端口的 URL 仍必须被拒绝
     assert!(parse_proxy_lines("http://1.2.3.4", ProxyType::Http).is_err());
 }
+
+#[test]
+fn test_round125_direct_blacklist_gate_watch_dedup_policy_and_admin_extraction() {
+    use grammers_tl_types as tl;
+
+    use crate::models::LeadPoolEntry;
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::workers::{DirectSendGate, evaluate_direct_send_gate};
+    use crate::telegram::direct_ops::{
+        extract_channel_admin_ids, extract_chat_admin_ids, should_precheck_watch_dedup,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r125_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Storage::open(
+        tmp.join("main.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+
+    // 1. evaluate_direct_send_gate: 无论是否关闭 use_dedup_ledger，全局黑名单始终强制拦截
+    storage.dedup_add_blacklist(&[1001]).unwrap();
+    assert!(matches!(
+        evaluate_direct_send_gate(&storage, 1001, 99, false, false).unwrap(),
+        DirectSendGate::Skip(msg) if msg.contains("黑名单")
+    ));
+    assert!(matches!(
+        evaluate_direct_send_gate(&storage, 1001, 99, true, false).unwrap(),
+        DirectSendGate::Skip(msg) if msg.contains("黑名单")
+    ));
+    assert!(matches!(
+        evaluate_direct_send_gate(&storage, 1001, 99, false, true).unwrap(),
+        DirectSendGate::Skip(msg) if msg.contains("黑名单")
+    ));
+
+    // 已触达普通用户在 use_ledger=true 时被拦截，在 use_ledger=false 或 followup_mode=true 时放行
+    assert!(storage.dedup_reserve(1002, 99).unwrap());
+    storage.dedup_mark_sent(1002).unwrap();
+    assert!(matches!(
+        evaluate_direct_send_gate(&storage, 1002, 99, true, false).unwrap(),
+        DirectSendGate::Skip(_)
+    ));
+    assert_eq!(
+        evaluate_direct_send_gate(&storage, 1002, 99, false, false).unwrap(),
+        DirectSendGate::Allow
+    );
+    assert_eq!(
+        evaluate_direct_send_gate(&storage, 1002, 99, true, true).unwrap(),
+        DirectSendGate::Allow
+    );
+
+    // CRM 中已转化线索在 followup_mode=true 时被自动跳过防打扰
+    storage
+        .upsert_leads(&[LeadPoolEntry {
+            user_id: 1003,
+            username: "vip_converted".into(),
+            name: "VIP".into(),
+            phone: String::new(),
+            source_group: "g".into(),
+            source: "manual".into(),
+            last_seen_label: String::new(),
+            is_premium: false,
+            tag: "vip".into(),
+            status: "converted".into(),
+            note: String::new(),
+            follow_up_count: 1,
+            last_contacted_at: now_str(),
+            last_variant: String::new(),
+            created_at: now_str(),
+            updated_at: now_str(),
+        }])
+        .unwrap();
+    assert!(matches!(
+        evaluate_direct_send_gate(&storage, 1003, 99, true, true).unwrap(),
+        DirectSendGate::Skip(msg) if msg.contains("converted")
+    ));
+
+    // 2. watch_chat_authors 生产者去重策略：仅在 use_dedup_ledger && !followup_mode && !capture_only 时前置过滤
+    assert!(should_precheck_watch_dedup(true, false, false));
+    assert!(!should_precheck_watch_dedup(false, false, false));
+    assert!(!should_precheck_watch_dedup(true, true, false));
+    assert!(!should_precheck_watch_dedup(true, false, true));
+
+    // 3. 超级群与普通群管理员 ID 精准提取（忽略普通成员及 promoted_by 提拔人）
+    let empty_rights = tl::enums::ChatAdminRights::Rights(tl::types::ChatAdminRights {
+        change_info: false,
+        post_messages: false,
+        edit_messages: false,
+        delete_messages: false,
+        ban_users: false,
+        invite_users: false,
+        pin_messages: false,
+        add_admins: false,
+        anonymous: false,
+        manage_call: false,
+        other: false,
+        manage_topics: false,
+        post_stories: false,
+        edit_stories: false,
+        delete_stories: false,
+        manage_direct_messages: false,
+        manage_ranks: false,
+        manage_linked_peers: false,
+        manage_welcome_messages: false,
+    });
+    let ch_admins = extract_channel_admin_ids(&[
+        tl::enums::ChannelParticipant::Creator(tl::types::ChannelParticipantCreator {
+            user_id: 5001,
+            admin_rights: empty_rights.clone(),
+            rank: None,
+        }),
+        tl::enums::ChannelParticipant::Admin(tl::types::ChannelParticipantAdmin {
+            can_edit: false,
+            is_self: false,
+            user_id: 5002,
+            inviter_id: Some(9999),
+            promoted_by: 8888,
+            date: 0,
+            admin_rights: empty_rights,
+            rank: None,
+        }),
+        tl::enums::ChannelParticipant::Participant(tl::types::ChannelParticipant {
+            user_id: 5003,
+            date: 0,
+            subscription_until_date: None,
+            rank: None,
+        }),
+    ]);
+    assert!(ch_admins.contains(&5001));
+    assert!(ch_admins.contains(&5002));
+    assert!(!ch_admins.contains(&5003));
+    assert!(!ch_admins.contains(&8888));
+
+    let chat_admins = extract_chat_admin_ids(&[
+        tl::enums::ChatParticipant::Creator(tl::types::ChatParticipantCreator {
+            user_id: 6001,
+            rank: None,
+        }),
+        tl::enums::ChatParticipant::Admin(tl::types::ChatParticipantAdmin {
+            user_id: 6002,
+            inviter_id: 6001,
+            date: 0,
+            rank: None,
+        }),
+        tl::enums::ChatParticipant::Participant(tl::types::ChatParticipant {
+            user_id: 6003,
+            inviter_id: 6001,
+            date: 0,
+            rank: None,
+        }),
+    ]);
+    assert!(chat_admins.contains(&6001));
+    assert!(chat_admins.contains(&6002));
+    assert!(!chat_admins.contains(&6003));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

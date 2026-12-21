@@ -361,6 +361,17 @@ impl KeywordMatcher {
     }
 }
 
+/// 决定群聊发言监控生产者是否前置过滤全局已发账本：
+/// - 仅在启用防重账本且非二次追单、非纯采集模式时提前拦截已发用户；
+/// - 关闭防重、二次追单或仅采集入库模式下放行至消费端，由消费端严格执行黑名单 / CRM 进度 / 入库逻辑。
+pub(crate) fn should_precheck_watch_dedup(
+    use_dedup_ledger: bool,
+    followup_mode: bool,
+    capture_only: bool,
+) -> bool {
+    use_dedup_ledger && !followup_mode && !capture_only
+}
+
 /// Scan group message history (per `watch.history_limit`) then poll forward continuously for new messages.
 /// Extracts human message authors, optionally filters by include/exclude keywords (substring or regex),
 /// deduplicates via `Storage` (`detection_sent.sqlite3`), and pushes eligible recipients to `tx`.
@@ -371,6 +382,8 @@ pub async fn watch_chat_authors<F>(
     source_group_title: String,
     own_ids: HashSet<i64>,
     watch: WatchOptions,
+    precheck_dedup_ledger: bool,
+    filter_blacklist: bool,
     storage: Arc<Storage>,
     tx: mpsc::Sender<DirectRecipient>,
     cancel: CancellationToken,
@@ -453,6 +466,8 @@ where
                         &own_ids,
                         &matcher,
                         false,
+                        precheck_dedup_ledger,
+                        filter_blacklist,
                         &storage,
                         &mut seen_users,
                         &mut prog,
@@ -651,6 +666,8 @@ where
                     &own_ids,
                     &matcher,
                     keyword_mode,
+                    precheck_dedup_ledger,
+                    filter_blacklist,
                     &storage,
                     &mut seen_users,
                     &mut prog,
@@ -680,6 +697,8 @@ async fn process_message_author(
     own_ids: &HashSet<i64>,
     matcher: &KeywordMatcher,
     keyword_mode: bool,
+    precheck_dedup_ledger: bool,
+    filter_blacklist: bool,
     storage: &Storage,
     seen_users: &mut BoundedSeenSet,
     prog: &mut ReadProgress,
@@ -738,8 +757,15 @@ async fn process_message_author(
         return true;
     }
 
-    // Deduplicate in-memory and against persistent SQLite ledger
-    if seen_users.contains(uid) || storage.dedup_contains(uid).unwrap_or(false) {
+    // Deduplicate in-memory; honor ledger precheck when enabled and always respect blacklist when sending
+    let blocked_by_ledger = if precheck_dedup_ledger {
+        storage.dedup_contains(uid).unwrap_or(false)
+    } else if filter_blacklist {
+        storage.dedup_is_blacklisted(uid).unwrap_or(false)
+    } else {
+        false
+    };
+    if seen_users.contains(uid) || blocked_by_ledger {
         prog.duplicate += 1;
         return true;
     }
@@ -1165,6 +1191,84 @@ pub struct ScrapeStats {
     pub filtered_non_premium: usize,
 }
 
+/// 从超级群/频道参与者列表中提取当前群主与管理员 ID 集合（仅匹配 Creator/Admin，避免把 `promoted_by` 误判为管理员）。
+pub(crate) fn extract_channel_admin_ids(
+    participants: &[tl::enums::ChannelParticipant],
+) -> HashSet<i64> {
+    let mut admins = HashSet::new();
+    for p in participants {
+        match p {
+            tl::enums::ChannelParticipant::Creator(c) => {
+                admins.insert(c.user_id);
+            }
+            tl::enums::ChannelParticipant::Admin(a) => {
+                admins.insert(a.user_id);
+            }
+            _ => {}
+        }
+    }
+    admins
+}
+
+/// 从普通群完整成员列表中提取当前群主与管理员 ID 集合。
+pub(crate) fn extract_chat_admin_ids(participants: &[tl::enums::ChatParticipant]) -> HashSet<i64> {
+    let mut admins = HashSet::new();
+    for p in participants {
+        match p {
+            tl::enums::ChatParticipant::Creator(c) => {
+                admins.insert(c.user_id);
+            }
+            tl::enums::ChatParticipant::Admin(a) => {
+                admins.insert(a.user_id);
+            }
+            _ => {}
+        }
+    }
+    admins
+}
+
+/// 轻量获取群组当前群主与管理员 ID（单次 RPC，超时或无权限时安全降级为空集合，不阻断线索采集）。
+async fn fetch_group_admin_ids(client: &Client, peer_ref: PeerRef) -> HashSet<i64> {
+    match peer_ref.id.kind() {
+        PeerKind::Channel => {
+            if let Ok(Ok(tl::enums::channels::ChannelParticipants::Participants(cp))) =
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    client.invoke(&tl::functions::channels::GetParticipants {
+                        channel: peer_ref.into(),
+                        filter: tl::enums::ChannelParticipantsFilter::ChannelParticipantsAdmins,
+                        offset: 0,
+                        limit: 200,
+                        hash: 0,
+                    }),
+                )
+                .await
+            {
+                return extract_channel_admin_ids(&cp.participants);
+            }
+            HashSet::new()
+        }
+        PeerKind::Chat => {
+            if let Some(chat_id) = peer_ref.id.bare_id() {
+                if let Ok(Ok(tl::enums::messages::ChatFull::Full(cf))) = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    client.invoke(&tl::functions::messages::GetFullChat { chat_id }),
+                )
+                .await
+                {
+                    if let tl::enums::ChatFull::Full(full) = cf.full_chat {
+                        if let tl::enums::ChatParticipants::Participants(ps) = full.participants {
+                            return extract_chat_admin_ids(&ps.participants);
+                        }
+                    }
+                }
+            }
+            HashSet::new()
+        }
+        _ => HashSet::new(),
+    }
+}
+
 /// 从指定群组采集高质量用户线索（支持跨多群共享去重集合 `seen`、活跃度过滤与 Premium 筛选，不绕过群成员隐藏设置）。
 #[allow(clippy::too_many_arguments)]
 pub async fn scrape_group_leads(
@@ -1192,6 +1296,7 @@ pub async fn scrape_group_leads(
     };
 
     if opts.source.eq_ignore_ascii_case("active_senders") {
+        let admin_ids = fetch_group_admin_ids(client, group_peer).await;
         let mut iter = client.iter_messages(group_peer).limit(limit.saturating_mul(3).min(2000));
         while leads.len() < limit {
             match tokio::time::timeout(Duration::from_secs(20), iter.next()).await {
@@ -1215,6 +1320,11 @@ pub async fn scrape_group_leads(
                     }
                     if opts.exclude_bots && u.is_bot() {
                         stats.filtered_bot += 1;
+                        continue;
+                    }
+                    let is_admin = admin_ids.contains(&uid);
+                    if opts.exclude_admins && is_admin {
+                        stats.filtered_admin += 1;
                         continue;
                     }
                     let (access_hash, is_premium, tier, last_seen_label) = extract_user_meta(&u);
@@ -1241,7 +1351,7 @@ pub async fn scrape_group_leads(
                         username,
                         name: u.full_name(),
                         phone: u.phone().unwrap_or_default().to_string(),
-                        is_admin: false,
+                        is_admin,
                         source: "active_sender".to_string(),
                         last_seen_label: last_seen_label.to_string(),
                         is_premium,

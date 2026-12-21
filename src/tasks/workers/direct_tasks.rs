@@ -22,7 +22,7 @@ use crate::telegram::broadcast_ops::{
 };
 use crate::telegram::direct_ops::{
     DirectSendOutcome, find_group_for_direct, resolve_recipient_peer, send_one_direct,
-    stream_group_members, watch_chat_authors,
+    should_precheck_watch_dedup, stream_group_members, watch_chat_authors,
 };
 use crate::telegram::group_ops::load_dialog_map;
 use crate::telegram::history_ops::AccountSessionLease;
@@ -30,6 +30,54 @@ use crate::telegram::limiter::{pick_interval, seconds_until_next_midnight, sleep
 
 use super::DirectTaskConfig;
 use super::broadcast_tasks::classify_broadcast_stop_status;
+
+/// 单发私信投递前去重与黑名单门禁结论。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DirectSendGate {
+    Allow,
+    Skip(String),
+}
+
+/// 统一执行私信投递前的黑名单 / 全局防重账本 / 二次追单 CRM 状态门禁：
+/// - 无论 `use_ledger` 是否开启，全局黑名单始终最高优先级强制拦截，绝不向已拉黑目标发信；
+/// - `followup_mode == true` 时放行历史已触达沉默线索，但拦截黑名单与 CRM 已回复/已转化/已忽略客户；
+/// - `followup_mode == false && use_ledger == true` 时走原子 `dedup_reserve`（同时防重与防黑名单）。
+pub(crate) fn evaluate_direct_send_gate(
+    storage: &crate::storage::Storage,
+    user_id: i64,
+    sender_uid: i64,
+    use_ledger: bool,
+    followup_mode: bool,
+) -> crate::error::AppResult<DirectSendGate> {
+    if followup_mode {
+        if storage.dedup_is_blacklisted(user_id)? {
+            return Ok(DirectSendGate::Skip("位于全局黑名单，追单已拦截".to_string()));
+        }
+        if let Ok(Some(lead)) = storage.get_lead_by_user_id(user_id) {
+            if matches!(lead.status.as_str(), "replied" | "converted" | "ignored") {
+                return Ok(DirectSendGate::Skip(format!(
+                    "CRM 状态为「{}」，二次追单自动跳过以免打扰",
+                    lead.status
+                )));
+            }
+        }
+        return Ok(DirectSendGate::Allow);
+    }
+    if use_ledger {
+        return if storage.dedup_reserve(user_id, sender_uid)? {
+            Ok(DirectSendGate::Allow)
+        } else {
+            Ok(DirectSendGate::Skip(
+                "全局防重账本或黑名单显示已触达/已屏蔽".to_string(),
+            ))
+        };
+    }
+    // 即使手动关闭已发防重账本，仍强制拦截全局黑名单用户（防止误触已拉黑的管理员/投诉客户）
+    if storage.dedup_is_blacklisted(user_id)? {
+        return Ok(DirectSendGate::Skip("位于全局黑名单，已强制拦截发送".to_string()));
+    }
+    Ok(DirectSendGate::Allow)
+}
 
 fn lock_or_recover<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -647,6 +695,9 @@ pub(super) async fn run_direct(
         let last_persist_prod = Arc::clone(&last_stats_persist);
         let reader_client_clone = reader_client.clone();
         let watch_opts = cfg.watch_options.clone();
+        let precheck_watch_dedup =
+            should_precheck_watch_dedup(cfg.use_dedup_ledger, cfg.followup_mode, cfg.capture_only);
+        let filter_watch_blacklist = !cfg.capture_only;
         let own_ids_clone = own_ids.clone();
         let tx_clone = tx.clone();
         let p_cancel = prod_cancel.clone();
@@ -704,6 +755,8 @@ pub(super) async fn run_direct(
                     gtitle,
                     own_ids_clone,
                     watch,
+                    precheck_watch_dedup,
+                    filter_watch_blacklist,
                     Arc::clone(&mgr_prod.storage),
                     tx_clone,
                     p_cancel,
@@ -1210,6 +1263,9 @@ pub(super) async fn run_direct(
                     "跳过",
                     "成员是发送账号自身",
                 );
+                let mut t = lock_or_recover(&task_lock);
+                mgr.recount_task_from_items(&mut t);
+                mgr.save_task_snapshot(&mut t);
                 break;
             }
 
@@ -1290,9 +1346,16 @@ pub(super) async fn run_direct(
                 }
             };
 
-            // 受控二次追单模式（Follow-up）：严格拦截黑名单以及 CRM 已回复/已转化/已忽略客户，放行沉默已触达线索
-            if cfg.followup_mode {
-                if mgr.storage.dedup_is_blacklisted(rec.user_id).unwrap_or(false) {
+            // 统一去重、黑名单与二次追单 CRM 状态门禁（关闭已发防重时仍强制拦截黑名单）
+            match evaluate_direct_send_gate(
+                &mgr.storage,
+                rec.user_id,
+                sender_uid,
+                use_ledger,
+                cfg.followup_mode,
+            ) {
+                Ok(DirectSendGate::Allow) => {}
+                Ok(DirectSendGate::Skip(reason)) => {
                     mgr.record_item(
                         &task.id,
                         &key,
@@ -1300,49 +1363,22 @@ pub(super) async fn run_direct(
                         &sender_label,
                         &rec_label,
                         "跳过",
-                        "位于全局黑名单，追单已拦截",
+                        &reason,
                     );
+                    let mut t = lock_or_recover(&task_lock);
+                    mgr.recount_task_from_items(&mut t);
+                    mgr.save_task_snapshot(&mut t);
                     break;
                 }
-                if let Ok(Some(lead)) = mgr.storage.get_lead_by_user_id(rec.user_id) {
-                    if matches!(lead.status.as_str(), "replied" | "converted" | "ignored") {
-                        mgr.record_item(
-                            &task.id,
-                            &key,
-                            seq,
-                            &sender_label,
-                            &rec_label,
-                            "跳过",
-                            &format!("CRM 状态为「{}」，二次追单自动跳过以免打扰", lead.status),
-                        );
-                        break;
+                Err(e) => {
+                    let mut t = lock_or_recover(&task_lock).clone();
+                    mgr.finish_worker(&mut t, "异常结束", &format!("去重库校验失败: {e}"));
+                    *task = t;
+                    cancel.cancel();
+                    for h in producer_handles {
+                        let _ = h.await;
                     }
-                }
-            } else if use_ledger {
-                match mgr.storage.dedup_reserve(rec.user_id, sender_uid) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        mgr.record_item(
-                            &task.id,
-                            &key,
-                            seq,
-                            &sender_label,
-                            &rec_label,
-                            "跳过",
-                            "全局防重账本或黑名单显示已触达/已屏蔽",
-                        );
-                        break;
-                    }
-                    Err(e) => {
-                        let mut t = lock_or_recover(&task_lock).clone();
-                        mgr.finish_worker(&mut t, "异常结束", &format!("去重库写入失败: {e}"));
-                        *task = t;
-                        cancel.cancel();
-                        for h in producer_handles {
-                            let _ = h.await;
-                        }
-                        return;
-                    }
+                    return;
                 }
             }
 

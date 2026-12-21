@@ -31,7 +31,9 @@ pub(crate) use broadcast_tasks::{
     classify_broadcast_stop_status, is_broadcast_round_fully_skipped, is_target_assigned_in_round,
 };
 #[cfg(test)]
-pub(crate) use direct_tasks::{BoundedSeenSet, parse_direct_list_target};
+pub(crate) use direct_tasks::{
+    BoundedSeenSet, DirectSendGate, evaluate_direct_send_gate, parse_direct_list_target,
+};
 pub use growth_ops_tasks::{
     CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig, SpamAppealTaskConfig,
 };
