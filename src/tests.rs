@@ -35030,3 +35030,176 @@ async fn test_r202_dsn_injection_guard_id_caps_and_masked_event_url() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_r203_sqlite_0600_backup_sanitizers_and_twofa_ephemeral() {
+    use std::io::Write;
+    use std::sync::Arc;
+
+    use crate::models::{
+        AutoReplyRule, BroadcastTarget, GroupAnnotation, RelayPreset, SseEvent,
+    };
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r203_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let db_path = tmp.join("tg_panel.sqlite3");
+    let dedup_path = tmp.join("detection_sent.sqlite3");
+    let logs_path = tmp.join("tasks.jsonl");
+
+    // 1. SQLite DB files and clear_logs file must be 0600 on Unix
+    let st = Arc::new(Storage::open(db_path.clone(), dedup_path.clone(), logs_path.clone()).unwrap());
+    st.clear_logs().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [&db_path, &dedup_path, &logs_path] {
+            let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "expected 0600 for {}", p.display());
+        }
+    }
+
+    // 2. sanitize_restored_relay_preset blocks self-loop and clamps fields
+    let mk_tgt = |acc: &str, gid: i64| BroadcastTarget {
+        account_id: acc.into(),
+        account_label: acc.into(),
+        group_id: gid,
+        group_title: format!("G{gid}"),
+        group_type: "channel".into(),
+        access_hash: None,
+        peer_kind: "channel".into(),
+        topic_id: Some(-1),
+    };
+    let now = now_str();
+    let loop_preset = RelayPreset {
+        id: "rp-loop".into(),
+        name: "自转发死循环".into(),
+        sources: vec![mk_tgt("a1", -100999)],
+        targets: vec![mk_tgt("a2", -100999)],
+        poll_interval_secs: 1,
+        send_interval: 99999,
+        send_interval_max: Some(1),
+        include_keywords: vec![],
+        exclude_keywords: vec![],
+        replacements: vec![],
+        strip_links: false,
+        append_footer: String::new(),
+        drop_author: true,
+        ai_rewrite: false,
+        ai_prompt: String::new(),
+        no_webpage: false,
+        silent: false,
+        active_start: None,
+        active_end: None,
+        standby_tag: "#备池".into(),
+        backfill_count: 999,
+        skip_forwarded: false,
+        skip_media_only: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    assert!(Storage::sanitize_restored_relay_preset(loop_preset.clone()).is_none());
+
+    let mut good_preset = loop_preset;
+    good_preset.id = "rp-good".into();
+    good_preset.targets = vec![mk_tgt("a2", -100888)];
+    let clean_rp = Storage::sanitize_restored_relay_preset(good_preset).unwrap();
+    assert_eq!(clean_rp.poll_interval_secs, 5);
+    assert_eq!(clean_rp.send_interval, 3600);
+    assert_eq!(clean_rp.backfill_count, 30);
+    assert_eq!(clean_rp.standby_tag, "备池");
+    assert_eq!(clean_rp.targets[0].topic_id, None);
+
+    // 3. sanitize_restored_group_annotation drops gid=0 and caps tags to 10
+    assert!(
+        Storage::sanitize_restored_group_annotation(GroupAnnotation {
+            group_id: 0,
+            tags: vec!["x".into()],
+            note: String::new(),
+            updated_at: now.clone(),
+        })
+        .is_none()
+    );
+    let clean_ann = Storage::sanitize_restored_group_annotation(GroupAnnotation {
+        group_id: -100555,
+        tags: (0..15).map(|i| format!("#tag{i}")).collect(),
+        note: "a".repeat(300),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    assert_eq!(clean_ann.tags.len(), 10);
+    assert_eq!(clean_ann.tags[0], "tag0");
+    assert_eq!(clean_ann.note.chars().count(), 200);
+
+    // 4. Backup restore sanitizes invalid exclude_keywords regex + dual media + priority bounds on AutoReplyRule
+    let mut zip_buf = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_buf));
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("backup_meta.json", opts).unwrap();
+        zw.write_all(br#"{"engine":"mysql"}"#).unwrap();
+        zw.start_file("auto_reply_rules.json", opts).unwrap();
+        let bad_rule = AutoReplyRule {
+            id: "r203-bad-rule".into(),
+            name: "测试修复规则".into(),
+            enabled: true,
+            priority: 99_999,
+            match_mode: "regex".into(),
+            keywords: vec!["hello".into()],
+            exclude_keywords: vec!["[unclosed_regex".into()],
+            reply_text: "ok".into(),
+            parse_mode: "plain".into(),
+            image_path: Some("img.png".into()),
+            file_path: Some("doc.pdf".into()),
+            no_webpage: false,
+            notify_on_hit: false,
+            cooldown_minutes: 10,
+            ai_enabled: false,
+            ai_prompt: String::new(),
+            auto_lead_tag: String::new(),
+            auto_lead_status: String::new(),
+            auto_assign_to: String::new(),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        zw.write_all(&serde_json::to_vec(&vec![bad_rule]).unwrap())
+            .unwrap();
+        zw.finish().unwrap();
+    }
+    st.restore_from_backup_zip(&zip_buf).unwrap();
+    let restored = st
+        .list_auto_reply_rules()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == "r203-bad-rule")
+        .unwrap();
+    assert_eq!(restored.match_mode, "contains");
+    assert_eq!(restored.priority, 999);
+    assert!(restored.image_path.is_some());
+    assert!(restored.file_path.is_none());
+
+    // 5. TaskManager ephemeral 2FA secret roundtrip, zeroize-on-remove, and 64-entry cap
+    let (sse_tx, _) = tokio::sync::broadcast::channel::<SseEvent>(16);
+    let pool = Arc::new(HistoryClientPool::new());
+    let mgr = TaskManager::new(Arc::clone(&st), tmp.join("uploads"), pool, sse_tx);
+    let tok = mgr.store_ephemeral_twofa_secret("old_pw".into(), "new_pw".into());
+    assert_eq!(
+        mgr.get_ephemeral_twofa_secret(&tok),
+        Some(("old_pw".into(), "new_pw".into()))
+    );
+    mgr.remove_ephemeral_twofa_secret(&tok);
+    assert!(mgr.get_ephemeral_twofa_secret(&tok).is_none());
+    let mut tokens = Vec::new();
+    for i in 0..70 {
+        tokens.push(mgr.store_ephemeral_twofa_secret(format!("c{i}"), format!("n{i}")));
+    }
+    let alive = tokens
+        .iter()
+        .filter(|t| mgr.get_ephemeral_twofa_secret(t).is_some())
+        .count();
+    assert_eq!(alive, 64, "ephemeral 2FA secret pool must be capped at 64");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

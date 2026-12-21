@@ -60,6 +60,26 @@ pub struct SqliteSnapshot {
     pub pending_auto_deletes: Vec<crate::scheduler::PendingAutoDelete>,
 }
 
+/// 在打开 SQLite 数据库前先以 `0600`（Unix 仅属主可读写）权限预创建或收紧权限，避免保存哈希、代理凭据和线索的数据库以 `0644` 暴露。
+fn ensure_private_sqlite_file(path: &Path) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let _ = opts.open(path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
 impl SqliteStore {
     fn db_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.db.lock().unwrap_or_else(|e| e.into_inner())
@@ -74,6 +94,7 @@ impl SqliteStore {
     }
 
     pub fn open(db_path: PathBuf, dedup_db_path: PathBuf, logs_path: PathBuf) -> AppResult<Self> {
+        ensure_private_sqlite_file(&db_path);
         let conn = Connection::open(&db_path)?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -463,6 +484,7 @@ impl SqliteStore {
             tx.commit()?;
         }
 
+        ensure_private_sqlite_file(&dedup_db_path);
         let dedup = Connection::open(&dedup_db_path)?;
         dedup.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -3200,7 +3222,19 @@ impl SqliteStore {
 
     pub fn clear_logs(&self) -> AppResult<()> {
         let _guard = self.logs_guard();
-        std::fs::write(&self.logs_path, "")?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let _f = opts.open(&self.logs_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.logs_path, std::fs::Permissions::from_mode(0o600));
+        }
         Ok(())
     }
 

@@ -1282,6 +1282,16 @@ impl Storage {
                 }
             }
         }
+        if rule.image_path.is_some() && rule.file_path.is_some() {
+            rule.file_path = None;
+        }
+        rule.priority = rule.priority.clamp(1, 999);
+        if rule.reply_text.chars().count() > 8192 {
+            rule.reply_text = rule.reply_text.chars().take(8192).collect();
+        }
+        if rule.ai_prompt.chars().count() > 4000 {
+            rule.ai_prompt = rule.ai_prompt.chars().take(4000).collect();
+        }
         if !matches!(rule.match_mode.as_str(), "contains" | "regex" | "any") {
             rule.match_mode = "contains".to_string();
         }
@@ -1291,6 +1301,7 @@ impl Storage {
             let any_invalid = rule
                 .keywords
                 .iter()
+                .chain(rule.exclude_keywords.iter())
                 .any(|kw| !kw.trim().is_empty() && regex::Regex::new(kw.trim()).is_err());
             if any_invalid {
                 rule.match_mode = "contains".to_string();
@@ -1438,15 +1449,105 @@ impl Storage {
         Some(preset)
     }
 
-    /// 创建仅当前用户可读写的临时目录（Unix 权限 `0700`），避免备份预检/恢复拆包 `panel.sqlite3` 期间在共享 `/tmp` 暴露敏感数据。
+    /// 规范化待恢复的频道搬运预设：清洗空账号/零群 ID/非法话题 ID、限制长度与规模，并拦截源与目标重合的自转发死循环预设。
+    pub(crate) fn sanitize_restored_relay_preset(
+        mut preset: crate::models::RelayPreset,
+    ) -> Option<crate::models::RelayPreset> {
+        preset.id = preset.id.trim().chars().take(128).collect();
+        preset.name = preset.name.trim().chars().take(80).collect();
+        if preset.id.is_empty() || preset.name.is_empty() {
+            return None;
+        }
+        let mut seen_src = HashSet::new();
+        preset.sources = preset
+            .sources
+            .into_iter()
+            .map(|mut s| {
+                s.account_id = s.account_id.trim().to_string();
+                if s.topic_id.is_some_and(|v| v <= 0) {
+                    s.topic_id = None;
+                }
+                s
+            })
+            .filter(|s| {
+                !s.account_id.is_empty()
+                    && s.group_id != 0
+                    && seen_src.insert((s.account_id.clone(), s.group_id))
+            })
+            .take(20)
+            .collect();
+        let mut seen_tgt = HashSet::new();
+        preset.targets = preset
+            .targets
+            .into_iter()
+            .map(|mut t| {
+                t.account_id = t.account_id.trim().to_string();
+                if t.topic_id.is_some_and(|v| v <= 0) {
+                    t.topic_id = None;
+                }
+                t
+            })
+            .filter(|t| {
+                !t.account_id.is_empty()
+                    && t.group_id != 0
+                    && seen_tgt.insert((t.account_id.clone(), t.group_id, t.topic_id))
+            })
+            .take(50)
+            .collect();
+        if !preset.sources.is_empty()
+            && !preset.targets.is_empty()
+            && !crate::api::growth::find_self_relay_overlap(&preset.sources, &preset.targets)
+                .is_empty()
+        {
+            return None;
+        }
+        preset.poll_interval_secs = preset.poll_interval_secs.clamp(5, 3600);
+        preset.send_interval = preset.send_interval.min(3600);
+        preset.send_interval_max = preset
+            .send_interval_max
+            .filter(|&m| m > 0)
+            .map(|m| m.clamp(preset.send_interval, 3600));
+        preset.include_keywords.truncate(50);
+        preset.exclude_keywords.truncate(50);
+        preset.replacements.truncate(40);
+        preset.append_footer = preset.append_footer.trim().chars().take(1000).collect();
+        preset.ai_prompt = preset.ai_prompt.trim().chars().take(1200).collect();
+        preset.standby_tag = preset
+            .standby_tag
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .take(40)
+            .collect();
+        preset.backfill_count = preset.backfill_count.min(30);
+        Some(preset)
+    }
+
+    /// 规范化待恢复的群组资产标注（清洗标签 `#` 前缀并限制标签数 ≤10、备注 ≤200 字）。
+    pub(crate) fn sanitize_restored_group_annotation(
+        mut ann: crate::models::GroupAnnotation,
+    ) -> Option<crate::models::GroupAnnotation> {
+        if ann.group_id == 0 {
+            return None;
+        }
+        let mut tags = Self::normalize_restored_tags(ann.tags);
+        tags.truncate(10);
+        ann.tags = tags;
+        ann.note = ann.note.trim().chars().take(200).collect();
+        Some(ann)
+    }
+
+    /// 创建仅当前用户可读写的临时目录（Unix 下从创建伊始即设 `0700` 权限，消除 `/tmp` 权限竞争窗口）。
     fn create_private_temp_dir(prefix: &str) -> AppResult<PathBuf> {
         let tmp = std::env::temp_dir().join(format!("{prefix}_{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&tmp)?;
+        let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700));
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
         }
+        builder.create(&tmp)?;
         Ok(tmp)
     }
 
@@ -1566,10 +1667,10 @@ impl Storage {
         let dedup_path = tmp.join("detection_sent.sqlite3");
         let logs_path = tmp.join("tasks.jsonl");
         if let Some(b) = panel_bytes {
-            std::fs::write(&db_path, b)?;
+            crate::config::write_private_file(&db_path, &b)?;
         }
         if let Some(b) = dedup_bytes {
-            std::fs::write(&dedup_path, b)?;
+            crate::config::write_private_file(&dedup_path, &b)?;
         }
         let snap = SqliteStore::read_snapshot(&db_path, &dedup_path, &logs_path).map_err(|e| {
             AppError::bad_request(format!("备份 ZIP 中的 SQLite 数据库文件损坏或不可读: {e}"))
@@ -1797,11 +1898,11 @@ impl Storage {
             }
             if let Some(bytes) = read_entry(&mut archive, "relay_presets.json")? {
                 if let Ok(list) = serde_json::from_slice::<Vec<crate::models::RelayPreset>>(&bytes) {
-                    for preset in &list {
-                        if preset.id.trim().is_empty() || preset.name.trim().is_empty() {
-                            continue;
-                        }
-                        if self.upsert_relay_preset(preset).is_ok() {
+                    for preset in list
+                        .into_iter()
+                        .filter_map(Self::sanitize_restored_relay_preset)
+                    {
+                        if self.upsert_relay_preset(&preset).is_ok() {
                             report.relay_presets += 1;
                         }
                     }
@@ -1809,11 +1910,11 @@ impl Storage {
             }
             if let Some(bytes) = read_entry(&mut archive, "group_annotations.json")? {
                 if let Ok(list) = serde_json::from_slice::<Vec<crate::models::GroupAnnotation>>(&bytes) {
-                    for ann in &list {
-                        if ann.group_id == 0 {
-                            continue;
-                        }
-                        if self.upsert_group_annotation(ann).is_ok() {
+                    for ann in list
+                        .into_iter()
+                        .filter_map(Self::sanitize_restored_group_annotation)
+                    {
+                        if self.upsert_group_annotation(&ann).is_ok() {
                             report.group_annotations += 1;
                         }
                     }
@@ -1868,10 +1969,10 @@ impl Storage {
         let dedup_path = tmp.join("detection_sent.sqlite3");
         let logs_path = tmp.join("tasks.jsonl");
         if let Some(b) = panel_bytes {
-            std::fs::write(&db_path, b)?;
+            crate::config::write_private_file(&db_path, &b)?;
         }
         if let Some(b) = dedup_bytes {
-            std::fs::write(&dedup_path, b)?;
+            crate::config::write_private_file(&dedup_path, &b)?;
         }
 
         let snap = SqliteStore::read_snapshot(&db_path, &dedup_path, &logs_path).map_err(|e| {
@@ -1985,19 +2086,21 @@ impl Storage {
                 report.api_keys += 1;
             }
         }
-        for preset in &snap.relay_presets {
-            if preset.id.trim().is_empty() || preset.name.trim().is_empty() {
-                continue;
-            }
-            if self.upsert_relay_preset(preset).is_ok() {
+        for preset in snap
+            .relay_presets
+            .into_iter()
+            .filter_map(Self::sanitize_restored_relay_preset)
+        {
+            if self.upsert_relay_preset(&preset).is_ok() {
                 report.relay_presets += 1;
             }
         }
-        for ann in &snap.group_annotations {
-            if ann.group_id == 0 {
-                continue;
-            }
-            if self.upsert_group_annotation(ann).is_ok() {
+        for ann in snap
+            .group_annotations
+            .into_iter()
+            .filter_map(Self::sanitize_restored_group_annotation)
+        {
+            if self.upsert_group_annotation(&ann).is_ok() {
                 report.group_annotations += 1;
             }
         }

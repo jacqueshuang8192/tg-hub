@@ -119,6 +119,20 @@ pub fn is_resident_task(task: &TaskRecord) -> bool {
 
 const META_PENDING_AUTO_RESUME: &str = "pending_auto_resume_tasks";
 
+/// 短期驻留内存的批量安全加固 2FA 云密码容器：析构时使用易失写清零密码字节，杜绝堆内存明文残留。
+struct EphemeralTwoFaSecret {
+    current_pw: Vec<u8>,
+    new_pw: Vec<u8>,
+    created_at: Instant,
+}
+
+impl Drop for EphemeralTwoFaSecret {
+    fn drop(&mut self) {
+        crate::telegram::account_ops::zeroize_slice(&mut self.current_pw);
+        crate::telegram::account_ops::zeroize_slice(&mut self.new_pw);
+    }
+}
+
 /// 全局任务生命周期管理器，协调后台异步任务执行、取消信号、限流与 SSE 状态广播。
 pub struct TaskManager {
     pub storage: Arc<Storage>,
@@ -130,8 +144,8 @@ pub struct TaskManager {
     running: Mutex<HashMap<String, CancellationToken>>,
     /// 当全部运行中任务退出时唤醒优雅停机等待者
     idle_notify: Notify,
-    /// 批量安全加固 2FA 密码短期内存暂存池（绝不落盘，任务结束或超时自动擦除）
-    twofa_secrets: Mutex<HashMap<String, (String, String, Instant)>>,
+    /// 批量安全加固 2FA 密码短期内存暂存池（绝不落盘，任务结束或超时自动易失擦除）
+    twofa_secrets: Mutex<HashMap<String, EphemeralTwoFaSecret>>,
     /// 启动期错峰自动续跑中尚未拉起的常驻任务 ID（防止容器启动数秒内连续重启丢失续跑名单）
     pending_boot_resume: Mutex<Vec<String>>,
 }
@@ -168,23 +182,46 @@ impl TaskManager {
         })
     }
 
-    /// 将批量安全加固使用的 2FA 密码暂存于进程内存并返回短期随机令牌（绝不写入数据库）。
+    /// 将批量安全加固使用的 2FA 密码暂存于进程内存并返回短期随机令牌（绝不写入数据库，上限 64 条，到期或移除时自动清零）。
     pub fn store_ephemeral_twofa_secret(&self, current_pw: String, new_pw: String) -> String {
         let mut map = self.twofa_secrets.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        map.retain(|_, (_, _, ts)| now.duration_since(*ts) < Duration::from_secs(3600));
+        map.retain(|_, s| now.duration_since(s.created_at) < Duration::from_secs(3600));
+        if map.len() >= 64 {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, s)| s.created_at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
         let token = uuid::Uuid::new_v4().to_string();
-        map.insert(token.clone(), (current_pw, new_pw, now));
+        map.insert(
+            token.clone(),
+            EphemeralTwoFaSecret {
+                current_pw: current_pw.into_bytes(),
+                new_pw: new_pw.into_bytes(),
+                created_at: now,
+            },
+        );
         token
     }
 
-    /// 读取批量 2FA 短期内存密码（不删除，供同批多号复用）。
+    /// 读取批量 2FA 短期内存密码（不删除，供同批多号复用；超过 1 小时视作过期返回 `None`）。
     pub fn get_ephemeral_twofa_secret(&self, token: &str) -> Option<(String, String)> {
         let map = self.twofa_secrets.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(token).map(|(c, n, _)| (c.clone(), n.clone()))
+        let sec = map.get(token)?;
+        if sec.created_at.elapsed() >= Duration::from_secs(3600) {
+            return None;
+        }
+        Some((
+            String::from_utf8_lossy(&sec.current_pw).into_owned(),
+            String::from_utf8_lossy(&sec.new_pw).into_owned(),
+        ))
     }
 
-    /// 任务结束后立即擦除批量 2FA 内存密码。
+    /// 任务结束后立即移除并易失清零批量 2FA 内存密码。
     pub fn remove_ephemeral_twofa_secret(&self, token: &str) {
         let mut map = self.twofa_secrets.lock().unwrap_or_else(|e| e.into_inner());
         map.remove(token);
