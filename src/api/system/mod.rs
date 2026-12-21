@@ -14,7 +14,7 @@ pub mod users;
 
 pub use kb_apikeys::{
     batch_toggle_kb, create_api_key, delete_api_key, delete_kb, import_kb, list_api_keys, list_kb,
-    save_kb, test_kb, toggle_api_key,
+    rotate_api_key, save_kb, test_kb, toggle_api_key, update_api_key,
 };
 
 pub use logs_backup::{

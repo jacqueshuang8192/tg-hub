@@ -291,6 +291,18 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  updateApiKey: (
+    id: string,
+    payload: { name?: string; role?: UserRole; allowed_tags?: string[]; enabled?: boolean },
+  ) =>
+    request<ApiKeyRecord>(`/api/api-keys/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  rotateApiKey: (id: string) =>
+    request<{ record: ApiKeyRecord; plaintext_key: string }>(`/api/api-keys/${id}/rotate`, {
+      method: 'POST',
+    }),
   toggleApiKey: (id: string, enabled: boolean) =>
     request<ApiKeyRecord>(`/api/api-keys/${id}/toggle`, {
       method: 'PATCH',
@@ -666,10 +678,13 @@ export const api = {
       to_tag: string
       updated_accounts: number
       updated_schedules: number
+      updated_relay_presets: number
       updated_users: number
       updated_api_keys: number
       remaining_schedule_refs: number
+      remaining_relay_preset_refs: number
       remaining_user_refs: number
+      remaining_api_key_refs: number
     }>('/api/accounts/tags/manage', {
       method: 'POST',
       body: JSON.stringify(payload),

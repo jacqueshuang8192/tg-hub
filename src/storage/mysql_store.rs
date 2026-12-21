@@ -1323,7 +1323,13 @@ impl MysqlStore {
             "UPDATE tasks SET name=?, updated_at=? WHERE id=?",
             (&safe_name, now_str(), id),
         )?;
-        Ok(conn.affected_rows() > 0)
+        if conn.affected_rows() > 0 {
+            return Ok(true);
+        }
+        // MySQL 默认返回实际变更行数而非匹配行数，同秒改回同名时需按主键确认存在性，与 SQLite 保持幂等一致
+        let exists: Option<u8> =
+            conn.exec_first("SELECT 1 FROM tasks WHERE id = ?", (id,))?;
+        Ok(exists.is_some())
     }
 
     pub fn get_task(&self, id: &str) -> AppResult<Option<TaskRecord>> {
@@ -1890,10 +1896,7 @@ impl MysqlStore {
             "UPDATE auto_reply_rules SET enabled = ?, updated_at = ? WHERE id = ?",
             (en, now_str(), id),
         )?;
-        if conn.affected_rows() == 0 {
-            return Ok(None);
-        }
-        // 在同一连接上直接按主键点查更新后的规则，避免全表扫描与多余连接池往返
+        // 直接在同一连接上按主键点查更新后的规则：既避免全表扫描，也防止同秒幂等启停时 MySQL affected_rows()==0 误判 404
         let row: Option<Row> = conn.exec_first(
             "SELECT id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
                     reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at,
@@ -2141,7 +2144,12 @@ impl MysqlStore {
         params.push(user_id.into());
         let sql = format!("UPDATE lead_pool SET {} WHERE user_id = ?", sets.join(", "));
         conn.exec_drop(&sql, params)?;
-        Ok(conn.affected_rows() > 0)
+        if conn.affected_rows() > 0 {
+            return Ok(true);
+        }
+        let exists: Option<u8> =
+            conn.exec_first("SELECT 1 FROM lead_pool WHERE user_id = ?", (user_id,))?;
+        Ok(exists.is_some())
     }
 
     pub fn batch_update_leads_crm(
@@ -3277,12 +3285,43 @@ impl MysqlStore {
         Ok(())
     }
 
+    pub fn get_api_key(&self, id: &str) -> AppResult<Option<ApiKeyRecord>> {
+        let mut conn = self.conn()?;
+        let row: Option<Row> = conn.exec_first(
+            "SELECT id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at
+             FROM api_keys WHERE id = ?",
+            (id,),
+        )?;
+        Ok(row.map(map_api_key_row))
+    }
+
     pub fn get_api_key_by_hash(&self, key_hash: &str) -> AppResult<Option<ApiKeyRecord>> {
         let mut conn = self.conn()?;
         let row: Option<Row> = conn.exec_first(
             "SELECT id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at
              FROM api_keys WHERE key_hash = ?",
             (key_hash,),
+        )?;
+        Ok(row.map(map_api_key_row))
+    }
+
+    /// 原子轮换开放 API Key 的明文密钥哈希与前缀，并清零最近调用时间；保留原 ID、名称、角色与标签范围。
+    pub fn rotate_api_key(
+        &self,
+        id: &str,
+        key_prefix: &str,
+        key_hash: &str,
+    ) -> AppResult<Option<ApiKeyRecord>> {
+        let mut conn = self.conn()?;
+        let safe_prefix = truncate_chars(key_prefix, 32);
+        conn.exec_drop(
+            "UPDATE api_keys SET key_prefix = ?, key_hash = ?, last_used_at = '' WHERE id = ?",
+            (&safe_prefix, key_hash, id),
+        )?;
+        let row: Option<Row> = conn.exec_first(
+            "SELECT id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at
+             FROM api_keys WHERE id = ?",
+            (id,),
         )?;
         Ok(row.map(map_api_key_row))
     }
@@ -3300,9 +3339,7 @@ impl MysqlStore {
         let mut conn = self.conn()?;
         let en = if enabled { 1i64 } else { 0i64 };
         conn.exec_drop("UPDATE api_keys SET enabled = ? WHERE id = ?", (en, id))?;
-        if conn.affected_rows() == 0 {
-            return Ok(None);
-        }
+        // 直接按主键点查：幂等切换到相同状态时 MySQL affected_rows()==0 仍可返回既有记录，真正不存在才返回 None
         let row: Option<Row> = conn.exec_first(
             "SELECT id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at
              FROM api_keys WHERE id = ?",

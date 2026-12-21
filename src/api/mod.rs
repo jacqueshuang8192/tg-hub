@@ -130,7 +130,13 @@ pub fn build_router(state: AppState) -> Router {
         // Open API Keys (Personal Access Tokens, admin only)
         .route("/api-keys", get(system::list_api_keys).post(system::create_api_key))
         .route("/api-keys/{id}/toggle", patch(system::toggle_api_key))
-        .route("/api-keys/{id}", delete(system::delete_api_key))
+        .route("/api-keys/{id}/rotate", post(system::rotate_api_key))
+        .route(
+            "/api-keys/{id}",
+            patch(system::update_api_key)
+                .put(system::update_api_key)
+                .delete(system::delete_api_key),
+        )
         .route("/system/metrics", get(system::system_metrics))
         .route("/system/storage", get(system::get_storage_stats))
         .route("/system/storage/clean", post(system::clean_storage))

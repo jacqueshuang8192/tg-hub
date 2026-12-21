@@ -887,12 +887,25 @@ pub async fn manage_account_tag(
     let (
         updated_accounts,
         updated_schedules,
+        updated_relay_presets,
         updated_users,
         updated_api_keys,
         remaining_schedule_refs,
+        remaining_relay_preset_refs,
         remaining_user_refs,
+        remaining_api_key_refs,
     ) = tokio::task::spawn_blocking(
-        move || -> AppResult<(Vec<AccountRecord>, usize, usize, usize, usize, usize)> {
+        move || -> AppResult<(
+            Vec<AccountRecord>,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+        )> {
             let all_accounts = storage.list_accounts()?;
             let visible_accounts: Vec<AccountRecord> = all_accounts
                 .into_iter()
@@ -925,13 +938,16 @@ pub async fn manage_account_tag(
             }
 
             let mut updated_schedules = 0usize;
+            let mut updated_relay_presets = 0usize;
             let mut updated_users = 0usize;
             let mut updated_api_keys = 0usize;
             let mut remaining_schedule_refs = 0usize;
+            let mut remaining_relay_preset_refs = 0usize;
             let mut remaining_user_refs = 0usize;
+            let mut remaining_api_key_refs = 0usize;
 
             if sync_refs {
-                // 同步更新当前主体权限范围内的定时计划引用（仅允许目标标签合法时同步）
+                // 同步更新当前主体权限范围内的定时计划与频道搬运热备预设引用（仅允许目标标签合法时同步）
                 let can_sync_schedule_target = principal_for_blocking.allows_tag(&to_b);
                 if can_sync_schedule_target {
                     if let Ok(jobs) = storage.list_scheduled_jobs() {
@@ -953,6 +969,30 @@ pub async fn manage_account_tag(
                                 job.updated_at = now.clone();
                                 if storage.upsert_scheduled_job(&job).is_ok() {
                                     updated_schedules += 1;
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(presets) = storage.list_relay_presets() {
+                        for mut preset in presets {
+                            if principal_for_blocking.is_account_scoped()
+                                && !crate::api::growth::relay_preset_allowed_for_principal(
+                                    &preset,
+                                    &principal_for_blocking,
+                                    &allowed_ids,
+                                )
+                            {
+                                continue;
+                            }
+                            let cur_standby = normalize_single_tag(&preset.standby_tag);
+                            if !cur_standby.is_empty()
+                                && cur_standby.eq_ignore_ascii_case(&from_b)
+                                && preset.standby_tag.trim() != to_b
+                            {
+                                preset.standby_tag = to_b.clone();
+                                preset.updated_at = now.clone();
+                                if storage.upsert_relay_preset(&preset).is_ok() {
+                                    updated_relay_presets += 1;
                                 }
                             }
                         }
@@ -987,7 +1027,7 @@ pub async fn manage_account_tag(
                     }
                 }
             } else {
-                // 未同步改写（或执行移除）时统计仍在引用旧标签的定时计划与子账号数，提示管理员核查
+                // 未同步改写（或执行移除）时统计仍在引用旧标签的定时计划、频道搬运预设、子账号与 API Key 数，提示管理员核查
                 if let Ok(jobs) = storage.list_scheduled_jobs() {
                     for job in jobs {
                         if principal_for_blocking.is_account_scoped()
@@ -1005,6 +1045,23 @@ pub async fn manage_account_tag(
                         }
                     }
                 }
+                if let Ok(presets) = storage.list_relay_presets() {
+                    for preset in presets {
+                        if principal_for_blocking.is_account_scoped()
+                            && !crate::api::growth::relay_preset_allowed_for_principal(
+                                &preset,
+                                &principal_for_blocking,
+                                &allowed_ids,
+                            )
+                        {
+                            continue;
+                        }
+                        let cur_standby = normalize_single_tag(&preset.standby_tag);
+                        if !cur_standby.is_empty() && cur_standby.eq_ignore_ascii_case(&from_b) {
+                            remaining_relay_preset_refs += 1;
+                        }
+                    }
+                }
                 if principal_for_blocking.role == "admin" {
                     if let Ok(users) = storage.list_panel_users() {
                         for u in users {
@@ -1016,16 +1073,29 @@ pub async fn manage_account_tag(
                             }
                         }
                     }
+                    if let Ok(keys) = storage.list_api_keys() {
+                        for k in keys {
+                            if k.allowed_tags
+                                .iter()
+                                .any(|t| normalize_single_tag(t).eq_ignore_ascii_case(&from_b))
+                            {
+                                remaining_api_key_refs += 1;
+                            }
+                        }
+                    }
                 }
             }
 
             Ok((
                 persisted_accounts,
                 updated_schedules,
+                updated_relay_presets,
                 updated_users,
                 updated_api_keys,
                 remaining_schedule_refs,
+                remaining_relay_preset_refs,
                 remaining_user_refs,
+                remaining_api_key_refs,
             ))
         },
     )
@@ -1037,11 +1107,19 @@ pub async fn manage_account_tag(
         state.tasks.emit_account(acc);
     }
 
-    if updated_count > 0 || updated_schedules > 0 || updated_users > 0 || updated_api_keys > 0 {
+    if updated_count > 0
+        || updated_schedules > 0
+        || updated_relay_presets > 0
+        || updated_users > 0
+        || updated_api_keys > 0
+    {
         let (op_label, detail) = if action == "rename" {
             let mut extras = Vec::new();
             if updated_schedules > 0 {
                 extras.push(format!("{updated_schedules} 条定时计划"));
+            }
+            if updated_relay_presets > 0 {
+                extras.push(format!("{updated_relay_presets} 条搬运预设"));
             }
             if updated_users > 0 {
                 extras.push(format!("{updated_users} 个子账号权限"));
@@ -1081,10 +1159,13 @@ pub async fn manage_account_tag(
         "to_tag": to_clean,
         "updated_accounts": updated_count,
         "updated_schedules": updated_schedules,
+        "updated_relay_presets": updated_relay_presets,
         "updated_users": updated_users,
         "updated_api_keys": updated_api_keys,
         "remaining_schedule_refs": remaining_schedule_refs,
+        "remaining_relay_preset_refs": remaining_relay_preset_refs,
         "remaining_user_refs": remaining_user_refs,
+        "remaining_api_key_refs": remaining_api_key_refs,
     })))
 }
 

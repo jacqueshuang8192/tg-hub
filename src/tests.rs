@@ -23915,3 +23915,320 @@ fn test_round145_server_log_presets_errors_and_audit_filter() {
     assert_eq!(audits.len(), 3);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round146_api_key_update_rotate_and_relay_preset_tag_governance() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::accounts::{ManageAccountTagReq, manage_account_tag};
+    use crate::api::system::kb_apikeys::{
+        CreateApiKeyReq, ToggleApiKeyReq, UpdateApiKeyReq, create_api_key, delete_api_key,
+        rotate_api_key, toggle_api_key, update_api_key,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter, hash_api_key};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, RelayPreset, SseEvent};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r146_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 1. 签发 API Key 并验证零中断在线调整名称、角色、标签隔离范围（原明文密钥继续生效）
+    let Json(created) = create_api_key(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(CreateApiKeyReq {
+            name: "n8n 线索管道".into(),
+            role: "operator".into(),
+            allowed_tags: vec!["#standby_old".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    let key_id = created["record"]["id"].as_str().unwrap().to_string();
+    let orig_plain = created["plaintext_key"].as_str().unwrap().to_string();
+    let orig_hash = hash_api_key(&orig_plain);
+    assert!(storage.get_api_key_by_hash(&orig_hash).unwrap().is_some());
+
+    // 在线改名 + 切换角色至 support + 规范化标签去重
+    let Json(updated_1) = update_api_key(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path(key_id.clone()),
+        Json(UpdateApiKeyReq {
+            name: Some("n8n 客服工单".into()),
+            role: Some("support".into()),
+            allowed_tags: Some(vec!["#standby_old, VIP".into(), "vip".into()]),
+            enabled: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated_1.name, "n8n 客服工单");
+    assert_eq!(updated_1.role, "support");
+    assert_eq!(updated_1.allowed_tags, vec!["standby_old", "VIP"]);
+    // 关键：原密钥明文哈希未被改动，外部自动化零中断
+    let looked_up = storage.get_api_key_by_hash(&orig_hash).unwrap().unwrap();
+    assert_eq!(looked_up.id, key_id);
+    assert_eq!(looked_up.role, "support");
+
+    // 升权为 admin 时自动清空 allowed_tags
+    let Json(updated_admin) = update_api_key(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path(key_id.clone()),
+        Json(UpdateApiKeyReq {
+            name: None,
+            role: Some("admin".into()),
+            allowed_tags: None,
+            enabled: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated_admin.role, "admin");
+    assert!(updated_admin.allowed_tags.is_empty());
+
+    // 2. 防自锁保护：当前正在鉴权的 admin API Key 不可自我降级、停用或吊销
+    let self_key_principal = AuthPrincipal {
+        username: "api:n8n 客服工单".into(),
+        role: "admin".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: Some(key_id.clone()),
+        allowed_tags: vec![],
+    };
+    assert!(
+        update_api_key(
+            State(state.clone()),
+            Extension(self_key_principal.clone()),
+            Path(key_id.clone()),
+            Json(UpdateApiKeyReq {
+                name: None,
+                role: Some("operator".into()),
+                allowed_tags: None,
+                enabled: None,
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        toggle_api_key(
+            State(state.clone()),
+            Extension(self_key_principal.clone()),
+            Path(key_id.clone()),
+            Json(ToggleApiKeyReq { enabled: false }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        delete_api_key(
+            State(state.clone()),
+            Extension(self_key_principal.clone()),
+            Path(key_id.clone()),
+        )
+        .await
+        .is_err()
+    );
+
+    // 切回 operator 并绑定 standby_old，准备测试轮换与全库标签治理联动
+    let _ = update_api_key(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path(key_id.clone()),
+        Json(UpdateApiKeyReq {
+            name: None,
+            role: Some("operator".into()),
+            allowed_tags: Some(vec!["standby_old".into()]),
+            enabled: None,
+        }),
+    )
+    .await
+    .unwrap();
+    storage.touch_api_key_last_used(&key_id).unwrap();
+    assert!(!storage.get_api_key(&key_id).unwrap().unwrap().last_used_at.is_empty());
+
+    // 3. 轮换密钥：保留名称/角色/标签范围，清零 last_used_at，旧明文立即失效、新明文生效
+    let Json(rotated) = rotate_api_key(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path(key_id.clone()),
+    )
+    .await
+    .unwrap();
+    let new_plain = rotated["plaintext_key"].as_str().unwrap().to_string();
+    assert_ne!(new_plain, orig_plain);
+    assert!(storage.get_api_key_by_hash(&orig_hash).unwrap().is_none());
+    let new_rec = storage
+        .get_api_key_by_hash(&hash_api_key(&new_plain))
+        .unwrap()
+        .unwrap();
+    assert_eq!(new_rec.id, key_id);
+    assert_eq!(new_rec.name, "n8n 客服工单");
+    assert_eq!(new_rec.role, "operator");
+    assert_eq!(new_rec.allowed_tags, vec!["standby_old"]);
+    assert!(new_rec.last_used_at.is_empty());
+
+    // 4. 全库标签治理联动 relay_presets.standby_tag + 删除统计 remaining_relay_preset_refs / remaining_api_key_refs
+    let now = now_str();
+    storage
+        .upsert_account(&AccountRecord {
+            id: "acc_r146".into(),
+            phone: "+8613900139000".into(),
+            session_path: tmp.join("acc_r146.session").to_string_lossy().into(),
+            json_path: tmp.join("acc_r146.json").to_string_lossy().into(),
+            fingerprint: "fp_r146".into(),
+            name: "测试号".into(),
+            username: String::new(),
+            status: "可用".into(),
+            about: None,
+            restriction_status: "正常".into(),
+            restriction_note: String::new(),
+            restriction_checked_at: now.clone(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            connection: AccountConnection::default(),
+            remark: String::new(),
+            is_master: false,
+            tags: vec!["standby_old".into(), "主力".into()],
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    storage
+        .upsert_relay_preset(&RelayPreset {
+            id: "preset_r146".into(),
+            name: "搬运热备预设".into(),
+            sources: vec![],
+            targets: vec![],
+            poll_interval_secs: 15,
+            send_interval: 3,
+            send_interval_max: None,
+            include_keywords: vec![],
+            exclude_keywords: vec![],
+            replacements: vec![],
+            strip_links: false,
+            append_footer: String::new(),
+            drop_author: true,
+            ai_rewrite: false,
+            ai_prompt: String::new(),
+            no_webpage: false,
+            silent: false,
+            active_start: None,
+            active_end: None,
+            standby_tag: "#standby_old".into(),
+            backfill_count: 0,
+            skip_forwarded: false,
+            skip_media_only: false,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .unwrap();
+
+    // 改名并同步引用：账号、搬运预设 standby_tag、API Key allowed_tags 同步切换至 standby_new
+    let Json(rename_res) = manage_account_tag(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(ManageAccountTagReq {
+            action: "rename".into(),
+            from_tag: "standby_old".into(),
+            to_tag: "standby_new".into(),
+            sync_references: true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rename_res["updated_accounts"], 1);
+    assert_eq!(rename_res["updated_relay_presets"], 1);
+    assert_eq!(rename_res["updated_api_keys"], 1);
+    let synced_preset = storage
+        .list_relay_presets()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == "preset_r146")
+        .unwrap();
+    assert_eq!(synced_preset.standby_tag, "standby_new");
+    let synced_key = storage.get_api_key(&key_id).unwrap().unwrap();
+    assert_eq!(synced_key.allowed_tags, vec!["standby_new"]);
+
+    // 全库删除标签 standby_new：保留预设与 API Key 配置不清空，准确返回 remaining_relay_preset_refs & remaining_api_key_refs
+    let Json(del_res) = manage_account_tag(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(ManageAccountTagReq {
+            action: "delete".into(),
+            from_tag: "standby_new".into(),
+            to_tag: String::new(),
+            sync_references: false,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(del_res["updated_accounts"], 1);
+    assert_eq!(del_res["remaining_relay_preset_refs"], 1);
+    assert_eq!(del_res["remaining_api_key_refs"], 1);
+    assert_eq!(
+        storage.get_api_key(&key_id).unwrap().unwrap().allowed_tags,
+        vec!["standby_new"]
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

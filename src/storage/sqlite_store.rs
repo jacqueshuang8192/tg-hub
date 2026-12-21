@@ -2950,6 +2950,19 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub fn get_api_key(&self, id: &str) -> AppResult<Option<ApiKeyRecord>> {
+        let conn = self.db_conn();
+        let row = conn
+            .query_row(
+                "SELECT id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at
+                 FROM api_keys WHERE id = ?1",
+                params![id],
+                map_api_key_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
     pub fn get_api_key_by_hash(&self, key_hash: &str) -> AppResult<Option<ApiKeyRecord>> {
         let conn = self.db_conn();
         let row = conn
@@ -2957,6 +2970,32 @@ impl SqliteStore {
                 "SELECT id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at
                  FROM api_keys WHERE key_hash = ?1",
                 params![key_hash],
+                map_api_key_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// 原子轮换开放 API Key 的明文密钥哈希与前缀，并清零最近调用时间；保留原 ID、名称、角色与标签范围。
+    pub fn rotate_api_key(
+        &self,
+        id: &str,
+        key_prefix: &str,
+        key_hash: &str,
+    ) -> AppResult<Option<ApiKeyRecord>> {
+        let conn = self.db_conn();
+        let n = conn.execute(
+            "UPDATE api_keys SET key_prefix = ?2, key_hash = ?3, last_used_at = '' WHERE id = ?1",
+            params![id, key_prefix, key_hash],
+        )?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let row = conn
+            .query_row(
+                "SELECT id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at
+                 FROM api_keys WHERE id = ?1",
+                params![id],
                 map_api_key_row,
             )
             .optional()?;

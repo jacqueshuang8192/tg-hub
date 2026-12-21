@@ -459,6 +459,42 @@ fn default_apikey_role() -> String {
     "operator".to_string()
 }
 
+fn normalize_api_key_role(raw: &str) -> AppResult<&'static str> {
+    match raw.trim() {
+        "" | "operator" => Ok("operator"),
+        "admin" => Ok("admin"),
+        "support" => Ok("support"),
+        other => Err(AppError::bad_request(format!(
+            "不支持的 API Key 角色「{other}」，仅允许 admin / operator / support"
+        ))),
+    }
+}
+
+fn normalize_api_key_tags(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        for part in item.split([',', '，', ';', '；']) {
+            let clean: String = part
+                .trim()
+                .trim_start_matches('#')
+                .trim()
+                .chars()
+                .take(32)
+                .collect();
+            if !clean.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&clean)) {
+                out.push(clean);
+            }
+            if out.len() >= 20 {
+                break;
+            }
+        }
+        if out.len() >= 20 {
+            break;
+        }
+    }
+    out
+}
+
 pub async fn create_api_key(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -468,41 +504,11 @@ pub async fn create_api_key(
     if name.is_empty() {
         return Err(AppError::bad_request("请填写 API Key 名称（例如：n8n 线索对接）"));
     }
-    let role = match req.role.trim() {
-        "" | "operator" => "operator",
-        "admin" => "admin",
-        "support" => "support",
-        other => {
-            return Err(AppError::bad_request(format!(
-                "不支持的 API Key 角色「{other}」，仅允许 admin / operator / support"
-            )));
-        }
-    };
-    let allowed_tags: Vec<String> = if role == "admin" {
+    let role = normalize_api_key_role(&req.role)?;
+    let allowed_tags = if role == "admin" {
         Vec::new()
     } else {
-        let mut out = Vec::new();
-        for item in req.allowed_tags {
-            for part in item.split([',', '，', ';', '；']) {
-                let clean: String = part
-                    .trim()
-                    .trim_start_matches('#')
-                    .trim()
-                    .chars()
-                    .take(32)
-                    .collect();
-                if !clean.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&clean)) {
-                    out.push(clean);
-                }
-                if out.len() >= 20 {
-                    break;
-                }
-            }
-            if out.len() >= 20 {
-                break;
-            }
-        }
-        out
+        normalize_api_key_tags(&req.allowed_tags)
     };
     let (raw_key, key_prefix, key_hash) = generate_api_key();
     let rec = ApiKeyRecord {
@@ -531,6 +537,113 @@ pub async fn create_api_key(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct UpdateApiKeyReq {
+    pub name: Option<String>,
+    pub role: Option<String>,
+    pub allowed_tags: Option<Vec<String>>,
+    pub enabled: Option<bool>,
+}
+
+/// 在线调整开放 API Key 的名称、角色、账号标签隔离范围或启停状态（不轮换明文密钥，外部自动化流程零中断）。
+pub async fn update_api_key(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateApiKeyReq>,
+) -> AppResult<Json<ApiKeyRecord>> {
+    let mut rec = state
+        .storage
+        .get_api_key(&id)?
+        .ok_or_else(|| AppError::not_found("API Key 不存在"))?;
+
+    let is_self_key = principal.api_key_id.as_deref() == Some(id.as_str());
+    if is_self_key {
+        if req.enabled == Some(false) {
+            return Err(AppError::bad_request("不能停用当前正在鉴权的 API Key"));
+        }
+        if let Some(ref r) = req.role {
+            if normalize_api_key_role(r)? != "admin" {
+                return Err(AppError::bad_request("不能降级当前正在鉴权的管理员 API Key 角色"));
+            }
+        }
+    }
+
+    if let Some(ref raw_name) = req.name {
+        let cleaned: String = raw_name.trim().chars().take(80).collect();
+        if cleaned.is_empty() {
+            return Err(AppError::bad_request("API Key 名称不能为空"));
+        }
+        rec.name = cleaned;
+    }
+    if let Some(ref raw_role) = req.role {
+        rec.role = normalize_api_key_role(raw_role)?.to_string();
+    }
+    if let Some(ref raw_tags) = req.allowed_tags {
+        rec.allowed_tags = if rec.role == "admin" {
+            Vec::new()
+        } else {
+            normalize_api_key_tags(raw_tags)
+        };
+    } else if rec.role == "admin" && !rec.allowed_tags.is_empty() {
+        rec.allowed_tags.clear();
+    }
+    if let Some(en) = req.enabled {
+        rec.enabled = en;
+    }
+
+    state.storage.upsert_api_key(&rec)?;
+    let scope_desc = if rec.role == "admin" || rec.allowed_tags.is_empty() {
+        "全部分组".to_string()
+    } else {
+        format!("限标签 [{}]", rec.allowed_tags.join(","))
+    };
+    state.tasks.append_audit_log(
+        "-",
+        "更新开放 API Key",
+        "成功",
+        &format!(
+            "「{}」({}) · 角色 {} · {} · {}",
+            rec.name,
+            rec.key_prefix,
+            rec.role,
+            scope_desc,
+            if rec.enabled { "启用" } else { "停用" }
+        ),
+        &principal.username,
+    );
+    Ok(Json(rec))
+}
+
+/// 原子轮换开放 API Key 明文密钥（保留原名称、角色与标签范围；旧密钥立即失效，新明文仅返回一次）。
+pub async fn rotate_api_key(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let existing = state
+        .storage
+        .get_api_key(&id)?
+        .ok_or_else(|| AppError::not_found("API Key 不存在"))?;
+    let old_prefix = existing.key_prefix.clone();
+    let (raw_key, new_prefix, new_hash) = generate_api_key();
+    let updated = state
+        .storage
+        .rotate_api_key(&id, &new_prefix, &new_hash)?
+        .ok_or_else(|| AppError::not_found("API Key 不存在"))?;
+    state.tasks.append_audit_log(
+        "-",
+        "轮换开放 API Key",
+        "成功",
+        &format!("「{}」前缀 {} → {}", updated.name, old_prefix, updated.key_prefix),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "record": updated,
+        "plaintext_key": raw_key,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ToggleApiKeyReq {
     pub enabled: bool,
 }
@@ -541,6 +654,9 @@ pub async fn toggle_api_key(
     Path(id): Path<String>,
     Json(req): Json<ToggleApiKeyReq>,
 ) -> AppResult<Json<ApiKeyRecord>> {
+    if !req.enabled && principal.api_key_id.as_deref() == Some(id.as_str()) {
+        return Err(AppError::bad_request("不能停用当前正在鉴权的 API Key"));
+    }
     let updated = state
         .storage
         .toggle_api_key(&id, req.enabled)?
@@ -565,11 +681,10 @@ pub async fn delete_api_key(
     Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let existing = state
-        .storage
-        .list_api_keys()
-        .ok()
-        .and_then(|list| list.into_iter().find(|k| k.id == id));
+    if principal.api_key_id.as_deref() == Some(id.as_str()) {
+        return Err(AppError::bad_request("不能吊销当前正在鉴权的 API Key"));
+    }
+    let existing = state.storage.get_api_key(&id).ok().flatten();
     let deleted = state.storage.delete_api_key(&id)?;
     if !deleted {
         return Err(AppError::not_found("API Key 不存在"));

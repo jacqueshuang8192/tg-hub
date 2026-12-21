@@ -144,6 +144,7 @@ async function submitRenameTag() {
     })
     const extras: string[] = []
     if (res.updated_schedules > 0) extras.push(`${res.updated_schedules} 条定时计划`)
+    if (res.updated_relay_presets > 0) extras.push(`${res.updated_relay_presets} 条搬运预设`)
     if (res.updated_users > 0) extras.push(`${res.updated_users} 个子账号权限`)
     if (res.updated_api_keys > 0) extras.push(`${res.updated_api_keys} 个 API Key`)
     const extraText = extras.length > 0 ? `，同步更新 ${extras.join('、')}` : ''
@@ -179,7 +180,9 @@ async function submitDeleteTag(tag: string, count: number) {
     })
     const warns: string[] = []
     if (res.remaining_schedule_refs > 0) warns.push(`${res.remaining_schedule_refs} 条定时计划`)
+    if (res.remaining_relay_preset_refs > 0) warns.push(`${res.remaining_relay_preset_refs} 条搬运预设`)
     if (res.remaining_user_refs > 0) warns.push(`${res.remaining_user_refs} 个子账号权限`)
+    if (res.remaining_api_key_refs > 0) warns.push(`${res.remaining_api_key_refs} 个 API Key`)
     const warnText = warns.length > 0 ? `（另有 ${warns.join('、')} 仍引用此标签，请按需核查）` : ''
     toast(`已从 ${res.updated_accounts} 个账号移除标签 #${res.from_tag}${warnText}`, 'success')
     emit('tag-changed', { action: 'delete', fromTag: res.from_tag, toTag: '' })
@@ -338,8 +341,8 @@ async function submitDeleteTag(tag: string, count: number) {
               <span>
                 {{
                   isAdmin
-                    ? '同步更新定时计划、子账号与 API Key 中的旧标签引用'
-                    : '同步更新本组定时计划中的旧标签引用'
+                    ? '同步更新定时计划、搬运热备预设、子账号与 API Key 中的旧标签引用'
+                    : '同步更新本组定时计划与搬运热备预设中的旧标签引用'
                 }}
               </span>
             </label>

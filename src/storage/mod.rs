@@ -2424,10 +2424,29 @@ impl Storage {
         }
     }
 
+    pub fn get_api_key(&self, id: &str) -> AppResult<Option<ApiKeyRecord>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.get_api_key(id),
+            DbBackend::Mysql(m) => m.get_api_key(id),
+        }
+    }
+
     pub fn get_api_key_by_hash(&self, key_hash: &str) -> AppResult<Option<ApiKeyRecord>> {
         match &self.backend {
             DbBackend::Sqlite(s) => s.get_api_key_by_hash(key_hash),
             DbBackend::Mysql(m) => m.get_api_key_by_hash(key_hash),
+        }
+    }
+
+    pub fn rotate_api_key(
+        &self,
+        id: &str,
+        key_prefix: &str,
+        key_hash: &str,
+    ) -> AppResult<Option<ApiKeyRecord>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.rotate_api_key(id, key_prefix, key_hash),
+            DbBackend::Mysql(m) => m.rotate_api_key(id, key_prefix, key_hash),
         }
     }
 

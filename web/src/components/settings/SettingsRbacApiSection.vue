@@ -5,7 +5,7 @@
  * 仅对超级管理员展示与挂载，内部自维护子账号与 API Key 的加载、签发、角色/标签隔离与撤销流程。
  */
 import { computed, onMounted, ref } from 'vue'
-import { Code2, Copy, KeyRound, Plus, Power, Trash2, UserPlus, Users } from 'lucide-vue-next'
+import { Code2, Copy, KeyRound, Plus, Power, RefreshCw, Trash2, UserPlus, Users } from 'lucide-vue-next'
 import { api, roleLabel, type ApiKeyRecord, type PanelUser, type UserRole } from '../../api/client'
 import { askConfirm, refreshPanelUsers, store, toast } from '../../stores/app'
 import { useEscapeKey } from '../../composables/useEscapeKey'
@@ -52,8 +52,14 @@ const newKeyRole = ref<UserRole>('operator')
 const newKeyTagsText = ref('')
 const creatingApiKey = ref(false)
 const busyApiKeyId = ref<string | null>(null)
+const editApiKeyScopeId = ref<string | null>(null)
+const editApiKeyScopeTagsText = ref('')
+const editApiKeyNameId = ref<string | null>(null)
+const editApiKeyNameValue = ref('')
 const revealedPlaintextKey = ref('')
+const revealedKeyId = ref('')
 const revealedKeyName = ref('')
+const revealedKeyActionLabel = ref('新生成的 API Key')
 const showApiDocsModal = ref(false)
 const apiDocsTab = ref<'curl' | 'webhook'>('curl')
 useEscapeKey(
@@ -355,7 +361,9 @@ async function submitCreateApiKey() {
       allowed_tags,
     })
     revealedPlaintextKey.value = res.plaintext_key
+    revealedKeyId.value = res.record.id
     revealedKeyName.value = res.record.name
+    revealedKeyActionLabel.value = '新生成的 API Key'
     newKeyName.value = ''
     newKeyTagsText.value = ''
     await loadApiKeys()
@@ -374,6 +382,90 @@ async function copyRevealedApiKey() {
     toast('已复制 API Key 明文到剪贴板', 'success')
   } catch {
     toast('复制失败，请手动全选复制', 'error')
+  }
+}
+
+async function changeApiKeyRole(k: ApiKeyRecord, role: UserRole) {
+  if (busyApiKeyId.value || k.role === role) return
+  busyApiKeyId.value = k.id
+  try {
+    await api.updateApiKey(k.id, { role })
+    if (role === 'admin' && editApiKeyScopeId.value === k.id) {
+      editApiKeyScopeId.value = null
+      editApiKeyScopeTagsText.value = ''
+    }
+    await loadApiKeys()
+    toast(`API Key「${k.name}」角色已平滑切换为 ${roleLabel(role)}（原密钥继续有效）`, 'success')
+  } catch (e: any) {
+    toast(e.message || '更新 API Key 角色失败', 'error')
+  } finally {
+    busyApiKeyId.value = null
+  }
+}
+
+async function submitEditApiKeyScope(k: ApiKeyRecord) {
+  if (busyApiKeyId.value) return
+  busyApiKeyId.value = k.id
+  try {
+    const allowed_tags = k.role === 'admin' ? [] : parseTagsCsv(editApiKeyScopeTagsText.value)
+    await api.updateApiKey(k.id, { allowed_tags })
+    toast(
+      allowed_tags.length > 0
+        ? `已将 API Key「${k.name}」隔离至标签 [${allowed_tags.join(' / ')}]（原密钥零中断生效）`
+        : `已解除 API Key「${k.name}」的账号分组限制（可访问全部账号）`,
+      'success',
+    )
+    editApiKeyScopeId.value = null
+    editApiKeyScopeTagsText.value = ''
+    await loadApiKeys()
+  } catch (e: any) {
+    toast(e.message || '更新 API Key 标签范围失败', 'error')
+  } finally {
+    busyApiKeyId.value = null
+  }
+}
+
+async function submitRenameApiKey(k: ApiKeyRecord) {
+  if (busyApiKeyId.value) return
+  const trimmed = editApiKeyNameValue.value.trim()
+  if (!trimmed) return toast('API Key 名称不能为空', 'error')
+  busyApiKeyId.value = k.id
+  try {
+    await api.updateApiKey(k.id, { name: trimmed })
+    toast(`已将 API Key 改名为「${trimmed}」`, 'success')
+    editApiKeyNameId.value = null
+    editApiKeyNameValue.value = ''
+    await loadApiKeys()
+  } catch (e: any) {
+    toast(e.message || '修改 API Key 名称失败', 'error')
+  } finally {
+    busyApiKeyId.value = null
+  }
+}
+
+async function rotateApiKeySecret(k: ApiKeyRecord) {
+  if (busyApiKeyId.value) return
+  const ok = await askConfirm({
+    title: `轮换 API Key「${k.name}」密钥`,
+    message:
+      '轮换后将保留原名称、角色与标签范围，但旧密钥明文会立即失效，正在调用的 n8n / 脚本需同步替换为新密钥。确认立即轮换？',
+    confirmText: '确认轮换',
+    danger: true,
+  })
+  if (!ok) return
+  busyApiKeyId.value = k.id
+  try {
+    const res = await api.rotateApiKey(k.id)
+    revealedPlaintextKey.value = res.plaintext_key
+    revealedKeyId.value = res.record.id
+    revealedKeyName.value = res.record.name
+    revealedKeyActionLabel.value = '已轮换的 API Key 新密钥'
+    await loadApiKeys()
+    toast(`API Key「${res.record.name}」已轮换，请立即复制新密钥（旧密钥已作废）`, 'success')
+  } catch (e: any) {
+    toast(e.message || '轮换 API Key 失败', 'error')
+  } finally {
+    busyApiKeyId.value = null
   }
 }
 
@@ -403,6 +495,13 @@ async function removeApiKey(k: ApiKeyRecord) {
   busyApiKeyId.value = k.id
   try {
     await api.deleteApiKey(k.id)
+    if (revealedKeyId.value === k.id) {
+      revealedPlaintextKey.value = ''
+      revealedKeyId.value = ''
+      revealedKeyName.value = ''
+    }
+    if (editApiKeyScopeId.value === k.id) editApiKeyScopeId.value = null
+    if (editApiKeyNameId.value === k.id) editApiKeyNameId.value = null
     await loadApiKeys()
     toast('API Key 已撤销删除', 'success')
   } catch (e: any) {
@@ -718,7 +817,7 @@ async function removeApiKey(k: ApiKeyRecord) {
         class="space-y-2 rounded-[8px] border border-emerald-400/60 bg-emerald-50/80 p-3 text-xs text-emerald-900 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-100"
       >
         <div class="flex items-center justify-between gap-2 font-semibold">
-          <span>新生成的 API Key「{{ revealedKeyName }}」（明文仅展示此一次，请立即保存）：</span>
+          <span>{{ revealedKeyActionLabel }}「{{ revealedKeyName }}」（明文仅展示此一次，请立即保存）：</span>
           <button type="button" class="text-[11px] underline" @click="revealedPlaintextKey = ''">关闭提示</button>
         </div>
         <div class="flex items-center gap-2">
@@ -799,7 +898,6 @@ async function removeApiKey(k: ApiKeyRecord) {
                 <code class="mono rounded bg-[var(--surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--muted)]">
                   {{ k.key_prefix }}…
                 </code>
-                <span class="badge badge-blue">{{ roleLabel(k.role) }}</span>
                 <span class="badge" :class="k.enabled ? 'badge-green' : 'badge-red'">
                   {{ k.enabled ? '启用' : '停用' }}
                 </span>
@@ -807,12 +905,83 @@ async function removeApiKey(k: ApiKeyRecord) {
               <div class="mt-1 flex flex-wrap items-center gap-2 text-[10.5px] text-[var(--muted)]">
                 <span>创建：{{ k.created_at }}</span>
                 <span>最近调用：{{ k.last_used_at || '尚未使用' }}</span>
-                <span v-if="k.allowed_tags && k.allowed_tags.length > 0" class="text-[var(--accent)]">
-                  限 {{ k.allowed_tags.map((t) => `#${t}`).join(' ') }}
+              </div>
+              <div v-if="k.role !== 'admin'" class="mt-1 flex flex-wrap items-center gap-1">
+                <span
+                  v-if="!k.allowed_tags || k.allowed_tags.length === 0"
+                  class="rounded bg-[var(--surface)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]"
+                >
+                  账号范围：全部分组
+                </span>
+                <span
+                  v-for="tg in k.allowed_tags || []"
+                  :key="tg"
+                  class="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]"
+                >
+                  限 #{{ tg }}
                 </span>
               </div>
             </div>
-            <div class="flex shrink-0 items-center gap-1">
+            <div class="flex flex-wrap shrink-0 items-center gap-1.5">
+              <AppSelect
+                :model-value="k.role"
+                :options="[
+                  { value: 'operator', label: '运营员' },
+                  { value: 'support', label: '仅客服回复' },
+                  { value: 'admin', label: '超级管理员' },
+                ]"
+                size="xs"
+                fit
+                align="right"
+                :disabled="busyApiKeyId === k.id"
+                title="在线切换密钥角色（不改变密钥明文）"
+                @update:model-value="changeApiKeyRole(k, $event)"
+              />
+              <button
+                v-if="k.role !== 'admin'"
+                type="button"
+                class="btn btn-xs"
+                :disabled="busyApiKeyId === k.id"
+                @click="
+                  () => {
+                    if (editApiKeyScopeId === k.id) {
+                      editApiKeyScopeId = null
+                    } else {
+                      editApiKeyScopeId = k.id
+                      editApiKeyScopeTagsText = (k.allowed_tags || []).join(', ')
+                    }
+                  }
+                "
+              >
+                分组范围
+              </button>
+              <button
+                type="button"
+                class="btn btn-xs"
+                :disabled="busyApiKeyId === k.id"
+                @click="
+                  () => {
+                    if (editApiKeyNameId === k.id) {
+                      editApiKeyNameId = null
+                    } else {
+                      editApiKeyNameId = k.id
+                      editApiKeyNameValue = k.name || ''
+                    }
+                  }
+                "
+              >
+                改名
+              </button>
+              <button
+                type="button"
+                class="btn btn-xs"
+                :disabled="busyApiKeyId === k.id"
+                title="保留原权限配置，立即轮换新密钥并作废旧密钥"
+                @click="rotateApiKeySecret(k)"
+              >
+                <RefreshCw class="h-3 w-3" />
+                轮换
+              </button>
               <button
                 type="button"
                 class="btn btn-xs"
@@ -826,11 +995,68 @@ async function removeApiKey(k: ApiKeyRecord) {
                 type="button"
                 class="btn btn-danger btn-xs"
                 :disabled="busyApiKeyId === k.id"
+                title="永久吊销并删除此 API Key"
                 @click="removeApiKey(k)"
               >
                 <Trash2 class="h-3 w-3" />
               </button>
             </div>
+          </div>
+
+          <div
+            v-if="editApiKeyScopeId === k.id"
+            class="mt-2 space-y-1.5 rounded-[7px] border border-[var(--line-subtle)] bg-[var(--surface)] p-2"
+          >
+            <div class="flex items-center gap-1.5">
+              <input
+                v-model="editApiKeyScopeTagsText"
+                class="input !h-7 flex-1 !bg-[var(--field-bg)] text-xs"
+                placeholder="逗号分隔允许访问的标签（留空 = 不限制全量可见）"
+                @keyup.enter="submitEditApiKeyScope(k)"
+              />
+              <button
+                type="button"
+                class="btn btn-primary btn-xs shrink-0"
+                :disabled="busyApiKeyId === k.id"
+                @click="submitEditApiKeyScope(k)"
+              >
+                保存范围
+              </button>
+            </div>
+            <div v-if="allKnownAccountTags.length > 0" class="flex flex-wrap gap-1">
+              <button
+                v-for="tg in allKnownAccountTags"
+                :key="tg"
+                type="button"
+                class="rounded-full border px-2 py-0.5 text-[10px] transition"
+                :class="
+                  parseTagsCsv(editApiKeyScopeTagsText).some((x) => x.toLowerCase() === tg.toLowerCase())
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
+                    : 'border-[var(--line-subtle)] text-[var(--muted)] hover:text-[var(--ink)]'
+                "
+                @click="editApiKeyScopeTagsText = appendTagToInput(editApiKeyScopeTagsText, tg)"
+              >
+                #{{ tg }}
+              </button>
+            </div>
+          </div>
+
+          <div v-if="editApiKeyNameId === k.id" class="mt-2 flex items-center gap-1.5">
+            <input
+              v-model="editApiKeyNameValue"
+              maxlength="80"
+              class="input !h-7 !bg-[var(--surface)] text-xs"
+              placeholder="输入新的 API Key 名称（如：n8n 生产线索同步）"
+              @keyup.enter="submitRenameApiKey(k)"
+            />
+            <button
+              type="button"
+              class="btn btn-primary btn-xs shrink-0"
+              :disabled="busyApiKeyId === k.id"
+              @click="submitRenameApiKey(k)"
+            >
+              保存名称
+            </button>
           </div>
         </div>
       </div>
