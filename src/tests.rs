@@ -34117,3 +34117,201 @@ async fn test_r195_runtime_classifier_false_positive_guard_atomic_stop_and_retry
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r196_worker_empty_guards_twofa_raii_erasure_and_cancel_fast_exit() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::models::{BroadcastContent, BroadcastTarget, ProfilePlan, SseEvent, TaskKind, TaskRecord};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::{
+        BroadcastTaskConfig, JoinGroupsTaskConfig, ProfileEditTaskConfig, SecurityHardenTaskConfig,
+        run_broadcast, run_join_groups, run_profile_edit, run_security_harden,
+    };
+    use crate::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r196_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("db.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("logs.jsonl"),
+        )
+        .unwrap(),
+    );
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(16);
+    let pool = Arc::new(HistoryClientPool::new());
+    let mgr = TaskManager::new(Arc::clone(&st), tmp.clone(), pool, sse_tx);
+    let now = now_str();
+
+    let mk_task = |id: &str, kind: TaskKind, cfg: serde_json::Value| TaskRecord {
+        id: id.into(),
+        name: id.into(),
+        kind,
+        status: "执行中".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 0,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: cfg,
+        stats: serde_json::json!({}),
+    };
+
+    // 1. run_broadcast 空目标列表安全返回「异常结束」而非「连接异常停止」
+    let empty_bc_cfg = BroadcastTaskConfig {
+        targets: vec![],
+        content: BroadcastContent {
+            kind: "text".into(),
+            text: "hi".into(),
+            image_path: None,
+            image_paths: vec![],
+            file_path: None,
+            file_name: String::new(),
+            link: String::new(),
+            parse_mode: "plain".into(),
+            drop_author: false,
+            no_webpage: false,
+            silent: false,
+        },
+        interval: 1,
+        interval_max: None,
+        rounds: 1,
+        round_interval: 1,
+        auto_leave: false,
+        concurrency: 1,
+        active_start: None,
+        active_end: None,
+        slowmode_skip_secs: 60,
+        shuffle_targets: false,
+        alt_texts: vec![],
+        delete_previous: false,
+        dedup_group_across_accounts: false,
+        auto_delete_after_secs: 0,
+        daily_limit_per_account: 0,
+        standby_tag: String::new(),
+        pin_after_send: false,
+        pin_silent: true,
+    };
+    let mut t_empty_bc = mk_task(
+        "t_empty_bc_r196",
+        TaskKind::Broadcast,
+        serde_json::to_value(&empty_bc_cfg).unwrap(),
+    );
+    st.create_task(&t_empty_bc).unwrap();
+    run_broadcast(&mgr, &mut t_empty_bc, &HashSet::new(), &CancellationToken::new()).await;
+    assert_eq!(t_empty_bc.status, "异常结束");
+
+    // 2. run_broadcast 预取消令牌在预加载阶段即秒退为「已停止」
+    let mut non_empty_bc = empty_bc_cfg;
+    non_empty_bc.targets.push(BroadcastTarget {
+        account_id: "acc1".into(),
+        account_label: "acc1".into(),
+        group_id: -1001,
+        group_title: "G".into(),
+        group_type: "supergroup".into(),
+        peer_kind: "channel".into(),
+        access_hash: None,
+        topic_id: None,
+    });
+    non_empty_bc.content.kind = "photo".into();
+    non_empty_bc.content.image_path = Some("nonexistent_image.png".into());
+    let mut t_cancel_bc = mk_task(
+        "t_cancel_bc_r196",
+        TaskKind::Broadcast,
+        serde_json::to_value(&non_empty_bc).unwrap(),
+    );
+    st.create_task(&t_cancel_bc).unwrap();
+    let pre_cancel = CancellationToken::new();
+    pre_cancel.cancel();
+    run_broadcast(&mgr, &mut t_cancel_bc, &HashSet::new(), &pre_cancel).await;
+    assert_eq!(t_cancel_bc.status, "已停止");
+
+    // 3. run_join_groups & run_profile_edit 空列表安全返回「异常结束」
+    let empty_join = JoinGroupsTaskConfig {
+        account_ids: vec![],
+        account_tags: vec![],
+        targets: vec![],
+        group_interval: 5,
+        group_interval_max: None,
+        account_interval: 2,
+        concurrency: 1,
+        daily_limit_per_account: 0,
+        shuffle_targets: false,
+        auto_mute_archive: false,
+    };
+    let mut t_join = mk_task(
+        "t_empty_join_r196",
+        TaskKind::JoinGroups,
+        serde_json::to_value(&empty_join).unwrap(),
+    );
+    st.create_task(&t_join).unwrap();
+    run_join_groups(&mgr, &mut t_join, &HashSet::new(), &CancellationToken::new()).await;
+    assert_eq!(t_join.status, "异常结束");
+
+    let empty_prof = ProfileEditTaskConfig {
+        account_ids: vec![],
+        plan: ProfilePlan {
+            first_name: None,
+            last_name: String::new(),
+            about: None,
+            avatar_path: None,
+            usernames: Default::default(),
+            first_names: vec![],
+            abouts: vec![],
+            avatar_paths: vec![],
+            randomize_order: false,
+            clear_old_avatars: false,
+        },
+        interval: 2,
+    };
+    let mut t_prof = mk_task(
+        "t_empty_prof_r196",
+        TaskKind::ProfileEdit,
+        serde_json::to_value(&empty_prof).unwrap(),
+    );
+    st.create_task(&t_prof).unwrap();
+    run_profile_edit(&mgr, &mut t_prof, &HashSet::new(), &CancellationToken::new()).await;
+    assert_eq!(t_prof.status, "异常结束");
+
+    // 4. run_security_harden 取消退出后 RAII 守卫立即擦除内存 2FA 凭据
+    let secret_tok = mgr.store_ephemeral_twofa_secret("old_pw".into(), "new_pw".into());
+    assert!(mgr.get_ephemeral_twofa_secret(&secret_tok).is_some());
+    let sec_cfg = SecurityHardenTaskConfig {
+        account_ids: vec!["acc_r196".into()],
+        hide_phone: false,
+        restrict_group_invite: false,
+        hide_last_seen: false,
+        hide_forwards: false,
+        kick_other_devices: false,
+        set_twofa: true,
+        twofa_secret_id: Some(secret_tok.clone()),
+        twofa_hint: "hint".into(),
+        interval: 1,
+        concurrency: 1,
+    };
+    let mut t_sec = mk_task(
+        "t_sec_r196",
+        TaskKind::SecurityHarden,
+        serde_json::to_value(&sec_cfg).unwrap(),
+    );
+    st.create_task(&t_sec).unwrap();
+    run_security_harden(&mgr, &mut t_sec, &HashSet::new(), &pre_cancel).await;
+    assert_eq!(t_sec.status, "已停止");
+    assert!(
+        mgr.get_ephemeral_twofa_secret(&secret_tok).is_none(),
+        "ephemeral 2FA secret must be erased immediately on exit"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

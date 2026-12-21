@@ -60,13 +60,17 @@ struct AccountBroadcastSession {
     photo_cache: HashMap<usize, grammers_client::media::Media>,
 }
 
-/// 群发成功后尝试自动置顶消息（无管理员/置顶权限的群组自动降级跳过，不导致已发消息失败）。
+/// 群发成功后尝试自动置顶消息（无管理员/置顶权限或收到取消信号时自动降级跳过，不导致已发消息失败或卡住停机）。
 async fn try_pin_sent_message(
     client: &grammers_client::Client,
     peer_ref: grammers_session::types::PeerRef,
     msg_id: i32,
     silent: bool,
+    cancel: &CancellationToken,
 ) -> &'static str {
+    if cancel.is_cancelled() {
+        return "（已停止跳过置顶）";
+    }
     let req = tl::functions::messages::UpdatePinnedMessage {
         silent,
         unpin: false,
@@ -74,10 +78,14 @@ async fn try_pin_sent_message(
         peer: peer_ref.into(),
         id: msg_id,
     };
-    match tokio::time::timeout(Duration::from_secs(12), client.invoke(&req)).await {
-        Ok(Ok(_)) => "（已自动置顶）",
-        Ok(Err(_)) => "（无置顶权限已跳过）",
-        Err(_) => "（置顶超时已跳过）",
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => "（已停止跳过置顶）",
+        r = tokio::time::timeout(Duration::from_secs(12), client.invoke(&req)) => match r {
+            Ok(Ok(_)) => "（已自动置顶）",
+            Ok(Err(_)) => "（无置顶权限已跳过）",
+            Err(_) => "（置顶超时已跳过）",
+        }
     }
 }
 
@@ -255,7 +263,7 @@ async fn wait_for_active_window(
 }
 
 /// 执行多轮并发批量群发任务：单号故障自动熔断隔离，支持多图轮换与 `copy_media` 复用。
-pub(super) async fn run_broadcast(
+pub(crate) async fn run_broadcast(
     mgr: &Arc<TaskManager>,
     task: &mut TaskRecord,
     skip_keys: &HashSet<String>,
@@ -268,9 +276,22 @@ pub(super) async fn run_broadcast(
             return;
         }
     };
-    let preloaded_images = match preload_content_images(&mgr.uploads_dir, &cfg.content).await {
-        Ok(imgs) => Arc::new(imgs),
-        Err(e) => {
+    if cfg.targets.is_empty() {
+        mgr.finish_worker(task, "异常结束", "群发目标列表为空");
+        return;
+    }
+    let preloaded_opt = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        r = preload_content_images(&mgr.uploads_dir, &cfg.content) => Some(r),
+    };
+    let preloaded_images = match preloaded_opt {
+        None => {
+            mgr.finish_worker(task, "已停止", "群发任务已手动停止");
+            return;
+        }
+        Some(Ok(imgs)) => Arc::new(imgs),
+        Some(Err(e)) => {
             mgr.finish_worker(task, "异常结束", &e.to_string());
             return;
         }
@@ -1044,6 +1065,7 @@ pub(super) async fn run_broadcast(
                                         peer_ref,
                                         new_mid,
                                         cfg_arc.pin_silent,
+                                        &cancel,
                                     )
                                     .await;
                                     note.push_str(pin_note);
@@ -1379,6 +1401,18 @@ pub(super) async fn run_broadcast(
                         sess.dialogs.get(&target.group_id).cloned()
                     };
                     let Some((info, peer_ref)) = target_info else {
+                        mgr.record_item(
+                            &task_id,
+                            key,
+                            seq,
+                            &target.account_label,
+                            target_display,
+                            "跳过",
+                            "本轮已自动退群或失去该群访问权限，跳过慢速补发",
+                        );
+                        let mut t = lock_or_recover(&task_lock);
+                        mgr.recount_task_from_items(&mut t);
+                        mgr.save_task_snapshot(&mut t);
                         continue;
                     };
                     if sent_in_round {
@@ -1486,6 +1520,7 @@ pub(super) async fn run_broadcast(
                                         peer_ref,
                                         new_mid,
                                         cfg_arc.pin_silent,
+                                        &cancel,
                                     )
                                     .await;
                                     note.push_str(pin_note);

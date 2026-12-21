@@ -30,7 +30,7 @@ fn lock_or_recover<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// 执行批量加群任务：支持公开用户名、私有邀请链接与共享文件夹，支持可控多号并发（1..=5）、
 /// 单号每日加群上限、每号目标随机打乱、FloodWait 退避以及入群成功后自动刷新本地已加群缓存。
-pub(super) async fn run_join_groups(
+pub(crate) async fn run_join_groups(
     mgr: &Arc<TaskManager>,
     task: &mut TaskRecord,
     skip_keys: &HashSet<String>,
@@ -45,6 +45,10 @@ pub(super) async fn run_join_groups(
     };
     let settings = Arc::new(mgr.storage.get_settings().unwrap_or_default());
     let acc_map = Arc::new(load_account_map(mgr));
+    if cfg.account_ids.is_empty() || cfg.targets.is_empty() {
+        mgr.finish_worker(task, "异常结束", "加群账号或目标列表为空");
+        return;
+    }
     task.total = cfg.account_ids.len() * cfg.targets.len();
     mgr.save_task_snapshot(task);
 
@@ -67,7 +71,17 @@ pub(super) async fn run_join_groups(
         Arc::new(StdMutex::new(HashSet::new()));
     let mut handles = Vec::with_capacity(cfg.account_ids.len());
 
-    for (a_idx, aid) in cfg.account_ids.iter().enumerate() {
+    let mut spawned_idx = 0usize;
+    for aid in &cfg.account_ids {
+        let has_pending = cfg
+            .targets
+            .iter()
+            .any(|t| !skip_keys.contains(&format!("join:{aid}:{}", t.link)));
+        if !has_pending {
+            continue;
+        }
+        let a_idx = spawned_idx;
+        spawned_idx += 1;
         let aid = aid.clone();
         let mgr = Arc::clone(mgr);
         let task_lock = Arc::clone(&task_lock);
@@ -833,6 +847,10 @@ pub(super) async fn run_mute_archive(mgr: &TaskManager, task: &mut TaskRecord, c
             mgr.finish_worker(task, st, &note);
         }
         Err(e) => {
+            if cancel.is_cancelled() {
+                mgr.finish_worker(task, "已停止", "静音归档已手动停止");
+                return;
+            }
             let msg = e.to_string();
             mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
             if matches!(
@@ -922,16 +940,21 @@ pub(crate) async fn run_sync_groups(
         .and_then(|v| v.iter().map(|i| i.seq).max())
         .unwrap_or(skip_keys.len() as i64);
     let seq_counter = Arc::new(AtomicI64::new(initial_seq));
-    let skip_arc = Arc::new(skip_keys.clone());
     let sem = Arc::new(Semaphore::new(concurrency));
     let mut handles = Vec::with_capacity(cfg.account_ids.len());
+    let mut spawned_idx = 0usize;
 
-    for (idx, aid) in cfg.account_ids.iter().enumerate() {
+    for aid in &cfg.account_ids {
+        let item_key = format!("sync:{aid}");
+        if skip_keys.contains(&item_key) {
+            continue;
+        }
+        let my_spawn_idx = spawned_idx;
+        spawned_idx += 1;
         let aid = aid.clone();
         let mgr = Arc::clone(mgr);
         let task_lock = Arc::clone(&task_lock);
         let seq_counter = Arc::clone(&seq_counter);
-        let skip_arc = Arc::clone(&skip_arc);
         let settings = Arc::clone(&settings);
         let acc_map = Arc::clone(&acc_map);
         let sem = Arc::clone(&sem);
@@ -945,11 +968,7 @@ pub(crate) async fn run_sync_groups(
             if cancel.is_cancelled() {
                 return;
             }
-            let item_key = format!("sync:{aid}");
-            if skip_arc.contains(&item_key) {
-                return;
-            }
-            if idx > 0 && interval > 0 {
+            if my_spawn_idx > 0 && interval > 0 {
                 let stagger = if concurrency == 1 { interval } else { interval.min(5) };
                 if stagger > 0
                     && !sleep_with_countdown(stagger, &cancel, |rem| {

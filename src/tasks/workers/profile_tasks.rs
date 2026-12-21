@@ -54,6 +54,10 @@ pub(crate) async fn run_profile_edit(
             return;
         }
     };
+    if cfg.account_ids.is_empty() {
+        mgr.finish_worker(task, "异常结束", "批量资料修改账号列表为空");
+        return;
+    }
     let settings = mgr.storage.get_settings().unwrap_or_default();
     let acc_map = load_account_map(mgr);
 
@@ -174,15 +178,24 @@ pub(crate) async fn run_profile_edit(
         if let Some(chosen) = pick_pool_item(&name_pool, idx, cfg.plan.randomize_order) {
             let rendered = render_spintax(chosen);
             if let Some((f, l)) = rendered.split_once('|') {
-                per_plan.first_name = Some(f.trim().to_string());
-                per_plan.last_name = l.trim().to_string();
+                let fn_clean = f.trim();
+                if !fn_clean.is_empty() {
+                    per_plan.first_name = Some(fn_clean.to_string());
+                    per_plan.last_name = l.trim().to_string();
+                }
             } else {
-                per_plan.first_name = Some(rendered.trim().to_string());
-                per_plan.last_name = cfg.plan.last_name.clone();
+                let fn_clean = rendered.trim();
+                if !fn_clean.is_empty() {
+                    per_plan.first_name = Some(fn_clean.to_string());
+                    per_plan.last_name = cfg.plan.last_name.clone();
+                }
             }
         } else if let Some(ref f) = cfg.plan.first_name {
-            per_plan.first_name = Some(render_spintax(f));
-            per_plan.last_name = render_spintax(&cfg.plan.last_name);
+            let fn_clean = render_spintax(f);
+            if !fn_clean.trim().is_empty() {
+                per_plan.first_name = Some(fn_clean);
+                per_plan.last_name = render_spintax(&cfg.plan.last_name);
+            }
         }
 
         if let Some(chosen) = pick_pool_item(&about_pool, idx, cfg.plan.randomize_order) {

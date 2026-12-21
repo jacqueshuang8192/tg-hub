@@ -97,11 +97,14 @@ pub(super) async fn run_login_check(
     let sem = Arc::new(Semaphore::new(concurrency));
     let mut handles = Vec::with_capacity(cfg.account_ids.len());
 
+    let mut spawned_idx = 0usize;
     for (idx, aid) in cfg.account_ids.iter().enumerate() {
         let key = format!("acc:{aid}");
         if skip_keys.contains(&key) {
             continue;
         }
+        let my_spawn_idx = spawned_idx;
+        spawned_idx += 1;
         let aid = aid.clone();
         let mgr = Arc::clone(mgr);
         let settings = Arc::clone(&settings);
@@ -118,7 +121,7 @@ pub(super) async fn run_login_check(
             if cancel.is_cancelled() {
                 return;
             }
-            if idx > 0 && interval > 0 {
+            if my_spawn_idx > 0 && interval > 0 {
                 let wait = if concurrency == 1 { interval } else { interval.min(3) };
                 if wait > 0
                     && !sleep_with_countdown(wait, &cancel, |rem| {
@@ -249,11 +252,14 @@ pub(super) async fn run_restriction_check(
     let sem = Arc::new(Semaphore::new(concurrency));
     let mut handles = Vec::with_capacity(cfg.account_ids.len());
 
+    let mut spawned_idx = 0usize;
     for (idx, aid) in cfg.account_ids.iter().enumerate() {
         let key = format!("acc:{aid}");
         if skip_keys.contains(&key) {
             continue;
         }
+        let my_spawn_idx = spawned_idx;
+        spawned_idx += 1;
         let aid = aid.clone();
         let mgr = Arc::clone(mgr);
         let settings = Arc::clone(&settings);
@@ -270,7 +276,7 @@ pub(super) async fn run_restriction_check(
             if cancel.is_cancelled() {
                 return;
             }
-            if idx > 0 && interval > 0 {
+            if my_spawn_idx > 0 && interval > 0 {
                 let wait = if concurrency == 1 { interval } else { interval.min(4) };
                 if wait > 0
                     && !sleep_with_countdown(wait, &cancel, |rem| {
@@ -598,6 +604,9 @@ pub(super) async fn run_proxy_check(
         let now = now_str();
 
         for acc in accounts {
+            if cancel.is_cancelled() {
+                break;
+            }
             let Some(cur_ep) = account_proxy_endpoint_key(&acc.connection) else {
                 continue;
             };
@@ -609,6 +618,12 @@ pub(super) async fn run_proxy_check(
                 let Ok(Some(mut fresh_acc)) = mgr.storage.get_account(&acc.id) else {
                     continue;
                 };
+                // 二次核验当前绑定代理未在并发期间被人工修改，避免覆盖运营员刚切好的新代理
+                if account_proxy_endpoint_key(&fresh_acc.connection).as_deref()
+                    != Some(cur_ep.as_str())
+                {
+                    continue;
+                }
                 if let Some(cnt) = load_map.get_mut(&cur_ep) {
                     *cnt = cnt.saturating_sub(1);
                 }
@@ -708,7 +723,7 @@ pub(crate) fn security_harden_item_outcome(
 }
 
 /// 执行批量账号安全加固任务（隐藏手机号、禁止陌生人拉群、隐藏上线时间、踢出其他设备、统一设 2FA 云密码）。
-pub(super) async fn run_security_harden(
+pub(crate) async fn run_security_harden(
     mgr: &Arc<TaskManager>,
     task: &mut TaskRecord,
     skip_keys: &HashSet<String>,
@@ -746,6 +761,23 @@ pub(super) async fn run_security_harden(
         None
     };
 
+    // RAII 守卫：无论任务正常结束、手动停止或中途异常丢弃，均立即擦除内存中的一次性 2FA 密码凭据
+    struct TwofaSecretGuard {
+        mgr: Arc<TaskManager>,
+        token: Option<String>,
+    }
+    impl Drop for TwofaSecretGuard {
+        fn drop(&mut self) {
+            if let Some(ref tok) = self.token {
+                self.mgr.remove_ephemeral_twofa_secret(tok);
+            }
+        }
+    }
+    let _secret_guard = TwofaSecretGuard {
+        mgr: Arc::clone(mgr),
+        token: cfg.twofa_secret_id.clone(),
+    };
+
     let settings = Arc::new(mgr.storage.get_settings().unwrap_or_default());
     let acc_map = Arc::new(load_account_map(mgr));
     task.total = cfg.account_ids.len();
@@ -756,17 +788,22 @@ pub(super) async fn run_security_harden(
     let sem = Arc::new(Semaphore::new(concurrency));
     let task_lock = Arc::new(StdMutex::new(task.clone()));
     let cfg_arc = Arc::new(cfg.clone());
-    let skip_arc = Arc::new(skip_keys.clone());
     let creds_arc = Arc::new(twofa_creds);
     let mut handles = Vec::with_capacity(cfg.account_ids.len());
+    let mut spawned_idx = 0usize;
 
     for (idx, aid) in cfg.account_ids.iter().enumerate() {
+        let key = format!("sec:{aid}");
+        if skip_keys.contains(&key) {
+            continue;
+        }
+        let my_spawn_idx = spawned_idx;
+        spawned_idx += 1;
         let aid = aid.clone();
         let mgr = Arc::clone(mgr);
         let sem = Arc::clone(&sem);
         let task_lock = Arc::clone(&task_lock);
         let cfg_arc = Arc::clone(&cfg_arc);
-        let skip_arc = Arc::clone(&skip_arc);
         let settings = Arc::clone(&settings);
         let acc_map = Arc::clone(&acc_map);
         let creds_arc = Arc::clone(&creds_arc);
@@ -779,9 +816,26 @@ pub(super) async fn run_security_harden(
             if cancel.is_cancelled() {
                 return;
             }
-            let key = format!("sec:{aid}");
-            if skip_arc.contains(&key) {
-                return;
+            if my_spawn_idx > 0 && cfg_arc.interval > 0 {
+                let wait = if concurrency == 1 {
+                    cfg_arc.interval
+                } else {
+                    cfg_arc.interval.min(5)
+                };
+                if wait > 0
+                    && !sleep_with_countdown(wait, &cancel, |rem| {
+                        let mut t = lock_or_recover(&task_lock);
+                        t.countdown = if rem > 0 {
+                            format!("{rem} 秒")
+                        } else {
+                            String::new()
+                        };
+                        mgr.emit_task_countdown(&t);
+                    })
+                    .await
+                {
+                    return;
+                }
             }
             let task_id = lock_or_recover(&task_lock).id.clone();
             let Some(acc) = acc_map.get(&aid) else {
@@ -931,10 +985,6 @@ pub(super) async fn run_security_harden(
                 );
                 mgr.save_task_snapshot(&mut t);
             }
-
-            if idx + 1 < cfg_arc.account_ids.len() && cfg_arc.interval > 0 {
-                let _ = sleep_with_countdown(cfg_arc.interval, &cancel, |_| {}).await;
-            }
         }));
     }
 
@@ -942,10 +992,8 @@ pub(super) async fn run_security_harden(
         let _ = h.await;
     }
 
-    // 无论任务完成或取消，立即擦除内存中的 2FA 密码凭据
-    if let Some(ref tok) = cfg.twofa_secret_id {
-        mgr.remove_ephemeral_twofa_secret(tok);
-    }
+    // 显式触发守卫提前擦除 2FA 内存密码
+    drop(_secret_guard);
 
     *task = lock_or_recover(&task_lock).clone();
     mgr.recount_task_from_items(task);

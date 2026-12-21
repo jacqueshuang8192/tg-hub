@@ -19,10 +19,13 @@ mod warmup_tasks;
 
 #[cfg(test)]
 pub(crate) use account_tasks::{
-    restriction_check_final_status, security_harden_item_outcome, seed_username_check_state,
+    restriction_check_final_status, run_security_harden, security_harden_item_outcome,
+    seed_username_check_state,
 };
 #[cfg(test)]
-pub(crate) use group_tasks::{run_leave_groups, run_sync_groups, sync_groups_item_outcome};
+pub(crate) use group_tasks::{
+    run_join_groups, run_leave_groups, run_sync_groups, sync_groups_item_outcome,
+};
 #[cfg(test)]
 pub(crate) use profile_tasks::{profile_edit_summary_state, run_profile_edit};
 
@@ -40,7 +43,7 @@ pub(crate) use auto_reply_tasks::{
 pub(crate) use broadcast_tasks::{
     are_all_live_targets_excluded, classify_broadcast_stop_status,
     is_broadcast_round_fully_skipped, is_target_assigned_in_round,
-    is_target_assigned_in_round_with_exclusions, quota_pause_item_state,
+    is_target_assigned_in_round_with_exclusions, quota_pause_item_state, run_broadcast,
 };
 #[cfg(test)]
 pub(crate) use direct_tasks::{
