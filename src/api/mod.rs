@@ -492,6 +492,14 @@ pub(crate) fn apply_default_security_headers(headers: &mut HeaderMap) {
         .or_insert_with(|| {
             HeaderValue::from_static("frame-ancestors 'none'; base-uri 'self'; object-src 'none'")
         });
+    headers
+        .entry(header::HeaderName::from_static("permissions-policy"))
+        .or_insert_with(|| HeaderValue::from_static("camera=(), microphone=(), geolocation=()"));
+    headers
+        .entry(header::HeaderName::from_static(
+            "x-permitted-cross-domain-policies",
+        ))
+        .or_insert_with(|| HeaderValue::from_static("none"));
 }
 
 async fn security_headers_middleware(req: Request, next: Next) -> Response {
@@ -608,7 +616,7 @@ pub(crate) fn is_sse_principal_active(state: &AppState, principal: &AuthPrincipa
         };
     }
     if principal.is_primary_admin {
-        return state.token_version.load(Ordering::Relaxed) == principal.token_version;
+        return state.token_version.load(Ordering::Acquire) == principal.token_version;
     }
     match state.storage.get_panel_user_by_username(&principal.username) {
         Ok(Some(u)) => {
@@ -764,7 +772,7 @@ async fn sse_handler(
                 }
                 _ = interval.tick() => {
                     // 每次心跳复核登录会话是否已被吊销，避免改密或禁用子账号后 SSE 仍长期持续推送
-                    let active = if principal.is_primary_admin {
+                    let active = if principal.is_primary_admin && principal.api_key_id.is_none() {
                         is_sse_principal_active(&state, &principal)
                     } else {
                         let st = state.clone();
@@ -828,7 +836,7 @@ async fn sse_handler(
 
 async fn serve_frontend(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
-    if path.starts_with("api/") {
+    if path == "api" || path.starts_with("api/") {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "API 接口不存在" }))).into_response();
     }
 

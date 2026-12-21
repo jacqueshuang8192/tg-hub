@@ -38,19 +38,29 @@ pub fn is_forbidden_webhook_ip(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => is_forbidden_v4(v4),
         IpAddr::V6(v6) => {
             let segs = v6.segments();
-            // 拦截 NAT64 知名合成前缀 64:ff9b::/96 映射的高危 IPv4 地址（如 64:ff9b::169.254.169.254 / 64:ff9b::127.0.0.1）
+            // 拦截 NAT64 知名合成前缀 (64:ff9b::/96) 与本地合成前缀 (64:ff9b:1::/48) 映射的高危 IPv4 地址
             if segs[0] == 0x0064
                 && segs[1] == 0xff9b
-                && segs[2] == 0
-                && segs[3] == 0
-                && segs[4] == 0
-                && segs[5] == 0
+                && ((segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0)
+                    || segs[2] == 0x0001)
             {
                 let embedded = std::net::Ipv4Addr::new(
                     (segs[6] >> 8) as u8,
                     (segs[6] & 0xff) as u8,
                     (segs[7] >> 8) as u8,
                     (segs[7] & 0xff) as u8,
+                );
+                if is_forbidden_v4(embedded) {
+                    return true;
+                }
+            }
+            // 拦截 6to4 (2002::/16) 中嵌入的高危 IPv4 地址（如 2002:7f00:0001:: / 2002:a9fe:a9fe::）
+            if segs[0] == 0x2002 {
+                let embedded = std::net::Ipv4Addr::new(
+                    (segs[1] >> 8) as u8,
+                    (segs[1] & 0xff) as u8,
+                    (segs[2] >> 8) as u8,
+                    (segs[2] & 0xff) as u8,
                 );
                 if is_forbidden_v4(embedded) {
                     return true;
@@ -66,6 +76,7 @@ pub fn is_forbidden_webhook_ip(ip: IpAddr) -> bool {
                     || v6.is_unspecified()
                     || v6.is_multicast()
                     || (segs[0] & 0xffc0) == 0xfe80
+                    || (segs[0] & 0xffc0) == 0xfec0
                     || v6 == AWS_IMDS_V6
             }
         }
@@ -250,10 +261,11 @@ fn build_http_client_for_url(
 }
 
 /// 构建并按代理签名进程级缓存用于访问外部 API / Telegram Bot API 的 HTTP 客户端
-/// （避免高频 AI 自动回复 / 频道洗稿 / Webhook 每次请求重建 TLS 与连接池）。
-fn build_telegram_bot_client(settings: &AppSettings) -> AppResult<reqwest::Client> {
+/// （避免高频 AI 自动回复 / 频道洗稿 / Webhook 每次请求重建 TLS 与连接池；
+/// 当显式开启全局代理但配置无效或建连器构造失败时严格 fail-closed 报错，绝不静默降级直连泄露源站真实 IP）。
+pub(crate) fn build_telegram_bot_client(settings: &AppSettings) -> AppResult<reqwest::Client> {
     static PROXY_CLIENT_CACHE: OnceLock<Mutex<Option<(String, reqwest::Client)>>> = OnceLock::new();
-    if let Ok(Some(proxy_cfg)) = global_proxy_from_settings(settings) {
+    if let Some(proxy_cfg) = global_proxy_from_settings(settings)? {
         let scheme = match proxy_cfg.proxy_type {
             ProxyType::Socks5 => "socks5h",
             ProxyType::Http => "http",
@@ -277,21 +289,20 @@ fn build_telegram_bot_client(settings: &AppSettings) -> AppResult<reqwest::Clien
                 }
             }
         }
-        if let Ok(mut p) = reqwest::Proxy::all(&proxy_url) {
-            if !proxy_cfg.username.is_empty() || !proxy_cfg.password.is_empty() {
-                p = p.basic_auth(&proxy_cfg.username, &proxy_cfg.password);
-            }
-            if let Ok(c) = reqwest::Client::builder()
-                .timeout(Duration::from_secs(30))
-                .redirect(reqwest::redirect::Policy::none())
-                .proxy(p)
-                .build()
-            {
-                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = Some((cache_key, c.clone()));
-                return Ok(c);
-            }
+        let mut p = reqwest::Proxy::all(&proxy_url)
+            .map_err(|e| AppError::bad_request(format!("全局代理配置无法用于外部请求: {e}")))?;
+        if !proxy_cfg.username.is_empty() || !proxy_cfg.password.is_empty() {
+            p = p.basic_auth(&proxy_cfg.username, &proxy_cfg.password);
         }
+        let c = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .proxy(p)
+            .build()
+            .map_err(|e| AppError::internal(format!("创建全局代理 HTTP 客户端失败: {e}")))?;
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((cache_key, c.clone()));
+        return Ok(c);
     }
     shared_direct_client()
 }
@@ -706,12 +717,29 @@ pub async fn send_notification(
                 .await
             {
                 Ok(resp) if resp.status().is_success() => {
-                    let suffix = if settings.proxy_mode == "proxy" {
-                        "（经全局代理）"
+                    // 消费小体积响应体以核验 Telegram Bot 逻辑状态并复用底层 HTTPS Keep-Alive 连接
+                    let body_bytes = read_bounded_response_bytes(resp, 4 * 1024, 5)
+                        .await
+                        .unwrap_or_default();
+                    let logical_err = serde_json::from_slice::<serde_json::Value>(&body_bytes)
+                        .ok()
+                        .filter(|v| v.get("ok").and_then(|o| o.as_bool()) == Some(false))
+                        .map(|v| {
+                            v.get("description")
+                                .and_then(|d| d.as_str())
+                                .unwrap_or("Telegram Bot 返回失败状态")
+                                .to_string()
+                        });
+                    if let Some(desc) = logical_err {
+                        errors.push(format!("Telegram Bot 拒绝发送: {desc}"));
                     } else {
-                        ""
-                    };
-                    delivered.push(format!("Telegram Bot 推送成功{suffix}"));
+                        let suffix = if settings.proxy_mode == "proxy" {
+                            "（经全局代理）"
+                        } else {
+                            ""
+                        };
+                        delivered.push(format!("Telegram Bot 推送成功{suffix}"));
+                    }
                 }
                 Ok(resp) => {
                     let code = resp.status().as_u16();

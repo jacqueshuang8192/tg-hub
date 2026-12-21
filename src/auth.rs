@@ -322,7 +322,9 @@ pub fn verify_password_hash(stored: &str, candidate: &str) -> bool {
 fn compute_pbkdf2_sha256(salt: &str, password: &str, iterations: u32) -> String {
     let mut dk = [0u8; 32];
     let _ = pbkdf2::pbkdf2::<Hmac<Sha256>>(password.as_bytes(), salt.as_bytes(), iterations, &mut dk);
-    hex::encode(dk)
+    let encoded = hex::encode(dk);
+    crate::telegram::account_ops::zeroize_slice(&mut dk);
+    encoded
 }
 
 fn compute_salted_sha256(salt: &str, password: &str) -> String {
@@ -669,7 +671,7 @@ pub async fn require_auth_middleware(
     let is_primary_admin =
         constant_time_eq(claims.sub.trim().as_bytes(), state.config.admin_username.as_bytes());
     let (effective_role, allowed_tags) = if is_primary_admin {
-        let expected_ver = state.token_version.load(Ordering::Relaxed);
+        let expected_ver = state.token_version.load(Ordering::Acquire);
         if claims.ver != expected_ver {
             return AppError::unauthorized("未登录或登录已过期，请重新登录").into_response();
         }
@@ -847,7 +849,7 @@ pub async fn login_handler(
     }
     let cfg_for_auth = state.config.clone();
     let storage_for_auth = state.storage.clone();
-    let global_ver = state.token_version.load(Ordering::Relaxed);
+    let global_ver = state.token_version.load(Ordering::Acquire);
 
     // 将 100,000 轮 PBKDF2 密码校验、哈希无感升级及默认口令状态检查一并卸载至阻塞线程池，防止卡顿 Tokio 异步工作线程
     enum AuthOutcome {
@@ -913,7 +915,14 @@ pub async fn login_handler(
                     is_default_password: false,
                 };
             }
+            return AuthOutcome::Invalid;
         }
+        // 不存在的用户名同样执行一轮等量 PBKDF2 拉伸，消除基于响应耗时的子账号用户名枚举侧信道
+        let _ = compute_pbkdf2_sha256(
+            "tg_panel_timing_equalize_salt",
+            &input_pass,
+            HASH_V3_PBKDF2_ITERATIONS,
+        );
         AuthOutcome::Invalid
     })
     .await
@@ -1012,7 +1021,7 @@ pub async fn me_handler(State(state): State<AppState>, req: Request) -> impl Int
         }));
     }
 
-    let expected_ver = state.token_version.load(Ordering::Relaxed);
+    let expected_ver = state.token_version.load(Ordering::Acquire);
     if let Some(tok) = extract_token_from_request(&req) {
         if let Some(claims) = verify_token_claims(&state.config, &tok) {
             let is_primary = constant_time_eq(
@@ -1138,7 +1147,7 @@ pub async fn change_password_handler(
     .map_err(|e| AppError::internal(format!("改密密码哈希线程异常: {e}")))??;
 
     if is_primary {
-        state.token_version.store(next_ver, Ordering::Relaxed);
+        state.token_version.store(next_ver, Ordering::Release);
     }
     let (token, _) = issue_token_with_role(
         &state.config,

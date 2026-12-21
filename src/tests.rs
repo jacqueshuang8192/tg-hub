@@ -34610,3 +34610,108 @@ async fn test_r198_telegram_ops_zeroize_rpc_errors_session_0600_and_watch_classi
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r199_security_headers_ssrf_6to4_proxy_fail_closed_and_empty_proxy_check() {
+    use crate::api::apply_default_security_headers;
+    use crate::models::{AppSettings, ScheduledJob};
+    use crate::notify::{build_telegram_bot_client, is_forbidden_webhook_ip, validate_webhook_url};
+    use crate::scheduler::execute_scheduled_job;
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+    use std::net::IpAddr;
+    use std::sync::Arc;
+
+    // 1. Default security headers include Permissions-Policy and X-Permitted-Cross-Domain-Policies without overwriting existing headers
+    let mut hdrs = axum::http::HeaderMap::new();
+    apply_default_security_headers(&mut hdrs);
+    assert_eq!(
+        hdrs.get("permissions-policy").and_then(|v| v.to_str().ok()),
+        Some("camera=(), microphone=(), geolocation=()")
+    );
+    assert_eq!(
+        hdrs.get("x-permitted-cross-domain-policies")
+            .and_then(|v| v.to_str().ok()),
+        Some("none")
+    );
+    assert_eq!(
+        hdrs.get(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+
+    // 2. SSRF guard blocks 6to4 IPv6, local-use NAT64 (64:ff9b:1::/48) and deprecated IPv6 site-local (fec0::/10)
+    for bad in [
+        "2002:7f00:0001::1",
+        "2002:a9fe:a9fe::1",
+        "2002:6464:64c8::1",
+        "64:ff9b:1::127.0.0.1",
+        "64:ff9b:1::169.254.169.254",
+        "fec0::1",
+    ] {
+        let ip: IpAddr = bad.parse().expect("valid IPv6 literal");
+        assert!(
+            is_forbidden_webhook_ip(ip),
+            "expected {bad} to be blocked as forbidden webhook IP"
+        );
+    }
+    assert!(validate_webhook_url("http://[2002:a9fe:a9fe::1]/latest/meta-data/").is_err());
+    assert!(validate_webhook_url("http://[64:ff9b:1::169.254.169.254]/").is_err());
+    assert!(validate_webhook_url("http://[fec0::1]/").is_err());
+    // Legitimate public 6to4 / public IPv6 must remain allowed
+    let pub_6to4: IpAddr = "2002:0101:0101::1".parse().unwrap();
+    assert!(!is_forbidden_webhook_ip(pub_6to4));
+
+    // 3. Global proxy mode fails closed (never silently falls back to direct IP when proxy settings are invalid)
+    let mut bad_proxy_settings = AppSettings::default();
+    bad_proxy_settings.proxy_mode = "proxy".into();
+    bad_proxy_settings.proxy_host = "".into();
+    bad_proxy_settings.proxy_port = 0;
+    assert!(
+        build_telegram_bot_client(&bad_proxy_settings).is_err(),
+        "proxy_mode=proxy with invalid host/port must fail closed instead of leaking direct IP"
+    );
+    let mut direct_settings = AppSettings::default();
+    direct_settings.proxy_mode = "direct".into();
+    assert!(build_telegram_bot_client(&direct_settings).is_ok());
+
+    // 4. Scheduled proxy_check skips gracefully when proxy pool is empty (no 0-item ghost task)
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r199_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let pool = Arc::new(HistoryClientPool::new());
+    let mgr = TaskManager::new(Arc::clone(&st), tmp.join("uploads"), pool, sse_tx);
+    let now = crate::storage::now_str();
+    let job = ScheduledJob {
+        id: "sched_proxy_empty_r199".into(),
+        name: "空池代理巡检".into(),
+        job_type: "proxy_check".into(),
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "08:00".into(),
+        enabled: true,
+        payload: serde_json::json!({ "auto_replace": true, "notify": false }),
+        last_run_at: String::new(),
+        last_status: String::new(),
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    st.upsert_scheduled_job(&job).unwrap();
+    let msg = execute_scheduled_job(&job, &st, &mgr, true).unwrap();
+    assert!(msg.contains("代理资产池为空"), "got: {msg}");
+    assert!(
+        st.list_tasks(None).unwrap().is_empty(),
+        "empty proxy_check must not create a 0-item task"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

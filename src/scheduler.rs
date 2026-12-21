@@ -464,6 +464,15 @@ pub fn clear_pending_auto_deletes(storage: &Storage) -> usize {
     removed
 }
 
+/// RAII 并发重入原子标志守卫：离开作用域（含取消或异常 panic）时自动复位为 `false`。
+struct AtomicFlagGuard(Arc<AtomicBool>);
+
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// 启动后台常驻调度器协程，每 20 秒巡检一次：
 /// 1. 触发到期的一次性或每日循环计划任务（群发 / 登录检测 / 双向检测）；
 /// 2. 主动回收闲置超过 180 秒的聊天连接池会话与过期手机号登录态；
@@ -481,8 +490,9 @@ pub fn spawn_scheduler(
         let mut last_cache_clean: Option<Instant> = None;
         let mut last_expiry_check: Option<Instant> = None;
         let mut last_followup_check: Option<Instant> = None;
-        // 避免每小时磁盘缓存/日志维护阻塞 20s 调度主循环，并防止慢盘下重叠触发
+        // 避免每小时磁盘缓存/日志维护阻塞 20s 调度主循环，并防止慢盘下重叠触发；同时串行化定时自毁撤回批次
         let cache_clean_running = Arc::new(AtomicBool::new(false));
+        let auto_delete_running = Arc::new(AtomicBool::new(false));
         // 避免到期复检若因网络抖动或 @SpamBot 延迟释放而反复刷屏：每个账号 2 小时内仅自动复检一次
         let mut expiry_recheck_cooldown: HashMap<String, Instant> = HashMap::new();
         loop {
@@ -504,14 +514,22 @@ pub fn spawn_scheduler(
             }
             phone_logins.cleanup_expired().await;
 
-            // 1.5 消费持久化队列中已到期的群发定时自毁撤回（跨容器重启不丢失；停机时未处理条目自动回队）
-            let due_deletes = pop_due_auto_deletes(&storage, chrono::Utc::now().timestamp(), 24);
-            if !due_deletes.is_empty() {
-                let st_del = Arc::clone(&storage);
-                let tasks_del = Arc::clone(&tasks);
-                let cancel_del = cancel.clone();
-                tokio::spawn(async move {
-                    let settings = st_del.get_settings().unwrap_or_default();
+            // 1.5 消费持久化队列中已到期的群发定时自毁撤回（跨容器重启不丢失；停机时未处理条目自动回队；单批次串行防重叠）
+            if auto_delete_running
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let due_deletes = pop_due_auto_deletes(&storage, chrono::Utc::now().timestamp(), 24);
+                if due_deletes.is_empty() {
+                    auto_delete_running.store(false, Ordering::Release);
+                } else {
+                    let st_del = Arc::clone(&storage);
+                    let tasks_del = Arc::clone(&tasks);
+                    let cancel_del = cancel.clone();
+                    let del_flag = Arc::clone(&auto_delete_running);
+                    tokio::spawn(async move {
+                        let _flag_guard = AtomicFlagGuard(del_flag);
+                        let settings = st_del.get_settings().unwrap_or_default();
                     let mut iter = due_deletes.into_iter();
                     while let Some(item) = iter.next() {
                         if cancel_del.is_cancelled() {
@@ -708,7 +726,8 @@ pub fn spawn_scheduler(
                             }
                         }
                     }
-                });
+                    });
+                }
             }
 
             // 2. Check due scheduled jobs
@@ -790,6 +809,7 @@ pub fn spawn_scheduler(
                 let uploads_dir = cfg.uploads_dir();
                 let running_flag = Arc::clone(&cache_clean_running);
                 tokio::spawn(async move {
+                    let _flag_guard = AtomicFlagGuard(running_flag);
                     let _ = tokio::task::spawn_blocking(move || {
                         if let Ok(settings) = st_bg.get_settings() {
                             let protected = st_bg.collect_referenced_upload_paths();
@@ -832,7 +852,6 @@ pub fn spawn_scheduler(
                         }
                     })
                     .await;
-                    running_flag.store(false, Ordering::Release);
                 });
             }
 
@@ -1806,17 +1825,21 @@ pub(crate) fn execute_scheduled_job(
                     notify: true,
                 });
             let total = storage.list_proxy_pool().map(|v| v.len()).unwrap_or(0);
-            let name = format!("[定时] {}", job.name);
-            serde_json::to_value(cfg)
-                .map_err(|e| {
-                    crate::error::AppError::internal(format!("序列化代理巡检配置失败: {e}"))
-                })
-                .and_then(|val| {
-                    let tagged = tag_scheduled_payload(val, &job.id);
-                    tasks
-                        .start_task(name, TaskKind::ProxyCheck, tagged, total)
-                        .map(|t| format!("已启动代理池巡检任务 ({})", &t.id[..8]))
-                })
+            if total == 0 {
+                Ok("代理资产池为空，本轮跳过巡检".to_string())
+            } else {
+                let name = format!("[定时] {}", job.name);
+                serde_json::to_value(cfg)
+                    .map_err(|e| {
+                        crate::error::AppError::internal(format!("序列化代理巡检配置失败: {e}"))
+                    })
+                    .and_then(|val| {
+                        let tagged = tag_scheduled_payload(val, &job.id);
+                        tasks
+                            .start_task(name, TaskKind::ProxyCheck, tagged, total)
+                            .map(|t| format!("已启动代理池巡检任务 ({})", &t.id[..8]))
+                    })
+            }
         }
         "lead_followup" => {
             match serde_json::from_value::<LeadFollowupSchedulePayload>(job.payload.clone()) {
