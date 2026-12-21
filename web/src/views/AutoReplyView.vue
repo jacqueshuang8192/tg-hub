@@ -105,6 +105,7 @@ const ruleStatusFilter = ref<'all' | 'enabled' | 'disabled' | 'ai'>('all')
 const ruleSearchQuery = ref('')
 const resettingRuleStats = ref(false)
 const importingRules = ref(false)
+const batchTogglingRules = ref(false)
 const togglingRuleId = ref('')
 const deletingRuleId = ref('')
 const taskActionBusyId = ref('')
@@ -148,6 +149,48 @@ const sortedAutoReplyRules = computed(() => {
   }
   return filtered.sort((a, b) => a.priority - b.priority)
 })
+
+const enabledVisibleRules = computed(() => sortedAutoReplyRules.value.filter((r) => r.enabled))
+const disabledVisibleRules = computed(() => sortedAutoReplyRules.value.filter((r) => !r.enabled))
+const hasRuleFilters = computed(
+  () => Boolean(ruleSearchQuery.value.trim() || ruleStatusFilter.value !== 'all'),
+)
+
+function resetRuleFilters() {
+  ruleSearchQuery.value = ''
+  ruleStatusFilter.value = 'all'
+}
+
+async function batchToggleVisibleRules(enable: boolean) {
+  if (batchTogglingRules.value) return
+  const targets = enable ? disabledVisibleRules.value : enabledVisibleRules.value
+  if (targets.length === 0) return
+  const ok = await askConfirm({
+    title: enable ? `批量启用 ${targets.length} 条自动回复规则` : `批量停用 ${targets.length} 条自动回复规则`,
+    message: enable
+      ? `确定立即启用当前${hasRuleFilters.value ? '筛选范围内的' : '全部已停用的'} ${targets.length} 条规则？运行中的自动回复任务将即时热加载生效。`
+      : `确定立即停用当前${hasRuleFilters.value ? '筛选范围内的' : '全部启用中的'} ${targets.length} 条规则？（适用于活动切换、话术修改或维护止停，可随时一键恢复）`,
+    confirmText: enable ? '确认全部启用' : '确认全部停用',
+    danger: !enable,
+  })
+  if (!ok) return
+  batchTogglingRules.value = true
+  try {
+    const res = await api.batchToggleAutoReplyRules(
+      enable,
+      hasRuleFilters.value ? targets.map((r) => r.id) : [],
+    )
+    await refreshAutoReplyRules()
+    toast(
+      `已${enable ? '启用' : '停用'} ${res.updated} 条自动回复规则`,
+      res.updated > 0 ? 'success' : 'info',
+    )
+  } catch (e: any) {
+    toast(e.message || '批量切换规则状态失败', 'error')
+  } finally {
+    batchTogglingRules.value = false
+  }
+}
 
 function exportRulesJson() {
   if (store.autoReplyRules.length === 0) return toast('当前没有可导出的自动回复规则', 'info')
@@ -1062,6 +1105,28 @@ function crmStatusLabel(st?: string): string {
                 </button>
               </div>
               <button
+                v-if="enabledVisibleRules.length > 0"
+                type="button"
+                class="btn btn-xs"
+                :disabled="batchTogglingRules"
+                title="一键停用当前筛选范围内的全部启用规则（运行中监听任务自动热更新）"
+                @click="batchToggleVisibleRules(false)"
+              >
+                <Power class="h-3 w-3 text-amber-600 dark:text-amber-400" />
+                全部停用 ({{ enabledVisibleRules.length }})
+              </button>
+              <button
+                v-if="disabledVisibleRules.length > 0"
+                type="button"
+                class="btn btn-xs"
+                :disabled="batchTogglingRules"
+                title="一键启用当前筛选范围内的全部停用规则"
+                @click="batchToggleVisibleRules(true)"
+              >
+                <Power class="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                全部启用 ({{ disabledVisibleRules.length }})
+              </button>
+              <button
                 v-if="totalRuleHits > 0"
                 type="button"
                 class="btn btn-xs"
@@ -1097,13 +1162,18 @@ function crmStatusLabel(st?: string): string {
                 {{ tab.l }}
               </button>
             </div>
-            <div class="relative w-56 max-w-full">
-              <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
-              <input
-                v-model="ruleSearchQuery"
-                class="input !py-1 !pl-8 !text-xs"
-                placeholder="筛选规则名 / 关键词 / 话术…"
-              />
+            <div class="flex items-center gap-1.5">
+              <div class="relative w-56 max-w-full">
+                <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+                <input
+                  v-model="ruleSearchQuery"
+                  class="input !py-1 !pl-8 !text-xs"
+                  placeholder="筛选规则名 / 关键词 / 话术…"
+                />
+              </div>
+              <button v-if="hasRuleFilters" type="button" class="btn btn-ghost btn-xs" @click="resetRuleFilters">
+                重置
+              </button>
             </div>
           </div>
 

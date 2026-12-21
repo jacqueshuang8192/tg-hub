@@ -1695,20 +1695,24 @@ pub async fn save_auto_reply_rule(
         "any" => "any".to_string(),
         _ => "contains".to_string(),
     };
+    let mut seen_kw = HashSet::new();
     let keywords: Vec<String> = req
         .keywords
         .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .map(|s| s.trim().chars().take(200).collect::<String>())
+        .filter(|s| !s.is_empty() && seen_kw.insert(s.clone()))
+        .take(100)
         .collect();
     if match_mode != "any" && keywords.is_empty() {
         return Err(AppError::bad_request("非兜底模式请至少填写一个触发关键词"));
     }
+    let mut seen_ex = HashSet::new();
     let exclude_keywords: Vec<String> = req
         .exclude_keywords
         .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .map(|s| s.trim().chars().take(200).collect::<String>())
+        .filter(|s| !s.is_empty() && seen_ex.insert(s.clone()))
+        .take(100)
         .collect();
     if match_mode == "regex" {
         let wo = WatchOptions {
@@ -1840,6 +1844,64 @@ pub async fn toggle_auto_reply_rule(
         &principal.username,
     );
     Ok(Json(updated))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchToggleAutoReplyRulesReq {
+    pub enabled: bool,
+    #[serde(default)]
+    pub ids: Vec<String>,
+}
+
+/// 批量启用或停用自动回复规则（适用于活动切换、话术更新或维护窗口快速止停，幂等执行并写入操作人审计日志）。
+pub async fn batch_toggle_auto_reply_rules(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<BatchToggleAutoReplyRulesReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let filter_ids: HashSet<String> = req
+        .ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(500)
+        .collect();
+    let rules = state.storage.list_auto_reply_rules()?;
+    let mut updated = 0usize;
+    let mut skipped = 0usize;
+    for r in rules {
+        if !filter_ids.is_empty() && !filter_ids.contains(&r.id) {
+            continue;
+        }
+        if r.enabled == req.enabled {
+            skipped += 1;
+            continue;
+        }
+        if state.storage.toggle_auto_reply_rule(&r.id, req.enabled)?.is_some() {
+            updated += 1;
+        }
+    }
+    let action = if req.enabled {
+        "批量启用自动回复规则"
+    } else {
+        "批量停用自动回复规则"
+    };
+    state.tasks.append_audit_log(
+        "-",
+        action,
+        "成功",
+        &format!(
+            "已{} {updated} 条规则（无需变更 {skipped} 条）",
+            if req.enabled { "启用" } else { "停用" }
+        ),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "enabled": req.enabled,
+        "updated": updated,
+        "skipped": skipped,
+    })))
 }
 
 pub async fn delete_auto_reply_rule(

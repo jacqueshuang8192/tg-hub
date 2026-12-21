@@ -367,7 +367,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <p class="mt-2.5 text-xs text-slate-500">{{ note }}</p>
+      <p class="mt-2.5 text-xs text-[var(--muted)]">{{ note }}</p>
 
       <div class="mt-4 space-y-3.5">
         <div class="grid grid-cols-2 gap-3">
@@ -500,7 +500,7 @@ onBeforeUnmount(() => {
               {{ qrSecondsLeft > 0 ? `${qrSecondsLeft} 秒后自动刷新` : '自动刷新中…' }}
             </span>
           </div>
-          <ol class="space-y-0.5 text-center text-[11.5px] text-slate-500">
+          <ol class="space-y-0.5 text-center text-[11.5px] text-[var(--muted)]">
             <li>1. 打开手机端 Telegram → <strong>设置（Settings）</strong></li>
             <li>2. 点击 <strong>设备（Devices）</strong> → <strong>连接桌面设备（Link Desktop Device）</strong></li>
             <li>3. 对准上方二维码扫一扫即可完成安全导入</li>
@@ -516,7 +516,7 @@ onBeforeUnmount(() => {
           v-if="stage === 'code_sent' || stage === 'password_required'"
           class="rounded-[6px] bg-[var(--accent-soft)] p-3.5"
         >
-          <label class="mb-1.5 block text-xs font-semibold text-[#1e56d9]">
+          <label class="mb-1.5 block text-xs font-semibold text-[var(--accent)]">
             {{ stage === 'password_required' ? '请输入两步验证（2FA）密码' : '请输入 Telegram 登录验证码' }}
           </label>
           <input

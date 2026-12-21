@@ -1477,6 +1477,14 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ enabled }),
     }),
+  batchToggleAutoReplyRules: (enabled: boolean, ids: string[] = []) =>
+    request<{ ok: boolean; enabled: boolean; updated: number; skipped: number }>(
+      '/api/auto-reply/rules/batch-toggle',
+      {
+        method: 'POST',
+        body: JSON.stringify({ enabled, ids }),
+      },
+    ),
   deleteAutoReplyRule: (id: string) =>
     request<{ ok: boolean }>(`/api/auto-reply/rules/${id}`, { method: 'DELETE' }),
   resetAutoReplyRuleStats: (rule_id?: string) =>

@@ -17184,3 +17184,195 @@ fn test_round103_lead_pool_search_matches_last_variant_and_source_group() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round104_batch_toggle_auto_reply_rules_and_keyword_bounds() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+
+    use crate::api::AppState;
+    use crate::api::direct::{
+        BatchToggleAutoReplyRulesReq, SaveAutoReplyRuleReq, batch_toggle_auto_reply_rules,
+        save_auto_reply_rule,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter, role_allows_route};
+    use crate::config::AppConfig;
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. support 角色必须可调用 /auto-reply/rules/batch-toggle
+    assert!(role_allows_route(
+        "support",
+        "POST",
+        "/auto-reply/rules/batch-toggle"
+    ));
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r104_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("tg_panel.sqlite3"),
+            tmp.join("detection_sent.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18104,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "round104_test_secret_123456789012345".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let support_p = AuthPrincipal {
+        username: "cs_alice".into(),
+        role: "support".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        allowed_tags: vec![],
+        api_key_id: None,
+    };
+
+    // 2. 保存超量、重复与超长关键词的规则应自动去重截断到上限（<= 100 条，单条 <= 200 字符）
+    let mut huge_kws: Vec<String> = (0..130).map(|i| format!("kw_{i}")).collect();
+    huge_kws.push("kw_0".into()); // 重复项
+    huge_kws[0] = "a".repeat(260);
+    let Json(r1) = save_auto_reply_rule(
+        State(state.clone()),
+        Extension(support_p.clone()),
+        Json(SaveAutoReplyRuleReq {
+            id: None,
+            name: "规则A".into(),
+            enabled: true,
+            priority: 10,
+            match_mode: "contains".into(),
+            keywords: huge_kws,
+            exclude_keywords: vec!["ban".into(), "ban".into()],
+            reply_text: "您好，请问有什么可以帮您？".into(),
+            parse_mode: "plain".into(),
+            image_path: None,
+            file_path: None,
+            no_webpage: false,
+            notify_on_hit: false,
+            cooldown_minutes: 30,
+            ai_enabled: false,
+            ai_prompt: String::new(),
+            auto_lead_tag: String::new(),
+            auto_lead_status: String::new(),
+            auto_assign_to: String::new(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r1.keywords.len(), 100);
+    assert_eq!(r1.keywords[0].chars().count(), 200);
+    assert_eq!(r1.exclude_keywords.len(), 1);
+
+    let Json(r2) = save_auto_reply_rule(
+        State(state.clone()),
+        Extension(support_p.clone()),
+        Json(SaveAutoReplyRuleReq {
+            id: None,
+            name: "规则B".into(),
+            enabled: true,
+            priority: 20,
+            match_mode: "any".into(),
+            keywords: vec![],
+            exclude_keywords: vec![],
+            reply_text: "欢迎咨询".into(),
+            parse_mode: "plain".into(),
+            image_path: None,
+            file_path: None,
+            no_webpage: false,
+            notify_on_hit: false,
+            cooldown_minutes: 60,
+            ai_enabled: false,
+            ai_prompt: String::new(),
+            auto_lead_tag: String::new(),
+            auto_lead_status: String::new(),
+            auto_assign_to: String::new(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(r2.enabled);
+
+    // 3. 按指定 ids 仅停用规则A
+    let Json(res1) = batch_toggle_auto_reply_rules(
+        State(state.clone()),
+        Extension(support_p.clone()),
+        Json(BatchToggleAutoReplyRulesReq {
+            enabled: false,
+            ids: vec![r1.id.clone()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res1["updated"].as_u64(), Some(1));
+    assert_eq!(res1["skipped"].as_u64(), Some(0));
+
+    // 4. 全量停用（ids=[]）：规则A 已停用计入 skipped，规则B 新停用计入 updated
+    let Json(res2) = batch_toggle_auto_reply_rules(
+        State(state.clone()),
+        Extension(support_p.clone()),
+        Json(BatchToggleAutoReplyRulesReq {
+            enabled: false,
+            ids: vec![],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res2["updated"].as_u64(), Some(1));
+    assert_eq!(res2["skipped"].as_u64(), Some(1));
+
+    // 5. 全量恢复启用（ids=[]）：两条全部恢复
+    let Json(res3) = batch_toggle_auto_reply_rules(
+        State(state.clone()),
+        Extension(support_p),
+        Json(BatchToggleAutoReplyRulesReq {
+            enabled: true,
+            ids: vec![],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res3["updated"].as_u64(), Some(2));
+    assert_eq!(res3["skipped"].as_u64(), Some(0));
+
+    let all = state.storage.list_auto_reply_rules().unwrap();
+    assert!(all.iter().all(|r| r.enabled));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

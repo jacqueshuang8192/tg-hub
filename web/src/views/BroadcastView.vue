@@ -649,10 +649,10 @@ async function del(id: string) {
             {{ t.account_label }} → {{ t.group_title }}
             <template v-if="t.topic_id"> #{{ t.topic_id }}</template>
           </span>
-          <span v-if="targets.length > 10" class="text-slate-400">…等共 {{ targets.length }} 个</span>
+          <span v-if="targets.length > 10" class="text-[var(--muted)]">…等共 {{ targets.length }} 个</span>
           <button
             type="button"
-            class="ml-auto text-xs font-medium text-[#1e56d9] hover:underline"
+            class="ml-auto text-xs font-medium text-[var(--accent)] hover:underline"
             @click="showTopicEditor = !showTopicEditor"
           >
             {{ showTopicEditor ? '收起话题 ID 配置' : 'Forum 子话题 ID 配置' }}
@@ -749,7 +749,7 @@ async function del(id: string) {
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">活跃时段（留空全天）</label>
           <div class="flex items-center gap-1">
             <input v-model="activeStart" type="time" class="input !px-1.5 !text-xs" title="开始发送时间" />
-            <span class="text-xs text-slate-400">~</span>
+            <span class="text-xs text-[var(--muted)]">~</span>
             <input v-model="activeEnd" type="time" class="input !px-1.5 !text-xs" title="停止休眠时间" />
           </div>
         </div>
@@ -774,12 +774,12 @@ async function del(id: string) {
             </button>
             <button
               type="button"
-              class="text-xs text-[#1e56d9] hover:underline"
+              class="text-xs text-[var(--accent)] hover:underline"
               @click="showAltTexts = !showAltTexts"
             >
               {{ showAltTexts ? '隐藏多文案轮播池' : `多文案轮播池${parsedAltTexts.length ? ` (+${parsedAltTexts.length})` : ''}` }}
             </button>
-            <span class="text-slate-400">格式：</span>
+            <span class="text-[var(--muted)]">格式：</span>
             <AppSelect
               v-model="parseMode"
               :options="[
@@ -797,7 +797,7 @@ async function del(id: string) {
         <MessageTemplateBar v-model="text" category="broadcast" />
         <textarea v-model="text" rows="4" class="textarea" placeholder="请输入要群发的公告或消息内容，支持 {词A|词B} 随机化与 {{group_title}} 变量…"></textarea>
         <div v-if="showAltTexts" class="space-y-1">
-          <label class="block text-xs text-slate-500">
+          <label class="block text-xs text-[var(--muted)]">
             备用轮播文案池（选填，用单独一行 <code>---</code> 分隔多套文案；发往不同群组/轮次自动轮换防同质化风控）
           </label>
           <textarea
@@ -812,7 +812,7 @@ async function del(id: string) {
         <div>
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">单条频道消息链接</label>
           <input v-model="link" class="input mono" placeholder="https://t.me/channelname/123 或 https://t.me/c/123456789/12" />
-          <p class="mt-1 text-xs text-slate-500">转发保留原消息格式；链接需含消息编号，私有频道需对应账号已加入。</p>
+          <p class="mt-1 text-xs text-[var(--muted)]">转发保留原消息格式；链接需含消息编号，私有频道需对应账号已加入。</p>
         </div>
         <label class="flex cursor-pointer items-center gap-2 text-xs text-[var(--ink)]">
           <input type="checkbox" v-model="dropAuthor" />
@@ -844,7 +844,7 @@ async function del(id: string) {
           </div>
           <label class="dropzone flex min-w-[240px] flex-1 cursor-pointer flex-col justify-center px-4 py-4">
             <span class="flex items-center gap-1.5 text-xs font-medium text-[var(--ink)]">
-              <FileUp class="h-4 w-4 text-slate-400" />
+              <FileUp class="h-4 w-4 text-[var(--muted)]" />
               {{
                 uploadingMedia
                   ? '附件上传中…'
@@ -875,7 +875,7 @@ async function del(id: string) {
             </button>
             <button
               type="button"
-              class="text-xs text-[#1e56d9] hover:underline"
+              class="text-xs text-[var(--accent)] hover:underline"
               @click="showAltTexts = !showAltTexts"
             >
               {{ showAltTexts ? '隐藏多配文轮播' : `多配文轮播${parsedAltTexts.length ? ` (+${parsedAltTexts.length})` : ''}` }}
@@ -895,7 +895,7 @@ async function del(id: string) {
         </div>
         <textarea v-model="text" rows="3" class="textarea" placeholder="视频/文档附带说明文字（选填，最多 1024 字符单位，支持 Spintax 与 {{group_title}}）"></textarea>
         <div v-if="showAltTexts" class="space-y-1">
-          <label class="block text-xs text-slate-500">
+          <label class="block text-xs text-[var(--muted)]">
             备用配文轮播池（用单独一行 <code>---</code> 分隔多套配文）
           </label>
           <textarea
@@ -925,7 +925,7 @@ async function del(id: string) {
           </div>
           <label class="dropzone flex min-w-[240px] flex-1 cursor-pointer flex-col justify-center px-4 py-4">
             <span class="flex items-center gap-1.5 text-xs font-medium text-[var(--ink)]">
-              <ImagePlus class="h-4 w-4 text-slate-400" />
+              <ImagePlus class="h-4 w-4 text-[var(--muted)]" />
               {{ uploadingImg ? '图片上传中…' : '点击选择单张或多张配图（上传多张时按群轮换防重复）' }}
             </span>
             <input type="file" multiple accept="image/*" class="hidden" @change="onUploadPhotos" />
@@ -946,7 +946,7 @@ async function del(id: string) {
             </button>
             <button
               type="button"
-              class="text-xs text-[#1e56d9] hover:underline"
+              class="text-xs text-[var(--accent)] hover:underline"
               @click="showAltTexts = !showAltTexts"
             >
               {{ showAltTexts ? '隐藏多配文轮播' : `多配文轮播${parsedAltTexts.length ? ` (+${parsedAltTexts.length})` : ''}` }}
@@ -966,7 +966,7 @@ async function del(id: string) {
         </div>
         <textarea v-model="text" rows="3" class="textarea" placeholder="图片配文（选填，最多 1024 字符单位，支持 {词A|词B} 与 {{group_title}} 变量）"></textarea>
         <div v-if="showAltTexts" class="space-y-1">
-          <label class="block text-xs text-slate-500">
+          <label class="block text-xs text-[var(--muted)]">
             备用配文轮播池（用单独一行 <code>---</code> 分隔多套配文）
           </label>
           <textarea
@@ -1045,7 +1045,7 @@ async function del(id: string) {
               max="10000"
               class="input tabular-nums !w-20 !py-1 !text-xs"
             />
-            <span class="text-slate-400">条（0=不限）</span>
+            <span class="text-[var(--muted)]">条（0=不限）</span>
           </label>
           <label
             class="flex items-center gap-1.5"
@@ -1066,7 +1066,7 @@ async function del(id: string) {
               max="86400"
               class="input tabular-nums !w-20 !py-1 !text-xs"
             />
-            <span class="text-slate-400">秒</span>
+            <span class="text-[var(--muted)]">秒</span>
           </label>
         </div>
         <div class="flex flex-wrap items-center gap-2">
@@ -1201,7 +1201,7 @@ async function del(id: string) {
             </div>
           </div>
           <div class="flex flex-wrap items-center gap-1.5 text-xs">
-            <span class="text-slate-500">星期（不选=每天）：</span>
+            <span class="text-[var(--muted)]">星期（不选=每天）：</span>
             <button
               v-for="w in [
                 { d: 1, l: '一' },

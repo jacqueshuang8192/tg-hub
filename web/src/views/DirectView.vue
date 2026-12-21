@@ -1086,7 +1086,7 @@ async function del(id: string) {
             </label>
           </div>
           <div v-if="saveToLeadPool || captureOnly" class="flex items-center gap-1.5">
-            <span class="text-slate-500">入池标签：</span>
+            <span class="text-[var(--muted)]">入池标签：</span>
             <input
               v-model="leadTag"
               class="input !h-7 !w-36 !bg-[var(--surface)] !text-xs"
@@ -1162,7 +1162,7 @@ async function del(id: string) {
           </label>
           <div class="flex items-center gap-1">
             <input v-model="activeStart" type="time" class="input !w-28 !px-1.5 !text-xs" title="开始发送时间" />
-            <span class="text-xs text-slate-400">~</span>
+            <span class="text-xs text-[var(--muted)]">~</span>
             <input v-model="activeEnd" type="time" class="input !w-28 !px-1.5 !text-xs" title="停止休眠时间" />
           </div>
         </div>
@@ -1191,7 +1191,7 @@ async function del(id: string) {
         <textarea v-model="text" rows="3" class="textarea" placeholder="请输入要发送的私信内容，支持 {词A|词B} 随机化与 {{name}} 变量…"></textarea>
         <div>
           <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
-            <label class="block text-[11.5px] font-medium text-slate-500">
+            <label class="block text-[11.5px] font-medium text-[var(--muted)]">
               多文案轮播候选池（选填，用单独一行 <code class="mono">---</code> 分隔多套话术，按序号轮换防同质化）
             </label>
             <button
@@ -1231,7 +1231,7 @@ async function del(id: string) {
           </div>
           <label class="dropzone flex min-w-[220px] flex-1 cursor-pointer flex-col justify-center px-4 py-3.5">
             <span class="flex items-center gap-1.5 text-xs font-medium text-[var(--ink)]">
-              <ImagePlus class="h-4 w-4 text-slate-400" />
+              <ImagePlus class="h-4 w-4 text-[var(--muted)]" />
               {{ uploadingImg ? '图片上传中…' : '选择单张或多张私信配图（自动轮换）' }}
             </span>
             <input type="file" multiple accept="image/*" class="hidden" @change="onUploadPhotos" />
@@ -1277,7 +1277,7 @@ async function del(id: string) {
           </div>
           <label class="dropzone flex min-w-[220px] flex-1 cursor-pointer flex-col justify-center px-4 py-3.5">
             <span class="flex items-center gap-1.5 text-xs font-medium text-[var(--ink)]">
-              <FileUp class="h-4 w-4 text-slate-400" />
+              <FileUp class="h-4 w-4 text-[var(--muted)]" />
               {{ uploadingMedia ? '附件上传中…' : '选择私信视频 / PDF 资料 / 文档（最大 25MB，多目标秒复用）' }}
             </span>
             <input
@@ -1398,7 +1398,7 @@ async function del(id: string) {
               </td>
               <td class="text-xs text-[var(--ink-secondary)]">
                 {{ t.summary }}
-                <span v-if="t.countdown" class="tabular-nums ml-1 font-medium text-[#1e56d9]">· {{ t.countdown }}</span>
+                <span v-if="t.countdown" class="tabular-nums ml-1 font-medium text-[var(--accent)]">· {{ t.countdown }}</span>
               </td>
               <td class="text-right">
                 <div class="inline-flex flex-wrap justify-end gap-1.5">

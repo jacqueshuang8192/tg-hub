@@ -96,8 +96,13 @@ curl -s -X POST "${base}/api/kb/test" \\
 curl -s "${base}/api/groups/directory" \\
   -H "X-API-Key: tghub_YOUR_API_KEY"
 
-# 5. 紧急维护窗口批量暂停 / 恢复全部定时计划（支持传 ids 精确指定）
+# 5. 紧急维护窗口批量暂停 / 恢复全部定时计划或自动回复规则（均支持传 ids 精确指定）
 curl -s -X POST "${base}/api/schedules/batch-toggle" \\
+  -H "Content-Type: application/json" \\
+  -H "X-API-Key: tghub_YOUR_API_KEY" \\
+  -d '{"enabled":false}'
+
+curl -s -X POST "${base}/api/auto-reply/rules/batch-toggle" \\
   -H "Content-Type: application/json" \\
   -H "X-API-Key: tghub_YOUR_API_KEY" \\
   -d '{"enabled":false}'

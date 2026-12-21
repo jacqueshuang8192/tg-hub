@@ -183,7 +183,7 @@ async function submitTagsModal() {
       </div>
 
       <div v-if="allTagsWithCounts.length > 0" class="space-y-1.5">
-        <div class="text-[11px] font-medium text-slate-500">
+        <div class="text-[11px] font-medium text-[var(--muted)]">
           {{
             !targetAccount && tagBatchMode === 'replace'
               ? '点击「- 标签」填入移除框，「+ 标签」填入追加新标签框：'

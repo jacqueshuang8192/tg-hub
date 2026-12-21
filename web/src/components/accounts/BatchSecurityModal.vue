@@ -259,7 +259,7 @@ useEscapeKey(
       </div>
 
       <div class="flex items-center justify-between gap-2 border-t border-[var(--line-subtle)] px-6 py-3.5">
-        <span class="flex items-center gap-1 text-[11px] text-slate-400">
+        <span class="flex items-center gap-1 text-[11px] text-[var(--muted)]">
           <ShieldOff class="h-3.5 w-3.5" />
           仅超级管理员可执行批量安全加固
         </span>

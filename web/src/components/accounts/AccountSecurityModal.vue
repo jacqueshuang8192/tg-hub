@@ -305,7 +305,7 @@ useEscapeKey(
             >
               清除 / 关闭 2FA
             </button>
-            <span v-else class="text-xs text-slate-400">设置 2FA 可有效防止账号被其他设备盗用</span>
+            <span v-else class="text-xs text-[var(--muted)]">设置 2FA 可有效防止账号被其他设备盗用</span>
             <button class="btn btn-primary btn-sm" :disabled="twoFaBusy" @click="submitTwoFaUpdate(false)">
               {{ twoFaBusy ? '提交中…' : twoFaStatus.has_password ? '修改 2FA 密码' : '开启并设置 2FA' }}
             </button>
