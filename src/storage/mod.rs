@@ -2992,11 +2992,11 @@ impl Storage {
                 ConnectionMode::Proxy
                     if !acc.connection.addr.trim().is_empty() && acc.connection.port > 0 =>
                 {
-                    Some(format!(
-                        "{}://{}:{}",
-                        acc.connection.proxy_type.as_str(),
-                        acc.connection.addr.trim().to_ascii_lowercase(),
-                        acc.connection.port
+                    Some(crate::models::format_proxy_endpoint_key(
+                        acc.connection.proxy_type,
+                        &acc.connection.addr,
+                        acc.connection.port,
+                        &acc.connection.username,
                     ))
                 }
                 ConnectionMode::Global
@@ -3005,10 +3005,13 @@ impl Storage {
                         && settings.proxy_port > 0 =>
                 {
                     Some(format!(
-                        "{}://{}:{} (全局)",
-                        settings.proxy_type.as_str(),
-                        settings.proxy_host.trim().to_ascii_lowercase(),
-                        settings.proxy_port
+                        "{} (全局)",
+                        crate::models::format_proxy_endpoint_key(
+                            settings.proxy_type,
+                            &settings.proxy_host,
+                            settings.proxy_port,
+                            &settings.proxy_user,
+                        )
                     ))
                 }
                 _ => None,

@@ -482,7 +482,7 @@ async function del(id: string) {
         <div class="flex flex-wrap items-center gap-1.5">
           <input
             v-model="presetNameDraft"
-            class="input !w-44 !bg-[var(--surface)] !py-1 !text-xs"
+            class="input !w-52 !bg-[var(--surface)] !py-1 !text-xs"
             placeholder="方案名称（如：币圈快讯洗稿）"
           />
           <button

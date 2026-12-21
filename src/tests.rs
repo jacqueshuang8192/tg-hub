@@ -21294,3 +21294,311 @@ async fn test_round121_schedule_reschedule_bounds_task_2fa_guard_and_retry_faile
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round122_residential_sticky_proxy_balancing_failover_prune_and_overload_parity() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::system::proxies::{
+        AssignFromPoolReq, ImportProxiesReq, ReplaceFailedProxiesReq, TestProxiesReq,
+        assign_proxies_from_pool, import_proxies, list_proxies, prune_failed_proxies,
+        replace_failed_proxies, test_proxies,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, ConnectionMode, ProxyType, SseEvent,
+    };
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r122_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 1. 导入 3 条同网关不同粘性会话用户名的住宅代理（密码绝不出现在 endpoint_key）
+    let imp = import_proxies(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(ImportProxiesReq {
+            proxy_lines: [
+                "socks5://sess_a:secretA@geo.iproyal.com:12321",
+                "socks5://sess_b:secretB@geo.iproyal.com:12321",
+                "socks5://sess_c:secretC@geo.iproyal.com:12321",
+            ]
+            .join("\n"),
+            default_proxy_type: ProxyType::Socks5,
+            note: "住宅粘性网关".into(),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(imp["added"].as_u64(), Some(3));
+
+    let pool = storage.list_proxy_pool().unwrap();
+    assert_eq!(pool.len(), 3);
+    for p in &pool {
+        let ep = p.endpoint_key();
+        assert!(ep.starts_with(&format!("socks5://{}@geo.iproyal.com:12321", p.username)));
+        assert!(!ep.contains("secret"));
+        storage.update_proxy_pool_health(&p.id, "ok", 85, "").unwrap();
+    }
+
+    // 2. 创建 3 个账号并从代理池均衡分配：必须 1:1 分散到 sess_a / sess_b / sess_c，而非全部堆到第一条
+    let mut acc_ids = Vec::new();
+    for i in 1..=3 {
+        let aid = format!("acc-r122-{i}");
+        storage
+            .upsert_account(&AccountRecord {
+                id: aid.clone(),
+                session_path: format!("/tmp/r122_{i}.session"),
+                json_path: format!("/tmp/r122_{i}.json"),
+                phone: format!("+861390001220{i}"),
+                fingerprint: format!("fp-r122-{i}"),
+                name: format!("StickyAcc{i}"),
+                username: format!("stickyacc{i}"),
+                status: "可用".into(),
+                about: None,
+                restriction_status: String::new(),
+                restriction_checked_at: String::new(),
+                restriction_note: String::new(),
+                restriction_raw: String::new(),
+                restriction_until: String::new(),
+                connection: AccountConnection::default(),
+                remark: String::new(),
+                tags: vec!["住宅".into()],
+                is_master: false,
+                created_at: now_str(),
+                updated_at: now_str(),
+            })
+            .unwrap();
+        acc_ids.push(aid);
+    }
+
+    let assigned = assign_proxies_from_pool(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(AssignFromPoolReq {
+            account_ids: acc_ids.clone(),
+            prefer_healthy: true,
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(assigned["updated"].as_u64(), Some(3));
+
+    let assigned_users: HashSet<String> = acc_ids
+        .iter()
+        .map(|id| storage.get_account(id).unwrap().unwrap().connection.username)
+        .collect();
+    assert_eq!(
+        assigned_users,
+        HashSet::from(["sess_a".into(), "sess_b".into(), "sess_c".into()]),
+        "sticky-session proxies sharing one host:port must balance 1-to-1 across usernames"
+    );
+
+    // list_proxies 统计每个会话恰好绑定 1 个账号
+    let listed = list_proxies(State(state.clone()), Extension(admin.clone()))
+        .await
+        .unwrap()
+        .0;
+    for row in listed["proxies"].as_array().unwrap() {
+        assert_eq!(row["bound_accounts"].as_u64(), Some(1));
+    }
+
+    // 3. 标记 sess_a 失效后执行故障迁移：只迁移绑定在 sess_a 的 1 个账号，且可正常切往同网关健康 sess_b / sess_c
+    let px_a = pool.iter().find(|p| p.username == "sess_a").unwrap().clone();
+    storage
+        .update_proxy_pool_health(&px_a.id, "failed", 0, "session expired")
+        .unwrap();
+    let replaced = replace_failed_proxies(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(ReplaceFailedProxiesReq { dead_proxy_id: None }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(replaced["replaced"].as_u64(), Some(1));
+    for aid in &acc_ids {
+        let u = storage.get_account(aid).unwrap().unwrap().connection.username;
+        assert_ne!(u, "sess_a", "account on failed sess_a must migrate away");
+        assert!(u == "sess_b" || u == "sess_c");
+    }
+
+    // 4. prune_failed_proxies 能准确清理已无人绑定的 sess_a，不受同网关其他已绑会话阻拦
+    let pruned = prune_failed_proxies(State(state.clone()), Extension(admin.clone()))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(pruned["removed"].as_u64(), Some(1));
+    assert_eq!(pruned["skipped_bound"].as_u64(), Some(0));
+    assert!(storage.get_proxy_pool_entry(&px_a.id).unwrap().is_none());
+
+    // 5. Dashboard 同 IP 过载预警：4 个账号分属不同粘性会话时不误报；4 个账号共享同一粘性会话时精准预警
+    for (idx, uname) in ["u1", "u2", "u3", "u4"].iter().enumerate() {
+        let aid = format!("acc-r122-diff-{idx}");
+        storage
+            .upsert_account(&AccountRecord {
+                id: aid,
+                session_path: format!("/tmp/r122_d_{idx}.session"),
+                json_path: format!("/tmp/r122_d_{idx}.json"),
+                phone: format!("+861390002220{idx}"),
+                fingerprint: format!("fp-r122-d-{idx}"),
+                name: format!("Diff{idx}"),
+                username: format!("diff{idx}"),
+                status: "可用".into(),
+                about: None,
+                restriction_status: String::new(),
+                restriction_checked_at: String::new(),
+                restriction_note: String::new(),
+                restriction_raw: String::new(),
+                restriction_until: String::new(),
+                connection: AccountConnection {
+                    mode: ConnectionMode::Proxy,
+                    proxy_type: ProxyType::Socks5,
+                    addr: "gw.example.net".into(),
+                    port: 9000,
+                    username: (*uname).into(),
+                    password: "pw".into(),
+                    password_required: false,
+                },
+                remark: String::new(),
+                tags: vec![],
+                is_master: false,
+                created_at: now_str(),
+                updated_at: now_str(),
+            })
+            .unwrap();
+    }
+    let all_accs = storage.list_accounts().unwrap();
+    let analytics_ok = storage
+        .compute_dashboard_analytics(7, &all_accs, &[])
+        .unwrap();
+    assert!(
+        analytics_ok
+            .proxy_overloads
+            .iter()
+            .all(|r| !r.endpoint.contains("gw.example.net")),
+        "distinct sticky sessions on gw.example.net must not trigger same-IP overload alert"
+    );
+
+    // 再新增 4 个账号共用同一粘性会话 sess_shared@gw.example.net:9000 → 精准触发过载预警
+    for idx in 0..4 {
+        let aid = format!("acc-r122-same-{idx}");
+        storage
+            .upsert_account(&AccountRecord {
+                id: aid,
+                session_path: format!("/tmp/r122_s_{idx}.session"),
+                json_path: format!("/tmp/r122_s_{idx}.json"),
+                phone: format!("+861390003330{idx}"),
+                fingerprint: format!("fp-r122-s-{idx}"),
+                name: format!("Same{idx}"),
+                username: format!("same{idx}"),
+                status: "可用".into(),
+                about: None,
+                restriction_status: String::new(),
+                restriction_checked_at: String::new(),
+                restriction_note: String::new(),
+                restriction_raw: String::new(),
+                restriction_until: String::new(),
+                connection: AccountConnection {
+                    mode: ConnectionMode::Proxy,
+                    proxy_type: ProxyType::Socks5,
+                    addr: "gw.example.net".into(),
+                    port: 9000,
+                    username: "sess_shared".into(),
+                    password: "pw".into(),
+                    password_required: false,
+                },
+                remark: String::new(),
+                tags: vec![],
+                is_master: false,
+                created_at: now_str(),
+                updated_at: now_str(),
+            })
+            .unwrap();
+    }
+    let all_accs2 = storage.list_accounts().unwrap();
+    let analytics_overload = storage
+        .compute_dashboard_analytics(7, &all_accs2, &[])
+        .unwrap();
+    let hit = analytics_overload
+        .proxy_overloads
+        .iter()
+        .find(|r| r.endpoint == "socks5://sess_shared@gw.example.net:9000")
+        .expect("4 accounts sharing sess_shared must trigger overload alert");
+    assert_eq!(hit.bound_accounts, 4);
+
+    // 6. test_proxies 显式拒绝 >2000 个 ID
+    let over_2k: Vec<String> = (0..2_001).map(|i| format!("px_{i}")).collect();
+    assert!(
+        test_proxies(
+            State(state),
+            Extension(admin),
+            Json(TestProxiesReq { ids: over_2k }),
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("2000")
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -94,10 +94,14 @@ const deletingAccounts = ref(false)
 const savingRemark = ref(false)
 const savingConn = ref(false)
 
-/** 统计各独立代理 IP:Port 被多少账号共享（防多号共 IP 连坐风控）。 */
+/** 统计各独立代理出口（区分住宅/粘性代理用户名）被多少账号共享，防多号共 IP 连坐风控。 */
 function proxyEndpointKey(a: AccountRecord): string {
   if (a.connection.mode === 'proxy' && a.connection.addr) {
-    return `${a.connection.proxy_type}://${a.connection.addr.toLowerCase()}:${a.connection.port}`
+    const user = (a.connection.username || '').trim()
+    const host = a.connection.addr.trim().toLowerCase()
+    return user
+      ? `${a.connection.proxy_type}://${user}@${host}:${a.connection.port}`
+      : `${a.connection.proxy_type}://${host}:${a.connection.port}`
   }
   return ''
 }
@@ -355,7 +359,7 @@ function consumePresetFilter() {
   search.value = preset.search ?? ''
   statusFilter.value = preset.status ?? 'all'
   tagFilter.value = preset.tag ?? ''
-  proxyHostFilter.value = preset.proxyHost ? preset.proxyHost.toLowerCase() : ''
+  proxyHostFilter.value = preset.proxyHost ? preset.proxyHost.trim() : ''
   sortBy.value = preset.sortBy ?? 'default'
   page.value = 1
   if (preset.openProxyPool) {
@@ -396,7 +400,11 @@ const filtered = computed(() => {
       if (!(a.tags || []).includes(tagFilter.value)) return false
     }
     if (proxyHostFilter.value) {
-      if (proxyEndpointKey(a) !== proxyHostFilter.value) return false
+      if (proxyHostFilter.value.endsWith(' (全局)')) {
+        if (a.connection.mode !== 'global') return false
+      } else if (proxyEndpointKey(a) !== proxyHostFilter.value) {
+        return false
+      }
     }
     if (!q) return true
     return (
@@ -1232,11 +1240,12 @@ function openJoinedGroups(a: AccountRecord) {
                 <td class="whitespace-nowrap">
                   <div class="inline-flex items-center gap-1">
                     <button
-                      class="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--accent)]"
+                      class="inline-flex max-w-[210px] items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--accent)]"
+                      :title="proxyEndpointKey(a) || connectionLabel(a.connection)"
                       @click="openConnection(a)"
                     >
                       <Globe class="h-3.5 w-3.5 shrink-0 text-[var(--muted)]" />
-                      {{ connectionLabel(a.connection) }}
+                      <span class="truncate">{{ connectionLabel(a.connection) }}</span>
                     </button>
                     <span
                       v-if="proxyEndpointKey(a) && (proxyDensityMap.get(proxyEndpointKey(a)) || 0) >= 4"

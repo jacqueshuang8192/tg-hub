@@ -12,17 +12,20 @@ use tokio::sync::Semaphore;
 use crate::api::AppState;
 use crate::auth::AuthPrincipal;
 use crate::error::{AppError, AppResult};
-use crate::models::{AccountConnection, ConnectionMode, ProxyConfig, ProxyPoolEntry, ProxyType};
+use crate::models::{
+    AccountConnection, ConnectionMode, ProxyConfig, ProxyPoolEntry, ProxyType,
+    format_proxy_endpoint_key,
+};
 use crate::storage::now_str;
 use crate::telegram::proxy::{parse_proxy_lines, test_proxy_connectivity};
 
 pub(crate) fn account_proxy_endpoint_key(conn: &AccountConnection) -> Option<String> {
     if conn.mode == ConnectionMode::Proxy && !conn.addr.trim().is_empty() && conn.port > 0 {
-        Some(format!(
-            "{}://{}:{}",
-            conn.proxy_type.as_str(),
-            conn.addr.trim().to_ascii_lowercase(),
-            conn.port
+        Some(format_proxy_endpoint_key(
+            conn.proxy_type,
+            &conn.addr,
+            conn.port,
+            &conn.username,
         ))
     } else {
         None
@@ -194,7 +197,7 @@ pub async fn import_proxies(
             let existing = storage.list_proxy_pool()?;
             let mut existing_keys: HashSet<String> = existing
                 .iter()
-                .map(|p| format!("{}|{}", p.endpoint_key(), p.username))
+                .map(ProxyPoolEntry::endpoint_key)
                 .collect();
 
             let now = now_str();
@@ -202,13 +205,7 @@ pub async fn import_proxies(
             let mut skipped = 0usize;
 
             for p in parsed {
-                let ep = format!(
-                    "{}://{}:{}",
-                    p.proxy_type.as_str(),
-                    p.addr.trim().to_ascii_lowercase(),
-                    p.port
-                );
-                let dedup_key = format!("{ep}|{}", p.username);
+                let dedup_key = format_proxy_endpoint_key(p.proxy_type, &p.addr, p.port, &p.username);
                 if !existing_keys.insert(dedup_key) {
                     skipped += 1;
                     continue;
@@ -346,6 +343,9 @@ pub async fn test_proxies(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<TestProxiesReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.ids.len() > 2_000 {
+        return Err(AppError::bad_request("单次最多批量测速 2000 条代理节点"));
+    }
     let all = state.storage.list_proxy_pool()?;
     let id_filter: HashSet<String> = req.ids.into_iter().collect();
     let targets: Vec<ProxyPoolEntry> = if id_filter.is_empty() {
@@ -551,92 +551,106 @@ pub async fn replace_failed_proxies(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<ReplaceFailedProxiesReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let pool = state.storage.list_proxy_pool()?;
-    let dead_endpoints: HashSet<String> = if let Some(ref did) = req
-        .dead_proxy_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let dead = state
-            .storage
-            .get_proxy_pool_entry(did)?
-            .ok_or_else(|| AppError::not_found("指定的失效代理节点不存在"))?;
-        HashSet::from([dead.endpoint_key()])
-    } else {
-        pool.iter()
-            .filter(|p| p.status == "failed")
-            .map(ProxyPoolEntry::endpoint_key)
-            .collect()
-    };
+    let storage = state.storage.clone();
+    let principal_for_blocking = principal.clone();
+    let dead_proxy_id = req.dead_proxy_id;
 
-    if dead_endpoints.is_empty() {
-        return Err(AppError::bad_request(
-            "当前代理池中没有标记为失效（failed）的代理节点，请先点击「全池测速」",
-        ));
-    }
+    let (migrated_accounts, details) = tokio::task::spawn_blocking(
+        move || -> AppResult<(Vec<crate::models::AccountRecord>, Vec<serde_json::Value>)> {
+            let pool = storage.list_proxy_pool()?;
+            let dead_endpoints: HashSet<String> = if let Some(did) = dead_proxy_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let dead = storage
+                    .get_proxy_pool_entry(did)?
+                    .ok_or_else(|| AppError::not_found("指定的失效代理节点不存在"))?;
+                HashSet::from([dead.endpoint_key()])
+            } else {
+                pool.iter()
+                    .filter(|p| p.status == "failed")
+                    .map(ProxyPoolEntry::endpoint_key)
+                    .collect()
+            };
 
-    let mut healthy: Vec<ProxyPoolEntry> = pool
-        .iter()
-        .filter(|p| p.status == "ok" && !dead_endpoints.contains(&p.endpoint_key()))
-        .cloned()
-        .collect();
-    if healthy.is_empty() {
-        healthy = pool
-            .iter()
-            .filter(|p| p.status != "failed" && !dead_endpoints.contains(&p.endpoint_key()))
-            .cloned()
-            .collect();
-    }
-    if healthy.is_empty() {
-        return Err(AppError::bad_request(
-            "代理池中没有可接替的健康备用代理，请先导入并测速新的代理节点",
-        ));
-    }
+            if dead_endpoints.is_empty() {
+                return Err(AppError::bad_request(
+                    "当前代理池中没有标记为失效（failed）的代理节点，请先点击「全池测速」",
+                ));
+            }
 
-    let accounts = state.storage.list_accounts()?;
-    let mut bound_counts = compute_proxy_bound_counts(&accounts);
-    let mut replaced = 0usize;
-    let mut details: Vec<serde_json::Value> = Vec::new();
+            let mut healthy: Vec<ProxyPoolEntry> = pool
+                .iter()
+                .filter(|p| p.status == "ok" && !dead_endpoints.contains(&p.endpoint_key()))
+                .cloned()
+                .collect();
+            if healthy.is_empty() {
+                healthy = pool
+                    .iter()
+                    .filter(|p| p.status != "failed" && !dead_endpoints.contains(&p.endpoint_key()))
+                    .cloned()
+                    .collect();
+            }
+            if healthy.is_empty() {
+                return Err(AppError::bad_request(
+                    "代理池中没有可接替的健康备用代理，请先导入并测速新的代理节点",
+                ));
+            }
 
-    for mut acc in accounts {
-        if !principal.allows_account(&acc) {
-            continue;
-        }
-        let Some(old_ep) = account_proxy_endpoint_key(&acc.connection) else {
-            continue;
-        };
-        if !dead_endpoints.contains(&old_ep) {
-            continue;
-        }
-        if let Some(c) = bound_counts.get_mut(&old_ep) {
-            *c = c.saturating_sub(1);
-        }
-        let Some(chosen) = pick_least_loaded_proxy(&healthy, &bound_counts) else {
-            break;
-        };
-        let new_ep = chosen.endpoint_key();
-        acc.connection = AccountConnection {
-            mode: ConnectionMode::Proxy,
-            proxy_type: chosen.proxy_type,
-            addr: chosen.addr.clone(),
-            port: chosen.port,
-            username: chosen.username.clone(),
-            password: chosen.password.clone(),
-            password_required: false,
-        };
-        acc.updated_at = now_str();
-        state.storage.upsert_account(&acc)?;
+            let accounts = storage.list_accounts()?;
+            let mut bound_counts = compute_proxy_bound_counts(&accounts);
+            let now = now_str();
+            let mut migrated_accounts = Vec::new();
+            let mut details: Vec<serde_json::Value> = Vec::new();
+
+            for mut acc in accounts {
+                if !principal_for_blocking.allows_account(&acc) {
+                    continue;
+                }
+                let Some(old_ep) = account_proxy_endpoint_key(&acc.connection) else {
+                    continue;
+                };
+                if !dead_endpoints.contains(&old_ep) {
+                    continue;
+                }
+                if let Some(c) = bound_counts.get_mut(&old_ep) {
+                    *c = c.saturating_sub(1);
+                }
+                let Some(chosen) = pick_least_loaded_proxy(&healthy, &bound_counts) else {
+                    break;
+                };
+                let new_ep = chosen.endpoint_key();
+                acc.connection = AccountConnection {
+                    mode: ConnectionMode::Proxy,
+                    proxy_type: chosen.proxy_type,
+                    addr: chosen.addr.clone(),
+                    port: chosen.port,
+                    username: chosen.username.clone(),
+                    password: chosen.password.clone(),
+                    password_required: false,
+                };
+                acc.updated_at = now.clone();
+                storage.upsert_account(&acc)?;
+                *bound_counts.entry(new_ep.clone()).or_insert(0) += 1;
+                details.push(json!({
+                    "account_id": acc.id,
+                    "phone": acc.phone,
+                    "from": old_ep,
+                    "to": new_ep,
+                }));
+                migrated_accounts.push(acc);
+            }
+            Ok((migrated_accounts, details))
+        },
+    )
+    .await
+    .map_err(|e| AppError::internal(format!("坏代理故障迁移线程异常: {e}")))??;
+
+    let replaced = migrated_accounts.len();
+    for acc in &migrated_accounts {
         state.history_pool.force_evict(&acc.id).await;
-        state.tasks.emit_account(&acc);
-        *bound_counts.entry(new_ep.clone()).or_insert(0) += 1;
-        replaced += 1;
-        details.push(json!({
-            "account_id": acc.id,
-            "phone": acc.phone,
-            "from": old_ep,
-            "to": new_ep,
-        }));
+        state.tasks.emit_account(acc);
     }
 
     if replaced > 0 {

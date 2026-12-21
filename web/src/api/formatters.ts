@@ -20,7 +20,10 @@ export function connectionLabel(c: AccountConnection): string {
   if (c.mode === 'global') return '跟随全局'
   if (c.mode === 'direct') return '直连'
   if (!c.addr?.trim() || !c.port) return '连接配置无效'
-  return `${c.proxy_type.toUpperCase()} · ${c.addr}:${c.port}`
+  const user = (c.username || '').trim()
+  return user
+    ? `${c.proxy_type.toUpperCase()} · ${user}@${c.addr}:${c.port}`
+    : `${c.proxy_type.toUpperCase()} · ${c.addr}:${c.port}`
 }
 
 /** 将后端任务类型枚举转换为中文展示名称。 */

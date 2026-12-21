@@ -1256,15 +1256,29 @@ pub struct ProxyPoolEntry {
     pub updated_at: String,
 }
 
+/// 构造标准化代理节点唯一键（绝不含密码）：
+/// - 无认证代理：`socks5://host:port`
+/// - 带认证用户名的住宅/粘性会话代理：`socks5://username@host:port`（区分同网关不同会话出口 IP）
+pub fn format_proxy_endpoint_key(
+    proxy_type: ProxyType,
+    addr: &str,
+    port: u16,
+    username: &str,
+) -> String {
+    let host = addr.trim().to_ascii_lowercase();
+    let user = username.trim();
+    if user.is_empty() {
+        format!("{}://{}:{}", proxy_type.as_str(), host, port)
+    } else {
+        format!("{}://{}@{}:{}", proxy_type.as_str(), user, host, port)
+    }
+}
+
 impl ProxyPoolEntry {
-    /// 返回标准化节点键（`socks5://host:port`），用于跨账号统计同 IP 绑号密度与死代理精准匹配。
+    /// 返回标准化节点键（无认证为 `socks5://host:port`，带用户名为 `socks5://user@host:port`），
+    /// 用于跨账号精准统计绑号密度、住宅粘性代理 1:1 均衡分配与单会话故障迁移。
     pub fn endpoint_key(&self) -> String {
-        format!(
-            "{}://{}:{}",
-            self.proxy_type.as_str(),
-            self.addr.trim().to_ascii_lowercase(),
-            self.port
-        )
+        format_proxy_endpoint_key(self.proxy_type, &self.addr, self.port, &self.username)
     }
 }
 
