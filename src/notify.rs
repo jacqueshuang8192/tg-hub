@@ -174,17 +174,21 @@ async fn validate_webhook_resolved_ips(raw: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// 校验 Telegram Bot Token 格式安全性，防止路径注入字符（`/`、`?`、`#`、`@` 或空白）破坏官方 API URL。
+/// 校验 Telegram Bot Token 格式安全性，严格匹配 `<纯数字 BotID>:<字母数字下划线连字符密钥>`，防止路径遍历、百分号编码或控制字符注入。
 pub fn validate_telegram_bot_token(token: &str) -> AppResult<()> {
     let t = token.trim();
     if t.is_empty() {
         return Ok(());
     }
-    if t.len() > 128
-        || !t.contains(':')
-        || t.chars()
-            .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@' | '\\'))
-    {
+    let valid_parts = t.split_once(':').is_some_and(|(bot_id, secret)| {
+        !bot_id.is_empty()
+            && !secret.is_empty()
+            && bot_id.bytes().all(|b| b.is_ascii_digit())
+            && secret
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    });
+    if t.len() > 128 || !valid_parts {
         return Err(AppError::bad_request(
             "Telegram Bot Token 格式无效（标准格式如 123456:ABC-DEF...，不可包含空白或路径符号）",
         ));
@@ -486,10 +490,14 @@ pub(crate) fn inspect_webhook_logical_error(
     }
     let val = serde_json::from_slice::<serde_json::Value>(body_bytes).ok()?;
     let obj = val.as_object()?;
-    let lower = webhook_url.to_ascii_lowercase();
+    let host_clean = Url::parse(webhook_url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()))
+        .unwrap_or_default();
     let is_ding_wecom =
-        lower.contains("oapi.dingtalk.com") || lower.contains("qyapi.weixin.qq.com");
-    let is_feishu = lower.contains("open.feishu.cn") || lower.contains("open.larksuite.com");
+        host_clean == "oapi.dingtalk.com" || host_clean == "qyapi.weixin.qq.com";
+    let is_feishu =
+        host_clean == "open.feishu.cn" || host_clean == "open.larksuite.com";
 
     if let Some(errcode) = obj.get("errcode").and_then(|v| v.as_i64()) {
         if errcode != 0 {
@@ -1266,6 +1274,61 @@ fn extract_balanced_json_array_from(s: &str, offset: usize) -> Option<(&str, usi
     None
 }
 
+/// 剥离大模型输出外层的 Markdown 代码围栏（兼容 ```json / ```JSON / ```Json / ```text / 裸 ``` 等大小写与语言标记）。
+fn strip_markdown_code_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let Some(after_open) = trimmed.strip_prefix("```") else {
+        return trimmed;
+    };
+    let inner = if let Some(nl) = after_open.find('\n') {
+        let lang = after_open[..nl].trim();
+        // 仅当首行是纯语言标识符（如 json / Json / text / markdown）或为空时剥离首行，避免误伤单行 JSON
+        if lang.is_empty()
+            || lang
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+'))
+        {
+            &after_open[nl + 1..]
+        } else {
+            after_open
+        }
+    } else if after_open.len() >= 4
+        && after_open[..4].eq_ignore_ascii_case("json")
+        && after_open[4..].starts_with(|c: char| c.is_whitespace() || matches!(c, '[' | '{'))
+    {
+        &after_open[4..]
+    } else {
+        after_open
+    };
+    inner.trim().trim_end_matches("```").trim()
+}
+
+/// 剥离常见列表编号前缀（如 `1. `、`10. `、`1) `、`1、`、`- `、`* `），安全按 UTF-8 字符边界切片。
+fn strip_list_item_prefix(raw: &str) -> &str {
+    let s = raw.trim();
+    if let Some(rest) = s
+        .strip_prefix("- ")
+        .or_else(|| s.strip_prefix("* "))
+        .or_else(|| s.strip_prefix("• "))
+    {
+        return rest.trim();
+    }
+    let digit_end = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=3).contains(&digit_end) {
+        let after_digits = &s[digit_end..];
+        if let Some(rest) = after_digits
+            .strip_prefix(". ")
+            .or_else(|| after_digits.strip_prefix(") "))
+            .or_else(|| after_digits.strip_prefix(": "))
+            .or_else(|| after_digits.strip_prefix('、'))
+            .or_else(|| after_digits.strip_prefix('．'))
+        {
+            return rest.trim();
+        }
+    }
+    s
+}
+
 /// 解析大模型返回的营销多变体文案（兼容标准 JSON 数组、JSON 对象包装如 `{"variants":[...]}`、Markdown 代码块包裹、尾注含 `[1]` 或 `---` / 编号分隔文本）。
 pub fn parse_ai_variants_response(raw: &str, max_count: usize) -> Vec<String> {
     let cap = max_count.clamp(1, 6);
@@ -1274,13 +1337,8 @@ pub fn parse_ai_variants_response(raw: &str, max_count: usize) -> Vec<String> {
     if trimmed.is_empty() {
         return Vec::new();
     }
-    // 1. 尝试直接或剥离 ```json / ```JSON ... ``` 后按 JSON 数组或对象包装数组解析
-    let stripped = trimmed
-        .trim_start_matches("```json")
-        .trim_start_matches("```JSON")
-        .trim_start_matches("```")
-        .trim_end_matches("```")
-        .trim();
+    // 1. 尝试直接或剥离任意大小写 Markdown 代码围栏后按 JSON 数组或对象包装数组解析
+    let stripped = strip_markdown_code_fence(trimmed);
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let collect_strings = |arr: &[serde_json::Value],
@@ -1336,26 +1394,7 @@ pub fn parse_ai_variants_response(raw: &str, max_count: usize) -> Vec<String> {
         stripped.split("\n\n").collect()
     };
     for p in parts {
-        let mut s = p.trim();
-        // 剥离常见 "1. " / "1) " / "- " 前缀
-        if let Some(rest) = s
-            .strip_prefix("- ")
-            .or_else(|| s.strip_prefix("* "))
-            .or_else(|| {
-                let bytes = s.as_bytes();
-                if bytes.len() >= 3
-                    && bytes[0].is_ascii_digit()
-                    && (bytes[1] == b'.' || bytes[1] == b')' || bytes[1] == b':')
-                    && bytes[2] == b' '
-                {
-                    Some(&s[3..])
-                } else {
-                    None
-                }
-            })
-        {
-            s = rest.trim();
-        }
+        let s = strip_list_item_prefix(p);
         let clean: String = s.trim_matches('"').trim().chars().take(2000).collect();
         if !clean.is_empty() && seen.insert(clean.clone()) {
             out.push(clean);
@@ -2091,13 +2130,7 @@ fn extract_balanced_json_object_from(s: &str, offset: usize) -> Option<(&str, us
 /// 解析大模型返回的对话摘要 JSON（兼容 ```json 代码块包裹、前文含 `{客户}`、尾注含 `{变量}` 与非严格格式降级）。
 pub fn parse_ai_summary_response(raw: &str, model: &str) -> InboxSummaryResult {
     let no_think = strip_reasoning_think_blocks(raw);
-    let cleaned = no_think
-        .trim()
-        .trim_start_matches("```json")
-        .trim_start_matches("```JSON")
-        .trim_start_matches("```")
-        .trim_end_matches("```")
-        .trim();
+    let cleaned = strip_markdown_code_fence(&no_think);
     let parsed_val: Option<serde_json::Value> =
         serde_json::from_str::<serde_json::Value>(cleaned)
             .ok()

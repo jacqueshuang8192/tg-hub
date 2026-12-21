@@ -636,7 +636,10 @@ fn describe_media(media: Option<Media>) -> MediaMetaInfo {
             MediaMetaInfo {
                 media_type: "sticker".into(),
                 media_label: label,
-                media_filename: s.document.name().unwrap_or("sticker.webp").to_string(),
+                media_filename: sanitize_upload_filename(
+                    s.document.name().unwrap_or(""),
+                    "sticker.webp",
+                ),
                 has_image_preview: is_static_img,
                 has_video_preview: is_video,
                 has_audio_preview: false,
@@ -657,24 +660,30 @@ fn describe_media(media: Option<Media>) -> MediaMetaInfo {
             } else {
                 ("document", "文件")
             };
-            let name = doc.name().unwrap_or("").trim().to_string();
+            let raw_name = doc.name().unwrap_or("").trim();
+            let fallback_name = format!("{}.bin", kind.0);
+            let safe_name = if raw_name.is_empty() {
+                String::new()
+            } else {
+                sanitize_upload_filename(raw_name, &fallback_name)
+            };
             let size_part = doc
                 .size()
                 .map(|sz| format!(" · {}", format_bytes_human(sz)))
                 .unwrap_or_default();
-            let label = if name.is_empty() {
+            let label = if safe_name.is_empty() {
                 format!("[{}{size_part}]", kind.1)
             } else {
-                format!("[{}: {name}{size_part}]", kind.1)
+                format!("[{}: {safe_name}{size_part}]", kind.1)
             };
             let within_stream_cap = doc.size().map(|sz| sz <= MAX_MEDIA_DOWNLOAD_BYTES).unwrap_or(true);
             MediaMetaInfo {
                 media_type: kind.0.into(),
                 media_label: label,
-                media_filename: if name.is_empty() {
-                    format!("{}.bin", kind.0)
+                media_filename: if safe_name.is_empty() {
+                    fallback_name
                 } else {
-                    name
+                    safe_name
                 },
                 has_image_preview: is_img && within_stream_cap,
                 has_video_preview: is_vid && within_stream_cap,
@@ -1556,8 +1565,15 @@ pub async fn resolve_peer_to_dialog(
 ) -> AppResult<(DialogSummary, PeerRef)> {
     let cleaned_owned = normalize_telegram_username_input(raw_input);
     let cleaned = cleaned_owned.as_str();
-    if cleaned.len() < 3 {
-        return Err(AppError::bad_request("请输入有效的 @用户名（至少 3 个字符）"));
+    if cleaned.len() < 3
+        || cleaned.len() > 64
+        || !cleaned
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(AppError::bad_request(
+            "请输入有效的 @用户名（3–64 位字母、数字或下划线，暂不支持私有邀请链接）",
+        ));
     }
     let now_ts = chrono::Utc::now().timestamp();
 
@@ -1700,6 +1716,23 @@ pub struct CachedMediaFile {
 }
 
 const MAX_MEDIA_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
+const MAX_MEDIA_META_JSON_BYTES: u64 = 64 * 1024;
+
+/// 清洗远端 Telegram 媒体声明的 MIME 类型：剥离参数与控制字符，防止头注入或非法 Content-Type 写入缓存元数据。
+pub(crate) fn sanitize_media_mime_type(raw: &str, fallback: &str) -> String {
+    let base = raw.split(';').next().unwrap_or("").trim();
+    let valid = !base.is_empty()
+        && base.len() <= 100
+        && base.contains('/')
+        && base.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'+' | b'_')
+        });
+    if valid {
+        base.to_ascii_lowercase()
+    } else {
+        fallback.to_string()
+    }
+}
 
 pub fn media_cache_paths(
     cache_dir: &Path,
@@ -1735,7 +1768,11 @@ pub async fn lookup_cached_media_file(
         return None;
     }
     let json_meta = tokio::fs::symlink_metadata(&meta_path).await.ok()?;
-    if json_meta.file_type().is_symlink() || !json_meta.file_type().is_file() {
+    if json_meta.file_type().is_symlink()
+        || !json_meta.file_type().is_file()
+        || json_meta.len() == 0
+        || json_meta.len() > MAX_MEDIA_META_JSON_BYTES
+    {
         return None;
     }
     let meta_str = tokio::fs::read_to_string(&meta_path).await.ok()?;
@@ -1743,8 +1780,8 @@ pub async fn lookup_cached_media_file(
     Some(CachedMediaFile {
         bin_path,
         total_bytes: meta_len as usize,
-        content_type: meta.content_type,
-        filename: meta.filename,
+        content_type: sanitize_media_mime_type(&meta.content_type, "application/octet-stream"),
+        filename: sanitize_upload_filename(&meta.filename, "attachment.bin"),
     })
 }
 
@@ -1754,6 +1791,9 @@ pub async fn read_file_byte_range(path: &Path, start: usize, end: usize) -> AppR
         return Err(AppError::bad_request("无效的字节范围"));
     }
     let len = end.saturating_sub(start).saturating_add(1);
+    if len > MAX_MEDIA_DOWNLOAD_BYTES {
+        return Err(AppError::bad_request("单次读取媒体字节范围超过安全上限"));
+    }
     let mut file = tokio::fs::File::open(path).await?;
     file.seek(std::io::SeekFrom::Start(start as u64)).await?;
     let mut buf = Vec::with_capacity(len.min(4 * 1024 * 1024));
@@ -1799,7 +1839,11 @@ async fn try_read_media_cache(bin_path: &Path, meta_path: &Path) -> Option<Downl
         return None;
     }
     let json_meta = tokio::fs::symlink_metadata(meta_path).await.ok()?;
-    if json_meta.file_type().is_symlink() || !json_meta.file_type().is_file() {
+    if json_meta.file_type().is_symlink()
+        || !json_meta.file_type().is_file()
+        || json_meta.len() == 0
+        || json_meta.len() > MAX_MEDIA_META_JSON_BYTES
+    {
         return None;
     }
     let (Ok(bytes), Ok(meta_str)) = (
@@ -1816,8 +1860,8 @@ async fn try_read_media_cache(bin_path: &Path, meta_path: &Path) -> Option<Downl
     }
     Some(DownloadedMedia {
         bytes,
-        content_type: meta.content_type,
-        filename: meta.filename,
+        content_type: sanitize_media_mime_type(&meta.content_type, "application/octet-stream"),
+        filename: sanitize_upload_filename(&meta.filename, "attachment.bin"),
     })
 }
 
@@ -1866,7 +1910,10 @@ pub async fn fetch_message_media(
     let (content_type, filename) = match &media {
         Media::Photo(_) => ("image/jpeg".to_string(), format!("photo_{msg_id}.jpg")),
         Media::Sticker(s) => {
-            let mime = s.document.mime_type().unwrap_or("image/webp").to_string();
+            let mime = sanitize_media_mime_type(
+                s.document.mime_type().unwrap_or("image/webp"),
+                "image/webp",
+            );
             let ext = if mime.contains("png") {
                 "png"
             } else if mime.contains("webm") {
@@ -1877,16 +1924,12 @@ pub async fn fetch_message_media(
             (mime, format!("sticker_{msg_id}.{ext}"))
         }
         Media::Document(doc) => {
-            let mime = doc
-                .mime_type()
-                .unwrap_or("application/octet-stream")
-                .to_string();
-            let name = doc
-                .name()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .unwrap_or_else(|| format!("file_{msg_id}.bin"));
+            let mime = sanitize_media_mime_type(
+                doc.mime_type().unwrap_or("application/octet-stream"),
+                "application/octet-stream",
+            );
+            let fallback_name = format!("file_{msg_id}.bin");
+            let name = sanitize_upload_filename(doc.name().unwrap_or(""), &fallback_name);
             if let Some(sz) = doc.size() {
                 if sz > MAX_MEDIA_DOWNLOAD_BYTES {
                     return Err(AppError::bad_request(
@@ -1964,10 +2007,14 @@ pub async fn fetch_message_media(
             {
                 if tokio::fs::rename(&meta_tmp, &meta_path).await.is_err() {
                     let _ = tokio::fs::remove_file(&meta_tmp).await;
+                    let _ = tokio::fs::remove_file(&bin_path).await;
                 }
             } else {
                 let _ = tokio::fs::remove_file(&meta_tmp).await;
+                let _ = tokio::fs::remove_file(&bin_path).await;
             }
+        } else {
+            let _ = tokio::fs::remove_file(&bin_path).await;
         }
     } else {
         let _ = tokio::fs::remove_file(&bin_tmp).await;

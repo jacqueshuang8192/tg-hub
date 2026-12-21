@@ -38359,3 +38359,123 @@ fn test_round231_storage_restore_sanitization_and_worker_hardening() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round232_notify_and_telegram_ops_hardening() {
+    use crate::notify::{
+        inspect_webhook_logical_error, parse_ai_summary_response, parse_ai_variants_response,
+        validate_telegram_bot_token,
+    };
+    use crate::telegram::account_ops::parse_spambot_release_until_with_offset;
+    use crate::telegram::history_ops::{
+        lookup_cached_media_file, media_cache_paths, read_file_byte_range,
+        sanitize_media_mime_type, sanitize_upload_filename,
+    };
+
+    // 1. validate_telegram_bot_token 严格校验 <纯数字 BotID>:<字母数字下划线连字符密钥>
+    assert!(validate_telegram_bot_token("123456789:AAH_valid-Token_09").is_ok());
+    assert!(validate_telegram_bot_token("").is_ok());
+    assert!(validate_telegram_bot_token(":abc123").is_err());
+    assert!(validate_telegram_bot_token("123456:").is_err());
+    assert!(validate_telegram_bot_token("notdigits:abc123").is_err());
+    assert!(validate_telegram_bot_token("123456:abc%2f..").is_err());
+    assert!(validate_telegram_bot_token("123456:a:b").is_err());
+
+    // 2. inspect_webhook_logical_error 按解析后的域名判定飞书，避免查询参数伪装误判
+    let body = br#"{"code": 1, "msg": "custom app code"}"#;
+    assert!(
+        inspect_webhook_logical_error("https://example.com/hook?ref=open.feishu.cn", body)
+            .is_none()
+    );
+    assert!(
+        inspect_webhook_logical_error("https://open.feishu.cn/open-apis/bot/v2/hook/abc", body)
+            .is_some()
+    );
+
+    // 3. parse_ai_variants_response & parse_ai_summary_response 兼容混合大小写代码围栏与中文顿号/两位编号
+    let mixed_fence = "```Json\n[\"文案A\", \"文案B\"]\n```";
+    assert_eq!(
+        parse_ai_variants_response(mixed_fence, 3),
+        vec!["文案A".to_string(), "文案B".to_string()]
+    );
+    let numbered_cn = "1、第一条中文文案\n\n10. 第十条中文文案\n\n• 第三条项目符号";
+    assert_eq!(
+        parse_ai_variants_response(numbered_cn, 4),
+        vec![
+            "第一条中文文案".to_string(),
+            "第十条中文文案".to_string(),
+            "第三条项目符号".to_string()
+        ]
+    );
+    let sum_fence = "```Json\n{\"summary\":\"客户询问批量报价\",\"intent_level\":\"high\",\"suggested_status\":\"replied\",\"suggested_tags\":[\"#大客户\"],\"next_action\":\"发送阶梯价目表\"}\n```";
+    let sum = parse_ai_summary_response(sum_fence, "gpt-4o-mini");
+    assert_eq!(sum.summary, "客户询问批量报价");
+    assert_eq!(sum.intent_level, "high");
+    assert_eq!(sum.suggested_tags, vec!["大客户".to_string()]);
+
+    // 4. @SpamBot 多语种 "at / в / 于 HH:MM UTC" 解限时间解析
+    let utc8 = 8 * 3600;
+    assert_eq!(
+        parse_spambot_release_until_with_offset(
+            "Your account will be automatically released on 15 Apr 2026 at 14:30 UTC.",
+            utc8
+        ),
+        Some("2026-04-15 22:30".into())
+    );
+    assert_eq!(
+        parse_spambot_release_until_with_offset(
+            "Ограничения будут сняты 15 апр 2026 в 08:00 UTC.",
+            utc8
+        ),
+        Some("2026-04-15 16:00".into())
+    );
+    assert_eq!(
+        parse_spambot_release_until_with_offset(
+            "您的账号限制将于 2026年4月15日 于 14:30 自动解除。",
+            utc8
+        ),
+        Some("2026-04-15 14:30".into())
+    );
+
+    // 5. 聊天媒体 MIME/文件名清洗与缓存元数据体积及 Range 上限防护
+    assert_eq!(
+        sanitize_media_mime_type("IMAGE/PNG; charset=utf-8\r\nX-Bad: 1", "application/octet-stream"),
+        "image/png"
+    );
+    assert_eq!(
+        sanitize_media_mime_type("bad\r\nmime", "application/octet-stream"),
+        "application/octet-stream"
+    );
+    assert_eq!(
+        sanitize_upload_filename("../../etc/passwd\r\nSet-Cookie: a=1", "file.bin"),
+        "passwdSet-Cookie: a=1"
+    );
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r232_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (_key, bin_path, meta_path) = media_cache_paths(&tmp, "acc-r232", 1001, 42);
+    std::fs::write(&bin_path, b"hello-world").unwrap();
+    // 超大 70 KiB 的伪造 meta.json 应被拒绝读取
+    std::fs::write(&meta_path, " ".repeat(70 * 1024)).unwrap();
+    assert!(lookup_cached_media_file(&tmp, "acc-r232", 1001, 42).await.is_none());
+
+    // 合法但含脏 MIME/路径遍历文件名的缓存元数据在读取时被清洗
+    std::fs::write(
+        &meta_path,
+        r#"{"content_type":"text/plain\r\nEvil: 1","filename":"../../secret.txt"}"#,
+    )
+    .unwrap();
+    let cached = lookup_cached_media_file(&tmp, "acc-r232", 1001, 42)
+        .await
+        .unwrap();
+    assert_eq!(cached.content_type, "application/octet-stream");
+    assert_eq!(cached.filename, "secret.txt");
+
+    // Range 读取超过 25 MB 上限直接拦截
+    assert!(
+        read_file_byte_range(&bin_path, 0, 26 * 1024 * 1024)
+            .await
+            .is_err()
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}

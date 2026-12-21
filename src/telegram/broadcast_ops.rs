@@ -268,11 +268,9 @@ pub async fn preload_content_images(
         let bytes = tokio::fs::read(&safe_path)
             .await
             .map_err(|e| AppError::bad_request(format!("无法读取待发送图片文件: {e}")))?;
-        let fname = safe_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(String::from)
-            .unwrap_or_else(|| format!("announcement_{}.jpg", idx + 1));
+        let fallback = format!("announcement_{}.jpg", idx + 1);
+        let raw_name = safe_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let fname = sanitize_attachment_filename(raw_name, &fallback);
         out.push((fname, bytes));
     }
     Ok(out)

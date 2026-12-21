@@ -297,11 +297,12 @@ fn compile_cached_regex(pat: &str) -> AppResult<Arc<Regex>> {
             return Ok(Arc::clone(re));
         }
     }
-    // 限制单条正则 DFA 编译体积上限（2 MB），防止恶意超大重复表达式耗尽内存
+    // 限制单条正则 NFA 与 DFA 编译体积上限（2 MB），防止恶意超大重复表达式耗尽内存
     let compiled = Arc::new(
         RegexBuilder::new(pat)
             .case_insensitive(true)
             .size_limit(2 * 1024 * 1024)
+            .dfa_size_limit(2 * 1024 * 1024)
             .build()
             .map_err(|e| AppError::bad_request(format!("关键词正则表达式无效 ({pat}): {e}")))?,
     );
@@ -1485,12 +1486,24 @@ pub async fn scrape_group_leads(
                             continue;
                         }
                     }
+                    let phone_norm = u
+                        .phone()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(|p| {
+                            if p.starts_with('+') {
+                                p.to_string()
+                            } else {
+                                format!("+{p}")
+                            }
+                        })
+                        .unwrap_or_default();
                     leads.push(ScrapedLead {
                         user_id: uid,
                         access_hash,
                         username,
                         name: u.full_name(),
-                        phone: u.phone().unwrap_or_default().to_string(),
+                        phone: phone_norm,
                         is_admin,
                         source: "active_sender".to_string(),
                         last_seen_label: last_seen_label.to_string(),
@@ -1589,12 +1602,24 @@ pub async fn scrape_group_leads(
                             continue;
                         }
                     }
+                    let phone_norm = u
+                        .phone()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(|p| {
+                            if p.starts_with('+') {
+                                p.to_string()
+                            } else {
+                                format!("+{p}")
+                            }
+                        })
+                        .unwrap_or_default();
                     leads.push(ScrapedLead {
                         user_id: uid,
                         access_hash,
                         username,
                         name: u.full_name(),
-                        phone: u.phone().unwrap_or_default().to_string(),
+                        phone: phone_norm,
                         is_admin,
                         source: "member".to_string(),
                         last_seen_label: last_seen_label.to_string(),

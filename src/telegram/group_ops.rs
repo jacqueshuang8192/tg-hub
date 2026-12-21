@@ -986,11 +986,21 @@ where
             .await;
 
             match join_res {
-                Ok(_) => (
-                    "成功".into(),
-                    format!("共享文件夹 · 已加入 {count} 个目标；{}", titles.join("、")),
-                    peers_for_mute,
-                ),
+                Ok(_) => {
+                    let preview = if titles.len() > 8 {
+                        format!(
+                            "{} 等（共 {count} 个）",
+                            titles[..8].join("、")
+                        )
+                    } else {
+                        titles.join("、")
+                    };
+                    (
+                        "成功".into(),
+                        format!("共享文件夹 · 已加入 {count} 个目标；{preview}"),
+                        peers_for_mute,
+                    )
+                }
                 Err(WaitOutcome::Stopped) => ("已停止".into(), "已停止".into(), Vec::new()),
                 Err(WaitOutcome::Error(e)) => {
                     let (s, n) = classify_join_error(&e);
@@ -1376,9 +1386,14 @@ pub async fn precheck_group_targets(
                         note: "用户名不存在或已注销".into(),
                     },
                     Ok(Err(e)) => {
-                        let raw = format!("{e:?}");
-                        let is_invalid = raw.contains("USERNAME_NOT_OCCUPIED")
-                            || raw.contains("USERNAME_INVALID");
+                        let is_invalid = matches!(
+                            &e,
+                            grammers_mtsender::InvocationError::Rpc(rpc)
+                                if matches!(
+                                    rpc.name.as_str(),
+                                    "USERNAME_NOT_OCCUPIED" | "USERNAME_INVALID"
+                                )
+                        );
                         let note = safe_invocation_error(&e);
                         if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                             abort_reason = Some("探测账号状态异常，已中止后续验活".into());
@@ -1499,10 +1514,16 @@ pub async fn precheck_group_targets(
                         }
                     }
                     Ok(Err(e)) => {
-                        let raw = format!("{e:?}");
-                        let is_invalid = raw.contains("INVITE_HASH_EXPIRED")
-                            || raw.contains("INVITE_HASH_INVALID")
-                            || raw.contains("INVITE_HASH_EMPTY");
+                        let is_invalid = matches!(
+                            &e,
+                            grammers_mtsender::InvocationError::Rpc(rpc)
+                                if matches!(
+                                    rpc.name.as_str(),
+                                    "INVITE_HASH_EXPIRED"
+                                        | "INVITE_HASH_INVALID"
+                                        | "INVITE_HASH_EMPTY"
+                                )
+                        );
                         if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                             abort_reason = Some("探测账号状态异常，已中止后续验活".into());
                         } else if let Some(wait) = extract_wait_error(&e) {
@@ -1614,10 +1635,16 @@ pub async fn precheck_group_targets(
                         }
                     }
                     Ok(Err(e)) => {
-                        let raw = format!("{e:?}");
-                        let is_invalid = raw.contains("INVITE_SLUG_EXPIRED")
-                            || raw.contains("INVITE_SLUG_INVALID")
-                            || raw.contains("INVITE_SLUG_EMPTY");
+                        let is_invalid = matches!(
+                            &e,
+                            grammers_mtsender::InvocationError::Rpc(rpc)
+                                if matches!(
+                                    rpc.name.as_str(),
+                                    "INVITE_SLUG_EXPIRED"
+                                        | "INVITE_SLUG_INVALID"
+                                        | "INVITE_SLUG_EMPTY"
+                                )
+                        );
                         if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                             abort_reason = Some("探测账号状态异常，已中止后续验活".into());
                         } else if let Some(wait) = extract_wait_error(&e) {

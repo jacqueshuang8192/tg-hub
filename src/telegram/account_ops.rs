@@ -597,10 +597,10 @@ pub fn parse_spambot_release_until_with_offset(raw: &str, tz_offset_secs: i32) -
         Some(dt.format("%Y-%m-%d %H:%M").to_string())
     };
 
-    // 1. "15 Apr 2026, 14:30 UTC" / "15 April 2026 14:30" / "15 апр 2026, 14:30 UTC"
+    // 1. "15 Apr 2026, 14:30 UTC" / "15 Apr 2026 at 14:30 UTC" / "15 апр 2026 в 14:30 UTC"
     let re_dmy = RE_DMY_WORD.get_or_init(|| {
         Regex::new(
-            r"(?i)\b([0-3]?\d)\s+([A-Za-z\u{0400}-\u{04FF}]{3,12})\.?\s+(20\d{2})(?:[\s,]+([0-2]?\d):([0-5]\d))?(?:\s*(UTC|GMT))?",
+            r"(?i)\b([0-3]?\d)\s+([A-Za-z\u{0400}-\u{04FF}]{3,12})\.?\s+(20\d{2})(?:[\s,]+(?:(?:at|в)\s+|于\s*)?([0-2]?\d):([0-5]\d))?(?:\s*(UTC|GMT))?",
         )
         .expect("valid dmy regex")
     });
@@ -619,10 +619,10 @@ pub fn parse_spambot_release_until_with_offset(raw: &str, tz_offset_secs: i32) -
         }
     }
 
-    // 2. "April 15, 2026, 14:30 UTC" / "Apr 15 2026"
+    // 2. "April 15, 2026, 14:30 UTC" / "April 15, 2026 at 14:30 UTC" / "Apr 15 2026"
     let re_mdy = RE_MDY_WORD.get_or_init(|| {
         Regex::new(
-            r"(?i)\b([A-Za-z]{3,12})\.?\s+([0-3]?\d),?\s+(20\d{2})(?:[\s,]+([0-2]?\d):([0-5]\d))?(?:\s*(UTC|GMT))?",
+            r"(?i)\b([A-Za-z]{3,12})\.?\s+([0-3]?\d),?\s+(20\d{2})(?:[\s,]+(?:(?:at|в)\s+|于\s*)?([0-2]?\d):([0-5]\d))?(?:\s*(UTC|GMT))?",
         )
         .expect("valid mdy regex")
     });
@@ -641,10 +641,10 @@ pub fn parse_spambot_release_until_with_offset(raw: &str, tz_offset_secs: i32) -
         }
     }
 
-    // 3. "2026-04-15 14:30" / "2026/04/15 14:30 UTC" / "2026年4月15日 14:30"
+    // 3. "2026-04-15 14:30" / "2026/04/15 14:30 UTC" / "2026年4月15日 于 14:30"
     let re_ymd = RE_YMD_NUM.get_or_init(|| {
         Regex::new(
-            r"(?i)(20\d{2})[-/年]([01]?\d)[-/月]([0-3]?\d)日?(?:[\s,]+([0-2]?\d):([0-5]\d))?(?:\s*(UTC|GMT))?",
+            r"(?i)(20\d{2})[-/年]([01]?\d)[-/月]([0-3]?\d)日?(?:[\s,]+(?:(?:at|в)\s+|于\s*)?([0-2]?\d):([0-5]\d))?(?:\s*(UTC|GMT))?",
         )
         .expect("valid ymd regex")
     });
@@ -663,10 +663,10 @@ pub fn parse_spambot_release_until_with_offset(raw: &str, tz_offset_secs: i32) -
         }
     }
 
-    // 4. "15.04.2026, 14:30 UTC"
+    // 4. "15.04.2026, 14:30 UTC" / "15.04.2026 в 14:30 UTC"
     let re_dot = RE_DMY_DOT.get_or_init(|| {
         Regex::new(
-            r"(?i)\b([0-3]?\d)\.([01]?\d)\.(20\d{2})(?:[\s,]+([0-2]?\d):([0-5]\d))?(?:\s*(UTC|GMT))?",
+            r"(?i)\b([0-3]?\d)\.([01]?\d)\.(20\d{2})(?:[\s,]+(?:(?:at|в)\s+|于\s*)?([0-2]?\d):([0-5]\d))?(?:\s*(UTC|GMT))?",
         )
         .expect("valid dmy dot regex")
     });
@@ -1595,9 +1595,18 @@ async fn finalize_logged_in_user(
             }
         });
 
+    let safe_phone_stem: String = logged_phone
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(24)
+        .collect();
     let stem = format!(
         "master_{}_{}",
-        logged_phone.trim_start_matches('+'),
+        if safe_phone_stem.is_empty() {
+            "user"
+        } else {
+            safe_phone_stem.as_str()
+        },
         &uuid::Uuid::new_v4().to_string()[..8]
     );
     let first = user.first_name().unwrap_or_default().to_string();
@@ -1812,7 +1821,7 @@ impl PhoneLoginManager {
                 Some(tok) => tok,
                 None => {
                     // 上一次 2FA 校验超时或遇到瞬时网络/限流错误后，重新拉取一次性 SRP PasswordToken 支持无痛重试
-                    let pw_res = tokio::time::timeout(
+                    let pw_res = match tokio::time::timeout(
                         Duration::from_secs(20),
                         guard
                             .managed
@@ -1820,8 +1829,20 @@ impl PhoneLoginManager {
                             .invoke(&tl::functions::account::GetPassword {}),
                     )
                     .await
-                    .map_err(|_| AppError::bad_request("刷新两步验证参数超时，请重试"))?
-                    .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+                    {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(e)) => {
+                            if !guard.managed.is_alive() || is_auth_invalid_error(&e) {
+                                guard.completed = true;
+                                drop(guard);
+                                self.sessions.lock().await.remove(login_id);
+                            }
+                            return Err(AppError::bad_request(safe_invocation_error(&e)));
+                        }
+                        Err(_) => {
+                            return Err(AppError::bad_request("刷新两步验证参数超时，请重试"));
+                        }
+                    };
                     let tl::enums::account::Password::Password(pw) = pw_res;
                     PasswordToken::new(pw)
                 }
@@ -1858,7 +1879,9 @@ impl PhoneLoginManager {
                     }
                     return Err(AppError::bad_request(safe_invocation_error(&e)));
                 }
-                Ok(Err(e)) => return Err(AppError::bad_request(e.to_string())),
+                Ok(Err(_)) => {
+                    return Err(AppError::bad_request("两步验证校验未通过，请确认密码后重试"));
+                }
                 Err(_) => return Err(AppError::bad_request("验证两步验证密码超时，可直接重试提交")),
             }
         } else if let Some(ref code_tok) = guard.login_token {
@@ -1916,7 +1939,9 @@ impl PhoneLoginManager {
                     }
                     return Err(AppError::bad_request(safe_invocation_error(&e)));
                 }
-                Ok(Err(e)) => return Err(AppError::bad_request(e.to_string())),
+                Ok(Err(_)) => {
+                    return Err(AppError::bad_request("验证码登录未通过，请确认验证码后重试"));
+                }
                 Err(_) => return Err(AppError::bad_request("验证登录验证码超时")),
             }
         } else {
@@ -2632,8 +2657,11 @@ pub async fn update_twofa_password(
             .ok_or_else(|| AppError::bad_request("缺少 SRP 参数 B"))?;
         let cur_pw_bytes = ZeroizeBytes::new(current_password.as_bytes().to_vec());
         let (m1, g_a) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+            if cur_algo.p.is_empty() || cur_algo.p.len() > 512 || cur_algo.g <= 0 {
+                return Err(AppError::bad_request("Telegram 返回了异常的当前 2FA SRP 模数参数"));
+            }
             let big_p = BigUint::from_bytes_be(&cur_algo.p);
-            if cur_algo.p.is_empty() || big_p <= BigUint::from(1u32) || cur_algo.g <= 0 {
+            if big_p <= BigUint::from(1u32) {
                 return Err(AppError::bad_request("Telegram 返回了异常的当前 2FA SRP 模数参数"));
             }
             let mut a_rand = vec![0u8; 256];
@@ -2679,8 +2707,11 @@ pub async fn update_twofa_password(
         };
         let new_pw_bytes = ZeroizeBytes::new(new_password.as_bytes().to_vec());
         let (updated_algo, new_hash) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+            if new_algo.p.is_empty() || new_algo.p.len() > 512 || new_algo.g <= 0 {
+                return Err(AppError::bad_request("Telegram 返回了异常的 2FA SRP 模数参数"));
+            }
             let big_p = BigUint::from_bytes_be(&new_algo.p);
-            if big_p <= BigUint::from(1u32) || new_algo.g <= 0 {
+            if big_p <= BigUint::from(1u32) {
                 return Err(AppError::bad_request("Telegram 返回了异常的 2FA SRP 模数参数"));
             }
             let mut extra_salt = [0u8; 32];
@@ -2794,6 +2825,8 @@ pub async fn apply_account_privacy(
                     "设置手机号查找权限失败: {}",
                     safe_invocation_error(&e)
                 )));
+            } else if matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_)) {
+                lease.invalidate().await;
             }
         }
         applied.push("隐藏手机号".to_string());
