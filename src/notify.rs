@@ -26,7 +26,8 @@ pub fn is_forbidden_webhook_ip(ip: IpAddr) -> bool {
     const ALIYUN_METADATA_V4: std::net::Ipv4Addr = std::net::Ipv4Addr::new(100, 100, 100, 200);
     const AWS_IMDS_V6: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
     let is_forbidden_v4 = |v4: std::net::Ipv4Addr| {
-        v4.is_loopback()
+        v4.octets()[0] == 0
+            || v4.is_loopback()
             || v4.is_link_local()
             || v4.is_unspecified()
             || v4.is_broadcast()
@@ -36,6 +37,25 @@ pub fn is_forbidden_webhook_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_forbidden_v4(v4),
         IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            // 拦截 NAT64 知名合成前缀 64:ff9b::/96 映射的高危 IPv4 地址（如 64:ff9b::169.254.169.254 / 64:ff9b::127.0.0.1）
+            if segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0
+            {
+                let embedded = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                if is_forbidden_v4(embedded) {
+                    return true;
+                }
+            }
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 is_forbidden_v4(mapped)
             } else if let Some(compat) = v6.to_ipv4() {
@@ -45,7 +65,7 @@ pub fn is_forbidden_webhook_ip(ip: IpAddr) -> bool {
                 v6.is_loopback()
                     || v6.is_unspecified()
                     || v6.is_multicast()
-                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || (segs[0] & 0xffc0) == 0xfe80
                     || v6 == AWS_IMDS_V6
             }
         }
@@ -63,6 +83,9 @@ pub fn validate_webhook_url(raw: &str) -> AppResult<()> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(());
+    }
+    if trimmed.len() > 2048 {
+        return Err(AppError::bad_request("Webhook 地址长度不能超过 2048 字节"));
     }
     let parsed =
         Url::parse(trimmed).map_err(|_| AppError::bad_request("Webhook 地址格式无效，请填写完整的 http(s):// 链接"))?;
@@ -84,6 +107,9 @@ pub fn validate_webhook_url(raw: &str) -> AppResult<()> {
         .to_ascii_lowercase();
     if host_clean == "localhost"
         || host_clean.ends_with(".localhost")
+        || host_clean == "ip6-localhost"
+        || host_clean == "ip6-loopback"
+        || host_clean == "metadata"
         || host_clean == "metadata.google.internal"
         || host_clean == "metadata.goog"
         || host_clean == "metadata.tencentyun.com"
@@ -191,7 +217,13 @@ pub(crate) fn should_bypass_proxy_for_url(raw_url: &str) -> bool {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return match ip {
             IpAddr::V4(v4) => v4.is_private(),
-            IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+            IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    mapped.is_private()
+                } else {
+                    (v6.segments()[0] & 0xfe00) == 0xfc00
+                }
+            }
         };
     }
     !host.contains('.')
@@ -542,7 +574,9 @@ pub fn emit_alert_async(
         return;
     }
     tokio::spawn(async move {
-        let Ok(settings) = storage.get_settings() else {
+        let Ok(Ok(settings)) =
+            tokio::task::spawn_blocking(move || storage.get_settings()).await
+        else {
             return;
         };
         if !settings.notify_enabled {
@@ -1604,11 +1638,12 @@ fn webhook_delivery_ring() -> &'static Mutex<std::collections::VecDeque<WebhookD
     RING.get_or_init(|| Mutex::new(std::collections::VecDeque::with_capacity(MAX_WEBHOOK_DELIVERY_LOGS)))
 }
 
-/// 脱敏展示 URL（去除 query 参数中可能携带的 token/key，仅保留 scheme://host[:port]/path）。
-fn redact_webhook_url_for_log(raw: &str) -> String {
+/// 脱敏展示 URL（去除 query 参数与 Basic Auth 用户名/密码，仅保留 scheme://host[:port]/path）。
+pub(crate) fn redact_webhook_url_for_log(raw: &str) -> String {
     if let Ok(mut parsed) = reqwest::Url::parse(raw.trim()) {
         parsed.set_query(None);
         parsed.set_fragment(None);
+        let _ = parsed.set_username("");
         let _ = parsed.set_password(None);
         parsed.to_string()
     } else {
@@ -1848,7 +1883,9 @@ pub fn emit_business_event_async(
 ) {
     let event = event.into();
     tokio::spawn(async move {
-        let Ok(settings) = storage.get_settings() else {
+        let Ok(Ok(settings)) =
+            tokio::task::spawn_blocking(move || storage.get_settings()).await
+        else {
             return;
         };
         if settings.event_webhook_url.trim().is_empty() {

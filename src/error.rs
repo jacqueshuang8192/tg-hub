@@ -106,9 +106,21 @@ pub enum WaitKind {
     SlowModeWait(u64),
 }
 
+fn extract_rpc_wait_secs(rpc: &RpcError) -> u64 {
+    rpc.value
+        .map(|v| v as u64)
+        .or_else(|| {
+            rpc.name
+                .rsplit('_')
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+        })
+        .unwrap_or(0)
+}
+
 pub fn extract_wait_error(err: &InvocationError) -> Option<WaitKind> {
     if let InvocationError::Rpc(rpc) = err {
-        let secs = rpc.value.unwrap_or(0) as u64;
+        let secs = extract_rpc_wait_secs(rpc);
         if rpc.name.starts_with("FLOOD_WAIT") || rpc.name.starts_with("FLOOD_PREMIUM_WAIT") {
             return Some(WaitKind::FloodWait(secs.max(1)));
         }
@@ -185,7 +197,7 @@ pub fn is_account_frozen_error(err: &InvocationError) -> bool {
     matches!(
         err,
         InvocationError::Rpc(rpc)
-            if matches!(rpc.name.as_str(), "FROZEN_METHOD_INVALID" | "FROZEN_PARTICIPANT_MISSING")
+            if rpc.name.starts_with("FROZEN_") || rpc.name == "ACCOUNT_FROZEN"
     )
 }
 
@@ -199,11 +211,11 @@ pub fn is_uncertain_network_error(err: &InvocationError) -> bool {
 pub fn safe_rpc_error(rpc: &RpcError) -> String {
     let name = rpc.name.as_str();
     if name.starts_with("FLOOD_WAIT") || name.starts_with("FLOOD_PREMIUM_WAIT") {
-        let s = rpc.value.unwrap_or(0);
+        let s = extract_rpc_wait_secs(rpc);
         return format!("平台限流，请 {s} 秒后再试");
     }
     if name.starts_with("SLOWMODE_WAIT") {
-        let s = rpc.value.unwrap_or(0);
+        let s = extract_rpc_wait_secs(rpc);
         return format!("群组慢速模式，请 {s} 秒后再试");
     }
 
@@ -272,7 +284,7 @@ pub fn safe_rpc_error(rpc: &RpcError) -> String {
         "INPUT_USER_DEACTIVATED" => "对方账号已注销，无法发送消息".into(),
         "PEER_ID_INVALID" => "目标会话无效或当前账号无权访问".into(),
         "MESSAGE_TOO_LONG" => "消息字数超过 Telegram 限制，请精简后再试".into(),
-        "FROZEN_METHOD_INVALID" | "FROZEN_PARTICIPANT_MISSING" => {
+        n if n.starts_with("FROZEN_") || n == "ACCOUNT_FROZEN" => {
             "账号处于冻结限制状态，无法执行此操作".into()
         }
         "PHONE_NUMBER_INVALID" => "手机号无效，请检查国家区号".into(),

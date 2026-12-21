@@ -194,10 +194,19 @@ pub fn auto_delete_retry_backoff_secs(err_msg: &str, current_retries: u8) -> Opt
         || upper.contains("MSG_ID_INVALID")
         || upper.contains("CHAT_ADMIN_REQUIRED")
         || err_msg.contains("登录失效")
-        || err_msg.contains("已冻结")
+        || err_msg.contains("登录已失效")
+        || err_msg.contains("登录已被撤销")
+        || err_msg.contains("账号已停用")
+        || err_msg.contains("冻结")
         || err_msg.contains("封禁")
         || err_msg.contains("无权")
-        || err_msg.contains("不存在");
+        || err_msg.contains("不存在")
+        || err_msg.contains("已被删除")
+        || err_msg.contains("已解散")
+        || err_msg.contains("目标不可访问")
+        || err_msg.contains("已失去访问权限")
+        || err_msg.contains("缺少所需管理员权限")
+        || err_msg.contains("多处同时使用");
     if is_permanent {
         return None;
     }
@@ -295,6 +304,9 @@ pub(crate) fn requeue_auto_deletes_on_shutdown(
 
 /// 将一条群发定时自毁撤回记录原子写入持久化队列（按 `(account_id, group_id, msg_id)` 去重，上限 5000 条）。
 pub fn enqueue_pending_auto_delete(storage: &Storage, entry: PendingAutoDelete) {
+    if entry.account_id.trim().is_empty() || entry.msg_id <= 0 {
+        return;
+    }
     let lock = PENDING_AUTO_DELETE_LOCK.get_or_init(|| Mutex::new(()));
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut list: Vec<PendingAutoDelete> = storage
@@ -1000,7 +1012,8 @@ pub fn spawn_scheduler(
                                 .collect();
 
                             let mut summary_lines = Vec::new();
-                            for n in &due {
+                            let total_due = due.len();
+                            for (idx, n) in due.iter().enumerate() {
                                 let label = acc_labels
                                     .get(&n.account_id)
                                     .cloned()
@@ -1011,18 +1024,20 @@ pub fn spawn_scheduler(
                                     n.assignee.trim()
                                 };
                                 let memo: String = n.note.trim().chars().take(60).collect();
-                                summary_lines.push(format!(
-                                    "- 账号 {} · 对话 {} · 负责人 {} · 预约 {}{}",
-                                    label,
-                                    n.dialog_id,
-                                    who,
-                                    n.follow_up_at.trim(),
-                                    if memo.is_empty() {
-                                        String::new()
-                                    } else {
-                                        format!(" · 备注：{memo}")
-                                    }
-                                ));
+                                if idx < 20 {
+                                    summary_lines.push(format!(
+                                        "- 账号 {} · 对话 {} · 负责人 {} · 预约 {}{}",
+                                        label,
+                                        n.dialog_id,
+                                        who,
+                                        n.follow_up_at.trim(),
+                                        if memo.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" · 备注：{memo}")
+                                        }
+                                    ));
+                                }
                                 crate::notify::emit_business_event_async(
                                     Arc::clone(&storage),
                                     "follow_up_due",
@@ -1036,6 +1051,12 @@ pub fn spawn_scheduler(
                                         "note": n.note,
                                     }),
                                 );
+                            }
+                            if total_due > 20 {
+                                summary_lines.push(format!(
+                                    "- … 其余 {} 条请前往「聚合收件箱 → 待回访」查看",
+                                    total_due - 20
+                                ));
                             }
 
                             let brief = format!("{} 条客户回访已到期", due.len());
@@ -1535,7 +1556,8 @@ pub(crate) fn prebind_scheduled_broadcast_standby(
         }
     }
 
-    cfg.targets.retain(|t| healthy_ids.contains(&t.account_id));
+    cfg.targets
+        .retain(|t| t.group_id != 0 && healthy_ids.contains(&t.account_id));
     swapped
 }
 

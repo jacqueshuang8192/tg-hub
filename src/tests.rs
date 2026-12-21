@@ -33190,3 +33190,150 @@ user:p@ss#1@2.3.4.5:1081#remark
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_r192_ssrf_nat64_error_classification_and_autodelete_permanent() {
+    use std::net::IpAddr;
+
+    use grammers_mtsender::{InvocationError, RpcError};
+
+    use crate::error::{
+        WaitKind, extract_wait_error, is_account_frozen_error, safe_rpc_error,
+    };
+    use crate::notify::{
+        is_forbidden_webhook_ip, redact_webhook_url_for_log, should_bypass_proxy_for_url,
+        validate_webhook_url,
+    };
+    use crate::scheduler::{
+        PendingAutoDelete, auto_delete_retry_backoff_secs, enqueue_pending_auto_delete,
+        pending_auto_delete_count,
+    };
+    use crate::storage::Storage;
+
+    // 1. SSRF 阻断 0.0.0.0/8 与 NAT64 (64:ff9b::/96) 包装的高危 IPv4，正常放行公网 NAT64
+    for blocked in [
+        "0.1.2.3",
+        "64:ff9b::127.0.0.1",
+        "64:ff9b::169.254.169.254",
+        "64:ff9b::100.100.100.200",
+        "64:ff9b::0.0.0.1",
+    ] {
+        let ip: IpAddr = blocked.parse().unwrap();
+        assert!(is_forbidden_webhook_ip(ip), "must block {blocked}");
+    }
+    let nat64_pub: IpAddr = "64:ff9b::1.1.1.1".parse().unwrap();
+    assert!(!is_forbidden_webhook_ip(nat64_pub));
+
+    // 2. validate_webhook_url 阻断 ip6-localhost / metadata 及超长 >2048 URL
+    for bad in [
+        "http://ip6-localhost:8080/hook",
+        "http://ip6-loopback/hook",
+        "http://metadata/computeMetadata/v1",
+        &format!("https://hook.example.com/{}", "a".repeat(2050)),
+    ] {
+        assert!(validate_webhook_url(bad).is_err(), "must reject {bad}");
+    }
+
+    // 3. IPv4-mapped IPv6 内网直连绕过全局代理；日志 URL 脱敏同步剥离 username 凭据
+    assert!(should_bypass_proxy_for_url("http://[::ffff:192.168.1.20]:5678/webhook"));
+    assert!(!should_bypass_proxy_for_url("http://[::ffff:1.1.1.1]/webhook"));
+    assert_eq!(
+        redact_webhook_url_for_log("https://secret_tok:pw@hook.example.com/v1/events?key=123#frag"),
+        "https://hook.example.com/v1/events"
+    );
+
+    // 4. extract_wait_error / safe_rpc_error 从名称后缀兜底解析等待秒数，并覆盖全部 FROZEN_* 错误码
+    let fw_no_val = InvocationError::Rpc(RpcError {
+        code: 420,
+        name: "FLOOD_WAIT_42".into(),
+        value: None,
+        caused_by: None,
+    });
+    assert_eq!(extract_wait_error(&fw_no_val), Some(WaitKind::FloodWait(42)));
+    if let InvocationError::Rpc(ref rpc) = fw_no_val {
+        assert!(safe_rpc_error(rpc).contains("42"));
+    }
+    let sm_no_val = InvocationError::Rpc(RpcError {
+        code: 420,
+        name: "SLOWMODE_WAIT_15".into(),
+        value: None,
+        caused_by: None,
+    });
+    assert_eq!(
+        extract_wait_error(&sm_no_val),
+        Some(WaitKind::SlowModeWait(15))
+    );
+    let frozen_new = InvocationError::Rpc(RpcError {
+        code: 420,
+        name: "FROZEN_CHAT_ACTION_INVALID".into(),
+        value: None,
+        caused_by: None,
+    });
+    assert!(is_account_frozen_error(&frozen_new));
+    if let InvocationError::Rpc(ref rpc) = frozen_new {
+        assert!(safe_rpc_error(rpc).contains("冻结"));
+    }
+
+    // 5. auto_delete_retry_backoff_secs 精准识别 safe_rpc_error 翻译后的中文永久错误，避免无效 3 次退避重试
+    for perm_rpc in [
+        "AUTH_KEY_UNREGISTERED",
+        "SESSION_REVOKED",
+        "USER_DEACTIVATED",
+        "FROZEN_METHOD_INVALID",
+        "CHANNEL_PRIVATE",
+        "CHANNEL_INVALID",
+        "CHAT_ADMIN_REQUIRED",
+        "MESSAGE_ID_INVALID",
+    ] {
+        let translated = safe_rpc_error(&RpcError {
+            code: 400,
+            name: perm_rpc.into(),
+            value: None,
+            caused_by: None,
+        });
+        assert_eq!(
+            auto_delete_retry_backoff_secs(&translated, 0),
+            None,
+            "permanent error {perm_rpc} ({translated}) must not be retried"
+        );
+    }
+    assert_eq!(auto_delete_retry_backoff_secs("连接超时，请检查网络或代理", 0), Some(60));
+
+    // 6. enqueue_pending_auto_delete 忽略空账号与非法 msg_id <= 0
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r192_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("db.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+    enqueue_pending_auto_delete(
+        &st,
+        PendingAutoDelete {
+            account_id: "   ".into(),
+            group_id: -100123,
+            access_hash: None,
+            group_title: "G".into(),
+            msg_id: 10,
+            delay_secs: 60,
+            delete_at_ts: 1,
+            retries: 0,
+        },
+    );
+    enqueue_pending_auto_delete(
+        &st,
+        PendingAutoDelete {
+            account_id: "acc-1".into(),
+            group_id: -100123,
+            access_hash: None,
+            group_title: "G".into(),
+            msg_id: 0,
+            delay_secs: 60,
+            delete_at_ts: 1,
+            retries: 0,
+        },
+    );
+    assert_eq!(pending_auto_delete_count(&st), 0);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
