@@ -1403,21 +1403,22 @@ async function del(id: string) {
               <td class="text-right">
                 <div class="inline-flex flex-wrap justify-end gap-1.5">
                   <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
-                  <button class="btn btn-xs" @click="cloneTask(t.id)">
+                  <button class="btn btn-xs" :disabled="taskActionBusy" @click="cloneTask(t.id)">
                     <Copy class="h-3 w-3" />
                     克隆
                   </button>
                   <button
                     v-if="!['执行中', '正在停止'].includes(t.status) && t.failed > 0 && mode !== 'watch' && mode !== 'keyword'"
                     class="btn btn-xs"
+                    :disabled="taskActionBusy"
                     @click="retryFailed(t.id)"
                   >
                     <RotateCcw class="h-3 w-3" />
                     重跑失败
                   </button>
-                  <button v-if="['执行中', '正在停止'].includes(t.status)" class="btn btn-danger btn-xs" @click="stop(t.id)">停止</button>
-                  <button v-else class="btn btn-primary btn-xs" @click="resume(t.id)">恢复</button>
-                  <button v-if="!['执行中', '正在停止'].includes(t.status)" class="btn btn-ghost btn-xs" @click="del(t.id)">删除</button>
+                  <button v-if="['执行中', '正在停止'].includes(t.status)" class="btn btn-danger btn-xs" :disabled="taskActionBusy" @click="stop(t.id)">停止</button>
+                  <button v-else class="btn btn-primary btn-xs" :disabled="taskActionBusy" @click="resume(t.id)">恢复</button>
+                  <button v-if="!['执行中', '正在停止'].includes(t.status)" class="btn btn-ghost btn-xs" :disabled="taskActionBusy" @click="del(t.id)">删除</button>
                 </div>
               </td>
             </tr>

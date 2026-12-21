@@ -119,6 +119,7 @@ pub fn build_router(state: AppState) -> Router {
         // AI Knowledge Base / FAQ
         .route("/kb", get(system::list_kb).post(system::save_kb))
         .route("/kb/import", post(system::import_kb))
+        .route("/kb/batch-toggle", post(system::batch_toggle_kb))
         .route("/kb/test", post(system::test_kb))
         .route("/kb/{id}", delete(system::delete_kb))
         // Open API Keys (Personal Access Tokens, admin only)

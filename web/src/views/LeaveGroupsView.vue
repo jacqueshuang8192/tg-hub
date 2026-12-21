@@ -226,14 +226,16 @@ async function del(id: string) {
                   <button
                     v-if="['执行中', '正在停止'].includes(t.status)"
                     class="btn btn-danger btn-xs"
+                    :disabled="taskActionBusy"
                     @click="stop(t.id)"
                   >
                     停止
                   </button>
-                  <button v-else class="btn btn-primary btn-xs" @click="resume(t.id)">恢复</button>
+                  <button v-else class="btn btn-primary btn-xs" :disabled="taskActionBusy" @click="resume(t.id)">恢复</button>
                   <button
                     v-if="!['执行中', '正在停止'].includes(t.status)"
                     class="btn btn-xs"
+                    :disabled="taskActionBusy"
                     @click="del(t.id)"
                   >
                     删除

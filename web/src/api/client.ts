@@ -229,6 +229,14 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  batchToggleKb: (enabled: boolean, ids: string[] = []) =>
+    request<{ ok: boolean; enabled: boolean; updated: number; skipped: number }>(
+      '/api/kb/batch-toggle',
+      {
+        method: 'POST',
+        body: JSON.stringify({ enabled, ids }),
+      },
+    ),
   saveKb: (payload: {
     id?: string
     title: string

@@ -17376,3 +17376,161 @@ async fn test_round104_batch_toggle_auto_reply_rules_and_keyword_bounds() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round105_batch_toggle_kb_rbac_and_idempotency() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+
+    use crate::api::AppState;
+    use crate::api::system::kb_apikeys::{BatchToggleKbReq, SaveKbReq, batch_toggle_kb, save_kb};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter, role_allows_route};
+    use crate::config::AppConfig;
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. 仅 admin/operator 允许批量启停知识库，support 角色严格保持只读
+    assert!(role_allows_route("admin", "POST", "/kb/batch-toggle"));
+    assert!(role_allows_route("operator", "POST", "/kb/batch-toggle"));
+    assert!(!role_allows_route("support", "POST", "/kb/batch-toggle"));
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r105_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("tg_panel.sqlite3"),
+            tmp.join("detection_sent.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18105,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "round105_test_secret_123456789012345".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let op = AuthPrincipal {
+        username: "ops_bob".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        allowed_tags: vec![],
+        api_key_id: None,
+    };
+
+    // 2. save_kb 自动去重关键词
+    let Json(k1) = save_kb(
+        State(state.clone()),
+        Extension(op.clone()),
+        Json(SaveKbReq {
+            id: None,
+            title: "套餐报价".into(),
+            category: "定价".into(),
+            keywords: vec!["报价".into(), "报价".into(), "USDT".into()],
+            content: "基础版 29U/月".into(),
+            always_include: false,
+            enabled: true,
+            priority: 10,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(k1.keywords, vec!["报价".to_string(), "USDT".to_string()]);
+
+    let Json(k2) = save_kb(
+        State(state.clone()),
+        Extension(op.clone()),
+        Json(SaveKbReq {
+            id: None,
+            title: "售后政策".into(),
+            category: "售后".into(),
+            keywords: vec!["退款".into()],
+            content: "7 天无理由".into(),
+            always_include: false,
+            enabled: true,
+            priority: 20,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(k2.enabled);
+
+    // 3. 按指定 ids 停用 k1
+    let Json(r1) = batch_toggle_kb(
+        State(state.clone()),
+        Extension(op.clone()),
+        Json(BatchToggleKbReq {
+            enabled: false,
+            ids: vec![k1.id.clone()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r1["updated"].as_u64(), Some(1));
+    assert_eq!(r1["skipped"].as_u64(), Some(0));
+
+    // 4. 全量停用（ids=[]）：k1 已停用计入 skipped，k2 新停用计入 updated
+    let Json(r2) = batch_toggle_kb(
+        State(state.clone()),
+        Extension(op.clone()),
+        Json(BatchToggleKbReq {
+            enabled: false,
+            ids: vec![],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r2["updated"].as_u64(), Some(1));
+    assert_eq!(r2["skipped"].as_u64(), Some(1));
+
+    // 5. 全量恢复启用
+    let Json(r3) = batch_toggle_kb(
+        State(state.clone()),
+        Extension(op),
+        Json(BatchToggleKbReq {
+            enabled: true,
+            ids: vec![],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r3["updated"].as_u64(), Some(2));
+    assert_eq!(r3["skipped"].as_u64(), Some(0));
+    assert!(st.list_kb_entries().unwrap().iter().all(|k| k.enabled));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -397,25 +397,37 @@ async function saveDailySchedule() {
   }
 }
 
+const schedBusyId = ref('')
+const taskActionBusyId = ref('')
+
 async function toggleSchedule(s: ScheduledJob) {
+  if (schedBusyId.value) return
+  schedBusyId.value = s.id
   try {
     await api.toggleSchedule(s.id, !s.enabled)
     await refreshSchedules()
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    schedBusyId.value = ''
   }
 }
 
 async function runScheduleNow(s: ScheduledJob) {
+  if (schedBusyId.value) return
+  schedBusyId.value = s.id
   try {
     const res = await api.runScheduleNow(s.id)
     toast(res.message || '已触发执行', 'success')
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    schedBusyId.value = ''
   }
 }
 
 async function deleteSchedule(s: ScheduledJob) {
+  if (schedBusyId.value) return
   const ok = await askConfirm({
     title: `删除养号计划「${s.name}」`,
     message: '删除后该每日自动养号计划将不再触发。确认删除？',
@@ -423,19 +435,43 @@ async function deleteSchedule(s: ScheduledJob) {
     danger: true,
   })
   if (!ok) return
-  await api.deleteSchedule(s.id).catch((e) => toast(e.message, 'error'))
-  await refreshSchedules()
+  schedBusyId.value = s.id
+  try {
+    await api.deleteSchedule(s.id)
+    await refreshSchedules()
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    schedBusyId.value = ''
+  }
 }
 
 async function stopWarmupTask(id: string) {
-  await api.stopTask(id).catch((e) => toast(e.message || '停止养号任务失败', 'error'))
+  if (taskActionBusyId.value) return
+  taskActionBusyId.value = id
+  try {
+    await api.stopTask(id)
+  } catch (e: any) {
+    toast(e.message || '停止养号任务失败', 'error')
+  } finally {
+    taskActionBusyId.value = ''
+  }
 }
 
 async function resumeWarmupTask(id: string) {
-  await api.resumeTask(id).catch((e) => toast(e.message || '恢复养号任务失败', 'error'))
+  if (taskActionBusyId.value) return
+  taskActionBusyId.value = id
+  try {
+    await api.resumeTask(id)
+  } catch (e: any) {
+    toast(e.message || '恢复养号任务失败', 'error')
+  } finally {
+    taskActionBusyId.value = ''
+  }
 }
 
 async function deleteWarmupTask(id: string) {
+  if (taskActionBusyId.value) return
   const ok = await askConfirm({
     title: '删除养号任务记录',
     message: '确定删除此养号任务记录？已完成的互动操作不受影响。',
@@ -443,7 +479,14 @@ async function deleteWarmupTask(id: string) {
     danger: true,
   })
   if (!ok) return
-  await api.deleteTask(id).catch((e) => toast(e.message || '删除养号任务失败', 'error'))
+  taskActionBusyId.value = id
+  try {
+    await api.deleteTask(id)
+  } catch (e: any) {
+    toast(e.message || '删除养号任务失败', 'error')
+  } finally {
+    taskActionBusyId.value = ''
+  }
 }
 </script>
 
@@ -861,15 +904,16 @@ async function deleteWarmupTask(id: string) {
                 <button
                   type="button"
                   class="btn btn-xs"
+                  :disabled="schedBusyId === s.id"
                   :class="s.enabled ? '!bg-[#dcf2e7] !text-[#0a6b48] dark:!bg-emerald-500/20 dark:!text-emerald-300' : ''"
                   @click="toggleSchedule(s)"
                 >
                   <Power class="h-3 w-3" />
                 </button>
-                <button type="button" class="btn btn-xs" title="立即执行一次" @click="runScheduleNow(s)">
+                <button type="button" class="btn btn-xs" :disabled="schedBusyId === s.id" title="立即执行一次" @click="runScheduleNow(s)">
                   <Play class="h-3 w-3" />
                 </button>
-                <button type="button" class="btn btn-danger btn-xs" @click="deleteSchedule(s)">
+                <button type="button" class="btn btn-danger btn-xs" :disabled="schedBusyId === s.id" @click="deleteSchedule(s)">
                   <Trash2 class="h-3 w-3" />
                 </button>
               </div>
@@ -919,18 +963,20 @@ async function deleteWarmupTask(id: string) {
                   <button
                     v-if="['执行中', '正在停止'].includes(t.status)"
                     class="btn btn-danger btn-xs"
+                    :disabled="taskActionBusyId === t.id"
                     @click="stopWarmupTask(t.id)"
                   >
                     <Square class="h-3 w-3" />
                     停止
                   </button>
-                  <button v-else class="btn btn-primary btn-xs" @click="resumeWarmupTask(t.id)">
+                  <button v-else class="btn btn-primary btn-xs" :disabled="taskActionBusyId === t.id" @click="resumeWarmupTask(t.id)">
                     <RotateCcw class="h-3 w-3" />
                     恢复
                   </button>
                   <button
                     v-if="!['执行中', '正在停止'].includes(t.status)"
                     class="btn btn-ghost btn-xs"
+                    :disabled="taskActionBusyId === t.id"
                     @click="deleteWarmupTask(t.id)"
                   >
                     删除
@@ -1130,9 +1176,9 @@ async function deleteWarmupTask(id: string) {
                 <td class="text-right">
                   <div class="inline-flex items-center gap-1.5">
                     <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
-                    <button v-if="['执行中', '正在停止'].includes(t.status)" class="btn btn-danger btn-xs" @click="stopWarmupTask(t.id)">停止</button>
-                    <button v-else class="btn btn-primary btn-xs" @click="resumeWarmupTask(t.id)">恢复</button>
-                    <button v-if="!['执行中', '正在停止'].includes(t.status)" class="btn btn-ghost btn-xs" @click="deleteWarmupTask(t.id)">删除</button>
+                    <button v-if="['执行中', '正在停止'].includes(t.status)" class="btn btn-danger btn-xs" :disabled="taskActionBusyId === t.id" @click="stopWarmupTask(t.id)">停止</button>
+                    <button v-else class="btn btn-primary btn-xs" :disabled="taskActionBusyId === t.id" @click="resumeWarmupTask(t.id)">恢复</button>
+                    <button v-if="!['执行中', '正在停止'].includes(t.status)" class="btn btn-ghost btn-xs" :disabled="taskActionBusyId === t.id" @click="deleteWarmupTask(t.id)">删除</button>
                   </div>
                 </td>
               </tr>

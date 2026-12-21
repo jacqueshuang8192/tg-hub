@@ -996,9 +996,9 @@ async function del(id: string) {
               <td class="text-right">
                 <div class="inline-flex gap-1.5">
                   <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
-                  <button v-if="['执行中', '正在停止'].includes(t.status)" class="btn btn-danger btn-xs" @click="stop(t.id)">停止</button>
-                  <button v-else class="btn btn-primary btn-xs" @click="resume(t.id)">恢复</button>
-                  <button v-if="!['执行中', '正在停止'].includes(t.status)" class="btn btn-ghost btn-xs" @click="del(t.id)">删除</button>
+                  <button v-if="['执行中', '正在停止'].includes(t.status)" class="btn btn-danger btn-xs" :disabled="taskActionBusy" @click="stop(t.id)">停止</button>
+                  <button v-else class="btn btn-primary btn-xs" :disabled="taskActionBusy" @click="resume(t.id)">恢复</button>
+                  <button v-if="!['执行中', '正在停止'].includes(t.status)" class="btn btn-ghost btn-xs" :disabled="taskActionBusy" @click="del(t.id)">删除</button>
                 </div>
               </td>
             </tr>
@@ -1158,9 +1158,9 @@ async function del(id: string) {
                 <td class="text-right">
                   <div class="inline-flex gap-1.5">
                     <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
-                    <button v-if="['执行中', '正在停止'].includes(t.status)" class="btn btn-danger btn-xs" @click="stop(t.id)">停止</button>
-                    <button v-else class="btn btn-primary btn-xs" @click="resume(t.id)">恢复</button>
-                    <button v-if="!['执行中', '正在停止'].includes(t.status)" class="btn btn-ghost btn-xs" @click="del(t.id)">删除</button>
+                    <button v-if="['执行中', '正在停止'].includes(t.status)" class="btn btn-danger btn-xs" :disabled="taskActionBusy" @click="stop(t.id)">停止</button>
+                    <button v-else class="btn btn-primary btn-xs" :disabled="taskActionBusy" @click="resume(t.id)">恢复</button>
+                    <button v-if="!['执行中', '正在停止'].includes(t.status)" class="btn btn-ghost btn-xs" :disabled="taskActionBusy" @click="del(t.id)">删除</button>
                   </div>
                 </td>
               </tr>

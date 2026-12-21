@@ -59,11 +59,12 @@ pub async fn save_kb(
     if content.is_empty() {
         return Err(AppError::bad_request("请填写知识库标准解答或业务口径内容"));
     }
+    let mut seen_kw = std::collections::HashSet::new();
     let keywords: Vec<String> = req
         .keywords
         .into_iter()
         .map(|s| s.trim().chars().take(60).collect::<String>())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && seen_kw.insert(s.clone()))
         .take(30)
         .collect();
     let now = now_str();
@@ -130,6 +131,74 @@ pub async fn delete_kb(
         &principal.username,
     );
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchToggleKbReq {
+    pub enabled: bool,
+    #[serde(default)]
+    pub ids: Vec<String>,
+}
+
+/// 批量启用或停用 AI 企业知识库条目（支持按分类/检索筛选结果精确启停，幂等更新并记录审计日志）。
+pub async fn batch_toggle_kb(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<BatchToggleKbReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let filter_ids: std::collections::HashSet<String> = req
+        .ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(500)
+        .collect();
+    let storage = state.storage.clone();
+    let enabled = req.enabled;
+    let (updated, skipped) = tokio::task::spawn_blocking(move || -> AppResult<(usize, usize)> {
+        let entries = storage.list_kb_entries()?;
+        let now = now_str();
+        let mut updated = 0usize;
+        let mut skipped = 0usize;
+        for mut e in entries {
+            if !filter_ids.is_empty() && !filter_ids.contains(&e.id) {
+                continue;
+            }
+            if e.enabled == enabled {
+                skipped += 1;
+                continue;
+            }
+            e.enabled = enabled;
+            e.updated_at = now.clone();
+            storage.upsert_kb_entry(&e)?;
+            updated += 1;
+        }
+        Ok((updated, skipped))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("批量切换知识库线程异常: {e}")))??;
+
+    let action = if enabled {
+        "批量启用 AI 知识库"
+    } else {
+        "批量停用 AI 知识库"
+    };
+    state.tasks.append_audit_log(
+        "-",
+        action,
+        "成功",
+        &format!(
+            "已{} {updated} 条知识库条目（无需变更 {skipped} 条）",
+            if enabled { "启用" } else { "停用" }
+        ),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "enabled": enabled,
+        "updated": updated,
+        "skipped": skipped,
+    })))
 }
 
 #[derive(Debug, Deserialize)]

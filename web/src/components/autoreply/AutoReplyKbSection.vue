@@ -38,9 +38,11 @@ const kbAlwaysInclude = ref(false)
 const kbEnabled = ref(true)
 const kbSaving = ref(false)
 const kbBusyId = ref('')
+const kbBatchToggling = ref(false)
 const kbSearch = ref('')
 const kbStatusFilter = ref<'all' | 'enabled' | 'always' | 'disabled'>('all')
 const kbCategoryFilter = ref('')
+const canEditKb = computed(() => store.role !== 'support')
 
 // 知识库批量导入弹窗状态
 const showKbImportModal = ref(false)
@@ -95,6 +97,49 @@ const filteredKbEntries = computed(() => {
     )
   })
 })
+
+const enabledVisibleKb = computed(() => filteredKbEntries.value.filter((k) => k.enabled))
+const disabledVisibleKb = computed(() => filteredKbEntries.value.filter((k) => !k.enabled))
+const hasKbFilters = computed(
+  () => Boolean(kbSearch.value.trim() || kbStatusFilter.value !== 'all' || kbCategoryFilter.value),
+)
+
+function resetKbFilters() {
+  kbSearch.value = ''
+  kbStatusFilter.value = 'all'
+  kbCategoryFilter.value = ''
+}
+
+async function batchToggleVisibleKb(enable: boolean) {
+  if (!canEditKb.value || kbBatchToggling.value) return
+  const targets = enable ? disabledVisibleKb.value : enabledVisibleKb.value
+  if (targets.length === 0) return
+  const ok = await askConfirm({
+    title: enable ? `批量启用 ${targets.length} 条知识库条目` : `批量停用 ${targets.length} 条知识库条目`,
+    message: enable
+      ? `确定立即启用当前${hasKbFilters.value ? '筛选范围内的' : '全部已停用的'} ${targets.length} 条企业知识库条目？AI 自动回复与收件箱草稿将即时召回生效。`
+      : `确定立即停用当前${hasKbFilters.value ? '筛选范围内的' : '全部启用中的'} ${targets.length} 条企业知识库条目？（适用于活动下线或口径修订期间，可随时一键恢复）`,
+    confirmText: enable ? '确认全部启用' : '确认全部停用',
+    danger: !enable,
+  })
+  if (!ok) return
+  kbBatchToggling.value = true
+  try {
+    const res = await api.batchToggleKb(
+      enable,
+      hasKbFilters.value ? targets.map((k) => k.id) : [],
+    )
+    await loadKbEntries(true)
+    toast(
+      `已${enable ? '启用' : '停用'} ${res.updated} 条知识库条目`,
+      res.updated > 0 ? 'success' : 'info',
+    )
+  } catch (e: any) {
+    toast(e.message || '批量切换知识库状态失败', 'error')
+  } finally {
+    kbBatchToggling.value = false
+  }
+}
 
 async function loadKbEntries(silent = false) {
   const seq = ++kbLoadSeq
@@ -304,7 +349,7 @@ async function runKbTest() {
     <div class="grid grid-cols-1 gap-3.5 xl:grid-cols-12">
       <!-- 左 7 列：知识库条目管理 -->
       <div class="space-y-3.5 xl:col-span-7">
-        <div class="card space-y-3.5 p-5">
+        <div v-if="canEditKb" class="card space-y-3.5 p-5">
           <div class="flex items-center justify-between gap-2">
             <div class="flex items-center gap-2">
               <BookOpen class="h-4.5 w-4.5 text-[var(--accent)]" />
@@ -382,9 +427,32 @@ async function runKbTest() {
                 （启用 {{ enabledKbCount }} / 共 {{ kbEntries.length }} 条）
               </span>
             </h3>
-            <div class="flex items-center gap-1.5">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span v-if="!canEditKb" class="badge badge-gray">只读查阅 · 维护请联系运营/管理员</span>
               <button
-                v-if="store.role !== 'support'"
+                v-if="canEditKb && enabledVisibleKb.length > 0"
+                type="button"
+                class="btn btn-xs"
+                :disabled="kbBatchToggling"
+                title="一键停用当前筛选范围内的全部启用知识条目"
+                @click="batchToggleVisibleKb(false)"
+              >
+                <Power class="h-3 w-3 text-amber-600 dark:text-amber-400" />
+                全部停用 ({{ enabledVisibleKb.length }})
+              </button>
+              <button
+                v-if="canEditKb && disabledVisibleKb.length > 0"
+                type="button"
+                class="btn btn-xs"
+                :disabled="kbBatchToggling"
+                title="一键启用当前筛选范围内的全部停用知识条目"
+                @click="batchToggleVisibleKb(true)"
+              >
+                <Power class="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                全部启用 ({{ disabledVisibleKb.length }})
+              </button>
+              <button
+                v-if="canEditKb"
                 type="button"
                 class="btn btn-xs"
                 @click="showKbImportModal = true"
@@ -423,13 +491,18 @@ async function runKbTest() {
                   {{ tab.l }}
                 </button>
               </div>
-              <div class="relative w-56 max-w-full">
-                <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
-                <input
-                  v-model="kbSearch"
-                  class="input !py-1 !pl-8 !text-xs"
-                  placeholder="搜标题 / 分类 / 关键词 / 正文…"
-                />
+              <div class="flex items-center gap-1.5">
+                <div class="relative w-56 max-w-full">
+                  <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+                  <input
+                    v-model="kbSearch"
+                    class="input !py-1 !pl-8 !text-xs"
+                    placeholder="搜标题 / 分类 / 关键词 / 正文…"
+                  />
+                </div>
+                <button v-if="hasKbFilters" type="button" class="btn btn-ghost btn-xs" @click="resetKbFilters">
+                  重置
+                </button>
               </div>
             </div>
             <div v-if="kbCategoriesWithCounts.length > 0" class="flex flex-wrap items-center gap-1.5">
@@ -490,7 +563,7 @@ async function runKbTest() {
                   <span v-if="k.category" class="badge badge-blue">{{ k.category }}</span>
                   <span v-if="k.always_include" class="badge badge-amber">常驻必带</span>
                 </div>
-                <div class="flex items-center gap-1">
+                <div v-if="canEditKb" class="flex items-center gap-1">
                   <button
                     type="button"
                     class="btn btn-xs"
@@ -511,6 +584,9 @@ async function runKbTest() {
                     <Trash2 class="h-3 w-3" />
                   </button>
                 </div>
+                <span v-else class="badge" :class="k.enabled ? 'badge-green' : 'badge-gray'">
+                  {{ k.enabled ? '已启用' : '已停用' }}
+                </span>
               </div>
               <div v-if="k.keywords.length > 0" class="mt-2 flex flex-wrap gap-1">
                 <span
