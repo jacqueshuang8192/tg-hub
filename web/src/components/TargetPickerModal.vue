@@ -3,7 +3,21 @@
  * 跨账号群组目标选择器弹窗：支持按账号批量刷新已加群、搜索筛选及目标预设方案保存/载入。
  */
 import { computed, ref, watch } from 'vue'
-import { Bookmark, Check, Layers, Pencil, RefreshCw, Save, Search, Trash2, X } from 'lucide-vue-next'
+import {
+  Bookmark,
+  Check,
+  Download,
+  Layers,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Save,
+  Search,
+  Tag,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-vue-next'
 import {
   accountLabel,
   api,
@@ -45,6 +59,22 @@ useEscapeKey(
 )
 
 const activeAccountId = ref('')
+const accountTagFilter = ref('')
+const availableAccountTags = computed(() => {
+  const set = new Set<string>()
+  for (const acc of store.accounts) {
+    for (const t of acc.tags || []) {
+      const clean = t.trim()
+      if (clean) set.add(clean)
+    }
+  }
+  return Array.from(set).sort()
+})
+const filteredAccounts = computed(() => {
+  const tag = accountTagFilter.value.trim().toLowerCase()
+  if (!tag) return store.accounts
+  return store.accounts.filter((a) => (a.tags || []).some((t) => t.trim().toLowerCase() === tag))
+})
 const selectedCountByAccount = computed(() => {
   const counts = new Map<string, number>()
   for (const t of Object.values(selectedMap.value)) {
@@ -53,7 +83,7 @@ const selectedCountByAccount = computed(() => {
   return counts
 })
 const accountOptions = computed(() =>
-  store.accounts.map((acc) => {
+  filteredAccounts.value.map((acc) => {
     const cnt = selectedCountByAccount.value.get(acc.id) || 0
     return {
       value: acc.id,
@@ -82,23 +112,42 @@ const activePresetId = ref('')
 const presetName = ref('')
 const savingPreset = ref(false)
 const deletingPresetId = ref<string | null>(null)
+const selectedPresetIds = ref<string[]>([])
+const batchDeletingPresets = ref(false)
+const importingPresets = ref(false)
+const presetImportInput = ref<HTMLInputElement | null>(null)
 const editingPresetId = ref('')
 const editingPresetName = ref('')
 const renamingPreset = ref(false)
 let loadCachedSeq = 0
+
+/** 统一目标唯一键（包含可选论坛子话题 ID，避免同群多子话题在打开弹窗或套用预设时互相覆盖丢失）。 */
+function targetKey(aid: string, gid: number, topicId?: number | null): string {
+  return topicId && topicId > 0 ? `${aid}:${gid}:t${topicId}` : `${aid}:${gid}`
+}
+
+function togglePresetChecked(id: string) {
+  if (selectedPresetIds.value.includes(id)) {
+    selectedPresetIds.value = selectedPresetIds.value.filter((x) => x !== id)
+  } else {
+    selectedPresetIds.value = [...selectedPresetIds.value, id]
+  }
+}
 
 watch(
   () => props.open,
   async (val) => {
     if (!val) return
     search.value = ''
+    accountTagFilter.value = ''
     showPresets.value = false
     editingPresetId.value = ''
     activePresetId.value = ''
     presetName.value = ''
+    selectedPresetIds.value = []
     const nextMap: Record<string, BroadcastTarget> = {}
     for (const t of props.initialTargets || []) {
-      nextMap[`${t.account_id}:${t.group_id}`] = t
+      nextMap[targetKey(t.account_id, t.group_id, t.topic_id)] = { ...t }
     }
     selectedMap.value = nextMap
     // 若当前选中账号为空或已被删除，则自动回退至首个可用账号，避免触发 404
@@ -115,6 +164,17 @@ watch(
     }
   },
 )
+
+watch(accountTagFilter, () => {
+  const pool = filteredAccounts.value
+  if (pool.length === 0) {
+    activeAccountId.value = ''
+    return
+  }
+  if (!pool.some((a) => a.id === activeAccountId.value)) {
+    activeAccountId.value = pool[0].id
+  }
+})
 
 watch(activeAccountId, async (aid) => {
   if (props.open && aid) await loadCached(aid)
@@ -153,8 +213,17 @@ async function refreshLive() {
 
 async function refreshAllAccounts() {
   if (batchRefreshing.value) return
-  const validIds = store.accounts.filter((a) => !isAccountUnavailable(a.status)).map((a) => a.id)
-  if (validIds.length === 0) return toast('当前没有可刷新的账号', 'error')
+  const validIds = filteredAccounts.value
+    .filter((a) => !isAccountUnavailable(a.status))
+    .map((a) => a.id)
+  if (validIds.length === 0) {
+    return toast(
+      accountTagFilter.value
+        ? `分组 #${accountTagFilter.value} 下暂无可刷新的健康账号`
+        : '当前没有可刷新的账号',
+      'error',
+    )
+  }
   batchRefreshing.value = true
   try {
     const res = await api.batchRefreshGroups(validIds)
@@ -233,16 +302,143 @@ async function submitRenamePreset(p: TargetPreset) {
   }
 }
 
-function applyPreset(preset: TargetPreset) {
-  const nextMap: Record<string, BroadcastTarget> = {}
+function applyPreset(preset: TargetPreset, merge = false) {
+  const validAccIds = new Set(store.accounts.map((a) => a.id))
+  const nextMap: Record<string, BroadcastTarget> = merge ? { ...selectedMap.value } : {}
+  let added = 0
+  let skippedMissingAcc = 0
+  let skippedChannels = 0
   for (const t of preset.targets) {
-    nextMap[`${t.account_id}:${t.group_id}`] = t
+    if (!validAccIds.has(t.account_id)) {
+      skippedMissingAcc += 1
+      continue
+    }
+    if (props.groupsOnly && t.group_type === '频道') {
+      skippedChannels += 1
+      continue
+    }
+    const k = targetKey(t.account_id, t.group_id, t.topic_id)
+    if (!nextMap[k]) added += 1
+    nextMap[k] = { ...t }
   }
   selectedMap.value = nextMap
-  activePresetId.value = preset.id
-  presetName.value = preset.name
-  showPresets.value = false
-  toast(`已载入方案「${preset.name}」（共 ${preset.targets.length} 个目标）`, 'success')
+  if (!merge) {
+    activePresetId.value = preset.id
+    presetName.value = preset.name
+    showPresets.value = false
+  }
+  const extraNotes: string[] = []
+  if (skippedMissingAcc > 0) extraNotes.push(`跳过已移除账号 ${skippedMissingAcc} 条`)
+  if (skippedChannels > 0) extraNotes.push(`过滤频道 ${skippedChannels} 条`)
+  const suffix = extraNotes.length > 0 ? `（${extraNotes.join('，')}）` : ''
+  toast(
+    merge
+      ? `已叠加方案「${preset.name}」（新增 ${added} 个目标，累计 ${Object.keys(nextMap).length} 个）${suffix}`
+      : `已载入方案「${preset.name}」（共 ${Object.keys(nextMap).length} 个目标）${suffix}`,
+    'success',
+  )
+}
+
+async function batchDeleteCheckedPresets() {
+  if (batchDeletingPresets.value || selectedPresetIds.value.length === 0) return
+  const validIds = selectedPresetIds.value.filter((id) => store.presets.some((p) => p.id === id))
+  if (validIds.length === 0) {
+    selectedPresetIds.value = []
+    return
+  }
+  const ok = await askConfirm({
+    title: `批量删除 ${validIds.length} 个目标组方案`,
+    message: `确认永久删除已勾选的 ${validIds.length} 个目标组方案？删除后无法恢复。`,
+    confirmText: `确认删除 (${validIds.length})`,
+    danger: true,
+  })
+  if (!ok) return
+  batchDeletingPresets.value = true
+  try {
+    const res = await api.batchDeletePresets(validIds)
+    if (activePresetId.value && validIds.includes(activePresetId.value)) {
+      activePresetId.value = ''
+      presetName.value = ''
+    }
+    if (editingPresetId.value && validIds.includes(editingPresetId.value)) {
+      editingPresetId.value = ''
+    }
+    selectedPresetIds.value = []
+    await refreshPresets()
+    toast(`已批量删除 ${res.deleted} 个目标组方案`, res.deleted > 0 ? 'success' : 'info')
+  } catch (e: any) {
+    toast(e.message || '批量删除方案失败', 'error')
+  } finally {
+    batchDeletingPresets.value = false
+  }
+}
+
+function exportPresetsJson() {
+  if (store.presets.length === 0) return toast('当前暂无可导出的目标组方案', 'info')
+  const payload = store.presets.map((p) => ({
+    name: p.name,
+    targets: p.targets,
+  }))
+  const blob = new Blob([JSON.stringify(payload, null, 2) + '\n'], {
+    type: 'application/json;charset=utf-8',
+  })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `tg-target-presets-${Date.now()}.json`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+  toast(`已导出 ${payload.length} 个目标组方案 JSON`, 'success')
+}
+
+async function onImportPresetsJson(e: Event) {
+  const input = e.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file || importingPresets.value) return
+  if (file.size > 2 * 1024 * 1024) {
+    toast('方案 JSON 文件请勿超过 2MB', 'error')
+    input.value = ''
+    return
+  }
+  importingPresets.value = true
+  try {
+    const parsed = JSON.parse(await file.text())
+    if (!Array.isArray(parsed)) {
+      throw new Error('JSON 根节点必须是目标组方案数组 [{ name, targets }]')
+    }
+    const validAccIds = new Set(store.accounts.map((a) => a.id))
+    let imported = 0
+    let skipped = 0
+    for (const row of parsed.slice(0, 50)) {
+      const name = String(row?.name ?? '').trim()
+      const rawTargets = Array.isArray(row?.targets) ? row.targets : []
+      const cleanTargets = rawTargets.filter(
+        (t: any) =>
+          t &&
+          typeof t.account_id === 'string' &&
+          validAccIds.has(t.account_id) &&
+          typeof t.group_id === 'number',
+      )
+      if (!name || cleanTargets.length === 0) {
+        skipped += 1
+        continue
+      }
+      await api.savePreset({ name, targets: cleanTargets })
+      imported += 1
+    }
+    await refreshPresets()
+    toast(
+      `已导入 ${imported} 个目标组方案${skipped > 0 ? `（跳过无效或无本地账号方案 ${skipped} 个）` : ''}`,
+      imported > 0 ? 'success' : 'info',
+    )
+  } catch (err: any) {
+    toast(err?.message || '导入目标组方案 JSON 失败', 'error')
+  } finally {
+    importingPresets.value = false
+    input.value = ''
+  }
 }
 
 async function removePreset(preset: TargetPreset) {
@@ -290,18 +486,27 @@ const visibleGroups = computed(() => {
   })
 })
 
-function keyOf(aid: string, gid: number) {
-  return `${aid}:${gid}`
+function groupEntryKeys(aid: string, gid: number): string[] {
+  const exact = `${aid}:${gid}`
+  const topicPrefix = `${aid}:${gid}:t`
+  return Object.keys(selectedMap.value).filter((k) => k === exact || k.startsWith(topicPrefix))
 }
+
 function isChecked(gid: number) {
-  return !!selectedMap.value[keyOf(activeAccountId.value, gid)]
+  return groupEntryKeys(activeAccountId.value, gid).length > 0
+}
+
+function topicIdsForGroup(gid: number): number[] {
+  return groupEntryKeys(activeAccountId.value, gid)
+    .map((k) => selectedMap.value[k]?.topic_id)
+    .filter((id): id is number => typeof id === 'number' && id > 0)
 }
 
 function toggleGroup(g: JoinedGroupInfo) {
   const aid = activeAccountId.value
   const acc = store.accounts.find((a) => a.id === aid)
   if (!acc) return
-  const k = keyOf(aid, g.id)
+  const k = targetKey(aid, g.id)
   if (props.single) {
     selectedMap.value = {
       [k]: {
@@ -316,8 +521,10 @@ function toggleGroup(g: JoinedGroupInfo) {
     }
     return
   }
-  if (selectedMap.value[k]) delete selectedMap.value[k]
-  else {
+  const existingKeys = groupEntryKeys(aid, g.id)
+  if (existingKeys.length > 0) {
+    for (const ek of existingKeys) delete selectedMap.value[ek]
+  } else {
     selectedMap.value[k] = {
       account_id: aid,
       account_label: accountLabel(acc),
@@ -335,7 +542,9 @@ function selectAllVisible() {
   const acc = store.accounts.find((a) => a.id === aid)
   if (!acc) return
   for (const g of visibleGroups.value) {
-    selectedMap.value[keyOf(aid, g.id)] = {
+    // 若该群已带论坛子话题或已勾选，保留原目标不覆盖
+    if (groupEntryKeys(aid, g.id).length > 0) continue
+    selectedMap.value[targetKey(aid, g.id)] = {
       account_id: aid,
       account_label: accountLabel(acc),
       group_id: g.id,
@@ -377,7 +586,7 @@ function dedupAndBalanceTargets() {
     fromAllLoaded = true
     const q = search.value.trim().toLowerCase()
     const minM = Number(minMembers.value) || 0
-    for (const acc of store.accounts) {
+    for (const acc of filteredAccounts.value) {
       if (isAccountUnavailable(acc.status)) continue
       const meta = groupsByAccount.value[acc.id]
       if (!meta?.groups?.length) continue
@@ -410,18 +619,20 @@ function dedupAndBalanceTargets() {
     return toast('请先勾选目标，或先点击「批量刷新全部账号」加载群组后再执行跨号去重分配', 'info')
   }
 
-  const byGroup = new Map<number, BroadcastTarget[]>()
+  // 按 (group_id, topic_id) 分组，保留同群不同论坛子话题
+  const byGroup = new Map<string, BroadcastTarget[]>()
   for (const t of pool) {
-    const arr = byGroup.get(t.group_id)
+    const gk = `${t.group_id}:${t.topic_id && t.topic_id > 0 ? t.topic_id : 0}`
+    const arr = byGroup.get(gk)
     if (arr) arr.push(t)
-    else byGroup.set(t.group_id, [t])
+    else byGroup.set(gk, [t])
   }
 
   // 先分配候选账号最少的群（唯一归属的群先占位），再将共享群均衡分配给负载最轻的健康号
   const orderedGroups = Array.from(byGroup.entries()).sort((a, b) => a[1].length - b[1].length)
   const loadByAccount = new Map<string, number>()
   const nextMap: Record<string, BroadcastTarget> = {}
-  for (const [gid, candidates] of orderedGroups) {
+  for (const [, candidates] of orderedGroups) {
     candidates.sort((a, b) => {
       const ha = accountHealthScore(a.account_id)
       const hb = accountHealthScore(b.account_id)
@@ -431,7 +642,7 @@ function dedupAndBalanceTargets() {
       return la - lb
     })
     const chosen = candidates[0]
-    nextMap[keyOf(chosen.account_id, gid)] = chosen
+    nextMap[targetKey(chosen.account_id, chosen.group_id, chosen.topic_id)] = chosen
     loadByAccount.set(chosen.account_id, (loadByAccount.get(chosen.account_id) || 0) + 1)
   }
 
@@ -456,7 +667,9 @@ function dedupAndBalanceTargets() {
 const selectedList = computed(() => Object.values(selectedMap.value))
 const selectedAccountsCount = computed(() => new Set(selectedList.value.map((x) => x.account_id)).size)
 const duplicateGroupCount = computed(() => {
-  const uniq = new Set(selectedList.value.map((x) => x.group_id))
+  const uniq = new Set(
+    selectedList.value.map((x) => `${x.group_id}:${x.topic_id && x.topic_id > 0 ? x.topic_id : 0}`),
+  )
   return Math.max(0, selectedList.value.length - uniq.size)
 })
 
@@ -514,35 +727,76 @@ function confirm() {
         v-if="!single && showPresets"
         class="space-y-2.5 border-b border-[var(--line-subtle)] bg-[var(--accent-soft)]/50 px-6 py-3"
       >
-        <div class="flex flex-wrap items-center gap-2">
-          <input
-            v-model="presetName"
-            class="input !w-64 !bg-[var(--surface)] !py-1.5 !text-xs"
-            placeholder="输入方案名称，保存当前已选目标…"
-            @keyup.enter="saveCurrentPreset(Boolean(activePresetId))"
-          />
-          <button
-            v-if="activePresetId"
-            class="btn btn-primary btn-xs"
-            :disabled="savingPreset || selectedList.length === 0"
-            title="用当前勾选目标原地覆盖更新已载入的方案"
-            @click="saveCurrentPreset(true)"
-          >
-            <Save class="h-3 w-3" />
-            覆盖更新当前方案 ({{ selectedList.length }})
-          </button>
-          <button
-            class="btn btn-xs"
-            :class="!activePresetId ? 'btn-primary' : ''"
-            :disabled="savingPreset || selectedList.length === 0"
-            @click="saveCurrentPreset(false)"
-          >
-            <Save class="h-3 w-3" />
-            {{ activePresetId ? '另存为新方案' : `保存当前 ${selectedList.length} 个目标为方案` }}
-          </button>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <input
+              v-model="presetName"
+              class="input !w-60 !bg-[var(--surface)] !py-1.5 !text-xs"
+              placeholder="输入方案名称，保存当前已选目标…"
+              @keyup.enter="saveCurrentPreset(Boolean(activePresetId))"
+            />
+            <button
+              v-if="activePresetId"
+              class="btn btn-primary btn-xs"
+              :disabled="savingPreset || selectedList.length === 0"
+              title="用当前勾选目标原地覆盖更新已载入的方案"
+              @click="saveCurrentPreset(true)"
+            >
+              <Save class="h-3 w-3" />
+              覆盖更新 ({{ selectedList.length }})
+            </button>
+            <button
+              class="btn btn-xs"
+              :class="!activePresetId ? 'btn-primary' : ''"
+              :disabled="savingPreset || selectedList.length === 0"
+              @click="saveCurrentPreset(false)"
+            >
+              <Save class="h-3 w-3" />
+              {{ activePresetId ? '另存为新方案' : `保存当前 ${selectedList.length} 个目标` }}
+            </button>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              v-if="selectedPresetIds.length > 0"
+              type="button"
+              class="btn btn-xs !border-rose-300 !bg-rose-50 !text-rose-700 dark:!border-rose-500/40 dark:!bg-rose-500/15 dark:!text-rose-200"
+              :disabled="batchDeletingPresets"
+              @click="batchDeleteCheckedPresets"
+            >
+              <Trash2 class="h-3 w-3" />
+              {{ batchDeletingPresets ? '删除中…' : `批量删除 (${selectedPresetIds.length})` }}
+            </button>
+            <button
+              v-if="store.presets.length > 0"
+              type="button"
+              class="btn btn-xs"
+              title="导出全部目标组方案为 JSON 备份"
+              @click="exportPresetsJson"
+            >
+              <Download class="h-3 w-3" />
+              导出 JSON
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="importingPresets"
+              title="从 JSON 导入目标组方案（自动过滤缺失账号）"
+              @click="presetImportInput?.click()"
+            >
+              <Upload class="h-3 w-3" />
+              {{ importingPresets ? '导入中…' : '导入 JSON' }}
+            </button>
+            <input
+              ref="presetImportInput"
+              type="file"
+              accept=".json,application/json"
+              class="hidden"
+              @change="onImportPresetsJson"
+            />
+          </div>
         </div>
         <div v-if="store.presets.length === 0" class="text-xs text-[var(--muted)]">
-          暂无已保存的常用目标组方案。勾选好群组后可一键保存，下次直接套用。
+          暂无已保存的常用目标组方案。勾选好群组后可一键保存，下次直接覆盖载入或叠加合并。
         </div>
         <div v-else class="flex flex-wrap gap-1.5">
           <div
@@ -552,7 +806,7 @@ function confirm() {
             :class="
               activePresetId === p.id
                 ? 'border-[var(--accent)] bg-[var(--surface)]'
-                : 'border-transparent bg-[var(--surface)]'
+                : 'border-[var(--line-subtle)] bg-[var(--surface)]'
             "
           >
             <template v-if="editingPresetId === p.id">
@@ -582,16 +836,33 @@ function confirm() {
               </button>
             </template>
             <template v-else>
+              <input
+                v-if="store.presets.length >= 2"
+                type="checkbox"
+                class="mr-0.5 cursor-pointer"
+                :checked="selectedPresetIds.includes(p.id)"
+                title="勾选用于批量删除"
+                @change="togglePresetChecked(p.id)"
+              />
               <button
                 type="button"
                 class="font-medium text-[var(--ink)] hover:text-[var(--accent)]"
-                @click="applyPreset(p)"
+                title="点击覆盖载入该目标组方案"
+                @click="applyPreset(p, false)"
               >
                 {{ p.name }} <span class="tabular-nums text-[11px] text-[var(--muted)]">({{ p.targets.length }})</span>
               </button>
               <button
                 type="button"
-                class="ml-1 text-[var(--muted)] hover:text-[var(--ink)]"
+                class="ml-0.5 rounded p-0.5 text-[var(--muted)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                title="叠加合并到当前已选目标（不清空既有勾选）"
+                @click="applyPreset(p, true)"
+              >
+                <Plus class="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                class="text-[var(--muted)] hover:text-[var(--ink)]"
                 title="重命名方案"
                 @click="startRenamePreset(p)"
               >
@@ -611,8 +882,40 @@ function confirm() {
         </div>
       </div>
 
-      <!-- Controls + Batch Refresh + Filters -->
+      <!-- Controls + Account Tag Quick Filter + Batch Refresh + Filters -->
       <div class="space-y-2 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-6 py-3">
+        <div v-if="availableAccountTags.length > 0" class="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+          <span class="inline-flex items-center gap-1 text-[var(--muted)]">
+            <Tag class="h-3 w-3" />
+            账号分组：
+          </span>
+          <button
+            type="button"
+            class="rounded-full border px-2 py-0.5 font-medium transition-colors"
+            :class="
+              !accountTagFilter
+                ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                : 'border-[var(--line-subtle)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:border-[var(--line)]'
+            "
+            @click="accountTagFilter = ''"
+          >
+            全部 ({{ store.accounts.length }})
+          </button>
+          <button
+            v-for="tag in availableAccountTags"
+            :key="tag"
+            type="button"
+            class="rounded-full border px-2 py-0.5 font-medium transition-colors"
+            :class="
+              accountTagFilter === tag
+                ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                : 'border-[var(--line-subtle)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:border-[var(--line)]'
+            "
+            @click="accountTagFilter = accountTagFilter === tag ? '' : tag"
+          >
+            #{{ tag }}
+          </button>
+        </div>
         <div class="flex flex-wrap items-center gap-2">
           <AppSelect
             v-model="activeAccountId"
@@ -626,14 +929,20 @@ function confirm() {
             {{ loadingAccount ? '正在拉取…' : '刷新当前号' }}
           </button>
           <button
-            v-if="!single && store.accounts.length > 1"
+            v-if="!single && filteredAccounts.length > 1"
             class="btn btn-sm"
             :disabled="batchRefreshing"
-            title="并发刷新全部可用账号的已加入群组"
+            :title="accountTagFilter ? `并发刷新 #${accountTagFilter} 分组下全部可用账号的已加群` : '并发刷新全部可用账号的已加入群组'"
             @click="refreshAllAccounts"
           >
             <Layers class="h-3.5 w-3.5" :class="batchRefreshing ? 'animate-pulse' : ''" />
-            {{ batchRefreshing ? '批量刷新中…' : '批量刷新全部账号' }}
+            {{
+              batchRefreshing
+                ? '批量刷新中…'
+                : accountTagFilter
+                  ? `刷新 #${accountTagFilter} 全部号`
+                  : '批量刷新全部账号'
+            }}
           </button>
           <div class="relative">
             <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
@@ -747,6 +1056,13 @@ function confirm() {
               <td class="font-medium text-[var(--ink)]">
                 {{ g.title }}
                 <span v-if="!g.can_post" class="badge badge-amber ml-1.5">只读</span>
+                <span
+                  v-for="tid in topicIdsForGroup(g.id)"
+                  :key="tid"
+                  class="badge badge-blue ml-1 mono"
+                >
+                  #T{{ tid }}
+                </span>
               </td>
               <td>
                 <span class="badge" :class="g.is_broadcast ? 'badge-blue' : 'badge-gray'">

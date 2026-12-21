@@ -490,6 +490,11 @@ export const api = {
     request<TargetPreset>('/api/presets', { method: 'POST', body: JSON.stringify(payload) }),
   deletePreset: (id: string) =>
     request<{ ok: boolean }>(`/api/presets/${id}`, { method: 'DELETE' }),
+  batchDeletePresets: (ids: string[]) =>
+    request<{ ok: boolean; deleted: number }>('/api/presets/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
   cleanDeadGroupsFromPresets: (payload: { group_ids?: number[]; group_titles?: string[] }) =>
     request<{ ok: boolean; updated_presets: number; deleted_presets?: number; removed_targets: number }>(
       '/api/presets/clean-dead-groups',

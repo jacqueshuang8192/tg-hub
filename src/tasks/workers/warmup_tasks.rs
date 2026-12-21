@@ -549,7 +549,23 @@ pub(super) async fn run_warmup(
                     };
                     match next_m {
                         Ok(Ok(Some(m))) => recent_ids.push(m.id()),
-                        _ => break,
+                        Ok(Ok(None)) => break,
+                        Ok(Err(e)) => {
+                            let msg = safe_invocation_error(&e);
+                            if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                                lease.invalidate().await;
+                                mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
+                                lock_or_recover(&discovered_usernames).remove(&acc.id);
+                                hit_auth_invalid = true;
+                                hit_flood_wait = true;
+                                notes.push(format!("@{uname}: {msg}"));
+                            } else if let Some(wk) = extract_wait_error(&e) {
+                                mgr.limiter.defer(&acc.id, uname, wk);
+                                hit_flood_wait = true;
+                            }
+                            break;
+                        }
+                        Err(_) => break,
                     }
                 }
                 if cancel.is_cancelled() {
@@ -1035,59 +1051,71 @@ pub(super) async fn run_warmup(
                     _ = tokio::time::sleep(Duration::from_millis(think_ms)) => {}
                 }
                 if !p2p_cancelled {
-                    if let Ok(Ok(Some(peer_a))) = tokio::time::timeout(
+                    match tokio::time::timeout(
                         Duration::from_secs(15),
                         client_b.resolve_username(&uname_a),
                     )
                     .await
                     {
-                        if let Ok(Ok(Some(ref_a))) =
-                            tokio::time::timeout(Duration::from_secs(10), peer_a.to_ref()).await
-                        {
-                            let _ = mark_dialog_read(&client_b, ref_a).await;
-                            let _ = tokio::time::timeout(
-                                Duration::from_secs(5),
-                                client_b.invoke(&tl::functions::messages::SetTyping {
-                                    peer: ref_a.into(),
-                                    top_msg_id: None,
-                                    action: tl::enums::SendMessageAction::SendMessageTypingAction,
-                                }),
-                            )
-                            .await;
-                            let typing_ms = rand::rng().random_range(1500..=3000);
-                            tokio::select! {
-                                _ = cancel.cancelled() => { p2p_cancelled = true; }
-                                _ = tokio::time::sleep(Duration::from_millis(typing_ms)) => {}
-                            }
-                            if !p2p_cancelled {
-                                let msg_b = render_spintax(
-                                    &p2p_pool[rand::rng().random_range(0..p2p_pool.len())],
-                                );
-                                match tokio::time::timeout(
-                                    Duration::from_secs(15),
-                                    client_b.send_message(ref_a, InputMessage::new().text(msg_b)),
+                        Ok(Ok(Some(peer_a))) => {
+                            if let Ok(Ok(Some(ref_a))) =
+                                tokio::time::timeout(Duration::from_secs(10), peer_a.to_ref()).await
+                            {
+                                let _ = mark_dialog_read(&client_b, ref_a).await;
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    client_b.invoke(&tl::functions::messages::SetTyping {
+                                        peer: ref_a.into(),
+                                        top_msg_id: None,
+                                        action: tl::enums::SendMessageAction::SendMessageTypingAction,
+                                    }),
                                 )
-                                .await
-                                {
-                                    Ok(Ok(_)) => {
-                                        exchanged += 1;
-                                        if let Some(rb) = cached_ref_b {
-                                            let _ = mark_dialog_read(&client_a, rb).await;
+                                .await;
+                                let typing_ms = rand::rng().random_range(1500..=3000);
+                                tokio::select! {
+                                    _ = cancel.cancelled() => { p2p_cancelled = true; }
+                                    _ = tokio::time::sleep(Duration::from_millis(typing_ms)) => {}
+                                }
+                                if !p2p_cancelled {
+                                    let msg_b = render_spintax(
+                                        &p2p_pool[rand::rng().random_range(0..p2p_pool.len())],
+                                    );
+                                    match tokio::time::timeout(
+                                        Duration::from_secs(15),
+                                        client_b.send_message(ref_a, InputMessage::new().text(msg_b)),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(_)) => {
+                                            exchanged += 1;
+                                            if let Some(rb) = cached_ref_b {
+                                                let _ = mark_dialog_read(&client_a, rb).await;
+                                            }
                                         }
-                                    }
-                                    Ok(Err(e)) => {
-                                        let err_msg = safe_invocation_error(&e);
-                                        mgr.record_account_runtime_issue_from_note(&acc_b.id, &err_msg);
-                                        if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
-                                            lease_b.invalidate().await;
-                                        } else if let Some(wk) = extract_wait_error(&e) {
-                                            mgr.limiter.defer(&acc_b.id, &uname_a, wk);
+                                        Ok(Err(e)) => {
+                                            let err_msg = safe_invocation_error(&e);
+                                            mgr.record_account_runtime_issue_from_note(&acc_b.id, &err_msg);
+                                            if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                                                lease_b.invalidate().await;
+                                            } else if let Some(wk) = extract_wait_error(&e) {
+                                                mgr.limiter.defer(&acc_b.id, &uname_a, wk);
+                                            }
                                         }
+                                        Err(_) => {}
                                     }
-                                    Err(_) => {}
                                 }
                             }
                         }
+                        Ok(Err(e)) => {
+                            let err_msg = safe_invocation_error(&e);
+                            mgr.record_account_runtime_issue_from_note(&acc_b.id, &err_msg);
+                            if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                                lease_b.invalidate().await;
+                            } else if let Some(wk) = extract_wait_error(&e) {
+                                mgr.limiter.defer(&acc_b.id, &uname_a, wk);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }

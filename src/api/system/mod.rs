@@ -37,7 +37,7 @@ pub use settings_db::{
     test_proxy_handler, test_translate_handler,
 };
 pub use templates_schedules::{
-    batch_delete_schedules, batch_delete_templates, batch_toggle_schedules,
+    batch_delete_presets, batch_delete_schedules, batch_delete_templates, batch_toggle_schedules,
     clean_dead_groups_from_presets, delete_preset, delete_schedule, delete_template,
     generate_ai_variants, leave_dead_groups, list_presets, list_schedules, list_templates,
     preview_spintax, run_schedule_now, save_preset, save_schedule, save_template, toggle_schedule,

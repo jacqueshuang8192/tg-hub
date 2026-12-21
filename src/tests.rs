@@ -26411,3 +26411,195 @@ async fn test_round155_phone_login_proxy_pool_tags_and_relay_backoff() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round156_batch_delete_presets_rbac_and_bounds() {
+    use crate::api::AppState;
+    use crate::api::system::templates_schedules::{
+        BatchDeletePresetsReq, batch_delete_presets,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, BroadcastTarget, TargetPreset};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::{HistoryClientPool, PhoneLoginManager};
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tg_r156_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_r156_1234567890123456".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        storage.clone(),
+        cfg.uploads_dir(),
+        history_pool.clone(),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg.clone(),
+        storage: storage.clone(),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    let now = now_str();
+    let mk_acc = |id: &str, phone: &str, tag: &str| AccountRecord {
+        id: id.into(),
+        phone: phone.into(),
+        session_path: tmp.join(format!("{id}.session")).to_string_lossy().to_string(),
+        json_path: tmp.join(format!("{id}.json")).to_string_lossy().to_string(),
+        fingerprint: format!("fp-{id}"),
+        name: id.into(),
+        username: id.into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_note: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec![tag.into()],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    storage.upsert_account(&mk_acc("acc-a", "+8613800001561", "华东")).unwrap();
+    storage.upsert_account(&mk_acc("acc-b", "+8613800001562", "华南")).unwrap();
+
+    let mk_preset = |id: &str, name: &str, acc_id: &str, gid: i64| TargetPreset {
+        id: id.into(),
+        name: name.into(),
+        targets: vec![BroadcastTarget {
+            account_id: acc_id.into(),
+            account_label: acc_id.into(),
+            group_id: gid,
+            group_title: format!("群 {gid}"),
+            group_type: "超级群".into(),
+            access_hash: Some(12345),
+            peer_kind: "channel".into(),
+            topic_id: Some(9),
+        }],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    storage
+        .upsert_target_preset(&mk_preset("p-east-1", "华东预设1", "acc-a", -1001561))
+        .unwrap();
+    storage
+        .upsert_target_preset(&mk_preset("p-south-1", "华南预设1", "acc-b", -1001562))
+        .unwrap();
+
+    let op_east = AuthPrincipal {
+        username: "op_east".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["华东".into()],
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 1. 空列表与超限（>500）返回 400
+    let empty_err = batch_delete_presets(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchDeletePresetsReq { ids: vec![] }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(empty_err.into_response().status(), StatusCode::BAD_REQUEST);
+
+    let over_err = batch_delete_presets(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchDeletePresetsReq {
+            ids: (0..501).map(|i| format!("id-{i}")).collect(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(over_err.into_response().status(), StatusCode::BAD_REQUEST);
+
+    // 2. 标签隔离原子校验：夹带跨组预设必须整批 403，且本组预设也不被误删
+    let cross_err = batch_delete_presets(
+        State(state.clone()),
+        Extension(op_east.clone()),
+        Json(BatchDeletePresetsReq {
+            ids: vec!["p-east-1".into(), "p-south-1".into()],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(cross_err.into_response().status(), StatusCode::FORBIDDEN);
+    assert_eq!(storage.list_target_presets().unwrap().len(), 2);
+
+    // 3. 合法本组批量删除（含重复 ID 与不存在 ID）：去重成功删 1 条，保留跨组预设
+    let Json(ok_east) = batch_delete_presets(
+        State(state.clone()),
+        Extension(op_east),
+        Json(BatchDeletePresetsReq {
+            ids: vec!["p-east-1".into(), "p-east-1".into(), "p-ghost".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_east["deleted"], 1);
+    let rem = storage.list_target_presets().unwrap();
+    assert_eq!(rem.len(), 1);
+    assert_eq!(rem[0].id, "p-south-1");
+
+    // 4. 管理员可删除剩余跨组预设
+    let Json(ok_admin) = batch_delete_presets(
+        State(state),
+        Extension(admin),
+        Json(BatchDeletePresetsReq {
+            ids: vec!["p-south-1".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_admin["deleted"], 1);
+    assert!(storage.list_target_presets().unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

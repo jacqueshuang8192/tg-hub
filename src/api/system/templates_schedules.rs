@@ -475,6 +475,83 @@ pub async fn delete_preset(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct BatchDeletePresetsReq {
+    pub ids: Vec<String>,
+}
+
+/// 批量删除勾选的目标组预设方案（单次上限 500 条；标签隔离模式下先原子校验全部方案权限，杜绝跨租户部分删除）。
+pub async fn batch_delete_presets(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<BatchDeletePresetsReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<String> = req
+        .ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+        .collect();
+    if ids.is_empty() {
+        return Err(AppError::bad_request("请先勾选要删除的目标组预设方案"));
+    }
+    if ids.len() > 500 {
+        return Err(AppError::bad_request("单次批量删除最多支持 500 个目标组预设方案"));
+    }
+
+    let storage = state.storage.clone();
+    let principal_for_blocking = principal.clone();
+    let deleted = tokio::task::spawn_blocking(move || -> AppResult<usize> {
+        let allowed_ids = if principal_for_blocking.is_account_scoped() {
+            Some(
+                storage
+                    .list_accounts()?
+                    .into_iter()
+                    .filter(|a| principal_for_blocking.allows_account(a))
+                    .map(|a| a.id)
+                    .collect::<std::collections::HashSet<String>>(),
+            )
+        } else {
+            None
+        };
+        let id_set: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let all_presets = storage.list_target_presets()?;
+        let mut to_delete = Vec::new();
+        for p in all_presets {
+            if !id_set.contains(p.id.as_str()) {
+                continue;
+            }
+            if let Some(ref allow) = allowed_ids {
+                if !preset_allowed_for_principal(&p, &principal_for_blocking, allow) {
+                    return Err(AppError::forbidden("无权批量删除其他分组的目标组预设方案"));
+                }
+            }
+            to_delete.push(p.id);
+        }
+        let mut count = 0usize;
+        for pid in to_delete {
+            if storage.delete_target_preset(&pid)? {
+                count += 1;
+            }
+        }
+        Ok(count)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("批量删除目标组预设线程异常: {e}")))??;
+
+    if deleted > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "批量删除目标组预设",
+            "成功",
+            &format!("已批量删除 {deleted} 个目标组预设方案"),
+            &principal.username,
+        );
+    }
+    Ok(Json(json!({ "ok": true, "deleted": deleted })))
+}
+
+#[derive(Debug, Deserialize)]
 pub struct CleanDeadGroupsReq {
     #[serde(default)]
     pub group_ids: Vec<i64>,

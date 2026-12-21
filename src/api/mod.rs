@@ -183,6 +183,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/templates/batch-delete", post(system::batch_delete_templates))
         .route("/templates/{id}", delete(system::delete_template))
         .route("/presets", get(system::list_presets).post(system::save_preset))
+        .route("/presets/batch-delete", post(system::batch_delete_presets))
         .route("/presets/clean-dead-groups", post(system::clean_dead_groups_from_presets))
         .route("/presets/leave-dead-groups", post(system::leave_dead_groups))
         .route("/presets/{id}", delete(system::delete_preset))
