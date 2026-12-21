@@ -169,6 +169,48 @@ fn shared_direct_client() -> AppResult<reqwest::Client> {
     }
 }
 
+/// 判断目标 URL 是否属于内网/容器内部服务（RFC1918 私网 IP、Docker Compose 无点服务名如 `ollama`/`n8n`/`one-api` 或 `.internal`/`.local`/`.lan` 域名），
+/// 此类地址在开启全局 Telegram 代理时必须直连绕过远端代理，避免 1Panel/Docker 同网段 AI 网关或内网 ERP Webhook 不可达。
+pub(crate) fn should_bypass_proxy_for_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    let Some(host_raw) = parsed.host_str() else {
+        return false;
+    };
+    let host = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_private(),
+            IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+        };
+    }
+    !host.contains('.')
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".lan")
+        || host.ends_with(".home.arpa")
+}
+
+/// 按目标 URL 自动选择直连或全局代理客户端（内网/Docker 内部服务自动直连，公网 API 遵循全局代理设置）。
+fn build_http_client_for_url(
+    settings: &AppSettings,
+    target_url: &str,
+) -> AppResult<reqwest::Client> {
+    if should_bypass_proxy_for_url(target_url) {
+        shared_direct_client()
+    } else {
+        build_telegram_bot_client(settings)
+    }
+}
+
 /// 构建并按代理签名进程级缓存用于访问外部 API / Telegram Bot API 的 HTTP 客户端
 /// （避免高频 AI 自动回复 / 频道洗稿 / Webhook 每次请求重建 TLS 与连接池）。
 fn build_telegram_bot_client(settings: &AppSettings) -> AppResult<reqwest::Client> {
@@ -330,7 +372,7 @@ pub(crate) fn extract_openai_message_text(val: &serde_json::Value) -> Option<Str
     }
 }
 
-/// 按字符数安全截断外部通知正文（避免战报或批量回访告警超限触发 Discord 2000 字 / Telegram Bot 4096 字 HTTP 400）。
+/// 按字符数安全截断外部通知正文（避免战报或批量回访告警超限触发 Discord 2000 字 HTTP 400）。
 pub(crate) fn truncate_notification_text(raw: &str, max_chars: usize) -> String {
     let total = raw.chars().count();
     if total <= max_chars {
@@ -341,6 +383,92 @@ pub(crate) fn truncate_notification_text(raw: &str, max_chars: usize) -> String 
     let keep = max_chars.saturating_sub(suffix_len);
     let prefix: String = raw.chars().take(keep).collect();
     format!("{prefix}{SUFFIX}")
+}
+
+/// 按 UTF-8 字节数安全截断通知正文（适配企业微信 2048 字节文本硬限制，绝不切碎多字节字符）。
+pub(crate) fn truncate_notification_utf8_bytes(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    const SUFFIX: &str = "\n…（内容过长已截断）";
+    let keep_budget = max_bytes.saturating_sub(SUFFIX.len());
+    let mut end = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > keep_budget {
+            break;
+        }
+        end = next;
+    }
+    format!("{}{SUFFIX}", &raw[..end])
+}
+
+/// 按 UTF-16 代码单元安全截断通知正文（严格对齐 Telegram Bot `sendMessage` 4096 UTF-16 单元上限）。
+pub(crate) fn truncate_notification_utf16(raw: &str, max_units: usize) -> String {
+    let total: usize = raw.chars().map(char::len_utf16).sum();
+    if total <= max_units {
+        return raw.to_string();
+    }
+    const SUFFIX: &str = "\n…（内容过长已截断）";
+    let suffix_units: usize = SUFFIX.chars().map(char::len_utf16).sum();
+    let keep_budget = max_units.saturating_sub(suffix_units);
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        let u = ch.len_utf16();
+        if used + u > keep_budget {
+            break;
+        }
+        used += u;
+        end = idx + ch.len_utf8();
+    }
+    format!("{}{SUFFIX}", &raw[..end])
+}
+
+/// 识别钉钉 / 企业微信 / 飞书 Webhook 在 HTTP 200 响应体中返回的业务拒绝错误（如关键词不匹配、超长或签名失效），
+/// 防止告警推送静默失败却误报成功。
+pub(crate) fn inspect_webhook_logical_error(
+    webhook_url: &str,
+    body_bytes: &[u8],
+) -> Option<String> {
+    if body_bytes.is_empty() {
+        return None;
+    }
+    let val = serde_json::from_slice::<serde_json::Value>(body_bytes).ok()?;
+    let obj = val.as_object()?;
+    let lower = webhook_url.to_ascii_lowercase();
+    let is_ding_wecom =
+        lower.contains("oapi.dingtalk.com") || lower.contains("qyapi.weixin.qq.com");
+    let is_feishu = lower.contains("open.feishu.cn") || lower.contains("open.larksuite.com");
+
+    if let Some(errcode) = obj.get("errcode").and_then(|v| v.as_i64()) {
+        if errcode != 0 {
+            let msg = obj
+                .get("errmsg")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown error");
+            return Some(format!("Webhook 业务拒收 (errcode={errcode}): {msg}"));
+        }
+        return None;
+    }
+    if is_feishu {
+        if let Some(code) = obj
+            .get("code")
+            .or_else(|| obj.get("StatusCode"))
+            .and_then(|v| v.as_i64())
+        {
+            if code != 0 {
+                let msg = obj
+                    .get("msg")
+                    .or_else(|| obj.get("StatusMessage"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown error");
+                return Some(format!("飞书 Webhook 业务拒收 (code={code}): {msg}"));
+            }
+        }
+    }
+    let _ = is_ding_wecom;
+    None
 }
 
 /// 清理拼入大模型 System Prompt 的称呼字符串（剥离换行与控制字符并截断长度，降低提示词注入风险）。
@@ -463,12 +591,19 @@ pub async fn send_notification(
                         "msg_type": "text",
                         "content": { "text": full_text }
                     })
-                } else if lower.contains("oapi.dingtalk.com") || lower.contains("qyapi.weixin.qq.com") {
+                } else if lower.contains("qyapi.weixin.qq.com") {
+                    json!({
+                        "msgtype": "text",
+                        "text": { "content": truncate_notification_utf8_bytes(&full_text, 2000) }
+                    })
+                } else if lower.contains("oapi.dingtalk.com") {
                     json!({
                         "msgtype": "text",
                         "text": { "content": full_text }
                     })
-                } else if lower.contains("discord.com/api/webhooks") {
+                } else if lower.contains("discord.com/api/webhooks")
+                    || lower.contains("discordapp.com/api/webhooks")
+                {
                     json!({ "content": truncate_notification_text(&full_text, 1980) })
                 } else {
                     json!({
@@ -488,7 +623,14 @@ pub async fn send_notification(
                     .await
                 {
                     Ok(resp) if resp.status().is_success() => {
-                        delivered.push("Webhook 推送成功".to_string());
+                        let body_bytes = read_bounded_response_bytes(resp, 8 * 1024, 5)
+                            .await
+                            .unwrap_or_default();
+                        if let Some(logical_err) = inspect_webhook_logical_error(webhook, &body_bytes) {
+                            errors.push(logical_err);
+                        } else {
+                            delivered.push("Webhook 推送成功".to_string());
+                        }
                     }
                     Ok(resp) => {
                         let code = resp.status().as_u16();
@@ -509,7 +651,7 @@ pub async fn send_notification(
             let url = format!("https://api.telegram.org/bot{bot_token}/sendMessage");
             let payload = json!({
                 "chat_id": chat_id,
-                "text": truncate_notification_text(&full_text, 4050),
+                "text": truncate_notification_utf16(&full_text, 4050),
                 "disable_web_page_preview": true
             });
             match tg_client
@@ -579,7 +721,7 @@ pub async fn translate_text_with_settings(
         target_lang.trim()
     };
     let lang = if lang.is_empty() { "zh-CN" } else { lang };
-    let client = build_telegram_bot_client(settings)?;
+    let client = build_http_client_for_url(settings, api_url)?;
 
     let lang_lower = lang.to_ascii_lowercase();
     if provider == "deepl" {
@@ -902,7 +1044,7 @@ pub async fn generate_ai_auto_reply(
         "messages": messages,
     });
 
-    let client = build_telegram_bot_client(settings)?;
+    let client = build_http_client_for_url(settings, api_url)?;
     let mut req = client.post(api_url).json(&payload);
     let api_key = settings.translate_api_key.trim();
     if !api_key.is_empty() {
@@ -923,7 +1065,39 @@ pub async fn generate_ai_auto_reply(
     Ok(reply.chars().take(2000).collect())
 }
 
-/// 解析大模型返回的营销多变体文案（兼容标准 JSON 数组、Markdown 代码块包裹 JSON 或 `---` / 编号分隔文本）。
+/// 从带前后说明文字的文本中扫描提取首个括号配对平衡的 JSON 数组片段（防止尾部注释含 `[1]` 导致 `rfind(']')` 切坏）。
+fn extract_balanced_json_array(s: &str) -> Option<&str> {
+    let start = s.find('[')?;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escape = false;
+    for (rel, ch) in s[start..].char_indices() {
+        if in_str {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '[' => depth += 1,
+            ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&s[start..=start + rel]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 解析大模型返回的营销多变体文案（兼容标准 JSON 数组、JSON 对象包装如 `{"variants":[...]}`、Markdown 代码块包裹、尾注含 `[1]` 或 `---` / 编号分隔文本）。
 pub fn parse_ai_variants_response(raw: &str, max_count: usize) -> Vec<String> {
     let cap = max_count.clamp(1, 6);
     let cleaned_think = strip_reasoning_think_blocks(raw);
@@ -931,36 +1105,53 @@ pub fn parse_ai_variants_response(raw: &str, max_count: usize) -> Vec<String> {
     if trimmed.is_empty() {
         return Vec::new();
     }
-    // 1. 尝试直接或剥离 ```json / ```JSON ... ``` 后按 JSON 数组解析
+    // 1. 尝试直接或剥离 ```json / ```JSON ... ``` 后按 JSON 数组或对象包装数组解析
     let stripped = trimmed
         .trim_start_matches("```json")
         .trim_start_matches("```JSON")
         .trim_start_matches("```")
         .trim_end_matches("```")
         .trim();
-    let json_candidate = if let (Some(l), Some(r)) = (stripped.find('['), stripped.rfind(']')) {
-        if r > l {
-            &stripped[l..=r]
-        } else {
-            stripped
-        }
-    } else {
-        stripped
-    };
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    if let Ok(arr) = serde_json::from_str::<Vec<String>>(json_candidate) {
+    let collect_strings = |arr: &[serde_json::Value],
+                           out: &mut Vec<String>,
+                           seen: &mut std::collections::HashSet<String>| {
         for item in arr {
-            let clean: String = item.trim().chars().take(2000).collect();
-            if !clean.is_empty() && seen.insert(clean.clone()) {
-                out.push(clean);
-                if out.len() >= cap {
-                    return out;
+            if let Some(s) = item.as_str() {
+                let clean: String = s.trim().chars().take(2000).collect();
+                if !clean.is_empty() && seen.insert(clean.clone()) {
+                    out.push(clean);
+                    if out.len() >= cap {
+                        break;
+                    }
+                }
+            }
+        }
+    };
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(stripped) {
+        if let Some(arr) = val.as_array() {
+            collect_strings(arr, &mut out, &mut seen);
+        } else if let Some(obj) = val.as_object() {
+            for v in obj.values() {
+                if let Some(arr) = v.as_array() {
+                    collect_strings(arr, &mut out, &mut seen);
+                    if !out.is_empty() {
+                        break;
+                    }
                 }
             }
         }
         if !out.is_empty() {
             return out;
+        }
+    }
+    if let Some(arr_slice) = extract_balanced_json_array(stripped) {
+        if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(arr_slice) {
+            collect_strings(&arr, &mut out, &mut seen);
+            if !out.is_empty() {
+                return out;
+            }
         }
     }
     // 2. 回退：按 `---` 分隔符拆分
@@ -1058,7 +1249,7 @@ pub async fn generate_copy_variants(
         ]
     });
 
-    let client = build_telegram_bot_client(settings)?;
+    let client = build_http_client_for_url(settings, api_url)?;
     let mut req = client.post(api_url).json(&payload);
     let api_key = settings.translate_api_key.trim();
     if !api_key.is_empty() {
@@ -1331,7 +1522,7 @@ pub async fn rewrite_relay_text_with_ai(
             { "role": "user", "content": src }
         ]
     });
-    let client = build_telegram_bot_client(settings)?;
+    let client = build_http_client_for_url(settings, api_url)?;
     let mut req = client.post(api_url).json(&payload);
     let api_key = settings.translate_api_key.trim();
     if !api_key.is_empty() {
@@ -1459,7 +1650,7 @@ async fn send_business_event_webhook_once(
     let body_bytes = serde_json::to_vec(&envelope)
         .map_err(|e| (AppError::internal(format!("序列化业务事件失败: {e}")), Some(400)))?;
 
-    let client = build_telegram_bot_client(settings).map_err(|e| (e, Some(400)))?;
+    let client = build_http_client_for_url(settings, url).map_err(|e| (e, Some(400)))?;
     let mut req = client
         .post(url)
         .header("Content-Type", "application/json")
@@ -1769,7 +1960,7 @@ pub async fn summarize_inbox_conversation(
         ]
     });
 
-    let client = build_telegram_bot_client(settings)?;
+    let client = build_http_client_for_url(settings, api_url)?;
     let mut req = client.post(api_url).json(&payload);
     let api_key = settings.translate_api_key.trim();
     if !api_key.is_empty() {

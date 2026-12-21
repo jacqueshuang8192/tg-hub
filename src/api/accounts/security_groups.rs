@@ -593,6 +593,46 @@ pub async fn update_twofa(
     Ok(Json(json!({ "ok": true, "message": msg })))
 }
 
+/// 校验养号任务请求的 `account_tags` 清洗去重与标签隔离边界（防止隔离运营号混传未授权标签越权拉起他组账号）。
+pub(crate) fn validate_and_normalize_warmup_tags(
+    principal: &AuthPrincipal,
+    raw_tags: &[String],
+) -> AppResult<Vec<String>> {
+    let mut seen = HashSet::new();
+    let mut clean_tags = Vec::new();
+    for raw in raw_tags {
+        let clean: String = raw
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .take(32)
+            .collect();
+        if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
+            clean_tags.push(clean);
+            if clean_tags.len() >= 20 {
+                break;
+            }
+        }
+    }
+    if principal.is_account_scoped() {
+        for tag in &clean_tags {
+            let allowed = principal.allowed_tags.iter().any(|a| {
+                a.trim()
+                    .trim_start_matches('#')
+                    .trim()
+                    .eq_ignore_ascii_case(tag)
+            });
+            if !allowed {
+                return Err(AppError::forbidden(format!(
+                    "当前账号无权按未授权分组标签「#{tag}」启动养号任务"
+                )));
+            }
+        }
+    }
+    Ok(clean_tags)
+}
+
 /// 启动自动化养号 / 账号保活任务（`POST /api/accounts/warmup`）。
 pub async fn start_warmup_task(
     State(state): State<AppState>,
@@ -600,7 +640,11 @@ pub async fn start_warmup_task(
     Json(mut cfg): Json<WarmupTaskConfig>,
 ) -> AppResult<Json<crate::models::TaskRecord>> {
     cfg.account_ids = dedup_account_ids(&cfg.account_ids);
-    if cfg.account_ids.is_empty() && !cfg.account_tags.is_empty() {
+    cfg.account_tags = validate_and_normalize_warmup_tags(&principal, &cfg.account_tags)?;
+    if !cfg.account_ids.is_empty() {
+        principal.ensure_account_ids_access(&state.storage, &cfg.account_ids)?;
+    }
+    if !cfg.account_tags.is_empty() {
         let all_accs: Vec<AccountRecord> = state
             .storage
             .list_accounts()?

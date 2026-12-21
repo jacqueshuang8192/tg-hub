@@ -22805,3 +22805,96 @@ fn test_round133_pool_signature_isolation_otp_multilingual_and_string_session_li
     assert!(is_tdata_key_data_file("key_data0"));
     assert!(is_tdata_key_data_file("key_data1"));
 }
+
+#[test]
+fn test_round134_notify_lan_proxy_bypass_webhook_errors_variants_and_warmup_tag_rbac() {
+    use crate::api::accounts::security_groups::validate_and_normalize_warmup_tags;
+    use crate::auth::AuthPrincipal;
+    use crate::notify::{
+        inspect_webhook_logical_error, parse_ai_variants_response, should_bypass_proxy_for_url,
+        truncate_notification_utf16, truncate_notification_utf8_bytes,
+    };
+
+    // 1. 内网/Docker 服务自动绕过全局代理，公网 API 仍遵循代理
+    assert!(should_bypass_proxy_for_url("http://ollama:11434/v1/chat/completions"));
+    assert!(should_bypass_proxy_for_url("http://one-api:3000/v1/chat/completions"));
+    assert!(should_bypass_proxy_for_url("http://n8n:5678/webhook/tg-hub"));
+    assert!(should_bypass_proxy_for_url("http://192.168.1.50:8080/hook"));
+    assert!(should_bypass_proxy_for_url("http://10.0.0.12:5678/hook"));
+    assert!(should_bypass_proxy_for_url("http://172.18.0.4:11434/v1/chat/completions"));
+    assert!(should_bypass_proxy_for_url("http://host.docker.internal:11434/v1/chat/completions"));
+    assert!(!should_bypass_proxy_for_url("https://api.openai.com/v1/chat/completions"));
+    assert!(!should_bypass_proxy_for_url("https://api.telegram.org/bot123/sendMessage"));
+    assert!(!should_bypass_proxy_for_url("https://hook.make.com/abc123"));
+
+    // 2. 钉钉 / 企业微信 / 飞书 HTTP 200 业务拒收识别
+    assert!(
+        inspect_webhook_logical_error(
+            "https://oapi.dingtalk.com/robot/send?access_token=x",
+            br#"{"errcode":310000,"errmsg":"keywords not in content"}"#,
+        )
+        .unwrap()
+        .contains("310000")
+    );
+    assert!(
+        inspect_webhook_logical_error(
+            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=x",
+            br#"{"errcode":0,"errmsg":"ok"}"#,
+        )
+        .is_none()
+    );
+    assert!(
+        inspect_webhook_logical_error(
+            "https://open.feishu.cn/open-apis/bot/v2/hook/abc",
+            br#"{"code":19024,"msg":"Key Words Not Found"}"#,
+        )
+        .unwrap()
+        .contains("19024")
+    );
+    assert!(
+        inspect_webhook_logical_error(
+            "https://open.feishu.cn/open-apis/bot/v2/hook/abc",
+            br#"{"code":0,"msg":"success"}"#,
+        )
+        .is_none()
+    );
+
+    // 3. 企业微信 UTF-8 字节截断与 Telegram Bot UTF-16 截断（含中文与 Emoji，绝不截断半个字符）
+    let long_cn = "中".repeat(900); // 2700 bytes
+    let cut_wecom = truncate_notification_utf8_bytes(&long_cn, 2000);
+    assert!(cut_wecom.len() <= 2000);
+    assert!(cut_wecom.contains("已截断"));
+    let long_emoji = "🔥".repeat(2500); // 5000 UTF-16 units
+    let cut_tg = truncate_notification_utf16(&long_emoji, 4050);
+    assert!(cut_tg.encode_utf16().count() <= 4050);
+    assert!(cut_tg.contains("已截断"));
+
+    // 4. AI 多变体解析兼容对象包装 JSON 及尾注含 `[1]` 干扰
+    let wrapped = r#"```json
+{"variants": ["你好，今天有新品优惠", "嗨，欢迎了解本月方案"]}
+```"#;
+    assert_eq!(
+        parse_ai_variants_response(wrapped, 4),
+        vec!["你好，今天有新品优惠", "嗨，欢迎了解本月方案"]
+    );
+    let with_note = "[\"第一套文案\", \"第二套文案\"]\n注 [1]: 以上均保留占位符";
+    assert_eq!(
+        parse_ai_variants_response(with_note, 4),
+        vec!["第一套文案", "第二套文案"]
+    );
+
+    // 5. 养号任务 account_tags 严格拦截跨租户未授权标签（防 account_ids + account_tags 混传越权）
+    let scoped = AuthPrincipal {
+        username: "op_eu".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["EU".into()],
+    };
+    assert_eq!(
+        validate_and_normalize_warmup_tags(&scoped, &["#eu".into(), "EU".into()]).unwrap(),
+        vec!["eu"]
+    );
+    assert!(validate_and_normalize_warmup_tags(&scoped, &["EU".into(), "VIP".into()]).is_err());
+}
