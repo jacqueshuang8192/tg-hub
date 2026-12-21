@@ -127,6 +127,7 @@ export const api = {
     port?: number
     username?: string
     password?: string
+    proxy_id?: string
   }) => request<ProxyTestResult>('/api/proxy/test', { method: 'POST', body: JSON.stringify(payload) }),
   listProxies: () =>
     request<{
@@ -828,19 +829,25 @@ export const api = {
     api_id: number,
     api_hash: string,
     connection?: AccountConnection,
+    proxy_id?: string,
   ) =>
     request<{ login_id: string; stage: string; note: string; hint?: string | null; account?: AccountRecord | null }>(
       '/api/accounts/phone-login/start',
-      { method: 'POST', body: JSON.stringify({ phone, api_id, api_hash, connection }) },
+      { method: 'POST', body: JSON.stringify({ phone, api_id, api_hash, connection, proxy_id }) },
     ),
-  phoneLoginSubmit: (login_id: string, secret: string, remark: string) =>
+  phoneLoginSubmit: (login_id: string, secret: string, remark: string, tags?: string[]) =>
     request<{ login_id: string; stage: string; note: string; hint?: string | null; account?: AccountRecord | null }>(
       '/api/accounts/phone-login/submit',
-      { method: 'POST', body: JSON.stringify({ login_id, secret, remark }) },
+      { method: 'POST', body: JSON.stringify({ login_id, secret, remark, tags }) },
     ),
   phoneLoginCancel: (login_id: string) =>
     request<{ ok: boolean }>(`/api/accounts/phone-login/${login_id}`, { method: 'DELETE' }),
-  qrLoginStart: (api_id: number, api_hash: string, connection?: AccountConnection) =>
+  qrLoginStart: (
+    api_id: number,
+    api_hash: string,
+    connection?: AccountConnection,
+    proxy_id?: string,
+  ) =>
     request<{
       login_id: string
       stage: string
@@ -851,9 +858,9 @@ export const api = {
       account?: AccountRecord | null
     }>('/api/accounts/qr-login/start', {
       method: 'POST',
-      body: JSON.stringify({ api_id, api_hash, connection }),
+      body: JSON.stringify({ api_id, api_hash, connection, proxy_id }),
     }),
-  qrLoginPoll: (login_id: string, remark: string) =>
+  qrLoginPoll: (login_id: string, remark: string, tags?: string[]) =>
     request<{
       login_id: string
       stage: string
@@ -864,9 +871,9 @@ export const api = {
       account?: AccountRecord | null
     }>('/api/accounts/qr-login/poll', {
       method: 'POST',
-      body: JSON.stringify({ login_id, remark }),
+      body: JSON.stringify({ login_id, remark, tags }),
     }),
-  qrLoginPassword: (login_id: string, password: string, remark: string) =>
+  qrLoginPassword: (login_id: string, password: string, remark: string, tags?: string[]) =>
     request<{
       login_id: string
       stage: string
@@ -877,7 +884,7 @@ export const api = {
       account?: AccountRecord | null
     }>('/api/accounts/qr-login/password', {
       method: 'POST',
-      body: JSON.stringify({ login_id, password, remark }),
+      body: JSON.stringify({ login_id, password, remark, tags }),
     }),
   qrLoginCancel: (login_id: string) =>
     request<{ ok: boolean }>(`/api/accounts/qr-login/${login_id}`, { method: 'DELETE' }),

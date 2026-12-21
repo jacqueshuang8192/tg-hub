@@ -7,10 +7,15 @@
  * 登录成功后自动落盘为标准 `.session` + `.json` 主号。
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { Activity, CheckCircle2, Phone, QrCode, RefreshCw, ShieldAlert } from 'lucide-vue-next'
-import { api, type AccountConnection, type ProxyTestResult } from '../../api/client'
+import { Activity, CheckCircle2, Phone, QrCode, RefreshCw, ShieldAlert, Tag } from 'lucide-vue-next'
+import {
+  api,
+  type AccountConnection,
+  type ProxyPoolItem,
+  type ProxyTestResult,
+} from '../../api/client'
 import { useEscapeKey } from '../../composables/useEscapeKey'
-import { toast } from '../../stores/app'
+import { store, toast } from '../../stores/app'
 import { renderQrSvg } from '../../utils/qrSvg'
 import AppSelect from '../AppSelect.vue'
 
@@ -27,11 +32,45 @@ const phone = ref('')
 const apiId = ref<number | string>('')
 const apiHash = ref('')
 const remark = ref('手动登录主号')
+const tagsText = ref('')
 const loginId = ref('')
 const stage = ref<'init' | 'code_sent' | 'qr_waiting' | 'password_required'>('init')
 const secret = ref('')
 const note = ref('支持二维码扫码免验证码登录，或使用带区号手机号接收验证码登录。')
 const busy = ref(false)
+
+/** 汇总所有已知账号标签（含受限子账号授权标签）供一键点选。 */
+const quickTags = computed(() => {
+  const set = new Set<string>()
+  for (const t of store.allowedTags || []) {
+    if (t.trim()) set.add(t.trim())
+  }
+  for (const a of store.accounts) {
+    for (const t of a.tags || []) {
+      if (t.trim() && t.trim() !== '主号') set.add(t.trim())
+    }
+  }
+  return Array.from(set).sort().slice(0, 12)
+})
+
+function parsedTagList(): string[] {
+  return tagsText.value
+    .split(/[,，\n;]+/)
+    .map((s) => s.trim().replace(/^#/, ''))
+    .filter(Boolean)
+}
+
+function isQuickTagActive(tag: string): boolean {
+  return parsedTagList().some((t) => t.toLowerCase() === tag.toLowerCase())
+}
+
+function toggleQuickTag(tag: string) {
+  const list = parsedTagList()
+  const idx = list.findIndex((t) => t.toLowerCase() === tag.toLowerCase())
+  if (idx >= 0) list.splice(idx, 1)
+  else list.push(tag)
+  tagsText.value = list.join(', ')
+}
 
 // 二维码扫码状态
 const qrUrl = ref('')
@@ -55,6 +94,11 @@ const qrSecondsLeft = computed(() => {
   return Math.max(0, qrExpiresAt.value - nowEpochSec.value)
 })
 
+const netChoice = ref<'global' | 'direct' | 'pool' | 'proxy'>('global')
+const poolProxies = ref<ProxyPoolItem[]>([])
+const loadingPool = ref(false)
+const selectedProxyId = ref('')
+
 const conn = ref<AccountConnection>({
   mode: 'global',
   proxy_type: 'socks5',
@@ -66,6 +110,67 @@ const conn = ref<AccountConnection>({
 })
 const testing = ref(false)
 const testResult = ref<ProxyTestResult | null>(null)
+
+const sortedPoolProxies = computed(() => {
+  const rank = (s: string) => (s === 'ok' ? 0 : s === 'failed' ? 2 : 1)
+  return [...poolProxies.value].sort((a, b) => {
+    const r = rank(a.status) - rank(b.status)
+    if (r !== 0) return r
+    if (a.bound_accounts !== b.bound_accounts) return a.bound_accounts - b.bound_accounts
+    const la = a.latency_ms > 0 ? a.latency_ms : 999999
+    const lb = b.latency_ms > 0 ? b.latency_ms : 999999
+    return la - lb
+  })
+})
+
+const poolProxyOptions = computed(() =>
+  sortedPoolProxies.value.map((p) => {
+    const statusIcon = p.status === 'ok' ? '正常' : p.status === 'failed' ? '异常' : '未测'
+    const lat = p.latency_ms > 0 ? ` ${p.latency_ms}ms` : ''
+    const notePart = p.note ? ` · ${p.note}` : ''
+    return {
+      value: p.id,
+      label: `[${statusIcon}${lat}] ${p.bound_accounts}号 · ${p.proxy_type}://${p.addr}:${p.port}${p.username ? `@${p.username}` : ''}${notePart}`,
+    }
+  }),
+)
+
+function pickBestPoolProxy() {
+  const best = sortedPoolProxies.value[0]
+  if (best) {
+    selectedProxyId.value = best.id
+    testResult.value = null
+  }
+}
+
+async function loadPoolProxies() {
+  loadingPool.value = true
+  try {
+    const res = await api.listProxies()
+    poolProxies.value = res.proxies || []
+    if (selectedProxyId.value && !poolProxies.value.some((p) => p.id === selectedProxyId.value)) {
+      selectedProxyId.value = ''
+    }
+    if (netChoice.value === 'pool' && !selectedProxyId.value) {
+      pickBestPoolProxy()
+    }
+  } catch {
+    poolProxies.value = []
+  } finally {
+    loadingPool.value = false
+  }
+}
+
+function selectNetChoice(next: 'global' | 'direct' | 'pool' | 'proxy') {
+  netChoice.value = next
+  testResult.value = null
+  if (next === 'pool') {
+    conn.value.mode = 'proxy'
+    if (!selectedProxyId.value) pickBestPoolProxy()
+  } else {
+    conn.value.mode = next
+  }
+}
 
 function stopQrTimers() {
   if (pollTimer !== null) {
@@ -110,6 +215,9 @@ watch(
     qrUrl.value = ''
     qrExpiresAt.value = null
     testResult.value = null
+    netChoice.value = 'global'
+    selectedProxyId.value = ''
+    tagsText.value = store.allowedTags.length > 0 ? store.allowedTags[0] : ''
     conn.value = {
       mode: 'global',
       proxy_type: 'socks5',
@@ -120,6 +228,7 @@ watch(
       password_required: false,
     }
     note.value = defaultNoteForMode(loginMode.value)
+    void loadPoolProxies()
     try {
       const def = await api.getApiDefaults()
       if (def.api_id) apiId.value = def.api_id
@@ -159,17 +268,24 @@ async function switchMode(nextMode: 'phone' | 'qr') {
 /** 在发起登录前测试当前选择的网络通道是否可连通 Telegram DC2。 */
 async function testProxy() {
   if (testing.value) return
+  if (netChoice.value === 'pool' && !selectedProxyId.value) {
+    return toast('请先从代理资产池选择一个可用节点', 'error')
+  }
   testing.value = true
   testResult.value = null
   try {
-    testResult.value = await api.testProxy({
-      mode: conn.value.mode,
-      proxy_type: conn.value.proxy_type,
-      addr: conn.value.addr,
-      port: Number(conn.value.port),
-      username: conn.value.username,
-      password: conn.value.password,
-    })
+    testResult.value = await api.testProxy(
+      netChoice.value === 'pool'
+        ? { mode: 'proxy', proxy_id: selectedProxyId.value }
+        : {
+            mode: conn.value.mode,
+            proxy_type: conn.value.proxy_type,
+            addr: conn.value.addr,
+            port: Number(conn.value.port),
+            username: conn.value.username,
+            password: conn.value.password,
+          },
+    )
   } catch (e: any) {
     testResult.value = {
       ok: false,
@@ -210,9 +326,18 @@ async function closeModal() {
 
 async function startPhoneLogin() {
   if (busy.value) return
+  if (netChoice.value === 'pool' && !selectedProxyId.value) {
+    return toast('请先从代理资产池选择一个节点，或切换为其他网络模式', 'error')
+  }
   busy.value = true
   try {
-    const res = await api.phoneLoginStart(phone.value, Number(apiId.value), apiHash.value, conn.value)
+    const res = await api.phoneLoginStart(
+      phone.value,
+      Number(apiId.value),
+      apiHash.value,
+      netChoice.value === 'pool' ? undefined : conn.value,
+      netChoice.value === 'pool' ? selectedProxyId.value : undefined,
+    )
     loginId.value = res.login_id
     stage.value = 'code_sent'
     note.value = res.note
@@ -229,6 +354,9 @@ async function startQrLogin() {
   if (!Number(apiId.value) || !apiHash.value.trim()) {
     return toast('请先填写有效的 API ID 和 API Hash（或点击右侧一键填入默认值）', 'error')
   }
+  if (netChoice.value === 'pool' && !selectedProxyId.value) {
+    return toast('请先从代理资产池选择一个节点，或切换为其他网络模式', 'error')
+  }
   busy.value = true
   stopQrTimers()
   try {
@@ -236,7 +364,12 @@ async function startQrLogin() {
       await api.qrLoginCancel(loginId.value).catch(() => {})
       loginId.value = ''
     }
-    const res = await api.qrLoginStart(Number(apiId.value), apiHash.value, conn.value)
+    const res = await api.qrLoginStart(
+      Number(apiId.value),
+      apiHash.value,
+      netChoice.value === 'pool' ? undefined : conn.value,
+      netChoice.value === 'pool' ? selectedProxyId.value : undefined,
+    )
     loginId.value = res.login_id
     qrUrl.value = res.qr_url || ''
     qrExpiresAt.value = res.expires_at ?? null
@@ -254,7 +387,7 @@ async function pollQrOnce() {
   if (!loginId.value || stage.value !== 'qr_waiting' || pollInFlight) return
   pollInFlight = true
   try {
-    const res = await api.qrLoginPoll(loginId.value, remark.value)
+    const res = await api.qrLoginPoll(loginId.value, remark.value, parsedTagList())
     if (!props.open || stage.value !== 'qr_waiting') return
     if (res.stage === 'waiting') {
       if (res.qr_url) qrUrl.value = res.qr_url
@@ -286,7 +419,7 @@ async function submitSecret() {
   busy.value = true
   try {
     if (loginMode.value === 'qr') {
-      const res = await api.qrLoginPassword(loginId.value, secret.value, remark.value)
+      const res = await api.qrLoginPassword(loginId.value, secret.value, remark.value, parsedTagList())
       if (res.stage === 'completed') {
         toast('扫码 + 2FA 验证成功，已保存为主号', 'success')
         loginId.value = ''
@@ -294,7 +427,7 @@ async function submitSecret() {
       }
       return
     }
-    const res = await api.phoneLoginSubmit(loginId.value, secret.value, remark.value)
+    const res = await api.phoneLoginSubmit(loginId.value, secret.value, remark.value, parsedTagList())
     if (res.stage === 'password_required') {
       stage.value = 'password_required'
       secret.value = ''
@@ -398,6 +531,38 @@ onBeforeUnmount(() => {
           <input v-model="remark" class="input" />
         </div>
 
+        <!-- 初始分组标签（支持快速点选已有分组，登录完成后自动与「主号」标签合并） -->
+        <div>
+          <label class="mb-1 flex items-center justify-between text-xs font-medium text-[var(--ink-secondary)]">
+            <span class="inline-flex items-center gap-1">
+              <Tag class="h-3 w-3 text-[var(--muted)]" />
+              初始分组标签（可选，逗号分隔）
+            </span>
+            <span class="text-[11px] font-normal text-[var(--muted)]">自动保留 #主号</span>
+          </label>
+          <input
+            v-model="tagsText"
+            class="input"
+            placeholder="例如：华东组, 客服主力（留空仅打 #主号）"
+          />
+          <div v-if="quickTags.length > 0" class="mt-1.5 flex flex-wrap gap-1">
+            <button
+              v-for="qt in quickTags"
+              :key="qt"
+              type="button"
+              class="rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors"
+              :class="
+                isQuickTagActive(qt)
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'border-[var(--line-subtle)] bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:border-[var(--line)]'
+              "
+              @click="toggleQuickTag(qt)"
+            >
+              #{{ qt }}
+            </button>
+          </div>
+        </div>
+
         <!-- 专属登录网络 / 独立代理配置（仅初始阶段展示，扫码展示中自动折叠以保持界面清爽） -->
         <div v-if="stage === 'init'" class="space-y-2.5 border-t border-[var(--line-subtle)] pt-3">
           <div class="flex items-center justify-between gap-2">
@@ -417,23 +582,45 @@ onBeforeUnmount(() => {
               v-for="opt in [
                 { k: 'global', l: '跟随全局' },
                 { k: 'direct', l: '直连' },
-                { k: 'proxy', l: '独立代理' },
+                { k: 'pool', l: poolProxies.length > 0 ? `代理池 (${poolProxies.length})` : '代理池' },
+                { k: 'proxy', l: '手动代理' },
               ]"
               :key="opt.k"
               type="button"
               class="segmented-btn flex-1"
-              :class="conn.mode === opt.k ? 'segmented-btn-active' : ''"
-              @click="
-                () => {
-                  conn.mode = opt.k as any
-                  testResult = null
-                }
-              "
+              :class="netChoice === opt.k ? 'segmented-btn-active' : ''"
+              @click="selectNetChoice(opt.k as any)"
             >
               {{ opt.l }}
             </button>
           </div>
-          <div v-if="conn.mode === 'proxy'" class="surface-muted grid grid-cols-2 gap-2.5 p-3">
+          <div v-if="netChoice === 'pool'" class="surface-muted space-y-2 p-3">
+            <div v-if="loadingPool" class="text-xs text-[var(--muted)]">正在加载代理资产池…</div>
+            <template v-else-if="poolProxyOptions.length > 0">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-[11.5px] font-medium text-[var(--ink-secondary)]">选择可复用代理节点（按健康度与绑号密度排序）</span>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs text-[var(--accent)]"
+                  @click="pickBestPoolProxy"
+                >
+                  选最轻健康节点
+                </button>
+              </div>
+              <AppSelect
+                v-model="selectedProxyId"
+                :options="poolProxyOptions"
+                placeholder="请选择代理池节点…"
+              />
+              <p class="text-[11px] text-[var(--muted)]">
+                服务端将安全注入该节点完整认证凭据并直接绑定至新主号，全程不向浏览器暴露代理密码。
+              </p>
+            </template>
+            <div v-else class="text-xs text-[var(--muted)]">
+              当前代理资产池暂无节点，请先在账号页「代理池」导入节点，或切换「手动代理」输入独立代理。
+            </div>
+          </div>
+          <div v-if="netChoice === 'proxy'" class="surface-muted grid grid-cols-2 gap-2.5 p-3">
             <AppSelect
               v-model="conn.proxy_type"
               :options="[

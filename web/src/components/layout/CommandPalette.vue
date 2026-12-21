@@ -128,6 +128,16 @@ const items = computed<PaletteEntry[]>(() => {
   if (store.role !== 'support') {
     list.push(
       {
+        id: 'sub:proxy_pool',
+        group: '子模块直达',
+        title: '持久化代理资产池（测速 / 均衡分配 / 坏代理替换）',
+        desc: '直达账号页并打开代理资产池，批量测速、按密度均衡绑号与一键迁移失效代理',
+        run: () => {
+          store.accountsPresetFilter = { openProxyPool: true }
+          emit('select-tab', 'accounts')
+        },
+      },
+      {
         id: 'sub:group_dir',
         group: '子模块直达',
         title: '群组资产库（重合群精简 & 防撞车群发）',

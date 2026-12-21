@@ -61,8 +61,8 @@ pub use relay_tasks::{
 };
 #[cfg(test)]
 pub(crate) use relay_tasks::{
-    apply_relay_text_pipeline, compute_backfill_watermark, format_relay_item_key,
-    group_relay_units, resolve_standby_peer,
+    apply_relay_text_pipeline, compute_backfill_watermark, compute_relay_poll_sleep_secs,
+    format_relay_item_key, group_relay_units, resolve_standby_peer,
 };
 pub use warmup_tasks::{WarmupTaskConfig, prune_warmup_runs_for_accounts};
 #[cfg(test)]

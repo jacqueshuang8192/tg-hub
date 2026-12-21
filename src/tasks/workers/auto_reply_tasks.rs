@@ -1021,6 +1021,12 @@ pub(super) async fn run_auto_reply(
                 }
                 // 收到主动私信：若启用自动入线索池则幂等写入（status="new" 不覆盖已有进度），随后单调推进为 replied
                 if cfg.auto_save_lead {
+                    let existed_before = mgr
+                        .storage
+                        .get_lead_by_user_id(uid)
+                        .ok()
+                        .flatten()
+                        .is_some();
                     let now_ts_str = now_str();
                     let cleaned_tag = cfg.lead_tag.trim().trim_start_matches('#').trim();
                     let tag = if cleaned_tag.is_empty() {
@@ -1028,24 +1034,43 @@ pub(super) async fn run_auto_reply(
                     } else {
                         cleaned_tag.chars().take(40).collect()
                     };
-                    let _ = mgr.storage.upsert_leads(&[LeadPoolEntry {
-                        user_id: uid,
-                        username: sender_uname.clone(),
-                        name: sender_name.clone(),
-                        phone: String::new(),
-                        source_group: sess.label.clone(),
-                        source: "inbound_dm".into(),
-                        last_seen_label: "在线".into(),
-                        is_premium: false,
-                        tag,
-                        status: "new".into(),
-                        note: String::new(),
-                        follow_up_count: 0,
-                        last_contacted_at: String::new(),
-                        last_variant: String::new(),
-                        created_at: now_ts_str.clone(),
-                        updated_at: now_ts_str,
-                    }]);
+                    let saved_n = mgr
+                        .storage
+                        .upsert_leads(&[LeadPoolEntry {
+                            user_id: uid,
+                            username: sender_uname.clone(),
+                            name: sender_name.clone(),
+                            phone: String::new(),
+                            source_group: sess.label.clone(),
+                            source: "inbound_dm".into(),
+                            last_seen_label: "在线".into(),
+                            is_premium: false,
+                            tag: tag.clone(),
+                            status: "new".into(),
+                            note: String::new(),
+                            follow_up_count: 0,
+                            last_contacted_at: String::new(),
+                            last_variant: String::new(),
+                            created_at: now_ts_str.clone(),
+                            updated_at: now_ts_str,
+                        }])
+                        .unwrap_or(0);
+                    if !existed_before && saved_n > 0 {
+                        emit_business_event_async(
+                            mgr.storage.clone(),
+                            "lead_created",
+                            serde_json::json!({
+                                "user_id": uid,
+                                "username": sender_uname,
+                                "name": sender_name,
+                                "status": "new",
+                                "tag": tag,
+                                "source": "auto_reply_inbound",
+                                "account_id": sess.account_id,
+                                "account_phone": sess.phone,
+                            }),
+                        );
+                    }
                 }
                 if mgr
                     .storage
@@ -1635,6 +1660,22 @@ pub(super) async fn run_auto_reply(
                                     continue;
                                 }
                                 Ok(Err(e)) => {
+                                    if let Some(wk) = extract_wait_error(&e) {
+                                        mgr.limiter.defer(&sess.account_id, "auto_reply_poll", wk);
+                                        let wait_s = compute_poll_flood_backoff_secs(wk);
+                                        sess.poll_backoff_until =
+                                            Some(Instant::now() + Duration::from_secs(wait_s));
+                                        mgr.append_log(
+                                            &sess.phone,
+                                            "群聊自动答疑",
+                                            "跳过",
+                                            &format!(
+                                                "初始化群「{}」水位触发平台限流，单号退避 {wait_s} 秒后自动恢复",
+                                                gt.group_title
+                                            ),
+                                        );
+                                        break 'group_loop;
+                                    }
                                     let err_note = safe_invocation_error(&e);
                                     if is_fatal_auto_reply_error(&e) {
                                         mgr.record_account_runtime_issue_from_note(
@@ -1690,6 +1731,7 @@ pub(super) async fn run_auto_reply(
                     let mut g_iter = sess_client.iter_messages(g_peer).limit(10);
                     let mut group_poll_fatal: Option<String> = None;
                     let mut group_perm_lost: Option<String> = None;
+                    let mut group_poll_flood_secs: Option<u64> = None;
                     loop {
                         match tokio::time::timeout(Duration::from_secs(12), g_iter.next()).await {
                             Ok(Ok(Some(m))) => {
@@ -1744,6 +1786,12 @@ pub(super) async fn run_auto_reply(
                             }
                             Ok(Ok(None)) => break,
                             Ok(Err(e)) => {
+                                if let Some(wk) = extract_wait_error(&e) {
+                                    mgr.limiter.defer(&sess.account_id, "auto_reply_poll", wk);
+                                    group_poll_flood_secs =
+                                        Some(compute_poll_flood_backoff_secs(wk));
+                                    break;
+                                }
                                 let err_note = safe_invocation_error(&e);
                                 if is_fatal_auto_reply_error(&e) {
                                     group_poll_fatal = Some(err_note);
@@ -1754,6 +1802,20 @@ pub(super) async fn run_auto_reply(
                             }
                             Err(_) => break,
                         }
+                    }
+                    if let Some(wait_s) = group_poll_flood_secs {
+                        sess.poll_backoff_until =
+                            Some(Instant::now() + Duration::from_secs(wait_s));
+                        mgr.append_log(
+                            &sess.phone,
+                            "群聊自动答疑",
+                            "跳过",
+                            &format!(
+                                "轮询群「{}」触发平台限流，单号退避 {wait_s} 秒后自动恢复（不影响同任务其余账号）",
+                                gt.group_title
+                            ),
+                        );
+                        break 'group_loop;
                     }
                     if let Some(fatal) = group_poll_fatal {
                         mgr.record_account_runtime_issue_from_note(&sess.account_id, &fatal);

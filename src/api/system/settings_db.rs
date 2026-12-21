@@ -154,6 +154,9 @@ pub struct TestProxyReq {
     pub username: String,
     #[serde(default)]
     pub password: String,
+    /// 可选持久化代理资产池节点 ID（由后端安全解析真实认证凭据进行连通性测速）
+    #[serde(default)]
+    pub proxy_id: Option<String>,
 }
 
 pub async fn test_proxy_handler(
@@ -170,12 +173,28 @@ pub async fn test_proxy_handler(
             }
         }
         "proxy" => {
-            let cfg = ProxyConfig {
-                proxy_type: req.proxy_type,
-                addr: req.addr.trim().to_string(),
-                port: req.port,
-                username: req.username.trim().to_string(),
-                password: req.password,
+            let cfg = if let Some(pid) = req.proxy_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let entry = state
+                    .storage
+                    .list_proxy_pool()?
+                    .into_iter()
+                    .find(|p| p.id == pid)
+                    .ok_or_else(|| AppError::not_found("所选代理资产池节点不存在或已被删除"))?;
+                ProxyConfig {
+                    proxy_type: entry.proxy_type,
+                    addr: entry.addr.trim().to_string(),
+                    port: entry.port,
+                    username: entry.username.trim().to_string(),
+                    password: entry.password,
+                }
+            } else {
+                ProxyConfig {
+                    proxy_type: req.proxy_type,
+                    addr: req.addr.trim().to_string(),
+                    port: req.port,
+                    username: req.username.trim().to_string(),
+                    password: req.password,
+                }
             };
             Ok(Json(test_proxy_connectivity(&cfg).await))
         }

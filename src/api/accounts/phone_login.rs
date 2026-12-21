@@ -9,11 +9,53 @@ use serde_json::json;
 
 use crate::api::AppState;
 use crate::auth::AuthPrincipal;
-use crate::error::AppResult;
-use crate::models::{AccountConnection, ConnectionMode};
-use crate::storage::now_str;
-use crate::telegram::proxy::{global_proxy_from_settings, resolve_account_proxy};
+use crate::error::{AppError, AppResult};
+use crate::models::{AccountConnection, AppSettings, ConnectionMode, ProxyConfig};
+use crate::storage::{Storage, now_str};
+use crate::telegram::proxy::{global_proxy_from_settings, resolve_account_proxy, validate_proxy};
 use crate::telegram::session::read_account_metadata;
+
+/// 解析在线登录的网络连接配置与真实代理凭据：
+/// 若前端传入持久化代理池节点 `proxy_id`，直接从后端存储读取完整认证凭据并构造成专属独立代理连接，
+/// 杜绝向前端暴露明文代理密码，同时确保登录成功后自动绑定该代理池节点。
+pub(crate) fn resolve_login_connection_and_proxy(
+    storage: &Storage,
+    settings: &AppSettings,
+    connection: Option<AccountConnection>,
+    proxy_id: Option<&str>,
+) -> AppResult<(AccountConnection, Option<ProxyConfig>)> {
+    if let Some(pid) = proxy_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let entry = storage
+            .list_proxy_pool()?
+            .into_iter()
+            .find(|p| p.id == pid)
+            .ok_or_else(|| AppError::not_found("所选代理资产池节点不存在或已被删除"))?;
+        let cfg = ProxyConfig {
+            proxy_type: entry.proxy_type,
+            addr: entry.addr.trim().to_string(),
+            port: entry.port,
+            username: entry.username.trim().to_string(),
+            password: entry.password.clone(),
+        };
+        validate_proxy(&cfg)?;
+        let conn = AccountConnection {
+            mode: ConnectionMode::Proxy,
+            proxy_type: entry.proxy_type,
+            addr: cfg.addr.clone(),
+            port: cfg.port,
+            username: cfg.username.clone(),
+            password: cfg.password.clone(),
+            password_required: false,
+        };
+        return Ok((conn, Some(cfg)));
+    }
+    let conn = connection.unwrap_or_default();
+    let proxy = match conn.mode {
+        ConnectionMode::Global => global_proxy_from_settings(settings)?,
+        _ => resolve_account_proxy(&conn, settings)?,
+    };
+    Ok((conn, proxy))
+}
 
 /// 获取默认 API 凭据（仅从当前主体有权访问的账号配置中读取，回退至 Telegram Desktop 默认值）。
 pub async fn get_api_defaults(
@@ -41,6 +83,9 @@ pub struct PhoneLoginStartReq {
     pub api_id: i32,
     pub api_hash: String,
     pub connection: Option<AccountConnection>,
+    /// 可选持久化代理资产池节点 ID（优先级高于手填 `connection`，由后端直接解析完整认证凭据）
+    #[serde(default)]
+    pub proxy_id: Option<String>,
 }
 
 pub async fn phone_login_start(
@@ -49,11 +94,12 @@ pub async fn phone_login_start(
     Json(req): Json<PhoneLoginStartReq>,
 ) -> AppResult<Json<crate::telegram::account_ops::PhoneLoginStepResult>> {
     let settings = state.storage.get_settings()?;
-    let conn = req.connection.unwrap_or_default();
-    let proxy = match conn.mode {
-        ConnectionMode::Global => global_proxy_from_settings(&settings)?,
-        _ => resolve_account_proxy(&conn, &settings)?,
-    };
+    let (conn, proxy) = resolve_login_connection_and_proxy(
+        &state.storage,
+        &settings,
+        req.connection,
+        req.proxy_id.as_deref(),
+    )?;
     let res = state
         .phone_logins
         .start_login(
@@ -74,18 +120,39 @@ pub struct PhoneLoginSubmitReq {
     pub secret: String,
     #[serde(default)]
     pub remark: String,
+    /// 可选初始分组标签列表（与自动附带的「主号」标签合并，标签隔离主体自动确保可见性）
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
-/// 将手机号或二维码在线登录成功后的账号持久化入库（同手机号原位刷新会话，保留原备注/代理/主号标记）。
+fn merge_login_tags(target: &mut Vec<String>, raw_extra: &[String]) {
+    let extra = super::import_export::sanitize_import_tags(raw_extra);
+    for t in extra {
+        if target.len() >= 12 {
+            break;
+        }
+        if !target.iter().any(|cur| {
+            cur.trim()
+                .trim_start_matches('#')
+                .trim()
+                .eq_ignore_ascii_case(&t)
+        }) {
+            target.push(t);
+        }
+    }
+}
+
+/// 将手机号或二维码在线登录成功后的账号持久化入库（同手机号原位刷新会话，保留原备注/代理/主号标记并支持合并初始分组标签）。
 ///
 /// 严格执行账号标签隔离保护：
 /// - 若目标手机号已归属其他未授权分组，拒绝覆盖并清理临时会话文件；
-/// - 若为标签隔离主体新登录的账号且未带标签，自动附带其首个授权标签以确保入库后立即可见。
+/// - 若为标签隔离主体新登录的账号且尚未匹配任何授权标签，自动附带其首个授权标签以确保入库后立即可见。
 pub(crate) async fn persist_logged_in_account(
     state: &AppState,
     principal: &AuthPrincipal,
     mut new_acc: crate::models::AccountRecord,
     remark: &str,
+    tags: &[String],
     action_label: &str,
 ) -> AppResult<crate::models::AccountRecord> {
     if let Ok(Some(mut existing)) = state
@@ -122,6 +189,7 @@ pub(crate) async fn persist_logged_in_account(
         if new_acc.connection.mode != ConnectionMode::Global {
             existing.connection = new_acc.connection;
         }
+        merge_login_tags(&mut existing.tags, tags);
         existing.updated_at = now_str();
         if let Err(err) = state.storage.upsert_account(&existing) {
             if existing.session_path != old_sess {
@@ -149,6 +217,7 @@ pub(crate) async fn persist_logged_in_account(
         );
         Ok(existing)
     } else {
+        merge_login_tags(&mut new_acc.tags, tags);
         // 标签隔离主体新登录的主号默认带有「主号」标签，必须按 allows_account 判断并补齐首个授权标签，避免刚登录即不可见
         if principal.is_account_scoped() && !principal.allows_account(&new_acc) {
             if let Some(first_tag) = principal.first_normalized_allowed_tag() {
@@ -157,6 +226,9 @@ pub(crate) async fn persist_logged_in_account(
                     .iter()
                     .any(|t| t.trim().trim_start_matches('#').trim().eq_ignore_ascii_case(&first_tag))
                 {
+                    if new_acc.tags.len() >= 12 {
+                        new_acc.tags.pop();
+                    }
                     new_acc.tags.push(first_tag);
                 }
             }
@@ -169,11 +241,16 @@ pub(crate) async fn persist_logged_in_account(
             return Err(err);
         }
         state.tasks.emit_account(&new_acc);
+        let tags_note = if new_acc.tags.is_empty() {
+            String::new()
+        } else {
+            format!("（标签：{}）", new_acc.tags.join(", "))
+        };
         state.tasks.append_audit_log(
             &new_acc.phone,
             action_label,
             "成功",
-            "登录成功并保存为主号",
+            &format!("登录成功并保存为主号{tags_note}"),
             &principal.username,
         );
         Ok(new_acc)
@@ -199,9 +276,15 @@ pub async fn phone_login_submit(
         )
         .await?;
     if let Some(new_acc) = res.account.clone() {
-        let final_acc =
-            persist_logged_in_account(&state, &principal, new_acc, &req.remark, "手机号登录")
-                .await?;
+        let final_acc = persist_logged_in_account(
+            &state,
+            &principal,
+            new_acc,
+            &req.remark,
+            &req.tags,
+            "手机号登录",
+        )
+        .await?;
         res.account = Some(final_acc);
     }
     Ok(Json(res))
@@ -226,6 +309,9 @@ pub struct QrLoginStartReq {
     pub api_id: i32,
     pub api_hash: String,
     pub connection: Option<AccountConnection>,
+    /// 可选持久化代理资产池节点 ID（优先级高于手填 `connection`）
+    #[serde(default)]
+    pub proxy_id: Option<String>,
 }
 
 /// 发起原生 Telegram 二维码扫码登录，返回 `tg://login?token=...` 与有效期。
@@ -235,11 +321,12 @@ pub async fn qr_login_start(
     Json(req): Json<QrLoginStartReq>,
 ) -> AppResult<Json<crate::telegram::account_ops::QrLoginStepResult>> {
     let settings = state.storage.get_settings()?;
-    let conn = req.connection.unwrap_or_default();
-    let proxy = match conn.mode {
-        ConnectionMode::Global => global_proxy_from_settings(&settings)?,
-        _ => resolve_account_proxy(&conn, &settings)?,
-    };
+    let (conn, proxy) = resolve_login_connection_and_proxy(
+        &state.storage,
+        &settings,
+        req.connection,
+        req.proxy_id.as_deref(),
+    )?;
     let res = state
         .phone_logins
         .start_qr_login(
@@ -258,6 +345,8 @@ pub struct QrLoginPollReq {
     pub login_id: String,
     #[serde(default)]
     pub remark: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// 轮询二维码扫码状态（成功时自动落盘协议号并触发同号覆盖保护与审计日志）。
@@ -278,9 +367,15 @@ pub async fn qr_login_poll(
         )
         .await?;
     if let Some(new_acc) = res.account.clone() {
-        let final_acc =
-            persist_logged_in_account(&state, &principal, new_acc, &req.remark, "扫码登录")
-                .await?;
+        let final_acc = persist_logged_in_account(
+            &state,
+            &principal,
+            new_acc,
+            &req.remark,
+            &req.tags,
+            "扫码登录",
+        )
+        .await?;
         res.account = Some(final_acc);
     }
     Ok(Json(res))
@@ -292,6 +387,8 @@ pub struct QrLoginPasswordReq {
     pub password: String,
     #[serde(default)]
     pub remark: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// 扫码确认后提交账号的 2FA 两步验证云密码。
@@ -313,9 +410,15 @@ pub async fn qr_login_password(
         )
         .await?;
     if let Some(new_acc) = res.account.clone() {
-        let final_acc =
-            persist_logged_in_account(&state, &principal, new_acc, &req.remark, "扫码登录")
-                .await?;
+        let final_acc = persist_logged_in_account(
+            &state,
+            &principal,
+            new_acc,
+            &req.remark,
+            &req.tags,
+            "扫码登录",
+        )
+        .await?;
         res.account = Some(final_acc);
     }
     Ok(Json(res))

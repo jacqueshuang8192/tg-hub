@@ -18,11 +18,12 @@ use grammers_tl_types as tl;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::error::safe_invocation_error;
+use crate::error::{WaitKind, extract_wait_error, safe_invocation_error};
 use crate::models::{BroadcastTarget, TaskRecord};
 use crate::notify::rewrite_relay_text_with_ai;
 use crate::scheduler::is_within_active_window;
 use crate::tasks::TaskManager;
+use crate::tasks::workers::auto_reply_tasks::compute_poll_flood_backoff_secs;
 use crate::telegram::broadcast_ops::{
     apply_message_options, build_formatted_caption, build_formatted_message,
     forward_messages_batch_with_options, send_document_with_cache, send_photo_with_cache,
@@ -491,9 +492,21 @@ fn save_watermarks(stats: &mut serde_json::Value, wm: &HashMap<i64, i32>) {
     }
 }
 
+/// 计算本轮频道搬运轮询后的休眠秒数：若读取号触发平台 `FloodWait` / `SlowModeWait` 退避，
+/// 取退避秒数与基础轮询间隔的较大值，避免在限流窗口内空转重试并误触连续失败熔断。
+pub(crate) fn compute_relay_poll_sleep_secs(
+    poll_secs: u64,
+    flood_backoff_secs: Option<u64>,
+) -> u64 {
+    flood_backoff_secs
+        .map(|s| s.max(poll_secs))
+        .unwrap_or(poll_secs)
+}
+
 enum WatermarkProbe {
     Ready(i32),
     Stopped,
+    FloodWait(WaitKind),
     Fatal(String),
     Transient(String),
 }
@@ -521,6 +534,9 @@ async fn probe_source_watermark(
                 return WatermarkProbe::Ready(compute_backfill_watermark(&newest_ids, backfill_n));
             }
             Ok(Err(e)) => {
+                if let Some(wk) = extract_wait_error(&e) {
+                    return WatermarkProbe::FloodWait(wk);
+                }
                 let note = safe_invocation_error(&e);
                 if crate::tasks::classify_runtime_issue_from_note(&note).is_some() {
                     return WatermarkProbe::Fatal(note);
@@ -696,6 +712,20 @@ pub(super) async fn run_channel_relay(
                 mgr.finish_worker(task, "已停止", "搬运任务在初始化水位阶段被取消");
                 return;
             }
+            WatermarkProbe::FloodWait(wk) => {
+                mgr.limiter.defer(&reader_id, "relay_poll", wk);
+                let wait_s = compute_poll_flood_backoff_secs(wk);
+                mgr.append_log(
+                    &reader_acc.phone,
+                    "频道搬运水位初始化",
+                    "跳过",
+                    &format!(
+                        "初始化源频道「{}」水位触发平台限流，将在退避 {wait_s} 秒后惰性补齐剩余频道水位",
+                        src.group_title
+                    ),
+                );
+                break;
+            }
             WatermarkProbe::Fatal(note) => {
                 mgr.record_account_runtime_issue_from_note(&reader_id, &note);
                 reader_lease.invalidate().await;
@@ -752,6 +782,8 @@ pub(super) async fn run_channel_relay(
             now_time,
         );
 
+        let mut reader_flood_wait_secs: Option<u64> = None;
+
         if in_window {
             let cur_settings = mgr.storage.get_settings().unwrap_or_default();
             let mut reader_fatal_reason: Option<String> = None;
@@ -783,6 +815,21 @@ pub(super) async fn run_channel_relay(
                             init_wm
                         }
                         WatermarkProbe::Stopped => {
+                            break;
+                        }
+                        WatermarkProbe::FloodWait(wk) => {
+                            mgr.limiter.defer(&reader_id, "relay_poll", wk);
+                            let wait_s = compute_poll_flood_backoff_secs(wk);
+                            reader_flood_wait_secs = Some(wait_s);
+                            mgr.append_log(
+                                &reader_acc.phone,
+                                "频道实时搬运",
+                                "跳过",
+                                &format!(
+                                    "初始化源频道「{}」水位触发平台限流，读取号退避 {wait_s} 秒后自动恢复（不计入断线计数）",
+                                    src.group_title
+                                ),
+                            );
                             break;
                         }
                         WatermarkProbe::Fatal(note) => {
@@ -817,6 +864,22 @@ pub(super) async fn run_channel_relay(
                         }
                         Ok(Ok(None)) => break,
                         Ok(Err(e)) => {
+                            if let Some(wk) = extract_wait_error(&e) {
+                                mgr.limiter.defer(&reader_id, "relay_poll", wk);
+                                let wait_s = compute_poll_flood_backoff_secs(wk);
+                                reader_flood_wait_secs = Some(wait_s);
+                                src_ok = false;
+                                mgr.append_log(
+                                    &reader_acc.phone,
+                                    "频道实时搬运",
+                                    "跳过",
+                                    &format!(
+                                        "轮询源频道「{}」触发平台限流，读取号退避 {wait_s} 秒后自动恢复（不计入断线计数）",
+                                        src.group_title
+                                    ),
+                                );
+                                break;
+                            }
                             let err_note = safe_invocation_error(&e);
                             src_ok = false;
                             reader_poll_err_note = Some(err_note.clone());
@@ -831,6 +894,9 @@ pub(super) async fn run_channel_relay(
                             break;
                         }
                     }
+                }
+                if reader_flood_wait_secs.is_some() {
+                    break;
                 }
                 if src_ok {
                     reader_poll_any_ok = true;
@@ -1481,8 +1547,10 @@ pub(super) async fn run_channel_relay(
             if cancel.is_cancelled() {
                 break;
             }
-            // 读取号健康检测与 7×24 热备读取号接管（杜绝读取号掉线/封号后任务静默“假活着”）
-            if reader_poll_any_ok && reader_fatal_reason.is_none() {
+            // 读取号健康检测与 7×24 热备读取号接管（杜绝读取号掉线/封号后任务静默“假活着”，同时豁免正常平台 FloodWait 退避）
+            if reader_flood_wait_secs.is_some() {
+                // 正常限流退避不累计连续断线计数，等待本轮末尾退避倒计时结束后自动恢复
+            } else if reader_poll_any_ok && reader_fatal_reason.is_none() {
                 reader_fail_streak = 0;
             } else if reader_fatal_reason.is_some() || reader_poll_err_note.is_some() {
                 reader_fail_streak += 1;
@@ -1647,8 +1715,11 @@ pub(super) async fn run_channel_relay(
             }
         }
 
-        if !sleep_with_countdown(poll_secs, cancel, |rem| {
-            task.countdown = if in_window {
+        let sleep_secs = compute_relay_poll_sleep_secs(poll_secs, reader_flood_wait_secs);
+        if !sleep_with_countdown(sleep_secs, cancel, |rem| {
+            task.countdown = if reader_flood_wait_secs.is_some() {
+                format!("读取号限流退避 · {rem}s")
+            } else if in_window {
                 format!("下次轮询源频道 · {rem}s")
             } else {
                 format!("非活跃时段休眠 · {rem}s")

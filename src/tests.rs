@@ -8150,7 +8150,7 @@ async fn test_round38_scoped_import_export_and_phone_login_rbac() {
         updated_at: now.clone(),
     };
     assert!(
-        persist_logged_in_account(&state, &op_eu, hijack_acc, "覆盖", "扫码登录")
+        persist_logged_in_account(&state, &op_eu, hijack_acc, "覆盖", &[], "扫码登录")
             .await
             .is_err()
     );
@@ -8181,7 +8181,7 @@ async fn test_round38_scoped_import_export_and_phone_login_rbac() {
         created_at: now.clone(),
         updated_at: now,
     };
-    let saved_eu = persist_logged_in_account(&state, &op_eu, fresh_acc, "", "手机号登录")
+    let saved_eu = persist_logged_in_account(&state, &op_eu, fresh_acc, "", &[], "手机号登录")
         .await
         .unwrap();
     assert_eq!(saved_eu.tags, vec!["欧洲".to_string()]);
@@ -11502,7 +11502,7 @@ async fn test_round59_scoped_login_tags_api_fallback_isolation_owner_check_and_s
         created_at: now_str(),
         updated_at: now_str(),
     };
-    let saved = persist_logged_in_account(&state, &scoped_east, new_master, "", "手机号登录")
+    let saved = persist_logged_in_account(&state, &scoped_east, new_master, "", &[], "手机号登录")
         .await
         .unwrap();
     assert!(scoped_east.allows_account(&saved));
@@ -26201,6 +26201,213 @@ async fn test_round154_auto_delete_queue_and_backup_batch_delete() {
     assert!(!bdir.join("snap-a.zip").exists());
     assert!(!bdir.join("snap-b.zip").exists());
     assert!(bdir.join("snap-keep.zip").is_file());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round155_phone_login_proxy_pool_tags_and_relay_backoff() {
+    use crate::api::AppState;
+    use crate::api::accounts::phone_login::{
+        persist_logged_in_account, resolve_login_connection_and_proxy,
+    };
+    use crate::api::system::settings_db::{TestProxyReq, test_proxy_handler};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountRecord, AppSettings, ConnectionMode, ProxyPoolEntry, ProxyType,
+    };
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::compute_relay_poll_sleep_secs;
+    use crate::{HistoryClientPool, PhoneLoginManager};
+    use axum::Json;
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tg_r155_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_r155_1234567890123456".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        storage.clone(),
+        cfg.uploads_dir(),
+        history_pool.clone(),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg.clone(),
+        storage: storage.clone(),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    // 1. 代理池节点凭据由服务端按 proxy_id 安全解析，且无效 proxy_id 返回 404
+    let now = now_str();
+    let pool_node = ProxyPoolEntry {
+        id: "px-pool-155".into(),
+        name: "Tokyo-01".into(),
+        proxy_type: ProxyType::Socks5,
+        addr: "203.0.113.55".into(),
+        port: 10808,
+        username: "sticky_user".into(),
+        password: "top_secret_pw".into(),
+        status: "ok".into(),
+        latency_ms: 68,
+        last_checked_at: now.clone(),
+        last_error: String::new(),
+        note: "住宅静态".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    storage.upsert_proxy_pool_entries(&[pool_node]).unwrap();
+
+    let settings = AppSettings::default();
+    let (resolved_conn, resolved_proxy) = resolve_login_connection_and_proxy(
+        &storage,
+        &settings,
+        None,
+        Some("px-pool-155"),
+    )
+    .unwrap();
+    assert_eq!(resolved_conn.mode, ConnectionMode::Proxy);
+    assert_eq!(resolved_conn.addr, "203.0.113.55");
+    assert_eq!(resolved_conn.port, 10808);
+    assert_eq!(resolved_conn.username, "sticky_user");
+    assert_eq!(resolved_conn.password, "top_secret_pw");
+    let px = resolved_proxy.expect("expected proxy config");
+    assert_eq!(px.username, "sticky_user");
+    assert_eq!(px.password, "top_secret_pw");
+
+    let missing_err = resolve_login_connection_and_proxy(
+        &storage,
+        &settings,
+        None,
+        Some("px-missing-155"),
+    )
+    .unwrap_err();
+    assert_eq!(missing_err.into_response().status(), StatusCode::NOT_FOUND);
+
+    let test_missing = test_proxy_handler(
+        State(state.clone()),
+        Json(TestProxyReq {
+            mode: "proxy".into(),
+            proxy_type: ProxyType::Socks5,
+            addr: String::new(),
+            port: 0,
+            username: String::new(),
+            password: String::new(),
+            proxy_id: Some("px-missing-155".into()),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(test_missing.into_response().status(), StatusCode::NOT_FOUND);
+
+    // 2. 在线登录支持初始标签合并去重、标签隔离主体满配额兜底保留授权标签，以及同号重登无损追加标签
+    let scoped_op = AuthPrincipal {
+        username: "op_south".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["华南区".into()],
+    };
+    let fresh = AccountRecord {
+        id: "acc-r155-1".into(),
+        phone: "+8613900001550".into(),
+        session_path: tmp.join("r155_1.session").to_string_lossy().to_string(),
+        json_path: tmp.join("r155_1.json").to_string_lossy().to_string(),
+        fingerprint: "fp-r155-1".into(),
+        name: "R155 Master".into(),
+        username: "r155_master".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_note: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: resolved_conn.clone(),
+        remark: "扫码主号".into(),
+        tags: vec!["主号".into()],
+        is_master: true,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let extra_tags = vec![
+        "#VIP".into(),
+        "vip".into(),
+        "客服主力".into(),
+    ];
+    let saved_new = persist_logged_in_account(
+        &state,
+        &scoped_op,
+        fresh,
+        "扫码主号",
+        &extra_tags,
+        "扫码登录",
+    )
+    .await
+    .unwrap();
+    assert!(scoped_op.allows_account(&saved_new));
+    assert!(saved_new.tags.iter().any(|t| t == "主号"));
+    assert!(saved_new.tags.iter().any(|t| t == "VIP"));
+    assert!(saved_new.tags.iter().any(|t| t == "客服主力"));
+    assert!(saved_new.tags.iter().any(|t| t == "华南区"));
+    assert_eq!(saved_new.tags.len(), 4);
+
+    // 同号重登：保留原有标签并无损追加新标签
+    let mut relogin = saved_new.clone();
+    relogin.id = "acc-r155-relogin".into();
+    relogin.tags = vec!["主号".into()];
+    let saved_relogin = persist_logged_in_account(
+        &state,
+        &scoped_op,
+        relogin,
+        "",
+        &["大客户".to_string(), "VIP".to_string()],
+        "手机号登录",
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved_relogin.id, "acc-r155-1");
+    assert_eq!(saved_relogin.tags.len(), 5);
+    assert!(saved_relogin.tags.iter().any(|t| t == "大客户"));
+    assert!(saved_relogin.tags.iter().any(|t| t == "华南区"));
+
+    // 3. 频道搬运读取号 FloodWait 退避休眠计算：取退避秒数与基础轮询间隔的较大值
+    assert_eq!(compute_relay_poll_sleep_secs(15, None), 15);
+    assert_eq!(compute_relay_poll_sleep_secs(15, Some(5)), 15);
+    assert_eq!(compute_relay_poll_sleep_secs(15, Some(90)), 90);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
