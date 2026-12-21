@@ -16,16 +16,26 @@ use crate::storage::{
     LogFilter, Storage, clean_cache_dirs_with_protected, compute_storage_usage, format_logs_as_csv,
 };
 
-/// 日志多维查询参数（支持手机号、状态、操作人、日期起止与关键字过滤）。
+/// 日志多维查询参数（支持手机号、状态、操作人、快捷预设、日期起止与关键字过滤）。
 #[derive(Debug, Deserialize)]
 pub struct LogsQuery {
     pub limit: Option<usize>,
     pub phone: Option<String>,
     pub state: Option<String>,
     pub operator: Option<String>,
+    /// 可选快捷视图预设：`"errors"`（仅异常/失败）或 `"audit"`（管理审计）
+    pub preset: Option<String>,
     pub date_from: Option<String>,
     pub date_to: Option<String>,
     pub q: Option<String>,
+}
+
+fn normalize_log_preset(raw: Option<&str>) -> Option<String> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("errors") => Some("errors".to_string()),
+        Some("audit") => Some("audit".to_string()),
+        _ => None,
+    }
 }
 
 fn to_log_filter(q: &LogsQuery) -> LogFilter {
@@ -33,6 +43,7 @@ fn to_log_filter(q: &LogsQuery) -> LogFilter {
         phone: q.phone.clone(),
         state: q.state.clone(),
         operator: q.operator.clone(),
+        preset: normalize_log_preset(q.preset.as_deref()),
         date_from: q.date_from.clone(),
         date_to: q.date_to.clone(),
         q: q.q.clone(),
@@ -117,6 +128,7 @@ pub async fn export_logs(
     Query(q): Query<LogsQuery>,
 ) -> AppResult<impl IntoResponse> {
     let filter = to_log_filter(&q);
+    let preset_slug = filter.preset.clone();
     let storage = state.storage.clone();
     let principal_for_query = principal.clone();
     let (body, exported_count) = tokio::task::spawn_blocking(move || -> AppResult<(String, usize)> {
@@ -130,19 +142,28 @@ pub async fn export_logs(
     })
     .await
     .map_err(|e| AppError::internal(format!("导出 JSON 日志线程异常: {e}")))??;
+    let preset_note = match preset_slug.as_deref() {
+        Some("errors") => "（仅异常）",
+        Some("audit") => "（管理审计）",
+        _ => "",
+    };
+    let filename = match preset_slug.as_deref() {
+        Some(slug) => format!("task-logs-{slug}.json"),
+        None => "task-logs.json".to_string(),
+    };
     state.tasks.append_audit_log(
         "-",
         "导出操作日志",
         "成功",
-        &format!("格式：JSON，导出 {} 条", exported_count),
+        &format!("格式：JSON{preset_note}，导出 {} 条", exported_count),
         &principal.username,
     );
     Ok((
         [
-            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+            (header::CONTENT_TYPE, "application/json; charset=utf-8".to_string()),
             (
                 header::CONTENT_DISPOSITION,
-                "attachment; filename=\"task-logs.json\"",
+                format!("attachment; filename=\"{filename}\""),
             ),
         ],
         body,
@@ -156,6 +177,7 @@ pub async fn export_logs_csv(
     Query(q): Query<LogsQuery>,
 ) -> AppResult<impl IntoResponse> {
     let filter = to_log_filter(&q);
+    let preset_slug = filter.preset.clone();
     let storage = state.storage.clone();
     let principal_for_query = principal.clone();
     let (csv, exported_count) = tokio::task::spawn_blocking(move || -> AppResult<(String, usize)> {
@@ -166,19 +188,28 @@ pub async fn export_logs_csv(
     })
     .await
     .map_err(|e| AppError::internal(format!("导出 CSV 日志线程异常: {e}")))??;
+    let preset_note = match preset_slug.as_deref() {
+        Some("errors") => "（仅异常）",
+        Some("audit") => "（管理审计）",
+        _ => "",
+    };
+    let filename = match preset_slug.as_deref() {
+        Some(slug) => format!("task-logs-{slug}.csv"),
+        None => "task-logs.csv".to_string(),
+    };
     state.tasks.append_audit_log(
         "-",
         "导出操作日志",
         "成功",
-        &format!("格式：CSV，导出 {} 条", exported_count),
+        &format!("格式：CSV{preset_note}，导出 {} 条", exported_count),
         &principal.username,
     );
     Ok((
         [
-            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
             (
                 header::CONTENT_DISPOSITION,
-                "attachment; filename=\"task-logs.csv\"",
+                format!("attachment; filename=\"{filename}\""),
             ),
         ],
         csv,

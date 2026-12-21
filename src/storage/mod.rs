@@ -267,11 +267,31 @@ impl From<PanelUserBackupRecord> for PanelUser {
     }
 }
 
+/// 服务端「仅异常/失败」快捷日志预设匹配的状态集合（与前端 `LogsView.vue` 保持严格一致）。
+pub const LOG_ERROR_STATES: &[&str] = &[
+    "失败",
+    "结果未知",
+    "双向受限",
+    "永久受限",
+    "登录失效",
+    "疑似冻结",
+    "连接失败",
+    "检测失败",
+    "连接超时",
+];
+
+/// 服务端「管理审计」快捷日志预设匹配的操作关键词集合（或带有显式 `operator` 的任意审计日志）。
+pub const LOG_AUDIT_OP_KEYWORDS: &[&str] = &[
+    "登录", "改密", "备份", "恢复", "删除", "清空", "导出", "子账号", "API", "加固", "设置", "迁移",
+];
+
 #[derive(Debug, Clone, Default)]
 pub struct LogFilter {
     pub phone: Option<String>,
     pub state: Option<String>,
     pub operator: Option<String>,
+    /// 可选快捷视图预设：`"errors"`（仅异常/失败）或 `"audit"`（管理审计）
+    pub preset: Option<String>,
     pub date_from: Option<String>,
     pub date_to: Option<String>,
     pub q: Option<String>,
@@ -279,6 +299,28 @@ pub struct LogFilter {
 
 impl LogFilter {
     pub fn matches(&self, l: &LogEntry) -> bool {
+        if let Some(preset) = self
+            .preset
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match preset.to_ascii_lowercase().as_str() {
+                "errors" => {
+                    if !LOG_ERROR_STATES.contains(&l.state.trim()) {
+                        return false;
+                    }
+                }
+                "audit" => {
+                    let has_op = !l.operator.trim().is_empty();
+                    let kw_hit = LOG_AUDIT_OP_KEYWORDS.iter().any(|kw| l.op.contains(kw));
+                    if !has_op && !kw_hit {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
         if let Some(p) = self.phone.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if !l.phone.contains(p) {
                 return false;

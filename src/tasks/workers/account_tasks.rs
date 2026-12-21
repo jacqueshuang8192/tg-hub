@@ -490,7 +490,13 @@ pub(super) async fn run_proxy_check(
                 username: p.username.clone(),
                 password: p.password.clone(),
             };
-            let res = test_proxy_connectivity(&pcfg).await;
+            let res = tokio::select! {
+                _ = cancel.cancelled() => return None,
+                r = test_proxy_connectivity(&pcfg) => r,
+            };
+            if cancel.is_cancelled() {
+                return None;
+            }
             let status_str = if res.ok { "ok" } else { "failed" };
             let _ = mgr.storage.update_proxy_pool_health(
                 &p.id,

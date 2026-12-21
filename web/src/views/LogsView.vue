@@ -56,7 +56,7 @@ const hasServerFilters = computed(() =>
       phoneFilter.value ||
       stateFilter.value ||
       operatorFilter.value ||
-      quickPreset.value === 'mine' ||
+      quickPreset.value !== 'all' ||
       dateFrom.value ||
       dateTo.value,
   ),
@@ -167,6 +167,9 @@ function buildExportQuery(): string {
   if (stateFilter.value) qs.set('state', stateFilter.value)
   const effectiveOp = operatorFilter.value || (quickPreset.value === 'mine' ? store.username || '' : '')
   if (effectiveOp) qs.set('operator', effectiveOp)
+  if (quickPreset.value === 'errors' || quickPreset.value === 'audit') {
+    qs.set('preset', quickPreset.value)
+  }
   if (dateFrom.value) qs.set('date_from', dateFrom.value)
   if (dateTo.value) qs.set('date_to', dateTo.value)
   if (search.value.trim()) qs.set('q', search.value.trim())
@@ -183,10 +186,13 @@ async function reload() {
   reloading.value = true
   try {
     const effectiveOp = operatorFilter.value || (quickPreset.value === 'mine' ? store.username || '' : '')
+    const effectivePreset =
+      quickPreset.value === 'errors' || quickPreset.value === 'audit' ? quickPreset.value : undefined
     const rows = await api.listLogs(1500, {
       phone: phoneFilter.value || undefined,
       state: stateFilter.value || undefined,
       operator: effectiveOp || undefined,
+      preset: effectivePreset,
       date_from: dateFrom.value || undefined,
       date_to: dateTo.value || undefined,
       q: search.value.trim() || undefined,
@@ -343,7 +349,7 @@ function exportCsv() {
             <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': reloading }" />
             {{ hasServerFilters ? '检索服务端' : '刷新' }}
           </button>
-          <button class="btn btn-primary btn-sm" title="按当前筛选导出 Excel 可直接打开的 CSV" @click="exportCsv">
+          <button class="btn btn-primary btn-sm" title="按当前筛选（含异常/审计快捷视图）导出 Excel 可直接打开的 CSV" @click="exportCsv">
             <FileSpreadsheet class="h-3.5 w-3.5" />
             导出 CSV
           </button>

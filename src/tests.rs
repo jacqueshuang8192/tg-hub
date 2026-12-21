@@ -12254,6 +12254,7 @@ async fn test_round62_atomic_backup_log_export_audit_and_metrics_group_hits() {
         phone: None,
         state: None,
         operator: None,
+        preset: None,
         date_from: None,
         date_to: None,
         q: None,
@@ -12266,6 +12267,7 @@ async fn test_round62_atomic_backup_log_export_audit_and_metrics_group_hits() {
             phone: None,
             state: None,
             operator: None,
+            preset: None,
             date_from: None,
             date_to: None,
             q: None,
@@ -23835,4 +23837,81 @@ fn test_round144_invite_sender_retire_classifier_and_sync_cancel_state() {
     assert_eq!(st, "未完成");
     assert!(!save);
     assert!(note.contains("手动停止"));
+}
+
+#[test]
+fn test_round145_server_log_presets_errors_and_audit_filter() {
+    use crate::models::LogEntry;
+    use crate::storage::LogFilter;
+
+    let mk = |phone: &str, op: &str, state: &str, operator: &str| LogEntry {
+        id: "1".into(),
+        time: "2026-12-21 10:00:00".into(),
+        phone: phone.into(),
+        op: op.into(),
+        state: state.into(),
+        note: String::new(),
+        operator: operator.into(),
+    };
+
+    let ok_task = mk("+8613800138000", "群发 · 测试群", "成功", "");
+    let fail_task = mk("+8613800138000", "群发 · 测试群", "失败", "");
+    let frozen_task = mk("+8613800138001", "登录检测", "疑似冻结", "");
+    let audit_by_operator = mk("-", "批量更新账号标签", "成功", "admin");
+    let audit_by_kw = mk("-", "每日自动备份", "成功", "");
+
+    // 1. errors 预设：仅匹配异常/失败/风控状态
+    let err_filter = LogFilter {
+        preset: Some("errors".into()),
+        ..Default::default()
+    };
+    assert!(!err_filter.matches(&ok_task));
+    assert!(err_filter.matches(&fail_task));
+    assert!(err_filter.matches(&frozen_task));
+    assert!(!err_filter.matches(&audit_by_operator));
+
+    // 2. audit 预设：匹配显式操作人或安全/管理审计操作关键词
+    let audit_filter = LogFilter {
+        preset: Some("audit".into()),
+        ..Default::default()
+    };
+    assert!(!audit_filter.matches(&ok_task));
+    assert!(!audit_filter.matches(&fail_task));
+    assert!(audit_filter.matches(&frozen_task)); // 「登录检测」含审计关键词「登录」
+    assert!(audit_filter.matches(&audit_by_operator));
+    assert!(audit_filter.matches(&audit_by_kw));
+
+    // 3. 组合查询：audit + operator 精确收窄至指定操作人
+    let combined = LogFilter {
+        preset: Some("audit".into()),
+        operator: Some("ADMIN".into()),
+        ..Default::default()
+    };
+    assert!(combined.matches(&audit_by_operator));
+    assert!(!combined.matches(&audit_by_kw));
+
+    // 4. SQLite JSONL 存储端到端查询验证
+    let tmp = std::env::temp_dir().join(format!("tg_r145_logs_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+    for entry in [&ok_task, &fail_task, &frozen_task, &audit_by_operator, &audit_by_kw] {
+        st.append_log_with_operator(
+            &entry.phone,
+            &entry.op,
+            &entry.state,
+            &entry.note,
+            &entry.operator,
+        )
+        .unwrap();
+    }
+    let errs = st.query_logs(&err_filter, 50).unwrap();
+    assert_eq!(errs.len(), 2);
+    let audits = st.query_logs(&audit_filter, 50).unwrap();
+    assert_eq!(audits.len(), 3);
+    let _ = std::fs::remove_dir_all(&tmp);
 }

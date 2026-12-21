@@ -539,10 +539,21 @@ pub(super) async fn run_warmup(
 
                 let mut recent_ids: Vec<i32> = Vec::new();
                 let mut iter = client.iter_messages(peer_ref).limit(5);
-                while let Ok(Ok(Some(m))) =
-                    tokio::time::timeout(Duration::from_secs(12), iter.next()).await
-                {
-                    recent_ids.push(m.id());
+                loop {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let next_m = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        res = tokio::time::timeout(Duration::from_secs(12), iter.next()) => res,
+                    };
+                    match next_m {
+                        Ok(Ok(Some(m))) => recent_ids.push(m.id()),
+                        _ => break,
+                    }
+                }
+                if cancel.is_cancelled() {
+                    break;
                 }
 
                 // 模拟真实阅读停留 1~3 秒后再标已读/互动
@@ -626,10 +637,21 @@ pub(super) async fn run_warmup(
                             }
                             let mut iter = client.iter_messages(pref).limit(3);
                             let mut saw = false;
-                            while let Ok(Ok(Some(_))) =
-                                tokio::time::timeout(Duration::from_secs(10), iter.next()).await
-                            {
-                                saw = true;
+                            loop {
+                                if cancel.is_cancelled() {
+                                    break;
+                                }
+                                let next_m = tokio::select! {
+                                    _ = cancel.cancelled() => break,
+                                    res = tokio::time::timeout(Duration::from_secs(10), iter.next()) => res,
+                                };
+                                match next_m {
+                                    Ok(Ok(Some(_))) => saw = true,
+                                    _ => break,
+                                }
+                            }
+                            if cancel.is_cancelled() {
+                                break;
                             }
                             if saw && mark_dialog_read(&client, pref).await.is_ok() {
                                 group_read_ok += 1;
@@ -778,8 +800,8 @@ pub(super) async fn run_warmup(
                 );
                 if let Some(updated_acc) = graduated_acc {
                     mgr.emit_account(&updated_acc);
-                    let rm_hint = cfg_arc.graduate_remove_tag.trim();
-                    let ad_hint = cfg_arc.graduate_add_tag.trim();
+                    let rm_hint = cfg_arc.graduate_remove_tag.trim().trim_start_matches('#').trim();
+                    let ad_hint = cfg_arc.graduate_add_tag.trim().trim_start_matches('#').trim();
                     let trans_desc = match (!rm_hint.is_empty(), !ad_hint.is_empty()) {
                         (true, true) => format!("#{rm_hint} → #{ad_hint}"),
                         (true, false) => format!("移除 #{rm_hint}"),
@@ -869,7 +891,37 @@ pub(super) async fn run_warmup(
             );
 
             let res_a = mgr.acquire_account_session(acc_a, &settings).await;
+            if cancel.is_cancelled() {
+                mgr.record_item(
+                    &task_id,
+                    &pkey,
+                    base_seq + p_idx as i64,
+                    &pair_label,
+                    "池内互聊养号",
+                    "未完成",
+                    "互聊阶段已手动停止，可后续断点续跑",
+                );
+                let mut t = lock_or_recover(&task_lock);
+                mgr.recount_task_from_items(&mut t);
+                mgr.save_task_snapshot(&mut t);
+                break;
+            }
             let res_b = mgr.acquire_account_session(acc_b, &settings).await;
+            if cancel.is_cancelled() {
+                mgr.record_item(
+                    &task_id,
+                    &pkey,
+                    base_seq + p_idx as i64,
+                    &pair_label,
+                    "池内互聊养号",
+                    "未完成",
+                    "互聊阶段已手动停止，可后续断点续跑",
+                );
+                let mut t = lock_or_recover(&task_lock);
+                mgr.recount_task_from_items(&mut t);
+                mgr.save_task_snapshot(&mut t);
+                break;
+            }
             let (lease_a, lease_b) = match (res_a, res_b) {
                 (Ok(la), Ok(lb)) => (la, lb),
                 (ra, rb) => {

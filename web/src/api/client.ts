@@ -462,6 +462,7 @@ export const api = {
       phone?: string
       state?: string
       operator?: string
+      preset?: 'errors' | 'audit'
       date_from?: string
       date_to?: string
       q?: string
@@ -472,6 +473,7 @@ export const api = {
     if (filters?.phone) qs.set('phone', filters.phone)
     if (filters?.state) qs.set('state', filters.state)
     if (filters?.operator) qs.set('operator', filters.operator)
+    if (filters?.preset) qs.set('preset', filters.preset)
     if (filters?.date_from) qs.set('date_from', filters.date_from)
     if (filters?.date_to) qs.set('date_to', filters.date_to)
     if (filters?.q) qs.set('q', filters.q)

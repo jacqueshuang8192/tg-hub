@@ -2713,6 +2713,33 @@ impl MysqlStore {
         );
         let mut params: Vec<Value> = Vec::new();
 
+        if let Some(preset) = filter
+            .preset
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match preset.to_ascii_lowercase().as_str() {
+                "errors" => {
+                    let placeholders = vec!["?"; super::LOG_ERROR_STATES.len()].join(", ");
+                    sql.push_str(&format!(" AND state IN ({placeholders})"));
+                    for s in super::LOG_ERROR_STATES {
+                        params.push((*s).to_string().into());
+                    }
+                }
+                "audit" => {
+                    let kw_clauses = vec!["op LIKE ? ESCAPE '!'"; super::LOG_AUDIT_OP_KEYWORDS.len()]
+                        .join(" OR ");
+                    sql.push_str(&format!(
+                        " AND (TRIM(COALESCE(operator, '')) <> '' OR {kw_clauses})"
+                    ));
+                    for kw in super::LOG_AUDIT_OP_KEYWORDS {
+                        params.push(escape_like_pattern(kw).into());
+                    }
+                }
+                _ => {}
+            }
+        }
         if let Some(p) = filter.phone.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             sql.push_str(" AND phone LIKE ? ESCAPE '!'");
             params.push(escape_like_pattern(p).into());
