@@ -22,6 +22,7 @@ import {
   Send,
   Settings,
   ShieldAlert,
+  Shuffle,
   Sparkles,
   Trash2,
   TrendingUp,
@@ -32,6 +33,7 @@ import {
 import { api, computeAccountHealthScore, statusBadgeClass, taskKindName } from '../api/client'
 import {
   askConfirm,
+  refreshAll,
   refreshDashboard,
   refreshPresets,
   store,
@@ -47,6 +49,7 @@ const emit = defineEmits<{ (e: 'navigate', tab: string): void }>()
 const switchingDays = ref(false)
 const cleaningDeadGroups = ref(false)
 const leavingDeadGroups = ref(false)
+const rebalancingProxies = ref(false)
 
 const runningTasks = computed(() =>
   store.tasks.filter((t) => ['执行中', '正在停止'].includes(t.status)),
@@ -253,6 +256,39 @@ async function leaveAllDeadGroups() {
     toast(e.message || '发起退死群失败', 'error')
   } finally {
     leavingDeadGroups.value = false
+  }
+}
+
+async function rebalanceOverloadedProxies() {
+  if (rebalancingProxies.value || proxyOverloads.value.length === 0) return
+  const ok = await askConfirm({
+    title: '一键均衡分流过载代理节点',
+    message: `当前有 ${proxyOverloads.value.length} 个代理出口挂载 ≥ 4 个账号。系统将把独立代理节点的超额账号（保留每节点 ≤ 3 号）自动迁往代理池内负载最轻且测速健康的空闲节点，并重置对应长连接。确认执行？`,
+    confirmText: '立即均衡分流',
+  })
+  if (!ok) return
+  rebalancingProxies.value = true
+  try {
+    const res = await api.rebalanceOverloadedProxies(3)
+    if (res.rebalanced > 0) {
+      const remHint =
+        res.remaining_overloaded > 0
+          ? `（池内空闲健康节点不足，仍有 ${res.remaining_overloaded} 个节点超载，请补充代理后重试）`
+          : '，所有独立代理节点已降至安全负载（≤3 号/IP）'
+      toast(
+        `已自动分流迁移 ${res.rebalanced} 个账号${remHint}`,
+        res.remaining_overloaded > 0 ? 'info' : 'success',
+      )
+    } else if (res.remaining_overloaded > 0) {
+      toast('暂无负载未满（< 3 号）的健康空闲代理节点可供迁出，请先在代理池导入并测速新节点', 'info')
+    } else {
+      toast('未检测到独立代理节点超额（若预警来自全局代理，请打开代理池为账号分配独立节点）', 'info')
+    }
+    await refreshAll()
+  } catch (e: any) {
+    toast(e.message || '代理均衡分流失败', 'error')
+  } finally {
+    rebalancingProxies.value = false
   }
 }
 
@@ -697,9 +733,25 @@ const isSupportRole = computed(() => store.role === 'support')
             单个代理出口挂载 ≥ 4 个账号存在连坐封控风险，建议拆分独立代理节点
           </span>
         </div>
-        <button type="button" class="btn btn-xs" @click="emit('navigate', 'accounts')">
-          前往账号代理分流
-        </button>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            class="btn btn-xs !border-rose-400/60 !bg-rose-600 !text-white hover:!bg-rose-700"
+            :disabled="rebalancingProxies"
+            title="将超载代理出口的多余账号自动迁往代理池内负载最轻的健康空闲节点"
+            @click="rebalanceOverloadedProxies"
+          >
+            <Shuffle class="h-3 w-3" />
+            {{ rebalancingProxies ? '均衡分流中…' : '一键均衡分流' }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-xs"
+            @click="drillAccounts({ openProxyPool: true })"
+          >
+            打开代理资产池
+          </button>
+        </div>
       </div>
       <div class="mt-2.5 grid grid-cols-1 gap-2 md:grid-cols-2 lg:grid-cols-3">
         <button

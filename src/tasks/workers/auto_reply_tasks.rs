@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{Local, Utc};
 use grammers_client::media::Media;
@@ -275,6 +275,15 @@ pub(crate) fn apply_rule_crm_and_assign_actions(
     actions.join(" / ")
 }
 
+/// 计算自动回复轮询触发 `FloodWait` / `SlowModeWait` 时的单号退避秒数（下限 5s、上限 600s），
+/// 避免短间隔轮询在限流窗口内反复触发报错并误将健康监听号标记为连续 8 次断线隔离。
+pub(crate) fn compute_poll_flood_backoff_secs(wait: crate::error::WaitKind) -> u64 {
+    let secs = match wait {
+        crate::error::WaitKind::FloodWait(s) | crate::error::WaitKind::SlowModeWait(s) => s,
+    };
+    secs.clamp(5, 600)
+}
+
 /// 判断 Telegram 错误是否属于致命账号受限/掉线，需要立刻隔离当前监听账号（统一复用错误分类器，涵盖冻结、会话过期与 PEER_FLOOD）。
 pub(crate) fn is_fatal_auto_reply_error(err: &grammers_mtsender::InvocationError) -> bool {
     crate::error::is_auth_invalid_error(err)
@@ -439,6 +448,8 @@ struct AutoReplySession {
     photo_cache: HashMap<String, Media>,
     /// 本监听会话启动的 UTC 时间戳（用于防止超过启动扫描上限或扫描超时后的历史会话被误当成新消息回复）
     started_at: i64,
+    /// 单号轮询命中 `FloodWait` 时的局部退避截止时刻（不阻塞同任务其余账号，也不计入连续断线熔断）
+    poll_backoff_until: Option<Instant>,
     consecutive_errors: u32,
     /// 若触发 PEER_FLOOD / 封号 / 掉线则记录熔断原因并自动隔离该号
     retired_reason: Option<String>,
@@ -587,6 +598,7 @@ async fn open_auto_reply_session(
         last_seen_groups,
         photo_cache: HashMap::new(),
         started_at,
+        poll_backoff_until: None,
         consecutive_errors: 0,
         retired_reason: None,
     })
@@ -614,6 +626,7 @@ pub(super) async fn run_auto_reply(
     let mut sessions: Vec<AutoReplySession> = Vec::new();
     let mut connect_errors: Vec<String> = Vec::new();
     let mut used_account_ids: HashSet<String> = cfg.account_ids.iter().cloned().collect();
+    let mut startup_standby_needed: Vec<(String, Vec<BroadcastTarget>)> = Vec::new();
 
     for aid in &cfg.account_ids {
         if cancel.is_cancelled() {
@@ -628,6 +641,91 @@ pub(super) async fn run_auto_reply(
                 if !cancel.is_cancelled() {
                     mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
                     connect_errors.push(format!("{}: 连接/鉴权失败 ({err_str})", acc.phone));
+                    let acc_groups: Vec<BroadcastTarget> = cfg
+                        .group_targets
+                        .iter()
+                        .filter(|g| g.account_id == acc.id)
+                        .cloned()
+                        .collect();
+                    startup_standby_needed.push((acc.display_label(), acc_groups));
+                }
+            }
+        }
+    }
+
+    // 启动/重启自动续跑阶段同样支持热备池接管：避免原主号在停机期间失效导致整套 7×24 自动回复无法拉起
+    if !cancel.is_cancelled()
+        && !startup_standby_needed.is_empty()
+        && !cfg.standby_tag.trim().is_empty()
+    {
+        for (dead_label, dead_groups) in startup_standby_needed {
+            if cancel.is_cancelled() {
+                break;
+            }
+            while let Some(standby_acc) =
+                super::pick_standby_account(&mgr.storage, &cfg.standby_tag, &used_account_ids)
+            {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                used_account_ids.insert(standby_acc.id.clone());
+                let standby_label = standby_acc.display_label();
+                let mut rebound_groups: Vec<BroadcastTarget> = dead_groups
+                    .iter()
+                    .cloned()
+                    .map(|mut gt| {
+                        gt.account_id = standby_acc.id.clone();
+                        gt.account_label = standby_label.clone();
+                        gt.access_hash = None;
+                        gt
+                    })
+                    .collect();
+                for gt in &cfg.group_targets {
+                    if gt.account_id == standby_acc.id
+                        && !rebound_groups.iter().any(|x| x.group_id == gt.group_id)
+                    {
+                        rebound_groups.push(gt.clone());
+                    }
+                }
+                match open_auto_reply_session(
+                    mgr,
+                    &standby_acc,
+                    &settings,
+                    &rebound_groups,
+                    cancel,
+                )
+                .await
+                {
+                    Ok(new_sess) => {
+                        let new_label = new_sess.label.clone();
+                        let new_phone = new_sess.phone.clone();
+                        let inherited_groups = new_sess.group_peers.len();
+                        sessions.push(new_sess);
+                        let grp_suffix = if inherited_groups > 0 {
+                            format!("（已同步接管 {inherited_groups} 个答疑群）")
+                        } else {
+                            String::new()
+                        };
+                        let note = format!(
+                            "启动阶段原号 {dead_label} 连接异常，热备池「#{}」已自动拉起 {new_label} 顶替监听{grp_suffix}",
+                            cfg.standby_tag.trim()
+                        );
+                        mgr.append_log(&new_phone, "自动回复热备切换", "成功", &note);
+                        emit_alert_async(
+                            Arc::clone(&mgr.storage),
+                            "account_error",
+                            format!("自动回复启动阶段热备接管 ({new_label})"),
+                            note,
+                        );
+                        break;
+                    }
+                    Err(err_str) => {
+                        if !cancel.is_cancelled() {
+                            mgr.record_account_runtime_issue_from_note(&standby_acc.id, &err_str);
+                            connect_errors
+                                .push(format!("{}: 热备启动失败 ({err_str})", standby_acc.phone));
+                        }
+                    }
                 }
             }
         }
@@ -705,6 +803,13 @@ pub(super) async fn run_auto_reply(
             let Some(lease) = sess.lease.as_ref() else {
                 continue;
             };
+            if let Some(until) = sess.poll_backoff_until {
+                if Instant::now() < until {
+                    active_sessions += 1;
+                    continue;
+                }
+                sess.poll_backoff_until = None;
+            }
             let sess_client = lease.client().clone();
             active_sessions += 1;
             prune_last_seen_if_needed(&mut sess.last_seen);
@@ -714,6 +819,7 @@ pub(super) async fn run_auto_reply(
             let mut checked = 0usize;
             let mut poll_ok = true;
             let mut poll_fatal_err: Option<String> = None;
+            let mut poll_flood_wait_secs: Option<u64> = None;
 
             while checked < 50 {
                 if cancel.is_cancelled() {
@@ -826,6 +932,11 @@ pub(super) async fn run_auto_reply(
                     }
                     Ok(Ok(None)) => break,
                     Ok(Err(e)) => {
+                        if let Some(wk) = extract_wait_error(&e) {
+                            mgr.limiter.defer(&sess.account_id, "auto_reply_poll", wk);
+                            poll_flood_wait_secs = Some(compute_poll_flood_backoff_secs(wk));
+                            break;
+                        }
                         let msg = safe_invocation_error(&e);
                         if is_fatal_auto_reply_error(&e) {
                             poll_fatal_err = Some(msg);
@@ -838,6 +949,17 @@ pub(super) async fn run_auto_reply(
                         break;
                     }
                 }
+            }
+
+            if let Some(wait_s) = poll_flood_wait_secs {
+                sess.poll_backoff_until = Some(Instant::now() + Duration::from_secs(wait_s));
+                mgr.append_log(
+                    &sess.phone,
+                    "私聊自动回复",
+                    "跳过",
+                    &format!("轮询对话触发平台限流，单号退避 {wait_s} 秒后自动恢复（不影响同任务其余账号）"),
+                );
+                continue;
             }
 
             if let Some(fatal) = poll_fatal_err {

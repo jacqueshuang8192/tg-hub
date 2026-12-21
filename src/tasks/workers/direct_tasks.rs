@@ -38,6 +38,35 @@ pub(crate) enum DirectSendGate {
     Skip(String),
 }
 
+/// 计算单发/监控任务的终态标签：
+/// - 7×24 监控/关键词模式结束统一为 `已停止`；
+/// - 有限批次/指定名单模式下，只要在通道自然耗尽前收到用户手动取消信号，即使当前 `processed == total`
+///   （例如在条间间隔休眠期间点击停止），也必须标为 `已停止` 以允许后续断点续跑；
+/// - 自然跑完时按是否存在明确失败项返回 `完成（有失败）` 或 `已完成`。
+pub(crate) fn direct_task_final_status(
+    is_watch: bool,
+    user_cancelled: bool,
+    failed: usize,
+) -> &'static str {
+    if is_watch || user_cancelled {
+        "已停止"
+    } else if failed > 0 {
+        "完成（有失败）"
+    } else {
+        "已完成"
+    }
+}
+
+/// 多发送号池中某号因认证失效/冻结/PEER_FLOOD 等明确未发出的账号级故障被隔离时，
+/// 若号池仍有健康或待冷却恢复的发送号且当前结果并非 `结果未知`（避免网络超时引发重复发送），
+/// 返回 `true` 指示由下一健康号立即接力重试当前收件人，防止漏掉该线索。
+pub(crate) fn should_retry_direct_recipient_on_sender_failover(
+    item_state: &str,
+    remaining_recoverable: usize,
+) -> bool {
+    item_state != "结果未知" && remaining_recoverable > 0
+}
+
 /// 统一执行私信投递前的黑名单 / 全局防重账本 / 二次追单 CRM 状态门禁：
 /// - 无论 `use_ledger` 是否开启，全局黑名单始终最高优先级强制拦截，绝不向已拉黑目标发信；
 /// - `followup_mode == true` 时放行历史已触达沉默线索，但拦截黑名单与 CRM 已回复/已转化/已忽略客户；
@@ -480,6 +509,7 @@ pub(super) async fn run_direct(
         let reader_label_prod = reader_acc.display_label();
         let reader_client_clone = reader_client.clone();
         let targets_list = cfg.custom_targets.clone();
+        let skip_keys_prod = skip_keys.clone();
         let tx_clone = tx.clone();
         let p_cancel = prod_cancel.clone();
         producer_handles.push(tokio::spawn(async move {
@@ -507,6 +537,10 @@ pub(super) async fn run_direct(
                         prog.duplicate += 1;
                         continue;
                     }
+                    if skip_keys_prod.contains(&format!("user:{uid}")) {
+                        prog.duplicate += 1;
+                        continue;
+                    }
                     let rec = DirectRecipient {
                         user_id: uid,
                         access_hash: None,
@@ -520,6 +554,12 @@ pub(super) async fn run_direct(
                         break;
                     }
                 } else {
+                    let item_key = format!("list_resolve:{list_idx}:{token}");
+                    // 断点续跑时跳过已明确处理（跳过/机器人/频道/历史终态）的 @用户名解析项，避免重复消耗 ResolveUsername 限流配额
+                    if skip_keys_prod.contains(&item_key) {
+                        prog.duplicate += 1;
+                        continue;
+                    }
                     // 连续批量解析 @username 时增加 350ms 轻量节流，防止短时间密集调用 ResolveUsername 触发限流
                     if resolve_calls > 0 {
                         tokio::select! {
@@ -528,7 +568,6 @@ pub(super) async fn run_direct(
                         }
                     }
                     resolve_calls += 1;
-                    let item_key = format!("list_resolve:{list_idx}:{token}");
                     // 若解析 @用户名 命中 FloodWait，同步写入限流器并按服务端要求退避后自动重试一次，避免整份名单批量报错
                     let mut attempt = 0u8;
                     let resolved_res = loop {
@@ -679,12 +718,18 @@ pub(super) async fn run_direct(
                 }
                 mgr_prod.emit_task_countdown(&t);
             }
-            prog.read_complete = true;
-            prog.phase = "名单解析完成".into();
+            if !p_cancel.is_cancelled() {
+                prog.read_complete = true;
+                prog.phase = "名单解析完成".into();
+            } else {
+                prog.phase = "名单解析已停止".into();
+            }
             let mut t = lock_or_recover(&task_lock_prod);
             if let Ok(v) = serde_json::to_value(&prog) {
                 t.stats = v;
             }
+            mgr_prod.recount_task_from_items(&mut t);
+            t.total = t.total.max(t.processed);
             mgr_prod.save_task_snapshot(&mut t);
             Ok::<(), crate::error::AppError>(())
         }));
@@ -905,8 +950,21 @@ pub(super) async fn run_direct(
         }
 
         // 单条收件人的发送/切号接力循环（支持活跃窗口休眠、长时 FloodWait 切号与 7×24 跨日配额自动恢复）
+        let mut item_marked_sending = false;
+        let mut item_last_sender_label = reader_acc.display_label();
         loop {
             if cancel.is_cancelled() {
+                if item_marked_sending {
+                    mgr.record_item(
+                        &task.id,
+                        &key,
+                        seq,
+                        &item_last_sender_label,
+                        &rec_label,
+                        "未完成",
+                        "任务已停止，未发送",
+                    );
+                }
                 break 'recv_loop;
             }
             if !wait_direct_active_window(
@@ -918,6 +976,17 @@ pub(super) async fn run_direct(
             )
             .await
             {
+                if item_marked_sending {
+                    mgr.record_item(
+                        &task.id,
+                        &key,
+                        seq,
+                        &item_last_sender_label,
+                        &rec_label,
+                        "未完成",
+                        "任务已停止，未发送",
+                    );
+                }
                 break 'recv_loop;
             }
 
@@ -1145,6 +1214,17 @@ pub(super) async fn run_direct(
                     })
                     .await;
                     if !cont {
+                        if item_marked_sending {
+                            mgr.record_item(
+                                &task.id,
+                                &key,
+                                seq,
+                                &item_last_sender_label,
+                                &rec_label,
+                                "未完成",
+                                "任务在限流冷却等待期间被停止，未发送",
+                            );
+                        }
                         break 'recv_loop;
                     }
                     continue;
@@ -1183,6 +1263,17 @@ pub(super) async fn run_direct(
                         }
                         loop {
                             if cancel.is_cancelled() {
+                                if item_marked_sending {
+                                    mgr.record_item(
+                                        &task.id,
+                                        &key,
+                                        seq,
+                                        &item_last_sender_label,
+                                        &rec_label,
+                                        "未完成",
+                                        "任务在跨日配额等待期间被停止，未发送",
+                                    );
+                                }
                                 break 'recv_loop;
                             }
                             let now_local = Local::now();
@@ -1201,7 +1292,20 @@ pub(super) async fn run_direct(
                             }
                             let step = Duration::from_secs(rem_secs.min(15));
                             tokio::select! {
-                                _ = cancel.cancelled() => break 'recv_loop,
+                                _ = cancel.cancelled() => {
+                                    if item_marked_sending {
+                                        mgr.record_item(
+                                            &task.id,
+                                            &key,
+                                            seq,
+                                            &item_last_sender_label,
+                                            &rec_label,
+                                            "未完成",
+                                            "任务在跨日配额等待期间被停止，未发送",
+                                        );
+                                    }
+                                    break 'recv_loop;
+                                }
                                 _ = tokio::time::sleep(step) => {}
                             }
                         }
@@ -1214,6 +1318,17 @@ pub(super) async fn run_direct(
                         continue;
                     }
 
+                    if item_marked_sending {
+                        mgr.record_item(
+                            &task.id,
+                            &key,
+                            seq,
+                            &item_last_sender_label,
+                            &rec_label,
+                            "未完成",
+                            &format!("发送池已达今日私信上限（{cap_hint}），留待次日续跑"),
+                        );
+                    }
                     cancel.cancel();
                     for h in producer_handles {
                         let _ = h.await;
@@ -1236,6 +1351,17 @@ pub(super) async fn run_direct(
                     .filter_map(|e| e.retire_state.reason())
                     .next()
                     .unwrap_or("所有发送账号均已受限或掉线");
+                if item_marked_sending {
+                    mgr.record_item(
+                        &task.id,
+                        &key,
+                        seq,
+                        &item_last_sender_label,
+                        &rec_label,
+                        "未完成",
+                        &format!("全部发送账号已停用：{summary_reason}"),
+                    );
+                }
                 cancel.cancel();
                 for h in producer_handles {
                     let _ = h.await;
@@ -1391,6 +1517,8 @@ pub(super) async fn run_direct(
                 "发送中",
                 "等待 Telegram 返回结果",
             );
+            item_marked_sending = true;
+            item_last_sender_label = sender_label.clone();
 
             let target_key = format!("dm:{}", rec.user_id);
             let campaign_prefix: String = task.name.trim().chars().take(24).collect();
@@ -1504,6 +1632,15 @@ pub(super) async fn run_direct(
                     if use_ledger && !cfg.followup_mode {
                         let _ = mgr.storage.dedup_release(rec.user_id);
                     }
+                    mgr.record_item(
+                        &task.id,
+                        &key,
+                        seq,
+                        &sender_label,
+                        &rec_label,
+                        "未完成",
+                        "任务已停止，未发送",
+                    );
                     break 'recv_loop;
                 }
                 DirectSendOutcome::Skipped(note) => {
@@ -1532,6 +1669,15 @@ pub(super) async fn run_direct(
                         until,
                         note: note.clone(),
                     };
+                    mgr.record_item(
+                        &task.id,
+                        &key,
+                        seq,
+                        &sender_label,
+                        &rec_label,
+                        "限流等待",
+                        &note,
+                    );
                     mgr.append_log(&sender_phone, &format!("单发限流冷却 · {rec_label}"), "跳过", &note);
                     let remaining_active = sender_pool
                         .iter()
@@ -1547,14 +1693,12 @@ pub(super) async fn run_direct(
                     continue;
                 }
                 DirectSendOutcome::StopWithReason(st, note) => {
-                    sent_any = true;
                     if use_ledger && !cfg.followup_mode && st != "结果未知" {
                         let _ = mgr.storage.dedup_release(rec.user_id);
                     }
                     if st != "结果未知" {
                         mgr.record_account_runtime_issue_from_note(&sender_account_id, &note);
                     }
-                    mgr.record_item(&task.id, &key, seq, &sender_label, &rec_label, &st, &note);
                     mgr.append_log(&sender_phone, &format!("单发 · {rec_label}"), &st, &note);
 
                     // 仅隔离当前异常发送号并立即释放其长连接租约；若认证失效或冻结同步驱逐全局连接池；有可恢复健康号则无缝接力
@@ -1591,6 +1735,7 @@ pub(super) async fn run_direct(
                         .filter(|e| !e.retire_state.is_permanent_failure())
                         .count();
                     if remaining_recoverable == 0 {
+                        mgr.record_item(&task.id, &key, seq, &sender_label, &rec_label, &st, &note);
                         cancel.cancel();
                         for h in producer_handles {
                             let _ = h.await;
@@ -1600,20 +1745,35 @@ pub(super) async fn run_direct(
                         mgr.finish_worker(&mut t, final_st, &note);
                         *task = t;
                         return;
-                    } else {
-                        let ev = if note.contains("限流") || note.contains("反垃圾") {
-                            "rate_limit"
-                        } else {
-                            "account_error"
-                        };
-                        mgr.notify_alert(
-                            ev,
-                            format!("单发号池自动切换 ({sender_label})"),
-                            format!(
-                                "原因：{note}\n剩余可用/待恢复发送账号：{remaining_recoverable} 个，任务继续运行。"
-                            ),
-                        );
                     }
+
+                    let ev = if note.contains("限流") || note.contains("反垃圾") {
+                        "rate_limit"
+                    } else {
+                        "account_error"
+                    };
+                    mgr.notify_alert(
+                        ev,
+                        format!("单发号池自动切换 ({sender_label})"),
+                        format!(
+                            "原因：{note}\n剩余可用/待恢复发送账号：{remaining_recoverable} 个，任务继续运行。"
+                        ),
+                    );
+                    if should_retry_direct_recipient_on_sender_failover(&st, remaining_recoverable) {
+                        // 原发送号明确未发出（掉线/冻结/PEER_FLOOD）：由下一健康号立刻接力重试当前收件人，避免白丢线索
+                        mgr.record_item(
+                            &task.id,
+                            &key,
+                            seq,
+                            &sender_label,
+                            &rec_label,
+                            "切号重试",
+                            format!("原发送号异常（{note}），已切换号池下一健康号重试"),
+                        );
+                        continue;
+                    }
+                    sent_any = true;
+                    mgr.record_item(&task.id, &key, seq, &sender_label, &rec_label, &st, &note);
                     break;
                 }
             }
@@ -1632,6 +1792,9 @@ pub(super) async fn run_direct(
         }
     }
 
+    // 必须在向 producer 广播 cancel 前记录是否由用户手动触发取消，
+    // 否则有限名单/批量单发在条间休眠期点击「停止」时 `processed == total` 会被误判为「已完成」导致无法断点续跑。
+    let user_cancelled = cancel.is_cancelled();
     cancel.cancel();
     let mut first_prod_err = None;
     for h in producer_handles {
@@ -1653,22 +1816,30 @@ pub(super) async fn run_direct(
     }
 
     mgr.recount_task_from_items(task);
+    task.total = task.total.max(task.processed);
+    let final_st = direct_task_final_status(is_watch, user_cancelled, task.failed);
     if is_watch {
         mgr.finish_worker(
             task,
-            "已停止",
+            final_st,
             &format!(
                 "监控任务已停止：成功 {}，失败 {}，跳过 {}",
                 task.succeeded, task.failed, task.skipped
             ),
         );
-    } else if cancel.is_cancelled() && task.processed < task.total {
-        mgr.finish_worker(task, "已停止", "批量单发已停止");
-    } else {
-        let st = if task.failed > 0 { "完成（有失败）" } else { "已完成" };
+    } else if user_cancelled {
         mgr.finish_worker(
             task,
-            st,
+            final_st,
+            &format!(
+                "批量单发已停止：成功 {}，失败 {}，跳过 {}",
+                task.succeeded, task.failed, task.skipped
+            ),
+        );
+    } else {
+        mgr.finish_worker(
+            task,
+            final_st,
             &format!(
                 "批量单发结束：成功 {}，失败 {}，跳过 {}",
                 task.succeeded, task.failed, task.skipped

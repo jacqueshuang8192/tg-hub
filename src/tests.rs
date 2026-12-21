@@ -23355,3 +23355,60 @@ fn test_round138_proxy_rebalance_and_kb_bom_dedup() {
     assert_eq!(parsed_md.len(), 1);
     assert_eq!(parsed_md[0].keywords, vec!["Refund", "退款"]);
 }
+
+#[test]
+fn test_round139_direct_stop_auto_reply_and_tag_normalization() {
+    use crate::api::accounts::{apply_account_tag_mutation, ensure_scoped_tags_retained};
+    use crate::auth::AuthPrincipal;
+    use crate::error::WaitKind;
+    use crate::tasks::workers::{
+        compute_poll_flood_backoff_secs, direct_task_final_status,
+        should_retry_direct_recipient_on_sender_failover,
+    };
+
+    // 1. 有限批量/名单单发在条间休眠期被用户手动停止时必须标为「已停止」（即使 processed == total），自然完成按失败数区分
+    assert_eq!(direct_task_final_status(false, true, 0), "已停止");
+    assert_eq!(direct_task_final_status(false, true, 3), "已停止");
+    assert_eq!(direct_task_final_status(true, false, 0), "已停止");
+    assert_eq!(direct_task_final_status(false, false, 0), "已完成");
+    assert_eq!(direct_task_final_status(false, false, 2), "完成（有失败）");
+
+    // 2. 多发送号池遇到发送号明确故障（非「结果未知」）且仍有可用号时，立即切号重试同一收件人；「结果未知」严禁重发
+    assert!(should_retry_direct_recipient_on_sender_failover("失败", 2));
+    assert!(!should_retry_direct_recipient_on_sender_failover("结果未知", 2));
+    assert!(!should_retry_direct_recipient_on_sender_failover("失败", 0));
+
+    // 3. 自动回复轮询 FloodWait 单号退避秒数限幅在 [5, 600] 区间
+    assert_eq!(compute_poll_flood_backoff_secs(WaitKind::FloodWait(2)), 5);
+    assert_eq!(compute_poll_flood_backoff_secs(WaitKind::FloodWait(45)), 45);
+    assert_eq!(compute_poll_flood_backoff_secs(WaitKind::FloodWait(3600)), 600);
+    assert_eq!(compute_poll_flood_backoff_secs(WaitKind::SlowModeWait(15)), 15);
+
+    // 4. 账号标签 RBAC 与批量移除/流转支持对历史带 `#` 前缀与空白的标签做规范化匹配
+    let scoped = AuthPrincipal {
+        username: "op_vip".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![" #VIP ".into()],
+    };
+    assert!(ensure_scoped_tags_retained(&scoped, &["vip".into(), "新号".into()]).is_ok());
+    assert!(ensure_scoped_tags_retained(&scoped, &["新号".into()]).is_err());
+
+    let after_remove = apply_account_tag_mutation(
+        vec!["#新号".into(), " #VIP ".into(), "主力".into()],
+        "remove",
+        &["新号".into()],
+        &[],
+    );
+    assert_eq!(after_remove, vec!["VIP", "主力"]);
+
+    let after_replace = apply_account_tag_mutation(
+        vec!["#新号".into(), "EU".into()],
+        "replace",
+        &["#已养成熟".into()],
+        &["新号".into()],
+    );
+    assert_eq!(after_replace, vec!["EU", "已养成熟"]);
+}

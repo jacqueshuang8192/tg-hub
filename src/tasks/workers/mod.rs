@@ -30,9 +30,9 @@ pub use auto_reply_tasks::{
 };
 #[cfg(test)]
 pub(crate) use auto_reply_tasks::{
-    apply_rule_crm_and_assign_actions, is_fatal_auto_reply_error, is_permanent_group_loss_note,
-    is_pre_startup_dm_message, prune_cooldown_cache, record_auto_reply_rule_hit,
-    should_skip_auto_reply_user,
+    apply_rule_crm_and_assign_actions, compute_poll_flood_backoff_secs, is_fatal_auto_reply_error,
+    is_permanent_group_loss_note, is_pre_startup_dm_message, prune_cooldown_cache,
+    record_auto_reply_rule_hit, should_skip_auto_reply_user,
 };
 #[cfg(test)]
 pub(crate) use broadcast_tasks::{
@@ -42,7 +42,8 @@ pub(crate) use broadcast_tasks::{
 };
 #[cfg(test)]
 pub(crate) use direct_tasks::{
-    BoundedSeenSet, DirectSendGate, evaluate_direct_send_gate, parse_direct_list_target,
+    BoundedSeenSet, DirectSendGate, direct_task_final_status, evaluate_direct_send_gate,
+    parse_direct_list_target, should_retry_direct_recipient_on_sender_failover,
 };
 pub use growth_ops_tasks::{
     CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig, SpamAppealTaskConfig,

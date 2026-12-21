@@ -500,10 +500,12 @@ pub fn ensure_scoped_tags_retained(
         return Ok(());
     }
     let has_allowed = next_tags.iter().any(|t| {
-        principal
-            .allowed_tags
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(t))
+        let norm_t = t.trim().trim_start_matches('#').trim();
+        !norm_t.is_empty()
+            && principal.allowed_tags.iter().any(|allowed| {
+                let norm_a = allowed.trim().trim_start_matches('#').trim();
+                !norm_a.is_empty() && norm_a.eq_ignore_ascii_case(norm_t)
+            })
     });
     if !has_allowed {
         return Err(AppError::forbidden(format!(
@@ -566,7 +568,7 @@ fn default_tag_mode() -> String {
     "add".to_string()
 }
 
-/// 纯函数执行单账号标签集合变更（支持 `set` / `add` / `remove` / `replace` 流转，忽略大小写去重）。
+/// 纯函数执行单账号标签集合变更（支持 `set` / `add` / `remove` / `replace` 流转，规范化 `#` 前缀并忽略大小写去重）。
 pub fn apply_account_tag_mutation(
     existing: Vec<String>,
     mode: &str,
@@ -575,14 +577,15 @@ pub fn apply_account_tag_mutation(
 ) -> Vec<String> {
     let incoming = normalize_tags(tags);
     let removals = normalize_tags(remove_tags);
+    let norm_existing = normalize_tags(&existing);
     match mode {
         "set" => incoming,
-        "remove" => existing
+        "remove" => norm_existing
             .into_iter()
             .filter(|t| !incoming.iter().any(|r| r.eq_ignore_ascii_case(t)))
             .collect(),
         "replace" => {
-            let mut kept: Vec<String> = existing
+            let mut kept: Vec<String> = norm_existing
                 .into_iter()
                 .filter(|t| !removals.iter().any(|r| r.eq_ignore_ascii_case(t)))
                 .collect();
@@ -590,7 +593,7 @@ pub fn apply_account_tag_mutation(
             normalize_tags(&kept)
         }
         _ => {
-            let mut merged = existing;
+            let mut merged = norm_existing;
             merged.extend(incoming);
             normalize_tags(&merged)
         }
