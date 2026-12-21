@@ -111,7 +111,10 @@ async fn validate_webhook_resolved_ips(raw: &str) -> AppResult<()> {
     let Some(host_raw) = parsed.host_str() else {
         return Err(AppError::bad_request("Webhook 地址缺少有效主机名"));
     };
-    let host_clean = host_raw.trim_start_matches('[').trim_end_matches(']');
+    let host_clean = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
     if host_clean.parse::<IpAddr>().is_ok() {
         return Ok(());
     }
@@ -269,6 +272,77 @@ async fn read_bounded_json(
         .map_err(|e| AppError::bad_request(format!("解析{label}失败: {e}")))
 }
 
+/// 剥离推理模型（如 DeepSeek-R1 / Qwen3）响应中的 `<think>...</think>` 思维链块，
+/// 防止内部思考草稿直接发给 Telegram 客户、泄露到频道搬运正文或干扰 JSON 提取。
+pub(crate) fn strip_reasoning_think_blocks(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(start) = lower.find("<think>") else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let after_open = &lower[start + 7..];
+        if let Some(rel_end) = after_open.find("</think>") {
+            rest = &rest[start + 7 + rel_end + 8..];
+        } else {
+            // 未闭合的孤立 `<think>`：若前面已有实际正文则截断尾部草稿，否则保留原文避免误清空
+            if out.trim().is_empty() {
+                out.push_str(&rest[start + 7..]);
+            }
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// 兼容标准 OpenAI 字符串 `message.content` 与多段式数组 `[{"type":"text","text":"..."}]`，并自动剥离 `<think>` 思维链。
+pub(crate) fn extract_openai_message_text(val: &serde_json::Value) -> Option<String> {
+    let content = val
+        .get("choices")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))?;
+    let raw = if let Some(s) = content.as_str() {
+        s.to_string()
+    } else if let Some(parts) = content.as_array() {
+        let mut buf = String::new();
+        for p in parts {
+            if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                if !buf.is_empty() && !buf.ends_with('\n') {
+                    buf.push('\n');
+                }
+                buf.push_str(t);
+            }
+        }
+        buf
+    } else {
+        return None;
+    };
+    let cleaned = strip_reasoning_think_blocks(&raw);
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// 按字符数安全截断外部通知正文（避免战报或批量回访告警超限触发 Discord 2000 字 / Telegram Bot 4096 字 HTTP 400）。
+pub(crate) fn truncate_notification_text(raw: &str, max_chars: usize) -> String {
+    let total = raw.chars().count();
+    if total <= max_chars {
+        return raw.to_string();
+    }
+    const SUFFIX: &str = "\n…（内容过长已截断）";
+    let suffix_len = SUFFIX.chars().count();
+    let keep = max_chars.saturating_sub(suffix_len);
+    let prefix: String = raw.chars().take(keep).collect();
+    format!("{prefix}{SUFFIX}")
+}
+
 /// 清理拼入大模型 System Prompt 的称呼字符串（剥离换行与控制字符并截断长度，降低提示词注入风险）。
 pub(crate) fn sanitize_prompt_name(raw: &str) -> String {
     let clean: String = raw
@@ -395,7 +469,7 @@ pub async fn send_notification(
                         "text": { "content": full_text }
                     })
                 } else if lower.contains("discord.com/api/webhooks") {
-                    json!({ "content": full_text })
+                    json!({ "content": truncate_notification_text(&full_text, 1980) })
                 } else {
                     json!({
                         "event": event,
@@ -435,7 +509,7 @@ pub async fn send_notification(
             let url = format!("https://api.telegram.org/bot{bot_token}/sendMessage");
             let payload = json!({
                 "chat_id": chat_id,
-                "text": full_text,
+                "text": truncate_notification_text(&full_text, 4050),
                 "disable_web_page_preview": true
             });
             match tg_client
@@ -487,8 +561,8 @@ pub async fn translate_text_with_settings(
     if trimmed.is_empty() {
         return Err(AppError::bad_request("请输入需要翻译的文本"));
     }
-    if trimmed.chars().count() > 4000 {
-        return Err(AppError::bad_request("单次翻译文本不能超过 4000 字符"));
+    if trimmed.chars().count() > 4096 {
+        return Err(AppError::bad_request("单次翻译文本不能超过 4096 字符"));
     }
     let api_url = settings.translate_api_url.trim();
     if api_url.is_empty() {
@@ -616,22 +690,46 @@ pub async fn translate_text_with_settings(
         )));
     }
     let val = read_bounded_json(resp, "翻译接口响应", 15).await?;
-    let translated = val
-        .get("choices")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|c| c.get("message"))
-        .and_then(|m| m.get("content"))
-        .and_then(|s| s.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let translated = extract_openai_message_text(&val)
         .ok_or_else(|| AppError::bad_request("翻译接口未返回有效译文内容"))?;
-    Ok(translated.to_string())
+    Ok(translated)
+}
+
+/// 提取中文/CJK 连续片段的 2 字滑动窗口词元（去重且上限 64 组），解决中文无空格问句无法召回 FAQ 知识库的问题。
+fn extract_cjk_bigrams(text: &str) -> Vec<String> {
+    let is_cjk = |c: char| ('\u{4e00}'..='\u{9fff}').contains(&c);
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut run: Vec<char> = Vec::new();
+    let mut flush = |buf: &mut Vec<char>| -> bool {
+        if buf.len() >= 2 {
+            for w in buf.windows(2) {
+                if out.len() >= 64 {
+                    break;
+                }
+                let bg: String = w.iter().collect();
+                if seen.insert(bg.clone()) {
+                    out.push(bg);
+                }
+            }
+        }
+        buf.clear();
+        out.len() >= 64
+    };
+    for c in text.chars() {
+        if is_cjk(c) {
+            run.push(c);
+        } else if flush(&mut run) {
+            break;
+        }
+    }
+    let _ = flush(&mut run);
+    out
 }
 
 /// 按客户提问检索最相关的企业 AI 知识库 / FAQ 条目：
 /// - 所有启用的 `always_include` 条目优先入选；
-/// - 其余启用条目按关键词精确命中数、标题/正文词汇重叠度与优先级综合排序，返回前 `max_items` 条。
+/// - 其余启用条目按关键词精确命中数、标题/正文词汇重叠度（含中文 CJK 二元切分）与优先级综合排序，返回前 `max_items` 条。
 pub fn select_relevant_kb_entries(
     entries: &[crate::models::KnowledgeBaseEntry],
     query: &str,
@@ -644,6 +742,7 @@ pub fn select_relevant_kb_entries(
         .map(str::trim)
         .filter(|t| t.chars().count() >= 2)
         .collect();
+    let cjk_bigrams = extract_cjk_bigrams(&q_low);
 
     let mut always: Vec<crate::models::KnowledgeBaseEntry> = Vec::new();
     let mut scored: Vec<(i32, i32, crate::models::KnowledgeBaseEntry)> = Vec::new();
@@ -677,6 +776,14 @@ pub fn select_relevant_kb_entries(
             }
             if body_low.contains(tok) {
                 score += 3;
+            }
+        }
+        for bg in &cjk_bigrams {
+            if title_low.contains(bg.as_str()) {
+                score += 4;
+            }
+            if body_low.contains(bg.as_str()) {
+                score += 2;
             }
         }
         if score > 0 {
@@ -811,15 +918,7 @@ pub async fn generate_ai_auto_reply(
         return Err(AppError::bad_request(format!("AI 回复 HTTP {code}: {snippet}")));
     }
     let val = read_bounded_json(resp, "AI 回复响应", 15).await?;
-    let reply = val
-        .get("choices")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|c| c.get("message"))
-        .and_then(|m| m.get("content"))
-        .and_then(|s| s.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let reply = extract_openai_message_text(&val)
         .ok_or_else(|| AppError::bad_request("AI 接口未返回有效回复正文"))?;
     Ok(reply.chars().take(2000).collect())
 }
@@ -827,7 +926,8 @@ pub async fn generate_ai_auto_reply(
 /// 解析大模型返回的营销多变体文案（兼容标准 JSON 数组、Markdown 代码块包裹 JSON 或 `---` / 编号分隔文本）。
 pub fn parse_ai_variants_response(raw: &str, max_count: usize) -> Vec<String> {
     let cap = max_count.clamp(1, 6);
-    let trimmed = raw.trim();
+    let cleaned_think = strip_reasoning_think_blocks(raw);
+    let trimmed = cleaned_think.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
@@ -974,15 +1074,9 @@ pub async fn generate_copy_variants(
         return Err(AppError::bad_request(format!("AI 接口返回 HTTP {code}: {snippet}")));
     }
     let val = read_bounded_json(resp, "AI 响应", 15).await?;
-    let content = val
-        .get("choices")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|c| c.get("message"))
-        .and_then(|m| m.get("content"))
-        .and_then(|s| s.as_str())
+    let content = extract_openai_message_text(&val)
         .ok_or_else(|| AppError::bad_request("AI 接口未返回有效变体内容"))?;
-    let variants = parse_ai_variants_response(content, n);
+    let variants = parse_ai_variants_response(&content, n);
     if variants.is_empty() {
         return Err(AppError::bad_request("未能从 AI 响应中解析出有效文案变体，请重试"));
     }
@@ -1253,15 +1347,7 @@ pub async fn rewrite_relay_text_with_ai(
         return Err(AppError::bad_request(format!("AI 洗稿 HTTP {code}: {snippet}")));
     }
     let val = read_bounded_json(resp, "AI 洗稿响应", 15).await?;
-    let out = val
-        .get("choices")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|c| c.get("message"))
-        .and_then(|m| m.get("content"))
-        .and_then(|s| s.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let out = extract_openai_message_text(&val)
         .ok_or_else(|| AppError::bad_request("AI 洗稿未返回正文"))?;
     Ok(out.chars().take(3800).collect())
 }
@@ -1512,7 +1598,8 @@ pub struct InboxSummaryResult {
 
 /// 解析大模型返回的对话摘要 JSON（兼容 ```json 代码块包裹与非严格格式降级）。
 pub fn parse_ai_summary_response(raw: &str, model: &str) -> InboxSummaryResult {
-    let cleaned = raw
+    let no_think = strip_reasoning_think_blocks(raw);
+    let cleaned = no_think
         .trim()
         .trim_start_matches("```json")
         .trim_start_matches("```JSON")
@@ -1700,13 +1787,7 @@ pub async fn summarize_inbox_conversation(
         )));
     }
     let val = read_bounded_json(resp, "AI 摘要响应", 15).await?;
-    let content = val
-        .get("choices")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|c| c.get("message"))
-        .and_then(|m| m.get("content"))
-        .and_then(|s| s.as_str())
+    let content = extract_openai_message_text(&val)
         .ok_or_else(|| AppError::bad_request("AI 摘要接口未返回有效内容"))?;
-    Ok(parse_ai_summary_response(content, model))
+    Ok(parse_ai_summary_response(&content, model))
 }

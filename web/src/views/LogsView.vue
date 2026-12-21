@@ -271,7 +271,7 @@ function exportCsv() {
             <input
               v-model="search"
               class="input !pl-8 !pr-7"
-              placeholder="搜索手机号 / 操作类型 / 操作人 / 详情…"
+              placeholder="搜手机号 / 操作 / 操作人 / 详情…"
               @input="page = 1"
             />
             <button

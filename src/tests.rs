@@ -21602,3 +21602,88 @@ async fn test_round122_residential_sticky_proxy_balancing_failover_prune_and_ove
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round123_cjk_kb_retrieval_reasoning_think_strip_and_notify_truncation() {
+    use crate::models::KnowledgeBaseEntry;
+    use crate::notify::{
+        extract_openai_message_text, parse_ai_summary_response, parse_ai_variants_response,
+        select_relevant_kb_entries, strip_reasoning_think_blocks, truncate_notification_text,
+    };
+    use crate::storage::now_str;
+
+    // 1. 中文无空格自然问句（未填写精确 keywords）依赖 CJK 二元切分准确召回相关 FAQ
+    let entries = vec![
+        KnowledgeBaseEntry {
+            id: "kb-pricing".into(),
+            title: "月付套餐价格说明".into(),
+            category: "报价".into(),
+            keywords: vec![],
+            content: "支持月付 29 USDT 与年付套餐，开通即刻生效。".into(),
+            priority: 10,
+            enabled: true,
+            always_include: false,
+            created_at: now_str(),
+            updated_at: now_str(),
+        },
+        KnowledgeBaseEntry {
+            id: "kb-refund".into(),
+            title: "退款与售后保障".into(),
+            category: "售后".into(),
+            keywords: vec![],
+            content: "7 天内如遇故障可联系工单处理退款。".into(),
+            priority: 10,
+            enabled: true,
+            always_include: false,
+            created_at: now_str(),
+            updated_at: now_str(),
+        },
+    ];
+    let matched = select_relevant_kb_entries(&entries, "请问你们月付套餐怎么收费？", 2);
+    assert!(!matched.is_empty(), "spaceless Chinese query must retrieve CJK KB entry");
+    assert_eq!(matched[0].id, "kb-pricing");
+
+    // 2. 推理模型 <think>...</think> 思维链彻底剥离，且兼容多段式 OpenAI message.content 数组
+    let think_reply = "<THINK>\n用户询问价格，含干扰括号 [1, 2] 与 {\"bad\":true}\n</THINK>\n您好，月付方案为 29 USDT。";
+    assert_eq!(
+        strip_reasoning_think_blocks(think_reply),
+        "您好，月付方案为 29 USDT。"
+    );
+
+    let multi_part = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": [
+                    { "type": "text", "text": "<think>internal thought</think>第一段正文" },
+                    { "type": "text", "text": "第二段正文" }
+                ]
+            }
+        }]
+    });
+    assert_eq!(
+        extract_openai_message_text(&multi_part).as_deref(),
+        Some("第一段正文\n第二段正文")
+    );
+
+    // <think> 中带 [ ] / { } 不破坏 AI 变体与摘要 JSON 解析
+    let variants_raw = "<think>先考虑几种开场 [A] [B]</think>\n```json\n[\"您好，新品已上线\", \"哈喽，欢迎了解最新方案\"]\n```";
+    let variants = parse_ai_variants_response(variants_raw, 3);
+    assert_eq!(variants, vec!["您好，新品已上线", "哈喽，欢迎了解最新方案"]);
+
+    let summary_raw = "<think>分析对话结构 {\"draft\": 1}</think>\n{\"summary\":\"客户询问月付报价\",\"intent_level\":\"high\",\"suggested_status\":\"replied\",\"suggested_tags\":[\"#高意向\"],\"next_action\":\"发送报价单\"}";
+    let summary = parse_ai_summary_response(summary_raw, "deepseek-r1");
+    assert_eq!(summary.summary, "客户询问月付报价");
+    assert_eq!(summary.intent_level, "high");
+    assert_eq!(summary.suggested_tags, vec!["高意向"]);
+
+    // 3. 外部告警通知超长安全截断（兼容 Discord 2000 字与 Telegram Bot 4096 字上限且不破坏 UTF-8）
+    let short = "简短战报";
+    assert_eq!(truncate_notification_text(short, 1980), short);
+    let huge = "战报明细行。".repeat(800); // 4800 中文字符
+    let discord_safe = truncate_notification_text(&huge, 1980);
+    assert!(discord_safe.chars().count() <= 1980);
+    assert!(discord_safe.ends_with("…（内容过长已截断）"));
+    let tg_safe = truncate_notification_text(&huge, 4050);
+    assert!(tg_safe.chars().count() <= 4050);
+    assert!(tg_safe.ends_with("…（内容过长已截断）"));
+}

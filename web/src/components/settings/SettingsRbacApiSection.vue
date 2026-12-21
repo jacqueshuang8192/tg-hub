@@ -448,9 +448,9 @@ async function removeApiKey(k: ApiKeyRecord) {
         <AppSelect
           v-model="newUserForm.role"
           :options="[
-            { value: 'operator', label: '运营员（禁导出与系统设置）' },
-            { value: 'support', label: '仅客服回复（仅收件箱与回复）' },
-            { value: 'admin', label: '超级管理员（全部权限）' },
+            { value: 'operator', label: '运营员 · 禁导出设置' },
+            { value: 'support', label: '仅客服 · 收件箱回复' },
+            { value: 'admin', label: '超级管理员 · 全权限' },
           ]"
           surface="card"
         />
@@ -463,7 +463,7 @@ async function removeApiKey(k: ApiKeyRecord) {
           <input
             v-model="newUserForm.allowedTagsText"
             class="input !bg-[var(--surface)] text-xs"
-            placeholder="可访问账号分组标签（逗号分隔，留空 = 全部账号，如：欧美线, VIP）"
+            placeholder="限定账号标签（逗号分隔，留空=全部，如：欧美线, VIP）"
           />
           <div v-if="allKnownAccountTags.length > 0" class="flex flex-wrap items-center gap-1">
             <span class="text-[10.5px] text-[var(--muted)]">快捷点选标签：</span>
@@ -683,13 +683,13 @@ async function removeApiKey(k: ApiKeyRecord) {
 
     <!-- 开放 API Key（Personal Access Token）管理 -->
     <div class="card space-y-3.5 p-5">
-      <div class="flex items-start justify-between gap-2">
-        <div class="flex items-start gap-2.5">
+      <div class="flex flex-wrap items-start justify-between gap-2">
+        <div class="flex min-w-0 flex-1 items-start gap-2.5">
           <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
             <KeyRound class="h-4 w-4" />
           </div>
-          <div>
-            <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">开放 API Key（自动化集成令牌）</h3>
+          <div class="min-w-0">
+            <h3 class="whitespace-nowrap text-[14.5px] font-semibold text-[var(--ink)]">开放 API Key</h3>
             <p class="mt-0.5 text-xs text-[var(--muted)]">
               支持外部脚本 / n8n / ERP 通过 <code>X-API-Key</code> 或 <code>Authorization: Bearer tghub_...</code> 直接调用本系统全部 REST API，受角色与标签隔离约束。
             </p>
