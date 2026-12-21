@@ -35564,3 +35564,128 @@ async fn test_r207_csrf_xfh_rightmost_trust_and_scheduled_job_runtime_clamps() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r208_global_direct_signature_media_symlink_guard_and_clone_name_cap() {
+    use std::sync::Arc;
+
+    use crate::models::{
+        AccountConnection, AccountRecord, AppSettings, ConnectionMode, SseEvent, TaskKind,
+        TaskRecord,
+    };
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::telegram::history_ops::{
+        HistoryClientPool, history_connection_signature, lookup_cached_media_file,
+        media_cache_paths,
+    };
+
+    // 1. Global mode with proxy_mode == "direct" ignores stale proxy_host/port edits in signature
+    let now = crate::storage::now_str();
+    let acc = AccountRecord {
+        id: "acc-r208".into(),
+        session_path: "/tmp/r208.session".into(),
+        json_path: "/tmp/r208.json".into(),
+        phone: "+8613800000208".into(),
+        fingerprint: "fp208".into(),
+        name: "R208".into(),
+        username: String::new(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection {
+            mode: ConnectionMode::Global,
+            ..Default::default()
+        },
+        remark: String::new(),
+        tags: vec![],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let mut s1 = AppSettings::default();
+    s1.proxy_mode = "direct".into();
+    s1.proxy_host = "1.2.3.4".into();
+    let mut s2 = AppSettings::default();
+    s2.proxy_mode = "direct".into();
+    s2.proxy_host = "5.6.7.8".into();
+    assert_eq!(
+        history_connection_signature(&acc, &s1),
+        history_connection_signature(&acc, &s2),
+        "unused proxy_host edits in direct mode must not churn global connection signatures"
+    );
+    s2.proxy_mode = "proxy".into();
+    assert_ne!(
+        history_connection_signature(&acc, &s1),
+        history_connection_signature(&acc, &s2)
+    );
+
+    // 2. lookup_cached_media_file rejects symlinked cache files on Unix
+    let tmp = std::env::temp_dir().join(format!(
+        "tg-hub-r208-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let cache_dir = tmp.join("media_cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    #[cfg(unix)]
+    {
+        let secret = tmp.join("outside.txt");
+        std::fs::write(&secret, b"top-secret").unwrap();
+        let (_, bin_path, meta_path) = media_cache_paths(&cache_dir, "acc-r208", 123, 456);
+        std::os::unix::fs::symlink(&secret, &bin_path).unwrap();
+        std::fs::write(&meta_path, r#"{"content_type":"text/plain","filename":"a.txt"}"#).unwrap();
+        assert!(
+            lookup_cached_media_file(&cache_dir, "acc-r208", 123, 456)
+                .await
+                .is_none(),
+            "symlinked media cache file must be rejected"
+        );
+    }
+
+    // 3. clone_task caps cloned name to <= 120 chars even for max-length original task names
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let (sse_tx, _) = tokio::sync::broadcast::channel::<SseEvent>(16);
+    let pool = Arc::new(HistoryClientPool::new());
+    let mgr = TaskManager::new(Arc::clone(&st), tmp.join("uploads"), pool, sse_tx);
+
+    let long_task = TaskRecord {
+        id: "t-r208-long".into(),
+        name: "测".repeat(120),
+        kind: TaskKind::ProxyCheck,
+        status: "已完成".into(),
+        created_at: now.clone(),
+        updated_at: now,
+        hold_until: 0.0,
+        summary: "done".into(),
+        countdown: String::new(),
+        total: 0,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::json!({ "auto_replace": false, "notify": false }),
+        stats: serde_json::json!({}),
+    };
+    st.create_task(&long_task).unwrap();
+    let cloned = mgr.clone_task(&long_task.id).unwrap();
+    assert!(
+        cloned.name.chars().count() <= 120,
+        "cloned task name length {} must not exceed 120 chars",
+        cloned.name.chars().count()
+    );
+    mgr.stop_all();
+    let _ = mgr.wait_all_stopped(std::time::Duration::from_secs(3)).await;
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -338,35 +338,34 @@ impl TaskManager {
                 if cancel.is_cancelled() {
                     break;
                 }
-                let Ok(Some(t)) = mgr.storage.get_task(tid) else {
-                    let mut q = mgr
-                        .pending_boot_resume
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    q.retain(|id| id != tid);
-                    continue;
-                };
-                if !is_resident_task(&t) || mgr.is_running(tid) {
-                    let mut q = mgr
-                        .pending_boot_resume
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    q.retain(|id| id != tid);
-                    continue;
-                }
-                match mgr.resume_task(tid) {
-                    Ok(rt) => {
-                        resumed_names.push(rt.name.clone());
-                        mgr.append_log(
-                            "-",
-                            "容器重启自动续跑",
-                            "成功",
-                            &format!("已自动恢复常驻任务「{}」", rt.name),
-                        );
+                let mgr_step = Arc::clone(&mgr);
+                let tid_owned = tid.clone();
+                let step_outcome = tokio::task::spawn_blocking(move || {
+                    let Ok(Some(t)) = mgr_step.storage.get_task(&tid_owned) else {
+                        return Ok(None);
+                    };
+                    if !is_resident_task(&t) || mgr_step.is_running(&tid_owned) {
+                        return Ok(None);
                     }
-                    Err(e) => {
-                        failed_notes.push(format!("{} ({e})", t.name));
+                    match mgr_step.resume_task(&tid_owned) {
+                        Ok(rt) => {
+                            mgr_step.append_log(
+                                "-",
+                                "容器重启自动续跑",
+                                "成功",
+                                &format!("已自动恢复常驻任务「{}」", rt.name),
+                            );
+                            Ok(Some(rt.name))
+                        }
+                        Err(e) => Err(format!("{} ({e})", t.name)),
                     }
+                })
+                .await;
+                match step_outcome {
+                    Ok(Ok(Some(name))) => resumed_names.push(name),
+                    Ok(Ok(None)) => {}
+                    Ok(Err(note)) => failed_notes.push(note),
+                    Err(e) => failed_notes.push(format!("{tid} (恢复线程异常: {e})")),
                 }
                 // 成功移交 running（或确定失败）后再从 pending_boot_resume 移除，杜绝启动瞬间二次停机丢单窗口
                 {
@@ -571,18 +570,10 @@ impl TaskManager {
             config,
             stats: serde_json::json!({}),
         };
+        let (cancel, guard) = self.try_reserve_running(&task.id)?;
         self.storage.create_task(&task)?;
+        // 先完成运行槽占位与落库再广播 SSE，确保客户端在收到事件瞬间立即调用 stop_task 也能命中取消令牌
         self.emit(SseEvent::TaskUpdated(Box::new(task.clone())));
-
-        let cancel = CancellationToken::new();
-        self.running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(task.id.clone(), cancel.clone());
-        let guard = RunningTaskGuard {
-            mgr: Arc::clone(self),
-            task_id: task.id.clone(),
-        };
 
         let mgr = Arc::clone(self);
         let task_clone = task.clone();
@@ -697,12 +688,15 @@ impl TaskManager {
         if let Some(obj) = orig.config.as_object_mut() {
             obj.remove("_scheduled_job_id");
         }
-        let base_name = orig
+        let base_name: String = orig
             .name
             .split(" (复刻")
             .next()
             .unwrap_or(&orig.name)
-            .trim();
+            .trim()
+            .chars()
+            .take(108)
+            .collect();
         let new_name = format!(
             "{base_name} (复刻 {})",
             chrono::Local::now().format("%H:%M")

@@ -105,9 +105,12 @@ impl AccountSessionLease {
         &self.managed
     }
 
-    /// 当检测到认证失效/封禁/底层连接损坏时，立即从全局连接池驱逐该失效条目，避免后续任务复用僵尸连接。
+    /// 当检测到认证失效/封禁/底层连接损坏时，仅当连接池中仍是本租约指向的同一条连接实例时才驱逐，
+    /// 避免滞后的旧租约误踢已重新建立的健康新会话。
     pub async fn invalidate(&self) {
-        self.pool.force_evict(&self.account_id).await;
+        self.pool
+            .force_evict_if_same(&self.account_id, &self.managed)
+            .await;
     }
 }
 
@@ -154,16 +157,21 @@ pub(crate) fn history_connection_signature(
             account.fingerprint,
             serde_json::to_string(&account.connection).unwrap_or_default()
         ),
-        crate::models::ConnectionMode::Global => format!(
-            "{}:global:{}:{:?}:{}:{}:{}:{}",
-            account.fingerprint,
-            settings.proxy_mode,
-            settings.proxy_type,
-            settings.proxy_host,
-            settings.proxy_port,
-            settings.proxy_user,
-            settings.proxy_pass,
-        ),
+        crate::models::ConnectionMode::Global => {
+            if settings.proxy_mode != "proxy" {
+                format!("{}:global:direct", account.fingerprint)
+            } else {
+                format!(
+                    "{}:global:proxy:{:?}:{}:{}:{}:{}",
+                    account.fingerprint,
+                    settings.proxy_type,
+                    settings.proxy_host,
+                    settings.proxy_port,
+                    settings.proxy_user,
+                    settings.proxy_pass,
+                )
+            }
+        }
     }
 }
 
@@ -427,6 +435,29 @@ impl HistoryClientPool {
         if let Some(l) = locks.get(account_id) {
             if Arc::strong_count(l) == 1 {
                 locks.remove(account_id);
+            }
+        }
+    }
+
+    /// 仅当连接池当前槽位仍指向 `managed` 同一连接实例时才执行驱逐，防止滞后旧租约误伤刚重建的健康连接。
+    pub async fn force_evict_if_same(&self, account_id: &str, managed: &Arc<ManagedClient>) {
+        let removed = {
+            let mut map = self.inner.lock().await;
+            if map
+                .get(account_id)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.managed, managed))
+            {
+                map.remove(account_id).is_some()
+            } else {
+                false
+            }
+        };
+        if removed {
+            let mut locks = self.connect_locks.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(l) = locks.get(account_id) {
+                if Arc::strong_count(l) == 1 {
+                    locks.remove(account_id);
+                }
             }
         }
     }
@@ -1695,16 +1726,16 @@ pub async fn lookup_cached_media_file(
     msg_id: i32,
 ) -> Option<CachedMediaFile> {
     let (_key, bin_path, meta_path) = media_cache_paths(cache_dir, account_id, dialog_id, msg_id);
-    let bin_meta = tokio::fs::metadata(&bin_path).await.ok()?;
-    if !bin_meta.is_file() {
+    let bin_meta = tokio::fs::symlink_metadata(&bin_path).await.ok()?;
+    if bin_meta.file_type().is_symlink() || !bin_meta.file_type().is_file() {
         return None;
     }
     let meta_len = bin_meta.len();
     if meta_len == 0 || meta_len > (MAX_MEDIA_DOWNLOAD_BYTES as u64) {
         return None;
     }
-    let json_meta = tokio::fs::metadata(&meta_path).await.ok()?;
-    if !json_meta.is_file() {
+    let json_meta = tokio::fs::symlink_metadata(&meta_path).await.ok()?;
+    if json_meta.file_type().is_symlink() || !json_meta.file_type().is_file() {
         return None;
     }
     let meta_str = tokio::fs::read_to_string(&meta_path).await.ok()?;
@@ -1759,16 +1790,16 @@ pub(crate) async fn write_private_cache_file(path: &Path, data: &[u8]) -> std::i
 }
 
 async fn try_read_media_cache(bin_path: &Path, meta_path: &Path) -> Option<DownloadedMedia> {
-    let bin_meta = tokio::fs::metadata(bin_path).await.ok()?;
-    if !bin_meta.is_file() {
+    let bin_meta = tokio::fs::symlink_metadata(bin_path).await.ok()?;
+    if bin_meta.file_type().is_symlink() || !bin_meta.file_type().is_file() {
         return None;
     }
     let bin_len = bin_meta.len();
     if bin_len == 0 || bin_len > (MAX_MEDIA_DOWNLOAD_BYTES as u64) {
         return None;
     }
-    let json_meta = tokio::fs::metadata(meta_path).await.ok()?;
-    if !json_meta.is_file() {
+    let json_meta = tokio::fs::symlink_metadata(meta_path).await.ok()?;
+    if json_meta.file_type().is_symlink() || !json_meta.file_type().is_file() {
         return None;
     }
     let (Ok(bytes), Ok(meta_str)) = (
