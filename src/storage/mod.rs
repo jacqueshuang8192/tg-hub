@@ -126,6 +126,45 @@ pub struct BackupRestoreReport {
     pub pending_auto_deletes: usize,
 }
 
+/// 数据库在线整理与碎片压缩报告（SQLite 执行 WAL 截断 + VACUUM + optimize；MySQL 执行核心表 ANALYZE TABLE）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DbCompactReport {
+    pub backend: String,
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    pub reclaimed_bytes: u64,
+    pub freelist_pages_before: u64,
+    pub freelist_pages_after: u64,
+    pub tables_optimized: usize,
+    pub message: String,
+}
+
+/// 备份 ZIP 恢复前只读体检报告（预览格式、导出时间及各业务表条目数量，不改动实时数据库）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BackupInspectReport {
+    pub source_format: String,
+    pub exported_at: String,
+    pub file_count: usize,
+    pub total_uncompressed_bytes: u64,
+    pub has_settings: bool,
+    pub accounts: usize,
+    pub templates: usize,
+    pub target_presets: usize,
+    pub relay_presets: usize,
+    pub group_annotations: usize,
+    pub scheduled_jobs: usize,
+    pub auto_reply_rules: usize,
+    pub knowledge_base: usize,
+    pub api_keys: usize,
+    pub panel_users: usize,
+    pub dedup_entries: usize,
+    pub daily_quotas: usize,
+    pub lead_pool: usize,
+    pub dialog_notes: usize,
+    pub proxy_pool: usize,
+    pub pending_auto_deletes: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ApiKeyBackupRecord {
     id: String,
@@ -444,6 +483,14 @@ impl Storage {
     pub fn checkpoint_wal(&self) {
         if let DbBackend::Sqlite(s) = &self.backend {
             let _ = s.checkpoint_wal();
+        }
+    }
+
+    /// 在线压缩整理数据库碎片并优化查询统计信息（SQLite 执行 WAL 截断 + VACUUM + optimize；MySQL 刷新核心表统计信息）。
+    pub fn compact_storage(&self) -> AppResult<DbCompactReport> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.compact_databases(),
+            DbBackend::Mysql(m) => m.optimize_tables(),
         }
     }
 
@@ -1292,6 +1339,146 @@ impl Storage {
     #[cfg(test)]
     pub fn restore_from_backup_zip(&self, zip_bytes: &[u8]) -> AppResult<BackupRestoreReport> {
         self.restore_from_backup_zip_safe(zip_bytes, None, "")
+    }
+
+    /// 只读预检备份 ZIP 内容与格式（执行与正式恢复一致的 64 MB / 128 MB ZIP 炸弹安全边界），
+    /// 返回快照格式、导出时间及各模块记录数，绝不修改当前线上数据库。
+    pub fn inspect_backup_zip(zip_bytes: &[u8]) -> AppResult<BackupInspectReport> {
+        const MAX_BACKUP_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+        const MAX_BACKUP_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+
+        let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
+            .map_err(|e| AppError::bad_request(format!("无效的备份 ZIP 文件: {e}")))?;
+
+        let file_count = archive.len();
+        let mut total_extracted: u64 = 0;
+        let mut read_entry = |arc: &mut zip::ZipArchive<Cursor<&[u8]>>,
+                              name: &str|
+         -> AppResult<Option<Vec<u8>>> {
+            let file = match arc.by_name(name) {
+                Ok(f) => f,
+                Err(_) => return Ok(None),
+            };
+            let remaining = MAX_BACKUP_TOTAL_BYTES.saturating_sub(total_extracted);
+            let limit = MAX_BACKUP_ENTRY_BYTES.min(remaining);
+            if limit == 0 {
+                return Err(AppError::bad_request(
+                    "备份 ZIP 累计解压体积超过安全上限（128 MB），已拒绝读取",
+                ));
+            }
+            let bytes = read_zip_entry_limited(file, limit, name)?;
+            total_extracted = total_extracted.saturating_add(bytes.len() as u64);
+            Ok(Some(bytes))
+        };
+
+        let is_json_snapshot = archive.by_name("backup_meta.json").is_ok()
+            || archive.by_name("settings.json").is_ok()
+            || archive.by_name("templates.json").is_ok();
+
+        let mut report = BackupInspectReport {
+            file_count,
+            ..Default::default()
+        };
+
+        if is_json_snapshot {
+            report.source_format = "json_snapshot".to_string();
+            if let Some(bytes) = read_entry(&mut archive, "backup_meta.json")? {
+                if let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if let Some(ts) = meta.get("exported_at").and_then(|v| v.as_str()) {
+                        report.exported_at = ts.to_string();
+                    }
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "settings.json")? {
+                report.has_settings = serde_json::from_slice::<AppSettings>(&bytes).is_ok();
+            }
+            let count_json_array = |opt: Option<Vec<u8>>| -> usize {
+                opt.and_then(|b| serde_json::from_slice::<Vec<serde_json::Value>>(&b).ok())
+                    .map(|v| v.len())
+                    .unwrap_or(0)
+            };
+            report.accounts = count_json_array(read_entry(&mut archive, "accounts.json")?);
+            report.templates = count_json_array(read_entry(&mut archive, "templates.json")?);
+            report.target_presets =
+                count_json_array(read_entry(&mut archive, "target_presets.json")?);
+            report.relay_presets =
+                count_json_array(read_entry(&mut archive, "relay_presets.json")?);
+            report.group_annotations =
+                count_json_array(read_entry(&mut archive, "group_annotations.json")?);
+            report.scheduled_jobs =
+                count_json_array(read_entry(&mut archive, "scheduled_jobs.json")?);
+            report.auto_reply_rules =
+                count_json_array(read_entry(&mut archive, "auto_reply_rules.json")?);
+            report.knowledge_base =
+                count_json_array(read_entry(&mut archive, "knowledge_base.json")?);
+            report.api_keys = count_json_array(read_entry(&mut archive, "api_keys.json")?);
+            report.panel_users = count_json_array(read_entry(&mut archive, "panel_users.json")?);
+            report.dedup_entries = count_json_array(read_entry(&mut archive, "dedup.json")?);
+            report.daily_quotas =
+                count_json_array(read_entry(&mut archive, "daily_quotas.json")?);
+            report.lead_pool = count_json_array(read_entry(&mut archive, "lead_pool.json")?);
+            report.dialog_notes =
+                count_json_array(read_entry(&mut archive, "dialog_notes.json")?);
+            report.proxy_pool = count_json_array(read_entry(&mut archive, "proxy_pool.json")?);
+            report.pending_auto_deletes =
+                count_json_array(read_entry(&mut archive, "pending_auto_deletes.json")?);
+            report.total_uncompressed_bytes = total_extracted;
+            return Ok(report);
+        }
+
+        let panel_bytes = match read_entry(&mut archive, "panel.sqlite3")? {
+            Some(b) => Some(b),
+            None => read_entry(&mut archive, "tg_panel.sqlite3")?,
+        };
+        let dedup_bytes = read_entry(&mut archive, "detection_sent.sqlite3")?;
+        if panel_bytes.is_none() && dedup_bytes.is_none() {
+            return Err(AppError::bad_request(
+                "备份 ZIP 中未识别到有效的 JSON 快照或 SQLite 数据库文件",
+            ));
+        }
+
+        report.source_format = "sqlite_backup".to_string();
+        report.total_uncompressed_bytes = total_extracted;
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let tmp =
+            std::env::temp_dir().join(format!("tg_panel_inspect_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp)?;
+        let _tmp_guard = TempDirGuard(tmp.clone());
+        let db_path = tmp.join("panel.sqlite3");
+        let dedup_path = tmp.join("detection_sent.sqlite3");
+        let logs_path = tmp.join("tasks.jsonl");
+        if let Some(b) = panel_bytes {
+            std::fs::write(&db_path, b)?;
+        }
+        if let Some(b) = dedup_bytes {
+            std::fs::write(&dedup_path, b)?;
+        }
+        let snap = SqliteStore::read_snapshot(&db_path, &dedup_path, &logs_path)?;
+        drop(_tmp_guard);
+
+        report.has_settings = snap.app_settings.is_some();
+        report.accounts = snap.accounts.len();
+        report.templates = snap.templates.len();
+        report.target_presets = snap.target_presets.len();
+        report.relay_presets = snap.relay_presets.len();
+        report.group_annotations = snap.group_annotations.len();
+        report.scheduled_jobs = snap.scheduled_jobs.len();
+        report.auto_reply_rules = snap.auto_reply_rules.len();
+        report.knowledge_base = snap.knowledge_base.len();
+        report.api_keys = snap.api_keys.len();
+        report.panel_users = snap.panel_users.len();
+        report.dedup_entries = snap.dedup_entries.len();
+        report.daily_quotas = snap.daily_quotas.len();
+        report.lead_pool = snap.lead_pool.len();
+        report.dialog_notes = snap.dialog_notes.len();
+        report.proxy_pool = snap.proxy_pool.len();
+        report.pending_auto_deletes = snap.pending_auto_deletes.len();
+        Ok(report)
     }
 
     /// 从备份 ZIP 安全恢复核心配置与防重账本：

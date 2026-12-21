@@ -12,14 +12,18 @@ import {
   Copy,
   Database,
   Download,
+  Eye,
   HardDrive,
   ShieldAlert,
+  Sparkles,
   Trash2,
   Upload,
+  X,
 } from 'lucide-vue-next'
 import {
   api,
   type AppSettings,
+  type BackupInspectReport,
   type LocalBackupInfo,
   type MysqlTestResult,
   type StorageUsageStats,
@@ -34,7 +38,10 @@ const storageStats = ref<StorageUsageStats | null>(null)
 const localBackups = ref<LocalBackupInfo[]>([])
 const runningLocalBackup = ref(false)
 const busyBackupName = ref('')
+const inspectingBackupName = ref('')
+const inspectedBackup = ref<{ filename: string; report: BackupInspectReport } | null>(null)
 const cleaningCache = ref(false)
+const compactingDb = ref(false)
 const restoringBackup = ref(false)
 const restoreInputRef = ref<HTMLInputElement | null>(null)
 
@@ -103,11 +110,76 @@ function downloadLocalBackupFile(filename: string) {
   window.open(`/api/system/backups/${encodeURIComponent(filename)}`, '_blank', 'noopener,noreferrer')
 }
 
+function formatInspectSummary(r: BackupInspectReport): string {
+  const fmt = r.source_format === 'json_snapshot' ? 'MySQL JSON 快照' : 'SQLite 备份'
+  const parts: string[] = [
+    r.has_settings ? '全局设置' : '',
+    r.templates > 0 ? `模板 ${r.templates}` : '',
+    r.target_presets > 0 ? `目标组 ${r.target_presets}` : '',
+    r.relay_presets > 0 ? `搬运预设 ${r.relay_presets}` : '',
+    r.scheduled_jobs > 0 ? `定时计划 ${r.scheduled_jobs}` : '',
+    r.auto_reply_rules > 0 ? `自动回复 ${r.auto_reply_rules}` : '',
+    r.knowledge_base > 0 ? `知识库 ${r.knowledge_base}` : '',
+    r.lead_pool > 0 ? `线索池 ${r.lead_pool}` : '',
+    r.dialog_notes > 0 ? `会话备注 ${r.dialog_notes}` : '',
+    r.proxy_pool > 0 ? `代理池 ${r.proxy_pool}` : '',
+    r.dedup_entries > 0 ? `防重记录 ${r.dedup_entries}` : '',
+    r.panel_users > 0 ? `子账号 ${r.panel_users}` : '',
+    r.api_keys > 0 ? `API Key ${r.api_keys}` : '',
+    r.pending_auto_deletes > 0 ? `待自毁 ${r.pending_auto_deletes}` : '',
+  ].filter(Boolean)
+  const ts = r.exported_at ? ` · 导出于 ${r.exported_at}` : ''
+  const detail = parts.length > 0 ? parts.join('、') : '仅基础空库结构'
+  return `${fmt}${ts}（${detail}）`
+}
+
+async function inspectLocalBackupFile(filename: string) {
+  if (inspectingBackupName.value) return
+  if (inspectedBackup.value?.filename === filename) {
+    inspectedBackup.value = null
+    return
+  }
+  inspectingBackupName.value = filename
+  try {
+    const report = await api.inspectLocalBackup(filename)
+    inspectedBackup.value = { filename, report }
+  } catch (e: any) {
+    toast(e.message || '预检本地快照失败', 'error')
+  } finally {
+    inspectingBackupName.value = ''
+  }
+}
+
+async function runCompactDb() {
+  if (compactingDb.value) return
+  compactingDb.value = true
+  try {
+    const res = await api.compactStorageDb()
+    storageStats.value = res.stats
+    toast(res.report.message || '数据库压缩整理完成', 'success')
+  } catch (e: any) {
+    toast(e.message || '数据库整理失败', 'error')
+  } finally {
+    compactingDb.value = false
+  }
+}
+
 async function restoreLocalBackupFile(filename: string) {
   if (busyBackupName.value) return
+  let previewNote = ''
+  try {
+    const rep =
+      inspectedBackup.value?.filename === filename
+        ? inspectedBackup.value.report
+        : await api.inspectLocalBackup(filename)
+    inspectedBackup.value = { filename, report: rep }
+    previewNote = `\n预检内容：${formatInspectSummary(rep)}`
+  } catch (e: any) {
+    return toast(e.message || '快照校验未通过，已取消恢复', 'error')
+  }
   const ok = await askConfirm({
     title: '从本地快照恢复数据',
-    message: `确定从服务端备份「${filename}」恢复全局设置、模板、目标组、定时计划、防重账本、线索池、会话备注与代理池？不会删除现有账号文件。`,
+    message: `确定从服务端备份「${filename}」恢复配置与业务数据？不会删除现有账号文件。${previewNote}`,
     confirmText: '确认恢复',
   })
   if (!ok) return
@@ -180,9 +252,19 @@ async function onRestoreFileSelected(e: Event) {
   const file = input.files?.[0]
   input.value = ''
   if (!file) return
+  restoringBackup.value = true
+  let previewSummary = ''
+  try {
+    const inspected = await api.inspectBackupZip(file)
+    previewSummary = `\n预检内容：${formatInspectSummary(inspected)}`
+  } catch (err: any) {
+    restoringBackup.value = false
+    return toast(err.message || '备份 ZIP 校验失败，已中止恢复', 'error')
+  }
+  restoringBackup.value = false
   const ok = await askConfirm({
     title: '上传备份 ZIP 恢复配置与数据',
-    message: `将从「${file.name}」恢复全局设置、话术模板、目标组方案、定时计划与私信防重账本（自动兼容 SQLite 备份包与 MySQL 快照包，不影响现有账号文件与运行中任务）。确认继续？`,
+    message: `将从「${file.name}」恢复配置与业务数据（不影响现有账号文件与运行中任务）。${previewSummary}\n确认开始恢复？`,
     confirmText: '开始恢复',
   })
   if (!ok) return
@@ -558,6 +640,16 @@ async function runSqliteMigration() {
                 </div>
               </div>
               <div class="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  :disabled="inspectingBackupName === bak.filename"
+                  title="只读预检该快照内含数据条数"
+                  @click="inspectLocalBackupFile(bak.filename)"
+                >
+                  <Eye class="h-3 w-3" />
+                  {{ inspectingBackupName === bak.filename ? '检中…' : inspectedBackup?.filename === bak.filename ? '收起' : '预检' }}
+                </button>
                 <button type="button" class="btn btn-xs" @click="downloadLocalBackupFile(bak.filename)">下载</button>
                 <button
                   type="button"
@@ -577,11 +669,50 @@ async function runSqliteMigration() {
                 </button>
               </div>
             </div>
+            <div
+              v-if="inspectedBackup"
+              class="rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface)] p-2.5 text-[11px]"
+            >
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex min-w-0 items-center gap-1.5 font-semibold text-[var(--ink)]">
+                  <span class="badge badge-blue">
+                    {{ inspectedBackup.report.source_format === 'json_snapshot' ? 'MySQL 快照' : 'SQLite 备份' }}
+                  </span>
+                  <span class="mono truncate">{{ inspectedBackup.filename }}</span>
+                </div>
+                <button
+                  type="button"
+                  class="rounded p-0.5 text-[var(--muted)] hover:bg-[var(--surface-alt)] hover:text-[var(--ink)]"
+                  title="关闭预检结果"
+                  @click="inspectedBackup = null"
+                >
+                  <X class="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <div class="mt-1.5 leading-relaxed text-[var(--ink-secondary)]">
+                {{ formatInspectSummary(inspectedBackup.report) }}
+              </div>
+              <div class="mt-1 tabular-nums text-[10.5px] text-[var(--muted)]">
+                归档内文件 {{ inspectedBackup.report.file_count }} 个 · 解压体积
+                {{ formatBytes(inspectedBackup.report.total_uncompressed_bytes) }} · 含账号记录
+                {{ inspectedBackup.report.accounts }} 条（恢复不覆盖现有协议号文件）
+              </div>
+            </div>
           </div>
         </div>
       </div>
 
       <div class="flex flex-wrap items-center justify-end gap-2">
+        <button
+          type="button"
+          class="btn btn-xs"
+          :disabled="compactingDb"
+          :title="isMysqlBackend ? '对核心表执行 ANALYZE TABLE 刷新索引统计信息' : '执行 WAL 截断、VACUUM 碎片压缩与查询优化'"
+          @click="runCompactDb"
+        >
+          <Sparkles class="h-3 w-3" :class="{ 'animate-pulse': compactingDb }" />
+          {{ compactingDb ? '整理中…' : isMysqlBackend ? '优化索引统计' : '压缩整理数据库' }}
+        </button>
         <button class="btn btn-xs" :disabled="cleaningCache" @click="runCleanStorage(false)">
           按策略清理过期缓存
         </button>

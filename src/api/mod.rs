@@ -129,7 +129,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/system/metrics", get(system::system_metrics))
         .route("/system/storage", get(system::get_storage_stats))
         .route("/system/storage/clean", post(system::clean_storage))
+        .route("/system/storage/compact", post(system::compact_storage_db))
         .route("/system/backup", get(system::download_backup_zip))
+        .route("/system/backup/inspect", post(system::inspect_uploaded_backup_zip))
         .route("/system/backup/restore", post(system::restore_backup_zip))
         .route("/system/backups", get(system::list_local_backups))
         .route("/system/backups/run", post(system::run_local_backup))
@@ -137,6 +139,7 @@ pub fn build_router(state: AppState) -> Router {
             "/system/backups/{name}",
             get(system::download_local_backup).delete(system::delete_local_backup),
         )
+        .route("/system/backups/{name}/inspect", get(system::inspect_local_backup))
         .route("/system/backups/{name}/restore", post(system::restore_local_backup))
         .route("/system/mysql/test", post(system::test_mysql_handler))
         .route(

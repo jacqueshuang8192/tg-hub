@@ -25,6 +25,8 @@ use super::{escape_like_pattern, now_str};
 pub struct SqliteStore {
     db: Mutex<Connection>,
     dedup_db: Mutex<Connection>,
+    db_path: PathBuf,
+    dedup_db_path: PathBuf,
     logs_path: PathBuf,
     logs_lock: Mutex<()>,
 }
@@ -477,6 +479,8 @@ impl SqliteStore {
         Ok(Self {
             db: Mutex::new(conn),
             dedup_db: Mutex::new(dedup),
+            db_path,
+            dedup_db_path,
             logs_path,
             logs_lock: Mutex::new(()),
         })
@@ -3091,6 +3095,83 @@ impl SqliteStore {
             let _ = dedup.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
         }
         Ok(())
+    }
+
+    /// 在线压缩整理主库与防重库（`PRAGMA wal_checkpoint(TRUNCATE)` + `VACUUM` + `PRAGMA optimize`），
+    /// 回收已删除任务/日志/防重记录留下的空闲页并汇报精确释放字节数。
+    pub fn compact_databases(&self) -> AppResult<super::DbCompactReport> {
+        let bundle_bytes = |p: &Path| -> u64 {
+            let mut sum = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            for suffix in ["-wal", "-shm"] {
+                let mut os = p.as_os_str().to_os_string();
+                os.push(suffix);
+                sum = sum.saturating_add(
+                    std::fs::metadata(PathBuf::from(os))
+                        .map(|m| m.len())
+                        .unwrap_or(0),
+                );
+            }
+            sum
+        };
+        let query_freelist = |c: &Connection| -> u64 {
+            c.query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))
+                .ok()
+                .and_then(|v| u64::try_from(v).ok())
+                .unwrap_or(0)
+        };
+
+        let before_bytes = bundle_bytes(&self.db_path)
+            .saturating_add(bundle_bytes(&self.dedup_db_path));
+
+        let (freelist_before, freelist_after) = {
+            let mut fl_before = 0u64;
+            let mut fl_after = 0u64;
+            {
+                let conn = self.db_conn();
+                fl_before = fl_before.saturating_add(query_freelist(&conn));
+                let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+                conn.execute_batch("VACUUM;")?;
+                let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+                let _ = conn.execute_batch("PRAGMA optimize;");
+                fl_after = fl_after.saturating_add(query_freelist(&conn));
+            }
+            {
+                let dedup = self.dedup_conn();
+                fl_before = fl_before.saturating_add(query_freelist(&dedup));
+                let _ = dedup.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+                dedup.execute_batch("VACUUM;")?;
+                let _ = dedup.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+                let _ = dedup.execute_batch("PRAGMA optimize;");
+                fl_after = fl_after.saturating_add(query_freelist(&dedup));
+            }
+            (fl_before, fl_after)
+        };
+
+        let after_bytes = bundle_bytes(&self.db_path)
+            .saturating_add(bundle_bytes(&self.dedup_db_path));
+        let reclaimed_bytes = before_bytes.saturating_sub(after_bytes);
+        let message = if reclaimed_bytes > 0 {
+            format!(
+                "SQLite 数据库压缩完成（主库 + 防重库），回收 {} 字节（空闲页 {} → {}）",
+                reclaimed_bytes, freelist_before, freelist_after
+            )
+        } else {
+            format!(
+                "SQLite WAL 截断与 VACUUM 整理完成（主库 + 防重库当前已紧凑，空闲页 {} → {}）",
+                freelist_before, freelist_after
+            )
+        };
+
+        Ok(super::DbCompactReport {
+            backend: "sqlite".to_string(),
+            before_bytes,
+            after_bytes,
+            reclaimed_bytes,
+            freelist_pages_before: freelist_before,
+            freelist_pages_after: freelist_after,
+            tables_optimized: 2,
+            message,
+        })
     }
 
     /// 使用 SQLite 原生 `VACUUM INTO` 生成事务一致且已去碎片的热备份快照文件。

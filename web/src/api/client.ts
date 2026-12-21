@@ -12,12 +12,14 @@ import type {
   ApiKeyRecord,
   AppSettings,
   AutoReplyRule,
+  BackupInspectReport,
   BackupRestoreReport,
   BatchProxyResultRow,
   BroadcastContent,
   BroadcastTarget,
   ChatMessageItem,
   DashboardData,
+  DbCompactReport,
   DedupEntry,
   DialogNoteRecord,
   DialogSummary,
@@ -323,6 +325,11 @@ export const api = {
       '/api/system/storage/clean',
       { method: 'POST', body: JSON.stringify({ clear_all_media, clear_uploads }) },
     ),
+  compactStorageDb: () =>
+    request<{ ok: boolean; report: DbCompactReport; stats: StorageUsageStats }>(
+      '/api/system/storage/compact',
+      { method: 'POST' },
+    ),
   listLocalBackups: () => request<LocalBackupInfo[]>('/api/system/backups'),
   runLocalBackup: () =>
     request<{ filename: string; size_bytes: number; pruned_count: number }>('/api/system/backups/run', {
@@ -332,6 +339,8 @@ export const api = {
     request<{ ok: boolean }>(`/api/system/backups/${encodeURIComponent(filename)}`, {
       method: 'DELETE',
     }),
+  inspectLocalBackup: (filename: string) =>
+    request<BackupInspectReport>(`/api/system/backups/${encodeURIComponent(filename)}/inspect`),
   restoreLocalBackup: (filename: string) =>
     request<{ ok: boolean; message: string }>(
       `/api/system/backups/${encodeURIComponent(filename)}/restore`,
@@ -354,6 +363,14 @@ export const api = {
       '/api/system/mysql/migrate-from-sqlite',
       { method: 'POST' },
     ),
+  inspectBackupZip: (file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return request<BackupInspectReport>('/api/system/backup/inspect', {
+      method: 'POST',
+      body: fd,
+    })
+  },
   restoreBackupZip: (file: File) => {
     const fd = new FormData()
     fd.append('file', file)

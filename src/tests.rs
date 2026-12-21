@@ -22588,3 +22588,110 @@ fn test_round131_worker_resume_status_frozen_rpc_and_proxy_remarks() {
     assert_eq!((parsed[2].addr.as_str(), parsed[2].port, parsed[2].username.as_str(), parsed[2].password.as_str()), ("9.10.11.12", 3128, "user", "pass"));
     assert_eq!((parsed[3].addr.as_str(), parsed[3].port, parsed[3].username.as_str(), parsed[3].password.as_str()), ("13.14.15.16", 1080, "u1", "p@ss#1?2"));
 }
+
+#[test]
+fn test_round132_db_compact_backup_inspect_and_rbac_guard() {
+    use std::io::{Cursor, Write};
+    use zip::write::SimpleFileOptions;
+
+    use crate::auth::role_allows_route;
+    use crate::models::{MessageTemplate, ProxyPoolEntry, ProxyType};
+    use crate::storage::{Storage, build_backup_zip};
+
+    // 1. RBAC 权限隔离：/system/storage/compact 与 /system/backup/inspect / /system/backups/*/inspect 严格仅限 admin
+    assert!(role_allows_route("admin", "POST", "/api/system/storage/compact"));
+    assert!(!role_allows_route("operator", "POST", "/api/system/storage/compact"));
+    assert!(!role_allows_route("support", "POST", "/api/system/storage/compact"));
+    assert!(role_allows_route("admin", "POST", "/api/system/backup/inspect"));
+    assert!(!role_allows_route("operator", "POST", "/api/system/backup/inspect"));
+    assert!(role_allows_route("admin", "GET", "/api/system/backups/demo.zip/inspect"));
+    assert!(!role_allows_route("operator", "GET", "/api/system/backups/demo.zip/inspect"));
+    assert!(!role_allows_route("support", "GET", "/api/system/backups/demo.zip/inspect"));
+
+    // 2. SQLite 在线压缩整理：批量写入再删除后产生空闲页，compact_storage 执行 WAL 截断 + VACUUM 回收空闲页
+    let tmp = std::env::temp_dir().join(format!("tg-hub-r132-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let db_path = tmp.join("panel.sqlite3");
+    let dedup_path = tmp.join("detection_sent.sqlite3");
+    let logs_path = tmp.join("tasks.jsonl");
+    let st = Storage::open(db_path.clone(), dedup_path.clone(), logs_path.clone()).unwrap();
+
+    for i in 0..80 {
+        let tpl = MessageTemplate {
+            id: format!("tpl_r132_{i}"),
+            name: format!("模板 {i}"),
+            category: "broadcast".into(),
+            content: "X".repeat(2048),
+            created_at: "2026-12-21 10:00:00".into(),
+            updated_at: "2026-12-21 10:00:00".into(),
+        };
+        st.upsert_template(&tpl).unwrap();
+    }
+    for i in 0..78 {
+        st.delete_template(&format!("tpl_r132_{i}")).unwrap();
+    }
+    st.upsert_proxy_pool_entries(&[ProxyPoolEntry {
+        id: "px_r132".into(),
+        name: "US-Node".into(),
+        proxy_type: ProxyType::Socks5,
+        addr: "1.2.3.4".into(),
+        port: 1080,
+        username: String::new(),
+        password: String::new(),
+        note: String::new(),
+        status: "ok".into(),
+        latency_ms: 80,
+        last_error: String::new(),
+        last_checked_at: "2026-12-21 10:00:00".into(),
+        created_at: "2026-12-21 10:00:00".into(),
+        updated_at: "2026-12-21 10:00:00".into(),
+    }])
+    .unwrap();
+    let _ = st.dedup_reserve(99001, 1);
+    let _ = st.dedup_mark_sent(99001);
+
+    let compact = st.compact_storage().unwrap();
+    assert_eq!(compact.backend, "sqlite");
+    assert_eq!(compact.tables_optimized, 2);
+    assert!(compact.freelist_pages_before > 0);
+    assert_eq!(compact.freelist_pages_after, 0);
+    assert!(compact.after_bytes <= compact.before_bytes);
+
+    // 3. SQLite 备份 ZIP 只读预检：准确解析模板/代理/防重数量，且不写入当前库
+    st.checkpoint_wal();
+    let sqlite_zip = build_backup_zip(&db_path, &dedup_path, &logs_path).unwrap();
+    let inspected_sq = Storage::inspect_backup_zip(&sqlite_zip).unwrap();
+    assert_eq!(inspected_sq.source_format, "sqlite_backup");
+    assert_eq!(inspected_sq.templates, 2);
+    assert_eq!(inspected_sq.proxy_pool, 1);
+    assert_eq!(inspected_sq.dedup_entries, 1);
+    assert!(inspected_sq.total_uncompressed_bytes > 0);
+
+    // 4. MySQL JSON 快照 ZIP 只读预检 + 非法 ZIP 拒绝
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut buf);
+        let opts = SimpleFileOptions::default();
+        zw.start_file("backup_meta.json", opts).unwrap();
+        zw.write_all(br#"{"engine":"mysql","exported_at":"2026-12-21 11:00:00"}"#)
+            .unwrap();
+        zw.start_file("settings.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&crate::models::AppSettings::default()).unwrap())
+            .unwrap();
+        zw.start_file("templates.json", opts).unwrap();
+        zw.write_all(br#"[{"id":"t1"},{"id":"t2"},{"id":"t3"}]"#)
+            .unwrap();
+        zw.start_file("lead_pool.json", opts).unwrap();
+        zw.write_all(br#"[{"user_id":1}]"#).unwrap();
+        zw.finish().unwrap();
+    }
+    let inspected_json = Storage::inspect_backup_zip(buf.get_ref()).unwrap();
+    assert_eq!(inspected_json.source_format, "json_snapshot");
+    assert_eq!(inspected_json.exported_at, "2026-12-21 11:00:00");
+    assert!(inspected_json.has_settings);
+    assert_eq!(inspected_json.templates, 3);
+    assert_eq!(inspected_json.lead_pool, 1);
+    assert!(Storage::inspect_backup_zip(b"not-a-zip").is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

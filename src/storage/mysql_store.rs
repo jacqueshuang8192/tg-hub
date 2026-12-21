@@ -538,6 +538,43 @@ impl MysqlStore {
         }
     }
 
+    /// 刷新核心业务表的 InnoDB 索引统计信息（`ANALYZE TABLE`），提升慢查询计划准确度（非阻塞锁表）。
+    pub fn optimize_tables(&self) -> AppResult<super::DbCompactReport> {
+        let before_bytes = self.db_size_bytes();
+        let mut conn = self.conn()?;
+        let core_tables = [
+            "accounts",
+            "tasks",
+            "task_items",
+            "dedup_entries",
+            "task_logs",
+            "lead_pool",
+            "dialog_notes",
+            "proxy_pool",
+            "scheduled_jobs",
+            "auto_reply_rules",
+            "knowledge_base",
+        ];
+        let mut optimized = 0usize;
+        for tbl in core_tables {
+            if conn.query_drop(format!("ANALYZE TABLE `{tbl}`")).is_ok() {
+                optimized += 1;
+            }
+        }
+        let after_bytes = self.db_size_bytes();
+        let reclaimed_bytes = before_bytes.saturating_sub(after_bytes);
+        Ok(super::DbCompactReport {
+            backend: "mysql".to_string(),
+            before_bytes,
+            after_bytes,
+            reclaimed_bytes,
+            freelist_pages_before: 0,
+            freelist_pages_after: 0,
+            tables_optimized: optimized,
+            message: format!("已完成 {optimized} 张 MySQL 核心表的索引统计信息刷新（ANALYZE TABLE）"),
+        })
+    }
+
     // ---------- Settings ----------
 
     pub fn get_settings(&self) -> AppResult<AppSettings> {

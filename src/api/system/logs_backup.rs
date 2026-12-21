@@ -291,6 +291,53 @@ pub async fn clean_storage(
     })))
 }
 
+/// 在线压缩整理数据库碎片（SQLite WAL 截断 + VACUUM + optimize / MySQL ANALYZE TABLE）并刷新磁盘占用统计。
+pub async fn compact_storage_db(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> AppResult<Json<serde_json::Value>> {
+    let storage = state.storage.clone();
+    let media_dir = state.config.media_cache_dir();
+    let uploads_dir = state.config.uploads_dir();
+    let db_path = state.config.db_path();
+    let dedup_path = state.config.dedup_db_path();
+    let logs_path = state.config.logs_path();
+
+    let (report, stats) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+        let report = storage.compact_storage()?;
+        let override_db = if storage.is_mysql() {
+            Some(storage.mysql_db_bytes())
+        } else {
+            None
+        };
+        let stats = compute_storage_usage(
+            &media_dir,
+            &uploads_dir,
+            &db_path,
+            &dedup_path,
+            &logs_path,
+            override_db,
+        );
+        Ok((report, stats))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("数据库压缩整理线程异常: {e}")))??;
+
+    state.tasks.append_audit_log(
+        "-",
+        "压缩优化数据库",
+        "成功",
+        &report.message,
+        &principal.username,
+    );
+
+    Ok(Json(json!({
+        "ok": true,
+        "report": report,
+        "stats": stats,
+    })))
+}
+
 /// 下载整库备份 ZIP（SQLite 原子热备 / MySQL 全量 JSON 快照）并记录操作人审计日志。
 pub async fn download_backup_zip(
     State(state): State<AppState>,
@@ -332,6 +379,34 @@ pub async fn download_backup_zip(
 
 // ---------- MySQL Connectivity Test & SQLite Migration ----------
 
+
+/// 预检上传的备份 ZIP 内容（只读解析格式、导出时间与各模块记录数，不写入实时库）。
+pub async fn inspect_uploaded_backup_zip(
+    mut multipart: Multipart,
+) -> AppResult<Json<crate::storage::BackupInspectReport>> {
+    let mut zip_bytes: Option<Vec<u8>> = None;
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::bad_request(format!("上传备份解析失败: {e}")))?
+    {
+        let data = field
+            .bytes()
+            .await
+            .map_err(|e| AppError::bad_request(format!("读取备份文件失败: {e}")))?;
+        if !data.is_empty() {
+            zip_bytes = Some(data.to_vec());
+            break;
+        }
+    }
+    let Some(bytes) = zip_bytes else {
+        return Err(AppError::bad_request("请选择要预检的备份 ZIP 文件"));
+    };
+    let report = tokio::task::spawn_blocking(move || Storage::inspect_backup_zip(&bytes))
+        .await
+        .map_err(|e| AppError::internal(format!("备份预检线程异常: {e}")))??;
+    Ok(Json(report))
+}
 
 /// 上传本系统导出的备份 ZIP（自动识别 SQLite 备份或 MySQL JSON 快照）并恢复配置与防重账本。
 pub async fn restore_backup_zip(
@@ -670,6 +745,21 @@ pub async fn delete_local_backup(
         &principal.username,
     );
     Ok(Json(json!({ "ok": true })))
+}
+
+/// 预检服务端 `DATA_DIR/backups/` 中的指定快照 ZIP 内容（只读解析格式与各模块条数，便于恢复前核对）。
+pub async fn inspect_local_backup(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> AppResult<Json<crate::storage::BackupInspectReport>> {
+    let safe_name = validate_backup_filename(&name)?;
+    let full = state.config.backups_dir().join(&safe_name);
+    ensure_regular_backup_file(&full).await?;
+    let bytes = tokio::fs::read(&full).await?;
+    let report = tokio::task::spawn_blocking(move || Storage::inspect_backup_zip(&bytes))
+        .await
+        .map_err(|e| AppError::internal(format!("本地快照预检线程异常: {e}")))??;
+    Ok(Json(report))
 }
 
 /// 直接从服务端 `DATA_DIR/backups/` 中的指定快照 ZIP 执行一键恢复。

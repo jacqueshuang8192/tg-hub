@@ -428,6 +428,42 @@ export interface BackupRestoreReport {
   api_keys?: number
   relay_presets?: number
   group_annotations?: number
+  pending_auto_deletes?: number
+}
+
+export interface DbCompactReport {
+  backend: string
+  before_bytes: number
+  after_bytes: number
+  reclaimed_bytes: number
+  freelist_pages_before: number
+  freelist_pages_after: number
+  tables_optimized: number
+  message: string
+}
+
+export interface BackupInspectReport {
+  source_format: string
+  exported_at: string
+  file_count: number
+  total_uncompressed_bytes: number
+  has_settings: boolean
+  accounts: number
+  templates: number
+  target_presets: number
+  relay_presets: number
+  group_annotations: number
+  scheduled_jobs: number
+  auto_reply_rules: number
+  knowledge_base: number
+  api_keys: number
+  panel_users: number
+  dedup_entries: number
+  daily_quotas: number
+  lead_pool: number
+  dialog_notes: number
+  proxy_pool: number
+  pending_auto_deletes: number
 }
 
 export interface DialogSummary {

@@ -235,16 +235,16 @@ async function doImport() {
         <template v-else>
           <div>
             <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
-              Telethon v1 StringSession（每行一条，以字符 1 开头）
+              Telethon v1 / Pyrogram v1·v2 StringSession（每行一条）
             </label>
             <textarea
               v-model="importStringText"
               rows="5"
               class="textarea mono text-xs"
-              placeholder="1BVtsOHoBu...&#10;1AgAOMTQ5..."
+              placeholder="1BVtsOHoBu...（Telethon v1）&#10;BQAAAA...（Pyrogram v2）"
             ></textarea>
             <p class="mt-1 text-[11px] text-[var(--muted)]">
-              自动沿用已有账号 API 配置（或桌面端默认 API），导入后可直接一键检测登录读取真实手机号。
+              自动识别 Telethon v1 与 Pyrogram v1/v2 StringSession，并沿用已有账号 API 配置（或桌面端默认 API），导入后可直接一键检测登录读取真实手机号。
             </p>
           </div>
         </template>

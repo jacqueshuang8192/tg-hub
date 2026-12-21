@@ -18,9 +18,10 @@ pub use kb_apikeys::{
 };
 
 pub use logs_backup::{
-    clean_storage, clear_logs, delete_local_backup, download_backup_zip, download_local_backup,
-    export_logs, export_logs_csv, get_storage_stats, list_local_backups, list_logs,
-    restore_backup_zip, restore_local_backup, run_local_backup, system_metrics,
+    clean_storage, clear_logs, compact_storage_db, delete_local_backup, download_backup_zip,
+    download_local_backup, export_logs, export_logs_csv, get_storage_stats, inspect_local_backup,
+    inspect_uploaded_backup_zip, list_local_backups, list_logs, restore_backup_zip,
+    restore_local_backup, run_local_backup, system_metrics,
 };
 pub use proxies::{
     assign_proxies_from_pool, delete_proxy, import_proxies, list_proxies, prune_failed_proxies,
