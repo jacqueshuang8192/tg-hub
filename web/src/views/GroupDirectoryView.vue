@@ -424,7 +424,7 @@ function selectAllFiltered() {
 function parseTags(raw: string): string[] {
   return raw
     .split(/[\n,，;；\s]+/)
-    .map((s) => s.trim().replace(/^#/, ''))
+    .map((s) => s.trim().replace(/^#+/, '').trim())
     .filter(Boolean)
 }
 
@@ -640,6 +640,16 @@ async function copySingleGroupLink(username: string) {
   try {
     await navigator.clipboard.writeText(link)
     toast(`已复制公开群链接 ${link}`, 'success')
+  } catch {
+    toast('复制失败，请检查浏览器剪贴板权限', 'error')
+  }
+}
+
+async function copyGroupId(groupId: number) {
+  const txt = String(groupId)
+  try {
+    await navigator.clipboard.writeText(txt)
+    toast(`已复制群组 ID：${txt}`, 'success')
   } catch {
     toast('复制失败，请检查浏览器剪贴板权限', 'error')
   }
@@ -1189,11 +1199,23 @@ function exportDirectoryCsv() {
           <tbody>
             <tr v-if="filtered.length === 0">
               <td colspan="7" class="py-14 text-center text-xs text-[var(--muted)]">
-                {{
-                  entries.length === 0
-                    ? '暂无已缓存的群组资产，请先在账号管理或点击右上角「全号同步群缓存」拉取各账号已加群列表。'
-                    : '当前筛选条件下没有匹配的群组资产。'
-                }}
+                <div class="flex flex-col items-center justify-center gap-2">
+                  <span>
+                    {{
+                      entries.length === 0
+                        ? '暂无已缓存的群组资产，请先在账号管理或点击右上角「全号同步群缓存」拉取各账号已加群列表。'
+                        : '当前筛选条件下没有匹配的群组资产。'
+                    }}
+                  </span>
+                  <button
+                    v-if="entries.length > 0 && hasActiveFilters"
+                    type="button"
+                    class="btn btn-xs"
+                    @click="resetFilters"
+                  >
+                    重置筛选
+                  </button>
+                </div>
               </td>
             </tr>
             <tr v-for="e in pageRows" :key="e.group_id">
@@ -1222,7 +1244,14 @@ function exportDirectoryCsv() {
                     </button>
                     <span>·</span>
                   </template>
-                  <span>ID {{ e.group_id }}</span>
+                  <button
+                    type="button"
+                    class="cursor-pointer rounded px-0.5 transition hover:bg-[var(--surface-hover)] hover:text-[var(--accent)]"
+                    :title="`点击复制群组 ID：${e.group_id}`"
+                    @click="copyGroupId(e.group_id)"
+                  >
+                    ID {{ e.group_id }}
+                  </button>
                 </div>
               </td>
               <td>

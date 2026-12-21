@@ -87,6 +87,27 @@ pub(crate) fn panel_user_can_access_account(
     })
 }
 
+/// 校验发往 Telegram MTProto 的消息正文或媒体配文长度（按 UTF-16 码元计量：纯文本 4096 / 媒体配文 1024），
+/// 在建立连接或上传大文件前提前拦截，避免浪费连接与上传流量。
+pub(crate) fn validate_telegram_utf16_text(
+    text: &str,
+    max_units: usize,
+    require_non_empty: bool,
+    label: &str,
+) -> AppResult<()> {
+    let trimmed = text.trim();
+    if require_non_empty && trimmed.is_empty() {
+        return Err(AppError::bad_request(format!("{label}不能为空")));
+    }
+    let units = trimmed.encode_utf16().count();
+    if units > max_units {
+        return Err(AppError::bad_request(format!(
+            "{label}长度 ({units}) 超过 Telegram 上限（{max_units} UTF-16 字符单位），请精简后再发送"
+        )));
+    }
+    Ok(())
+}
+
 /// 校验并标准化收件箱回访提醒时间（空串清空；支持 `YYYY-MM-DD HH:MM[:SS]`、`YYYY-MM-DDTHH:MM[:SS]` 或 `YYYY-MM-DD`）。
 pub(crate) fn normalize_follow_up_at(raw: &str) -> AppResult<String> {
     let cleaned = raw.trim().replace('T', " ");
@@ -441,6 +462,7 @@ pub async fn edit_message(
     Path((account_id, msg_id)): Path<(String, i32)>,
     Json(req): Json<EditMsgReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    validate_telegram_utf16_text(&req.text, 4096, true, "编辑后的消息内容")?;
     let acc = state
         .storage
         .get_account(&account_id)?
@@ -496,6 +518,7 @@ pub async fn send_message(
     Path(account_id): Path<String>,
     Json(req): Json<SendReplyReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    validate_telegram_utf16_text(&req.text, 4096, true, "消息内容")?;
     let acc = state
         .storage
         .get_account(&account_id)?
@@ -932,6 +955,7 @@ pub async fn send_media_message(
     }
 
     let did = dialog_id.ok_or_else(|| AppError::bad_request("缺少目标对话 ID"))?;
+    validate_telegram_utf16_text(&text, 1024, false, "附件配文")?;
     if file_bytes.is_empty() {
         return Err(AppError::bad_request("请选择要发送的图片或文件附件"));
     }
@@ -2406,9 +2430,30 @@ pub async fn quick_unblacklist_inbox_user(
         return Err(AppError::bad_request("无效的用户 ID"));
     }
     let was_blacklisted = state.storage.dedup_is_blacklisted(user_id)?;
+    let prev_lead = state.storage.get_lead_by_user_id(user_id).ok().flatten();
     let removed = if was_blacklisted {
         let ok = state.storage.dedup_remove(user_id)?;
         if ok {
+            // 对称恢复：若该客户因快捷拉黑被标为 ignored，解除黑名单时自动恢复为 replied 避免后续漏跟进
+            if let Some(ref prev) = prev_lead {
+                if prev.status == "ignored" {
+                    let _ = state
+                        .storage
+                        .update_lead_crm(user_id, Some("replied"), None, None);
+                    crate::notify::emit_business_event_async(
+                        state.storage.clone(),
+                        "lead_status_changed",
+                        json!({
+                            "source": "inbox_unblacklist",
+                            "user_id": user_id,
+                            "previous_status": "ignored",
+                            "status": "replied",
+                            "tag": prev.tag,
+                            "operator": principal.username,
+                        }),
+                    );
+                }
+            }
             state.tasks.append_audit_log(
                 "-",
                 "收件箱移除黑名单",
@@ -2506,6 +2551,11 @@ pub async fn ai_draft_inbox_reply(
     if !settings.translate_enabled {
         return Err(AppError::bad_request(
             "尚未开启 AI / 翻译引擎，请管理员前往「系统设置」配置 OpenAI 兼容模型接口",
+        ));
+    }
+    if settings.translate_provider.trim().eq_ignore_ascii_case("deepl") {
+        return Err(AppError::bad_request(
+            "AI 辅写拟稿需使用 OpenAI 兼容大模型协议（DeepL 仅支持翻译）",
         ));
     }
 
@@ -2646,6 +2696,11 @@ pub async fn summarize_inbox_dialog(
     if !settings.translate_enabled {
         return Err(AppError::bad_request(
             "尚未开启 AI / 翻译引擎，请管理员前往「系统设置」配置 OpenAI 兼容模型接口",
+        ));
+    }
+    if settings.translate_provider.trim().eq_ignore_ascii_case("deepl") {
+        return Err(AppError::bad_request(
+            "AI 对话摘要需使用 OpenAI 兼容大模型协议（DeepL 仅支持翻译）",
         ));
     }
 

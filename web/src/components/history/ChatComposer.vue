@@ -118,6 +118,13 @@ async function removeQuickTemplate(tpl: MessageTemplate) {
 }
 const sending = ref(false)
 const dragOver = ref(false)
+/** Telegram UTF-16 计长限制：带图片/文件附件时配文限 1024，纯文本限 4096。 */
+const replyUtf16Limit = computed(() => (pendingImage.value ? 1024 : 4096))
+const replyUtf16Len = computed(() => replyText.value.trim().length)
+const replyOverLimit = computed(() => replyUtf16Len.value > replyUtf16Limit.value)
+const showReplyCounter = computed(
+  () => replyUtf16Len.value > (pendingImage.value ? 700 : 3200) || replyOverLimit.value,
+)
 const translateTargetLang = ref('en')
 const translatingDraft = ref(false)
 const translateEnabled = computed(() => Boolean(store.settings?.translate_enabled))
@@ -289,6 +296,12 @@ async function sendReply() {
   if (!props.accountId || sending.value) return
   const body = replyText.value.trim()
   if (!body && !pendingImage.value) return
+  if (replyOverLimit.value) {
+    return toast(
+      `${pendingImage.value ? '附件配文' : '消息正文'}长度 (${replyUtf16Len.value}) 超过 Telegram 上限 (${replyUtf16Limit.value} UTF-16 字符单位)，请精简后再发送`,
+      'error',
+    )
+  }
 
   const reqAccountId = props.accountId
   const reqDialogId = props.dialog.dialog_id
@@ -719,12 +732,22 @@ onBeforeUnmount(() => {
       ></textarea>
       <button
         class="btn btn-accent h-10 shrink-0 px-4"
-        :disabled="sending || (!replyText.trim() && !pendingImage)"
+        :disabled="sending || replyOverLimit || (!replyText.trim() && !pendingImage)"
         @click="sendReply"
       >
         <Send class="h-3.5 w-3.5" />
         <span>{{ sending ? '发送中…' : '发送' }}</span>
       </button>
+    </div>
+    <div
+      v-if="dialog.can_send && showReplyCounter"
+      class="mt-1 flex items-center justify-end gap-2 text-[11px] tabular-nums"
+      :class="replyOverLimit ? 'font-semibold text-rose-600 dark:text-rose-400' : 'text-amber-600 dark:text-amber-400'"
+    >
+      <span v-if="replyOverLimit">
+        已超出 Telegram {{ pendingImage ? '附件配文' : '单条消息' }}上限（{{ replyUtf16Limit }} UTF-16 单位）
+      </span>
+      <span>{{ replyUtf16Len }} / {{ replyUtf16Limit }}</span>
     </div>
   </div>
 </template>

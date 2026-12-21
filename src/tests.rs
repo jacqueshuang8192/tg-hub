@@ -27953,3 +27953,137 @@ async fn test_r165_warmup_rejects_channels_when_both_read_and_reaction_disabled(
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_r166_telegram_utf16_validator_counts_surrogate_pairs_and_enforces_limits() {
+    use crate::api::history::validate_telegram_utf16_text;
+
+    // 1. 必填正文为空时直接拒绝
+    assert!(validate_telegram_utf16_text("   ", 4096, true, "消息内容").is_err());
+    // 2. 可选配文为空时放行
+    assert!(validate_telegram_utf16_text("   ", 1024, false, "附件配文").is_ok());
+    // 3. 每个 🚀 占 2 个 UTF-16 码元：512 个 🚀 = 1024 放行，513 个 🚀 = 1026 拒绝
+    let exact_caption = "🚀".repeat(512);
+    assert!(validate_telegram_utf16_text(&exact_caption, 1024, false, "附件配文").is_ok());
+    let over_caption = "🚀".repeat(513);
+    let err = validate_telegram_utf16_text(&over_caption, 1024, false, "附件配文").unwrap_err();
+    assert!(err.to_string().contains("1026") && err.to_string().contains("1024"));
+    // 4. 纯文本上限 4096
+    let over_msg = "a".repeat(4097);
+    assert!(validate_telegram_utf16_text(&over_msg, 4096, true, "消息内容").is_err());
+}
+
+#[tokio::test]
+async fn test_r166_quick_unblacklist_restores_ignored_crm_lead_to_replied() {
+    use crate::api::AppState;
+    use crate::api::history::{
+        QuickBlacklistReq, quick_blacklist_inbox_user, quick_unblacklist_inbox_user,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::LeadPoolEntry;
+    use crate::{HistoryClientPool, PhoneLoginManager, TaskManager};
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tg_r166_unbl_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_key_r166".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let now = now_str();
+    storage
+        .upsert_leads(&[LeadPoolEntry {
+            user_id: 660101,
+            username: "vip_client".into(),
+            name: "VIP 客户".into(),
+            phone: String::new(),
+            source_group: "测试群".into(),
+            source: "inbox".into(),
+            last_seen_label: "在线".into(),
+            is_premium: true,
+            tag: "大单".into(),
+            status: "replied".into(),
+            note: "重点跟进".into(),
+            follow_up_count: 1,
+            last_contacted_at: now.clone(),
+            last_variant: String::new(),
+            created_at: now.clone(),
+            updated_at: now,
+        }])
+        .unwrap();
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 1. 误点拉黑：黑名单入库且 CRM 阶段降为 ignored
+    let Json(bl) = quick_blacklist_inbox_user(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(QuickBlacklistReq {
+            user_id: 660101,
+            title: "VIP 客户".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bl["blacklisted"], true);
+    assert_eq!(bl["lead"]["status"], "ignored");
+
+    // 2. 立即取消拉黑：移出黑名单且对称恢复 CRM 阶段 ignored -> replied
+    let Json(unbl) = quick_unblacklist_inbox_user(
+        State(state),
+        Extension(admin),
+        Path(660101),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unbl["removed"], true);
+    assert_eq!(unbl["blacklisted"], false);
+    assert_eq!(unbl["lead"]["status"], "replied");
+    assert!(!storage.dedup_is_blacklisted(660101).unwrap());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

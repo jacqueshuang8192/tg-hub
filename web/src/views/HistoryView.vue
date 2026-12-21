@@ -336,6 +336,9 @@ async function submitEditOwnMessage() {
   if (!selectedAccountId.value || !activeDialog.value || !editingMsg.value) return
   const trimmed = editingMsgText.value.trim()
   if (!trimmed) return toast('消息内容不能为空', 'error')
+  if (trimmed.length > 4096) {
+    return toast(`编辑后的消息长度 (${trimmed.length}) 超过 Telegram 上限 (4096 UTF-16 字符单位)`, 'error')
+  }
   editingMsgBusy.value = true
   try {
     await api.editAccountMessage(selectedAccountId.value, editingMsg.value.id, {
@@ -1469,8 +1472,14 @@ onBeforeUnmount(() => {
             {{ messageError }}
           </div>
 
-          <div v-else-if="messages.length === 0" class="py-16 text-center text-xs text-[var(--muted)]">
-            当前筛选条件下没有消息记录
+          <div
+            v-else-if="messages.length === 0"
+            class="flex flex-col items-center justify-center gap-2 py-16 text-center text-xs text-[var(--muted)]"
+          >
+            <span>当前筛选条件下没有消息记录</span>
+            <button v-if="hasActiveMsgFilter" type="button" class="btn btn-xs" @click="resetMessageFilters">
+              重置筛选
+            </button>
           </div>
 
           <div v-else class="mx-auto max-w-4xl">
@@ -1997,11 +2006,29 @@ onBeforeUnmount(() => {
           v-model="editingMsgText"
           rows="4"
           class="textarea text-xs"
-          placeholder="输入修改后的消息文本…"
+          placeholder="输入修改后的消息文本…（Ctrl/⌘ + Enter 快速保存）"
+          @keydown.ctrl.enter.prevent="submitEditOwnMessage"
+          @keydown.meta.enter.prevent="submitEditOwnMessage"
         ></textarea>
+        <div class="flex items-center justify-between text-[11px] tabular-nums">
+          <span class="text-[var(--muted)]">Ctrl/⌘ + Enter 确认修改</span>
+          <span
+            :class="
+              editingMsgText.trim().length > 4096
+                ? 'font-semibold text-rose-600 dark:text-rose-400'
+                : 'text-[var(--muted)]'
+            "
+          >
+            {{ editingMsgText.trim().length }} / 4096
+          </span>
+        </div>
         <div class="flex justify-end gap-2">
           <button class="btn" @click="editingMsg = null">取消</button>
-          <button class="btn btn-primary" :disabled="editingMsgBusy" @click="submitEditOwnMessage">
+          <button
+            class="btn btn-primary"
+            :disabled="editingMsgBusy || !editingMsgText.trim() || editingMsgText.trim().length > 4096"
+            @click="submitEditOwnMessage"
+          >
             {{ editingMsgBusy ? '保存中…' : '确认修改' }}
           </button>
         </div>
