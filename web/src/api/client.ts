@@ -597,7 +597,7 @@ export const api = {
   retryFailedTask: (id: string) =>
     request<TaskRecord>(`/api/tasks/${id}/retry-failed`, { method: 'POST' }),
   deleteTask: (id: string) => request<{ ok: boolean }>(`/api/tasks/${id}`, { method: 'DELETE' }),
-  batchTasks: (action: 'stop' | 'delete', task_ids: string[]) =>
+  batchTasks: (action: 'stop' | 'delete' | 'resume', task_ids: string[]) =>
     request<{ action: string; succeeded: number; skipped: number; not_found: number }>('/api/tasks/batch', {
       method: 'POST',
       body: JSON.stringify({ action, task_ids }),

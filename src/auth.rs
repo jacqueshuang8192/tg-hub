@@ -745,8 +745,7 @@ pub fn role_allows_route(role: &str, method: &str, raw_path: &str) -> bool {
         || path.starts_with("/system/mysql")
         || path.starts_with("/system/metrics")
         || path.starts_with("/system/auto-deletes")
-        || path.starts_with("/system/storage/clean")
-        || path.starts_with("/system/storage/compact")
+        || path.starts_with("/system/storage")
         || (path == "/logs" && method == "DELETE")
         || path == "/notifications/test"
         || path == "/notifications/daily-digest"
@@ -754,7 +753,9 @@ pub fn role_allows_route(role: &str, method: &str, raw_path: &str) -> bool {
         || path.starts_with("/notifications/event-webhook-logs")
         || path == "/settings/translate-test"
         || (path.starts_with("/accounts/")
-            && (path.ends_with("/2fa") || path.ends_with("/devices/kick")))
+            && (path.ends_with("/2fa")
+                || path.ends_with("/devices")
+                || path.ends_with("/devices/kick")))
     {
         return false;
     }

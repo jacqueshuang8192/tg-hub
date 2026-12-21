@@ -779,9 +779,10 @@ pub async fn batch_tasks(
     let action = match req.action.trim().to_ascii_lowercase().as_str() {
         "stop" => "stop",
         "delete" => "delete",
+        "resume" => "resume",
         _ => {
             return Err(AppError::bad_request(
-                "不支持的批量任务操作，请使用 stop 或 delete",
+                "不支持的批量任务操作，请使用 stop、resume 或 delete",
             ));
         }
     };
@@ -845,6 +846,30 @@ pub async fn batch_tasks(
                     "批量停止任务",
                     "成功",
                     &format!("已向 {succeeded} 个勾选的运行中任务发送停止指令（跳过非运行 {skipped} 项）"),
+                    &principal.username,
+                );
+            }
+        }
+        "resume" => {
+            for task in &existing_tasks {
+                if state.tasks.is_running(&task.id)
+                    || !crate::tasks::can_resume_task_status(&task.status)
+                {
+                    skipped += 1;
+                    continue;
+                }
+                if state.tasks.resume_task(&task.id).is_ok() {
+                    succeeded += 1;
+                } else {
+                    skipped += 1;
+                }
+            }
+            if succeeded > 0 {
+                state.tasks.append_audit_log(
+                    "-",
+                    "批量恢复任务",
+                    "成功",
+                    &format!("已恢复执行 {succeeded} 条勾选任务（跳过运行中/已完成或无法恢复 {skipped} 项）"),
                     &principal.username,
                 );
             }

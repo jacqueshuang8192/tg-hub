@@ -179,11 +179,7 @@ async function saveEditedSchedule() {
       nextPayload.active_end = aEnd || null
     }
     const nextRunAt = editSchedKind.value === 'once' ? editSchedRunAt.value.replace('T', ' ') : ''
-    const scheduleRescheduled =
-      job.schedule_kind !== editSchedKind.value ||
-      (editSchedKind.value === 'once' &&
-        (job.run_at || '').trim().replace('T', ' ') !== nextRunAt.trim())
-    await api.saveSchedule({
+    const saved = await api.saveSchedule({
       id: job.id,
       name: editSchedName.value.trim(),
       job_type: job.job_type,
@@ -195,10 +191,12 @@ async function saveEditedSchedule() {
     })
     await refreshSchedules()
     editingSched.value = null
+    const wasReset = Boolean(job.last_run_at) && !saved.last_run_at
+    const nextHint = saved.next_run_at ? `（下次触发：${saved.next_run_at}）` : ''
     toast(
-      scheduleRescheduled
-        ? '定时计划已更新（已按新排期重置下次触发）'
-        : '定时计划已更新（原执行记录已保留）',
+      wasReset
+        ? `定时计划已按新排期重置${nextHint}`
+        : `定时计划已更新${nextHint || '（原执行记录已保留）'}`,
       'success',
     )
   } catch (e: any) {
@@ -290,6 +288,9 @@ function isFinishedStatus(status: string): boolean {
 const runningCount = computed(
   () => store.tasks.filter((t) => ['执行中', '正在停止'].includes(t.status)).length,
 )
+const recoverableCount = computed(
+  () => store.tasks.filter((t) => canResumeTask(t)).length,
+)
 const finishedCount = computed(
   () => store.tasks.filter((t) => isFinishedStatus(t.status)).length,
 )
@@ -351,6 +352,9 @@ const selectedTasksList = computed(() =>
 const selectedRunningIds = computed(() =>
   selectedTasksList.value.filter((t) => ['执行中', '正在停止'].includes(t.status)).map((t) => t.id),
 )
+const selectedResumableIds = computed(() =>
+  selectedTasksList.value.filter((t) => canResumeTask(t)).map((t) => t.id),
+)
 const selectedDeletableIds = computed(() =>
   selectedTasksList.value.filter((t) => !['执行中', '正在停止'].includes(t.status)).map((t) => t.id),
 )
@@ -396,6 +400,30 @@ async function batchStopSelectedTasks() {
     selectedTaskIds.value = new Set()
   } catch (e: any) {
     toast(e.message || '批量停止任务失败', 'error')
+  } finally {
+    batchTaskBusy.value = false
+  }
+}
+
+async function batchResumeSelectedTasks() {
+  const ids = selectedResumableIds.value
+  if (ids.length === 0 || batchTaskBusy.value) return
+  const ok = await askConfirm({
+    title: `批量恢复 ${ids.length} 条可续跑任务`,
+    message: '将对已勾选的已中断/已停止/含失败任务执行断点续跑（自动跳过已完成和结果未知项，已完成任务不会被重复执行）。确认恢复？',
+    confirmText: `确认批量恢复 (${ids.length})`,
+  })
+  if (!ok) return
+  batchTaskBusy.value = true
+  try {
+    const res = await api.batchTasks('resume', ids)
+    toast(
+      `已恢复执行 ${res.succeeded} 条勾选任务${res.skipped > 0 ? `（跳过不可恢复/运行中 ${res.skipped} 项）` : ''}`,
+      res.succeeded > 0 ? 'success' : 'info',
+    )
+    selectedTaskIds.value = new Set()
+  } catch (e: any) {
+    toast(e.message || '批量恢复任务失败', 'error')
   } finally {
     batchTaskBusy.value = false
   }
@@ -1056,7 +1084,14 @@ onBeforeUnmount(() => {
             </tr>
             <tr v-else-if="filteredSchedules.length === 0">
               <td :colspan="store.role !== 'support' ? 7 : 6" class="py-8 text-center text-xs text-[var(--muted)]">
-                当前筛选条件下没有匹配的定时计划
+                <span>当前筛选条件下没有匹配的定时计划</span>
+                <button
+                  type="button"
+                  class="ml-2 cursor-pointer font-medium text-[var(--accent)] hover:underline"
+                  @click="schedSearch = ''; schedStatusFilter = 'all'; schedTypeFilter = 'all'"
+                >
+                  重置筛选
+                </button>
               </td>
             </tr>
             <tr v-for="j in filteredSchedules" :key="j.id">
@@ -1191,7 +1226,7 @@ onBeforeUnmount(() => {
               :class="{ 'segmented-btn-active': statusFilter === 'running' }"
               @click="statusFilter = 'running'"
             >
-              运行中
+              运行中 <span v-if="runningCount > 0" class="ml-0.5 tabular-nums opacity-80">({{ runningCount }})</span>
             </button>
             <button
               type="button"
@@ -1199,7 +1234,7 @@ onBeforeUnmount(() => {
               :class="{ 'segmented-btn-active': statusFilter === 'recoverable' }"
               @click="statusFilter = 'recoverable'"
             >
-              待恢复
+              待恢复 <span v-if="recoverableCount > 0" class="ml-0.5 tabular-nums opacity-80">({{ recoverableCount }})</span>
             </button>
             <button
               type="button"
@@ -1207,7 +1242,7 @@ onBeforeUnmount(() => {
               :class="{ 'segmented-btn-active': statusFilter === 'finished' }"
               @click="statusFilter = 'finished'"
             >
-              已结束
+              已结束 <span v-if="finishedCount > 0" class="ml-0.5 tabular-nums opacity-80">({{ finishedCount }})</span>
             </button>
           </div>
           <div class="relative w-60">
@@ -1273,7 +1308,7 @@ onBeforeUnmount(() => {
             已勾选 {{ selectedTasksList.length }} 条任务
           </span>
           <span class="text-[11px] text-[var(--ink-secondary)] tabular-nums">
-            （运行中 {{ selectedRunningIds.length }} · 可删除 {{ selectedDeletableIds.length }}）
+            （运行中 {{ selectedRunningIds.length }} · 可续跑 {{ selectedResumableIds.length }} · 可删除 {{ selectedDeletableIds.length }}）
           </span>
           <button
             v-if="selectableFilteredTasks.length > selectedTasksList.length"
@@ -1285,6 +1320,16 @@ onBeforeUnmount(() => {
           </button>
         </div>
         <div class="flex flex-wrap items-center gap-1.5">
+          <button
+            v-if="selectedResumableIds.length > 0"
+            type="button"
+            class="btn btn-primary btn-xs"
+            :disabled="batchTaskBusy"
+            @click="batchResumeSelectedTasks"
+          >
+            <Play class="h-3 w-3" />
+            批量恢复 ({{ selectedResumableIds.length }})
+          </button>
           <button
             v-if="selectedRunningIds.length > 0"
             type="button"
@@ -1342,7 +1387,17 @@ onBeforeUnmount(() => {
           </thead>
           <tbody>
             <tr v-if="filtered.length === 0">
-              <td colspan="8" class="py-12 text-center text-xs text-[var(--muted)]">暂无匹配的任务记录</td>
+              <td colspan="8" class="py-12 text-center text-xs text-[var(--muted)]">
+                <span>暂无匹配的任务记录</span>
+                <button
+                  v-if="hasTaskFilters"
+                  type="button"
+                  class="ml-2 cursor-pointer font-medium text-[var(--accent)] hover:underline"
+                  @click="resetTaskFilters"
+                >
+                  重置筛选
+                </button>
+              </td>
             </tr>
             <tr
               v-for="t in taskPageRows"

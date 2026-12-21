@@ -27192,3 +27192,151 @@ fn test_r160_save_settings_preserves_masked_secrets_and_allows_clear_or_override
     preserve_masked_secret_on_save(&mut updated, "real-bot-token");
     assert_eq!(updated, "new-real-token");
 }
+
+#[test]
+fn test_r161_ai_summary_balanced_json_and_rbac_devices_storage_parity() {
+    use crate::auth::role_allows_route;
+    use crate::notify::parse_ai_summary_response;
+
+    // 1. 尾注含 {name} 占位符时仍能精确提取平衡 JSON 对象（不被 rfind('}') 破坏）
+    let raw = r##"```json
+{"summary":"客户咨询月付价格","intent_level":"high","suggested_status":"replied","suggested_tags":["#VIP","报价"],"next_action":"发USDT收款码"}
+```
+注：回复客户时可使用 {name} 模板变量自动替换称呼。"##;
+    let parsed = parse_ai_summary_response(raw, "gpt-4o-mini");
+    assert_eq!(parsed.summary, "客户咨询月付价格");
+    assert_eq!(parsed.intent_level, "high");
+    assert_eq!(parsed.suggested_status, "replied");
+    assert_eq!(parsed.suggested_tags, vec!["VIP".to_string(), "报价".to_string()]);
+    assert_eq!(parsed.next_action, "发USDT收款码");
+
+    // 2. RBAC 对齐：/system/storage 与 /accounts/{id}/devices 严格仅限 admin
+    assert!(role_allows_route("admin", "GET", "/api/system/storage"));
+    assert!(!role_allows_route("operator", "GET", "/api/system/storage"));
+    assert!(!role_allows_route("support", "GET", "/api/system/storage"));
+    assert!(role_allows_route("admin", "GET", "/api/accounts/acc1/devices"));
+    assert!(!role_allows_route("operator", "GET", "/api/accounts/acc1/devices"));
+    assert!(!role_allows_route("support", "GET", "/api/accounts/acc1/devices"));
+}
+
+#[tokio::test]
+async fn test_r161_batch_tasks_resume_skips_completed_and_enforces_rbac() {
+    use crate::api::AppState;
+    use crate::api::system::{BatchTasksReq, batch_tasks};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{TaskKind, TaskRecord};
+    use crate::{HistoryClientPool, PhoneLoginManager, TaskManager};
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tg_r161_bt_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_key_r161".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let now = now_str();
+    let done_task = TaskRecord {
+        id: "t-r161-done".into(),
+        name: "已完成群发".into(),
+        kind: TaskKind::Broadcast,
+        status: "已完成".into(),
+        created_at: now.clone(),
+        updated_at: now,
+        hold_until: 0.0,
+        summary: "ok".into(),
+        countdown: String::new(),
+        total: 1,
+        processed: 1,
+        succeeded: 1,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::json!({}),
+        stats: serde_json::json!({}),
+    };
+    storage.create_task(&done_task).unwrap();
+
+    // support 角色不可批量恢复 Broadcast 任务（原子拒绝 403）
+    let support = AuthPrincipal {
+        username: "cs1".into(),
+        role: "support".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let forbid = batch_tasks(
+        State(state.clone()),
+        Extension(support),
+        Json(BatchTasksReq {
+            action: "resume".into(),
+            task_ids: vec!["t-r161-done".into()],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(forbid.to_string().contains("无权") || forbid.to_string().contains("自动回复"));
+
+    // admin 对「已完成」任务调用 batch resume 自动跳过，绝不重复触发
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let Json(res) = batch_tasks(
+        State(state),
+        Extension(admin),
+        Json(BatchTasksReq {
+            action: "resume".into(),
+            task_ids: vec!["t-r161-done".into(), "missing-id".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["action"], "resume");
+    assert_eq!(res["succeeded"], 0);
+    assert_eq!(res["skipped"], 1);
+    assert_eq!(res["not_found"], 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

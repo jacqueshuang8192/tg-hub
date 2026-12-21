@@ -1681,20 +1681,24 @@ pub fn should_retry_webhook_status(http_status: Option<u16>) -> bool {
     }
 }
 
-/// 内部单次投递实现：返回 `Ok(摘要)` 或 `Err((AppError, 可选 HTTP 状态码用于判断是否重试))`。
+/// 内部单次投递实现：返回 `Ok(摘要)` 或 `Err((AppError, 可选 HTTP 状态码, 可选失败流水 ID))`。
 async fn send_business_event_webhook_once(
     settings: &AppSettings,
     event: &str,
     data: serde_json::Value,
-) -> Result<String, (AppError, Option<u16>)> {
+) -> Result<String, (AppError, Option<u16>, Option<String>)> {
     let url = settings.event_webhook_url.trim();
     if url.is_empty() {
-        return Err((AppError::bad_request("请先填写外部业务事件 Webhook URL"), Some(400)));
+        return Err((
+            AppError::bad_request("请先填写外部业务事件 Webhook URL"),
+            Some(400),
+            None,
+        ));
     }
-    validate_webhook_url(url).map_err(|e| (e, Some(400)))?;
+    validate_webhook_url(url).map_err(|e| (e, Some(400), None))?;
     validate_webhook_resolved_ips(url)
         .await
-        .map_err(|e| (e, Some(400)))?;
+        .map_err(|e| (e, Some(400), None))?;
 
     let started = Instant::now();
     let safe_url = redact_webhook_url_for_log(url);
@@ -1705,10 +1709,15 @@ async fn send_business_event_webhook_once(
         "timestamp": chrono::Utc::now().to_rfc3339(),
         "data": data,
     });
-    let body_bytes = serde_json::to_vec(&envelope)
-        .map_err(|e| (AppError::internal(format!("序列化业务事件失败: {e}")), Some(400)))?;
+    let body_bytes = serde_json::to_vec(&envelope).map_err(|e| {
+        (
+            AppError::internal(format!("序列化业务事件失败: {e}")),
+            Some(400),
+            None,
+        )
+    })?;
 
-    let client = build_http_client_for_url(settings, url).map_err(|e| (e, Some(400)))?;
+    let client = build_http_client_for_url(settings, url).map_err(|e| (e, Some(400), None))?;
     let mut req = client
         .post(url)
         .header("Content-Type", "application/json")
@@ -1725,8 +1734,9 @@ async fn send_business_event_webhook_once(
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
             let msg = format!("业务事件 Webhook 投递失败: {}", e.without_url());
+            let rec_id = uuid::Uuid::new_v4().to_string();
             record_webhook_delivery(WebhookDeliveryRecord {
-                id: uuid::Uuid::new_v4().to_string(),
+                id: rec_id.clone(),
                 time: crate::storage::now_str(),
                 event: event.to_string(),
                 url: safe_url,
@@ -1737,12 +1747,13 @@ async fn send_business_event_webhook_once(
                 data,
                 replayed: false,
             });
-            return Err((AppError::bad_request(msg), None));
+            return Err((AppError::bad_request(msg), None, Some(rec_id)));
         }
         Err(_) => {
             let msg = "业务事件 Webhook 投递超时 (12s)".to_string();
+            let rec_id = uuid::Uuid::new_v4().to_string();
             record_webhook_delivery(WebhookDeliveryRecord {
-                id: uuid::Uuid::new_v4().to_string(),
+                id: rec_id.clone(),
                 time: crate::storage::now_str(),
                 event: event.to_string(),
                 url: safe_url,
@@ -1753,7 +1764,7 @@ async fn send_business_event_webhook_once(
                 data,
                 replayed: false,
             });
-            return Err((AppError::bad_request(msg), None));
+            return Err((AppError::bad_request(msg), None, Some(rec_id)));
         }
     };
     let status = resp.status();
@@ -1761,8 +1772,9 @@ async fn send_business_event_webhook_once(
     if !status.is_success() {
         let snippet = read_bounded_error_snippet(resp, 160).await;
         let msg = format!("业务事件 Webhook 返回 HTTP {code}: {snippet}");
+        let rec_id = uuid::Uuid::new_v4().to_string();
         record_webhook_delivery(WebhookDeliveryRecord {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: rec_id.clone(),
             time: crate::storage::now_str(),
             event: event.to_string(),
             url: safe_url,
@@ -1773,7 +1785,7 @@ async fn send_business_event_webhook_once(
             data,
             replayed: false,
         });
-        return Err((AppError::bad_request(msg), Some(code)));
+        return Err((AppError::bad_request(msg), Some(code), Some(rec_id)));
     }
     record_webhook_delivery(WebhookDeliveryRecord {
         id: uuid::Uuid::new_v4().to_string(),
@@ -1798,10 +1810,10 @@ pub async fn send_business_event_webhook(
 ) -> AppResult<String> {
     send_business_event_webhook_once(settings, event, data)
         .await
-        .map_err(|(err, _)| err)
+        .map_err(|(err, _, _)| err)
 }
 
-/// 非阻塞异步投递结构化 JSON 业务事件（若未配置 URL 或未订阅该事件则静默忽略；遇到瞬态网络/5xx/429 错误 2 秒后自动重试一次）。
+/// 非阻塞异步投递结构化 JSON 业务事件（若未配置 URL 或未订阅该事件则静默忽略；遇到瞬态网络/5xx/429 错误 2 秒后自动重试一次并在成功后自动回标原失败流水为已补发）。
 pub fn emit_business_event_async(
     storage: std::sync::Arc<Storage>,
     event: impl Into<String>,
@@ -1822,14 +1834,21 @@ pub fn emit_business_event_async(
         }
         match send_business_event_webhook_once(&settings, &event, data.clone()).await {
             Ok(_) => {}
-            Err((e, code)) if should_retry_webhook_status(code) => {
+            Err((e, code, first_rec_id)) if should_retry_webhook_status(code) => {
                 tracing::warn!("business event webhook [{event}] transient failure ({e}), retrying once in 2s");
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                if let Err((e2, _)) = send_business_event_webhook_once(&settings, &event, data).await {
-                    tracing::warn!("business event webhook [{event}] retry failed: {e2}");
+                match send_business_event_webhook_once(&settings, &event, data).await {
+                    Ok(_) => {
+                        if let Some(ref rid) = first_rec_id {
+                            mark_webhook_delivery_replayed(rid);
+                        }
+                    }
+                    Err((e2, _, _)) => {
+                        tracing::warn!("business event webhook [{event}] retry failed: {e2}");
+                    }
                 }
             }
-            Err((e, _)) => {
+            Err((e, _, _)) => {
                 tracing::warn!("business event webhook [{event}] failed: {e}");
             }
         }
@@ -1849,7 +1868,39 @@ pub struct InboxSummaryResult {
     pub model: String,
 }
 
-/// 解析大模型返回的对话摘要 JSON（兼容 ```json 代码块包裹与非严格格式降级）。
+/// 从带前后说明文字的文本中扫描提取首个花括号配对平衡的 JSON 对象片段（防止尾部注释含 `{name}` 导致 `rfind('}')` 切坏）。
+fn extract_balanced_json_object(s: &str) -> Option<&str> {
+    let start = s.find('{')?;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escape = false;
+    for (rel, ch) in s[start..].char_indices() {
+        if in_str {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&s[start..=start + rel]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 解析大模型返回的对话摘要 JSON（兼容 ```json 代码块包裹、尾注含 `{变量}` 与非严格格式降级）。
 pub fn parse_ai_summary_response(raw: &str, model: &str) -> InboxSummaryResult {
     let no_think = strip_reasoning_think_blocks(raw);
     let cleaned = no_think
@@ -1859,11 +1910,7 @@ pub fn parse_ai_summary_response(raw: &str, model: &str) -> InboxSummaryResult {
         .trim_start_matches("```")
         .trim_end_matches("```")
         .trim();
-    let json_slice = if let (Some(l), Some(r)) = (cleaned.find('{'), cleaned.rfind('}')) {
-        if r >= l { &cleaned[l..=r] } else { cleaned }
-    } else {
-        cleaned
-    };
+    let json_slice = extract_balanced_json_object(cleaned).unwrap_or(cleaned);
 
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_slice) {
         let summary = v
