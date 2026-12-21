@@ -3,10 +3,11 @@
  * 群组资产库（Group Directory）：跨账号聚合全部已加群缓存与历史发送成功率，
  * 支持查看多号同群重合覆盖、自定义群业务标签/备注、以及防撞车一键带入批量群发或线索采集。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   ArrowRightLeft,
   BookmarkPlus,
+  ChevronDown,
   Copy,
   Crosshair,
   Download,
@@ -36,21 +37,38 @@ import { askConfirm, refreshPresets, store, toast } from '../stores/app'
 
 const emit = defineEmits<{ (e: 'navigate', tab: string): void }>()
 
+const moreActionsOpen = ref(false)
+const moreActionsRef = ref<HTMLElement | null>(null)
+
 useEscapeKey(
   () =>
     Boolean(
-      showTagManageModal.value ||
+      moreActionsOpen.value ||
+        showTagManageModal.value ||
         showSavePresetModal.value ||
         inspectEntry.value ||
         editingEntry.value,
     ),
   () => {
-    if (showTagManageModal.value) showTagManageModal.value = false
+    if (moreActionsOpen.value) moreActionsOpen.value = false
+    else if (showTagManageModal.value) showTagManageModal.value = false
     else if (showSavePresetModal.value) showSavePresetModal.value = false
     else if (inspectEntry.value) inspectEntry.value = null
     else if (editingEntry.value) editingEntry.value = null
   },
 )
+
+function onDocumentPointerDown(ev: MouseEvent) {
+  if (!moreActionsOpen.value) return
+  const el = moreActionsRef.value
+  if (el && ev.target instanceof Node && !el.contains(ev.target)) {
+    moreActionsOpen.value = false
+  }
+}
+
+onBeforeUnmount(() => {
+  document.removeEventListener('mousedown', onDocumentPointerDown)
+})
 
 const loading = ref(false)
 let loadDirSeq = 0
@@ -287,6 +305,7 @@ function jumpToAccount(phone: string) {
 }
 
 onMounted(() => {
+  document.addEventListener('mousedown', onDocumentPointerDown)
   consumePresetFilter()
   loadDirectory(true)
 })
@@ -955,59 +974,6 @@ function exportDirectoryCsv() {
               {{ refreshingAll ? '同步中…' : '全号同步群缓存' }}
             </button>
             <button
-              class="btn btn-xs"
-              :disabled="leavingBusy || overlapCandidates.length === 0"
-              title="对多号重合群仅保留 1 个最健康可发账号，其余冗余非群主账号自动退群防撞车"
-              @click="dedupOverlappingGroups"
-            >
-              <Scissors class="h-3 w-3" />
-              重合群精简 ({{ overlapCandidates.length }})
-            </button>
-            <button
-              class="btn btn-xs"
-              :disabled="publicLinksInScope.length === 0"
-              title="复制所选或当前筛选公开群/频道的去重 t.me 链接到剪贴板"
-              @click="copyPublicLinks"
-            >
-              <Copy class="h-3 w-3" />
-              复制公开链接 ({{ publicLinksInScope.length }})
-            </button>
-            <button
-              class="btn btn-xs"
-              :disabled="filtered.length === 0"
-              title="导出当前筛选或勾选的群组资产为 Excel 友好 CSV"
-              @click="exportDirectoryCsv"
-            >
-              <Download class="h-3 w-3" />
-              {{ selectedIds.size > 0 ? `导出选中 CSV (${selectedIds.size})` : '导出 CSV' }}
-            </button>
-            <button
-              class="btn btn-xs"
-              :disabled="filtered.length === 0"
-              title="按「每群 1 健康可发号防撞车」保存为可复用群发目标预设，供批量群发或定时群发一键调用"
-              @click="openSavePresetModal"
-            >
-              <BookmarkPlus class="h-3 w-3" />
-              存为群发预设
-            </button>
-            <button
-              class="btn btn-xs"
-              :disabled="filtered.length === 0"
-              title="提取所选或当前筛选公开群的 t.me 链接一键带入「批量加群」，快速让新号镜像同步老号群矩阵"
-              @click="sendSelectedToJoinGroups"
-            >
-              <UserPlus class="h-3 w-3" />
-              {{ selectedIds.size > 0 ? `新号同步加群 (${selectedIds.size})` : '带入批量加群' }}
-            </button>
-            <button
-              class="btn btn-xs"
-              :disabled="filtered.length === 0"
-              @click="sendSelectedToScrape"
-            >
-              <Crosshair class="h-3 w-3" />
-              {{ selectedIds.size > 0 ? `带入采集 (${selectedIds.size})` : '带入线索采集' }}
-            </button>
-            <button
               class="btn btn-primary btn-xs"
               :disabled="filtered.length === 0"
               title="为每个所选群组自动分配 1 个最健康可发账号带入「批量群发」，并自动开启跨号同群防撞车"
@@ -1017,9 +983,94 @@ function exportDirectoryCsv() {
               {{
                 selectedIds.size > 0
                   ? `防撞车带入群发 (${selectedIds.size})`
-                  : `全部防撞车带入群发 (${filtered.length})`
+                  : `防撞车带入群发 (${filtered.length})`
               }}
             </button>
+            <div ref="moreActionsRef" class="relative">
+              <button
+                type="button"
+                class="btn btn-xs"
+                :aria-expanded="moreActionsOpen"
+                @click="moreActionsOpen = !moreActionsOpen"
+              >
+                <span>更多操作</span>
+                <ChevronDown
+                  class="h-3 w-3 opacity-70 transition-transform"
+                  :class="moreActionsOpen ? 'rotate-180' : ''"
+                />
+              </button>
+              <div
+                v-if="moreActionsOpen"
+                class="absolute right-0 top-full z-30 mt-1.5 w-52 rounded-[8px] border border-[var(--line)] bg-[var(--surface)] p-1 shadow-lg"
+              >
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                  :disabled="filtered.length === 0"
+                  title="提取所选或当前筛选公开群的 t.me 链接一键带入「批量加群」，快速让新号镜像同步老号群矩阵"
+                  @click="moreActionsOpen = false; sendSelectedToJoinGroups()"
+                >
+                  <UserPlus class="h-3.5 w-3.5 text-[var(--accent)]" />
+                  <span>{{ selectedIds.size > 0 ? `新号同步加群 (${selectedIds.size})` : '带入批量加群' }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                  :disabled="filtered.length === 0"
+                  @click="moreActionsOpen = false; sendSelectedToScrape()"
+                >
+                  <Crosshair class="h-3.5 w-3.5 text-[var(--muted)]" />
+                  <span>{{ selectedIds.size > 0 ? `带入线索采集 (${selectedIds.size})` : '带入线索采集' }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                  :disabled="filtered.length === 0"
+                  title="按「每群 1 健康可发号防撞车」保存为可复用群发目标预设，供批量群发或定时群发一键调用"
+                  @click="moreActionsOpen = false; openSavePresetModal()"
+                >
+                  <BookmarkPlus class="h-3.5 w-3.5 text-[var(--muted)]" />
+                  <span>存为群发目标预设</span>
+                </button>
+                <div class="my-1 border-t border-[var(--line-subtle)]" />
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                  :disabled="leavingBusy || overlapCandidates.length === 0"
+                  title="对多号重合群仅保留 1 个最健康可发账号，其余冗余非群主账号自动退群防撞车"
+                  @click="moreActionsOpen = false; dedupOverlappingGroups()"
+                >
+                  <span class="flex items-center gap-2">
+                    <Scissors class="h-3.5 w-3.5 text-amber-500" />
+                    <span>重合群精简</span>
+                  </span>
+                  <span class="tabular-nums text-[11px] text-[var(--muted)]">{{ overlapCandidates.length }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                  :disabled="publicLinksInScope.length === 0"
+                  title="复制所选或当前筛选公开群/频道的去重 t.me 链接到剪贴板"
+                  @click="moreActionsOpen = false; copyPublicLinks()"
+                >
+                  <span class="flex items-center gap-2">
+                    <Copy class="h-3.5 w-3.5 text-[var(--muted)]" />
+                    <span>复制公开链接</span>
+                  </span>
+                  <span class="tabular-nums text-[11px] text-[var(--muted)]">{{ publicLinksInScope.length }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                  :disabled="filtered.length === 0"
+                  title="导出当前筛选或勾选的群组资产为 Excel 友好 CSV"
+                  @click="moreActionsOpen = false; exportDirectoryCsv()"
+                >
+                  <Download class="h-3.5 w-3.5 text-[var(--muted)]" />
+                  <span>{{ selectedIds.size > 0 ? `导出选中 CSV (${selectedIds.size})` : '导出全部筛选 CSV' }}</span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
 

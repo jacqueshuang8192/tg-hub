@@ -43,7 +43,8 @@ pub(crate) use broadcast_tasks::{
 #[cfg(test)]
 pub(crate) use direct_tasks::{
     BoundedSeenSet, DirectSendGate, direct_task_final_status, evaluate_direct_send_gate,
-    parse_direct_list_target, should_retry_direct_recipient_on_sender_failover,
+    parse_direct_list_target, precheck_direct_send_gate,
+    should_release_dedup_on_direct_outcome, should_retry_direct_recipient_on_sender_failover,
 };
 pub use growth_ops_tasks::{
     CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig, SpamAppealTaskConfig,

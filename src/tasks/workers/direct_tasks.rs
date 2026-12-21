@@ -67,6 +67,59 @@ pub(crate) fn should_retry_direct_recipient_on_sender_failover(
     item_state != "结果未知" && remaining_recoverable > 0
 }
 
+/// 只读前置门禁：在选发送号、条间休眠与调用 `ResolveUsername` RPC 之前快速判定是否必然跳过
+/// （命中全局黑名单、防重账本已存在、或追单模式下客户已回复/已转化/已忽略），避免对已跳过目标白等几十秒并白耗限流配额。
+/// 注意：实际发送前仍保留原子 `evaluate_direct_send_gate`（`dedup_reserve`）防并发竞态。
+pub(crate) fn precheck_direct_send_gate(
+    storage: &crate::storage::Storage,
+    user_id: i64,
+    use_ledger: bool,
+    followup_mode: bool,
+) -> crate::error::AppResult<DirectSendGate> {
+    if followup_mode {
+        if storage.dedup_is_blacklisted(user_id)? {
+            return Ok(DirectSendGate::Skip("位于全局黑名单，追单已拦截".to_string()));
+        }
+        if let Ok(Some(lead)) = storage.get_lead_by_user_id(user_id) {
+            if matches!(lead.status.as_str(), "replied" | "converted" | "ignored") {
+                return Ok(DirectSendGate::Skip(format!(
+                    "CRM 状态为「{}」，二次追单自动跳过以免打扰",
+                    lead.status
+                )));
+            }
+        }
+        return Ok(DirectSendGate::Allow);
+    }
+    if use_ledger {
+        if storage.dedup_contains(user_id)? {
+            return Ok(DirectSendGate::Skip(
+                "全局防重账本或黑名单显示已触达/已屏蔽".to_string(),
+            ));
+        }
+        return Ok(DirectSendGate::Allow);
+    }
+    if storage.dedup_is_blacklisted(user_id)? {
+        return Ok(DirectSendGate::Skip("位于全局黑名单，已强制拦截发送".to_string()));
+    }
+    Ok(DirectSendGate::Allow)
+}
+
+/// 判定某次单发结果是否应当释放本次 `dedup_reserve` 写入的 `pending` 占位：
+/// - `Sent` 已成功送达（应转 `sent`，不释放）；
+/// - `StopWithReason("结果未知", _)` 属不确定网络中断（必须保留 `pending` 防重复发送）；
+/// - 其余明确未送达结局（含 `FailedContinue` 明确 RPC 拒收、`Stopped`、`Skipped`、`FloodCooldown` 等）一律释放 `pending`，
+///   避免无效/待确认计数虚高并防止被误锁死。
+pub(crate) fn should_release_dedup_on_direct_outcome(outcome: &DirectSendOutcome) -> bool {
+    match outcome {
+        DirectSendOutcome::Sent(_) => false,
+        DirectSendOutcome::StopWithReason(st, _) => st != "结果未知",
+        DirectSendOutcome::Stopped
+        | DirectSendOutcome::Skipped(_)
+        | DirectSendOutcome::FailedContinue(_)
+        | DirectSendOutcome::FloodCooldown { .. } => true,
+    }
+}
+
 /// 统一执行私信投递前的黑名单 / 全局防重账本 / 二次追单 CRM 状态门禁：
 /// - 无论 `use_ledger` 是否开启，全局黑名单始终最高优先级强制拦截，绝不向已拉黑目标发信；
 /// - `followup_mode == true` 时放行历史已触达沉默线索，但拦截黑名单与 CRM 已回复/已转化/已忽略客户；
@@ -170,9 +223,9 @@ fn try_recruit_standby_sender(
     true
 }
 
-/// 规范化批量指定名单中的单行目标（剥离 BOM/零宽字符、大小写不敏感 `t.me`/`telegram.me`/`telegram.dog`/`www.` 与 `@` 前缀）。
+/// 规范化批量指定名单中的单行目标（剥离 BOM/零宽字符、常见列表序号/项目符号、括号包裹、`tg://resolve?domain=`、大小写不敏感 `t.me`/`telegram.me`/`telegram.dog`/`www.` 与 `@` 前缀）。
 pub(crate) fn parse_direct_list_target(raw: &str) -> Option<String> {
-    let cleaned = raw
+    let mut s = raw
         .trim()
         .trim_matches(|c: char| {
             matches!(
@@ -181,10 +234,56 @@ pub(crate) fn parse_direct_list_target(raw: &str) -> Option<String> {
             )
         })
         .trim();
-    if cleaned.is_empty() {
+    if s.is_empty() {
         return None;
     }
-    let mut s = cleaned;
+    // 剥离常见项目符号（`- `, `* `, `• `）或数字序号前缀（`1. `, `2) `, `3、`, `4：`）
+    loop {
+        let before = s;
+        if let Some(rest) = s
+            .strip_prefix("- ")
+            .or_else(|| s.strip_prefix("* "))
+            .or_else(|| s.strip_prefix("• "))
+            .or_else(|| s.strip_prefix("· "))
+        {
+            s = rest.trim_start();
+        } else {
+            let digits_end = s
+                .bytes()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            if digits_end > 0 && digits_end < s.len() {
+                let after_digits = &s[digits_end..];
+                if let Some(rest) = after_digits
+                    .strip_prefix('.')
+                    .or_else(|| after_digits.strip_prefix(')'))
+                    .or_else(|| after_digits.strip_prefix('、'))
+                    .or_else(|| after_digits.strip_prefix('）'))
+                    .or_else(|| after_digits.strip_prefix(':'))
+                    .or_else(|| after_digits.strip_prefix('：'))
+                {
+                    if !rest.trim().is_empty() {
+                        s = rest.trim_start();
+                    }
+                }
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    // 剥离包裹引号/括号（如 `(@alice)`、`（@alice）`、`"@alice"`、`<'https://t.me/alice'>`）
+    s = s
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | '(' | ')' | '（' | '）' | '[' | ']' | '<' | '>' | '《' | '》'
+            )
+        })
+        .trim();
+    if s.is_empty() {
+        return None;
+    }
     fn strip_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
         let head = input.get(..prefix.len())?;
         if head.eq_ignore_ascii_case(prefix) {
@@ -192,6 +291,26 @@ pub(crate) fn parse_direct_list_target(raw: &str) -> Option<String> {
         } else {
             None
         }
+    }
+    // 支持 `tg://resolve?domain=alice` 深链
+    if let Some(rest) = strip_ci(s, "tg://resolve") {
+        let query = rest.trim_start_matches('/').trim_start_matches('?');
+        for pair in query.split('&') {
+            if let Some(val) = strip_ci(pair.trim(), "domain=") {
+                let dom = val
+                    .trim_start_matches('@')
+                    .split(['/', '?', '#', ',', ' ', '\t', ')', '）', '>', '"', '\''])
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                return if dom.is_empty() {
+                    None
+                } else {
+                    Some(dom.to_string())
+                };
+            }
+        }
+        return None;
     }
     for p in ["https://", "http://"] {
         if let Some(rest) = strip_ci(s, p) {
@@ -210,7 +329,7 @@ pub(crate) fn parse_direct_list_target(raw: &str) -> Option<String> {
     }
     s = s.trim_start_matches('@');
     let token = s
-        .split(['/', '?', '#', ',', ' ', '\t'])
+        .split(['/', '?', '#', ',', '，', ';', '；', ' ', '\t', ')', '）', '>', '"', '\''])
         .next()
         .unwrap_or("")
         .trim();
@@ -624,7 +743,10 @@ pub(super) async fn run_direct(
                                 prog.unavailable += 1;
                                 continue;
                             };
-                            if uid == reader_uid || !seen_uid.insert(uid) {
+                            if uid == reader_uid
+                                || !seen_uid.insert(uid)
+                                || skip_keys_prod.contains(&format!("user:{uid}"))
+                            {
                                 prog.duplicate += 1;
                                 continue;
                             }
@@ -947,6 +1069,42 @@ pub(super) async fn run_direct(
                 mgr.save_task_snapshot(&mut t);
             }
             continue;
+        }
+
+        // 只读前置门禁：在选发送号、休眠等待和调用 ResolveUsername RPC 前优先跳过已触达/黑名单/已回复客户，零等待零额外 RPC
+        match precheck_direct_send_gate(&mgr.storage, rec.user_id, use_ledger, cfg.followup_mode) {
+            Ok(DirectSendGate::Allow) => {}
+            Ok(DirectSendGate::Skip(reason)) => {
+                mgr.record_item(
+                    &task.id,
+                    &key,
+                    seq,
+                    &reader_acc.display_label(),
+                    &rec_label,
+                    "跳过",
+                    &reason,
+                );
+                let mut t = lock_or_recover(&task_lock);
+                mgr.recount_task_from_items(&mut t);
+                t.summary = format!(
+                    "已处理 {} · 成功 {} · 失败/跳过 {}",
+                    t.processed,
+                    t.succeeded,
+                    t.failed + t.skipped
+                );
+                mgr.save_task_snapshot(&mut t);
+                continue;
+            }
+            Err(e) => {
+                let mut t = lock_or_recover(&task_lock).clone();
+                mgr.finish_worker(&mut t, "异常结束", &format!("去重库预检失败: {e}"));
+                *task = t;
+                cancel.cancel();
+                for h in producer_handles {
+                    let _ = h.await;
+                }
+                return;
+            }
         }
 
         // 单条收件人的发送/切号接力循环（支持活跃窗口休眠、长时 FloodWait 切号与 7×24 跨日配额自动恢复）
@@ -1581,6 +1739,12 @@ pub(super) async fn run_direct(
                 }
             };
 
+            let release_dedup = use_ledger
+                && !cfg.followup_mode
+                && should_release_dedup_on_direct_outcome(&outcome);
+            if release_dedup {
+                let _ = mgr.storage.dedup_release(rec.user_id);
+            }
             match outcome {
                 DirectSendOutcome::Sent(note) => {
                     sent_any = true;
@@ -1629,9 +1793,6 @@ pub(super) async fn run_direct(
                     break;
                 }
                 DirectSendOutcome::Stopped => {
-                    if use_ledger && !cfg.followup_mode {
-                        let _ = mgr.storage.dedup_release(rec.user_id);
-                    }
                     mgr.record_item(
                         &task.id,
                         &key,
@@ -1644,9 +1805,6 @@ pub(super) async fn run_direct(
                     break 'recv_loop;
                 }
                 DirectSendOutcome::Skipped(note) => {
-                    if use_ledger && !cfg.followup_mode {
-                        let _ = mgr.storage.dedup_release(rec.user_id);
-                    }
                     mgr.record_item(&task.id, &key, seq, &sender_label, &rec_label, "跳过", &note);
                     break;
                 }
@@ -1657,10 +1815,7 @@ pub(super) async fn run_direct(
                     break;
                 }
                 DirectSendOutcome::FloodCooldown { wait_secs, note } => {
-                    // 未实际送达：释放防重占位（追单模式未写入占位则跳过释放），仅将该号置入定时冷却，立刻由号池其余健康号接力发送本条线索
-                    if use_ledger && !cfg.followup_mode {
-                        let _ = mgr.storage.dedup_release(rec.user_id);
-                    }
+                    // 未实际送达：上方已按规则释放防重占位，仅将该号置入定时冷却，立刻由号池其余健康号接力发送本条线索
                     let bounded_wait = wait_secs.min(7 * 86_400);
                     let until = Instant::now()
                         .checked_add(Duration::from_secs(bounded_wait))
@@ -1693,9 +1848,6 @@ pub(super) async fn run_direct(
                     continue;
                 }
                 DirectSendOutcome::StopWithReason(st, note) => {
-                    if use_ledger && !cfg.followup_mode && st != "结果未知" {
-                        let _ = mgr.storage.dedup_release(rec.user_id);
-                    }
                     if st != "结果未知" {
                         mgr.record_account_runtime_issue_from_note(&sender_account_id, &note);
                     }

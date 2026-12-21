@@ -28932,3 +28932,152 @@ async fn test_r172_kb_guards_multilingual_matching_ai_dedup_and_log_json_headers
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_r173_direct_precheck_dedup_release_and_list_target_parser() {
+    use crate::models::LeadPoolEntry;
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::workers::{
+        DirectSendGate, parse_direct_list_target, precheck_direct_send_gate,
+        should_release_dedup_on_direct_outcome,
+    };
+    use crate::telegram::direct_ops::DirectSendOutcome;
+
+    // 1. parse_direct_list_target 支持序号/项目符号、括号包裹与 tg://resolve?domain= 深链
+    assert_eq!(
+        parse_direct_list_target("1. @alice_vip").as_deref(),
+        Some("alice_vip")
+    );
+    assert_eq!(
+        parse_direct_list_target("- tg://resolve?domain=bob_01&start=promo").as_deref(),
+        Some("bob_01")
+    );
+    assert_eq!(
+        parse_direct_list_target("（@charlie_99）").as_deref(),
+        Some("charlie_99")
+    );
+    assert_eq!(
+        parse_direct_list_target("• <https://t.me/dave_dev?start=1>").as_deref(),
+        Some("dave_dev")
+    );
+    assert_eq!(
+        parse_direct_list_target("2、987654321").as_deref(),
+        Some("987654321")
+    );
+    assert_eq!(parse_direct_list_target("tg://resolve?foo=bar"), None);
+
+    // 2. should_release_dedup_on_direct_outcome: FailedContinue 必须释放 pending，结果未知与 Sent 绝不释放
+    assert!(should_release_dedup_on_direct_outcome(
+        &DirectSendOutcome::FailedContinue("USER_PRIVACY_RESTRICTED".into())
+    ));
+    assert!(should_release_dedup_on_direct_outcome(
+        &DirectSendOutcome::Stopped
+    ));
+    assert!(should_release_dedup_on_direct_outcome(
+        &DirectSendOutcome::Skipped("skip".into())
+    ));
+    assert!(should_release_dedup_on_direct_outcome(
+        &DirectSendOutcome::FloodCooldown {
+            wait_secs: 300,
+            note: "flood".into(),
+        }
+    ));
+    assert!(should_release_dedup_on_direct_outcome(
+        &DirectSendOutcome::StopWithReason("失败".into(), "PEER_FLOOD".into())
+    ));
+    assert!(!should_release_dedup_on_direct_outcome(
+        &DirectSendOutcome::StopWithReason("结果未知".into(), "timeout".into())
+    ));
+    assert!(!should_release_dedup_on_direct_outcome(
+        &DirectSendOutcome::Sent("ok".into())
+    ));
+
+    // 3. precheck_direct_send_gate 只读预检：放行时不写库，命中黑名单/防重/CRM 终态时零等待短路
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r173_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+    storage.dedup_add_blacklist(&[2001]).unwrap();
+    assert!(storage.dedup_reserve(2002, 10).unwrap());
+    storage.dedup_mark_sent(2002).unwrap();
+    let now = now_str();
+    storage
+        .upsert_leads(&[
+            LeadPoolEntry {
+                user_id: 2002,
+                username: "silent_u".into(),
+                name: "Silent".into(),
+                phone: String::new(),
+                source_group: String::new(),
+                source: "import".into(),
+                last_seen_label: String::new(),
+                is_premium: false,
+                tag: String::new(),
+                status: "contacted".into(),
+                note: String::new(),
+                follow_up_count: 0,
+                last_contacted_at: now.clone(),
+                last_variant: String::new(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+            LeadPoolEntry {
+                user_id: 2003,
+                username: "replied_u".into(),
+                name: "Replied".into(),
+                phone: String::new(),
+                source_group: String::new(),
+                source: "import".into(),
+                last_seen_label: String::new(),
+                is_premium: false,
+                tag: String::new(),
+                status: "replied".into(),
+                note: String::new(),
+                follow_up_count: 0,
+                last_contacted_at: now.clone(),
+                last_variant: String::new(),
+                created_at: now.clone(),
+                updated_at: now,
+            },
+        ])
+        .unwrap();
+
+    // 新用户 2009 预检放行，且绝不会提前写入 dedup_recipients
+    assert_eq!(
+        precheck_direct_send_gate(&storage, 2009, true, false).unwrap(),
+        DirectSendGate::Allow
+    );
+    assert!(!storage.dedup_contains(2009).unwrap());
+
+    // 黑名单用户无论是否关闭防重账本均被前置拦截
+    assert!(matches!(
+        precheck_direct_send_gate(&storage, 2001, false, false).unwrap(),
+        DirectSendGate::Skip(_)
+    ));
+    assert!(matches!(
+        precheck_direct_send_gate(&storage, 2001, true, true).unwrap(),
+        DirectSendGate::Skip(_)
+    ));
+
+    // 已触达用户 2002：常规模式拦截，追单模式放行
+    assert!(matches!(
+        precheck_direct_send_gate(&storage, 2002, true, false).unwrap(),
+        DirectSendGate::Skip(_)
+    ));
+    assert_eq!(
+        precheck_direct_send_gate(&storage, 2002, true, true).unwrap(),
+        DirectSendGate::Allow
+    );
+
+    // 已回复用户 2003：追单模式必须拦截
+    assert!(matches!(
+        precheck_direct_send_gate(&storage, 2003, true, true).unwrap(),
+        DirectSendGate::Skip(_)
+    ));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

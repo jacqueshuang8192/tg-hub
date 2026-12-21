@@ -1062,16 +1062,7 @@ where
                     format!("{msg}；可能已送达；已停止，未自动重发"),
                 );
             }
-            if matches!(
-                &e,
-                grammers_mtsender::InvocationError::Rpc(rpc)
-                    if matches!(
-                        rpc.name.as_str(),
-                        "USER_PRIVACY_RESTRICTED" | "USER_IS_BLOCKED" | "INPUT_USER_DEACTIVATED" | "PEER_ID_INVALID"
-                    )
-            ) {
-                return DirectSendOutcome::FailedContinue(msg);
-            }
+            // 其余确定性 RPC 拒收（含隐私拦截、拉黑、注销、文本过长等）明确未送达，继续下一目标并释放 pending 防重占位
             DirectSendOutcome::FailedContinue(msg)
         }
     }
