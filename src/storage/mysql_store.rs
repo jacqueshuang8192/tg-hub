@@ -758,6 +758,9 @@ impl MysqlStore {
         let pj = serde_json::to_string(&job.payload).unwrap_or_else(|_| "{}".into());
         let en = if job.enabled { 1i64 } else { 0i64 };
         let safe_name = truncate_chars(&job.name, 255);
+        let safe_run_at = truncate_chars(&job.run_at, 32);
+        let safe_daily_time = truncate_chars(&job.daily_time, 16);
+        let safe_last_run_at = truncate_chars(&job.last_run_at, 32);
         let safe_status = truncate_chars(&job.last_status, 255);
         let mut conn = self.conn()?;
         let params: Vec<Value> = vec![
@@ -765,11 +768,11 @@ impl MysqlStore {
             safe_name.clone().into(),
             job.job_type.clone().into(),
             job.schedule_kind.clone().into(),
-            job.run_at.clone().into(),
-            job.daily_time.clone().into(),
+            safe_run_at.clone().into(),
+            safe_daily_time.clone().into(),
             en.into(),
             pj.clone().into(),
-            job.last_run_at.clone().into(),
+            safe_last_run_at.clone().into(),
             safe_status.clone().into(),
             job.created_at.clone().into(),
             job.updated_at.clone().into(),
@@ -777,11 +780,11 @@ impl MysqlStore {
             safe_name.into(),
             job.job_type.clone().into(),
             job.schedule_kind.clone().into(),
-            job.run_at.clone().into(),
-            job.daily_time.clone().into(),
+            safe_run_at.into(),
+            safe_daily_time.into(),
             en.into(),
             pj.into(),
-            job.last_run_at.clone().into(),
+            safe_last_run_at.into(),
             safe_status.into(),
             job.updated_at.clone().into(),
         ];
@@ -1548,8 +1551,9 @@ impl MysqlStore {
 
     pub fn dedup_mark_sent(&self, user_id: i64) -> AppResult<()> {
         let mut conn = self.conn()?;
+        // 保护并发加入的黑名单记录：飞行中的私信发送完成后绝不将 'blacklist' 覆盖回 'sent'
         conn.exec_drop(
-            "UPDATE dedup_recipients SET status='sent', updated=? WHERE user_id=?",
+            "UPDATE dedup_recipients SET status='sent', updated=? WHERE user_id=? AND status != 'blacklist'",
             (now_str(), user_id),
         )?;
         Ok(())
@@ -1645,7 +1649,12 @@ impl MysqlStore {
     }
 
     pub fn dedup_add_blacklist(&self, user_ids: &[i64]) -> AppResult<usize> {
-        let valid_ids: Vec<i64> = user_ids.iter().copied().filter(|&uid| uid > 0).collect();
+        let mut seen = std::collections::HashSet::new();
+        let valid_ids: Vec<i64> = user_ids
+            .iter()
+            .copied()
+            .filter(|&uid| uid > 0 && seen.insert(uid))
+            .collect();
         if valid_ids.is_empty() {
             return Ok(0);
         }
@@ -1755,7 +1764,8 @@ impl MysqlStore {
                 } else {
                     "sent"
                 };
-                tx.exec_drop(&stmt, (entry.user_id, st, entry.sender_id, &entry.updated))?;
+                let safe_updated = truncate_chars(&entry.updated, 32);
+                tx.exec_drop(&stmt, (entry.user_id, st, entry.sender_id, &safe_updated))?;
                 if tx.affected_rows() > 0 {
                     inserted += 1;
                 }
@@ -2217,6 +2227,15 @@ impl MysqlStore {
         if user_ids.is_empty() || (status.is_none() && tag.is_none()) {
             return Ok(0);
         }
+        let mut seen = std::collections::HashSet::new();
+        let unique_ids: Vec<i64> = user_ids
+            .iter()
+            .copied()
+            .filter(|&uid| uid > 0 && seen.insert(uid))
+            .collect();
+        if unique_ids.is_empty() {
+            return Ok(0);
+        }
         let mut sets = vec!["updated_at = ?"];
         let clean_status = status.map(|st| truncate_chars(st, 32));
         let clean_tag = tag.map(|t| truncate_chars(t, 64));
@@ -2230,9 +2249,10 @@ impl MysqlStore {
         let mut conn = self.conn()?;
         let now = now_str();
         let mut updated = 0usize;
-        for chunk in user_ids.chunks(500) {
+        for chunk in unique_ids.chunks(500) {
             let mut tx = conn.start_transaction(TxOpts::default())?;
             let stmt = tx.prep(&sql)?;
+            let exists_stmt = tx.prep("SELECT 1 FROM lead_pool WHERE user_id = ?")?;
             for &uid in chunk {
                 let mut params: Vec<Value> = vec![now.clone().into()];
                 if let Some(ref st) = clean_status {
@@ -2243,7 +2263,15 @@ impl MysqlStore {
                 }
                 params.push(uid.into());
                 tx.exec_drop(&stmt, params)?;
-                updated += tx.affected_rows() as usize;
+                if tx.affected_rows() > 0 {
+                    updated += 1;
+                } else {
+                    // MySQL 默认返回实际变更行数：同秒幂等更新为相同值时 affected_rows()==0，补查主键存在性与 SQLite 保持一致
+                    let exists: Option<u8> = tx.exec_first(&exists_stmt, (uid,))?;
+                    if exists.is_some() {
+                        updated += 1;
+                    }
+                }
             }
             tx.commit()?;
         }
@@ -2296,7 +2324,13 @@ impl MysqlStore {
              WHERE user_id = ?"
         };
         conn.exec_drop(sql, (&now, &clean_variant, &clean_variant, &now, user_id))?;
-        Ok(conn.affected_rows() > 0)
+        if conn.affected_rows() > 0 {
+            return Ok(true);
+        }
+        // 同秒重复记录非追单触达且状态/变体未变时 MySQL affected_rows()==0，补查主键确认存在性与 SQLite 一致
+        let exists: Option<u8> =
+            conn.exec_first("SELECT 1 FROM lead_pool WHERE user_id = ?", (user_id,))?;
+        Ok(exists.is_some())
     }
 
     pub fn advance_lead_status_if_present(&self, user_id: i64, next_status: &str) -> AppResult<bool> {
@@ -2396,7 +2430,7 @@ impl MysqlStore {
         conn.exec_drop(
             "UPDATE lead_pool
              SET tag = ?, updated_at = ?
-             WHERE LOWER(TRIM(LEADING '#' FROM TRIM(tag))) = LOWER(?)
+             WHERE LOWER(TRIM(TRIM(LEADING '#' FROM TRIM(tag)))) = LOWER(?)
                AND BINARY tag != ?",
             (&safe_to, now_str(), from_tag, &safe_to),
         )?;
@@ -2742,7 +2776,10 @@ impl MysqlStore {
         let mut conn = self.conn()?;
         let val: Option<String> =
             conn.query_first("SELECT value FROM settings WHERE `key` = 'auth_token_version'")?;
-        Ok(val.and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(1))
+        Ok(val
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(1)
+            .max(1))
     }
 
     pub fn bump_token_version(&self) -> AppResult<i64> {
@@ -3124,6 +3161,12 @@ impl MysqlStore {
             if clean_key.id.trim().is_empty() || !Storage::is_restored_api_key_valid(&clean_key) {
                 continue;
             }
+            // 防 key_hash 唯一键冲突：MySQL ON DUPLICATE KEY UPDATE 命中 uk_api_keys_hash 时避免覆写异 ID 既有密钥角色
+            if let Ok(Some(existing)) = self.get_api_key_by_hash(&clean_key.key_hash) {
+                if existing.id != clean_key.id {
+                    continue;
+                }
+            }
             clean_key.allowed_tags = if clean_key.role == "admin" {
                 Vec::new()
             } else {
@@ -3250,9 +3293,13 @@ impl MysqlStore {
                 crate::scheduler::merge_pending_auto_deletes_list(cur, &snap.pending_auto_deletes);
             if valid_count > 0 {
                 if let Ok(raw) = serde_json::to_string(&merged) {
-                    let _ = self.set_meta_value(crate::scheduler::PENDING_AUTO_DELETES_META_KEY, &raw);
+                    if self
+                        .set_meta_value(crate::scheduler::PENDING_AUTO_DELETES_META_KEY, &raw)
+                        .is_ok()
+                    {
+                        report.pending_auto_deletes += valid_count;
+                    }
                 }
-                report.pending_auto_deletes += valid_count;
             }
         }
 
@@ -3271,24 +3318,29 @@ impl MysqlStore {
                         updated_at = ?",
                 )?;
                 for q in chunk {
-                    if q.account_id.trim().is_empty() || q.day.trim().is_empty() {
+                    let clean_aid = q.account_id.trim();
+                    let clean_day = q.day.trim();
+                    if clean_aid.is_empty()
+                        || chrono::NaiveDate::parse_from_str(clean_day, "%Y-%m-%d").is_err()
+                    {
                         continue;
                     }
+                    let safe_updated = truncate_chars(&q.updated_at, 32);
                     tx.exec_drop(
                         &stmt,
                         (
-                            &q.account_id,
-                            &q.day,
+                            clean_aid,
+                            clean_day,
                             q.direct_sent as i64,
                             q.broadcast_sent as i64,
                             q.group_joins as i64,
                             q.group_invites as i64,
-                            &q.updated_at,
+                            &safe_updated,
                             q.direct_sent as i64,
                             q.broadcast_sent as i64,
                             q.group_joins as i64,
                             q.group_invites as i64,
-                            &q.updated_at,
+                            &safe_updated,
                         ),
                     )?;
                     report.daily_quotas += 1;

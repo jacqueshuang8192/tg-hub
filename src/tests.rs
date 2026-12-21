@@ -35798,3 +35798,188 @@ fn test_r210_worker_watermark_and_dedup_claim_guards() {
         "committed slot must remain locked for the rest of the round"
     );
 }
+
+#[test]
+fn test_r211_storage_parity_and_integrity_guards() {
+    use std::io::Write;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r211_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("tasks.jsonl"),
+    )
+    .unwrap();
+
+    // 1. dedup_mark_sent must NOT downgrade concurrent blacklist back to sent
+    assert!(st.dedup_reserve(7001, 100).unwrap());
+    assert_eq!(st.dedup_add_blacklist(&[7001, 7001, 0, -9]).unwrap(), 1);
+    st.dedup_mark_sent(7001).unwrap();
+    assert!(
+        st.dedup_is_blacklisted(7001).unwrap(),
+        "concurrent blacklist entry must survive in-flight dedup_mark_sent"
+    );
+    assert!(st.dedup_reserve(7002, 100).unwrap());
+    st.dedup_mark_sent(7002).unwrap();
+    assert!(!st.dedup_is_blacklisted(7002).unwrap());
+    assert_eq!(
+        st.dedup_lookup_statuses(&[7001, 7002]).unwrap().get(&7002).map(String::as_str),
+        Some("sent")
+    );
+
+    // 2. batch_update_leads_crm deduplicates duplicate IDs & skips <= 0
+    let now = crate::storage::now_str();
+    st.upsert_leads(&[crate::models::LeadPoolEntry {
+        user_id: 8001,
+        username: "u8001".into(),
+        name: "Lead 8001".into(),
+        phone: String::new(),
+        source_group: "G1".into(),
+        source: "scrape".into(),
+        last_seen_label: String::new(),
+        is_premium: false,
+        tag: "old".into(),
+        status: "new".into(),
+        note: String::new(),
+        follow_up_count: 0,
+        last_contacted_at: String::new(),
+        last_variant: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    }])
+    .unwrap();
+    assert_eq!(
+        st.batch_update_leads_crm(&[8001, 8001, 0, -5], Some("replied"), Some("vip"))
+            .unwrap(),
+        1
+    );
+
+    // 3. pick_least_loaded_agent matches assignee case-insensitively and deduplicates case variants
+    st.upsert_dialog_note(&crate::models::DialogNoteRecord {
+        account_id: "acc1".into(),
+        dialog_id: 1,
+        assignee: "alice".into(),
+        note: String::new(),
+        status: "open".into(),
+        follow_up_at: String::new(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    st.upsert_dialog_note(&crate::models::DialogNoteRecord {
+        account_id: "acc1".into(),
+        dialog_id: 2,
+        assignee: "ALICE".into(),
+        note: String::new(),
+        status: "following".into(),
+        follow_up_at: String::new(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    st.upsert_dialog_note(&crate::models::DialogNoteRecord {
+        account_id: "acc1".into(),
+        dialog_id: 3,
+        assignee: "bob".into(),
+        note: String::new(),
+        status: "open".into(),
+        follow_up_at: String::new(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    let picked = st.pick_least_loaded_agent(
+        Some(&["Alice".to_string(), "alice".to_string(), "Bob".to_string()]),
+        None,
+    );
+    assert_eq!(
+        picked.as_deref(),
+        Some("Bob"),
+        "Alice has 2 active dialogs (alice + ALICE) vs Bob's 1"
+    );
+
+    // 4. get_token_version & bump_token_version clamp corrupted <= 0 meta values
+    st.set_meta_value("auth_token_version", "-3").unwrap();
+    assert_eq!(st.get_token_version().unwrap(), 1);
+    assert_eq!(st.bump_token_version().unwrap(), 2);
+
+    // 5. restore_from_backup_zip_safe blocks api_key key_hash collision from elevating role,
+    //    rejects malformed daily_quotas.day, and merges group_annotations cleanly
+    let shared_hash = "a".repeat(64);
+    st.upsert_api_key(&crate::models::ApiKeyRecord {
+        id: "key-existing".into(),
+        name: "Support Key".into(),
+        key_prefix: "tgh_aaaa".into(),
+        key_hash: shared_hash.clone(),
+        role: "support".into(),
+        allowed_tags: vec!["team-a".into()],
+        enabled: true,
+        last_used_at: String::new(),
+        created_at: now.clone(),
+    })
+    .unwrap();
+
+    let mut cur = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut cur);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("backup_meta.json", opts).unwrap();
+        zw.write_all(br#"{"engine":"mysql"}"#).unwrap();
+        zw.start_file("api_keys.json", opts).unwrap();
+        let colliding = serde_json::json!([{
+            "id": "key-foreign-id",
+            "name": "Escalated Key",
+            "key_prefix": "tgh_aaaa",
+            "key_hash": shared_hash,
+            "role": "admin",
+            "allowed_tags": [],
+            "enabled": true,
+            "last_used_at": "",
+            "created_at": now,
+        }]);
+        zw.write_all(colliding.to_string().as_bytes()).unwrap();
+        zw.start_file("daily_quotas.json", opts).unwrap();
+        let quotas = serde_json::json!([
+            {"account_id": "acc1", "day": "not-a-valid-date-too-long", "direct_sent": 5, "broadcast_sent": 0, "group_joins": 0, "group_invites": 0, "updated_at": now},
+            {"account_id": "acc1", "day": "2026-12-21", "direct_sent": 7, "broadcast_sent": 2, "group_joins": 1, "group_invites": 0, "updated_at": now}
+        ]);
+        zw.write_all(quotas.to_string().as_bytes()).unwrap();
+        zw.start_file("group_annotations.json", opts).unwrap();
+        let anns = serde_json::json!([
+            {"group_id": -1001, "tags": ["#Core"], "note": "Primary", "updated_at": now},
+            {"group_id": -1002, "tags": ["Backup"], "note": "Secondary", "updated_at": now}
+        ]);
+        zw.write_all(anns.to_string().as_bytes()).unwrap();
+        zw.finish().unwrap();
+    }
+    let rep = st
+        .restore_from_backup_zip_safe(&cur.into_inner(), None, "admin")
+        .unwrap();
+    assert_eq!(rep.api_keys, 0, "colliding key_hash with different id must be skipped");
+    assert_eq!(
+        st.get_api_key("key-existing").unwrap().unwrap().role,
+        "support"
+    );
+    assert_eq!(rep.daily_quotas, 1, "only valid YYYY-MM-DD quota rows should restore");
+    assert_eq!(rep.group_annotations, 2);
+    assert_eq!(st.list_group_annotations().unwrap().len(), 2);
+
+    // 6. Corrupted detection_sent.sqlite3 alone must fail closed in inspect & restore
+    let mut bad_cur = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut bad_cur);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("detection_sent.sqlite3", opts).unwrap();
+        zw.write_all(b"THIS IS NOT A VALID SQLITE FILE").unwrap();
+        zw.finish().unwrap();
+    }
+    let bad_zip = bad_cur.into_inner();
+    assert!(
+        Storage::inspect_backup_zip(&bad_zip).is_err(),
+        "corrupted detection_sent.sqlite3 must fail closed in inspect_backup_zip"
+    );
+    assert!(
+        st.restore_from_backup_zip_safe(&bad_zip, None, "admin").is_err(),
+        "corrupted detection_sent.sqlite3 must fail closed in restore_from_backup_zip_safe"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

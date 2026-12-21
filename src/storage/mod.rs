@@ -1879,7 +1879,9 @@ impl Storage {
             if let Some(bytes) = read_entry(&mut archive, "daily_quotas.json")? {
                 if let Ok(list) = serde_json::from_slice::<Vec<DailyQuotaRow>>(&bytes) {
                     for q in &list {
-                        if q.account_id.trim().is_empty() || q.day.trim().is_empty() {
+                        if q.account_id.trim().is_empty()
+                            || chrono::NaiveDate::parse_from_str(q.day.trim(), "%Y-%m-%d").is_err()
+                        {
                             continue;
                         }
                         if self.upsert_daily_quota_row(q).is_ok() {
@@ -1934,17 +1936,21 @@ impl Storage {
                     for rec in list {
                         let mut key: ApiKeyRecord = rec.into();
                         key.key_hash = key.key_hash.trim().to_string();
-                        if key.id.trim().is_empty() {
+                        if key.id.trim().is_empty() || !Self::is_restored_api_key_valid(&key) {
                             continue;
+                        }
+                        // 防 key_hash 唯一键碰撞：与子账号同名校验一致，禁止异 ID 覆盖既有密钥权限
+                        if let Ok(Some(existing)) = self.get_api_key_by_hash(&key.key_hash) {
+                            if existing.id != key.id {
+                                continue;
+                            }
                         }
                         key.allowed_tags = if key.role == "admin" {
                             Vec::new()
                         } else {
                             Self::normalize_restored_tags(key.allowed_tags)
                         };
-                        if Self::is_restored_api_key_valid(&key)
-                            && self.upsert_api_key(&key).is_ok()
-                        {
+                        if self.upsert_api_key(&key).is_ok() {
                             report.api_keys += 1;
                         }
                     }
@@ -1952,26 +1958,20 @@ impl Storage {
             }
             if let Some(bytes) = read_entry(&mut archive, "relay_presets.json")? {
                 if let Ok(list) = serde_json::from_slice::<Vec<crate::models::RelayPreset>>(&bytes) {
-                    for preset in list
+                    let valid: Vec<_> = list
                         .into_iter()
                         .filter_map(Self::sanitize_restored_relay_preset)
-                    {
-                        if self.upsert_relay_preset(&preset).is_ok() {
-                            report.relay_presets += 1;
-                        }
-                    }
+                        .collect();
+                    report.relay_presets += self.merge_relay_presets(valid).unwrap_or(0);
                 }
             }
             if let Some(bytes) = read_entry(&mut archive, "group_annotations.json")? {
                 if let Ok(list) = serde_json::from_slice::<Vec<crate::models::GroupAnnotation>>(&bytes) {
-                    for ann in list
+                    let valid: Vec<_> = list
                         .into_iter()
                         .filter_map(Self::sanitize_restored_group_annotation)
-                    {
-                        if self.upsert_group_annotation(&ann).is_ok() {
-                            report.group_annotations += 1;
-                        }
-                    }
+                        .collect();
+                    report.group_annotations += self.merge_group_annotations(valid).unwrap_or(0);
                 }
             }
             if let Some(bytes) = read_entry(&mut archive, "warmup_runs.json")? {
@@ -2091,7 +2091,9 @@ impl Storage {
             }
         }
         for q in &snap.daily_quotas {
-            if q.account_id.trim().is_empty() || q.day.trim().is_empty() {
+            if q.account_id.trim().is_empty()
+                || chrono::NaiveDate::parse_from_str(q.day.trim(), "%Y-%m-%d").is_err()
+            {
                 continue;
             }
             if self.upsert_daily_quota_row(q).is_ok() {
@@ -2129,36 +2131,35 @@ impl Storage {
         }
         for mut key in snap.api_keys {
             key.key_hash = key.key_hash.trim().to_string();
-            if key.id.trim().is_empty() {
+            if key.id.trim().is_empty() || !Self::is_restored_api_key_valid(&key) {
                 continue;
+            }
+            if let Ok(Some(existing)) = self.get_api_key_by_hash(&key.key_hash) {
+                if existing.id != key.id {
+                    continue;
+                }
             }
             key.allowed_tags = if key.role == "admin" {
                 Vec::new()
             } else {
                 Self::normalize_restored_tags(key.allowed_tags)
             };
-            if Self::is_restored_api_key_valid(&key) && self.upsert_api_key(&key).is_ok() {
+            if self.upsert_api_key(&key).is_ok() {
                 report.api_keys += 1;
             }
         }
-        for preset in snap
+        let valid_relay_presets: Vec<_> = snap
             .relay_presets
             .into_iter()
             .filter_map(Self::sanitize_restored_relay_preset)
-        {
-            if self.upsert_relay_preset(&preset).is_ok() {
-                report.relay_presets += 1;
-            }
-        }
-        for ann in snap
+            .collect();
+        report.relay_presets += self.merge_relay_presets(valid_relay_presets).unwrap_or(0);
+        let valid_group_anns: Vec<_> = snap
             .group_annotations
             .into_iter()
             .filter_map(Self::sanitize_restored_group_annotation)
-        {
-            if self.upsert_group_annotation(&ann).is_ok() {
-                report.group_annotations += 1;
-            }
-        }
+            .collect();
+        report.group_annotations += self.merge_group_annotations(valid_group_anns).unwrap_or(0);
         if !snap.warmup_runs.is_empty() {
             let _ = self.merge_warmup_runs(&snap.warmup_runs);
         }
@@ -2292,6 +2293,34 @@ impl Storage {
         self.set_meta_value("relay_presets_json", &raw)
     }
 
+    /// 批量原子合并搬运预设（单次读-合-写，消除备份恢复时 O(N^2) 重复全量 JSON 读写）。
+    pub fn merge_relay_presets(&self, incoming: Vec<crate::models::RelayPreset>) -> AppResult<usize> {
+        if incoming.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::relay_presets_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.list_relay_presets()?;
+        let mut applied = 0usize;
+        for preset in incoming {
+            if let Some(pos) = list.iter().position(|x| x.id == preset.id) {
+                list[pos] = preset;
+            } else {
+                list.push(preset);
+            }
+            applied += 1;
+        }
+        if list.len() > 100 {
+            list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            list.truncate(100);
+        }
+        let raw = serde_json::to_string(&list)
+            .map_err(|e| AppError::internal(format!("序列化搬运预设失败: {e}")))?;
+        self.set_meta_value("relay_presets_json", &raw)?;
+        Ok(applied)
+    }
+
     pub fn delete_relay_preset(&self, id: &str) -> AppResult<bool> {
         let _guard = Self::relay_presets_lock()
             .lock()
@@ -2338,6 +2367,48 @@ impl Storage {
         self.set_meta_value("group_annotations_json", &raw)
     }
 
+    /// 批量原子合并群组资产标注（单次读-合-写，将 5000 条级备份恢复从 O(N^2) 降至 O(N)）。
+    pub fn merge_group_annotations(
+        &self,
+        incoming: Vec<crate::models::GroupAnnotation>,
+    ) -> AppResult<usize> {
+        if incoming.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::group_annotations_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.list_group_annotations()?;
+        let mut index_by_gid: HashMap<i64, usize> = list
+            .iter()
+            .enumerate()
+            .map(|(i, x)| (x.group_id, i))
+            .collect();
+        let mut applied = 0usize;
+        for ann in incoming {
+            if ann.tags.is_empty() && ann.note.trim().is_empty() {
+                if let Some(pos) = index_by_gid.remove(&ann.group_id) {
+                    list[pos].group_id = 0;
+                }
+            } else if let Some(&pos) = index_by_gid.get(&ann.group_id) {
+                list[pos] = ann;
+            } else {
+                index_by_gid.insert(ann.group_id, list.len());
+                list.push(ann);
+            }
+            applied += 1;
+        }
+        list.retain(|x| x.group_id != 0);
+        if list.len() > 5000 {
+            list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            list.truncate(5000);
+        }
+        let raw = serde_json::to_string(&list)
+            .map_err(|e| AppError::internal(format!("序列化群组标注失败: {e}")))?;
+        self.set_meta_value("group_annotations_json", &raw)?;
+        Ok(applied)
+    }
+
     /// 轮询负载均衡选人（Round-Robin / Least-Loaded）：从已启用的团队客服/运营成员中挑出当前在手活跃会话最少的坐席用户名。
     /// 若无活跃子账号则返回 `fallback_admin`（或 `None`）。
     pub fn pick_least_loaded_agent(
@@ -2345,7 +2416,7 @@ impl Storage {
         candidate_usernames: Option<&[String]>,
         fallback_admin: Option<&str>,
     ) -> Option<String> {
-        let mut agents: Vec<String> = if let Some(explicit) = candidate_usernames {
+        let raw_agents: Vec<String> = if let Some(explicit) = candidate_usernames {
             explicit
                 .iter()
                 .map(|s| s.trim().to_string())
@@ -2372,21 +2443,30 @@ impl Storage {
             }
             active
         };
+        // 与 panel_users 登录查重保持一致：按 ASCII 小写去重并累计负载，避免 "Alice" 与 "alice" 负载失准
+        let mut seen_lower = HashSet::new();
+        let mut agents: Vec<String> = Vec::with_capacity(raw_agents.len());
+        for name in raw_agents {
+            let lower = name.to_ascii_lowercase();
+            if seen_lower.insert(lower) {
+                agents.push(name);
+            }
+        }
         if agents.is_empty() {
             return None;
         }
-        agents.sort();
-        agents.dedup();
         let notes = self.list_dialog_notes(None).unwrap_or_default();
         let mut load: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for n in notes {
-            if !n.assignee.trim().is_empty() && n.status != "resolved" {
-                *load.entry(n.assignee.trim().to_string()).or_insert(0) += 1;
+            let who = n.assignee.trim();
+            if !who.is_empty() && n.status != "resolved" {
+                *load.entry(who.to_ascii_lowercase()).or_insert(0) += 1;
             }
         }
-        agents
-            .into_iter()
-            .min_by_key(|name| (load.get(name).copied().unwrap_or(0), name.clone()))
+        agents.into_iter().min_by_key(|name| {
+            let lower = name.to_ascii_lowercase();
+            (load.get(&lower).copied().unwrap_or(0), lower, name.clone())
+        })
     }
 
     // ---------- Panel Sub-Users (RBAC) ----------

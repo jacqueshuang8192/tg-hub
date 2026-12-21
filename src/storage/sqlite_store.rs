@@ -1055,24 +1055,33 @@ impl SqliteStore {
         }
 
         if dedup_db_path.is_file() {
-            if let Ok(conn) =
-                Connection::open_with_flags(dedup_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            {
-                if let Ok(mut stmt) = conn.prepare(
+            let conn =
+                Connection::open_with_flags(dedup_db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            // 显式探针校验防重库确为有效 SQLite 数据库，避免仅含损坏防重库的备份静默成功返回空账本
+            let _: i64 =
+                conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0))?;
+            let has_recipients = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recipients'",
+                    [],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if has_recipients {
+                let mut stmt = conn.prepare(
                     "SELECT user_id, status, sender_id, updated FROM recipients ORDER BY updated ASC",
-                ) {
-                    if let Ok(rows) = stmt.query_map([], |r| {
-                        Ok(DedupEntry {
-                            user_id: r.get(0)?,
-                            status: r.get(1)?,
-                            sender_id: r.get(2)?,
-                            updated: r.get(3)?,
-                        })
-                    }) {
-                        for row in rows.flatten() {
-                            snap.dedup_entries.push(row);
-                        }
-                    }
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok(DedupEntry {
+                        user_id: r.get(0)?,
+                        status: r.get(1)?,
+                        sender_id: r.get(2)?,
+                        updated: r.get(3)?,
+                    })
+                })?;
+                for row in rows {
+                    snap.dedup_entries.push(row?);
                 }
             }
         }
@@ -1939,8 +1948,9 @@ impl SqliteStore {
 
     pub fn dedup_mark_sent(&self, user_id: i64) -> AppResult<()> {
         let conn = self.dedup_conn();
+        // 保护并发加入的黑名单记录：飞行中的私信发送完成后绝不将 'blacklist' 覆盖回 'sent'
         conn.execute(
-            "UPDATE recipients SET status='sent', updated=?2 WHERE user_id=?1",
+            "UPDATE recipients SET status='sent', updated=?2 WHERE user_id=?1 AND status != 'blacklist'",
             params![user_id, now_str()],
         )?;
         Ok(())
@@ -2052,10 +2062,16 @@ impl SqliteStore {
     }
 
     pub fn dedup_add_blacklist(&self, user_ids: &[i64]) -> AppResult<usize> {
-        if user_ids.is_empty() {
+        let mut seen = std::collections::HashSet::new();
+        let unique_ids: Vec<i64> = user_ids
+            .iter()
+            .copied()
+            .filter(|&uid| uid > 0 && seen.insert(uid))
+            .collect();
+        if unique_ids.is_empty() {
             return Ok(0);
         }
-        // 单事务 + 预编译语句批量写入黑名单，避免千条级导入触发千次 WAL 提交
+        // 单事务 + 预编译语句批量写入去重后的黑名单，避免千条级导入触发千次 WAL 提交或重复计数
         let conn = self.dedup_conn();
         let tx = conn.unchecked_transaction()?;
         let now = now_str();
@@ -2065,10 +2081,7 @@ impl SqliteStore {
                 "INSERT OR REPLACE INTO recipients(user_id, status, sender_id, updated)
                  VALUES(?1, 'blacklist', 0, ?2)",
             )?;
-            for &uid in user_ids {
-                if uid <= 0 {
-                    continue;
-                }
+            for uid in unique_ids {
                 added += stmt.execute(params![uid, &now])?;
             }
         }
@@ -2562,6 +2575,15 @@ impl SqliteStore {
         if user_ids.is_empty() || (status.is_none() && tag.is_none()) {
             return Ok(0);
         }
+        let mut seen = std::collections::HashSet::new();
+        let unique_ids: Vec<i64> = user_ids
+            .iter()
+            .copied()
+            .filter(|&uid| uid > 0 && seen.insert(uid))
+            .collect();
+        if unique_ids.is_empty() {
+            return Ok(0);
+        }
         let conn = self.db_conn();
         let tx = conn.unchecked_transaction()?;
         let now = now_str();
@@ -2576,7 +2598,7 @@ impl SqliteStore {
         let mut updated = 0usize;
         {
             let mut stmt = tx.prepare(&sql)?;
-            for &uid in user_ids {
+            for uid in unique_ids {
                 let mut vals: Vec<rusqlite::types::Value> =
                     vec![rusqlite::types::Value::Text(now.clone())];
                 if let Some(st) = status {
@@ -3391,7 +3413,10 @@ impl SqliteStore {
                 |row| row.get(0),
             )
             .optional()?;
-        Ok(val.and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(1))
+        Ok(val
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(1)
+            .max(1))
     }
 
     pub fn bump_token_version(&self) -> AppResult<i64> {
@@ -3404,7 +3429,8 @@ impl SqliteStore {
             )
             .optional()?
             .and_then(|s| s.trim().parse::<i64>().ok())
-            .unwrap_or(1);
+            .unwrap_or(1)
+            .max(1);
         let next = cur.saturating_add(1);
         conn.execute(
             "INSERT OR REPLACE INTO settings(key, value) VALUES('auth_token_version', ?1)",
