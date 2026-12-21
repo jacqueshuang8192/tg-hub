@@ -1538,6 +1538,8 @@ pub(crate) async fn run_auto_reply(
                         },
                         Err(e) => Err(e.to_string()),
                     }
+                } else if rendered.trim().is_empty() {
+                    Err("渲染后的自动回复正文为空（请检查动态变量或话术模板）".to_string())
                 } else {
                     let wres = request_with_wait(
                         &mgr.limiter,
@@ -2345,6 +2347,8 @@ pub(crate) async fn run_auto_reply(
                                 },
                                 Err(e) => Err(e.to_string()),
                             }
+                        } else if rendered.trim().is_empty() {
+                            Err("渲染后的群聊自动答疑正文为空（请检查动态变量或话术模板）".to_string())
                         } else {
                             let wres = request_with_wait(
                                 &mgr.limiter,

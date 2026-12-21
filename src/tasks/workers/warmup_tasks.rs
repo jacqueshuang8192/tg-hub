@@ -12,7 +12,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use grammers_client::message::InputMessage;
 use grammers_tl_types as tl;
 use rand::Rng;
 use rand::seq::SliceRandom;
@@ -25,6 +24,7 @@ use crate::error::{
 };
 use crate::models::{AccountRecord, TaskRecord};
 use crate::tasks::TaskManager;
+use crate::telegram::broadcast_ops::build_formatted_message;
 use crate::telegram::group_ops::load_dialog_map;
 use crate::telegram::history_ops::mark_dialog_read;
 use crate::telegram::limiter::{pick_interval, sleep_with_countdown};
@@ -246,6 +246,25 @@ pub(crate) fn clean_channel_username(raw: &str) -> Option<String> {
     Some(uname)
 }
 
+/// 清洗非空字符串候选池（去除首尾空白并剔除空串），若过滤后为空则安全回退到默认池，避免发送空消息或空表情触发 RPC 报错。
+pub(crate) fn sanitize_non_empty_pool(raw: &[String], fallback: Vec<String>) -> Vec<String> {
+    let cleaned: Vec<String> = raw
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cleaned.is_empty() { fallback } else { cleaned }
+}
+
+/// 生成规范化无序 P2P 互聊配对键（按字典序排列双账号 ID），确保断点续跑随机重新配对时不重复互聊同一对账号。
+pub(crate) fn canonical_p2p_pair_key(aid_a: &str, aid_b: &str) -> String {
+    if aid_a <= aid_b {
+        format!("warmup_p2p:{aid_a}:{aid_b}")
+    } else {
+        format!("warmup_p2p:{aid_b}:{aid_a}")
+    }
+}
+
 /// 纯函数：将具备公开 `@username` 的账号列表随机两两配对，用于 P2P 互聊养号。
 pub(crate) fn build_p2p_pairs(mut ids_with_username: Vec<(String, String)>) -> Vec<((String, String), (String, String))> {
     if ids_with_username.len() < 2 {
@@ -351,11 +370,10 @@ pub(crate) async fn run_warmup(
         return;
     }
 
-    let emojis = Arc::new(if cfg.reaction_emojis.is_empty() {
-        default_warmup_emojis()
-    } else {
-        cfg.reaction_emojis.clone()
-    });
+    let emojis = Arc::new(sanitize_non_empty_pool(
+        &cfg.reaction_emojis,
+        default_warmup_emojis(),
+    ));
     let settings = Arc::new(mgr.storage.get_settings().unwrap_or_default());
     let all_accounts = mgr.storage.list_accounts().unwrap_or_default();
     let acc_map = Arc::new(load_account_map(mgr));
@@ -714,7 +732,26 @@ pub(crate) async fn run_warmup(
                                 };
                                 match next_m {
                                     Ok(Ok(Some(_))) => saw = true,
-                                    _ => break,
+                                    Ok(Ok(None)) => break,
+                                    Ok(Err(e)) => {
+                                        let msg = safe_invocation_error(&e);
+                                        if is_auth_invalid_error(&e) || is_account_frozen_error(&e)
+                                        {
+                                            lease.invalidate().await;
+                                            mgr.record_account_runtime_issue_from_note(
+                                                &acc.id, &msg,
+                                            );
+                                            lock_or_recover(&discovered_usernames).remove(&acc.id);
+                                            hit_auth_invalid = true;
+                                            hit_flood_wait = true;
+                                            notes.push(format!("浏览已加群: {msg}"));
+                                        } else if let Some(wk) = extract_wait_error(&e) {
+                                            mgr.limiter.defer(&acc.id, "warmup_group", wk);
+                                            hit_flood_wait = true;
+                                        }
+                                        break;
+                                    }
+                                    Err(_) => break,
                                 }
                             }
                             if cancel.is_cancelled() {
@@ -787,18 +824,20 @@ pub(crate) async fn run_warmup(
                             }
                         };
                         if let Some(self_ref) = ref_opt {
-                            let pool = if cfg_arc.self_messages.is_empty() {
-                                vec!["{今日签到|每日保活|日常记录} · {OK|正常|备忘}".to_string()]
-                            } else {
-                                cfg_arc.self_messages.clone()
-                            };
+                            let pool = sanitize_non_empty_pool(
+                                &cfg_arc.self_messages,
+                                vec!["{今日签到|每日保活|日常记录} · {OK|正常|备忘}".to_string()],
+                            );
                             let raw_text = &pool[rand::rng().random_range(0..pool.len())];
                             let text = render_spintax(raw_text);
                             let send_opt = tokio::select! {
                                 _ = cancel.cancelled() => None,
                                 r = tokio::time::timeout(
                                     Duration::from_secs(15),
-                                    client.send_message(self_ref, InputMessage::new().text(text)),
+                                    client.send_message(
+                                        self_ref,
+                                        build_formatted_message(&text, "plain"),
+                                    ),
                                 ) => Some(r),
                             };
                             match send_opt {
@@ -943,11 +982,7 @@ pub(crate) async fn run_warmup(
             t.total = account_ids.len() + pairs.len();
             mgr.save_task_snapshot(&mut t);
         }
-        let p2p_pool = if cfg.p2p_messages.is_empty() {
-            default_p2p_messages()
-        } else {
-            cfg.p2p_messages.clone()
-        };
+        let p2p_pool = sanitize_non_empty_pool(&cfg.p2p_messages, default_p2p_messages());
         let base_seq = account_ids.len() as i64;
         let task_id = lock_or_recover(&task_lock).id.clone();
 
@@ -955,8 +990,13 @@ pub(crate) async fn run_warmup(
             if cancel.is_cancelled() {
                 break;
             }
-            let pkey = format!("warmup_p2p:{aid_a}:{aid_b}");
-            if skip_keys.contains(&pkey) {
+            let pkey = canonical_p2p_pair_key(&aid_a, &aid_b);
+            let legacy_key_ab = format!("warmup_p2p:{aid_a}:{aid_b}");
+            let legacy_key_ba = format!("warmup_p2p:{aid_b}:{aid_a}");
+            if skip_keys.contains(&pkey)
+                || skip_keys.contains(&legacy_key_ab)
+                || skip_keys.contains(&legacy_key_ba)
+            {
                 continue;
             }
             let (Some(acc_a), Some(acc_b)) = (acc_map.get(&aid_a), acc_map.get(&aid_b)) else {
@@ -1124,7 +1164,10 @@ pub(crate) async fn run_warmup(
                                 _ = cancel.cancelled() => { p2p_cancelled = true; None }
                                 r = tokio::time::timeout(
                                     Duration::from_secs(15),
-                                    client_a.send_message(ref_b, InputMessage::new().text(msg_a)),
+                                    client_a.send_message(
+                                        ref_b,
+                                        build_formatted_message(&msg_a, "plain"),
+                                    ),
                                 ) => Some(r),
                             };
                             match send_a_opt {
@@ -1215,7 +1258,10 @@ pub(crate) async fn run_warmup(
                                         _ = cancel.cancelled() => { p2p_cancelled = true; None }
                                         r = tokio::time::timeout(
                                             Duration::from_secs(15),
-                                            client_b.send_message(ref_a, InputMessage::new().text(msg_b)),
+                                            client_b.send_message(
+                                                ref_a,
+                                                build_formatted_message(&msg_b, "plain"),
+                                            ),
                                         ) => Some(r),
                                     };
                                     match send_b_opt {

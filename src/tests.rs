@@ -36369,3 +36369,83 @@ async fn test_round216_topic_autoleave_spambot_and_notify_guards() {
         "both channel failures should be collected instead of short-circuiting on ?: {err_msg}"
     );
 }
+
+#[test]
+fn test_round217_worker_empty_relay_warmup_pools_and_spam_appeal_guards() {
+    use crate::tasks::workers::{
+        apply_relay_body_pipeline, canonical_p2p_pair_key, fit_relay_text_to_telegram_limit,
+        is_spam_appeal_terminal_reply, sanitize_non_empty_pool, should_skip_empty_relay_unit,
+        sync_groups_item_outcome,
+    };
+
+    // 1. Relay unit cleared completely by strip_links/replacements with no media and no footer MUST skip instead of sending empty text
+    let (cleaned_body, modified) = apply_relay_body_pipeline(
+        "https://spam.example.com @spammer_bot",
+        &[],
+        &[],
+        &[],
+        true,
+    )
+    .expect("no keyword filter should pass pipeline");
+    assert!(modified);
+    let fitted = fit_relay_text_to_telegram_limit(&cleaned_body, "", 4096);
+    assert!(should_skip_empty_relay_unit(false, &fitted));
+    // Partial strip leaving non-empty body is NOT skipped
+    let (kept_body, kept_modified) = apply_relay_body_pipeline(
+        "Check https://spam.example.com",
+        &[],
+        &[],
+        &[],
+        true,
+    )
+    .expect("no keyword filter should pass pipeline");
+    assert!(kept_modified);
+    let fitted_kept = fit_relay_text_to_telegram_limit(&kept_body, "", 4096);
+    assert!(!should_skip_empty_relay_unit(false, &fitted_kept));
+    // Pure media unit with empty text is NOT skipped here (media can still be forwarded)
+    assert!(!should_skip_empty_relay_unit(true, &fitted));
+    // Text unit with footer is NOT skipped
+    let with_footer = fit_relay_text_to_telegram_limit(&cleaned_body, "Brand Footer", 4096);
+    assert!(!should_skip_empty_relay_unit(false, &with_footer));
+
+    // 2. Warmup pool sanitizer strips blank entries and falls back safely when all entries are whitespace
+    assert_eq!(
+        sanitize_non_empty_pool(&["  ".into(), "\n\t".into()], vec!["👍".into()]),
+        vec!["👍".to_string()]
+    );
+    assert_eq!(
+        sanitize_non_empty_pool(&["  🔥 ".into(), "".into(), " 👏".into()], vec!["👍".into()]),
+        vec!["🔥".to_string(), "👏".to_string()]
+    );
+
+    // 3. Canonical P2P warmup pair key is order-independent across resume reshuffles
+    assert_eq!(
+        canonical_p2p_pair_key("acc_b", "acc_a"),
+        canonical_p2p_pair_key("acc_a", "acc_b")
+    );
+    assert_eq!(canonical_p2p_pair_key("acc_b", "acc_a"), "warmup_p2p:acc_a:acc_b");
+
+    // 4. SpamBot appeal terminal replies short-circuit further Q&A / appeal_body messages
+    assert!(is_spam_appeal_terminal_reply(
+        "You have already submitted an appeal, it is currently under review."
+    ));
+    assert!(is_spam_appeal_terminal_reply(
+        "Sorry, this account cannot appeal because it was blocked permanently."
+    ));
+    assert!(is_spam_appeal_terminal_reply("您的申诉已提交，正在审核中"));
+    assert!(!is_spam_appeal_terminal_reply(
+        "If you think the limitations were applied to your account by mistake, please tell us why."
+    ));
+    assert!(!is_spam_appeal_terminal_reply(""));
+
+    // 5. Post-join cache sync guard protects an existing complete cache from incomplete/cancelled overwrites
+    let (_st, _detail, should_save) =
+        sync_groups_item_outcome(false, false, 3, "读取群组列表超时", true);
+    assert!(!should_save, "must not overwrite an existing complete joined_groups_cache on partial timeout");
+    let (_st2, _detail2, should_save2) =
+        sync_groups_item_outcome(false, true, 5, "读取已停止", false);
+    assert!(!should_save2, "must not overwrite cache when cancelled");
+    let (_st3, _detail3, should_save3) =
+        sync_groups_item_outcome(true, false, 42, "读取完成", true);
+    assert!(should_save3, "complete fetch should persist updated cache");
+}

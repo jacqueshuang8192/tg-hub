@@ -924,6 +924,34 @@ pub(crate) fn classify_post_engage_result(
     classify_post_engage_result_with_cancel(false, actions_done, errors, skipped_by_prob)
 }
 
+/// 判断 `@SpamBot` 中途回复是否已属于终态结论（已有审核中申诉或明确拒绝/不支持申诉），
+/// 命中后立即停止继续发送后续问答与长申诉正文，避免覆盖真实回复并触发误判成功。
+pub(crate) fn is_spam_appeal_terminal_reply(reply_text: &str) -> bool {
+    let trimmed = reply_text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    lower.contains("already submitted")
+        || lower.contains("already sent")
+        || lower.contains("already reviewing")
+        || lower.contains("already under review")
+        || lower.contains("уже отправили")
+        || lower.contains("на рассмотрении")
+        || trimmed.contains("已提交")
+        || trimmed.contains("审核中")
+        || lower.contains("can't appeal")
+        || lower.contains("cannot appeal")
+        || lower.contains("can not appeal")
+        || lower.contains("unable to lift")
+        || lower.contains("blocked permanently")
+        || lower.contains("violated our terms")
+        || lower.contains("невозможно")
+        || lower.contains("заблокирован навсегда")
+        || trimmed.contains("无法申诉")
+        || trimmed.contains("永久限制")
+}
+
 /// 归类 `@SpamBot` 自动申诉的最终子项结果（绝不吞掉手动停止、RPC 异常或明确拒申诉/重复申诉回复）。
 pub(crate) fn classify_spam_appeal_outcome(
     cancelled: bool,
@@ -1696,7 +1724,10 @@ pub(crate) async fn run_spam_appeal(
                 latest_reply = r1;
             }
 
-            if submit_err.is_none() && !cancel.is_cancelled() {
+            if submit_err.is_none()
+                && !cancel.is_cancelled()
+                && !is_spam_appeal_terminal_reply(&latest_reply)
+            {
                 let low1 = latest_reply.to_ascii_lowercase();
                 if low1.contains("yes") || low1.contains("sure") || low1.contains("complaint") {
                     let step2_res = send_and_wait("Yes".to_string()).await;
@@ -1711,7 +1742,10 @@ pub(crate) async fn run_spam_appeal(
                 }
             }
 
-            if submit_err.is_none() && !cancel.is_cancelled() {
+            if submit_err.is_none()
+                && !cancel.is_cancelled()
+                && !is_spam_appeal_terminal_reply(&latest_reply)
+            {
                 let low2 = latest_reply.to_ascii_lowercase();
                 if low2.contains("never") || low2.contains("mistake") || low2.contains("why") {
                     let step3_res = send_and_wait("No! Never did any of this!".to_string()).await;
@@ -1726,7 +1760,10 @@ pub(crate) async fn run_spam_appeal(
                 }
             }
 
-            if submit_err.is_none() && !cancel.is_cancelled() {
+            if submit_err.is_none()
+                && !cancel.is_cancelled()
+                && !is_spam_appeal_terminal_reply(&latest_reply)
+            {
                 let final_res = send_and_wait(appeal_body.clone()).await;
                 if let Err(ref e) = final_res {
                     if is_auth_invalid_error(e) || is_account_frozen_error(e) {
@@ -1909,6 +1946,8 @@ pub(crate) async fn run_clean_dialogs(
                     mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
                     if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                         lease.invalidate().await;
+                    } else if let Some(wk) = extract_wait_error(&e) {
+                        mgr.limiter.defer(&acc.id, "clean_dialogs", wk);
                     }
                     fatal_clean_err = Some(format!("拉取对话列表失败：{err_str}"));
                     break;

@@ -21,7 +21,7 @@ use crate::telegram::broadcast_ops::{
     ResolvedForward, preload_content_images, resolve_forward_source,
 };
 use crate::telegram::direct_ops::{
-    DirectSendOutcome, find_group_for_direct, resolve_recipient_peer, send_one_direct,
+    DirectSendOutcome, find_group_in_dialogs_with_cancel, resolve_recipient_peer, send_one_direct,
     should_precheck_watch_dedup, stream_group_members, watch_chat_authors,
 };
 use crate::telegram::group_ops::load_dialog_map;
@@ -612,12 +612,46 @@ pub(crate) async fn run_direct(
             }
         }
 
+        // 一次性拉取读取号全部对话并复用于所有目标群校验，避免多群监控/关键词启动时重复 N 次 GetDialogs 触发限流
+        let reader_dialogs = match load_dialog_map(&reader_client, cancel).await {
+            Ok(d) => d,
+            Err(e) => {
+                if cancel.is_cancelled() {
+                    mgr.finish_worker(task, "已停止", "任务已手动停止");
+                    return;
+                }
+                let err_str = e.to_string();
+                let issue = crate::tasks::classify_runtime_issue_from_note(&err_str);
+                if let Some(iss) = issue {
+                    mgr.record_account_runtime_issue(&reader_acc.id, iss, &err_str);
+                    if matches!(
+                        iss,
+                        crate::tasks::AccountRuntimeIssue::AuthInvalid
+                            | crate::tasks::AccountRuntimeIssue::Frozen
+                    ) {
+                        reader_lease.invalidate().await;
+                    }
+                }
+                let st = classify_broadcast_stop_status(&err_str);
+                mgr.finish_worker(task, st, &err_str);
+                return;
+            }
+        };
+
         for (gid, gtitle) in &group_specs {
             if cancel.is_cancelled() {
                 mgr.finish_worker(task, "已停止", "任务已手动停止");
                 return;
             }
-            match find_group_for_direct(&reader_client, *gid, !is_watch, cancel).await {
+            match find_group_in_dialogs_with_cancel(
+                &reader_client,
+                &reader_dialogs,
+                *gid,
+                !is_watch,
+                Some(cancel),
+            )
+            .await
+            {
                 Ok((info, peer)) => {
                     let eff_title = if info.title.trim().is_empty() {
                         gtitle.clone()
@@ -1773,6 +1807,17 @@ pub(crate) async fn run_direct(
                     })
                     .await
                     {
+                        if item_marked_sending {
+                            mgr.record_item(
+                                &task.id,
+                                &key,
+                                seq,
+                                &item_last_sender_label,
+                                &rec_label,
+                                "未完成",
+                                "任务在发送间隔等待期间被停止，未发送",
+                            );
+                        }
                         break 'recv_loop;
                     }
                 }

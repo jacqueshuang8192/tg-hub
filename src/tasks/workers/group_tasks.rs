@@ -411,13 +411,32 @@ pub(crate) async fn run_join_groups(
             }
 
             // 入群成功后自动复用当前连接同步本地已加群缓存，群发/退群选择器即刻可见新群
+            // 若刷新中途被取消或超时导致结果不完整（complete == false），则保护既有完整缓存不被残缺列表覆盖
             if joined_any_count > 0 && !cancel.is_cancelled() {
                 if let Ok((complete, note, groups)) =
                     fetch_joined_groups_with_client(&client, &cancel).await
                 {
-                    let _ = mgr
+                    let had_complete_cache = mgr
                         .storage
-                        .save_joined_groups(&acc.id, complete, &note, &groups);
+                        .get_joined_groups_cache(&acc.id)
+                        .ok()
+                        .flatten()
+                        .map(|(_, prev_complete, _, prev_groups)| {
+                            prev_complete && !prev_groups.is_empty()
+                        })
+                        .unwrap_or(false);
+                    let (_st, _detail, should_save) = sync_groups_item_outcome(
+                        complete,
+                        cancel.is_cancelled(),
+                        groups.len(),
+                        &note,
+                        had_complete_cache,
+                    );
+                    if should_save {
+                        let _ = mgr
+                            .storage
+                            .save_joined_groups(&acc.id, complete, &note, &groups);
+                    }
                 }
             }
         }));

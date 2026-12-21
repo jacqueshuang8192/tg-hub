@@ -492,6 +492,12 @@ fn save_watermarks(stats: &mut serde_json::Value, wm: &HashMap<i64, i32>) {
     }
 }
 
+/// 判定搬运单元在文本替换/去外链/AI 洗稿与品牌尾巴拼接后是否变为空内容（无媒体且正文为空），
+/// 避免向 Telegram 发送空消息触发 `MESSAGE_EMPTY` 失败或被误报为「跨号跳过不可下载媒体」。
+pub(crate) fn should_skip_empty_relay_unit(has_media: bool, final_text: &str) -> bool {
+    !has_media && final_text.trim().is_empty()
+}
+
 /// 判定本轮频道搬运拉取的新消息批次是否完整可提交：
 /// 由于 `iter_messages` 按消息 ID 从新到旧倒序拉取，若中途遇到超时或非限流网络错误（`src_ok == false`），
 /// 仅处理最新端残片并推进 `watermarks` 会永久跳过中间未拉取到的旧帖；必须放弃残片待下次完整重拉。
@@ -1095,6 +1101,21 @@ pub(crate) async fn run_channel_relay(
                         &rendered_footer,
                         4096,
                     );
+                    if should_skip_empty_relay_unit(has_media, &plain_text) {
+                        task.skipped += 1;
+                        new_max_id = new_max_id.max(unit_max_id);
+                        mgr.append_log(
+                            &reader_acc.phone,
+                            "频道实时搬运",
+                            "跳过",
+                            &format!(
+                                "{} #{} · 文本清洗/替换后正文为空且无媒体，跳过搬运",
+                                src.group_title, primary_mid
+                            ),
+                        );
+                        mgr.save_task_snapshot(task);
+                        continue;
+                    }
 
                     // 若存在跨号发布目标且原帖含图片/视频/文件，由读取号提前下载一次供所有跨号目标复用上传
                     let mut downloaded_media: Vec<DownloadedRelayMedia> = Vec::new();

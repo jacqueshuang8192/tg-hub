@@ -140,6 +140,7 @@ pub async fn find_group_in_dialogs_with_cancel(
 
 /// Find target group in account's dialogs and verify permissions (refuses broadcast channels;
 /// when `require_members` is true, verifies `can_view_participants` without bypassing hidden lists).
+#[allow(dead_code)]
 pub async fn find_group_for_direct(
     client: &Client,
     group_id: i64,
