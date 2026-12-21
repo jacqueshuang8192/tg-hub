@@ -25262,3 +25262,274 @@ async fn test_round150_proxy_password_cascade_and_batch_ops() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round151_batch_delete_schedules_rules_and_templates_rbac() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::direct::{BatchDeleteAutoReplyRulesReq, batch_delete_auto_reply_rules};
+    use crate::api::system::templates_schedules::{
+        BatchDeleteSchedulesReq, BatchDeleteTemplatesReq, batch_delete_schedules,
+        batch_delete_templates,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter, role_allows_route};
+    use crate::config::AppConfig;
+    use crate::models::{AutoReplyRule, MessageTemplate, ScheduledJob, SseEvent};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::{load_auto_reply_rule_stats, record_auto_reply_rule_hit};
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. RBAC 路由边界：support 允许批量删除私聊模板与自动回复规则，禁止批量删除定时计划
+    assert!(role_allows_route(
+        "support",
+        "POST",
+        "/api/templates/batch-delete"
+    ));
+    assert!(role_allows_route(
+        "support",
+        "POST",
+        "/api/auto-reply/rules/batch-delete"
+    ));
+    assert!(!role_allows_route(
+        "support",
+        "POST",
+        "/api/schedules/batch-delete"
+    ));
+    assert!(role_allows_route(
+        "operator",
+        "POST",
+        "/api/schedules/batch-delete"
+    ));
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r151_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    let support = AuthPrincipal {
+        username: "cs_1".into(),
+        role: "support".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let scoped_op = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["华南组".into()],
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    let now = now_str();
+
+    // 2. 话术模板批量删除原子 RBAC：support 混入 broadcast 模板时整批 403 且 direct 模板不被误删；纯 direct 批次放行
+    storage
+        .upsert_template(&MessageTemplate {
+            id: "tpl_d1".into(),
+            name: "私聊问候1".into(),
+            category: "direct".into(),
+            content: "您好".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    storage
+        .upsert_template(&MessageTemplate {
+            id: "tpl_b1".into(),
+            name: "群发公告1".into(),
+            category: "broadcast".into(),
+            content: "公告".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    assert!(
+        batch_delete_templates(
+            State(state.clone()),
+            Extension(support.clone()),
+            Json(BatchDeleteTemplatesReq {
+                ids: vec!["tpl_d1".into(), "tpl_b1".into()],
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(storage.list_templates().unwrap().len(), 2);
+
+    let Json(tpl_ok) = batch_delete_templates(
+        State(state.clone()),
+        Extension(support),
+        Json(BatchDeleteTemplatesReq {
+            ids: vec!["tpl_d1".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tpl_ok["deleted"], 1);
+    let left_tpls = storage.list_templates().unwrap();
+    assert_eq!(left_tpls.len(), 1);
+    assert_eq!(left_tpls[0].id, "tpl_b1");
+
+    // 3. 定时计划批量删除原子 RBAC：分组运营混入全局 proxy_check 计划时整批 403 且本组计划不被误删
+    let mk_sched = |id: &str, job_type: &str, payload: serde_json::Value| ScheduledJob {
+        id: id.into(),
+        name: format!("计划-{id}"),
+        job_type: job_type.into(),
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "09:00".into(),
+        enabled: true,
+        payload,
+        last_run_at: String::new(),
+        last_status: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    storage
+        .upsert_scheduled_job(&mk_sched(
+            "sc_own",
+            "login_check",
+            serde_json::json!({ "account_ids": [], "account_tags": ["华南组"] }),
+        ))
+        .unwrap();
+    storage
+        .upsert_scheduled_job(&mk_sched(
+            "sc_proxy",
+            "proxy_check",
+            serde_json::json!({ "auto_replace": true }),
+        ))
+        .unwrap();
+    assert!(
+        batch_delete_schedules(
+            State(state.clone()),
+            Extension(scoped_op.clone()),
+            Json(BatchDeleteSchedulesReq {
+                ids: vec!["sc_own".into(), "sc_proxy".into()],
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(storage.list_scheduled_jobs().unwrap().len(), 2);
+
+    let Json(sc_ok) = batch_delete_schedules(
+        State(state.clone()),
+        Extension(scoped_op),
+        Json(BatchDeleteSchedulesReq {
+            ids: vec!["sc_own".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sc_ok["deleted"], 1);
+    assert!(storage.get_scheduled_job("sc_own").unwrap().is_none());
+    assert!(storage.get_scheduled_job("sc_proxy").unwrap().is_some());
+
+    // 4. 自动回复规则批量删除并级联清理命中统计台账，未勾选规则及统计完好保留
+    let mk_rule = |id: &str| AutoReplyRule {
+        id: id.into(),
+        name: format!("规则-{id}"),
+        enabled: true,
+        priority: 10,
+        match_mode: "contains".into(),
+        keywords: vec!["价格".into()],
+        exclude_keywords: vec![],
+        reply_text: "您好".into(),
+        parse_mode: "plain".into(),
+        image_path: None,
+        file_path: None,
+        no_webpage: false,
+        notify_on_hit: false,
+        cooldown_minutes: 30,
+        ai_enabled: false,
+        ai_prompt: String::new(),
+        auto_lead_tag: String::new(),
+        auto_lead_status: String::new(),
+        auto_assign_to: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    storage.upsert_auto_reply_rule(&mk_rule("ar_151_1")).unwrap();
+    storage.upsert_auto_reply_rule(&mk_rule("ar_151_2")).unwrap();
+    storage.upsert_auto_reply_rule(&mk_rule("ar_151_keep")).unwrap();
+    record_auto_reply_rule_hit(&storage, "ar_151_1", false, false);
+    record_auto_reply_rule_hit(&storage, "ar_151_keep", true, false);
+
+    let Json(ar_del) = batch_delete_auto_reply_rules(
+        State(state),
+        Extension(admin),
+        Json(BatchDeleteAutoReplyRulesReq {
+            ids: vec!["ar_151_1".into(), "ar_151_2".into(), "ghost".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ar_del["deleted"], 2);
+    let left_rules = storage.list_auto_reply_rules().unwrap();
+    assert_eq!(left_rules.len(), 1);
+    assert_eq!(left_rules[0].id, "ar_151_keep");
+    let stats_after = load_auto_reply_rule_stats(&storage);
+    assert!(!stats_after.contains_key("ar_151_1"));
+    assert_eq!(
+        stats_after.get("ar_151_keep").map(|s| s.hit_count),
+        Some(1)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -780,6 +780,7 @@ pub fn role_allows_route(role: &str, method: &str, raw_path: &str) -> bool {
         || (path == "/accounts" && method == "GET")
         || (path == "/settings" && method == "GET")
         || (path == "/templates" && (method == "GET" || method == "POST"))
+        || (path == "/templates/batch-delete" && method == "POST")
         || (path.starts_with("/templates/") && method == "DELETE")
         || (path == "/presets" && method == "GET")
         || (path == "/schedules" && method == "GET")

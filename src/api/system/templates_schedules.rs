@@ -136,6 +136,58 @@ pub async fn delete_template(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct BatchDeleteTemplatesReq {
+    pub ids: Vec<String>,
+}
+
+/// 批量删除勾选的话术模板（单次上限 500 条；先原子校验全部模板分类 RBAC 权限再执行删除，禁止越权部分落库）。
+pub async fn batch_delete_templates(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<BatchDeleteTemplatesReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<String> = req
+        .ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+        .collect();
+    if ids.is_empty() {
+        return Err(AppError::bad_request("请先勾选要删除的话术模板"));
+    }
+    if ids.len() > 500 {
+        return Err(AppError::bad_request("单次批量删除最多支持 500 套话术模板"));
+    }
+
+    let id_set: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let all = state.storage.list_templates()?;
+    let mut matched_ids = Vec::new();
+    for t in &all {
+        if id_set.contains(t.id.as_str()) {
+            validate_template_access_for_role(&principal.role, &t.category)?;
+            matched_ids.push(t.id.clone());
+        }
+    }
+    let mut deleted = 0usize;
+    for id in matched_ids {
+        if state.storage.delete_template(&id)? {
+            deleted += 1;
+        }
+    }
+    if deleted > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "批量删除话术模板",
+            "成功",
+            &format!("已批量删除 {deleted} 套话术模板"),
+            &principal.username,
+        );
+    }
+    Ok(Json(json!({ "ok": true, "deleted": deleted })))
+}
+
+#[derive(Debug, Deserialize)]
 pub struct PreviewSpintaxReq {
     pub text: String,
     #[serde(default = "default_preview_count")]
@@ -1257,6 +1309,88 @@ pub async fn delete_schedule(
         );
     }
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchDeleteSchedulesReq {
+    pub ids: Vec<String>,
+}
+
+/// 批量删除勾选的定时计划（单次上限 500 条；标签隔离模式下先原子校验全部目标计划归属权限再执行删除）。
+pub async fn batch_delete_schedules(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<BatchDeleteSchedulesReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<String> = req
+        .ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+        .collect();
+    if ids.is_empty() {
+        return Err(AppError::bad_request("请先勾选要删除的定时计划"));
+    }
+    if ids.len() > 500 {
+        return Err(AppError::bad_request("单次批量删除最多支持 500 条定时计划"));
+    }
+
+    let storage = state.storage.clone();
+    let principal_for_blocking = principal.clone();
+    let deleted = tokio::task::spawn_blocking(move || -> AppResult<usize> {
+        let allowed_ids = if principal_for_blocking.is_account_scoped() {
+            Some(
+                storage
+                    .list_accounts()?
+                    .into_iter()
+                    .filter(|a| principal_for_blocking.allows_account(a))
+                    .map(|a| a.id)
+                    .collect::<std::collections::HashSet<String>>(),
+            )
+        } else {
+            None
+        };
+        let id_set: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let all_jobs = storage.list_scheduled_jobs()?;
+        let mut to_delete = Vec::new();
+        for job in all_jobs {
+            if !id_set.contains(job.id.as_str()) {
+                continue;
+            }
+            if let Some(ref allow) = allowed_ids {
+                if !schedule_allowed_for_principal(
+                    &job.job_type,
+                    &job.payload,
+                    &principal_for_blocking,
+                    allow,
+                ) {
+                    return Err(AppError::forbidden("无权批量删除其他分组或全局类型的定时计划"));
+                }
+            }
+            to_delete.push(job.id);
+        }
+        let mut count = 0usize;
+        for jid in to_delete {
+            if storage.delete_scheduled_job(&jid)? {
+                count += 1;
+            }
+        }
+        Ok(count)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("批量删除定时计划线程异常: {e}")))??;
+
+    if deleted > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "批量删除定时计划",
+            "成功",
+            &format!("已批量删除 {deleted} 条定时计划"),
+            &principal.username,
+        );
+    }
+    Ok(Json(json!({ "ok": true, "deleted": deleted })))
 }
 
 pub async fn run_schedule_now(

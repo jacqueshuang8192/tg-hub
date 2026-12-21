@@ -220,6 +220,11 @@ export const api = {
     request<MessageTemplate>('/api/templates', { method: 'POST', body: JSON.stringify(payload) }),
   deleteTemplate: (id: string) =>
     request<{ ok: boolean }>(`/api/templates/${id}`, { method: 'DELETE' }),
+  batchDeleteTemplates: (ids: string[]) =>
+    request<{ ok: boolean; deleted: number }>('/api/templates/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
   previewSpintax: (text: string, count = 3) =>
     request<{ samples: string[] }>('/api/templates/preview', {
       method: 'POST',
@@ -501,6 +506,11 @@ export const api = {
     ),
   deleteSchedule: (id: string) =>
     request<{ ok: boolean }>(`/api/schedules/${id}`, { method: 'DELETE' }),
+  batchDeleteSchedules: (ids: string[]) =>
+    request<{ ok: boolean; deleted: number }>('/api/schedules/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
   runScheduleNow: (id: string) =>
     request<{ ok: boolean; message: string }>(`/api/schedules/${id}/run-now`, { method: 'POST' }),
   listLogs: (
@@ -1649,6 +1659,11 @@ export const api = {
     ),
   deleteAutoReplyRule: (id: string) =>
     request<{ ok: boolean }>(`/api/auto-reply/rules/${id}`, { method: 'DELETE' }),
+  batchDeleteAutoReplyRules: (ids: string[]) =>
+    request<{ ok: boolean; deleted: number }>('/api/auto-reply/rules/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
   resetAutoReplyRuleStats: (rule_id?: string) =>
     request<{ ok: boolean; cleared: number }>('/api/auto-reply/rules/reset-stats', {
       method: 'POST',

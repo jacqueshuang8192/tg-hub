@@ -34,6 +34,8 @@ const tplContent = ref('')
 const saving = ref(false)
 const importingTemplates = ref(false)
 const deletingTemplateId = ref<string | null>(null)
+const selectedTemplateIds = ref<string[]>([])
+const batchDeletingTemplates = ref(false)
 const tplImportInput = ref<HTMLInputElement | null>(null)
 const manageSearch = ref('')
 const manageCategory = ref<'all_filter' | 'all' | 'broadcast' | 'direct'>('all_filter')
@@ -58,6 +60,64 @@ const filteredManageTemplates = computed(() => {
     return t.name.toLowerCase().includes(q) || t.content.toLowerCase().includes(q)
   })
 })
+
+const modifiableVisibleTemplates = computed(() =>
+  filteredManageTemplates.value.filter((t) => canModifyTemplate(t)),
+)
+const selectedTplIdSet = computed(() => new Set(selectedTemplateIds.value))
+const visibleSelectedTemplates = computed(() =>
+  modifiableVisibleTemplates.value.filter((t) => selectedTplIdSet.value.has(t.id)),
+)
+const allModifiableVisibleSelected = computed(
+  () =>
+    modifiableVisibleTemplates.value.length > 0 &&
+    modifiableVisibleTemplates.value.every((t) => selectedTplIdSet.value.has(t.id)),
+)
+
+function toggleSelectTemplate(id: string) {
+  if (selectedTplIdSet.value.has(id)) {
+    selectedTemplateIds.value = selectedTemplateIds.value.filter((x) => x !== id)
+  } else {
+    selectedTemplateIds.value = [...selectedTemplateIds.value, id]
+  }
+}
+
+function toggleSelectAllVisibleTemplates() {
+  const ids = modifiableVisibleTemplates.value.map((t) => t.id)
+  if (ids.length === 0) return
+  if (allModifiableVisibleSelected.value) {
+    const set = new Set(ids)
+    selectedTemplateIds.value = selectedTemplateIds.value.filter((id) => !set.has(id))
+  } else {
+    selectedTemplateIds.value = Array.from(new Set([...selectedTemplateIds.value, ...ids]))
+  }
+}
+
+async function batchDeleteSelectedTemplates() {
+  if (batchDeletingTemplates.value) return
+  const targets = visibleSelectedTemplates.value
+  if (targets.length === 0) return
+  const ok = await askConfirm({
+    title: `批量删除 ${targets.length} 套话术模板`,
+    message: `确定永久删除已勾选的 ${targets.length} 套话术模板？删除后无法恢复。`,
+    confirmText: `确认删除 (${targets.length})`,
+    danger: true,
+  })
+  if (!ok) return
+  batchDeletingTemplates.value = true
+  try {
+    const ids = targets.map((t) => t.id)
+    const res = await api.batchDeleteTemplates(ids)
+    const delSet = new Set(ids)
+    selectedTemplateIds.value = selectedTemplateIds.value.filter((id) => !delSet.has(id))
+    await refreshTemplates()
+    toast(`已批量删除 ${res.deleted} 套话术模板`, res.deleted > 0 ? 'success' : 'info')
+  } catch (e: any) {
+    toast(e.message || '批量删除话术模板失败', 'error')
+  } finally {
+    batchDeletingTemplates.value = false
+  }
+}
 
 const templateOptions = computed(() =>
   availableTemplates.value.map((t) => ({ value: t.id, label: t.name })),
@@ -107,6 +167,7 @@ function openClone(tpl: MessageTemplate) {
 function openManageModal() {
   manageSearch.value = ''
   manageCategory.value = 'all_filter'
+  selectedTemplateIds.value = []
   showManageModal.value = true
 }
 
@@ -471,6 +532,44 @@ function insertExample() {
             </button>
           </div>
         </div>
+        <div
+          v-if="modifiableVisibleTemplates.length > 0"
+          class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] bg-[var(--surface)] px-5 py-1.5 text-xs"
+        >
+          <label class="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-[var(--ink)]">
+            <input
+              type="checkbox"
+              :checked="allModifiableVisibleSelected"
+              @change="toggleSelectAllVisibleTemplates"
+            />
+            <span>
+              {{
+                visibleSelectedTemplates.length > 0
+                  ? `已勾选 ${visibleSelectedTemplates.length} / ${modifiableVisibleTemplates.length} 套`
+                  : `全选可删模板 (${modifiableVisibleTemplates.length})`
+              }}
+            </span>
+          </label>
+          <div v-if="visibleSelectedTemplates.length > 0" class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="btn btn-danger btn-xs"
+              :disabled="batchDeletingTemplates"
+              @click="batchDeleteSelectedTemplates"
+            >
+              <Trash2 class="h-3 w-3" />
+              {{ batchDeletingTemplates ? '删除中…' : `批量删除 (${visibleSelectedTemplates.length})` }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs"
+              :disabled="batchDeletingTemplates"
+              @click="selectedTemplateIds = []"
+            >
+              取消勾选
+            </button>
+          </div>
+        </div>
         <div class="flex-1 divide-y divide-[var(--line-subtle)] overflow-y-auto px-5">
           <div v-if="store.templates.length === 0" class="py-10 text-center text-xs text-[var(--muted)]">
             暂无已保存的模板
@@ -479,14 +578,23 @@ function insertExample() {
             当前筛选条件下没有匹配的话术模板
           </div>
           <div v-for="t in filteredManageTemplates" :key="t.id" class="flex items-start justify-between gap-3 py-3">
-            <div class="min-w-0 flex-1">
-              <div class="flex items-center gap-2">
-                <span class="font-medium text-[var(--ink)]">{{ t.name }}</span>
-                <span class="badge badge-gray">
-                  {{ t.category === 'broadcast' ? '群发' : t.category === 'direct' ? '私信' : '通用' }}
-                </span>
+            <div class="flex min-w-0 flex-1 items-start gap-2.5">
+              <input
+                v-if="canModifyTemplate(t)"
+                type="checkbox"
+                class="mt-1 shrink-0"
+                :checked="selectedTplIdSet.has(t.id)"
+                @change="toggleSelectTemplate(t.id)"
+              />
+              <div class="min-w-0 flex-1">
+                <div class="flex items-center gap-2">
+                  <span class="font-medium text-[var(--ink)]">{{ t.name }}</span>
+                  <span class="badge badge-gray">
+                    {{ t.category === 'broadcast' ? '群发' : t.category === 'direct' ? '私信' : '通用' }}
+                  </span>
+                </div>
+                <p class="mt-1 line-clamp-2 whitespace-pre-wrap text-xs text-[var(--muted)]">{{ t.content }}</p>
               </div>
-              <p class="mt-1 line-clamp-2 whitespace-pre-wrap text-xs text-[var(--muted)]">{{ t.content }}</p>
             </div>
             <div class="flex shrink-0 items-center gap-1.5">
               <button

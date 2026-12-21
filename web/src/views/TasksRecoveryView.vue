@@ -16,6 +16,8 @@ const schedSearch = ref('')
 const schedStatusFilter = ref<'all' | 'enabled' | 'paused'>('all')
 const schedTypeFilter = ref<'all' | ScheduledJob['job_type']>('all')
 const batchToggleSchedBusy = ref(false)
+const batchDeleteSchedBusy = ref(false)
+const selectedScheduleIds = ref<Set<string>>(new Set())
 const togglingSchedId = ref('')
 const cloningSchedId = ref('')
 const deletingSchedId = ref('')
@@ -459,6 +461,100 @@ const filteredSchedules = computed(() => {
 const enabledVisibleSchedules = computed(() => filteredSchedules.value.filter((j) => j.enabled))
 const pausedVisibleSchedules = computed(() => filteredSchedules.value.filter((j) => !j.enabled))
 
+watch(
+  () => store.schedules.map((j) => j.id),
+  (ids) => {
+    const valid = new Set(ids)
+    let changed = false
+    const next = new Set<string>()
+    for (const id of selectedScheduleIds.value) {
+      if (valid.has(id)) next.add(id)
+      else changed = true
+    }
+    if (changed) selectedScheduleIds.value = next
+  },
+)
+
+const selectedVisibleSchedules = computed(() =>
+  filteredSchedules.value.filter((j) => selectedScheduleIds.value.has(j.id)),
+)
+const allVisibleSchedulesSelected = computed(
+  () =>
+    filteredSchedules.value.length > 0 &&
+    filteredSchedules.value.every((j) => selectedScheduleIds.value.has(j.id)),
+)
+const selectedEnabledScheduleIds = computed(() =>
+  selectedVisibleSchedules.value.filter((j) => j.enabled).map((j) => j.id),
+)
+const selectedPausedScheduleIds = computed(() =>
+  selectedVisibleSchedules.value.filter((j) => !j.enabled).map((j) => j.id),
+)
+
+function toggleScheduleRow(id: string) {
+  const next = new Set(selectedScheduleIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  selectedScheduleIds.value = next
+}
+
+function toggleAllVisibleSchedules() {
+  const next = new Set(selectedScheduleIds.value)
+  if (allVisibleSchedulesSelected.value) {
+    for (const j of filteredSchedules.value) next.delete(j.id)
+  } else {
+    for (const j of filteredSchedules.value) next.add(j.id)
+  }
+  selectedScheduleIds.value = next
+}
+
+async function batchToggleSelectedSchedules(enable: boolean) {
+  if (batchToggleSchedBusy.value) return
+  const ids = enable ? selectedPausedScheduleIds.value : selectedEnabledScheduleIds.value
+  if (ids.length === 0) {
+    return toast(enable ? '所选定时计划均已处于启用状态' : '所选定时计划均已处于暂停状态', 'info')
+  }
+  batchToggleSchedBusy.value = true
+  try {
+    const res = await api.batchToggleSchedules(enable, ids)
+    await refreshSchedules()
+    toast(
+      `已${enable ? '启用' : '暂停'} ${res.updated} 条所选定时计划`,
+      res.updated > 0 ? 'success' : 'info',
+    )
+  } catch (e: any) {
+    toast(e.message || '批量切换所选定时计划失败', 'error')
+  } finally {
+    batchToggleSchedBusy.value = false
+  }
+}
+
+async function batchDeleteSelectedSchedules() {
+  if (batchDeleteSchedBusy.value) return
+  const targets = selectedVisibleSchedules.value
+  if (targets.length === 0) return
+  const ok = await askConfirm({
+    title: `批量删除 ${targets.length} 条定时计划`,
+    message: `确定永久删除已勾选的 ${targets.length} 条定时计划？删除后不再自动触发，但不影响已启动的历史任务记录。`,
+    confirmText: `确认删除 (${targets.length})`,
+    danger: true,
+  })
+  if (!ok) return
+  batchDeleteSchedBusy.value = true
+  try {
+    const ids = targets.map((j) => j.id)
+    const res = await api.batchDeleteSchedules(ids)
+    const next = new Set(selectedScheduleIds.value)
+    for (const id of ids) next.delete(id)
+    selectedScheduleIds.value = next
+    await refreshSchedules()
+    toast(`已批量删除 ${res.deleted} 条定时计划`, res.deleted > 0 ? 'success' : 'info')
+  } catch (e: any) {
+    toast(e.message || '批量删除定时计划失败', 'error')
+  } finally {
+    batchDeleteSchedBusy.value = false
+  }
+}
+
 async function batchToggleVisibleSchedules(enable: boolean) {
   if (batchToggleSchedBusy.value) return
   const targets = enable ? pausedVisibleSchedules.value : enabledVisibleSchedules.value
@@ -874,10 +970,66 @@ onBeforeUnmount(() => {
           展示 {{ filteredSchedules.length }} / {{ store.schedules.length }} 条
         </span>
       </div>
+      <div
+        v-if="store.role !== 'support' && selectedVisibleSchedules.length > 0"
+        class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] bg-[var(--accent-soft)] px-5 py-2 text-xs"
+      >
+        <span class="font-semibold text-[var(--accent)] tabular-nums">
+          已勾选 {{ selectedVisibleSchedules.length }} 条定时计划
+        </span>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button
+            v-if="selectedPausedScheduleIds.length > 0"
+            type="button"
+            class="btn btn-xs"
+            :disabled="batchToggleSchedBusy || batchDeleteSchedBusy"
+            @click="batchToggleSelectedSchedules(true)"
+          >
+            <Play class="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+            批量启用 ({{ selectedPausedScheduleIds.length }})
+          </button>
+          <button
+            v-if="selectedEnabledScheduleIds.length > 0"
+            type="button"
+            class="btn btn-xs"
+            :disabled="batchToggleSchedBusy || batchDeleteSchedBusy"
+            @click="batchToggleSelectedSchedules(false)"
+          >
+            <Pause class="h-3 w-3 text-amber-600 dark:text-amber-400" />
+            批量暂停 ({{ selectedEnabledScheduleIds.length }})
+          </button>
+          <button
+            type="button"
+            class="btn btn-danger btn-xs"
+            :disabled="batchToggleSchedBusy || batchDeleteSchedBusy"
+            @click="batchDeleteSelectedSchedules"
+          >
+            <Trash2 class="h-3 w-3" />
+            {{ batchDeleteSchedBusy ? '删除中…' : `批量删除 (${selectedVisibleSchedules.length})` }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs"
+            :disabled="batchDeleteSchedBusy"
+            @click="selectedScheduleIds = new Set()"
+          >
+            取消勾选
+          </button>
+        </div>
+      </div>
       <div class="table-wrap">
         <table class="data-table">
           <thead>
             <tr>
+              <th v-if="store.role !== 'support'" class="w-9">
+                <input
+                  type="checkbox"
+                  :checked="allVisibleSchedulesSelected"
+                  :disabled="filteredSchedules.length === 0"
+                  title="全选/取消全选当前列表"
+                  @change="toggleAllVisibleSchedules"
+                />
+              </th>
               <th>计划名称</th>
               <th>类型</th>
               <th>执行周期</th>
@@ -888,16 +1040,23 @@ onBeforeUnmount(() => {
           </thead>
           <tbody>
             <tr v-if="store.schedules.length === 0">
-              <td colspan="6" class="py-8 text-center text-xs text-[var(--muted)]">
+              <td :colspan="store.role !== 'support' ? 7 : 6" class="py-8 text-center text-xs text-[var(--muted)]">
                 暂无定时计划，点击右上角「新建定时体检」或在「批量群发」点击「加入定时计划」
               </td>
             </tr>
             <tr v-else-if="filteredSchedules.length === 0">
-              <td colspan="6" class="py-8 text-center text-xs text-[var(--muted)]">
+              <td :colspan="store.role !== 'support' ? 7 : 6" class="py-8 text-center text-xs text-[var(--muted)]">
                 当前筛选条件下没有匹配的定时计划
               </td>
             </tr>
             <tr v-for="j in filteredSchedules" :key="j.id">
+              <td v-if="store.role !== 'support'">
+                <input
+                  type="checkbox"
+                  :checked="selectedScheduleIds.has(j.id)"
+                  @change="toggleScheduleRow(j.id)"
+                />
+              </td>
               <td class="font-medium text-[var(--ink)]">{{ j.name }}</td>
               <td><span class="badge badge-blue">{{ jobTypeLabel(j.job_type) }}</span></td>
               <td class="mono text-xs text-[var(--ink-secondary)]">

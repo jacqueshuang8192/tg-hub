@@ -111,6 +111,8 @@ const filteredListenAccounts = computed(() =>
 const resettingRuleStats = ref(false)
 const importingRules = ref(false)
 const batchTogglingRules = ref(false)
+const batchDeletingRules = ref(false)
+const checkedRuleIds = ref<string[]>([])
 const togglingRuleId = ref('')
 const deletingRuleId = ref('')
 const taskActionBusyId = ref('')
@@ -157,9 +159,87 @@ const sortedAutoReplyRules = computed(() => {
 
 const enabledVisibleRules = computed(() => sortedAutoReplyRules.value.filter((r) => r.enabled))
 const disabledVisibleRules = computed(() => sortedAutoReplyRules.value.filter((r) => !r.enabled))
+const checkedRuleIdSet = computed(() => new Set(checkedRuleIds.value))
+const visibleCheckedRules = computed(() =>
+  sortedAutoReplyRules.value.filter((r) => checkedRuleIdSet.value.has(r.id)),
+)
+const allVisibleRulesChecked = computed(
+  () =>
+    sortedAutoReplyRules.value.length > 0 &&
+    sortedAutoReplyRules.value.every((r) => checkedRuleIdSet.value.has(r.id)),
+)
 const hasRuleFilters = computed(
   () => Boolean(ruleSearchQuery.value.trim() || ruleStatusFilter.value !== 'all'),
 )
+
+function toggleCheckedRule(id: string) {
+  if (checkedRuleIdSet.value.has(id)) {
+    checkedRuleIds.value = checkedRuleIds.value.filter((x) => x !== id)
+  } else {
+    checkedRuleIds.value = [...checkedRuleIds.value, id]
+  }
+}
+
+function toggleAllVisibleCheckedRules() {
+  const visIds = sortedAutoReplyRules.value.map((r) => r.id)
+  if (visIds.length === 0) return
+  if (allVisibleRulesChecked.value) {
+    const visSet = new Set(visIds)
+    checkedRuleIds.value = checkedRuleIds.value.filter((id) => !visSet.has(id))
+  } else {
+    checkedRuleIds.value = Array.from(new Set([...checkedRuleIds.value, ...visIds]))
+  }
+}
+
+async function batchToggleCheckedRules(enable: boolean) {
+  if (batchTogglingRules.value) return
+  const ids = visibleCheckedRules.value
+    .filter((r) => r.enabled !== enable)
+    .map((r) => r.id)
+  if (ids.length === 0) {
+    return toast(enable ? '所选规则均已处于启用状态' : '所选规则均已处于停用状态', 'info')
+  }
+  batchTogglingRules.value = true
+  try {
+    const res = await api.batchToggleAutoReplyRules(enable, ids)
+    await refreshAutoReplyRules()
+    toast(
+      `已${enable ? '启用' : '停用'} ${res.updated} 条所选自动回复规则`,
+      res.updated > 0 ? 'success' : 'info',
+    )
+  } catch (e: any) {
+    toast(e.message || '批量切换规则状态失败', 'error')
+  } finally {
+    batchTogglingRules.value = false
+  }
+}
+
+async function batchDeleteCheckedRules() {
+  if (batchDeletingRules.value) return
+  const targets = visibleCheckedRules.value
+  if (targets.length === 0) return
+  const ok = await askConfirm({
+    title: `批量删除 ${targets.length} 条自动回复规则`,
+    message: `确定永久删除已勾选的 ${targets.length} 条自动回复规则及其命中统计？运行中的监听任务将自动热更新。`,
+    confirmText: `确认删除 (${targets.length})`,
+    danger: true,
+  })
+  if (!ok) return
+  batchDeletingRules.value = true
+  try {
+    const ids = targets.map((r) => r.id)
+    const res = await api.batchDeleteAutoReplyRules(ids)
+    if (editingId.value && ids.includes(editingId.value)) resetRuleForm()
+    const delSet = new Set(ids)
+    checkedRuleIds.value = checkedRuleIds.value.filter((id) => !delSet.has(id))
+    await refreshAutoReplyRules()
+    toast(`已批量删除 ${res.deleted} 条自动回复规则`, res.deleted > 0 ? 'success' : 'info')
+  } catch (e: any) {
+    toast(e.message || '批量删除规则失败', 'error')
+  } finally {
+    batchDeletingRules.value = false
+  }
+}
 
 function resetRuleFilters() {
   ruleSearchQuery.value = ''
@@ -248,8 +328,12 @@ async function onImportRulesJson(e: Event) {
       throw new Error('JSON 根节点必须是规则数组 [{ name, match_mode, keywords, reply_text, ... }]')
     }
     const items = parsed.slice(0, 50)
+    const validAgentLowers = new Set(
+      inboxAgents.value.map((a) => a.username.trim().toLowerCase()).filter(Boolean),
+    )
     let imported = 0
     let skipped = 0
+    let strippedForeignAssign = 0
     for (const row of items) {
       const name = String(row?.name ?? '').trim()
       const match_mode: 'contains' | 'regex' | 'any' =
@@ -268,6 +352,15 @@ async function onImportRulesJson(e: Event) {
       }
       const parse_mode: 'plain' | 'markdown' | 'html' =
         row?.parse_mode === 'markdown' || row?.parse_mode === 'html' ? row.parse_mode : 'plain'
+      let autoAssign = String(row?.auto_assign_to ?? '').trim()
+      if (
+        autoAssign &&
+        autoAssign !== '__round_robin__' &&
+        !validAgentLowers.has(autoAssign.replace(/^@+/, '').toLowerCase())
+      ) {
+        autoAssign = ''
+        strippedForeignAssign++
+      }
       await api.saveAutoReplyRule({
         name,
         enabled: row?.enabled !== false,
@@ -284,13 +377,15 @@ async function onImportRulesJson(e: Event) {
         ai_prompt: String(row?.ai_prompt ?? '').trim(),
         auto_lead_tag: String(row?.auto_lead_tag ?? '').trim(),
         auto_lead_status: String(row?.auto_lead_status ?? '').trim(),
-        auto_assign_to: String(row?.auto_assign_to ?? '').trim(),
+        auto_assign_to: autoAssign,
       })
       imported++
     }
     await refreshAutoReplyRules()
+    const assignNote =
+      strippedForeignAssign > 0 ? `；已剥离 ${strippedForeignAssign} 条跨实例无效坐席指派` : ''
     toast(
-      `已导入 ${imported} 条自动回复规则${skipped > 0 ? `（跳过无效 ${skipped} 条）` : ''}`,
+      `已导入 ${imported} 条自动回复规则${skipped > 0 ? `（跳过无效 ${skipped} 条${assignNote}）` : assignNote ? `（${assignNote.slice(1)}）` : ''}`,
       imported > 0 ? 'success' : 'info',
     )
   } catch (err: any) {
@@ -416,10 +511,15 @@ watch(
 watch(
   () => store.autoReplyRules,
   (list) => {
-    if (selectedRuleIds.value.size === 0) return
     const valid = new Set(list.map((r) => r.id))
-    const next = new Set(Array.from(selectedRuleIds.value).filter((id) => valid.has(id)))
-    if (next.size !== selectedRuleIds.value.size) selectedRuleIds.value = next
+    if (selectedRuleIds.value.size > 0) {
+      const next = new Set(Array.from(selectedRuleIds.value).filter((id) => valid.has(id)))
+      if (next.size !== selectedRuleIds.value.size) selectedRuleIds.value = next
+    }
+    if (checkedRuleIds.value.length > 0) {
+      const nextChecked = checkedRuleIds.value.filter((id) => valid.has(id))
+      if (nextChecked.length !== checkedRuleIds.value.length) checkedRuleIds.value = nextChecked
+    }
   },
 )
 
@@ -1266,6 +1366,64 @@ function crmStatusLabel(st?: string): string {
             </div>
           </div>
 
+          <!-- 规则多选批量操作条 -->
+          <div
+            v-if="sortedAutoReplyRules.length > 0"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-1.5 text-xs"
+          >
+            <label class="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-[var(--ink)]">
+              <input
+                type="checkbox"
+                :checked="allVisibleRulesChecked"
+                @change="toggleAllVisibleCheckedRules"
+              />
+              <span>
+                {{
+                  visibleCheckedRules.length > 0
+                    ? `已勾选 ${visibleCheckedRules.length} / ${sortedAutoReplyRules.length} 条`
+                    : `全选当前列表 (${sortedAutoReplyRules.length})`
+                }}
+              </span>
+            </label>
+            <div v-if="visibleCheckedRules.length > 0" class="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                class="btn btn-xs"
+                :disabled="batchTogglingRules || batchDeletingRules"
+                @click="batchToggleCheckedRules(true)"
+              >
+                <Power class="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                批量启用
+              </button>
+              <button
+                type="button"
+                class="btn btn-xs"
+                :disabled="batchTogglingRules || batchDeletingRules"
+                @click="batchToggleCheckedRules(false)"
+              >
+                <Power class="h-3 w-3 text-amber-600 dark:text-amber-400" />
+                批量停用
+              </button>
+              <button
+                type="button"
+                class="btn btn-danger btn-xs"
+                :disabled="batchTogglingRules || batchDeletingRules"
+                @click="batchDeleteCheckedRules"
+              >
+                <Trash2 class="h-3 w-3" />
+                {{ batchDeletingRules ? '删除中…' : `批量删除 (${visibleCheckedRules.length})` }}
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs"
+                :disabled="batchDeletingRules"
+                @click="checkedRuleIds = []"
+              >
+                取消勾选
+              </button>
+            </div>
+          </div>
+
           <div
             v-if="store.autoReplyRules.length === 0"
             class="rounded-[6px] bg-[var(--surface-alt)] p-6 text-center text-xs text-[var(--muted)]"
@@ -1289,6 +1447,12 @@ function crmStatusLabel(st?: string): string {
             >
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex flex-wrap items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    :checked="checkedRuleIdSet.has(r.id)"
+                    title="勾选规则用于批量启停或删除"
+                    @change="toggleCheckedRule(r.id)"
+                  />
                   <span class="badge badge-gray mono">P{{ r.priority }}</span>
                   <span class="font-semibold text-[var(--ink)]">{{ r.name }}</span>
                   <span class="badge badge-blue">{{ matchModeLabel(r.match_mode) }}</span>

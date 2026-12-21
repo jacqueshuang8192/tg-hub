@@ -2412,6 +2412,56 @@ pub async fn delete_auto_reply_rule(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct BatchDeleteAutoReplyRulesReq {
+    pub ids: Vec<String>,
+}
+
+/// 批量删除勾选的自动回复规则（单次上限 500 条），同步清理其历史命中统计并写入审计日志。
+pub async fn batch_delete_auto_reply_rules(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<BatchDeleteAutoReplyRulesReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let mut seen = HashSet::new();
+    let ids: Vec<String> = req
+        .ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+        .collect();
+    if ids.is_empty() {
+        return Err(AppError::bad_request("请先勾选要删除的自动回复规则"));
+    }
+    if ids.len() > 500 {
+        return Err(AppError::bad_request("单次批量删除最多支持 500 条自动回复规则"));
+    }
+    let storage = state.storage.clone();
+    let deleted = tokio::task::spawn_blocking(move || -> AppResult<usize> {
+        let mut count = 0usize;
+        for id in ids {
+            if storage.delete_auto_reply_rule(&id)? {
+                let _ = crate::tasks::workers::reset_auto_reply_rule_stats(&storage, Some(&id));
+                count += 1;
+            }
+        }
+        Ok(count)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("批量删除自动回复规则线程异常: {e}")))??;
+
+    if deleted > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "批量删除自动回复规则",
+            "成功",
+            &format!("已批量删除 {deleted} 条自动回复规则"),
+            &principal.username,
+        );
+    }
+    Ok(Json(json!({ "ok": true, "deleted": deleted })))
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ResetRuleStatsReq {
     #[serde(default)]
     pub rule_id: Option<String>,
