@@ -493,6 +493,7 @@ fn save_watermarks(stats: &mut serde_json::Value, wm: &HashMap<i64, i32>) {
 
 enum WatermarkProbe {
     Ready(i32),
+    Stopped,
     Fatal(String),
     Transient(String),
 }
@@ -501,12 +502,20 @@ async fn probe_source_watermark(
     client: &Client,
     peer: PeerRef,
     backfill_n: usize,
+    cancel: &CancellationToken,
 ) -> WatermarkProbe {
     let fetch_n = if backfill_n == 0 { 1 } else { backfill_n + 1 };
     let mut iter = client.iter_messages(peer).limit(fetch_n);
     let mut newest_ids = Vec::with_capacity(fetch_n);
     loop {
-        match tokio::time::timeout(Duration::from_secs(12), iter.next()).await {
+        if cancel.is_cancelled() {
+            return WatermarkProbe::Stopped;
+        }
+        let next_res = tokio::select! {
+            _ = cancel.cancelled() => return WatermarkProbe::Stopped,
+            res = tokio::time::timeout(Duration::from_secs(12), iter.next()) => res,
+        };
+        match next_res {
             Ok(Ok(Some(m))) => newest_ids.push(m.id()),
             Ok(Ok(None)) => {
                 return WatermarkProbe::Ready(compute_backfill_watermark(&newest_ids, backfill_n));
@@ -554,15 +563,27 @@ pub(super) async fn run_channel_relay(
     let mut reader_lease = match mgr.acquire_account_session(&reader_acc, &settings).await {
         Ok(l) => l,
         Err(e) => {
+            if cancel.is_cancelled() {
+                mgr.finish_worker(task, "已停止", "搬运任务在初始化连接阶段被取消");
+                return;
+            }
             let err_str = e.to_string();
             mgr.record_account_runtime_issue_from_note(&reader_acc.id, &err_str);
             mgr.finish_worker(task, "连接异常", &format!("读取号连接失败: {err_str}"));
             return;
         }
     };
+    if cancel.is_cancelled() {
+        mgr.finish_worker(task, "已停止", "搬运任务在初始化连接阶段被取消");
+        return;
+    }
     let reader_dialogs = load_dialog_map(reader_lease.client(), cancel)
         .await
         .unwrap_or_default();
+    if cancel.is_cancelled() {
+        mgr.finish_worker(task, "已停止", "搬运任务在初始化监听源阶段被取消");
+        return;
+    }
 
     // 解析各监听源 PeerRef
     let mut source_peers: Vec<(BroadcastTarget, PeerRef)> = Vec::new();
@@ -604,13 +625,25 @@ pub(super) async fn run_channel_relay(
         };
         match mgr.acquire_account_session(acc, &settings).await {
             Ok(lease) => {
+                if cancel.is_cancelled() {
+                    mgr.finish_worker(task, "已停止", "搬运任务在初始化连接阶段被取消");
+                    return;
+                }
                 let dm = load_dialog_map(lease.client(), cancel)
                     .await
                     .unwrap_or_default();
+                if cancel.is_cancelled() {
+                    mgr.finish_worker(task, "已停止", "搬运任务在初始化连接阶段被取消");
+                    return;
+                }
                 target_dialog_maps.insert(aid.clone(), dm);
                 target_leases.insert(aid.clone(), lease);
             }
             Err(e) => {
+                if cancel.is_cancelled() {
+                    mgr.finish_worker(task, "已停止", "搬运任务在初始化连接阶段被取消");
+                    return;
+                }
                 let err_str = e.to_string();
                 mgr.record_account_runtime_issue_from_note(aid, &err_str);
                 mgr.append_log(
@@ -655,9 +688,13 @@ pub(super) async fn run_channel_relay(
         if watermarks.contains_key(&src.group_id) {
             continue;
         }
-        match probe_source_watermark(reader_lease.client(), *pref, backfill_n).await {
+        match probe_source_watermark(reader_lease.client(), *pref, backfill_n, cancel).await {
             WatermarkProbe::Ready(init_wm) => {
                 watermarks.insert(src.group_id, init_wm);
+            }
+            WatermarkProbe::Stopped => {
+                mgr.finish_worker(task, "已停止", "搬运任务在初始化水位阶段被取消");
+                return;
             }
             WatermarkProbe::Fatal(note) => {
                 mgr.record_account_runtime_issue_from_note(&reader_id, &note);
@@ -731,6 +768,7 @@ pub(super) async fn run_channel_relay(
                         reader_lease.client(),
                         *src_peer,
                         backfill_n,
+                        cancel,
                     )
                     .await
                     {
@@ -743,6 +781,9 @@ pub(super) async fn run_channel_relay(
                                 continue;
                             }
                             init_wm
+                        }
+                        WatermarkProbe::Stopped => {
+                            break;
                         }
                         WatermarkProbe::Fatal(note) => {
                             reader_poll_err_note = Some(note.clone());
@@ -760,7 +801,14 @@ pub(super) async fn run_channel_relay(
                 let mut iter = reader_lease.client().iter_messages(*src_peer).limit(poll_limit);
                 let mut src_ok = true;
                 loop {
-                    match tokio::time::timeout(Duration::from_secs(12), iter.next()).await {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let next_msg = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        res = tokio::time::timeout(Duration::from_secs(12), iter.next()) => res,
+                    };
+                    match next_msg {
                         Ok(Ok(Some(msg))) => {
                             if msg.id() <= prev_wm {
                                 break;
@@ -860,15 +908,18 @@ pub(super) async fn run_channel_relay(
                     // AI 洗稿仅处理源帖正文，严禁将品牌尾巴一并送入大模型改写/破坏（亦不对无文案纯媒体帖空耗 AI 调用）
                     let mut ai_tag = "";
                     if cfg.ai_rewrite && !body_text.trim().is_empty() {
-                        match rewrite_relay_text_with_ai(&cur_settings, &body_text, &cfg.ai_prompt)
-                            .await
-                        {
-                            Ok(rewritten) if !rewritten.trim().is_empty() => {
+                        let ai_res = tokio::select! {
+                            _ = cancel.cancelled() => None,
+                            res = rewrite_relay_text_with_ai(&cur_settings, &body_text, &cfg.ai_prompt) => Some(res),
+                        };
+                        match ai_res {
+                            None => break,
+                            Some(Ok(rewritten)) if !rewritten.trim().is_empty() => {
                                 body_text = rewritten;
                                 text_modified = true;
                                 ai_tag = "[AI洗稿] ";
                             }
-                            Err(e) => {
+                            Some(Err(e)) => {
                                 mgr.append_log(
                                     &reader_acc.phone,
                                     "频道实时搬运",
@@ -905,12 +956,17 @@ pub(super) async fn run_channel_relay(
                             if cancel.is_cancelled() {
                                 break;
                             }
-                            if let Some(dl) =
-                                download_relay_media_bytes(reader_lease.client(), med, *m_id).await
-                            {
+                            let dl_opt = tokio::select! {
+                                _ = cancel.cancelled() => break,
+                                dl = download_relay_media_bytes(reader_lease.client(), med, *m_id) => dl,
+                            };
+                            if let Some(dl) = dl_opt {
                                 downloaded_media.push(dl);
                             }
                         }
+                    }
+                    if cancel.is_cancelled() {
+                        break;
                     }
                     // 跨号发布目标按 (account_id, media_idx) 缓存已上传 Media，实现同发布号多目标 copy_media 免重复上传
                     let mut cross_upload_cache: HashMap<(String, usize), Media> = HashMap::new();
@@ -1311,6 +1367,9 @@ pub(super) async fn run_channel_relay(
                                             {
                                                 Ok(l) => l,
                                                 Err(e) => {
+                                                    if cancel.is_cancelled() {
+                                                        break;
+                                                    }
                                                     mgr.record_account_runtime_issue_from_note(
                                                         &standby_acc.id,
                                                         &e.to_string(),
@@ -1318,9 +1377,15 @@ pub(super) async fn run_channel_relay(
                                                     continue;
                                                 }
                                             };
+                                            if cancel.is_cancelled() {
+                                                break;
+                                            }
                                             let dm = load_dialog_map(new_lease.client(), cancel)
                                                 .await
                                                 .unwrap_or_default();
+                                            if cancel.is_cancelled() {
+                                                break;
+                                            }
                                             // 严禁复用旧号的频道 access_hash，仅接受热备号自身可访问的目标
                                             let Some(_) =
                                                 resolve_standby_peer(&dm, &resolved_targets[t_idx].0)
@@ -1413,6 +1478,9 @@ pub(super) async fn run_channel_relay(
                 }
             }
 
+            if cancel.is_cancelled() {
+                break;
+            }
             // 读取号健康检测与 7×24 热备读取号接管（杜绝读取号掉线/封号后任务静默“假活着”）
             if reader_poll_any_ok && reader_fatal_reason.is_none() {
                 reader_fail_streak = 0;
@@ -1452,6 +1520,9 @@ pub(super) async fn run_channel_relay(
                             {
                                 Ok(l) => l,
                                 Err(e) => {
+                                    if cancel.is_cancelled() {
+                                        break;
+                                    }
                                     mgr.record_account_runtime_issue_from_note(
                                         &standby_acc.id,
                                         &e.to_string(),
@@ -1459,9 +1530,15 @@ pub(super) async fn run_channel_relay(
                                     continue;
                                 }
                             };
+                            if cancel.is_cancelled() {
+                                break;
+                            }
                             let new_dm = load_dialog_map(new_lease.client(), cancel)
                                 .await
                                 .unwrap_or_default();
+                            if cancel.is_cancelled() {
+                                break;
+                            }
                             let mut next_sources: Vec<(BroadcastTarget, PeerRef)> = Vec::new();
                             for src in &cfg.sources {
                                 if let Some(p) = resolve_standby_peer(&new_dm, src) {
@@ -1550,6 +1627,9 @@ pub(super) async fn run_channel_relay(
                         }
                     }
 
+                    if cancel.is_cancelled() {
+                        break;
+                    }
                     if !switched_reader {
                         reader_lease.invalidate().await;
                         let stop_note = format!(

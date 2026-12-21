@@ -23802,3 +23802,37 @@ fn test_round143_fleet_tag_governance_and_scoped_hash_normalization() {
     };
     assert!(!task_allowed_for_principal(&task_bad, &scoped, &allowed_ids));
 }
+
+#[test]
+fn test_round144_invite_sender_retire_classifier_and_sync_cancel_state() {
+    use crate::tasks::workers::{is_invite_sender_retire_error, sync_groups_item_outcome};
+    use grammers_mtsender::{InvocationError, RpcError};
+
+    let mk_rpc = |code: i32, name: &str| {
+        InvocationError::Rpc(RpcError {
+            code,
+            name: name.to_string(),
+            value: None,
+            caused_by: None,
+        })
+    };
+
+    // 发送号侧确定性退役错误允许切号重试当前目标
+    assert!(is_invite_sender_retire_error(&mk_rpc(400, "PEER_FLOOD")));
+    assert!(is_invite_sender_retire_error(&mk_rpc(401, "AUTH_KEY_UNREGISTERED")));
+    assert!(is_invite_sender_retire_error(&mk_rpc(420, "FROZEN_METHOD_INVALID")));
+    assert!(is_invite_sender_retire_error(&mk_rpc(400, "CHAT_ADMIN_REQUIRED")));
+    assert!(is_invite_sender_retire_error(&mk_rpc(403, "CHAT_WRITE_FORBIDDEN")));
+    assert!(is_invite_sender_retire_error(&mk_rpc(400, "USER_BANNED_IN_CHANNEL")));
+
+    // 目标侧错误与不确定底层断开不触发切号重发（防重复或误退役健康号）
+    assert!(!is_invite_sender_retire_error(&mk_rpc(403, "USER_PRIVACY_RESTRICTED")));
+    assert!(!is_invite_sender_retire_error(&mk_rpc(400, "USERNAME_NOT_OCCUPIED")));
+    assert!(!is_invite_sender_retire_error(&InvocationError::Dropped("io reset")));
+
+    // 同步群缓存手动停止不覆盖完整旧缓存并归类为「未完成」支持续跑
+    let (st, note, save) = sync_groups_item_outcome(false, true, 12, "读取已停止", true);
+    assert_eq!(st, "未完成");
+    assert!(!save);
+    assert!(note.contains("手动停止"));
+}

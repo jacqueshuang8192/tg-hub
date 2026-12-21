@@ -51,8 +51,8 @@ pub use growth_ops_tasks::{
 pub(crate) use growth_ops_tasks::extract_clean_username;
 #[cfg(test)]
 pub(crate) use growth_ops_tasks::{
-    classify_post_engage_result, classify_spam_appeal_outcome, is_protected_clean_dialog_user,
-    resolve_discussion_target,
+    classify_post_engage_result, classify_spam_appeal_outcome, is_invite_sender_retire_error,
+    is_protected_clean_dialog_user, resolve_discussion_target,
 };
 pub use relay_tasks::{
     ChannelRelayTaskConfig, TextReplacementRule, append_rendered_relay_footer,

@@ -110,6 +110,21 @@ pub(crate) fn extract_clean_username(raw: &str) -> Option<String> {
     }
 }
 
+/// 判断拉人进群失败是否属于发送号侧确定性退役错误（可安全切换至池内其他健康号重试当前目标，不含超时/不确定网络错误）。
+pub(crate) fn is_invite_sender_retire_error(err: &grammers_mtsender::InvocationError) -> bool {
+    let rpc_name = match err {
+        grammers_mtsender::InvocationError::Rpc(r) => r.name.as_str(),
+        _ => "",
+    };
+    is_peer_flood_error(err)
+        || is_auth_invalid_error(err)
+        || is_account_frozen_error(err)
+        || matches!(
+            rpc_name,
+            "CHAT_ADMIN_REQUIRED" | "CHAT_WRITE_FORBIDDEN" | "USER_BANNED_IN_CHANNEL"
+        )
+}
+
 pub(super) async fn run_invite_group(
     mgr: &Arc<TaskManager>,
     task: &mut TaskRecord,
@@ -165,16 +180,25 @@ pub(super) async fn run_invite_group(
         let lease = match mgr.acquire_account_session(acc, &settings).await {
             Ok(l) => l,
             Err(e) => {
+                if cancel.is_cancelled() {
+                    break;
+                }
                 let err_str = e.to_string();
                 mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
                 mgr.append_log(&acc.phone, "批量拉人进群", "失败", &err_str);
                 continue;
             }
         };
+        if cancel.is_cancelled() {
+            break;
+        }
         let target_peer = if let Some(gid) = group_id_opt {
             match load_dialog_map(lease.client(), cancel).await {
                 Ok(m) => m.get(&gid).map(|(_, p)| *p),
                 Err(e) => {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
                     let err_str = e.to_string();
                     mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
                     if matches!(
@@ -293,60 +317,19 @@ pub(super) async fn run_invite_group(
             }
         }
 
-        // 选取下一个健康且未达今日配额的邀请号
-        let mut chosen_idx: Option<usize> = None;
-        for step in 0..pool.len() {
-            let cand = (rr_cursor + step) % pool.len();
-            let slot = &pool[cand];
-            if slot.retired.is_some() {
-                continue;
-            }
-            let used = today_counts.get(&slot.account_id).copied().unwrap_or(0);
-            if slot.effective_limit > 0 && used >= slot.effective_limit {
-                continue;
-            }
-            chosen_idx = Some(cand);
-            rr_cursor = (cand + 1) % pool.len();
-            break;
-        }
-
-        let Some(pidx) = chosen_idx else {
-            let any_daily_capped = pool.iter().any(|s| s.retired.is_none());
-            if any_daily_capped {
-                mgr.finish_worker(
-                    task,
-                    "已达每日上限",
-                    &format!(
-                        "所有存活操作号均已达今日拉人上限：成功 {} / 失败 {} / 跳过 {}",
-                        task.succeeded, task.failed, task.skipped
-                    ),
-                );
-            } else {
-                let first_reason = pool
-                    .iter()
-                    .filter_map(|s| s.retired.as_deref())
-                    .next()
-                    .unwrap_or("所有操作号均已受限或掉线");
-                let stop_st = super::broadcast_tasks::classify_broadcast_stop_status(first_reason);
-                mgr.finish_worker(
-                    task,
-                    stop_st,
-                    &format!(
-                        "所有操作号均已受限隔离（{first_reason}）：成功 {} / 失败 {} / 跳过 {}",
-                        task.succeeded, task.failed, task.skipped
-                    ),
-                );
-            }
-            return;
-        };
-
         let Some(uname) = extract_clean_username(raw_target) else {
+            let fallback_lbl = pool
+                .iter()
+                .find(|s| s.retired.is_none())
+                .or_else(|| pool.first())
+                .map(|s| s.label.as_str())
+                .unwrap_or("-");
             seq += 1;
             mgr.record_item(
                 &task.id,
                 &item_key,
                 seq,
-                &pool[pidx].label,
+                fallback_lbl,
                 raw_target,
                 "跳过",
                 "邀请进群需提供有效 @用户名（不支持仅凭陌生数字 ID 拉群）",
@@ -360,184 +343,281 @@ pub(super) async fn run_invite_group(
             continue;
         };
 
-        let slot = &mut pool[pidx];
-        let client = slot.lease.client();
-        let tkey = format!("inv:{}", group_raw);
-        let resolve_res = request_with_wait(
-            &mgr.limiter,
-            &slot.account_id,
-            &tkey,
-            cancel,
-            |wlabel, rem| {
-                if rem > 0 {
-                    task.countdown = format!("{wlabel} {rem}s");
-                    mgr.emit_task_countdown(task);
-                }
-            },
-            || {
-                let u_c = uname.clone();
-                async move { client.resolve_username(&u_c).await }
-            },
-        )
-        .await;
-        task.countdown.clear();
-        let resolved_user = match resolve_res {
-            Ok(Some(Peer::User(u))) => tokio::time::timeout(Duration::from_secs(10), u.to_ref())
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .flatten(),
-            Ok(_) => None,
-            Err(WaitOutcome::Stopped) => break,
-            Err(WaitOutcome::Error(e)) => {
-                seq += 1;
-                let note = safe_invocation_error(&e);
-                mgr.record_item(&task.id, &item_key, seq, &slot.label, raw_target, "失败", &note);
-                mgr.record_account_runtime_issue_from_note(&slot.account_id, &note);
-                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
-                    slot.lease.invalidate().await;
-                }
-                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) || is_peer_flood_error(&e) {
-                    slot.retired = Some(note);
-                }
-                mgr.recount_task_from_items(task);
-                task.summary = format!(
-                    "拉人进度 {}/{}：成功 {} / 失败 {} / 跳过 {}",
-                    task.processed, task.total, task.succeeded, task.failed, task.skipped
-                );
-                mgr.save_task_snapshot(task);
-                continue;
+        // 支持多操作号无缝故障切换：若当前操作号触发确定性退役错误（PEER_FLOOD / 掉线 / 冻结 / 无拉人权），
+        // 退役该号并立即切换池内下一个健康未达上限操作号重试同一目标用户（不因单个操作号受限误丢线索）。
+        let max_failover_attempts = pool.len().max(1);
+        let mut target_done = false;
+        let mut stopped_during_target = false;
+        let mut last_failover_err: Option<(String, String)> = None;
+
+        for _attempt in 0..max_failover_attempts {
+            if cancel.is_cancelled() {
+                stopped_during_target = true;
+                break;
             }
-        };
-
-        let Some(user_ref) = resolved_user else {
-            seq += 1;
-            mgr.record_item(
-                &task.id,
-                &item_key,
-                seq,
-                &slot.label,
-                raw_target,
-                "跳过",
-                "未找到对应个人用户（用户名不存在或为频道/群组）",
-            );
-            mgr.recount_task_from_items(task);
-            task.summary = format!(
-                "拉人进度 {}/{}：成功 {} / 失败 {} / 跳过 {}",
-                task.processed, task.total, task.succeeded, task.failed, task.skipped
-            );
-            mgr.save_task_snapshot(task);
-            continue;
-        };
-
-        let input_user: tl::enums::InputUser = user_ref.into();
-        let input_peer: tl::enums::InputPeer = slot.target_peer.into();
-
-        let inv_res = request_with_wait(
-            &mgr.limiter,
-            &slot.account_id,
-            &tkey,
-            cancel,
-            |label, rem| {
-                if rem > 0 {
-                    task.countdown = format!("{label} {rem}s");
-                    mgr.emit_task_countdown(task);
+            let mut chosen_idx: Option<usize> = None;
+            for step in 0..pool.len() {
+                let cand = (rr_cursor + step) % pool.len();
+                let slot = &pool[cand];
+                if slot.retired.is_some() {
+                    continue;
                 }
-            },
-            || {
-                let ip = input_peer.clone();
-                let iu = input_user.clone();
-                async move {
-                    match ip {
-                        tl::enums::InputPeer::Channel(ch) => {
-                            let req = tl::functions::channels::InviteToChannel {
-                                channel: tl::enums::InputChannel::Channel(
-                                    tl::types::InputChannel {
-                                        channel_id: ch.channel_id,
-                                        access_hash: ch.access_hash,
-                                    },
-                                ),
-                                users: vec![iu],
-                            };
-                            client.invoke(&req).await.map(|_| ())
-                        }
-                        tl::enums::InputPeer::Chat(chat) => {
-                            let req = tl::functions::messages::AddChatUser {
-                                chat_id: chat.chat_id,
-                                user_id: iu,
-                                fwd_limit: 50,
-                            };
-                            client.invoke(&req).await.map(|_| ())
-                        }
-                        _ => Err(grammers_mtsender::InvocationError::Dropped(
-                            "目标不是有效的群组或频道",
-                        )),
+                let used = today_counts.get(&slot.account_id).copied().unwrap_or(0);
+                if slot.effective_limit > 0 && used >= slot.effective_limit {
+                    continue;
+                }
+                chosen_idx = Some(cand);
+                rr_cursor = (cand + 1) % pool.len();
+                break;
+            }
+
+            let Some(pidx) = chosen_idx else {
+                if let Some((prev_lbl, prev_note)) = last_failover_err.take() {
+                    seq += 1;
+                    mgr.record_item(
+                        &task.id,
+                        &item_key,
+                        seq,
+                        &prev_lbl,
+                        &format!("@{uname}"),
+                        "失败",
+                        &prev_note,
+                    );
+                    mgr.recount_task_from_items(task);
+                }
+                let any_daily_capped = pool.iter().any(|s| s.retired.is_none());
+                if any_daily_capped {
+                    mgr.finish_worker(
+                        task,
+                        "已达每日上限",
+                        &format!(
+                            "所有存活操作号均已达今日拉人上限：成功 {} / 失败 {} / 跳过 {}",
+                            task.succeeded, task.failed, task.skipped
+                        ),
+                    );
+                } else {
+                    let first_reason = pool
+                        .iter()
+                        .filter_map(|s| s.retired.as_deref())
+                        .next()
+                        .unwrap_or("所有操作号均已受限或掉线");
+                    let stop_st = super::broadcast_tasks::classify_broadcast_stop_status(first_reason);
+                    mgr.finish_worker(
+                        task,
+                        stop_st,
+                        &format!(
+                            "所有操作号均已受限隔离（{first_reason}）：成功 {} / 失败 {} / 跳过 {}",
+                            task.succeeded, task.failed, task.skipped
+                        ),
+                    );
+                }
+                return;
+            };
+
+            let slot = &mut pool[pidx];
+            let client = slot.lease.client();
+            let tkey = format!("inv:{}", group_raw);
+            let resolve_res = request_with_wait(
+                &mgr.limiter,
+                &slot.account_id,
+                &tkey,
+                cancel,
+                |wlabel, rem| {
+                    if rem > 0 {
+                        task.countdown = format!("{wlabel} {rem}s");
+                        mgr.emit_task_countdown(task);
                     }
+                },
+                || {
+                    let u_c = uname.clone();
+                    async move { client.resolve_username(&u_c).await }
+                },
+            )
+            .await;
+            task.countdown.clear();
+            let resolved_user = match resolve_res {
+                Ok(Some(Peer::User(u))) => tokio::time::timeout(Duration::from_secs(10), u.to_ref())
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .flatten(),
+                Ok(_) => None,
+                Err(WaitOutcome::Stopped) => {
+                    stopped_during_target = true;
+                    break;
                 }
-            },
-        )
-        .await;
-        task.countdown.clear();
+                Err(WaitOutcome::Error(e)) => {
+                    let note = safe_invocation_error(&e);
+                    mgr.record_account_runtime_issue_from_note(&slot.account_id, &note);
+                    if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                        slot.lease.invalidate().await;
+                    }
+                    if is_invite_sender_retire_error(&e) {
+                        slot.retired = Some(note.clone());
+                        mgr.append_log(
+                            &slot.phone,
+                            "批量拉人进群",
+                            "失败",
+                            &format!("操作号触发退役隔离，尝试切换其他健康号重试 @{uname}：{note}"),
+                        );
+                        last_failover_err = Some((slot.label.clone(), note));
+                        continue;
+                    }
+                    seq += 1;
+                    mgr.record_item(&task.id, &item_key, seq, &slot.label, raw_target, "失败", &note);
+                    target_done = true;
+                    break;
+                }
+            };
 
-        match inv_res {
-            Ok(()) => {
+            let Some(user_ref) = resolved_user else {
                 seq += 1;
-                let cur = mgr
-                    .storage
-                    .increment_daily_quota(&slot.account_id, &today_str, DailyQuotaKind::GroupInvite, 1)
-                    .unwrap_or_else(|_| today_counts.get(&slot.account_id).copied().unwrap_or(0) + 1);
-                today_counts.insert(slot.account_id.clone(), cur);
                 mgr.record_item(
                     &task.id,
                     &item_key,
                     seq,
                     &slot.label,
-                    &format!("@{uname}"),
-                    "成功",
-                    &format!("已邀请进群（今日已拉 {cur} 人）"),
+                    raw_target,
+                    "跳过",
+                    "未找到对应个人用户（用户名不存在或为频道/群组）",
                 );
-                mgr.append_log(
-                    &slot.phone,
-                    "批量拉人进群",
-                    "成功",
-                    &format!("邀请 @{uname} 进入 {group_raw}"),
-                );
-            }
-            Err(WaitOutcome::Stopped) => break,
-            Err(WaitOutcome::Error(e)) => {
-                seq += 1;
-                let rpc_name = match &e {
-                    grammers_mtsender::InvocationError::Rpc(r) => r.name.as_str(),
-                    _ => "",
-                };
-                if matches!(
-                    rpc_name,
-                    "USER_ALREADY_PARTICIPANT"
-                        | "USER_PRIVACY_RESTRICTED"
-                        | "USER_NOT_MUTUAL_CONTACT"
-                        | "USER_CHANNELS_TOO_MUCH"
-                        | "USER_KICKED"
-                        | "USER_BOT"
-                ) {
-                    let reason = match rpc_name {
-                        "USER_ALREADY_PARTICIPANT" => "对方已在群内，跳过",
-                        "USER_PRIVACY_RESTRICTED" => "对方开启了禁止被陌生人拉群隐私设置，跳过",
-                        "USER_NOT_MUTUAL_CONTACT" => "对方限制仅双向联系人可拉群，跳过",
-                        "USER_CHANNELS_TOO_MUCH" => "对方加群数量已满，跳过",
-                        "USER_KICKED" => "对方曾被移出该群无法拉入，跳过",
-                        _ => "机器人不可拉入，跳过",
-                    };
+                target_done = true;
+                break;
+            };
+
+            let input_user: tl::enums::InputUser = user_ref.into();
+            let input_peer: tl::enums::InputPeer = slot.target_peer.into();
+
+            let inv_res = request_with_wait(
+                &mgr.limiter,
+                &slot.account_id,
+                &tkey,
+                cancel,
+                |label, rem| {
+                    if rem > 0 {
+                        task.countdown = format!("{label} {rem}s");
+                        mgr.emit_task_countdown(task);
+                    }
+                },
+                || {
+                    let ip = input_peer.clone();
+                    let iu = input_user.clone();
+                    async move {
+                        match ip {
+                            tl::enums::InputPeer::Channel(ch) => {
+                                let req = tl::functions::channels::InviteToChannel {
+                                    channel: tl::enums::InputChannel::Channel(
+                                        tl::types::InputChannel {
+                                            channel_id: ch.channel_id,
+                                            access_hash: ch.access_hash,
+                                        },
+                                    ),
+                                    users: vec![iu],
+                                };
+                                client.invoke(&req).await.map(|_| ())
+                            }
+                            tl::enums::InputPeer::Chat(chat) => {
+                                let req = tl::functions::messages::AddChatUser {
+                                    chat_id: chat.chat_id,
+                                    user_id: iu,
+                                    fwd_limit: 50,
+                                };
+                                client.invoke(&req).await.map(|_| ())
+                            }
+                            _ => Err(grammers_mtsender::InvocationError::Dropped(
+                                "目标不是有效的群组或频道",
+                            )),
+                        }
+                    }
+                },
+            )
+            .await;
+            task.countdown.clear();
+
+            match inv_res {
+                Ok(()) => {
+                    seq += 1;
+                    let cur = mgr
+                        .storage
+                        .increment_daily_quota(
+                            &slot.account_id,
+                            &today_str,
+                            DailyQuotaKind::GroupInvite,
+                            1,
+                        )
+                        .unwrap_or_else(|_| today_counts.get(&slot.account_id).copied().unwrap_or(0) + 1);
+                    today_counts.insert(slot.account_id.clone(), cur);
                     mgr.record_item(
                         &task.id,
                         &item_key,
                         seq,
                         &slot.label,
                         &format!("@{uname}"),
-                        "跳过",
-                        reason,
+                        "成功",
+                        &format!("已邀请进群（今日已拉 {cur} 人）"),
                     );
-                } else {
+                    mgr.append_log(
+                        &slot.phone,
+                        "批量拉人进群",
+                        "成功",
+                        &format!("邀请 @{uname} 进入 {group_raw}"),
+                    );
+                    target_done = true;
+                    break;
+                }
+                Err(WaitOutcome::Stopped) => {
+                    stopped_during_target = true;
+                    break;
+                }
+                Err(WaitOutcome::Error(e)) => {
+                    let rpc_name = match &e {
+                        grammers_mtsender::InvocationError::Rpc(r) => r.name.as_str(),
+                        _ => "",
+                    };
+                    if matches!(
+                        rpc_name,
+                        "USER_ALREADY_PARTICIPANT"
+                            | "USER_PRIVACY_RESTRICTED"
+                            | "USER_NOT_MUTUAL_CONTACT"
+                            | "USER_CHANNELS_TOO_MUCH"
+                            | "USER_KICKED"
+                            | "USER_BOT"
+                    ) {
+                        let reason = match rpc_name {
+                            "USER_ALREADY_PARTICIPANT" => "对方已在群内，跳过",
+                            "USER_PRIVACY_RESTRICTED" => "对方开启了禁止被陌生人拉群隐私设置，跳过",
+                            "USER_NOT_MUTUAL_CONTACT" => "对方限制仅双向联系人可拉群，跳过",
+                            "USER_CHANNELS_TOO_MUCH" => "对方加群数量已满，跳过",
+                            "USER_KICKED" => "对方曾被移出该群无法拉入，跳过",
+                            _ => "机器人不可拉入，跳过",
+                        };
+                        seq += 1;
+                        mgr.record_item(
+                            &task.id,
+                            &item_key,
+                            seq,
+                            &slot.label,
+                            &format!("@{uname}"),
+                            "跳过",
+                            reason,
+                        );
+                        target_done = true;
+                        break;
+                    }
                     let note = safe_invocation_error(&e);
+                    mgr.append_log(&slot.phone, "批量拉人进群", "失败", &note);
+                    if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                        slot.lease.invalidate().await;
+                    }
+                    if is_invite_sender_retire_error(&e) {
+                        slot.retired = Some(note.clone());
+                        if let Some(issue) = crate::tasks::classify_runtime_issue_from_note(&note) {
+                            mgr.record_account_runtime_issue(&slot.account_id, issue, &note);
+                        }
+                        last_failover_err = Some((slot.label.clone(), note));
+                        continue;
+                    }
+                    seq += 1;
                     mgr.record_item(
                         &task.id,
                         &item_key,
@@ -547,21 +627,27 @@ pub(super) async fn run_invite_group(
                         "失败",
                         &note,
                     );
-                    mgr.append_log(&slot.phone, "批量拉人进群", "失败", &note);
-                    if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
-                        slot.lease.invalidate().await;
-                    }
-                    if is_peer_flood_error(&e)
-                        || is_auth_invalid_error(&e)
-                        || is_account_frozen_error(&e)
-                        || matches!(rpc_name, "CHAT_ADMIN_REQUIRED" | "CHAT_WRITE_FORBIDDEN" | "USER_BANNED_IN_CHANNEL")
-                    {
-                        slot.retired = Some(note.clone());
-                        if let Some(issue) = crate::tasks::classify_runtime_issue_from_note(&note) {
-                            mgr.record_account_runtime_issue(&slot.account_id, issue, &note);
-                        }
-                    }
+                    target_done = true;
+                    break;
                 }
+            }
+        }
+
+        if stopped_during_target {
+            break;
+        }
+        if !target_done {
+            if let Some((prev_lbl, prev_note)) = last_failover_err {
+                seq += 1;
+                mgr.record_item(
+                    &task.id,
+                    &item_key,
+                    seq,
+                    &prev_lbl,
+                    &format!("@{uname}"),
+                    "失败",
+                    &prev_note,
+                );
             }
         }
         mgr.recount_task_from_items(task);
@@ -836,6 +922,9 @@ pub(super) async fn run_post_engage(
         let lease = match mgr.acquire_account_session(acc, &settings).await {
             Ok(l) => l,
             Err(e) => {
+                if cancel.is_cancelled() {
+                    break;
+                }
                 let err_str = e.to_string();
                 mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
                 seq += 1;
@@ -845,6 +934,9 @@ pub(super) async fn run_post_engage(
                 continue;
             }
         };
+        if cancel.is_cancelled() {
+            break;
+        }
         let client = lease.client();
 
         let mut resolve_err_note: Option<String> = None;
@@ -882,6 +974,9 @@ pub(super) async fn run_post_engage(
                 let pr = match load_dialog_map(client, cancel).await {
                     Ok(m) => m.get(&bot_id).map(|(_, p)| *p),
                     Err(e) => {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
                         let err_str = e.to_string();
                         mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
                         if matches!(
@@ -900,6 +995,10 @@ pub(super) async fn run_post_engage(
                 (pr, *msg_id)
             }
         };
+
+        if cancel.is_cancelled() {
+            break;
+        }
 
         let Some(peer_ref) = peer_ref_opt else {
             seq += 1;
@@ -944,7 +1043,7 @@ pub(super) async fn run_post_engage(
         }
 
         // 2. Emoji 表情反应
-        if !account_fatal && cfg.send_reaction && !emojis.is_empty() {
+        if !account_fatal && !cancel.is_cancelled() && cfg.send_reaction && !emojis.is_empty() {
             let roll: u8 = rand::rng().random_range(0..100);
             if roll < cfg.reaction_probability.min(100) {
                 let emo = emojis[rand::rng().random_range(0..emojis.len())].clone();
@@ -973,7 +1072,7 @@ pub(super) async fn run_post_engage(
         }
 
         // 3. 投票参与
-        if !account_fatal {
+        if !account_fatal && !cancel.is_cancelled() {
             if let Some(opt_idx) = cfg.vote_option_index {
                 match tokio::time::timeout(
                     Duration::from_secs(12),
@@ -1045,7 +1144,7 @@ pub(super) async fn run_post_engage(
         }
 
         // 4. 关联讨论区评论（氛围组）
-        if !account_fatal && cfg.enable_comment && !comments.is_empty() {
+        if !account_fatal && !cancel.is_cancelled() && cfg.enable_comment && !comments.is_empty() {
             let comment_tpl = &comments[idx % comments.len()];
             let rendered_comment = render_spintax(comment_tpl);
             if !rendered_comment.trim().is_empty() {
@@ -1227,6 +1326,9 @@ pub(super) async fn run_spam_appeal(
         let lease = match mgr.acquire_account_session(&acc, &settings).await {
             Ok(l) => l,
             Err(e) => {
+                if cancel.is_cancelled() {
+                    break;
+                }
                 let err_str = e.to_string();
                 mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
                 seq += 1;
@@ -1236,6 +1338,9 @@ pub(super) async fn run_spam_appeal(
                 continue;
             }
         };
+        if cancel.is_cancelled() {
+            break;
+        }
         let client = lease.client();
         let mut resolve_err_note: Option<String> = None;
         let bot_peer = match tokio::time::timeout(
@@ -1519,6 +1624,9 @@ pub(super) async fn run_clean_dialogs(
         let lease = match mgr.acquire_account_session(acc, &settings).await {
             Ok(l) => l,
             Err(e) => {
+                if cancel.is_cancelled() {
+                    break;
+                }
                 let err_str = e.to_string();
                 mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
                 seq += 1;
@@ -1528,6 +1636,9 @@ pub(super) async fn run_clean_dialogs(
                 continue;
             }
         };
+        if cancel.is_cancelled() {
+            break;
+        }
         let client = lease.client();
 
         let mut to_clean: Vec<PeerRef> = Vec::new();

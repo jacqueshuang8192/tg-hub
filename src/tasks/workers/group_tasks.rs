@@ -179,6 +179,9 @@ pub(super) async fn run_join_groups(
             let lease = match mgr.acquire_account_session(acc, &settings).await {
                 Ok(l) => l,
                 Err(e) => {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
                     let msg = e.to_string();
                     mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
                     for tgt in &pending_targets {
@@ -194,6 +197,9 @@ pub(super) async fn run_join_groups(
                     return;
                 }
             };
+            if cancel.is_cancelled() {
+                return;
+            }
             let client = lease.client().clone();
             let mut joined_any_count = 0usize;
 
@@ -495,6 +501,10 @@ pub(super) async fn run_leave_groups(
         let lease = match mgr.acquire_account_session(acc, &settings).await {
             Ok(l) => l,
             Err(e) => {
+                if cancel.is_cancelled() {
+                    mgr.finish_worker(task, "已停止", "退群任务已停止");
+                    return;
+                }
                 let msg = e.to_string();
                 mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
                 for (idx, t) in items {
@@ -514,11 +524,19 @@ pub(super) async fn run_leave_groups(
                 continue;
             }
         };
+        if cancel.is_cancelled() {
+            mgr.finish_worker(task, "已停止", "退群任务已停止");
+            return;
+        }
         let client = lease.client().clone();
 
         let dialogs = match load_dialog_map(&client, cancel).await {
             Ok(d) => d,
             Err(e) => {
+                if cancel.is_cancelled() {
+                    mgr.finish_worker(task, "已停止", "退群任务已停止");
+                    return;
+                }
                 let msg = e.to_string();
                 mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
                 if matches!(
@@ -715,11 +733,17 @@ pub(super) async fn run_leave_groups(
     }
 
     mgr.recount_task_from_items(task);
-    let status = if task.failed > 0 { "完成（有失败）" } else { "已完成" };
+    let status = if cancel.is_cancelled() {
+        "已停止"
+    } else if task.failed > 0 {
+        "完成（有失败）"
+    } else {
+        "已完成"
+    };
     mgr.finish_worker(
         task,
         status,
-        &format!("退群任务结束：成功 {} / {}", task.succeeded, task.total),
+        &format!("退群任务{status}：成功 {} / {}", task.succeeded, task.total),
     );
 }
 
@@ -993,9 +1017,21 @@ pub(super) async fn run_sync_groups(
                     mgr.append_log(&acc.phone, "同步已加群缓存", item_state, &detail);
                 }
                 Err(err_msg) => {
-                    mgr.record_account_runtime_issue_from_note(&acc.id, &err_msg);
-                    mgr.record_item(&task_id, &item_key, seq, &label, "已加群缓存", "失败", &err_msg);
-                    mgr.append_log(&acc.phone, "同步已加群缓存", "失败", &err_msg);
+                    if cancel.is_cancelled() {
+                        mgr.record_item(
+                            &task_id,
+                            &item_key,
+                            seq,
+                            &label,
+                            "已加群缓存",
+                            "未完成",
+                            "同步已手动停止，保留原有已加群缓存（点击「继续」可续跑）",
+                        );
+                    } else {
+                        mgr.record_account_runtime_issue_from_note(&acc.id, &err_msg);
+                        mgr.record_item(&task_id, &item_key, seq, &label, "已加群缓存", "失败", &err_msg);
+                        mgr.append_log(&acc.phone, "同步已加群缓存", "失败", &err_msg);
+                    }
                 }
             }
             let mut t = lock_or_recover(&task_lock);
