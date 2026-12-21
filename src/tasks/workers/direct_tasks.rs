@@ -436,9 +436,18 @@ pub(crate) async fn run_direct(
     let preloaded_images = if cfg.capture_only {
         Vec::new()
     } else {
-        match preload_content_images(&mgr.uploads_dir, &cfg.content).await {
-            Ok(imgs) => imgs,
-            Err(e) => {
+        let preload_opt = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            r = preload_content_images(&mgr.uploads_dir, &cfg.content) => Some(r),
+        };
+        match preload_opt {
+            None => {
+                mgr.finish_worker(task, "已停止", "任务已手动停止");
+                return;
+            }
+            Some(Ok(imgs)) => imgs,
+            Some(Err(e)) => {
                 mgr.finish_worker(task, "异常结束", &e.to_string());
                 return;
             }

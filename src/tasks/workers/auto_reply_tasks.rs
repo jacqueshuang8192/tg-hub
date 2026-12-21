@@ -292,9 +292,13 @@ pub(crate) fn is_fatal_auto_reply_error(err: &grammers_mtsender::InvocationError
 }
 
 /// 判断群聊错误是否表示账号已被移出/封禁/禁言，需自动移出该群监听列表避免无效轮询刷错。
+/// 同步覆盖原始英文 RPC 码与 `safe_rpc_error` 翻译后的中文错误摘要。
 pub(crate) fn is_permanent_group_loss_note(note: &str) -> bool {
     let up = note.to_ascii_uppercase();
     up.contains("CHANNEL_PRIVATE")
+        || up.contains("CHANNEL_INVALID")
+        || up.contains("CHAT_INVALID")
+        || up.contains("CHAT_ID_INVALID")
         || up.contains("USER_BANNED_IN_CHANNEL")
         || up.contains("CHAT_FORBIDDEN")
         || up.contains("CHAT_WRITE_FORBIDDEN")
@@ -303,6 +307,48 @@ pub(crate) fn is_permanent_group_loss_note(note: &str) -> bool {
         || up.contains("CHAT_SEND_PLAIN_FORBIDDEN")
         || up.contains("CHAT_SEND_MEDIA_FORBIDDEN")
         || up.contains("CHAT_GUEST_SEND_FORBIDDEN")
+        || up.contains("BROADCAST_FORBIDDEN")
+        || up.contains("TOPIC_CLOSED")
+        || up.contains("TOPIC_DELETED")
+        || note.contains("已失去访问权限")
+        || note.contains("目标不可访问")
+        || note.contains("无效或已解散")
+        || note.contains("被该群组或频道限制")
+        || note.contains("不允许当前账号发送消息")
+        || note.contains("限制当前账号发言")
+        || note.contains("禁止发送纯文字")
+        || note.contains("禁止发送媒体")
+        || note.contains("需先加入该群组才能发言")
+        || note.contains("禁止普通成员发帖")
+        || note.contains("论坛话题已关闭")
+        || note.contains("论坛话题已被删除")
+}
+
+/// 带体积上限与取消感知的安全读取自动回复配图/附件，防止磁盘异常大文件撑爆常驻监听内存。
+pub(crate) async fn read_auto_reply_media_limited(
+    path: &std::path::Path,
+    max_bytes: u64,
+    label: &str,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, String> {
+    if cancel.is_cancelled() {
+        return Err("任务已停止".to_string());
+    }
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|e| format!("读取规则{label}信息失败: {e}"))?;
+    if meta.len() == 0 {
+        return Err(format!("规则{label}文件为空"));
+    }
+    if meta.len() > max_bytes {
+        let mb = (max_bytes / (1024 * 1024)).max(1);
+        return Err(format!("规则{label}文件超过 {mb} MB 安全上限，已跳过发送"));
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err("任务已停止".to_string()),
+        r = tokio::fs::read(path) => r.map_err(|e| format!("读取规则{label}失败: {e}")),
+    }
 }
 
 /// 群聊自动答疑安全匹配器：为防群内刷屏骚扰，群聊场景下自动跳过 `match_mode == "any"`（兜底欢迎语）规则，
@@ -1322,7 +1368,14 @@ pub(crate) async fn run_auto_reply(
                     .filter(|s| !s.is_empty())
                 {
                     match crate::config::resolve_safe_upload_path(&mgr.uploads_dir, img_raw) {
-                        Ok(safe_p) => match tokio::fs::read(&safe_p).await {
+                        Ok(safe_p) => match read_auto_reply_media_limited(
+                            &safe_p,
+                            25 * 1024 * 1024,
+                            "配图",
+                            cancel,
+                        )
+                        .await
+                        {
                             Ok(bytes) => {
                                 let fname = safe_p
                                     .file_name()
@@ -1389,7 +1442,7 @@ pub(crate) async fn run_auto_reply(
                                     }
                                 }
                             }
-                            Err(e) => Err(format!("读取规则配图失败: {e}")),
+                            Err(e) => Err(e),
                         },
                         Err(e) => Err(e.to_string()),
                     }
@@ -1400,7 +1453,14 @@ pub(crate) async fn run_auto_reply(
                     .filter(|s| !s.is_empty())
                 {
                     match crate::config::resolve_safe_upload_path(&mgr.uploads_dir, doc_raw) {
-                        Ok(safe_p) => match tokio::fs::read(&safe_p).await {
+                        Ok(safe_p) => match read_auto_reply_media_limited(
+                            &safe_p,
+                            50 * 1024 * 1024,
+                            "附件",
+                            cancel,
+                        )
+                        .await
+                        {
                             Ok(bytes) => {
                                 let fname = safe_p
                                     .file_name()
@@ -2107,7 +2167,14 @@ pub(crate) async fn run_auto_reply(
                             .filter(|s| !s.is_empty())
                         {
                             match crate::config::resolve_safe_upload_path(&mgr.uploads_dir, img_raw) {
-                                Ok(safe_p) => match tokio::fs::read(&safe_p).await {
+                                Ok(safe_p) => match read_auto_reply_media_limited(
+                                    &safe_p,
+                                    25 * 1024 * 1024,
+                                    "配图",
+                                    cancel,
+                                )
+                                .await
+                                {
                                     Ok(bytes) => {
                                         let fname = safe_p
                                             .file_name()
@@ -2174,7 +2241,7 @@ pub(crate) async fn run_auto_reply(
                                             }
                                         }
                                     }
-                                    Err(e) => Err(format!("读取规则配图失败: {e}")),
+                                    Err(e) => Err(e),
                                 },
                                 Err(e) => Err(e.to_string()),
                             }
@@ -2185,7 +2252,14 @@ pub(crate) async fn run_auto_reply(
                             .filter(|s| !s.is_empty())
                         {
                             match crate::config::resolve_safe_upload_path(&mgr.uploads_dir, doc_raw) {
-                                Ok(safe_p) => match tokio::fs::read(&safe_p).await {
+                                Ok(safe_p) => match read_auto_reply_media_limited(
+                                    &safe_p,
+                                    50 * 1024 * 1024,
+                                    "附件",
+                                    cancel,
+                                )
+                                .await
+                                {
                                     Ok(bytes) => {
                                         let fname = safe_p
                                             .file_name()

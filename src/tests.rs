@@ -34315,3 +34315,153 @@ async fn test_r196_worker_empty_guards_twofa_raii_erasure_and_cancel_fast_exit()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r197_auto_reply_group_loss_chinese_media_bounds_and_invite_retire() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use grammers_mtsender::{InvocationError, RpcError};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::error::safe_rpc_error;
+    use crate::models::{BroadcastContent, SseEvent, TaskKind, TaskRecord};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::{
+        DirectTaskConfig, is_invite_sender_retire_error, is_permanent_group_loss_note,
+        read_auto_reply_media_limited, run_direct,
+    };
+    use crate::HistoryClientPool;
+
+    // 1. is_permanent_group_loss_note 全量覆盖 safe_rpc_error 中文群失权/禁言/解散文案，防 7×24 死群空轮询
+    let mk_rpc = |name: &str| RpcError {
+        code: 400,
+        name: name.into(),
+        value: Some(15),
+        caused_by: None,
+    };
+    for code in [
+        "CHANNEL_PRIVATE",
+        "CHANNEL_INVALID",
+        "CHAT_INVALID",
+        "USER_BANNED_IN_CHANNEL",
+        "CHAT_WRITE_FORBIDDEN",
+        "CHAT_RESTRICTED",
+        "CHAT_SEND_PLAIN_FORBIDDEN",
+        "CHAT_SEND_MEDIA_FORBIDDEN",
+        "CHAT_GUEST_SEND_FORBIDDEN",
+        "BROADCAST_FORBIDDEN",
+        "TOPIC_CLOSED",
+        "TOPIC_DELETED",
+    ] {
+        let zh = safe_rpc_error(&mk_rpc(code));
+        assert!(
+            is_permanent_group_loss_note(&zh),
+            "Chinese translation of {code} ({zh}) must trigger permanent group loss removal"
+        );
+    }
+    assert!(!is_permanent_group_loss_note(&safe_rpc_error(&mk_rpc("FLOOD_WAIT"))));
+    assert!(!is_permanent_group_loss_note(&safe_rpc_error(&mk_rpc("SLOWMODE_WAIT"))));
+    assert!(!is_permanent_group_loss_note("连接超时，请检查网络或代理"));
+
+    // 2. read_auto_reply_media_limited 拦截空文件、超限文件与已取消令牌
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r197_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let empty_f = tmp.join("empty.jpg");
+    let big_f = tmp.join("big.jpg");
+    let ok_f = tmp.join("ok.jpg");
+    std::fs::write(&empty_f, b"").unwrap();
+    std::fs::write(&big_f, vec![1u8; 2048]).unwrap();
+    std::fs::write(&ok_f, b"hello-img").unwrap();
+
+    let live = CancellationToken::new();
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+
+    assert!(read_auto_reply_media_limited(&empty_f, 1024, "配图", &live).await.is_err());
+    assert!(read_auto_reply_media_limited(&big_f, 1024, "配图", &live).await.is_err());
+    assert!(read_auto_reply_media_limited(&ok_f, 1024, "配图", &cancelled).await.is_err());
+    assert_eq!(
+        read_auto_reply_media_limited(&ok_f, 1024, "配图", &live).await.unwrap(),
+        b"hello-img"
+    );
+
+    // 3. is_invite_sender_retire_error 覆盖 CHANNEL_PRIVATE / USER_NOT_PARTICIPANT / CHAT_RESTRICTED
+    for code in ["CHANNEL_PRIVATE", "USER_NOT_PARTICIPANT", "CHAT_RESTRICTED"] {
+        assert!(is_invite_sender_retire_error(&InvocationError::Rpc(mk_rpc(code))));
+    }
+
+    // 4. run_direct 预取消令牌在配图预加载阶段即秒退为「已停止」
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("db.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("logs.jsonl"),
+        )
+        .unwrap(),
+    );
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(16);
+    let pool = Arc::new(HistoryClientPool::new());
+    let mgr = TaskManager::new(Arc::clone(&st), tmp.clone(), pool, sse_tx);
+    let now = now_str();
+    let dcfg = DirectTaskConfig {
+        reader_account_id: "r1".into(),
+        sender_account_id: "s1".into(),
+        sender_account_ids: vec![],
+        daily_limit_per_account: 0,
+        group_id: -1001,
+        group_title: "G".into(),
+        extra_groups: vec![],
+        custom_targets: vec![],
+        content: BroadcastContent {
+            kind: "photo".into(),
+            text: "hi".into(),
+            image_path: Some("missing.png".into()),
+            image_paths: vec![],
+            file_path: None,
+            file_name: String::new(),
+            link: String::new(),
+            parse_mode: "plain".into(),
+            drop_author: false,
+            no_webpage: false,
+            silent: false,
+        },
+        interval: 5,
+        interval_max: None,
+        watch_options: None,
+        use_dedup_ledger: true,
+        active_start: None,
+        active_end: None,
+        alt_texts: vec![],
+        save_to_lead_pool: false,
+        lead_tag: String::new(),
+        capture_only: false,
+        simulate_typing: false,
+        followup_mode: false,
+        standby_tag: String::new(),
+    };
+    let mut t_direct = TaskRecord {
+        id: "t_direct_r197".into(),
+        name: "R197 Direct Cancel".into(),
+        kind: TaskKind::DirectBatch,
+        status: "执行中".into(),
+        created_at: now.clone(),
+        updated_at: now,
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 0,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::to_value(&dcfg).unwrap(),
+        stats: serde_json::json!({}),
+    };
+    st.create_task(&t_direct).unwrap();
+    run_direct(&mgr, &mut t_direct, &HashSet::new(), &cancelled).await;
+    assert_eq!(t_direct.status, "已停止");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

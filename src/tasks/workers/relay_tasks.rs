@@ -601,9 +601,30 @@ pub(crate) async fn run_channel_relay(
         mgr.finish_worker(task, "已停止", "搬运任务在初始化连接阶段被取消");
         return;
     }
-    let reader_dialogs = load_dialog_map(reader_lease.client(), cancel)
-        .await
-        .unwrap_or_default();
+    let reader_dialogs = match load_dialog_map(reader_lease.client(), cancel).await {
+        Ok(d) => d,
+        Err(e) => {
+            if cancel.is_cancelled() {
+                mgr.finish_worker(task, "已停止", "搬运任务在初始化监听源阶段被取消");
+                return;
+            }
+            let err_str = e.to_string();
+            mgr.record_account_runtime_issue_from_note(&reader_id, &err_str);
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&err_str),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                reader_lease.invalidate().await;
+                let stop_st = super::broadcast_tasks::classify_broadcast_stop_status(&err_str);
+                mgr.finish_worker(task, stop_st, &format!("读取号加载对话列表失败: {err_str}"));
+                return;
+            }
+            HashMap::new()
+        }
+    };
     if cancel.is_cancelled() {
         mgr.finish_worker(task, "已停止", "搬运任务在初始化监听源阶段被取消");
         return;
@@ -660,9 +681,28 @@ pub(crate) async fn run_channel_relay(
                     mgr.finish_worker(task, "已停止", "搬运任务在初始化连接阶段被取消");
                     return;
                 }
-                let dm = load_dialog_map(lease.client(), cancel)
-                    .await
-                    .unwrap_or_default();
+                let dm = match load_dialog_map(lease.client(), cancel).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        if cancel.is_cancelled() {
+                            mgr.finish_worker(task, "已停止", "搬运任务在初始化连接阶段被取消");
+                            return;
+                        }
+                        let err_str = e.to_string();
+                        mgr.record_account_runtime_issue_from_note(aid, &err_str);
+                        if matches!(
+                            crate::tasks::classify_runtime_issue_from_note(&err_str),
+                            Some(
+                                crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                    | crate::tasks::AccountRuntimeIssue::Frozen
+                            )
+                        ) {
+                            lease.invalidate().await;
+                            continue;
+                        }
+                        HashMap::new()
+                    }
+                };
                 if cancel.is_cancelled() {
                     mgr.finish_worker(task, "已停止", "搬运任务在初始化连接阶段被取消");
                     return;
@@ -1481,9 +1521,30 @@ pub(crate) async fn run_channel_relay(
                                             if cancel.is_cancelled() {
                                                 break;
                                             }
-                                            let dm = load_dialog_map(new_lease.client(), cancel)
-                                                .await
-                                                .unwrap_or_default();
+                                            let dm = match load_dialog_map(new_lease.client(), cancel).await {
+                                                Ok(d) => d,
+                                                Err(e) => {
+                                                    if cancel.is_cancelled() {
+                                                        break;
+                                                    }
+                                                    let err_str = e.to_string();
+                                                    mgr.record_account_runtime_issue_from_note(
+                                                        &standby_acc.id,
+                                                        &err_str,
+                                                    );
+                                                    if matches!(
+                                                        crate::tasks::classify_runtime_issue_from_note(&err_str),
+                                                        Some(
+                                                            crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                                                | crate::tasks::AccountRuntimeIssue::Frozen
+                                                        )
+                                                    ) {
+                                                        new_lease.invalidate().await;
+                                                        continue;
+                                                    }
+                                                    HashMap::new()
+                                                }
+                                            };
                                             if cancel.is_cancelled() {
                                                 break;
                                             }
@@ -1637,9 +1698,30 @@ pub(crate) async fn run_channel_relay(
                             if cancel.is_cancelled() {
                                 break;
                             }
-                            let new_dm = load_dialog_map(new_lease.client(), cancel)
-                                .await
-                                .unwrap_or_default();
+                            let new_dm = match load_dialog_map(new_lease.client(), cancel).await {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    if cancel.is_cancelled() {
+                                        break;
+                                    }
+                                    let err_str = e.to_string();
+                                    mgr.record_account_runtime_issue_from_note(
+                                        &standby_acc.id,
+                                        &err_str,
+                                    );
+                                    if matches!(
+                                        crate::tasks::classify_runtime_issue_from_note(&err_str),
+                                        Some(
+                                            crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                                | crate::tasks::AccountRuntimeIssue::Frozen
+                                        )
+                                    ) {
+                                        new_lease.invalidate().await;
+                                        continue;
+                                    }
+                                    HashMap::new()
+                                }
+                            };
                             if cancel.is_cancelled() {
                                 break;
                             }

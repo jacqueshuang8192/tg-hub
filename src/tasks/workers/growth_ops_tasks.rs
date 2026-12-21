@@ -200,7 +200,12 @@ pub(crate) fn is_invite_sender_retire_error(err: &grammers_mtsender::InvocationE
         || is_account_frozen_error(err)
         || matches!(
             rpc_name,
-            "CHAT_ADMIN_REQUIRED" | "CHAT_WRITE_FORBIDDEN" | "USER_BANNED_IN_CHANNEL"
+            "CHAT_ADMIN_REQUIRED"
+                | "CHAT_WRITE_FORBIDDEN"
+                | "USER_BANNED_IN_CHANNEL"
+                | "CHANNEL_PRIVATE"
+                | "USER_NOT_PARTICIPANT"
+                | "CHAT_RESTRICTED"
         )
 }
 
