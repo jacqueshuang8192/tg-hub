@@ -137,7 +137,7 @@ export const api = {
     default_proxy_type?: ProxyType
     note?: string
   }) =>
-    request<{ added: number; skipped: number; total: number }>('/api/proxies/import', {
+    request<{ added: number; updated?: number; skipped: number; total: number }>('/api/proxies/import', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -173,6 +173,16 @@ export const api = {
     }>('/api/proxies/replace-failed', {
       method: 'POST',
       body: JSON.stringify({ dead_proxy_id }),
+    }),
+  rebalanceOverloadedProxies: (max_per_proxy = 4) =>
+    request<{
+      rebalanced: number
+      remaining_overloaded: number
+      max_per_proxy: number
+      details: { account_id: string; phone: string; from: string; to: string }[]
+    }>('/api/proxies/rebalance', {
+      method: 'POST',
+      body: JSON.stringify({ max_per_proxy }),
     }),
   pruneFailedProxies: () =>
     request<{ removed: number; skipped_bound: number }>('/api/proxies/prune-failed', {

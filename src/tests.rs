@@ -23238,3 +23238,120 @@ fn test_round137_warmup_graduation_hash_tags_and_multilingual_spambot_appeal() {
     let (st_zh_deny, _) = classify_spam_appeal_outcome(false, None, "该账号永久限制，无法申诉");
     assert_eq!(st_zh_deny, "失败");
 }
+
+#[test]
+fn test_round138_proxy_rebalance_and_kb_bom_dedup() {
+    use crate::api::system::kb_apikeys::parse_kb_bulk_import;
+    use crate::api::system::proxies::plan_proxy_rebalance;
+    use crate::auth::AuthPrincipal;
+    use crate::models::{AccountConnection, AccountRecord, ConnectionMode, ProxyPoolEntry, ProxyType};
+
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let mk_proxy = |id: &str, addr: &str, status: &str, latency_ms: u64| ProxyPoolEntry {
+        id: id.into(),
+        name: format!("{addr}:1080"),
+        proxy_type: ProxyType::Socks5,
+        addr: addr.into(),
+        port: 1080,
+        username: "u".into(),
+        password: "p".into(),
+        status: status.into(),
+        latency_ms,
+        last_checked_at: String::new(),
+        last_error: String::new(),
+        note: String::new(),
+        created_at: "2026-01-01 00:00:00".into(),
+        updated_at: "2026-01-01 00:00:00".into(),
+    };
+    let mk_acc = |id: &str, addr: &str, tag: &str| AccountRecord {
+        id: id.into(),
+        session_path: format!("/tmp/{id}.session"),
+        json_path: format!("/tmp/{id}.json"),
+        phone: format!("+100138{id}"),
+        fingerprint: format!("fp-{id}"),
+        name: id.into(),
+        username: id.into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection {
+            mode: ConnectionMode::Proxy,
+            proxy_type: ProxyType::Socks5,
+            addr: addr.into(),
+            port: 1080,
+            username: "u".into(),
+            password: "p".into(),
+            password_required: false,
+        },
+        remark: String::new(),
+        tags: vec![tag.into()],
+        is_master: false,
+        created_at: "2026-01-01 00:00:00".into(),
+        updated_at: "2026-01-01 00:00:00".into(),
+    };
+
+    // 1. 6 个账号挤在 p1，池内有 p2(40ms ok)、p3(90ms ok) 与 p4(failed)：分流 2 个超额号，绝不迁移到 failed 节点
+    let pool = vec![
+        mk_proxy("p1", "10.0.0.1", "ok", 50),
+        mk_proxy("p2", "10.0.0.2", "ok", 40),
+        mk_proxy("p3", "10.0.0.3", "ok", 90),
+        mk_proxy("p4", "10.0.0.4", "failed", 10),
+    ];
+    let accounts: Vec<AccountRecord> = (1..=6)
+        .map(|i| mk_acc(&format!("a{i}"), "10.0.0.1", if i <= 2 { "EU" } else { "US" }))
+        .collect();
+    let (moves, rem) = plan_proxy_rebalance(&accounts, &pool, 4, &admin);
+    assert_eq!(moves.len(), 2);
+    assert_eq!(rem, 0);
+    assert_eq!(moves[0].2, "socks5://u@10.0.0.2:1080");
+    assert_eq!(moves[1].2, "socks5://u@10.0.0.3:1080");
+    assert!(moves.iter().all(|(_, _, to)| !to.contains("10.0.0.4")));
+
+    // 2. 池余量不足时（p2 已有 3 个号，仅剩 1 个安全余量）绝不制造新过载节点，并准确返回 remaining_overloaded = 1
+    let mut crowded_accounts = accounts.clone();
+    for i in 7..=9 {
+        crowded_accounts.push(mk_acc(&format!("a{i}"), "10.0.0.2", "US"));
+    }
+    let tight_pool = vec![
+        mk_proxy("p1", "10.0.0.1", "ok", 50),
+        mk_proxy("p2", "10.0.0.2", "ok", 40),
+    ];
+    let (tight_moves, tight_rem) = plan_proxy_rebalance(&crowded_accounts, &tight_pool, 4, &admin);
+    assert_eq!(tight_moves.len(), 1);
+    assert_eq!(tight_rem, 1);
+
+    // 3. 标签隔离操作员仅分流自己授权分组下的超载账号，不改动其他分组账号
+    let scoped = AuthPrincipal {
+        username: "op_eu".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["EU".into()],
+    };
+    let (scoped_moves, _) = plan_proxy_rebalance(&accounts, &pool, 4, &scoped);
+    assert_eq!(scoped_moves.len(), 2);
+    assert!(scoped_moves.iter().all(|(a, _, _)| a.tags.contains(&"EU".to_string())));
+
+    // 4. AI 知识库批量导入剥离 UTF-8 BOM 并大小写不敏感去重关键词
+    let bom_json = "\u{feff}[{\"title\":\"套餐报价\",\"keywords\":[\"Price\",\"price\",\"报价\"],\"content\":\"月付 99 元\"}]";
+    let parsed_json = parse_kb_bulk_import(bom_json, "默认").unwrap();
+    assert_eq!(parsed_json.len(), 1);
+    assert_eq!(parsed_json[0].keywords, vec!["Price", "报价"]);
+
+    let bom_md = "\u{feff}## 售后政策\n关键词：Refund, refund, 退款\n支持 7 天无理由退款。";
+    let parsed_md = parse_kb_bulk_import(bom_md, "售后").unwrap();
+    assert_eq!(parsed_md.len(), 1);
+    assert_eq!(parsed_md[0].keywords, vec!["Refund", "退款"]);
+}

@@ -40,6 +40,7 @@ const loading = ref(false)
 const testing = ref(false)
 const importing = ref(false)
 const replacing = ref(false)
+const rebalancing = ref(false)
 const pruning = ref(false)
 const assigning = ref(false)
 const deletingProxyId = ref<string | null>(null)
@@ -219,7 +220,8 @@ async function doImport() {
       default_proxy_type: importType.value,
       note: importNote.value.trim(),
     })
-    toast(`代理池导入完成：新增 ${res.added} 条，跳过重复 ${res.skipped} 条`, 'success')
+    const updatedText = res.updated && res.updated > 0 ? `，更新密码 ${res.updated} 条` : ''
+    toast(`代理池导入完成：新增 ${res.added} 条${updatedText}，跳过重复 ${res.skipped} 条`, 'success')
     importLines.value = ''
     importNote.value = ''
     showImport.value = false
@@ -285,6 +287,39 @@ async function replaceFailed(deadProxyId?: string) {
     toast(e.message || '切换失败', 'error')
   } finally {
     replacing.value = false
+  }
+}
+
+async function rebalanceOverloaded() {
+  if (rebalancing.value) return
+  const ok = await askConfirm({
+    title: '代理过载一键均衡分流',
+    message: `当前有 ${overloadedCount.value} 个代理节点绑定账号达到高密度（≥5 号/IP）。\n系统将把超额账号自动迁移至池内仍有余量（≤4 号/IP）的健康空闲代理并立即断开旧连接，严禁产生新的过载节点。确认执行？`,
+    confirmText: '立即分流',
+  })
+  if (!ok) return
+  rebalancing.value = true
+  try {
+    const res = await api.rebalanceOverloadedProxies(4)
+    if (res.rebalanced === 0) {
+      toast(
+        res.remaining_overloaded > 0
+          ? `未执行分流：健康代理池已无 ≤${res.max_per_proxy} 号的空闲余量，请先导入并测速新的代理节点`
+          : '当前所有代理节点均未超出安全密度上限',
+        'info',
+      )
+    } else {
+      const remNote =
+        res.remaining_overloaded > 0
+          ? `（池余量不足，仍有 ${res.remaining_overloaded} 个节点超载，建议补充健康代理）`
+          : '（所有超载节点已降至安全密度）'
+      toast(`已将 ${res.rebalanced} 个超载账号分流至空闲健康代理${remNote}`, 'success')
+      await loadProxies()
+    }
+  } catch (e: any) {
+    toast(e.message || '代理过载均衡分流失败', 'error')
+  } finally {
+    rebalancing.value = false
   }
 }
 
@@ -427,6 +462,16 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
             @click="assignSelectedAccounts"
           >
             {{ assigning ? '分配中…' : `均衡分配给已选账号 (${selectedAccountIds.length})` }}
+          </button>
+          <button
+            v-if="overloadedCount > 0"
+            class="btn btn-xs text-amber-700 dark:text-amber-300"
+            :disabled="rebalancing"
+            title="将高密度（≥5 号/IP）代理节点上的超额账号平滑分流至健康空闲代理（降至 ≤4 号/IP）"
+            @click="rebalanceOverloaded"
+          >
+            <ArrowRightLeft class="h-3.5 w-3.5" />
+            {{ rebalancing ? '分流中…' : `均衡分流过载 (${overloadedCount})` }}
           </button>
           <button
             v-if="summary.failed > 0"

@@ -188,29 +188,50 @@ pub async fn import_proxies(
     let default_proxy_type = req.default_proxy_type;
     let note_clean: String = req.note.trim().chars().take(120).collect();
 
-    let (added, skipped, total) =
-        tokio::task::spawn_blocking(move || -> AppResult<(usize, usize, usize)> {
+    let (added, updated, skipped, total) =
+        tokio::task::spawn_blocking(move || -> AppResult<(usize, usize, usize, usize)> {
             let parsed = parse_proxy_lines(&proxy_lines, default_proxy_type)?;
             if parsed.len() > 5_000 {
                 return Err(AppError::bad_request("单次最多批量导入 5000 条代理节点"));
             }
             let existing = storage.list_proxy_pool()?;
-            let mut existing_keys: HashSet<String> = existing
+            let mut existing_by_key: HashMap<String, ProxyPoolEntry> = existing
                 .iter()
-                .map(ProxyPoolEntry::endpoint_key)
+                .map(|p| (p.endpoint_key(), p.clone()))
                 .collect();
+            let mut seen_in_batch: HashSet<String> = HashSet::new();
 
             let now = now_str();
-            let mut to_insert = Vec::new();
+            let mut to_upsert = Vec::new();
+            let mut added = 0usize;
+            let mut updated = 0usize;
             let mut skipped = 0usize;
 
             for p in parsed {
                 let dedup_key = format_proxy_endpoint_key(p.proxy_type, &p.addr, p.port, &p.username);
-                if !existing_keys.insert(dedup_key) {
+                if !seen_in_batch.insert(dedup_key.clone()) {
                     skipped += 1;
                     continue;
                 }
-                to_insert.push(ProxyPoolEntry {
+                if let Some(mut old) = existing_by_key.remove(&dedup_key) {
+                    // 代理续费轮换密码时支持原位刷新凭据并重置测速态，无需先删后导
+                    if old.password != p.password {
+                        old.password = p.password;
+                        old.status = "untested".to_string();
+                        old.latency_ms = 0;
+                        old.last_error.clear();
+                        if !note_clean.is_empty() {
+                            old.note = note_clean.clone();
+                        }
+                        old.updated_at = now.clone();
+                        to_upsert.push(old);
+                        updated += 1;
+                    } else {
+                        skipped += 1;
+                    }
+                    continue;
+                }
+                to_upsert.push(ProxyPoolEntry {
                     id: uuid::Uuid::new_v4().to_string(),
                     name: format!("{}:{}", p.addr, p.port),
                     proxy_type: p.proxy_type,
@@ -226,25 +247,29 @@ pub async fn import_proxies(
                     created_at: now.clone(),
                     updated_at: now.clone(),
                 });
+                added += 1;
             }
 
-            let added = storage.upsert_proxy_pool_entries(&to_insert)?;
-            Ok((added, skipped, existing.len() + added))
+            if !to_upsert.is_empty() {
+                storage.upsert_proxy_pool_entries(&to_upsert)?;
+            }
+            Ok((added, updated, skipped, existing.len() + added))
         })
         .await
         .map_err(|e| AppError::internal(format!("导入代理资产池线程异常: {e}")))??;
 
-    if added > 0 {
+    if added > 0 || updated > 0 {
         state.tasks.append_audit_log(
             "-",
             "导入代理资产池",
             "成功",
-            &format!("新增 {added} 条代理节点（跳过重复 {skipped} 条）"),
+            &format!("新增 {added} 条、更新密码 {updated} 条（跳过重复 {skipped} 条）"),
             &principal.username,
         );
     }
     Ok(Json(json!({
         "added": added,
+        "updated": updated,
         "skipped": skipped,
         "total": total,
     })))
@@ -715,5 +740,164 @@ pub async fn prune_failed_proxies(
     Ok(Json(json!({
         "removed": removed,
         "skipped_bound": skipped_bound,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RebalanceProxiesReq {
+    /// 每个代理节点期望保留的最大绑号密度（默认 4，对应前端 `≥5` 高密度连坐预警阈值；允许范围 1–50）
+    #[serde(default)]
+    pub max_per_proxy: Option<usize>,
+}
+
+/// 纯函数规划器：将绑定密度超过 `max_per_proxy` 的过载节点超额账号，按最少负载 + 最低延迟策略
+/// 平滑分流至池内仍有余量（`< max_per_proxy`）的健康代理节点（严禁引发新的过载，严格遵守标签隔离权限）。
+///
+/// 返回 `(待迁移更新列表 (更新后账号, 原出口, 新出口), 分流后仍超过阈值的节点数)`。
+pub(crate) fn plan_proxy_rebalance(
+    accounts: &[crate::models::AccountRecord],
+    pool: &[ProxyPoolEntry],
+    max_per_proxy: usize,
+    principal: &AuthPrincipal,
+) -> (Vec<(crate::models::AccountRecord, String, String)>, usize) {
+    let cap = max_per_proxy.clamp(1, 50);
+    let mut bound_counts = compute_proxy_bound_counts(accounts);
+    let ok_only: Vec<ProxyPoolEntry> = pool.iter().filter(|p| p.status == "ok").cloned().collect();
+    let healthy: Vec<ProxyPoolEntry> = if ok_only.is_empty() {
+        pool.iter().filter(|p| p.status != "failed").cloned().collect()
+    } else {
+        ok_only
+    };
+    if healthy.is_empty() {
+        let remaining = bound_counts.values().filter(|&&c| c > cap).count();
+        return (Vec::new(), remaining);
+    }
+
+    // 按当前超载严重程度降序排列待分流节点，优先缓解最拥挤出口
+    let mut overloaded_eps: Vec<(String, usize)> = bound_counts
+        .iter()
+        .filter(|(_, cnt)| **cnt > cap)
+        .map(|(ep, &cnt)| (ep.clone(), cnt))
+        .collect();
+    overloaded_eps.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let now = now_str();
+    let mut moves: Vec<(crate::models::AccountRecord, String, String)> = Vec::new();
+    for (ep, _) in overloaded_eps {
+        let cur_load = bound_counts.get(&ep).copied().unwrap_or(0);
+        if cur_load <= cap {
+            continue;
+        }
+        let mut excess = cur_load - cap;
+        for acc in accounts {
+            if excess == 0 {
+                break;
+            }
+            if !principal.allows_account(acc) {
+                continue;
+            }
+            let Some(acc_ep) = account_proxy_endpoint_key(&acc.connection) else {
+                continue;
+            };
+            if acc_ep != ep {
+                continue;
+            }
+            let eligible_targets: Vec<ProxyPoolEntry> = healthy
+                .iter()
+                .filter(|p| {
+                    let pep = p.endpoint_key();
+                    pep != ep && bound_counts.get(&pep).copied().unwrap_or(0) < cap
+                })
+                .cloned()
+                .collect();
+            let Some(chosen) = pick_least_loaded_proxy(&eligible_targets, &bound_counts) else {
+                // 池内所有健康节点均已达到 cap 上限，立即停止防止制造新过载
+                let remaining = bound_counts.values().filter(|&&c| c > cap).count();
+                return (moves, remaining);
+            };
+            let new_ep = chosen.endpoint_key();
+            let mut next_acc = acc.clone();
+            next_acc.connection = AccountConnection {
+                mode: ConnectionMode::Proxy,
+                proxy_type: chosen.proxy_type,
+                addr: chosen.addr.clone(),
+                port: chosen.port,
+                username: chosen.username.clone(),
+                password: chosen.password.clone(),
+                password_required: false,
+            };
+            next_acc.updated_at = now.clone();
+            if let Some(c) = bound_counts.get_mut(&ep) {
+                *c = c.saturating_sub(1);
+            }
+            *bound_counts.entry(new_ep.clone()).or_insert(0) += 1;
+            excess -= 1;
+            moves.push((next_acc, ep.clone(), new_ep));
+        }
+    }
+
+    let remaining = bound_counts.values().filter(|&&c| c > cap).count();
+    (moves, remaining)
+}
+
+/// 一键均衡分流过载代理：将高密度（默认 `> 4` 号/IP）节点上的超额账号自动迁移至健康空闲节点并断开旧连接。
+pub async fn rebalance_overloaded_proxies(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<RebalanceProxiesReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let max_per_proxy = req.max_per_proxy.unwrap_or(4).clamp(1, 50);
+    let storage = state.storage.clone();
+    let principal_for_blocking = principal.clone();
+
+    let (migrated_accounts, details, remaining_overloaded) = tokio::task::spawn_blocking(
+        move || -> AppResult<(Vec<crate::models::AccountRecord>, Vec<serde_json::Value>, usize)> {
+            let pool = storage.list_proxy_pool()?;
+            if pool.is_empty() {
+                return Err(AppError::bad_request("代理资产池为空，请先导入并测速健康备用代理"));
+            }
+            let accounts = storage.list_accounts()?;
+            let (planned, remaining) =
+                plan_proxy_rebalance(&accounts, &pool, max_per_proxy, &principal_for_blocking);
+            let mut updated_accounts = Vec::with_capacity(planned.len());
+            let mut details = Vec::with_capacity(planned.len());
+            for (acc, from_ep, to_ep) in planned {
+                storage.upsert_account(&acc)?;
+                details.push(json!({
+                    "account_id": acc.id,
+                    "phone": acc.phone,
+                    "from": from_ep,
+                    "to": to_ep,
+                }));
+                updated_accounts.push(acc);
+            }
+            Ok((updated_accounts, details, remaining))
+        },
+    )
+    .await
+    .map_err(|e| AppError::internal(format!("代理过载均衡分流线程异常: {e}")))??;
+
+    let rebalanced = migrated_accounts.len();
+    for acc in &migrated_accounts {
+        state.history_pool.force_evict(&acc.id).await;
+        state.tasks.emit_account(acc);
+    }
+
+    if rebalanced > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "代理过载均衡分流",
+            "成功",
+            &format!(
+                "已将 {rebalanced} 个超载账号分流至空闲健康代理（目标上限 ≤{max_per_proxy} 号/节点，剩余超载节点 {remaining_overloaded} 个）"
+            ),
+            &principal.username,
+        );
+    }
+    Ok(Json(json!({
+        "rebalanced": rebalanced,
+        "remaining_overloaded": remaining_overloaded,
+        "max_per_proxy": max_per_proxy,
+        "details": details,
     })))
 }

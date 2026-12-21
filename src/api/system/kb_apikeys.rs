@@ -64,7 +64,7 @@ pub async fn save_kb(
         .keywords
         .into_iter()
         .map(|s| s.trim().chars().take(60).collect::<String>())
-        .filter(|s| !s.is_empty() && seen_kw.insert(s.clone()))
+        .filter(|s| !s.is_empty() && seen_kw.insert(s.to_lowercase()))
         .take(30)
         .collect();
     let now = now_str();
@@ -224,7 +224,7 @@ pub fn parse_kb_bulk_import(
     raw: &str,
     default_category: &str,
 ) -> AppResult<Vec<KnowledgeBaseEntry>> {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return Err(AppError::bad_request("请粘贴 JSON 数组或 Markdown 分段 FAQ 内容"));
     }
@@ -247,11 +247,12 @@ pub fn parse_kb_bulk_import(
             } else {
                 cat_raw.chars().take(40).collect()
             };
+            let mut seen_kw = std::collections::HashSet::new();
             let keywords: Vec<String> = it
                 .keywords
                 .into_iter()
                 .map(|s| s.trim().chars().take(60).collect::<String>())
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && seen_kw.insert(s.to_lowercase()))
                 .take(30)
                 .collect();
             entries.push(KnowledgeBaseEntry {
@@ -325,7 +326,11 @@ pub fn parse_kb_bulk_import(
             if let Some(rest) = kw_rest {
                 for part in rest.split([',', '，', ';', '；', '、']) {
                     let clean: String = part.trim().chars().take(60).collect();
-                    if !clean.is_empty() {
+                    if !clean.is_empty()
+                        && !cur_keywords
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(&clean))
+                    {
                         cur_keywords.push(clean);
                     }
                 }
