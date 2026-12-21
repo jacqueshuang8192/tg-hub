@@ -224,7 +224,12 @@ pub async fn fetch_joined_groups_with_client(
         if cancel.is_cancelled() {
             return Ok((false, "读取已停止".into(), groups));
         }
-        match tokio::time::timeout(Duration::from_secs(25), iter.next()).await {
+        let step = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok((false, "读取已停止".into(), groups)),
+            res = tokio::time::timeout(Duration::from_secs(25), iter.next()) => res,
+        };
+        match step {
             Ok(Ok(Some(dialog))) => {
                 if let Some((info, _)) = dialog_to_joined_group(&dialog) {
                     if seen.insert(info.id) {
@@ -287,7 +292,12 @@ pub async fn load_dialog_map(
         if cancel.is_cancelled() {
             return Err(AppError::bad_request("任务已停止"));
         }
-        match tokio::time::timeout(Duration::from_secs(25), iter.next()).await {
+        let step = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(AppError::bad_request("任务已停止")),
+            res = tokio::time::timeout(Duration::from_secs(25), iter.next()) => res,
+        };
+        match step {
             Ok(Ok(Some(d))) => {
                 if let Some((info, pref)) = dialog_to_joined_group(&d) {
                     map.insert(info.id, (info, pref));
@@ -314,7 +324,11 @@ pub async fn mute_and_archive_account<F>(
 where
     F: FnMut(i64, &str, &str, &str),
 {
-    let lease = history_pool.acquire_task_session(account, settings).await?;
+    let lease = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok("已停止".into()),
+        res = history_pool.acquire_task_session(account, settings) => res?,
+    };
     let client = lease.client().clone();
 
     // Resolve excluded targets first before making any changes
@@ -339,12 +353,15 @@ where
             }
             match target.kind {
                 GroupTargetKind::Public => {
-                    let res = match tokio::time::timeout(
-                        Duration::from_secs(20),
-                        client.resolve_username(&target.value),
-                    )
-                    .await
-                    {
+                    let res = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Ok("已停止".into()),
+                        r = tokio::time::timeout(
+                            Duration::from_secs(20),
+                            client.resolve_username(&target.value),
+                        ) => r,
+                    };
+                    let res = match res {
                         Ok(Ok(r)) => r,
                         Ok(Err(e)) => {
                             if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
@@ -383,14 +400,18 @@ where
                     }
                 }
                 GroupTargetKind::Invite => {
-                    let res = match tokio::time::timeout(
-                        Duration::from_secs(20),
-                        client.invoke(&tl::functions::messages::CheckChatInvite {
-                            hash: target.value.clone(),
-                        }),
-                    )
-                    .await
-                    {
+                    let check_req = tl::functions::messages::CheckChatInvite {
+                        hash: target.value.clone(),
+                    };
+                    let res = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Ok("已停止".into()),
+                        r = tokio::time::timeout(
+                            Duration::from_secs(20),
+                            client.invoke(&check_req),
+                        ) => r,
+                    };
+                    let res = match res {
                         Ok(Ok(r)) => r,
                         Ok(Err(e)) => {
                             if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {

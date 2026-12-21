@@ -340,11 +340,15 @@ pub async fn list_tasks(
     let filter: Option<Vec<TaskKind>> = if principal.role == "support" {
         Some(vec![TaskKind::AutoReply])
     } else {
-        q.kind.as_deref().map(|raw| {
-            raw.split(',')
-                .filter_map(|s| TaskKind::from_str(s.trim()))
-                .collect()
-        })
+        q.kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| {
+                raw.split(',')
+                    .filter_map(|s| TaskKind::from_str(s.trim()))
+                    .collect()
+            })
     };
     let tasks = state.storage.list_tasks(filter.as_deref())?;
     if !principal.is_account_scoped() {

@@ -3,7 +3,7 @@
  * 批量群发视图：支持纯文本/富文本、多图轮询（copy_media 复用）、隐藏来源转发、多号并发、静默窗口、定时计划与草稿暂存。
  */
 import { computed, onMounted, ref, watch } from 'vue'
-import { CalendarClock, Copy, Eye, FileUp, FolderOpen, ImagePlus, RotateCcw, Send, Sparkles, X } from 'lucide-vue-next'
+import { CalendarClock, ChevronDown, ChevronUp, Copy, Eye, FileUp, FolderOpen, ImagePlus, RotateCcw, Send, SlidersHorizontal, Sparkles, X } from 'lucide-vue-next'
 import {
   accountLabel,
   api,
@@ -111,6 +111,26 @@ const altTextsRaw = ref<string>(
 const showAltTexts = ref<boolean>(Boolean(altTextsRaw.value.trim()))
 const aiGeneratingVariants = ref(false)
 const showTopicEditor = ref<boolean>(false)
+const showAdvancedStrategy = ref<boolean>(false)
+
+const activeStrategySummaryChips = computed(() => {
+  const chips: string[] = []
+  if (shuffleTargets.value) chips.push('随机乱序')
+  if (deletePrevious.value) chips.push('发新删旧')
+  if (pinAfterSend.value) chips.push('发后置顶')
+  if (dedupGroupAcrossAccounts.value) chips.push('跨号防撞车')
+  if (autoDeleteAfterSecs.value > 0) chips.push(`自毁 ${formatAutoDeleteLabel(autoDeleteAfterSecs.value)}`)
+  if (autoLeave.value) chips.push('禁言自动退群')
+  if (noWebpage.value) chips.push('无链接预览')
+  if (silent.value) chips.push('静默推送')
+  if ((Number(dailyLimitPerAccount.value) || 0) > 0) {
+    chips.push(`日上限 ${Number(dailyLimitPerAccount.value)}`)
+  }
+  if (standbyTag.value) chips.push(`热备 #${standbyTag.value}`)
+  const slowSecs = Math.max(0, Number(slowmodeSkipSecs.value) || 0)
+  if (slowSecs > 0) chips.push(`慢速跳过 >${slowSecs}s`)
+  return chips
+})
 
 async function generateAiAltVariants() {
   if (aiGeneratingVariants.value) return
@@ -328,6 +348,8 @@ useEscapeKey(
 )
 
 function openTestSendModal() {
+  const contentErr = validateBroadcastContentClient()
+  if (contentErr) return toast(contentErr, 'error')
   if (!testSendAccountId.value || !healthyAccounts.value.some((a) => a.id === testSendAccountId.value)) {
     testSendAccountId.value = targets.value[0]?.account_id || healthyAccounts.value[0]?.id || ''
   }
@@ -336,6 +358,8 @@ function openTestSendModal() {
 
 async function submitTestSend() {
   if (testSending.value) return
+  const contentErr = validateBroadcastContentClient()
+  if (contentErr) return toast(contentErr, 'error')
   if (!testSendAccountId.value) return toast('请先选择用于接收预览的账号', 'error')
   testSending.value = true
   try {
@@ -574,6 +598,10 @@ async function createTask() {
 
 function openScheduleModal() {
   if (targets.value.length === 0) return toast('请先选择发送目标与文案后再设定定时任务', 'error')
+  const contentErr = validateBroadcastContentClient()
+  if (contentErr) return toast(contentErr, 'error')
+  const timingErr = validateBroadcastTiming()
+  if (timingErr) return toast(timingErr, 'error')
   schedName.value = taskName.value.trim() || `定时群发 (${targets.value.length} 群)`
   const next = new Date(Date.now() + 30 * 60000)
   const pad = (n: number) => String(n).padStart(2, '0')
@@ -1103,104 +1131,149 @@ async function del(id: string) {
         </div>
       </div>
 
-      <div class="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line-subtle)] pt-3.5">
-        <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-[var(--ink-secondary)]">
-          <label class="flex cursor-pointer items-center gap-1.5">
-            <input type="checkbox" v-model="shuffleTargets" />
-            <span>每轮随机打乱发群顺序</span>
-          </label>
-          <label
-            class="flex cursor-pointer items-center gap-1.5"
-            title="开启后新一轮发送前自动删除本账号上一轮发在该群的旧消息，防止刷屏被踢"
-          >
-            <input type="checkbox" v-model="deletePrevious" />
-            <span>覆盖式群发（发新删旧）</span>
-          </label>
-          <label
-            class="flex cursor-pointer items-center gap-1.5"
-            title="在拥有管理员/置顶权限的群组或频道发送成功后，自动静默置顶该条消息（无权限群自动跳过不报错）"
-          >
-            <input type="checkbox" v-model="pinAfterSend" />
-            <span>发后自动置顶</span>
-          </label>
-          <label
-            class="flex cursor-pointer items-center gap-1.5"
-            title="开启后同一群组每轮仅由 1 个覆盖健康号发送，多轮时自动轮换下一覆盖号，避免多号同群刷屏招举报"
-          >
-            <input type="checkbox" v-model="dedupGroupAcrossAccounts" />
-            <span>跨号同群防撞车</span>
-          </label>
-          <label class="flex items-center gap-1.5" title="广告曝光指定时间后自动异步撤回，不留广告痕迹大幅降低被举报概率">
-            <span>定时自毁</span>
-            <AppSelect
-              v-model="autoDeleteAfterSecs"
-              :options="[
-                { value: 0, label: '不自动撤回' },
-                { value: 180, label: '3 分钟后撤回' },
-                { value: 300, label: '5 分钟后撤回' },
-                { value: 600, label: '10 分钟后撤回' },
-                { value: 1800, label: '30 分钟后撤回' },
-                { value: 3600, label: '60 分钟后撤回' },
-              ]"
-              size="xs"
-              fit
-            />
-          </label>
-          <label class="flex cursor-pointer items-center gap-1.5">
-            <input type="checkbox" v-model="autoLeave" />
-            <span>失败/禁言自动退群</span>
-          </label>
-          <label class="flex cursor-pointer items-center gap-1.5" title="发送包含 URL 的消息时不展开大卡片预览">
-            <input type="checkbox" v-model="noWebpage" />
-            <span>关闭链接预览</span>
-          </label>
-          <label class="flex cursor-pointer items-center gap-1.5" title="以无声通知发送（夜间或敏感群组防打扰）">
-            <input type="checkbox" v-model="silent" />
-            <span>静默推送</span>
-          </label>
-          <label
-            class="flex items-center gap-1.5"
-            title="单账号每日群发总条数上限（跨任务持久化计数）；填 0 表示不限制"
-          >
-            <span>单号日上限</span>
-            <input
-              v-model.number="dailyLimitPerAccount"
-              type="number"
-              min="0"
-              max="10000"
-              class="input tabular-nums !w-20 !py-1 !text-xs"
-            />
-            <span class="text-[var(--muted)]">条（0=不限）</span>
-          </label>
-          <label
-            class="flex items-center gap-1.5"
-            title="多轮/循环群发遇到某账号封禁或受限熔断时，下轮自动从热备标签池拉起未用健康号接管其群组"
-          >
-            <span>掉号热备池</span>
-            <AppSelect v-model="standbyTag" :options="standbyTagOptions" size="xs" fit />
-          </label>
-          <label
-            class="flex items-center gap-1.5"
-            title="单个群组慢速模式等待超过该秒数时先发其余群，本轮末尾自动复查补发；填 0 表示始终原地等待"
-          >
-            <span>慢速跳过</span>
-            <input
-              v-model.number="slowmodeSkipSecs"
-              type="number"
-              min="0"
-              max="86400"
-              class="input tabular-nums !w-20 !py-1 !text-xs"
-            />
-            <span class="text-[var(--muted)]">秒</span>
-          </label>
+      <!-- Collapsible Advanced Anti-Ban & Delivery Strategy Panel -->
+      <div class="rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/70">
+        <button
+          type="button"
+          class="flex w-full flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs transition-colors hover:bg-[var(--surface-hover)]/60"
+          @click="showAdvancedStrategy = !showAdvancedStrategy"
+        >
+          <span class="inline-flex items-center gap-1.5 font-medium text-[var(--ink)]">
+            <SlidersHorizontal class="h-3.5 w-3.5 text-[var(--accent)]" />
+            <span>高级风控与发送策略</span>
+            <span class="tabular-nums text-[11px] font-normal text-[var(--muted)]">
+              ({{ activeStrategySummaryChips.length }} 项生效)
+            </span>
+          </span>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span
+              v-for="chip in activeStrategySummaryChips.slice(0, 5)"
+              :key="chip"
+              class="badge badge-gray !text-[10.5px]"
+            >
+              {{ chip }}
+            </span>
+            <span v-if="activeStrategySummaryChips.length > 5" class="text-[11px] text-[var(--muted)]">
+              +{{ activeStrategySummaryChips.length - 5 }}
+            </span>
+            <span class="inline-flex items-center gap-0.5 pl-1 text-[11.5px] font-medium text-[var(--accent)]">
+              {{ showAdvancedStrategy ? '收起配置' : '展开配置' }}
+              <ChevronUp v-if="showAdvancedStrategy" class="h-3.5 w-3.5" />
+              <ChevronDown v-else class="h-3.5 w-3.5" />
+            </span>
+          </div>
+        </button>
+
+        <div
+          v-if="showAdvancedStrategy"
+          class="space-y-3 border-t border-[var(--line-subtle)] px-3.5 py-3 text-xs text-[var(--ink-secondary)]"
+        >
+          <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
+            <label class="flex cursor-pointer items-center gap-1.5">
+              <input type="checkbox" v-model="shuffleTargets" />
+              <span>每轮随机打乱发群顺序</span>
+            </label>
+            <label
+              class="flex cursor-pointer items-center gap-1.5"
+              title="开启后新一轮发送前自动删除本账号上一轮发在该群的旧消息，防止刷屏被踢"
+            >
+              <input type="checkbox" v-model="deletePrevious" />
+              <span>覆盖式群发（发新删旧）</span>
+            </label>
+            <label
+              class="flex cursor-pointer items-center gap-1.5"
+              title="在拥有管理员/置顶权限的群组或频道发送成功后，自动静默置顶该条消息（无权限群自动跳过不报错）"
+            >
+              <input type="checkbox" v-model="pinAfterSend" />
+              <span>发后自动置顶</span>
+            </label>
+            <label
+              class="flex cursor-pointer items-center gap-1.5"
+              title="开启后同一群组每轮仅由 1 个覆盖健康号发送，多轮时自动轮换下一覆盖号，避免多号同群刷屏招举报"
+            >
+              <input type="checkbox" v-model="dedupGroupAcrossAccounts" />
+              <span>跨号同群防撞车</span>
+            </label>
+            <label class="flex cursor-pointer items-center gap-1.5">
+              <input type="checkbox" v-model="autoLeave" />
+              <span>失败/禁言自动退群</span>
+            </label>
+            <label class="flex cursor-pointer items-center gap-1.5" title="发送包含 URL 的消息时不展开大卡片预览">
+              <input type="checkbox" v-model="noWebpage" />
+              <span>关闭链接预览</span>
+            </label>
+            <label class="flex cursor-pointer items-center gap-1.5" title="以无声通知发送（夜间或敏感群组防打扰）">
+              <input type="checkbox" v-model="silent" />
+              <span>静默推送</span>
+            </label>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-[var(--line-subtle)]/70 pt-2.5">
+            <label class="flex items-center gap-1.5" title="广告曝光指定时间后自动异步撤回，不留广告痕迹大幅降低被举报概率">
+              <span>定时自毁</span>
+              <AppSelect
+                v-model="autoDeleteAfterSecs"
+                :options="[
+                  { value: 0, label: '不自动撤回' },
+                  { value: 180, label: '3 分钟后撤回' },
+                  { value: 300, label: '5 分钟后撤回' },
+                  { value: 600, label: '10 分钟后撤回' },
+                  { value: 1800, label: '30 分钟后撤回' },
+                  { value: 3600, label: '60 分钟后撤回' },
+                ]"
+                size="xs"
+                fit
+              />
+            </label>
+            <label
+              class="flex items-center gap-1.5"
+              title="单账号每日群发总条数上限（跨任务持久化计数）；填 0 表示不限制"
+            >
+              <span>单号日上限</span>
+              <input
+                v-model.number="dailyLimitPerAccount"
+                type="number"
+                min="0"
+                max="10000"
+                class="input tabular-nums !w-20 !py-1 !text-xs"
+              />
+              <span class="text-[var(--muted)]">条（0=不限）</span>
+            </label>
+            <label
+              class="flex items-center gap-1.5"
+              title="多轮/循环群发遇到某账号封禁或受限熔断时，下轮自动从热备标签池拉起未用健康号接管其群组"
+            >
+              <span>掉号热备池</span>
+              <AppSelect v-model="standbyTag" :options="standbyTagOptions" size="xs" fit />
+            </label>
+            <label
+              class="flex items-center gap-1.5"
+              title="单个群组慢速模式等待超过该秒数时先发其余群，本轮末尾自动复查补发；填 0 表示始终原地等待"
+            >
+              <span>慢速跳过</span>
+              <input
+                v-model.number="slowmodeSkipSecs"
+                type="number"
+                min="0"
+                max="86400"
+                class="input tabular-nums !w-20 !py-1 !text-xs"
+              />
+              <span class="text-[var(--muted)]">秒</span>
+            </label>
+          </div>
         </div>
-        <div class="flex flex-wrap items-center gap-2">
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-3 pt-0.5">
+        <div>
           <span
             v-if="broadcastEstimateSummary"
-            class="mr-1 rounded-[5px] bg-[var(--surface-alt)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-secondary)] tabular-nums"
+            class="inline-flex items-center rounded-[5px] bg-[var(--surface-alt)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-secondary)] tabular-nums"
           >
             {{ broadcastEstimateSummary }}
           </span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
           <button
             type="button"
             class="btn"

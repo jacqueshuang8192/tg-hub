@@ -106,7 +106,7 @@ pub(crate) fn sanitize_import_stem(stem: &str) -> String {
     if trimmed.is_empty() {
         "account".to_string()
     } else {
-        cleaned
+        trimmed.to_string()
     }
 }
 
@@ -840,7 +840,11 @@ pub async fn export_accounts(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<ExportAccountsReq>,
 ) -> AppResult<impl IntoResponse> {
+    let raw_non_empty = !req.ids.is_empty();
     let ids = normalize_export_account_ids(&req.ids);
+    if raw_non_empty && ids.is_empty() {
+        return Err(AppError::bad_request("请提供有效的待导出账号 ID"));
+    }
     if ids.len() > 5_000 {
         return Err(AppError::bad_request("单次最多导出 5000 个账号"));
     }
@@ -963,7 +967,11 @@ pub async fn export_string_sessions(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<ExportAccountsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    let raw_non_empty = !req.ids.is_empty();
     let ids = normalize_export_account_ids(&req.ids);
+    if raw_non_empty && ids.is_empty() {
+        return Err(AppError::bad_request("请提供有效的待导出账号 ID"));
+    }
     if ids.len() > 5_000 {
         return Err(AppError::bad_request("单次最多导出 5000 个账号的 StringSession"));
     }

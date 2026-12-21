@@ -29977,3 +29977,194 @@ async fn test_r178_proxy_blank_ids_and_batch_account_tags_empty_guard() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r179_export_blank_ids_proxy_remark_at_and_blank_kind_filter() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, Query, State};
+
+    use crate::api::AppState;
+    use crate::api::accounts::import_export::{
+        ExportAccountsReq, export_accounts, export_string_sessions, sanitize_import_stem,
+    };
+    use crate::api::system::{ListTasksQuery, list_tasks};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, ProxyType, TaskKind, TaskRecord};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+    use crate::telegram::proxy::parse_proxy_lines;
+
+    // 1. 代理批量解析器：兼容 #remark 含 `@`（有/无鉴权、IPv6）以及密码含 raw `@` / `#` / `?`
+    let parsed = parse_proxy_lines(
+        "\
+socks5://user:pass@1.2.3.4:1080#US@Node1
+socks5://1.2.3.4:1080#US@Node2
+socks5://user:p@ss#1?x@2.3.4.5:1081
+http://user:1234#foo@5.6.7.8:8080#bar@baz
+socks5://user:pass@[::1]:1080#node@1
+",
+        ProxyType::Socks5,
+    )
+    .expect("should parse all remark-@ and special-password proxies");
+    assert_eq!(parsed.len(), 5);
+    assert_eq!(parsed[0].addr, "1.2.3.4");
+    assert_eq!(parsed[0].port, 1080);
+    assert_eq!(parsed[0].username, "user");
+    assert_eq!(parsed[0].password, "pass");
+    assert_eq!(parsed[1].addr, "1.2.3.4");
+    assert_eq!(parsed[1].port, 1080);
+    assert!(parsed[1].username.is_empty());
+    assert_eq!(parsed[2].addr, "2.3.4.5");
+    assert_eq!(parsed[2].port, 1081);
+    assert_eq!(parsed[2].password, "p@ss#1?x");
+    assert_eq!(parsed[3].addr, "5.6.7.8");
+    assert_eq!(parsed[3].port, 8080);
+    assert_eq!(parsed[3].password, "1234#foo");
+    assert_eq!(parsed[4].addr, "::1");
+    assert_eq!(parsed[4].port, 1080);
+    assert_eq!(parsed[4].username, "user");
+
+    // 2. sanitize_import_stem 剥离首尾冗余下划线同时保留合法字符与空兜底
+    assert_eq!(sanitize_import_stem("  中文_123  "), "123");
+    assert_eq!(sanitize_import_stem("   ///???   "), "account");
+    assert_eq!(sanitize_import_stem("+8613800138000"), "+8613800138000");
+
+    // 3. export_accounts & export_string_sessions 拒绝非空全空白 ids（防静默导出全部账号密钥）
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r179_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18179,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "r179-jwt-secret-0123456789abcdef".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 25,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let now = now_str();
+    storage
+        .upsert_account(&AccountRecord {
+            id: "acc-r179".into(),
+            session_path: tmp.join("acc.session").to_string_lossy().to_string(),
+            json_path: tmp.join("acc.json").to_string_lossy().to_string(),
+            phone: "+8613800138179".into(),
+            fingerprint: "fp-r179".into(),
+            name: "R179".into(),
+            username: "r179".into(),
+            status: "可用".into(),
+            about: None,
+            restriction_status: String::new(),
+            restriction_checked_at: String::new(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            connection: AccountConnection::default(),
+            remark: String::new(),
+            tags: vec![],
+            is_master: false,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+
+    assert!(
+        export_accounts(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(ExportAccountsReq {
+                ids: vec!["   ".into(), "".into()],
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        export_string_sessions(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(ExportAccountsReq {
+                ids: vec![" \t ".into()],
+            }),
+        )
+        .await
+        .is_err()
+    );
+
+    // 4. list_tasks 空白 `?kind=   ` 应视作不筛选返回全部任务而非空列表
+    storage
+        .create_task(&TaskRecord {
+            id: "task-r179".into(),
+            name: "R179任务".into(),
+            kind: TaskKind::Broadcast,
+            status: "已完成".into(),
+            created_at: now.clone(),
+            updated_at: now,
+            hold_until: 0.0,
+            summary: String::new(),
+            countdown: String::new(),
+            total: 1,
+            processed: 1,
+            succeeded: 1,
+            failed: 0,
+            skipped: 0,
+            config: serde_json::json!({}),
+            stats: serde_json::json!({}),
+        })
+        .unwrap();
+    let listed = list_tasks(
+        State(state),
+        Extension(admin),
+        Query(ListTasksQuery {
+            kind: Some("   ".into()),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, "task-r179");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

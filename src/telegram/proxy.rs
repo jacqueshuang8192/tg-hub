@@ -748,25 +748,31 @@ fn parse_single_proxy_line(line: &str, default_type: ProxyType) -> Result<ProxyC
         }
 
         // 回退解析：支持密码中含未编码 `@` / `#` / `?` 的 `scheme://user:pass@host:port[/][?query][#remark]`，
-        // 以及带备注/查询后缀的无鉴权链接 `scheme://host:port#remark`
+        // 以及备注/查询片段自身含 `@`（如 `scheme://user:pass@host:port#US@Node1` 或 `scheme://host:port#US@Node1`）的链接。
+        // 从右向左扫描每个 `@`，命中首个右侧主体（剥离 `/`/`?`/`#` 后）可解析为合法 `host:port` 的分隔位。
         let trimmed_rest = rest_raw.trim_end_matches('/');
-        if let Some((auth_part, host_part)) = trimmed_rest.rsplit_once('@') {
+        for (at_idx, _) in trimmed_rest.rmatch_indices('@') {
+            let auth_part = &trimmed_rest[..at_idx];
+            let host_part = &trimmed_rest[at_idx + 1..];
             let host_clean = host_part
                 .split(['/', '?', '#'])
                 .next()
                 .unwrap_or(host_part);
-            let (addr, port) = split_host_port(host_clean)?;
-            let (username, password) = auth_part
-                .split_once(':')
-                .map(|(u, p)| (percent_decode(u), percent_decode(p)))
-                .unwrap_or_else(|| (percent_decode(auth_part), String::new()));
-            return Ok(ProxyConfig {
-                proxy_type,
-                addr,
-                port,
-                username,
-                password,
-            });
+            if let Ok((addr, port)) = split_host_port(host_clean) {
+                if !addr.is_empty() && port > 0 {
+                    let (username, password) = auth_part
+                        .split_once(':')
+                        .map(|(u, p)| (percent_decode(u), percent_decode(p)))
+                        .unwrap_or_else(|| (percent_decode(auth_part), String::new()));
+                    return Ok(ProxyConfig {
+                        proxy_type,
+                        addr,
+                        port,
+                        username,
+                        password,
+                    });
+                }
+            }
         }
         let host_clean = trimmed_rest
             .split(['/', '?', '#'])
