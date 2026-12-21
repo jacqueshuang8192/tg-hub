@@ -179,6 +179,7 @@ function applyDatePreset(preset: 'today' | '7d' | '30d') {
     dateFrom.value = ''
     dateTo.value = ''
     page.value = 1
+    void reload()
     return
   }
   dateTo.value = localDateYmd(0)
@@ -280,7 +281,6 @@ function buildExportQuery(): string {
 }
 
 async function reload() {
-  if (reloading.value) return
   if (dateFrom.value && dateTo.value && dateFrom.value > dateTo.value) {
     return toast('开始日期不能晚于结束日期', 'error')
   }
@@ -344,6 +344,8 @@ async function clearLogs() {
   clearing.value = true
   try {
     await api.clearLogs()
+    ++logLoadSeq
+    reloading.value = false
     store.logs = []
     page.value = 1
     toast('历史记录已清除', 'success')

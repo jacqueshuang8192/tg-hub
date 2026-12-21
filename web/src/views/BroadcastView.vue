@@ -204,12 +204,18 @@ function clearBroadcastDraft() {
   draftCtrl.runSilently(() => {
     removeSessionDraft(DRAFT_KEY)
     taskName.value = ''
+    mode.value = 'text'
+    parseMode.value = 'plain'
+    dropAuthor.value = false
     text.value = ''
     altTextsRaw.value = ''
+    showAltTexts.value = false
     link.value = ''
     targets.value = []
     uploadedImages.value = []
     uploadedMedia.value = null
+    activeStart.value = ''
+    activeEnd.value = ''
     noWebpage.value = false
     silent.value = false
     shuffleTargets.value = false

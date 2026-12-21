@@ -841,8 +841,11 @@ function exportDirectoryCsv() {
   const src = selectedEntries.value.length > 0 ? selectedEntries.value : filtered.value
   if (src.length === 0) return toast('当前没有可导出的群组资产', 'info')
   const safeCell = (val: unknown): string => {
-    let s = val == null ? '' : String(val)
-    if (/^[=+\-@\t\r]/.test(s.replace(/^ +/, ''))) s = `'${s}`
+    const raw = val == null ? '' : String(val)
+    const trimmed = raw.replace(/^ +/, '')
+    const needsGuard =
+      /^[=@\t\r]/.test(trimmed) || (/^[+-]/.test(trimmed) && !/^[+-]\d*$/.test(trimmed))
+    const s = needsGuard ? `'${raw}` : raw
     return `"${s.replace(/"/g, '""')}"`
   }
   const header = [

@@ -615,15 +615,21 @@ function quickFilterPoolSearch(val: string) {
   loadLeadPool(false)
 }
 
+const statusUpdateSeq = new Map<number, number>()
+
 async function updateLeadStatus(e: LeadPoolEntry, nextStatus: LeadCrmStatus) {
   const prev = e.status
+  const seq = (statusUpdateSeq.get(e.user_id) || 0) + 1
+  statusUpdateSeq.set(e.user_id, seq)
   e.status = nextStatus
   try {
     const res = await api.updateLeadPoolItem(e.user_id, { status: nextStatus })
-    if (res.funnel) funnel.value = res.funnel
+    if (statusUpdateSeq.get(e.user_id) === seq && res.funnel) funnel.value = res.funnel
   } catch (err: any) {
-    e.status = prev
-    toast(err.message || '更新线索状态失败', 'error')
+    if (statusUpdateSeq.get(e.user_id) === seq) {
+      e.status = prev
+      toast(err.message || '更新线索状态失败', 'error')
+    }
   }
 }
 
@@ -650,16 +656,22 @@ function openNoteEditor(e: LeadPoolEntry) {
 async function saveNoteEditor() {
   if (!editingNoteLead.value || savingNote.value) return
   savingNote.value = true
+  const cleanTag = editingTagDraft.value.trim().replace(/^#+/, '').trim()
+  const cleanNote = editingNoteDraft.value.trim()
+  const prevTag = (editingNoteLead.value.tag || '').trim()
   try {
     const res = await api.updateLeadPoolItem(editingNoteLead.value.user_id, {
-      tag: editingTagDraft.value.trim(),
-      note: editingNoteDraft.value.trim(),
+      tag: cleanTag,
+      note: cleanNote,
     })
-    editingNoteLead.value.tag = editingTagDraft.value.trim()
-    editingNoteLead.value.note = editingNoteDraft.value.trim()
+    editingNoteLead.value.tag = cleanTag
+    editingNoteLead.value.note = cleanNote
     if (res.funnel) funnel.value = res.funnel
     editingNoteLead.value = null
     toast('线索标签与跟进备注已更新', 'success')
+    if (cleanTag !== prevTag) {
+      void loadLeadPool(true)
+    }
   } catch (err: any) {
     toast(err.message || '保存备注失败', 'error')
   } finally {
@@ -869,7 +881,10 @@ function exportCsv() {
   if (filteredLeads.value.length === 0) return toast('没有可导出的线索', 'info')
   const esc = (v: string) => {
     const raw = String(v ?? '')
-    const safe = /^[=+\-@\t\r]/.test(raw.replace(/^ +/, '')) ? `'${raw}` : raw
+    const trimmed = raw.replace(/^ +/, '')
+    const needsGuard =
+      /^[=@\t\r]/.test(trimmed) || (/^[+-]/.test(trimmed) && !/^[+-]\d*$/.test(trimmed))
+    const safe = needsGuard ? `'${raw}` : raw
     return `"${safe.replace(/"/g, '""')}"`
   }
   const rows = [

@@ -139,7 +139,10 @@ function exportFilteredCsv() {
   if (filtered.value.length === 0) return toast('当前筛选结果为空', 'info')
   const esc = (v: string) => {
     const raw = String(v ?? '')
-    const safe = /^[=+\-@\t\r]/.test(raw.replace(/^ +/, '')) ? `'${raw}` : raw
+    const trimmed = raw.replace(/^ +/, '')
+    const needsGuard =
+      /^[=@\t\r]/.test(trimmed) || (/^[+-]/.test(trimmed) && !/^[+-]\d*$/.test(trimmed))
+    const safe = needsGuard ? `'${raw}` : raw
     return `"${safe.replace(/"/g, '""')}"`
   }
   const rows = [

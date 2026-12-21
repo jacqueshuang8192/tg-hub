@@ -98,7 +98,7 @@ const ruleReplyUtf16Limit = computed(() => (ruleHasAttachment.value ? 1024 : 409
 const ruleReplyUtf16Len = computed(() => ruleReplyText.value.length)
 const ruleReplyCounterClass = computed(() => {
   if (ruleReplyUtf16Len.value > ruleReplyUtf16Limit.value) {
-    return 'font-semibold text-amber-600 dark:text-amber-400'
+    return 'font-semibold text-rose-600 dark:text-rose-400'
   }
   if (ruleReplyUtf16Len.value > ruleReplyUtf16Limit.value * 0.88) {
     return 'font-medium text-amber-600 dark:text-amber-400'
@@ -372,6 +372,8 @@ async function onImportRulesJson(e: Event) {
     )
     let imported = 0
     let skipped = 0
+    let failed = 0
+    let firstErr = ''
     let strippedForeignAssign = 0
     for (const row of items) {
       const name = String(row?.name ?? '').trim()
@@ -400,32 +402,42 @@ async function onImportRulesJson(e: Event) {
         autoAssign = ''
         strippedForeignAssign++
       }
-      await api.saveAutoReplyRule({
-        name,
-        enabled: row?.enabled !== false,
-        priority: Number.isFinite(Number(row?.priority)) ? Number(row.priority) : 10,
-        match_mode,
-        keywords,
-        exclude_keywords,
-        reply_text,
-        parse_mode,
-        no_webpage: Boolean(row?.no_webpage),
-        notify_on_hit: Boolean(row?.notify_on_hit),
-        cooldown_minutes: Number.isFinite(Number(row?.cooldown_minutes)) ? Number(row.cooldown_minutes) : 60,
-        ai_enabled,
-        ai_prompt: String(row?.ai_prompt ?? '').trim(),
-        auto_lead_tag: String(row?.auto_lead_tag ?? '').trim(),
-        auto_lead_status: String(row?.auto_lead_status ?? '').trim(),
-        auto_assign_to: autoAssign,
-      })
-      imported++
+      try {
+        await api.saveAutoReplyRule({
+          name,
+          enabled: row?.enabled !== false,
+          priority: Number.isFinite(Number(row?.priority)) ? Number(row.priority) : 10,
+          match_mode,
+          keywords,
+          exclude_keywords,
+          reply_text,
+          parse_mode,
+          no_webpage: Boolean(row?.no_webpage),
+          notify_on_hit: Boolean(row?.notify_on_hit),
+          cooldown_minutes: Number.isFinite(Number(row?.cooldown_minutes)) ? Number(row.cooldown_minutes) : 60,
+          ai_enabled,
+          ai_prompt: String(row?.ai_prompt ?? '').trim(),
+          auto_lead_tag: String(row?.auto_lead_tag ?? '').trim(),
+          auto_lead_status: String(row?.auto_lead_status ?? '').trim(),
+          auto_assign_to: autoAssign,
+        })
+        imported++
+      } catch (rowErr: any) {
+        failed++
+        if (!firstErr) firstErr = rowErr?.message || '服务端校验未通过'
+      }
     }
-    await refreshAutoReplyRules()
-    const assignNote =
-      strippedForeignAssign > 0 ? `；已剥离 ${strippedForeignAssign} 条跨实例无效坐席指派` : ''
+    if (imported > 0) {
+      await refreshAutoReplyRules()
+    }
+    const notes: string[] = []
+    if (skipped > 0) notes.push(`跳过无效 ${skipped} 条`)
+    if (failed > 0) notes.push(`失败 ${failed} 条${firstErr ? `：${firstErr}` : ''}`)
+    if (strippedForeignAssign > 0) notes.push(`已剥离 ${strippedForeignAssign} 条跨实例无效坐席指派`)
+    const suffix = notes.length > 0 ? `（${notes.join('；')}）` : ''
     toast(
-      `已导入 ${imported} 条自动回复规则${skipped > 0 ? `（跳过无效 ${skipped} 条${assignNote}）` : assignNote ? `（${assignNote.slice(1)}）` : ''}`,
-      imported > 0 ? 'success' : 'info',
+      `已导入 ${imported} 条自动回复规则${suffix}`,
+      imported > 0 ? 'success' : failed > 0 ? 'error' : 'info',
     )
   } catch (err: any) {
     toast(err?.message || '导入自动回复规则 JSON 失败', 'error')
@@ -726,6 +738,12 @@ async function submitRule() {
     !ruleFilePath.value
   ) {
     return toast('请填写回复文案、上传配图或附件（或开启 AI 智能回复）', 'error')
+  }
+  if (ruleReplyText.value.trim().length > ruleReplyUtf16Limit.value) {
+    return toast(
+      `回复文案长度 (${ruleReplyText.value.trim().length}) 超过 Telegram 上限（${ruleReplyUtf16Limit.value} UTF-16），请精简后再保存`,
+      'error',
+    )
   }
   const rawPriority = rulePriority.value as number | string
   const parsedPriority =

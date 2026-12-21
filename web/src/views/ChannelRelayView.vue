@@ -80,11 +80,16 @@ const savingPreset = ref(false)
 const importingPresets = ref(false)
 const presetImportInput = ref<HTMLInputElement | null>(null)
 
+let relayPresetsSeq = 0
+
 async function loadRelayPresets(silent = true) {
+  const seq = ++relayPresetsSeq
   try {
-    presets.value = await api.listRelayPresets()
+    const list = await api.listRelayPresets()
+    if (seq !== relayPresetsSeq) return
+    presets.value = list
   } catch (e: any) {
-    if (!silent) toast(e.message || '加载搬运预设失败', 'error')
+    if (seq === relayPresetsSeq && !silent) toast(e.message || '加载搬运预设失败', 'error')
   }
 }
 
@@ -327,6 +332,8 @@ async function onImportRelayPresetsJson(e: Event) {
     )
     let imported = 0
     let skipped = 0
+    let failed = 0
+    let firstErr = ''
     let strippedForeign = 0
     for (const row of rows.slice(0, 50)) {
       const name = String(row?.name ?? '').trim().slice(0, 80)
@@ -348,42 +355,53 @@ async function onImportRelayPresetsJson(e: Event) {
             .filter((r: any) => r && typeof r.find === 'string' && r.find.trim())
             .map((r: any) => ({ find: String(r.find), replace: String(r.replace ?? '') }))
         : []
-      await api.saveRelayPreset({
-        name,
-        sources: validSources,
-        targets: validTargets,
-        poll_interval_secs: Math.max(5, Number(row?.poll_interval_secs || 15)),
-        send_interval: Math.max(0, Number(row?.send_interval ?? 3)),
-        send_interval_max:
-          row?.send_interval_max != null && Number(row.send_interval_max) > 0
-            ? Number(row.send_interval_max)
-            : null,
-        include_keywords: Array.isArray(row?.include_keywords) ? row.include_keywords.map(String) : [],
-        exclude_keywords: Array.isArray(row?.exclude_keywords) ? row.exclude_keywords.map(String) : [],
-        replacements,
-        strip_links: Boolean(row?.strip_links),
-        append_footer: typeof row?.append_footer === 'string' ? row.append_footer : '',
-        drop_author: row?.drop_author !== false,
-        ai_rewrite: Boolean(row?.ai_rewrite),
-        ai_prompt: typeof row?.ai_prompt === 'string' ? row.ai_prompt : '',
-        no_webpage: Boolean(row?.no_webpage),
-        silent: Boolean(row?.silent),
-        active_start: typeof row?.active_start === 'string' && row.active_start.trim() ? row.active_start.trim() : null,
-        active_end: typeof row?.active_end === 'string' && row.active_end.trim() ? row.active_end.trim() : null,
-        standby_tag: standby,
-        backfill_count: Math.max(0, Math.min(30, Number(row?.backfill_count || 0))),
-        skip_forwarded: Boolean(row?.skip_forwarded),
-        skip_media_only: Boolean(row?.skip_media_only),
-      })
-      imported++
+      try {
+        await api.saveRelayPreset({
+          name,
+          sources: validSources,
+          targets: validTargets,
+          poll_interval_secs: Math.max(5, Number(row?.poll_interval_secs || 15)),
+          send_interval: Math.max(0, Number(row?.send_interval ?? 3)),
+          send_interval_max:
+            row?.send_interval_max != null && Number(row.send_interval_max) > 0
+              ? Number(row.send_interval_max)
+              : null,
+          include_keywords: Array.isArray(row?.include_keywords) ? row.include_keywords.map(String) : [],
+          exclude_keywords: Array.isArray(row?.exclude_keywords) ? row.exclude_keywords.map(String) : [],
+          replacements,
+          strip_links: Boolean(row?.strip_links),
+          append_footer: typeof row?.append_footer === 'string' ? row.append_footer : '',
+          drop_author: row?.drop_author !== false,
+          ai_rewrite: Boolean(row?.ai_rewrite),
+          ai_prompt: typeof row?.ai_prompt === 'string' ? row.ai_prompt : '',
+          no_webpage: Boolean(row?.no_webpage),
+          silent: Boolean(row?.silent),
+          active_start: typeof row?.active_start === 'string' && row.active_start.trim() ? row.active_start.trim() : null,
+          active_end: typeof row?.active_end === 'string' && row.active_end.trim() ? row.active_end.trim() : null,
+          standby_tag: standby,
+          backfill_count: Math.max(0, Math.min(30, Number(row?.backfill_count || 0))),
+          skip_forwarded: Boolean(row?.skip_forwarded),
+          skip_media_only: Boolean(row?.skip_media_only),
+        })
+        imported++
+      } catch (rowErr: any) {
+        failed++
+        if (!firstErr) firstErr = rowErr?.message || '服务端校验未通过'
+      }
     }
-    await loadRelayPresets(true)
-    const foreignNote =
-      strippedForeign > 0 ? `（已剥离 ${strippedForeign} 条跨实例失效频道绑定，载入后重选本地频道即可）` : ''
-    const skipNote = skipped > 0 ? `，跳过无效 ${skipped} 条` : ''
+    if (imported > 0) {
+      await loadRelayPresets(true)
+    }
+    const notes: string[] = []
+    if (skipped > 0) notes.push(`跳过无效 ${skipped} 条`)
+    if (failed > 0) notes.push(`失败 ${failed} 条${firstErr ? `：${firstErr}` : ''}`)
+    if (strippedForeign > 0) {
+      notes.push(`已剥离 ${strippedForeign} 条跨实例失效频道绑定，载入后重选本地频道即可`)
+    }
+    const suffix = notes.length > 0 ? `（${notes.join('；')}）` : ''
     toast(
-      `已导入 ${imported} 套搬运方案预设${skipNote}${foreignNote}`,
-      imported > 0 ? 'success' : 'info',
+      `已导入 ${imported} 套搬运方案预设${suffix}`,
+      imported > 0 ? 'success' : failed > 0 ? 'error' : 'info',
     )
   } catch (err: any) {
     toast(err?.message || '导入搬运预设 JSON 失败', 'error')

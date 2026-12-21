@@ -141,6 +141,8 @@ async function selectDays(d: 7 | 14 | 30) {
   switchingDays.value = true
   try {
     await refreshDashboard(d)
+  } catch (e: any) {
+    toast(e?.message || '切换统计周期失败', 'error')
   } finally {
     switchingDays.value = false
   }
