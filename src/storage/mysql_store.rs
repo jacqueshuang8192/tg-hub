@@ -2323,6 +2323,30 @@ impl MysqlStore {
         Ok(conn.affected_rows() as usize)
     }
 
+    pub fn list_lead_tag_counts_raw(&self) -> AppResult<Vec<(String, usize)>> {
+        let mut conn = self.conn()?;
+        let rows: Vec<(String, i64)> =
+            conn.query("SELECT tag, COUNT(*) FROM lead_pool WHERE TRIM(tag) != '' GROUP BY tag")?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(tag, cnt)| if cnt > 0 { Some((tag, cnt as usize)) } else { None })
+            .collect())
+    }
+
+    /// 跨全表重命名/合并或清空 CRM 线索池分组标签（使用 `BINARY` 比较确保纯大小写规范化如 `vip` -> `VIP` 在 ci 排序规则下也能落库）。
+    pub fn rewrite_lead_tag(&self, from_tag: &str, to_tag: &str) -> AppResult<usize> {
+        let mut conn = self.conn()?;
+        let safe_to = truncate_chars(to_tag, 64);
+        conn.exec_drop(
+            "UPDATE lead_pool
+             SET tag = ?, updated_at = ?
+             WHERE LOWER(TRIM(LEADING '#' FROM TRIM(tag))) = LOWER(?)
+               AND BINARY tag != ?",
+            (&safe_to, now_str(), from_tag, &safe_to),
+        )?;
+        Ok(conn.affected_rows() as usize)
+    }
+
     // ---------- Support Inbox Dialog Claims & Notes ----------
 
     pub fn list_dialog_notes(&self, account_id: Option<&str>) -> AppResult<Vec<DialogNoteRecord>> {

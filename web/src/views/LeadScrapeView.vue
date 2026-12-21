@@ -8,6 +8,7 @@
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import {
+  ArrowRightLeft,
   CalendarClock,
   Clock,
   Crosshair,
@@ -23,6 +24,7 @@ import {
   Send,
   ShieldBan,
   Sparkles,
+  Tag,
   Trash2,
   Upload,
   UserPlus,
@@ -70,6 +72,8 @@ const resultGroupErrors = ref<string[]>([])
 const leads = ref<ScrapedLead[]>([])
 const stats = ref<ScrapeStats | null>(null)
 const search = ref('')
+const scrapePage = ref(1)
+const scrapePageSize = ref(50)
 
 // ---- 本地持久化线索池 + CRM 漏斗状态 ----
 const poolLoading = ref(false)
@@ -106,13 +110,20 @@ const knownPoolTags = ref<{ tag: string; count: number }[]>([])
 const editingNoteLead = ref<LeadPoolEntry | null>(null)
 const editingNoteDraft = ref('')
 const editingTagDraft = ref('')
+// CRM 线索全库标签治理弹窗（改名 / 合并 / 移除 + 自动回复/定时追单联动同步）
+const showLeadTagModal = ref(false)
+const manageLeadFromTag = ref('')
+const manageLeadToTag = ref('')
+const manageLeadSyncRefs = ref(true)
+const manageLeadTagBusy = ref(false)
 let poolLoadSeq = 0
 const canClearPool = computed(() => store.role === 'admin' || store.allowedTags.length === 0)
 
 useEscapeKey(
-  () => Boolean(editingNoteLead.value),
+  () => Boolean(showLeadTagModal.value || editingNoteLead.value),
   () => {
-    editingNoteLead.value = null
+    if (showLeadTagModal.value) showLeadTagModal.value = false
+    else editingNoteLead.value = null
   },
 )
 
@@ -166,6 +177,111 @@ const filteredLeads = computed(() => {
       (l.source_group || '').toLowerCase().includes(q),
   )
 })
+const scrapeTotalPages = computed(() =>
+  Math.max(1, Math.ceil(filteredLeads.value.length / scrapePageSize.value)),
+)
+watch([search, () => leads.value.length], () => {
+  scrapePage.value = 1
+})
+watch(scrapeTotalPages, (tp) => {
+  if (scrapePage.value > tp) scrapePage.value = tp
+})
+const scrapePageRows = computed(() => {
+  const start = (scrapePage.value - 1) * scrapePageSize.value
+  return filteredLeads.value.slice(start, start + scrapePageSize.value)
+})
+
+const otherMergeLeadTags = computed(() =>
+  knownPoolTags.value.filter(
+    (item) => item.tag.toLowerCase() !== manageLeadFromTag.value.toLowerCase(),
+  ),
+)
+
+function openLeadTagManager() {
+  manageLeadFromTag.value = poolTagFilter.value.trim() || knownPoolTags.value[0]?.tag || ''
+  manageLeadToTag.value = ''
+  manageLeadSyncRefs.value = true
+  showLeadTagModal.value = true
+}
+
+function selectLeadTagToRename(tag: string) {
+  manageLeadFromTag.value = tag
+  manageLeadToTag.value = tag
+}
+
+async function submitRenameLeadTag() {
+  const from = manageLeadFromTag.value.trim().replace(/^#+/, '').trim()
+  const to = manageLeadToTag.value.trim().replace(/^#+/, '').trim()
+  if (!from) return toast('请先选择需要改名或合并的原线索标签', 'error')
+  if (!to) return toast('请输入改名或合并后的目标线索标签', 'error')
+  if (from === to) return toast('目标线索标签与原标签相同，无需修改', 'error')
+  if (manageLeadTagBusy.value) return
+  manageLeadTagBusy.value = true
+  try {
+    const res = await api.manageLeadTag({
+      action: 'rename',
+      from_tag: from,
+      to_tag: to,
+      sync_references: manageLeadSyncRefs.value,
+    })
+    knownPoolTags.value = res.tag_counts
+    if (poolTagFilter.value.trim().toLowerCase() === res.from_tag.toLowerCase()) {
+      poolTagFilter.value = res.to_tag
+    }
+    const extras: string[] = []
+    if (res.updated_rules > 0) extras.push(`${res.updated_rules} 条自动回复规则`)
+    if (res.updated_schedules > 0) extras.push(`${res.updated_schedules} 条定时追单计划`)
+    const extraText = extras.length > 0 ? `，同步更新 ${extras.join('、')}` : ''
+    toast(
+      `已将线索标签 #${res.from_tag} 改名/合并为 #${res.to_tag}（更新 ${res.updated_leads} 条线索${extraText}）`,
+      'success',
+    )
+    manageLeadFromTag.value = ''
+    manageLeadToTag.value = ''
+    await loadLeadPool(true)
+  } catch (e: any) {
+    toast(e.message || '线索标签改名/合并失败', 'error')
+  } finally {
+    manageLeadTagBusy.value = false
+  }
+}
+
+async function submitDeleteLeadTag(tag: string, count: number) {
+  if (manageLeadTagBusy.value) return
+  const ok = await askConfirm({
+    title: `全库清空线索标签 #${tag}`,
+    message: `将清除全库 ${count} 条线索上的标签 #${tag}（线索记录、状态与跟进备注不受影响）。\n本操作不会自动改动自动回复规则或定时追单配置。确认继续？`,
+    confirmText: '确认全库清空',
+    danger: true,
+  })
+  if (!ok) return
+  manageLeadTagBusy.value = true
+  try {
+    const res = await api.manageLeadTag({
+      action: 'delete',
+      from_tag: tag,
+      sync_references: false,
+    })
+    knownPoolTags.value = res.tag_counts
+    if (poolTagFilter.value.trim().toLowerCase() === res.from_tag.toLowerCase()) {
+      poolTagFilter.value = ''
+    }
+    const warns: string[] = []
+    if (res.remaining_rule_refs > 0) warns.push(`${res.remaining_rule_refs} 条自动回复规则`)
+    if (res.remaining_schedule_refs > 0) warns.push(`${res.remaining_schedule_refs} 条定时追单计划`)
+    const warnText = warns.length > 0 ? `（另有 ${warns.join('、')} 仍引用此标签，请按需核查）` : ''
+    toast(`已从 ${res.updated_leads} 条线索移除标签 #${res.from_tag}${warnText}`, 'success')
+    if (manageLeadFromTag.value.toLowerCase() === tag.toLowerCase()) {
+      manageLeadFromTag.value = ''
+      manageLeadToTag.value = ''
+    }
+    await loadLeadPool(true)
+  } catch (e: any) {
+    toast(e.message || '清空线索标签失败', 'error')
+  } finally {
+    manageLeadTagBusy.value = false
+  }
+}
 
 const selectedPoolEntries = computed(() =>
   poolEntries.value.filter((e) => selectedPoolIds.value.has(e.user_id)),
@@ -370,8 +486,10 @@ async function loadLeadPool(silent = false) {
     poolPage.value = 1
     poolTotal.value = res.total
     if (res.funnel) funnel.value = res.funnel
-    // 当未按标签筛选时更新标签分布统计，避免点击某个标签芯片后其它标签芯片消失
-    if (!poolTagFilter.value.trim()) {
+    // 优先使用服务端全库聚合的标签分布统计（不因分页 500 条或单标签筛选而失真）
+    if (Array.isArray(res.tag_counts)) {
+      knownPoolTags.value = res.tag_counts
+    } else if (!poolTagFilter.value.trim()) {
       const m = new Map<string, number>()
       for (const e of res.entries) {
         const t = (e.tag || '').trim()
@@ -975,7 +1093,7 @@ function activityBadgeClass(label?: string): string {
                   {{ leads.length === 0 ? '选择群组后点击「开始采集线索」' : '没有匹配当前搜索词的线索' }}
                 </td>
               </tr>
-              <tr v-for="l in filteredLeads" :key="l.user_id">
+              <tr v-for="l in scrapePageRows" :key="l.user_id">
                 <td class="mono text-xs text-[var(--muted)]">{{ l.user_id }}</td>
                 <td class="mono text-xs font-semibold text-[var(--accent)]">
                   {{ l.username ? `@${l.username}` : '—' }}
@@ -1003,28 +1121,30 @@ function activityBadgeClass(label?: string): string {
           </table>
         </div>
         <div
-          v-if="poolEntries.length > 0"
+          v-if="filteredLeads.length > 0"
           class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] bg-[var(--surface-alt)] px-5 py-3 text-xs text-[var(--muted)]"
         >
           <div class="flex items-center gap-2.5">
-            <span class="tabular-nums">第 {{ poolPage }} / {{ poolTotalPages }} 页 · 当前结果 {{ poolEntries.length }} 条</span>
+            <span class="tabular-nums">
+              第 {{ scrapePage }} / {{ scrapeTotalPages }} 页 · 采集结果 {{ filteredLeads.length }} 条
+            </span>
             <AppSelect
-              v-model="poolPageSize"
+              v-model="scrapePageSize"
               :options="[
-                { value: 20, label: '20 条/页' },
                 { value: 50, label: '50 条/页' },
                 { value: 100, label: '100 条/页' },
+                { value: 200, label: '200 条/页' },
               ]"
               size="xs"
               fit
               align="right"
               tabular
-              @change="poolPage = 1"
+              @change="scrapePage = 1"
             />
           </div>
           <div class="flex gap-2">
-            <button class="btn btn-xs" :disabled="poolPage <= 1" @click="poolPage--">上一页</button>
-            <button class="btn btn-xs" :disabled="poolPage >= poolTotalPages" @click="poolPage++">下一页</button>
+            <button class="btn btn-xs" :disabled="scrapePage <= 1" @click="scrapePage--">上一页</button>
+            <button class="btn btn-xs" :disabled="scrapePage >= scrapeTotalPages" @click="scrapePage++">下一页</button>
           </div>
         </div>
       </div>
@@ -1285,6 +1405,16 @@ function activityBadgeClass(label?: string): string {
               #{{ item.tag }}
               <span class="tabular-nums opacity-75">({{ item.count }})</span>
             </button>
+            <button
+              v-if="canClearPool"
+              type="button"
+              class="ml-auto inline-flex cursor-pointer items-center gap-1 rounded-[4px] border border-[var(--line-subtle)] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--muted)] transition hover:border-[var(--accent)] hover:text-[var(--accent)]"
+              title="跨全库重命名、合并重复线索标签或清空过期线索标签，可选同步自动回复与定时追单"
+              @click="openLeadTagManager"
+            >
+              <Tag class="h-3 w-3" />
+              管理标签
+            </button>
           </div>
 
           <!-- 勾选批量操作栏 -->
@@ -1535,6 +1665,148 @@ function activityBadgeClass(label?: string): string {
           <button class="btn btn-primary" :disabled="savingNote" @click="saveNoteEditor">
             {{ savingNote ? '保存中…' : '保存' }}
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- CRM 线索标签全局治理弹窗（改名 / 合并 / 移除 + 联动自动回复/定时追单） -->
+    <div
+      v-if="showLeadTagModal"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="showLeadTagModal = false"
+    >
+      <div class="modal-panel w-full max-w-lg space-y-4 p-6">
+        <div class="flex items-start justify-between gap-2">
+          <div>
+            <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">线索标签治理（改名 / 合并 / 清空）</h3>
+            <p class="mt-1 text-xs text-[var(--muted)]">
+              跨全库（不限当前页 500 条）一键重命名、合并重复线索标签或清空过期活动标签；改名时支持同步更新自动回复入池标签与定时追单筛选。
+            </p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-xs" @click="showLeadTagModal = false">
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+
+        <div
+          v-if="knownPoolTags.length === 0"
+          class="rounded-[6px] bg-[var(--surface-alt)] px-4 py-6 text-center text-xs text-[var(--muted)]"
+        >
+          当前 CRM 线索池暂无已使用的分组标签。
+        </div>
+
+        <template v-else>
+          <div class="max-h-56 divide-y divide-[var(--line-subtle)] overflow-y-auto rounded-[6px] border border-[var(--line-subtle)]">
+            <div
+              v-for="item in knownPoolTags"
+              :key="item.tag"
+              class="flex items-center justify-between gap-2 px-3 py-2 text-xs transition-colors"
+              :class="
+                manageLeadFromTag === item.tag ? 'bg-[var(--accent-soft)]' : 'hover:bg-[var(--surface-hover)]'
+              "
+            >
+              <div class="flex min-w-0 items-center gap-2">
+                <span class="truncate font-medium text-[var(--ink)]">#{{ item.tag }}</span>
+                <span class="badge badge-gray shrink-0 tabular-nums">{{ item.count }} 条</span>
+              </div>
+              <div class="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  :disabled="manageLeadTagBusy"
+                  @click="selectLeadTagToRename(item.tag)"
+                >
+                  <Pencil class="h-3 w-3" />
+                  改名 / 合并
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs text-rose-700 hover:bg-rose-500/10 dark:text-rose-300"
+                  :disabled="manageLeadTagBusy"
+                  title="从全库线索中清空此标签（保留线索记录本身）"
+                  @click="submitDeleteLeadTag(item.tag, item.count)"
+                >
+                  <Trash2 class="h-3 w-3" />
+                  清空
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div
+            v-if="manageLeadFromTag"
+            class="space-y-3 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3.5"
+          >
+            <div class="flex items-center justify-between gap-2 text-xs">
+              <span class="inline-flex items-center gap-1.5 font-semibold text-[var(--ink)]">
+                <ArrowRightLeft class="h-3.5 w-3.5 text-[var(--accent)]" />
+                重命名或合并线索标签：<code>#{{ manageLeadFromTag }}</code>
+              </span>
+              <button
+                type="button"
+                class="text-[11px] text-[var(--muted)] hover:text-[var(--ink)]"
+                @click="manageLeadFromTag = ''; manageLeadToTag = ''"
+              >
+                取消选中
+              </button>
+            </div>
+            <div>
+              <label class="mb-1 block text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                目标线索标签（输入已有标签名将自动归并）
+              </label>
+              <input
+                v-model="manageLeadToTag"
+                class="input"
+                maxlength="40"
+                placeholder="例如：高意向官网"
+                @keyup.enter="submitRenameLeadTag"
+              />
+            </div>
+            <div v-if="otherMergeLeadTags.length > 0" class="space-y-1">
+              <div class="text-[11px] text-[var(--muted)]">快速合并到已有线索标签：</div>
+              <div class="flex flex-wrap gap-1.5">
+                <button
+                  v-for="item in otherMergeLeadTags.slice(0, 12)"
+                  :key="`lmerge-${item.tag}`"
+                  type="button"
+                  class="cursor-pointer rounded-[4px] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                  @click="manageLeadToTag = item.tag"
+                >
+                  → #{{ item.tag }}
+                </button>
+              </div>
+            </div>
+            <label class="flex cursor-pointer items-center gap-2 text-[11.5px] text-[var(--ink-secondary)]">
+              <input v-model="manageLeadSyncRefs" type="checkbox" />
+              <span>同步更新自动回复入池标签与定时沉默追单筛选引用</span>
+            </label>
+            <div class="flex justify-end gap-2">
+              <button
+                type="button"
+                class="btn btn-sm"
+                :disabled="manageLeadTagBusy"
+                @click="manageLeadFromTag = ''; manageLeadToTag = ''"
+              >
+                重置
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                :disabled="
+                  manageLeadTagBusy || !manageLeadToTag.trim() || manageLeadToTag.trim() === manageLeadFromTag
+                "
+                @click="submitRenameLeadTag"
+              >
+                {{ manageLeadTagBusy ? '处理中…' : '确认改名 / 合并' }}
+              </button>
+            </div>
+          </div>
+        </template>
+
+        <div class="flex justify-end">
+          <button type="button" class="btn btn-sm" @click="showLeadTagModal = false">关闭</button>
         </div>
       </div>
     </div>

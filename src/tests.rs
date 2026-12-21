@@ -24540,3 +24540,226 @@ async fn test_round147_batch_tasks_and_group_directory_tag_governance() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round148_lead_pool_tag_counts_and_governance() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::direct::{ManageLeadTagReq, manage_lead_pool_tag};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AutoReplyRule, LeadPoolEntry, ScheduledJob, SseEvent};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r148_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    let now = now_str();
+    let mk_lead = |uid: i64, tag: &str, note: &str| LeadPoolEntry {
+        user_id: uid,
+        username: format!("u{uid}"),
+        name: format!("User {uid}"),
+        phone: String::new(),
+        source_group: "测试群".into(),
+        source: "active_sender".into(),
+        last_seen_label: "近期活跃".into(),
+        is_premium: false,
+        tag: tag.into(),
+        status: "contacted".into(),
+        note: note.into(),
+        follow_up_count: 0,
+        last_contacted_at: now.clone(),
+        last_variant: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    storage
+        .upsert_leads(&[
+            mk_lead(1001, "#old_vip", "重点客户1"),
+            mk_lead(1002, "OLD_VIP", "重点客户2"),
+            mk_lead(1003, "普通池", "普通"),
+            mk_lead(1004, "", "无标签"),
+        ])
+        .unwrap();
+
+    // 1. 全库标签分布聚合：忽略 `#` 与大小写合并，空标签排除
+    let counts = storage.list_lead_tag_counts().unwrap();
+    assert_eq!(counts.len(), 2);
+    assert_eq!(counts[0].1, 2);
+    assert!(counts[0].0.eq_ignore_ascii_case("old_vip"));
+    assert_eq!(counts[1], ("普通池".to_string(), 1));
+
+    // 写入关联的自动回复入池标签与定时沉默追单计划
+    storage
+        .upsert_auto_reply_rule(&AutoReplyRule {
+            id: "ar_r148".into(),
+            name: "报价规则".into(),
+            enabled: true,
+            priority: 10,
+            match_mode: "contains".into(),
+            keywords: vec!["报价".into()],
+            exclude_keywords: vec![],
+            reply_text: "您好".into(),
+            parse_mode: "plain".into(),
+            image_path: None,
+            file_path: None,
+            no_webpage: false,
+            notify_on_hit: false,
+            cooldown_minutes: 60,
+            ai_enabled: false,
+            ai_prompt: String::new(),
+            auto_lead_tag: "#old_vip".into(),
+            auto_lead_status: "replied".into(),
+            auto_assign_to: String::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    storage
+        .upsert_scheduled_job(&ScheduledJob {
+            id: "sched_r148".into(),
+            name: "VIP沉默追单".into(),
+            job_type: "lead_followup".into(),
+            schedule_kind: "daily".into(),
+            run_at: String::new(),
+            daily_time: "10:00".into(),
+            enabled: true,
+            payload: serde_json::json!({ "tag_filter": "old_vip", "silent_hours": 48 }),
+            last_run_at: String::new(),
+            last_status: String::new(),
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .unwrap();
+
+    let scoped = AuthPrincipal {
+        username: "op_scoped".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["组A".into()],
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 2. 分组隔离角色禁止批量治理全局线索池标签
+    assert!(
+        manage_lead_pool_tag(
+            State(state.clone()),
+            Extension(scoped),
+            Json(ManageLeadTagReq {
+                action: "rename".into(),
+                from_tag: "old_vip".into(),
+                to_tag: "核心VIP".into(),
+                sync_references: true,
+            }),
+        )
+        .await
+        .is_err()
+    );
+
+    // 3. 管理员改名并联动同步自动回复规则与定时沉默追单筛选
+    let Json(ren) = manage_lead_pool_tag(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(ManageLeadTagReq {
+            action: "rename".into(),
+            from_tag: "old_vip".into(),
+            to_tag: "核心VIP".into(),
+            sync_references: true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ren["updated_leads"], 2);
+    assert_eq!(ren["updated_rules"], 1);
+    assert_eq!(ren["updated_schedules"], 1);
+    assert_eq!(storage.get_lead_by_user_id(1001).unwrap().unwrap().tag, "核心VIP");
+    assert_eq!(storage.get_lead_by_user_id(1002).unwrap().unwrap().tag, "核心VIP");
+    let synced_rule = storage
+        .list_auto_reply_rules()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == "ar_r148")
+        .unwrap();
+    assert_eq!(synced_rule.auto_lead_tag, "核心VIP");
+    let synced_sched = storage.get_scheduled_job("sched_r148").unwrap().unwrap();
+    assert_eq!(synced_sched.payload["tag_filter"], "核心VIP");
+
+    // 4. 管理员全库清空标签：仅清空线索标签，保留备注/记录，并准确统计仍引用该标签的规则与计划数
+    let Json(del) = manage_lead_pool_tag(
+        State(state),
+        Extension(admin),
+        Json(ManageLeadTagReq {
+            action: "delete".into(),
+            from_tag: "核心VIP".into(),
+            to_tag: String::new(),
+            sync_references: false,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(del["updated_leads"], 2);
+    assert_eq!(del["remaining_rule_refs"], 1);
+    assert_eq!(del["remaining_schedule_refs"], 1);
+    let l1 = storage.get_lead_by_user_id(1001).unwrap().unwrap();
+    assert_eq!(l1.tag, "");
+    assert_eq!(l1.note, "重点客户1");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

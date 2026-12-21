@@ -2308,6 +2308,45 @@ impl Storage {
         }
     }
 
+    /// 汇总全库 CRM 线索池非空标签分布（清洗 `#` 前缀并按忽略大小写归并，按数量降序排列）。
+    pub fn list_lead_tag_counts(&self) -> AppResult<Vec<(String, usize)>> {
+        let raw = match &self.backend {
+            DbBackend::Sqlite(s) => s.list_lead_tag_counts_raw()?,
+            DbBackend::Mysql(m) => m.list_lead_tag_counts_raw()?,
+        };
+        let mut merged: HashMap<String, (String, usize, usize)> = HashMap::new();
+        for (tag, cnt) in raw {
+            let clean = tag.trim().trim_start_matches('#').trim();
+            if clean.is_empty() || cnt == 0 {
+                continue;
+            }
+            let key = clean.to_ascii_lowercase();
+            merged
+                .entry(key)
+                .and_modify(|(best_label, best_cnt, total)| {
+                    *total += cnt;
+                    if cnt > *best_cnt {
+                        *best_label = clean.to_string();
+                        *best_cnt = cnt;
+                    }
+                })
+                .or_insert_with(|| (clean.to_string(), cnt, cnt));
+        }
+        let mut out: Vec<(String, usize)> = merged
+            .into_values()
+            .map(|(label, _, total)| (label, total))
+            .collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(out)
+    }
+
+    pub fn rewrite_lead_tag(&self, from_tag: &str, to_tag: &str) -> AppResult<usize> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.rewrite_lead_tag(from_tag, to_tag),
+            DbBackend::Mysql(m) => m.rewrite_lead_tag(from_tag, to_tag),
+        }
+    }
+
     // ---------- Support Inbox Dialog Claims & Notes ----------
 
     pub fn list_dialog_notes(&self, account_id: Option<&str>) -> AppResult<Vec<DialogNoteRecord>> {

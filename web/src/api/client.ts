@@ -1476,10 +1476,33 @@ export const api = {
     if (params?.premium_only) qs.set('premium_only', 'true')
     if (params?.require_username) qs.set('require_username', 'true')
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
-    return request<{ entries: LeadPoolEntry[]; total: number; funnel: LeadFunnelStats }>(
-      `/api/direct/leads${suffix}`,
-    )
+    return request<{
+      entries: LeadPoolEntry[]
+      total: number
+      funnel: LeadFunnelStats
+      tag_counts?: { tag: string; count: number }[]
+    }>(`/api/direct/leads${suffix}`)
   },
+  manageLeadTag: (payload: {
+    action: 'rename' | 'delete'
+    from_tag: string
+    to_tag?: string
+    sync_references?: boolean
+  }) =>
+    request<{
+      action: string
+      from_tag: string
+      to_tag: string
+      updated_leads: number
+      updated_rules: number
+      updated_schedules: number
+      remaining_rule_refs: number
+      remaining_schedule_refs: number
+      tag_counts: { tag: string; count: number }[]
+    }>('/api/direct/leads/tags/manage', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   saveLeadPool: (leads: ScrapedLead[], tag = '') =>
     request<{ saved: number; total: number; funnel?: LeadFunnelStats }>('/api/direct/leads', {
       method: 'POST',

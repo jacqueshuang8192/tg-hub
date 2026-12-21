@@ -291,6 +291,7 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(direct::clear_lead_pool),
         )
         .route("/direct/leads/batch", post(direct::batch_update_lead_pool))
+        .route("/direct/leads/tags/manage", post(direct::manage_lead_pool_tag))
         .route("/direct/leads/import", post(direct::import_lead_pool))
         .route("/direct/leads/delete", post(direct::delete_lead_pool))
         .route("/direct/leads/export", get(direct::export_lead_pool_csv))

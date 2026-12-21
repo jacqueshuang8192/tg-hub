@@ -798,17 +798,23 @@ pub async fn list_lead_pool(
     Query(q): Query<LeadPoolQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
     let storage = state.storage.clone();
-    let (entries, funnel) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+    let (entries, funnel, tag_counts) = tokio::task::spawn_blocking(move || -> AppResult<_> {
         let entries = filter_lead_pool_entries(&storage, &q, 500)?;
         let funnel = storage.lead_funnel_stats()?;
-        Ok((entries, funnel))
+        let tag_counts = storage.list_lead_tag_counts()?;
+        Ok((entries, funnel, tag_counts))
     })
     .await
     .map_err(|e| AppError::internal(format!("查询线索池线程异常: {e}")))??;
+    let tag_counts_json: Vec<serde_json::Value> = tag_counts
+        .into_iter()
+        .map(|(tag, count)| json!({ "tag": tag, "count": count }))
+        .collect();
     Ok(Json(json!({
         "entries": entries,
         "total": funnel.total,
         "funnel": funnel,
+        "tag_counts": tag_counts_json,
     })))
 }
 
@@ -1706,6 +1712,223 @@ pub async fn clear_lead_pool(
         &principal.username,
     );
     Ok(Json(json!({ "cleared": cleared })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ManageLeadTagReq {
+    /// `"rename"`（改名或合并到已有线索标签）| `"delete"`（全库清空该标签，保留线索记录本身）
+    pub action: String,
+    pub from_tag: String,
+    #[serde(default)]
+    pub to_tag: String,
+    /// 改名/合并时是否同步改写自动回复规则的 `auto_lead_tag` 与定时沉默追单计划的 `tag_filter`
+    #[serde(default = "default_true_direct")]
+    pub sync_references: bool,
+}
+
+/// CRM 线索池全库标签治理：支持跨全表（不限分页条数）一键重命名、合并重复标签或移除过期标签，
+/// 并可选同步联动自动回复入池标签与定时沉默追单筛选条件。
+pub async fn manage_lead_pool_tag(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<ManageLeadTagReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "账号标签隔离模式下的子账号不可批量治理全局 CRM 线索池标签",
+        ));
+    }
+    let action = match req.action.trim().to_ascii_lowercase().as_str() {
+        "rename" | "merge" => "rename".to_string(),
+        "delete" | "remove" => "delete".to_string(),
+        _ => {
+            return Err(AppError::bad_request(
+                "不支持的线索标签治理操作，请使用 rename 或 delete",
+            ));
+        }
+    };
+    let clean_tag = |raw: &str| -> String {
+        raw.trim()
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .take(40)
+            .collect()
+    };
+    let from_clean = clean_tag(&req.from_tag);
+    if from_clean.is_empty() {
+        return Err(AppError::bad_request("请指定要操作的原线索标签"));
+    }
+    let to_clean = if action == "rename" {
+        let t = clean_tag(&req.to_tag);
+        if t.is_empty() {
+            return Err(AppError::bad_request("请输入改名或合并后的目标线索标签"));
+        }
+        if t == from_clean {
+            return Err(AppError::bad_request("目标线索标签与原标签完全相同，无需修改"));
+        }
+        t
+    } else {
+        String::new()
+    };
+
+    let sync_refs = action == "rename" && req.sync_references;
+    let storage = state.storage.clone();
+    let from_b = from_clean.clone();
+    let to_b = to_clean.clone();
+
+    let (
+        updated_leads,
+        updated_rules,
+        updated_schedules,
+        remaining_rule_refs,
+        remaining_schedule_refs,
+        tag_counts,
+    ) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+        let updated_leads = storage.rewrite_lead_tag(&from_b, &to_b)?;
+        let now = now_str();
+        let mut updated_rules = 0usize;
+        let mut updated_schedules = 0usize;
+        let mut remaining_rule_refs = 0usize;
+        let mut remaining_schedule_refs = 0usize;
+
+        if sync_refs {
+            if let Ok(rules) = storage.list_auto_reply_rules() {
+                for mut rule in rules {
+                    let cur = rule.auto_lead_tag.trim().trim_start_matches('#').trim();
+                    if !cur.is_empty()
+                        && cur.eq_ignore_ascii_case(&from_b)
+                        && rule.auto_lead_tag.trim() != to_b
+                    {
+                        rule.auto_lead_tag = to_b.clone();
+                        rule.updated_at = now.clone();
+                        if storage.upsert_auto_reply_rule(&rule).is_ok() {
+                            updated_rules += 1;
+                        }
+                    }
+                }
+            }
+            if let Ok(jobs) = storage.list_scheduled_jobs() {
+                for mut job in jobs {
+                    if job.job_type != "lead_followup" {
+                        continue;
+                    }
+                    let matched = job
+                        .payload
+                        .get("tag_filter")
+                        .and_then(|v| v.as_str())
+                        .map(|s| {
+                            let cur = s.trim().trim_start_matches('#').trim();
+                            !cur.is_empty()
+                                && cur.eq_ignore_ascii_case(&from_b)
+                                && s.trim() != to_b
+                        })
+                        .unwrap_or(false);
+                    if matched {
+                        if let Some(obj) = job.payload.as_object_mut() {
+                            obj.insert(
+                                "tag_filter".to_string(),
+                                serde_json::Value::String(to_b.clone()),
+                            );
+                            job.updated_at = now.clone();
+                            if storage.upsert_scheduled_job(&job).is_ok() {
+                                updated_schedules += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if let Ok(rules) = storage.list_auto_reply_rules() {
+                for rule in rules {
+                    let cur = rule.auto_lead_tag.trim().trim_start_matches('#').trim();
+                    if !cur.is_empty() && cur.eq_ignore_ascii_case(&from_b) {
+                        remaining_rule_refs += 1;
+                    }
+                }
+            }
+            if let Ok(jobs) = storage.list_scheduled_jobs() {
+                for job in jobs {
+                    if job.job_type != "lead_followup" {
+                        continue;
+                    }
+                    let matched = job
+                        .payload
+                        .get("tag_filter")
+                        .and_then(|v| v.as_str())
+                        .map(|s| {
+                            let cur = s.trim().trim_start_matches('#').trim();
+                            !cur.is_empty() && cur.eq_ignore_ascii_case(&from_b)
+                        })
+                        .unwrap_or(false);
+                    if matched {
+                        remaining_schedule_refs += 1;
+                    }
+                }
+            }
+        }
+
+        let tag_counts = storage.list_lead_tag_counts()?;
+        Ok((
+            updated_leads,
+            updated_rules,
+            updated_schedules,
+            remaining_rule_refs,
+            remaining_schedule_refs,
+            tag_counts,
+        ))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("线索标签治理线程异常: {e}")))??;
+
+    if updated_leads > 0 || updated_rules > 0 || updated_schedules > 0 {
+        let (op_label, detail) = if action == "rename" {
+            let mut extras = Vec::new();
+            if updated_rules > 0 {
+                extras.push(format!("{updated_rules} 条自动回复规则"));
+            }
+            if updated_schedules > 0 {
+                extras.push(format!("{updated_schedules} 条定时追单计划"));
+            }
+            let extra_str = if extras.is_empty() {
+                String::new()
+            } else {
+                format!("（同步更新 {}）", extras.join("、"))
+            };
+            (
+                "全局线索标签改名/合并",
+                format!("#{from_clean} → #{to_clean}，更新 {updated_leads} 条线索{extra_str}"),
+            )
+        } else {
+            (
+                "全局清空线索标签",
+                format!("已从 {updated_leads} 条线索移除标签 #{from_clean}"),
+            )
+        };
+        state.tasks.append_audit_log(
+            "-",
+            op_label,
+            "成功",
+            &detail,
+            &principal.username,
+        );
+    }
+
+    let tag_counts_json: Vec<serde_json::Value> = tag_counts
+        .into_iter()
+        .map(|(tag, count)| json!({ "tag": tag, "count": count }))
+        .collect();
+    Ok(Json(json!({
+        "action": action,
+        "from_tag": from_clean,
+        "to_tag": to_clean,
+        "updated_leads": updated_leads,
+        "updated_rules": updated_rules,
+        "updated_schedules": updated_schedules,
+        "remaining_rule_refs": remaining_rule_refs,
+        "remaining_schedule_refs": remaining_schedule_refs,
+        "tag_counts": tag_counts_json,
+    })))
 }
 
 pub(crate) fn csv_escape_cell(raw: &str) -> String {

@@ -2643,6 +2643,35 @@ impl SqliteStore {
         Ok(n)
     }
 
+    pub fn list_lead_tag_counts_raw(&self) -> AppResult<Vec<(String, usize)>> {
+        let conn = self.db_conn();
+        let mut stmt = conn.prepare(
+            "SELECT tag, COUNT(*) FROM lead_pool WHERE TRIM(tag) != '' GROUP BY tag",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (tag, cnt) = row?;
+            if cnt > 0 {
+                out.push((tag, cnt as usize));
+            }
+        }
+        Ok(out)
+    }
+
+    /// 跨全表重命名/合并或清空 CRM 线索池分组标签（`to_tag = ""` 表示清空标签；忽略 `#` 前缀与 ASCII 大小写）。
+    pub fn rewrite_lead_tag(&self, from_tag: &str, to_tag: &str) -> AppResult<usize> {
+        let conn = self.db_conn();
+        let n = conn.execute(
+            "UPDATE lead_pool
+             SET tag = ?2, updated_at = ?3
+             WHERE LOWER(TRIM(LTRIM(TRIM(tag), '#'))) = LOWER(?1)
+               AND tag != ?2",
+            params![from_tag, to_tag, now_str()],
+        )?;
+        Ok(n)
+    }
+
     // ---------- Support Inbox Dialog Claims & Notes ----------
 
     pub fn list_dialog_notes(&self, account_id: Option<&str>) -> AppResult<Vec<DialogNoteRecord>> {
