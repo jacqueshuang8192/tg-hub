@@ -604,7 +604,7 @@ pub fn parse_spambot_release_until_with_offset(raw: &str, tz_offset_secs: i32) -
         )
         .expect("valid dmy regex")
     });
-    if let Some(c) = re_dmy.captures(raw) {
+    for c in re_dmy.captures_iter(raw) {
         if let (Ok(day), Some(mon), Ok(year)) = (
             c[1].parse::<u32>(),
             parse_month_name(&c[2]),
@@ -626,7 +626,7 @@ pub fn parse_spambot_release_until_with_offset(raw: &str, tz_offset_secs: i32) -
         )
         .expect("valid mdy regex")
     });
-    if let Some(c) = re_mdy.captures(raw) {
+    for c in re_mdy.captures_iter(raw) {
         if let (Some(mon), Ok(day), Ok(year)) = (
             parse_month_name(&c[1]),
             c[2].parse::<u32>(),
@@ -648,7 +648,7 @@ pub fn parse_spambot_release_until_with_offset(raw: &str, tz_offset_secs: i32) -
         )
         .expect("valid ymd regex")
     });
-    if let Some(c) = re_ymd.captures(raw) {
+    for c in re_ymd.captures_iter(raw) {
         if let (Ok(year), Ok(mon), Ok(day)) = (
             c[1].parse::<i32>(),
             c[2].parse::<u32>(),
@@ -670,7 +670,7 @@ pub fn parse_spambot_release_until_with_offset(raw: &str, tz_offset_secs: i32) -
         )
         .expect("valid dmy dot regex")
     });
-    if let Some(c) = re_dot.captures(raw) {
+    for c in re_dot.captures_iter(raw) {
         if let (Ok(day), Ok(mon), Ok(year)) = (
             c[1].parse::<u32>(),
             c[2].parse::<u32>(),
@@ -706,7 +706,10 @@ pub fn classify_spambot_reply_detailed(raw: &str) -> (String, String, String) {
         "好消息",
         "目前没有任何限制",
         "目前沒有任何限制",
-        "自由",
+        "自由的鸟",
+        "自由的鳥",
+        "像鸟一样自由",
+        "像鳥一樣自由",
     ];
     if free_markers.iter().any(|m| norm.contains(m)) {
         return (

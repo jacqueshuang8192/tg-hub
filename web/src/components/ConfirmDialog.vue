@@ -7,15 +7,17 @@ import { AlertTriangle, HelpCircle } from 'lucide-vue-next'
 import { resolveConfirm, store } from '../stores/app'
 
 function onKey(e: KeyboardEvent) {
-  if (!store.confirmDialog) return
+  if (!store.confirmDialog || e.defaultPrevented) return
   if (e.key === 'Escape') {
     e.preventDefault()
+    e.stopPropagation()
+    e.stopImmediatePropagation()
     resolveConfirm(false)
   }
 }
 
-onMounted(() => window.addEventListener('keydown', onKey))
-onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
+onMounted(() => window.addEventListener('keydown', onKey, true))
+onBeforeUnmount(() => window.removeEventListener('keydown', onKey, true))
 </script>
 
 <template>

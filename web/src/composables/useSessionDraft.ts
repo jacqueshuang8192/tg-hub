@@ -5,11 +5,13 @@
  * 提交成功或点击清空时通过 `runWithoutSave` 屏蔽一次写回监听并移除存储键。
  */
 
-/** 从 `sessionStorage` 安全读取草稿 JSON 对象（无缓存或解析异常时返回空对象）。 */
+/** 从 `sessionStorage` 安全读取草稿 JSON 对象（无缓存、解析异常或非纯对象时返回空对象）。 */
 export function readSessionDraft(key: string): Record<string, any> {
   try {
     const raw = sessionStorage.getItem(key)
-    return raw ? JSON.parse(raw) : {}
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
   } catch {
     return {}
   }
@@ -53,19 +55,23 @@ export function clearAllSessionDrafts() {
 
 /**
  * 创建带「写回抑制开关」的草稿控制器，避免代码主动重置表单字段时重新触发 `watch` 写入空草稿。
+ * 采用引用计数 + `try/finally` 防重入与防异常永久锁死。
  */
 export function createDraftController() {
-  let suppressed = false
+  let suppressedCount = 0
   return {
     /** 当前是否处于静默重置期。 */
-    isSuppressed: () => suppressed,
-    /** 在静默期内执行重置回调（下一事件循环自动恢复监听）。 */
+    isSuppressed: () => suppressedCount > 0,
+    /** 在静默期内执行重置回调（下一事件循环自动释放计数）。 */
     runSilently(fn: () => void) {
-      suppressed = true
-      fn()
-      setTimeout(() => {
-        suppressed = false
-      }, 0)
+      suppressedCount += 1
+      try {
+        fn()
+      } finally {
+        setTimeout(() => {
+          suppressedCount = Math.max(0, suppressedCount - 1)
+        }, 0)
+      }
     },
   }
 }

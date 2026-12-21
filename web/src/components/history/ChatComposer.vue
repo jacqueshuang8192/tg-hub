@@ -198,23 +198,30 @@ async function translateDraftText() {
   }
 }
 
-/** 切换对话或账号时自动保存旧对话草稿并恢复新对话未发草稿，同时重置待发送附件。 */
+/** 切换对话或账号时自动恢复新对话未发草稿，同时重置待发送附件；搭配 `flush: 'sync'` 杜绝微任务延迟误写回旧/新草稿。 */
 let syncingDraft = false
 watch(
   () => `${props.accountId}:${props.dialog.dialog_id}`,
   (_next, _prev) => {
     syncingDraft = true
-    replyText.value = getChatDraft(props.accountId, props.dialog.dialog_id)
-    showQuickTemplates.value = false
-    clearPendingAttachment()
-    syncingDraft = false
+    try {
+      replyText.value = getChatDraft(props.accountId, props.dialog.dialog_id)
+      showQuickTemplates.value = false
+      clearPendingAttachment()
+    } finally {
+      syncingDraft = false
+    }
   },
 )
 
-watch(replyText, (val) => {
-  if (syncingDraft) return
-  setChatDraft(props.accountId, props.dialog.dialog_id, val)
-})
+watch(
+  replyText,
+  (val) => {
+    if (syncingDraft) return
+    setChatDraft(props.accountId, props.dialog.dialog_id, val)
+  },
+  { flush: 'sync' },
+)
 
 /** 单附件最大允许体积（与后端 25 MB 限制保持一致，提前在客户端即时拦截超大文件）。 */
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024

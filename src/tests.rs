@@ -36277,3 +36277,95 @@ async fn test_round215_worker_semaphore_cancel_and_twofa_cleanup() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round216_topic_autoleave_spambot_and_notify_guards() {
+    use crate::error::{is_definitive_send_error, should_auto_leave_on_send_error};
+    use crate::models::AppSettings;
+    use crate::notify::send_notification;
+    use crate::telegram::account_ops::{
+        classify_spambot_reply_detailed, parse_spambot_release_until_with_offset,
+    };
+    use grammers_mtsender::{InvocationError, RpcError};
+
+    let mk_rpc = |code: i32, name: &str| {
+        InvocationError::Rpc(RpcError {
+            code,
+            name: name.to_string(),
+            value: None,
+            caused_by: None,
+        })
+    };
+
+    // 1. Forum topic-only errors remain definitive per-topic failures, but MUST NOT trigger auto-leave of the whole supergroup
+    for topic_err in ["TOPIC_CLOSED", "TOPIC_DELETED"] {
+        let e = mk_rpc(400, topic_err);
+        assert!(is_definitive_send_error(&e), "{topic_err} must stay definitive");
+        assert!(
+            !should_auto_leave_on_send_error(&e),
+            "{topic_err} must NOT auto-leave the entire forum supergroup"
+        );
+    }
+    for group_err in [
+        "CHAT_WRITE_FORBIDDEN",
+        "CHAT_RESTRICTED",
+        "USER_BANNED_IN_CHANNEL",
+        "ALLOW_PAYMENT_REQUIRED",
+    ] {
+        let e = mk_rpc(400, group_err);
+        assert!(is_definitive_send_error(&e));
+        assert!(should_auto_leave_on_send_error(&e), "{group_err} should allow auto-leave");
+    }
+    assert!(!should_auto_leave_on_send_error(&mk_rpc(420, "FLOOD_WAIT_30")));
+
+    // 2. SpamBot classifier must not misclassify restricted Chinese replies mentioning 「自由」 as 「正常」
+    let (st_restr, _note_restr, until_restr) = classify_spambot_reply_detailed(
+        "您的账号目前受到限制，无法自由向陌生人发送消息，限制将于 2026-06-15 10:30 解除，届时恢复自由。",
+    );
+    assert_eq!(st_restr, "双向受限");
+    assert_eq!(until_restr, "2026-06-15 10:30");
+
+    // Genuine Chinese free messages still classify as 「正常」
+    for free_msg in [
+        "好消息，您的账号目前没有任何限制。您就像一只自由的鸟！",
+        "您就像一隻自由的鳥！",
+        "您的账号现在像鸟一样自由。",
+    ] {
+        let (st, _, _) = classify_spambot_reply_detailed(free_msg);
+        assert_eq!(st, "正常", "free reply must classify as normal: {free_msg}");
+    }
+
+    // 3. SpamBot date parser skips earlier invalid calendar captures and extracts subsequent valid release date
+    assert_eq!(
+        parse_spambot_release_until_with_offset(
+            "Case 31 Apr 2026 ignored; limited until 15 May 2026, 08:30 UTC",
+            8 * 3600,
+        ),
+        Some("2026-05-15 16:30".into())
+    );
+    assert_eq!(
+        parse_spambot_release_until_with_offset(
+            "Ref 2026-99-99; 限制将于 2026-07-08 09:15 解除",
+            0,
+        ),
+        Some("2026-07-08 09:15".into())
+    );
+
+    // 4. send_notification must not short-circuit on the first channel's client init error; both channels report errors & fail closed
+    let mut settings = AppSettings::default();
+    settings.proxy_mode = "proxy".into();
+    settings.proxy_host = "".into(); // intentionally invalid global proxy
+    settings.proxy_port = 0;
+    settings.notify_webhook_url = "https://discord.com/api/webhooks/123456/abcdef".into();
+    settings.notify_tg_bot_token = "123456789:AABBCCDDEEFFGGHHIIJJKKLLMMNNOOPP".into();
+    settings.notify_tg_chat_id = "987654321".into();
+
+    let err = send_notification(&settings, "test", "R216", "Dual channel check")
+        .await
+        .expect_err("invalid global proxy must fail closed when neither channel delivers");
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("Webhook") && err_msg.contains("Telegram Bot"),
+        "both channel failures should be collected instead of short-circuiting on ?: {err_msg}"
+    );
+}

@@ -706,33 +706,40 @@ pub async fn send_notification(
                 };
 
                 // 按目标域名智能路由：内网与国内钉钉/企微/飞书直连，海外 Discord/Slack/Lark 自动遵循全局代理
-                let wh_client = build_http_client_for_url(settings, webhook)?;
-                let via_proxy =
-                    settings.proxy_mode == "proxy" && !should_bypass_proxy_for_url(webhook);
-                match wh_client
-                    .post(webhook)
-                    .timeout(Duration::from_secs(12))
-                    .json(&payload)
-                    .send()
-                    .await
-                {
-                    Ok(resp) if resp.status().is_success() => {
-                        let body_bytes = read_bounded_response_bytes(resp, 8 * 1024, 5)
+                // 客户端构造失败记入 errors 而不 `?` 短路，确保另一通道（如 Telegram Bot）仍可独立投递。
+                match build_http_client_for_url(settings, webhook) {
+                    Err(e) => errors.push(format!("Webhook 客户端初始化失败: {e}")),
+                    Ok(wh_client) => {
+                        let via_proxy =
+                            settings.proxy_mode == "proxy" && !should_bypass_proxy_for_url(webhook);
+                        match wh_client
+                            .post(webhook)
+                            .timeout(Duration::from_secs(12))
+                            .json(&payload)
+                            .send()
                             .await
-                            .unwrap_or_default();
-                        if let Some(logical_err) = inspect_webhook_logical_error(webhook, &body_bytes) {
-                            errors.push(logical_err);
-                        } else {
-                            let suffix = if via_proxy { "（经全局代理）" } else { "" };
-                            delivered.push(format!("Webhook 推送成功{suffix}"));
+                        {
+                            Ok(resp) if resp.status().is_success() => {
+                                let body_bytes = read_bounded_response_bytes(resp, 8 * 1024, 5)
+                                    .await
+                                    .unwrap_or_default();
+                                if let Some(logical_err) =
+                                    inspect_webhook_logical_error(webhook, &body_bytes)
+                                {
+                                    errors.push(logical_err);
+                                } else {
+                                    let suffix = if via_proxy { "（经全局代理）" } else { "" };
+                                    delivered.push(format!("Webhook 推送成功{suffix}"));
+                                }
+                            }
+                            Ok(resp) => {
+                                let code = resp.status().as_u16();
+                                let snippet = read_bounded_error_snippet(resp, 120).await;
+                                errors.push(format!("Webhook 返回 HTTP {code}: {snippet}"));
+                            }
+                            Err(e) => errors.push(format!("Webhook 请求失败: {}", e.without_url())),
                         }
                     }
-                    Ok(resp) => {
-                        let code = resp.status().as_u16();
-                        let snippet = read_bounded_error_snippet(resp, 120).await;
-                        errors.push(format!("Webhook 返回 HTTP {code}: {snippet}"));
-                    }
-                    Err(e) => errors.push(format!("Webhook 请求失败: {}", e.without_url())),
                 }
             }
         }
@@ -742,52 +749,59 @@ pub async fn send_notification(
         if let Err(e) = validate_telegram_bot_token(bot_token) {
             errors.push(e.to_string());
         } else {
-            let tg_client = build_telegram_bot_client(settings)?;
-            let url = format!("https://api.telegram.org/bot{bot_token}/sendMessage");
-            let payload = json!({
-                "chat_id": chat_id,
-                "text": truncate_notification_utf16(&full_text, 4050),
-                "disable_web_page_preview": true
-            });
-            match tg_client
-                .post(&url)
-                .timeout(Duration::from_secs(15))
-                .json(&payload)
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => {
-                    // 消费小体积响应体以核验 Telegram Bot 逻辑状态并复用底层 HTTPS Keep-Alive 连接
-                    let body_bytes = read_bounded_response_bytes(resp, 4 * 1024, 5)
+            match build_telegram_bot_client(settings) {
+                Err(e) => errors.push(format!("Telegram Bot 客户端初始化失败: {e}")),
+                Ok(tg_client) => {
+                    let url = format!("https://api.telegram.org/bot{bot_token}/sendMessage");
+                    let payload = json!({
+                        "chat_id": chat_id,
+                        "text": truncate_notification_utf16(&full_text, 4050),
+                        "disable_web_page_preview": true
+                    });
+                    match tg_client
+                        .post(&url)
+                        .timeout(Duration::from_secs(15))
+                        .json(&payload)
+                        .send()
                         .await
-                        .unwrap_or_default();
-                    let logical_err = serde_json::from_slice::<serde_json::Value>(&body_bytes)
-                        .ok()
-                        .filter(|v| v.get("ok").and_then(|o| o.as_bool()) == Some(false))
-                        .map(|v| {
-                            v.get("description")
-                                .and_then(|d| d.as_str())
-                                .unwrap_or("Telegram Bot 返回失败状态")
-                                .to_string()
-                        });
-                    if let Some(desc) = logical_err {
-                        errors.push(format!("Telegram Bot 拒绝发送: {desc}"));
-                    } else {
-                        let suffix = if settings.proxy_mode == "proxy" {
-                            "（经全局代理）"
-                        } else {
-                            ""
-                        };
-                        delivered.push(format!("Telegram Bot 推送成功{suffix}"));
+                    {
+                        Ok(resp) if resp.status().is_success() => {
+                            // 消费小体积响应体以核验 Telegram Bot 逻辑状态并复用底层 HTTPS Keep-Alive 连接
+                            let body_bytes = read_bounded_response_bytes(resp, 4 * 1024, 5)
+                                .await
+                                .unwrap_or_default();
+                            let logical_err =
+                                serde_json::from_slice::<serde_json::Value>(&body_bytes)
+                                    .ok()
+                                    .filter(|v| v.get("ok").and_then(|o| o.as_bool()) == Some(false))
+                                    .map(|v| {
+                                        v.get("description")
+                                            .and_then(|d| d.as_str())
+                                            .unwrap_or("Telegram Bot 返回失败状态")
+                                            .to_string()
+                                    });
+                            if let Some(desc) = logical_err {
+                                errors.push(format!("Telegram Bot 拒绝发送: {desc}"));
+                            } else {
+                                let suffix = if settings.proxy_mode == "proxy" {
+                                    "（经全局代理）"
+                                } else {
+                                    ""
+                                };
+                                delivered.push(format!("Telegram Bot 推送成功{suffix}"));
+                            }
+                        }
+                        Ok(resp) => {
+                            let code = resp.status().as_u16();
+                            let snippet = read_bounded_error_snippet(resp, 120).await;
+                            errors.push(format!("Telegram Bot 返回 HTTP {code}: {snippet}"));
+                        }
+                        // 使用 without_url() 剥离请求 URL 中的明文 Bot Token，防止凭据泄露至日志或界面报错
+                        Err(e) => {
+                            errors.push(format!("Telegram Bot 请求失败: {}", e.without_url()))
+                        }
                     }
                 }
-                Ok(resp) => {
-                    let code = resp.status().as_u16();
-                    let snippet = read_bounded_error_snippet(resp, 120).await;
-                    errors.push(format!("Telegram Bot 返回 HTTP {code}: {snippet}"));
-                }
-                // 使用 without_url() 剥离请求 URL 中的明文 Bot Token，防止凭据泄露至日志或界面报错
-                Err(e) => errors.push(format!("Telegram Bot 请求失败: {}", e.without_url())),
             }
         }
     }

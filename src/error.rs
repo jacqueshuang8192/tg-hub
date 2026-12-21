@@ -132,7 +132,7 @@ pub fn extract_wait_error(err: &InvocationError) -> Option<WaitKind> {
 }
 
 /// Whether the RPC error is a definitive target-level send error (e.g. muted/banned/forbidden in that chat),
-/// used to decide whether auto-leave should trigger and whether to skip remaining rounds for that target.
+/// used to decide whether to skip remaining rounds for that target.
 pub fn is_definitive_send_error(err: &InvocationError) -> bool {
     if let InvocationError::Rpc(rpc) = err {
         matches!(
@@ -168,6 +168,19 @@ pub fn is_definitive_send_error(err: &InvocationError) -> bool {
     } else {
         false
     }
+}
+
+/// 判断确定性拒发错误是否属于「整群级不可发言」而允许触发自动退群：
+/// 论坛子话题级别的 `TOPIC_CLOSED` / `TOPIC_DELETED` 仅代表单个话题不可用，群内其他开放话题仍可正常群发，
+/// 绝不能因此误退整个论坛超级群。
+pub fn should_auto_leave_on_send_error(err: &InvocationError) -> bool {
+    if !is_definitive_send_error(err) {
+        return false;
+    }
+    !matches!(
+        err,
+        InvocationError::Rpc(rpc) if matches!(rpc.name.as_str(), "TOPIC_CLOSED" | "TOPIC_DELETED")
+    )
 }
 
 pub fn is_auth_invalid_error(err: &InvocationError) -> bool {

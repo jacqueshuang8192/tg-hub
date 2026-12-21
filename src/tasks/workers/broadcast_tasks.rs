@@ -1108,13 +1108,19 @@ pub(crate) async fn run_broadcast(
                                         new_mid,
                                     );
                                     if let Some(old_mid) = prev_mid.filter(|&old| old != new_mid) {
-                                        if let Ok(Ok(_)) = tokio::time::timeout(
-                                            Duration::from_secs(10),
-                                            client_for_delete.delete_messages(peer_ref, &[old_mid]),
-                                        )
-                                        .await
-                                        {
-                                            note.push_str(&format!("（已覆盖撤回旧消息 #{old_mid}）"));
+                                        if !cancel.is_cancelled() {
+                                            let del_ids = [old_mid];
+                                            let del_ok = tokio::select! {
+                                                biased;
+                                                _ = cancel.cancelled() => false,
+                                                r = tokio::time::timeout(
+                                                    Duration::from_secs(10),
+                                                    client_for_delete.delete_messages(peer_ref, &del_ids),
+                                                ) => matches!(r, Ok(Ok(_))),
+                                            };
+                                            if del_ok {
+                                                note.push_str(&format!("（已覆盖撤回旧消息 #{old_mid}）"));
+                                            }
                                         }
                                     }
                                 }
@@ -1575,13 +1581,19 @@ pub(crate) async fn run_broadcast(
                                         new_mid,
                                     );
                                     if let Some(old_mid) = prev_mid.filter(|&old| old != new_mid) {
-                                        if let Ok(Ok(_)) = tokio::time::timeout(
-                                            Duration::from_secs(10),
-                                            client_for_delete.delete_messages(peer_ref, &[old_mid]),
-                                        )
-                                        .await
-                                        {
-                                            note.push_str(&format!("（已覆盖撤回旧消息 #{old_mid}）"));
+                                        if !cancel.is_cancelled() {
+                                            let del_ids = [old_mid];
+                                            let del_ok = tokio::select! {
+                                                biased;
+                                                _ = cancel.cancelled() => false,
+                                                r = tokio::time::timeout(
+                                                    Duration::from_secs(10),
+                                                    client_for_delete.delete_messages(peer_ref, &del_ids),
+                                                ) => matches!(r, Ok(Ok(_))),
+                                            };
+                                            if del_ok {
+                                                note.push_str(&format!("（已覆盖撤回旧消息 #{old_mid}）"));
+                                            }
                                         }
                                     }
                                 }

@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::{
     AppError, AppResult, is_account_frozen_error, is_auth_invalid_error, is_definitive_send_error,
     is_peer_flood_error, is_uncertain_network_error, safe_invocation_error,
+    should_auto_leave_on_send_error,
 };
 use crate::models::{BroadcastContent, JoinedGroupInfo};
 use crate::telegram::group_ops::leave_one_group;
@@ -693,6 +694,12 @@ where
             }
             if is_definitive_send_error(&e) {
                 if auto_leave && !info.is_broadcast {
+                    if !should_auto_leave_on_send_error(&e) {
+                        return SendOutcome::DefinitiveFailure {
+                            note: format!("{base}；仅当前话题不可用，保留群聊，继续下一个目标"),
+                            auto_left: false,
+                        };
+                    }
                     if info.is_creator {
                         return SendOutcome::DefinitiveFailure {
                             note: format!("{base}；当前账号为群主，未自动退出"),

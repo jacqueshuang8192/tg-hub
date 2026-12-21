@@ -350,6 +350,25 @@ watch(query, () => {
   nextTick(updatePosition)
 })
 
+watch(
+  () => props.disabled,
+  (isDisabled) => {
+    if (isDisabled && open.value) {
+      closeMenu(false)
+    }
+  },
+)
+
+watch(filteredOptions, (list) => {
+  if (!open.value) return
+  if (list.length === 0) {
+    activeIdx.value = -1
+  } else if (activeIdx.value < 0 || activeIdx.value >= list.length || list[activeIdx.value]?.disabled) {
+    activeIdx.value = findFirstEnabledIndex(0, 1)
+  }
+  nextTick(updatePosition)
+})
+
 watch(open, (isOpen) => {
   if (isOpen) {
     document.addEventListener('pointerdown', onPointerDownOutside, true)
