@@ -65,19 +65,30 @@ export interface DownloadedFileMeta {
   truncated: boolean
 }
 
+function sanitizeDownloadFilename(raw: string, fallback: string): string {
+  const leaf = raw
+    .split(/[/\\]/)
+    .pop()
+    ?.replace(/[\x00-\x1f\x7f]/g, '')
+    .trim()
+    .replace(/^\.+|\.+$/g, '')
+    .slice(0, 160)
+  return leaf || fallback
+}
+
 export function parseContentDispositionFilename(headerVal: string | null, fallback: string): string {
   if (!headerVal) return fallback
   const utf8Match = headerVal.match(/filename\*\s*=\s*UTF-8''([^;]+)/i)
   if (utf8Match?.[1]) {
     try {
       const decoded = decodeURIComponent(utf8Match[1].trim().replace(/^"|"$/g, ''))
-      if (decoded) return decoded
+      if (decoded) return sanitizeDownloadFilename(decoded, fallback)
     } catch {
       // fall through to ASCII filename
     }
   }
   const plainMatch = headerVal.match(/filename\s*=\s*"?([^";]+)"?/i)
-  if (plainMatch?.[1]?.trim()) return plainMatch[1].trim()
+  if (plainMatch?.[1]?.trim()) return sanitizeDownloadFilename(plainMatch[1].trim(), fallback)
   return fallback
 }
 

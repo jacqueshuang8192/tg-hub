@@ -410,7 +410,7 @@ function onGlobalKeydown(e: KeyboardEvent) {
     return
   }
   if (e.key === 'Escape') {
-    if (e.defaultPrevented) return
+    if (e.defaultPrevented || e.isComposing) return
     if (store.confirmDialog) {
       e.preventDefault()
       resolveConfirm(false)

@@ -291,6 +291,7 @@ function runEntry(entry: PaletteEntry) {
 }
 
 function onKeydown(e: KeyboardEvent) {
+  if (e.isComposing) return
   const list = items.value
   if (e.key === 'ArrowDown') {
     e.preventDefault()
@@ -304,7 +305,7 @@ function onKeydown(e: KeyboardEvent) {
       activeIdx.value = (activeIdx.value - 1 + list.length) % list.length
       scrollActiveIntoView()
     }
-  } else if (e.key === 'Enter' && !e.isComposing) {
+  } else if (e.key === 'Enter') {
     e.preventDefault()
     const target = list[activeIdx.value] || list[0]
     if (target) runEntry(target)

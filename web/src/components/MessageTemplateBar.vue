@@ -2,7 +2,7 @@
 /**
  * 通用话术模板与 Spintax 随机预览工具栏：支持一键插入模板、保存新模板及实时生成随机展开示例。
  */
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { BookmarkPlus, BookOpen, Copy, Download, Pencil, Search, Shuffle, Sparkles, Trash2, Upload, X } from 'lucide-vue-next'
 import { api, type MessageTemplate } from '../api/client'
 import { useEscapeKey } from '../composables/useEscapeKey'
@@ -36,6 +36,7 @@ useEscapeKey(
 )
 const editingTemplateId = ref<string | null>(null)
 const tplName = ref('')
+const tplNameInputRef = ref<HTMLInputElement | null>(null)
 const tplCategory = ref<'all' | 'broadcast' | 'direct'>(props.category)
 const tplContent = ref('')
 const saving = ref(false)
@@ -151,6 +152,7 @@ function openSave() {
   tplCategory.value = isSupport.value ? 'direct' : props.category
   tplContent.value = props.modelValue
   showSaveModal.value = true
+  nextTick(() => tplNameInputRef.value?.focus())
 }
 
 function openEdit(tpl: MessageTemplate) {
@@ -160,6 +162,10 @@ function openEdit(tpl: MessageTemplate) {
   tplContent.value = tpl.content
   showManageModal.value = false
   showSaveModal.value = true
+  nextTick(() => {
+    tplNameInputRef.value?.focus()
+    tplNameInputRef.value?.select()
+  })
 }
 
 function openClone(tpl: MessageTemplate) {
@@ -169,6 +175,10 @@ function openClone(tpl: MessageTemplate) {
   tplContent.value = tpl.content
   showManageModal.value = false
   showSaveModal.value = true
+  nextTick(() => {
+    tplNameInputRef.value?.focus()
+    tplNameInputRef.value?.select()
+  })
 }
 
 function openManageModal() {
@@ -404,7 +414,7 @@ function insertExample() {
         <div class="mt-4 space-y-3">
           <div>
             <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">模板名称</label>
-            <input v-model="tplName" class="input" placeholder="例如：新品推广开场白" @keyup.enter="(e) => { if (!e.isComposing) submitSave() }" />
+            <input ref="tplNameInputRef" v-model="tplName" maxlength="120" class="input" placeholder="例如：新品推广开场白" @keyup.enter="(e) => { if (!e.isComposing) submitSave() }" />
           </div>
           <div>
             <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">适用范围</label>
@@ -442,6 +452,7 @@ function insertExample() {
             <textarea
               v-model="tplContent"
               rows="4"
+              maxlength="8192"
               class="textarea text-xs"
               placeholder="支持 {你好|您好} Spintax 随机词与 {{rand4}} 随机后缀"
             ></textarea>
@@ -616,6 +627,7 @@ function insertExample() {
               <button
                 type="button"
                 class="btn btn-primary btn-xs"
+                :disabled="importingTemplates || batchDeletingTemplates || Boolean(deletingTemplateId)"
                 @click="
                   () => {
                     emit('update:modelValue', t.content)

@@ -267,7 +267,7 @@ function onTriggerKeydown(e: KeyboardEvent) {
 }
 
 function onGlobalKeydown(e: KeyboardEvent) {
-  if (!open.value) return
+  if (!open.value || e.isComposing) return
   const inSearch = document.activeElement === searchInputRef.value
   if (e.key === 'Escape') {
     e.preventDefault()
@@ -307,12 +307,15 @@ function onGlobalKeydown(e: KeyboardEvent) {
     scrollActiveIntoView()
     return
   }
-  if (e.key === 'Enter' && !e.isComposing) {
+  if (e.key === 'Enter') {
     const opt = filteredOptions.value[activeIdx.value]
     if (opt && !opt.disabled) {
       e.preventDefault()
       e.stopPropagation()
       selectOption(opt)
+    } else if (inSearch) {
+      e.preventDefault()
+      e.stopPropagation()
     }
   }
 }
@@ -418,7 +421,7 @@ onBeforeUnmount(() => {
     <ChevronDown
       class="shrink-0 transition-transform duration-150 ease-out"
       :class="[
-        size === 'inline' ? 'h-3 w-3' : size === 'xs' ? 'h-3.5 w-3.5' : 'h-3.5 w-3.5',
+        size === 'inline' ? 'h-3 w-3' : 'h-3.5 w-3.5',
         open ? 'rotate-180 text-[var(--accent)]' : 'text-[var(--muted)]',
       ]"
     />

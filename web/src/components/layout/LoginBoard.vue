@@ -6,28 +6,40 @@
  * 左侧呈现品牌徽章、核心引擎能力卡片与安全架构说明；右侧提供高对比管理员/子账号登录表单。
  */
 import { ref } from 'vue'
-import { ArrowUpRight, Bot, Cpu, Lock, Moon, QrCode, ShieldAlert, Sun } from 'lucide-vue-next'
+import { ArrowUpRight, Bot, Cpu, Eye, EyeOff, Lock, Moon, QrCode, ShieldAlert, Sun } from 'lucide-vue-next'
 import { api } from '../../api/client'
 import { connectSse, refreshAll, store, toast, toggleTheme } from '../../stores/app'
 
 const loginUser = ref('admin')
 const loginPass = ref('')
+const showPass = ref(false)
 const loginError = ref('')
 const loggingIn = ref(false)
 
 /** 提交管理端或团队子账号凭据，登录成功后初始化全局状态并建立 SSE 实时通道。 */
 async function doLogin() {
   if (loggingIn.value) return
+  const cleanUser = loginUser.value.trim()
+  if (!cleanUser) {
+    loginError.value = '请输入登录账号'
+    return
+  }
+  if (!loginPass.value) {
+    loginError.value = '请输入访问密码'
+    return
+  }
   loginError.value = ''
   loggingIn.value = true
   try {
-    const res = await api.login(loginUser.value, loginPass.value)
+    const res = await api.login(cleanUser, loginPass.value)
+    loginUser.value = cleanUser
     store.authenticated = true
     store.username = res.username
     store.role = res.role || 'admin'
     store.allowedTags = Array.isArray(res.allowed_tags) ? res.allowed_tags : []
     store.isDefaultPassword = res.is_default_password
     loginPass.value = ''
+    showPass.value = false
     try {
       await refreshAll()
     } catch {
@@ -190,14 +202,26 @@ async function doLogin() {
             </div>
             <div>
               <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">访问密码</label>
-              <input
-                v-model="loginPass"
-                type="password"
-                class="input"
-                autocomplete="current-password"
-                placeholder="输入登录密码"
-                required
-              />
+              <div class="relative">
+                <input
+                  v-model="loginPass"
+                  :type="showPass ? 'text' : 'password'"
+                  class="input !pr-10"
+                  autocomplete="current-password"
+                  placeholder="输入登录密码"
+                  required
+                />
+                <button
+                  type="button"
+                  class="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-md p-1 text-[var(--muted)] transition hover:text-[var(--ink)]"
+                  :title="showPass ? '隐藏密码' : '显示密码'"
+                  :aria-label="showPass ? '隐藏密码' : '显示密码'"
+                  @click="showPass = !showPass"
+                >
+                  <EyeOff v-if="showPass" class="h-4 w-4" />
+                  <Eye v-else class="h-4 w-4" />
+                </button>
+              </div>
             </div>
             <div
               v-if="loginError"

@@ -2,7 +2,7 @@
 /**
  * 任务实时进度明细弹窗：通过 SSE 订阅逐条子项状态、支持在线改名、按状态筛选、停止/恢复/克隆及过滤导出 CSV。
  */
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import {
   AlertTriangle,
   Check,
@@ -64,6 +64,7 @@ function quickFilterAccount(label: string) {
 // Inline task rename & config inspector state
 const editingName = ref(false)
 const nameDraft = ref('')
+const nameInputRef = ref<HTMLInputElement | null>(null)
 const savingName = ref(false)
 const actionBusy = ref(false)
 const showConfig = ref(false)
@@ -75,8 +76,8 @@ useEscapeKey(
   () => Boolean(store.detailTaskId),
   () => {
     if (editingName.value) {
-      editingName.value = false
-    } else {
+      if (!savingName.value) editingName.value = false
+    } else if (!actionBusy.value && !savingName.value) {
       store.detailTaskId = null
     }
   },
@@ -129,11 +130,12 @@ watch(
     editingName.value = false
     showConfig.value = false
     showRawConfig.value = false
+    items.value = []
+    page.value = 1
     if (id) {
       loadItems(id)
     } else {
       loading.value = false
-      items.value = []
     }
   },
   { immediate: true },
@@ -326,6 +328,10 @@ function startRename() {
   if (!task.value) return
   nameDraft.value = task.value.name
   editingName.value = true
+  nextTick(() => {
+    nameInputRef.value?.focus()
+    nameInputRef.value?.select()
+  })
 }
 
 async function saveRename() {
@@ -346,7 +352,8 @@ async function saveRename() {
 
 function csvCell(v: unknown): string {
   const raw = String(v ?? '')
-  const trimmed = raw.replace(/^ +/, '')
+  // 剥离前导空白（含 NBSP / 全角空格 / 换行，保留 \t 供公式前缀检测），防止 CSV 表格公式注入绕过
+  const trimmed = raw.replace(/^[^\S\t]+/u, '')
   let guarded = raw
   if (/^[=@\t\r]/.test(trimmed) || (/^[+-]/.test(trimmed) && !/^[+-]\d*$/.test(trimmed))) {
     guarded = `'${raw}`
@@ -562,7 +569,7 @@ async function retryFailedCurrent() {
     class="modal-backdrop"
     role="dialog"
     aria-modal="true"
-    @click.self="store.detailTaskId = null"
+    @click.self="!actionBusy && !savingName && (store.detailTaskId = null)"
   >
     <div class="modal-panel flex max-h-[88dvh] w-full max-w-5xl flex-col overflow-hidden">
       <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line-subtle)] px-6 py-4">
@@ -570,11 +577,12 @@ async function retryFailedCurrent() {
           <div class="flex flex-wrap items-center gap-2">
             <template v-if="editingName">
               <input
+                ref="nameInputRef"
                 v-model="nameDraft"
                 class="input !h-8 !w-64 text-sm"
                 maxlength="80"
                 @keyup.enter="(e) => { if (!e.isComposing) saveRename() }"
-                @keydown.escape.stop="editingName = false"
+                @keydown.escape.stop="(e) => { if (!e.isComposing && !savingName) editingName = false }"
               />
               <button class="btn btn-primary btn-xs" :disabled="savingName" @click="saveRename">
                 <Check class="h-3 w-3" />
@@ -646,7 +654,7 @@ async function retryFailedCurrent() {
           <button class="btn btn-sm" :disabled="loading" @click="loadItems(task.id)">
             <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': loading }" />
           </button>
-          <button class="btn btn-ghost btn-sm" @click="store.detailTaskId = null">
+          <button class="btn btn-ghost btn-sm" :disabled="actionBusy || savingName" @click="store.detailTaskId = null">
             <X class="h-4 w-4" />
           </button>
         </div>

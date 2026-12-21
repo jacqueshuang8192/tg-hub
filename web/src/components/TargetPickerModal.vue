@@ -148,6 +148,9 @@ watch(
   async (val) => {
     if (!val) return
     search.value = ''
+    onlyPostable.value = false
+    hideArchived.value = false
+    minMembers.value = ''
     accountTagFilter.value = ''
     showPresets.value = false
     editingPresetId.value = ''
@@ -736,7 +739,7 @@ function confirm() {
             <Bookmark class="h-3.5 w-3.5" />
             常用目标组 ({{ store.presets.length }})
           </button>
-          <button class="btn btn-ghost btn-sm" @click="emit('close')">
+          <button class="btn btn-ghost btn-sm" :disabled="isPresetMutationBusy" @click="!isPresetMutationBusy && emit('close')">
             <X class="h-4 w-4" />
           </button>
         </div>
@@ -835,7 +838,7 @@ function confirm() {
                 maxlength="80"
                 class="input !h-6 !w-36 !py-0 !text-xs"
                 @keyup.enter="(e) => { if (!e.isComposing) submitRenamePreset(p) }"
-                @keyup.esc="editingPresetId = ''"
+                @keydown.escape.stop="(e) => { if (!e.isComposing && !renamingPreset) editingPresetId = '' }"
               />
               <button
                 type="button"
@@ -1104,8 +1107,8 @@ function confirm() {
       <div class="flex items-center justify-between border-t border-[var(--line-subtle)] bg-[var(--surface-alt)] px-6 py-3">
         <span class="text-xs text-[var(--muted)]">跨账号切换自动保留已勾选目标，支持保存常用目标组方案</span>
         <div class="flex gap-2">
-          <button class="btn" @click="emit('close')">取消</button>
-          <button class="btn btn-primary" :disabled="selectedList.length === 0" @click="confirm">
+          <button class="btn" :disabled="isPresetMutationBusy" @click="!isPresetMutationBusy && emit('close')">取消</button>
+          <button class="btn btn-primary" :disabled="selectedList.length === 0 || isPresetMutationBusy" @click="confirm">
             确定选择（{{ selectedList.length }}）
           </button>
         </div>

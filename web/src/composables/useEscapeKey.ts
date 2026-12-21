@@ -7,7 +7,7 @@ import { store } from '../stores/app'
  */
 export function useEscapeKey(isOpen: () => boolean, onClose: () => void) {
   function handler(e: KeyboardEvent) {
-    if (e.key !== 'Escape' || e.defaultPrevented) return
+    if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return
     if (store.confirmDialog) return
     if (!isOpen()) return
     e.preventDefault()
