@@ -32640,3 +32640,376 @@ async fn test_r189_schedule_logs_settings_and_import_guards() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r190_auth_sse_rotation_config_and_system_guards() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{ConnectInfo, Extension, Path, Query, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use axum_extra::extract::cookie::CookieJar;
+
+    use crate::api::{AppState, is_sse_principal_active};
+    use crate::api::system::kb_apikeys::{
+        CreateApiKeyReq, TestKbReq, UpdateApiKeyReq, create_api_key, rotate_api_key, test_kb,
+        update_api_key,
+    };
+    use crate::api::system::proxies::{
+        RebalanceProxiesReq, TestProxiesReq, UpdateProxyReq, rebalance_overloaded_proxies,
+        test_proxies, update_proxy,
+    };
+    use crate::api::system::users::{UpdateUserReq, update_user};
+    use crate::api::system::{ListTasksQuery, list_tasks};
+    use crate::auth::{
+        AuthPrincipal, ChangePasswordPayload, LoginPayload, LoginRateLimiter, api_key_hash_version,
+        change_password_handler, login_handler,
+    };
+    use crate::config::{AppConfig, resolve_database_url_from_parts};
+    use crate::models::{ProxyPoolEntry, ProxyType};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r190_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18190,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "r190-jwt-secret-0123456789abcdef".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 25,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 1. API Key 轮换后，旧密钥建立的 SSE 鉴权主体在 is_sse_principal_active 立即失效
+    let Json(created) = create_api_key(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(CreateApiKeyReq {
+            name: "R190 SSE Key".into(),
+            role: "operator".into(),
+            allowed_tags: vec!["VIP".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    let key_id = created["record"]["id"].as_str().unwrap().to_string();
+    let orig_rec = storage.get_api_key(&key_id).unwrap().unwrap();
+    let old_sse_principal = AuthPrincipal {
+        username: format!("apikey:{}", orig_rec.name),
+        role: orig_rec.role.clone(),
+        is_primary_admin: false,
+        token_version: api_key_hash_version(&orig_rec.key_hash),
+        api_key_id: Some(key_id.clone()),
+        allowed_tags: orig_rec.allowed_tags.clone(),
+    };
+    assert!(is_sse_principal_active(&state, &old_sse_principal));
+
+    let _ = rotate_api_key(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path(key_id.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !is_sse_principal_active(&state, &old_sse_principal),
+        "rotated API key must immediately revoke active SSE stream authenticated with old secret"
+    );
+    let rotated_rec = storage.get_api_key(&key_id).unwrap().unwrap();
+    let new_sse_principal = AuthPrincipal {
+        token_version: api_key_hash_version(&rotated_rec.key_hash),
+        ..old_sse_principal
+    };
+    assert!(is_sse_principal_active(&state, &new_sse_principal));
+
+    // 2. login_handler & change_password_handler 拒绝超长密码（防 PBKDF2 DoS）与空凭据
+    let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 55555);
+    assert_eq!(
+        login_handler(
+            State(state.clone()),
+            ConnectInfo(peer),
+            HeaderMap::new(),
+            CookieJar::new(),
+            Json(LoginPayload {
+                username: "admin".into(),
+                password: "x".repeat(512),
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        login_handler(
+            State(state.clone()),
+            ConnectInfo(peer),
+            HeaderMap::new(),
+            CookieJar::new(),
+            Json(LoginPayload {
+                username: "   ".into(),
+                password: "secret".into(),
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        change_password_handler(
+            State(state.clone()),
+            Extension(admin.clone()),
+            CookieJar::new(),
+            Json(ChangePasswordPayload {
+                current_password: "y".repeat(512),
+                new_password: "new_valid_pass".into(),
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 3. MYSQL_HOST 注入字符拦截
+    for bad_host in ["evil@127.0.0.1", "127.0.0.1/db2", "127.0.0.1?ssl=0", "127.0.0.1 #x"] {
+        assert!(
+            resolve_database_url_from_parts(
+                None,
+                None,
+                Some(bad_host),
+                Some("3306"),
+                Some("root"),
+                Some("pw"),
+                Some("tg_panel"),
+            )
+            .is_err(),
+            "MYSQL_HOST {bad_host:?} should be rejected"
+        );
+    }
+    assert!(
+        resolve_database_url_from_parts(
+            None,
+            None,
+            Some("::1"),
+            Some("3306"),
+            Some("root"),
+            Some("pw"),
+            Some("tg_panel"),
+        )
+        .unwrap()
+        .unwrap()
+        .contains("[::1]:3306/tg_panel")
+    );
+
+    // 4. list_tasks 拒绝未知 ?kind= 筛选值
+    assert_eq!(
+        list_tasks(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Query(ListTasksQuery {
+                kind: Some("nonexistent_kind".into()),
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 5. 代理/知识库/API Key/子账号空更新、越界与取消安全校验
+    assert_eq!(
+        update_proxy(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Path("px-1".into()),
+            Json(UpdateProxyReq {
+                name: None,
+                note: None,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        update_proxy(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Path("px-1".into()),
+            Json(UpdateProxyReq {
+                name: Some("   ".into()),
+                note: None,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        rebalance_overloaded_proxies(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(RebalanceProxiesReq {
+                max_per_proxy: Some(0),
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        rebalance_overloaded_proxies(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(RebalanceProxiesReq {
+                max_per_proxy: Some(51),
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        test_kb(
+            State(state.clone()),
+            Json(TestKbReq {
+                query: "hello".into(),
+                with_ai: false,
+                rule_prompt: "p".repeat(8001),
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        update_api_key(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Path(key_id.clone()),
+            Json(UpdateApiKeyReq {
+                name: None,
+                role: None,
+                allowed_tags: None,
+                enabled: None,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        update_user(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Path("u-any".into()),
+            Json(UpdateUserReq {
+                role: None,
+                enabled: None,
+                remark: None,
+                password: Some("   ".into()),
+                allowed_tags: None,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 6. test_proxies 在 shutdown_cancel 已取消时快速安全退出不阻塞
+    let now = now_str();
+    storage
+        .upsert_proxy_pool_entries(&[ProxyPoolEntry {
+            id: "px-r190-cancel".into(),
+            name: "198.51.100.1:1080".into(),
+            proxy_type: ProxyType::Socks5,
+            addr: "198.51.100.1".into(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+            status: "untested".into(),
+            latency_ms: 0,
+            last_checked_at: String::new(),
+            last_error: String::new(),
+            note: String::new(),
+            created_at: now.clone(),
+            updated_at: now,
+        }])
+        .unwrap();
+    state.shutdown_cancel.cancel();
+    let Json(px_res) = test_proxies(
+        State(state.clone()),
+        Extension(admin),
+        Json(TestProxiesReq {
+            ids: vec!["px-r190-cancel".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(px_res["total"], 0);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

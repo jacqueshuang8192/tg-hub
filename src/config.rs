@@ -314,6 +314,11 @@ pub(crate) fn resolve_database_url_from_parts(
     if let Some(host_raw) = mysql_host {
         let h = host_raw.trim();
         if !h.is_empty() {
+            if h.chars()
+                .any(|c| c.is_whitespace() || matches!(c, '@' | '/' | '?' | '#'))
+            {
+                anyhow::bail!("MYSQL_HOST 格式无效，不能包含空白或 @/?# 特殊字符");
+            }
             let port_str = mysql_port
                 .map(str::trim)
                 .filter(|s| !s.is_empty())

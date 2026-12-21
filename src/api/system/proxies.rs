@@ -338,15 +338,21 @@ pub async fn update_proxy(
             "账号标签隔离模式下无权修改全局共享代理池节点备注",
         ));
     }
+    if req.name.is_none() && req.note.is_none() {
+        return Err(AppError::bad_request("请提供要更新的名称或备注"));
+    }
+    if let Some(ref raw_name) = req.name {
+        if raw_name.trim().is_empty() {
+            return Err(AppError::bad_request("代理节点名称不能为空"));
+        }
+    }
     let mut entry = state
         .storage
         .get_proxy_pool_entry(&id)?
         .ok_or_else(|| AppError::not_found("代理节点不存在"))?;
     if let Some(name) = req.name {
         let clean: String = name.trim().chars().take(80).collect();
-        if !clean.is_empty() {
-            entry.name = clean;
-        }
+        entry.name = clean;
     }
     if let Some(note) = req.note {
         entry.note = note.trim().chars().take(160).collect();
@@ -415,6 +421,9 @@ pub async fn batch_update_proxy_note(
             "账号标签隔离模式下无权批量修改全局共享代理池备注",
         ));
     }
+    if req.ids.len() > 2_000 {
+        return Err(AppError::bad_request("单次最多批量更新 2000 条代理节点备注"));
+    }
     let id_set: HashSet<String> = req
         .ids
         .into_iter()
@@ -423,9 +432,6 @@ pub async fn batch_update_proxy_note(
         .collect();
     if id_set.is_empty() {
         return Err(AppError::bad_request("请先勾选要更新备注的代理节点"));
-    }
-    if id_set.len() > 2_000 {
-        return Err(AppError::bad_request("单次最多批量更新 2000 条代理节点备注"));
     }
     let note_clean: String = req.note.trim().chars().take(160).collect();
     let storage = state.storage.clone();
@@ -489,6 +495,9 @@ pub async fn batch_delete_proxies(
             "账号标签隔离模式下无权批量删除全局共享代理池节点",
         ));
     }
+    if req.ids.len() > 2_000 {
+        return Err(AppError::bad_request("单次最多批量删除 2000 条代理节点"));
+    }
     let id_set: HashSet<String> = req
         .ids
         .into_iter()
@@ -497,9 +506,6 @@ pub async fn batch_delete_proxies(
         .collect();
     if id_set.is_empty() {
         return Err(AppError::bad_request("请先勾选要删除的代理节点"));
-    }
-    if id_set.len() > 2_000 {
-        return Err(AppError::bad_request("单次最多批量删除 2000 条代理节点"));
     }
     let skip_bound = req.skip_bound;
     let storage = state.storage.clone();
@@ -592,13 +598,33 @@ pub async fn test_proxies(
         }));
     }
 
+    struct AbortHandlesOnDrop(Vec<tokio::task::JoinHandle<Option<serde_json::Value>>>);
+    impl Drop for AbortHandlesOnDrop {
+        fn drop(&mut self) {
+            for h in &self.0 {
+                h.abort();
+            }
+        }
+    }
+
     let sem = Arc::new(Semaphore::new(8));
-    let mut handles = Vec::with_capacity(targets.len());
+    let mut guard = AbortHandlesOnDrop(Vec::with_capacity(targets.len()));
     for p in targets {
         let sem = Arc::clone(&sem);
         let storage = Arc::clone(&state.storage);
-        handles.push(tokio::spawn(async move {
-            let _permit = sem.acquire_owned().await;
+        let shutdown = state.shutdown_cancel.clone();
+        guard.0.push(tokio::spawn(async move {
+            let _permit = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return None,
+                p = sem.acquire_owned() => match p {
+                    Ok(v) => v,
+                    Err(_) => return None,
+                }
+            };
+            if shutdown.is_cancelled() {
+                return None;
+            }
             let cfg = ProxyConfig {
                 proxy_type: p.proxy_type,
                 addr: p.addr.clone(),
@@ -606,27 +632,45 @@ pub async fn test_proxies(
                 username: p.username.clone(),
                 password: p.password.clone(),
             };
-            let res = test_proxy_connectivity(&cfg).await;
+            let res = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return None,
+                r = test_proxy_connectivity(&cfg) => r,
+            };
             let status = if res.ok { "ok" } else { "failed" };
             let err = if res.ok { String::new() } else { res.message.clone() };
-            let _ = storage.update_proxy_pool_health(&p.id, status, res.latency_ms, &err);
-            json!({
+            let pid = p.id.clone();
+            let err_b = err.clone();
+            let latency_ms = res.latency_ms;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = storage.update_proxy_pool_health(&pid, status, latency_ms, &err_b);
+            })
+            .await;
+            Some(json!({
                 "id": p.id,
                 "endpoint": p.endpoint_key(),
                 "ok": res.ok,
                 "status": status,
                 "latency_ms": res.latency_ms,
                 "message": res.message,
-            })
+            }))
         }));
     }
 
     let mut results = Vec::new();
-    for h in handles {
-        if let Ok(row) = h.await {
+    let handles = std::mem::take(&mut guard.0);
+    let mut remaining_guard = AbortHandlesOnDrop(handles);
+    while let Some(h) = remaining_guard.0.pop() {
+        let joined = tokio::select! {
+            biased;
+            _ = state.shutdown_cancel.cancelled() => break,
+            r = h => r,
+        };
+        if let Ok(Some(row)) = joined {
             results.push(row);
         }
     }
+    drop(remaining_guard);
     let ok_count = results
         .iter()
         .filter(|r| r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false))
@@ -716,6 +760,12 @@ pub async fn assign_proxies_from_pool(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<AssignFromPoolReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.account_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次最多为 5000 个账号批量分配代理"));
+    }
+    if req.proxy_ids.len() > 2_000 {
+        return Err(AppError::bad_request("单次最多指定 2000 条候选代理节点"));
+    }
     let mut seen_ids = HashSet::new();
     let account_ids: Vec<String> = req
         .account_ids
@@ -726,9 +776,6 @@ pub async fn assign_proxies_from_pool(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选需要分配代理的账号"));
     }
-    if account_ids.len() > 5_000 {
-        return Err(AppError::bad_request("单次最多为 5000 个账号批量分配代理"));
-    }
     let mut seen_pids = HashSet::new();
     let proxy_ids: Vec<String> = req
         .proxy_ids
@@ -738,9 +785,6 @@ pub async fn assign_proxies_from_pool(
         .collect();
     if !req.proxy_ids.is_empty() && proxy_ids.is_empty() {
         return Err(AppError::bad_request("请提供有效的候选代理节点 ID"));
-    }
-    if proxy_ids.len() > 2_000 {
-        return Err(AppError::bad_request("单次最多指定 2000 条候选代理节点"));
     }
     let scoped_proxy_count = proxy_ids.len();
     let storage = state.storage.clone();
@@ -1104,7 +1148,12 @@ pub async fn rebalance_overloaded_proxies(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<RebalanceProxiesReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let max_per_proxy = req.max_per_proxy.unwrap_or(4).clamp(1, 50);
+    if let Some(v) = req.max_per_proxy {
+        if !(1..=50).contains(&v) {
+            return Err(AppError::bad_request("单节点目标绑号上限需在 1–50 之间"));
+        }
+    }
+    let max_per_proxy = req.max_per_proxy.unwrap_or(4);
     let storage = state.storage.clone();
     let principal_for_blocking = principal.clone();
 

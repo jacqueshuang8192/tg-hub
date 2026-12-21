@@ -594,21 +594,18 @@ pub(crate) fn filter_sse_event_for_role(
     }
 }
 
-/// 核验 SSE 长连接对应主体的令牌版本、角色、标签范围或开放 API Key 是否仍有效（改密/禁用/收窄标签或吊销 API Key 时即时断开推送流）。
-fn is_sse_principal_active(state: &AppState, principal: &AuthPrincipal) -> bool {
+/// 核验 SSE 长连接对应主体的令牌版本、角色、标签范围或开放 API Key 是否仍有效（改密/禁用/收窄标签、轮换或吊销 API Key 时即时断开推送流）。
+pub(crate) fn is_sse_principal_active(state: &AppState, principal: &AuthPrincipal) -> bool {
     if let Some(ref kid) = principal.api_key_id {
-        return state
-            .storage
-            .list_api_keys()
-            .map(|keys| {
-                keys.iter().any(|k| {
-                    k.id == *kid
-                        && k.enabled
-                        && k.role == principal.role
-                        && (k.role == "admin" || k.allowed_tags == principal.allowed_tags)
-                })
-            })
-            .unwrap_or(false);
+        return match state.storage.get_api_key(kid) {
+            Ok(Some(k)) => {
+                k.enabled
+                    && k.role == principal.role
+                    && (k.role == "admin" || k.allowed_tags == principal.allowed_tags)
+                    && crate::auth::api_key_hash_version(&k.key_hash) == principal.token_version
+            }
+            _ => false,
+        };
     }
     if principal.is_primary_admin {
         return state.token_version.load(Ordering::Relaxed) == principal.token_version;

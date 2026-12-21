@@ -220,6 +220,9 @@ pub async fn batch_delete_kb(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchDeleteKbReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.ids.len() > 500 {
+        return Err(AppError::bad_request("单次批量删除最多支持 500 条知识库条目"));
+    }
     let mut seen = std::collections::HashSet::new();
     let ids: Vec<String> = req
         .ids
@@ -229,9 +232,6 @@ pub async fn batch_delete_kb(
         .collect();
     if ids.is_empty() {
         return Err(AppError::bad_request("请先勾选要删除的知识库条目"));
-    }
-    if ids.len() > 500 {
-        return Err(AppError::bad_request("单次批量删除最多支持 500 条知识库条目"));
     }
     let storage = state.storage.clone();
     let deleted = tokio::task::spawn_blocking(move || -> AppResult<usize> {
@@ -600,6 +600,9 @@ pub async fn test_kb(
     if q.chars().count() > 2000 {
         return Err(AppError::bad_request("模拟提问内容不能超过 2000 字符"));
     }
+    if req.rule_prompt.chars().count() > 8000 {
+        return Err(AppError::bad_request("规则提示词长度不能超过 8000 字符"));
+    }
     let storage = state.storage.clone();
     let all = tokio::task::spawn_blocking(move || storage.list_kb_entries())
         .await
@@ -746,6 +749,13 @@ pub async fn update_api_key(
     Path(id): Path<String>,
     Json(req): Json<UpdateApiKeyReq>,
 ) -> AppResult<Json<ApiKeyRecord>> {
+    if req.name.is_none()
+        && req.role.is_none()
+        && req.allowed_tags.is_none()
+        && req.enabled.is_none()
+    {
+        return Err(AppError::bad_request("请至少指定一项要修改的 API Key 属性"));
+    }
     let mut rec = state
         .storage
         .get_api_key(&id)?

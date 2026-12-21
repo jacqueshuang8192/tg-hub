@@ -339,16 +339,25 @@ pub async fn list_tasks(
     // 仅客服角色只返回私聊自动回复任务，禁止读取群发/私发/养号等任务配置与目标名单
     let filter: Option<Vec<TaskKind>> = if principal.role == "support" {
         Some(vec![TaskKind::AutoReply])
+    } else if let Some(raw) = q.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let mut kinds = Vec::new();
+        for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(k) = TaskKind::from_str(tok) else {
+                return Err(AppError::bad_request(format!(
+                    "不支持的任务类型筛选参数「{tok}」"
+                )));
+            };
+            if !kinds.contains(&k) {
+                kinds.push(k);
+            }
+        }
+        if kinds.is_empty() {
+            None
+        } else {
+            Some(kinds)
+        }
     } else {
-        q.kind
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|raw| {
-                raw.split(',')
-                    .filter_map(|s| TaskKind::from_str(s.trim()))
-                    .collect()
-            })
+        None
     };
     let tasks = state.storage.list_tasks(filter.as_deref())?;
     if !principal.is_account_scoped() {
@@ -790,6 +799,9 @@ pub async fn batch_tasks(
             ));
         }
     };
+    if req.task_ids.len() > 500 {
+        return Err(AppError::bad_request("单次批量操作最多支持 500 条任务"));
+    }
     let mut seen = std::collections::HashSet::new();
     let task_ids: Vec<String> = req
         .task_ids
@@ -799,9 +811,6 @@ pub async fn batch_tasks(
         .collect();
     if task_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选要操作的任务"));
-    }
-    if task_ids.len() > 500 {
-        return Err(AppError::bad_request("单次批量操作最多支持 500 条任务"));
     }
 
     // 原子预校验：任一勾选任务超出当前主体角色或分组权限即整批拒绝，避免半执行状态

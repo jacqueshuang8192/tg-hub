@@ -148,6 +148,9 @@ pub async fn create_user(
         return Err(AppError::bad_request("该用户名已存在"));
     }
 
+    if req.password.len() > 512 {
+        return Err(AppError::bad_request("子账号密码长度需在 6–128 位之间"));
+    }
     let pw = req.password.trim().to_string();
     if pw.chars().count() < 6 || pw.chars().count() > 128 {
         return Err(AppError::bad_request("子账号密码长度需在 6–128 位之间"));
@@ -209,6 +212,17 @@ pub async fn update_user(
     Path(id): Path<String>,
     Json(req): Json<UpdateUserReq>,
 ) -> AppResult<Json<PanelUser>> {
+    if req.password.as_deref().is_some_and(|p| p.len() > 512) {
+        return Err(AppError::bad_request("重置密码长度需在 6–128 位之间"));
+    }
+    if req.role.is_none()
+        && req.enabled.is_none()
+        && req.remark.is_none()
+        && req.allowed_tags.is_none()
+        && req.password.as_deref().map(str::trim).unwrap_or("").is_empty()
+    {
+        return Err(AppError::bad_request("请至少指定一项要更新的子账号属性"));
+    }
     let mut user = state
         .storage
         .get_panel_user(&id)?

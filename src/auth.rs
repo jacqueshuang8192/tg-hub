@@ -483,6 +483,16 @@ pub fn hash_api_key(raw: &str) -> String {
     hex::encode(h.finalize())
 }
 
+/// 从 API Key 的 SHA-256 哈希派生稳定的 60-bit 正整数版本指纹，供长连接 SSE 心跳核验密钥是否已被轮换。
+pub(crate) fn api_key_hash_version(key_hash: &str) -> i64 {
+    let trimmed = key_hash.trim();
+    let take = trimmed.len().min(15);
+    i64::from_str_radix(&trimmed[..take], 16)
+        .ok()
+        .filter(|v| *v > 0)
+        .unwrap_or(1)
+}
+
 /// 按 RFC 6750 提取 `Authorization: Bearer <token>` 中的凭据（忽略方案大小写并兼容多余空格）。
 fn extract_bearer_value(req: &Request) -> Option<&str> {
     let auth = req
@@ -635,11 +645,12 @@ pub async fn require_auth_middleware(
         } else {
             rec.allowed_tags
         };
+        let key_ver = api_key_hash_version(&rec.key_hash);
         req.extensions_mut().insert(AuthPrincipal {
             username: format!("apikey:{}", rec.name),
             role: rec.role,
             is_primary_admin: false,
-            token_version: 1,
+            token_version: key_ver,
             api_key_id: Some(rec.id),
             allowed_tags,
         });
@@ -826,8 +837,14 @@ pub async fn login_handler(
         )));
     }
 
+    if payload.username.len() > 128 || payload.password.len() > 256 {
+        return Err(AppError::bad_request("用户名或密码长度超出限制"));
+    }
     let input_user = payload.username.trim().to_string();
     let input_pass = payload.password.clone();
+    if input_user.is_empty() || input_pass.is_empty() {
+        return Err(AppError::bad_request("请输入用户名和密码"));
+    }
     let cfg_for_auth = state.config.clone();
     let storage_for_auth = state.storage.clone();
     let global_ver = state.token_version.load(Ordering::Relaxed);
@@ -1066,6 +1083,9 @@ pub async fn change_password_handler(
 ) -> AppResult<(CookieJar, Json<serde_json::Value>)> {
     if principal.api_key_id.is_some() {
         return Err(AppError::forbidden("开放 API Key 不支持调用改密接口"));
+    }
+    if payload.current_password.len() > 256 || payload.new_password.len() > 512 {
+        return Err(AppError::bad_request("密码长度超出限制"));
     }
     let new_pw = payload.new_password.trim().to_string();
     if new_pw.chars().count() < 6 {
