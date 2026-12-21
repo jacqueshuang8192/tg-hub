@@ -253,24 +253,23 @@ pub(crate) fn schedule_allowed_for_principal(
     if ref_ids.is_empty() && ref_tags.is_empty() {
         return false;
     }
+    let tag_allowed = |raw: &str| {
+        let norm = raw.trim().trim_start_matches('#').trim();
+        !norm.is_empty()
+            && principal.allowed_tags.iter().any(|allowed| {
+                let norm_allow = allowed.trim().trim_start_matches('#').trim();
+                !norm_allow.is_empty() && norm_allow.eq_ignore_ascii_case(norm)
+            })
+    };
+
     let ids_ok = ref_ids.iter().all(|id| allowed_account_ids.contains(id));
-    let tags_ok = ref_tags.iter().all(|tag| {
-        principal
-            .allowed_tags
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(tag))
-    });
+    let tags_ok = ref_tags.iter().all(|tag| tag_allowed(tag));
     let standby_ok = payload
         .get("standby_tag")
         .and_then(|v| v.as_str())
         .map(|s| s.trim().trim_start_matches('#').trim())
         .filter(|s| !s.is_empty())
-        .map(|st| {
-            principal
-                .allowed_tags
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(st))
-        })
+        .map(tag_allowed)
         .unwrap_or(true);
     let graduate_ok = if job_type == "warmup"
         && payload
@@ -289,11 +288,7 @@ pub(crate) fn schedule_allowed_for_principal(
             .and_then(|v| v.as_str())
             .map(|s| s.trim().trim_start_matches('#').trim())
             .unwrap_or("");
-        let add_ok = add_tag.is_empty()
-            || principal
-                .allowed_tags
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(add_tag));
+        let add_ok = add_tag.is_empty() || tag_allowed(add_tag);
         let rm_ok = rm_tag.is_empty() || !add_tag.is_empty();
         add_ok && rm_ok
     } else {

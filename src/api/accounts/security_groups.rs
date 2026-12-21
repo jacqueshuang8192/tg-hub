@@ -740,10 +740,12 @@ pub async fn start_warmup_task(
         .collect();
     if cfg.graduate_after_runs > 0 && principal.is_account_scoped() {
         let tag_allowed = |t: &str| {
-            principal
-                .allowed_tags
-                .iter()
-                .any(|a| a.trim().eq_ignore_ascii_case(t))
+            let norm = t.trim().trim_start_matches('#').trim();
+            !norm.is_empty()
+                && principal.allowed_tags.iter().any(|a| {
+                    let al = a.trim().trim_start_matches('#').trim();
+                    !al.is_empty() && al.eq_ignore_ascii_case(norm)
+                })
         };
         if !cfg.graduate_add_tag.is_empty() && !tag_allowed(&cfg.graduate_add_tag) {
             return Err(AppError::forbidden(format!(

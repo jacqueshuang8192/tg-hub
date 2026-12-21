@@ -22898,3 +22898,200 @@ fn test_round134_notify_lan_proxy_bypass_webhook_errors_variants_and_warmup_tag_
     );
     assert!(validate_and_normalize_warmup_tags(&scoped, &["EU".into(), "VIP".into()]).is_err());
 }
+
+#[test]
+fn test_round135_schedule_rbac_account_merge_disable_release_and_relay_preview() {
+    use std::collections::HashSet;
+
+    use crate::api::system::templates_schedules::schedule_allowed_for_principal;
+    use crate::api::system::users::release_orphan_dialogs_for_user;
+    use crate::auth::AuthPrincipal;
+    use crate::models::{AccountConnection, AccountRecord, DialogNoteRecord, PanelUser};
+    use crate::scheduler::resolve_scheduled_account_ids;
+    use crate::storage::Storage;
+    use crate::tasks::workers::fit_relay_text_to_telegram_limit;
+
+    // 1. schedule_allowed_for_principal 与 task_allowed_for_principal 在养号毕业标签权限及 # 前缀归一化上完全一致
+    let scoped = AuthPrincipal {
+        username: "op_eu".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["#EU".into()],
+    };
+    let allowed_ids: HashSet<String> = HashSet::from(["a1".to_string()]);
+    let unauthorized_add = serde_json::json!({
+        "account_ids": ["a1"],
+        "graduate_after_runs": 3,
+        "graduate_add_tag": "VIP",
+        "graduate_remove_tag": "新号"
+    });
+    assert!(
+        !schedule_allowed_for_principal("warmup", &unauthorized_add, &scoped, &allowed_ids),
+        "graduate_add_tag 超出 allowed_tags 必须被拦截"
+    );
+    let in_scope_graduate = serde_json::json!({
+        "account_ids": ["a1"],
+        "graduate_after_runs": 3,
+        "graduate_add_tag": "#eu",
+        "graduate_remove_tag": "#新号"
+    });
+    assert!(
+        schedule_allowed_for_principal("warmup", &in_scope_graduate, &scoped, &allowed_ids),
+        "授权标签内（含 # 前缀与大小写）毕业流转应放行"
+    );
+    let spawned_task = crate::models::TaskRecord {
+        id: "t_r135".into(),
+        name: "wu".into(),
+        kind: crate::models::TaskKind::Warmup,
+        status: "执行中".into(),
+        total: 1,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        summary: String::new(),
+        countdown: String::new(),
+        hold_until: 0.0,
+        config: in_scope_graduate,
+        stats: serde_json::json!({}),
+        created_at: "2026-01-01 00:00:00".into(),
+        updated_at: "2026-01-01 00:00:00".into(),
+    };
+    assert!(
+        crate::api::system::task_allowed_for_principal(&spawned_task, &scoped, &allowed_ids),
+        "同组运营员通过审批创建的毕业养号任务必须能被自己查看和启停"
+    );
+
+    // 2. resolve_scheduled_account_ids：显式账号与标签并集 + login_check 包含失效号以便代理恢复后自愈复检
+    let mk_acc = |id: &str, status: &str, tags: &[&str]| AccountRecord {
+        id: id.into(),
+        session_path: format!("/tmp/{id}.session"),
+        json_path: format!("/tmp/{id}.json"),
+        phone: format!("+10000{id}"),
+        fingerprint: format!("fp-{id}"),
+        name: id.into(),
+        username: id.into(),
+        status: status.into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: tags.iter().map(|s| s.to_string()).collect(),
+        is_master: false,
+        created_at: "2026-01-01 00:00:00".into(),
+        updated_at: "2026-01-01 00:00:00".into(),
+    };
+    let accounts = vec![
+        mk_acc("a1", "可用", &["EU"]),
+        mk_acc("a2", "登录失效", &["EU"]),
+        mk_acc("a3", "可用", &["US"]),
+        mk_acc("a4", "疑似冻结", &["EU"]),
+    ];
+    let login_ids = resolve_scheduled_account_ids(
+        "login_check",
+        &accounts,
+        &["a3".into(), "a1".into()],
+        &["#eu".into()],
+    );
+    assert_eq!(login_ids, vec!["a3", "a1", "a2", "a4"]);
+
+    let sync_ids = resolve_scheduled_account_ids(
+        "sync_groups",
+        &accounts,
+        &["a3".into(), "a2".into()],
+        &["EU".into()],
+    );
+    assert_eq!(sync_ids, vec!["a3", "a1"]);
+
+    let followup_ids = resolve_scheduled_account_ids(
+        "lead_followup",
+        &accounts,
+        &["a3".into()],
+        &["EU".into()],
+    );
+    assert_eq!(followup_ids, vec!["a3", "a1"]);
+
+    // 3. 禁用子账号时释放其名下全部未结单会话回未认领池，保留已结单历史与其他坐席会话
+    let dir = std::env::temp_dir().join(format!("tg_r135_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&dir);
+    let storage = Storage::open(
+        dir.join("panel.sqlite3"),
+        dir.join("dedup.sqlite3"),
+        dir.join("logs.jsonl"),
+    )
+    .unwrap();
+    let user = PanelUser {
+        id: "u1".into(),
+        username: "agent_disabled".into(),
+        password_hash: "x".into(),
+        role: "support".into(),
+        enabled: false,
+        remark: String::new(),
+        token_version: 2,
+        allowed_tags: vec![],
+        created_at: "2026-01-01 00:00:00".into(),
+        updated_at: "2026-01-01 00:00:00".into(),
+    };
+    storage
+        .upsert_dialog_note(&DialogNoteRecord {
+            account_id: "a1".into(),
+            dialog_id: 1001,
+            assignee: "agent_disabled".into(),
+            note: "跟进中".into(),
+            status: "following".into(),
+            follow_up_at: String::new(),
+            updated_at: "2026-01-01 00:00:00".into(),
+        })
+        .unwrap();
+    storage
+        .upsert_dialog_note(&DialogNoteRecord {
+            account_id: "a1".into(),
+            dialog_id: 1002,
+            assignee: "agent_disabled".into(),
+            note: "已成交".into(),
+            status: "resolved".into(),
+            follow_up_at: String::new(),
+            updated_at: "2026-01-01 00:00:00".into(),
+        })
+        .unwrap();
+    storage
+        .upsert_dialog_note(&DialogNoteRecord {
+            account_id: "a1".into(),
+            dialog_id: 1003,
+            assignee: "agent_other".into(),
+            note: "他人会话".into(),
+            status: "following".into(),
+            follow_up_at: String::new(),
+            updated_at: "2026-01-01 00:00:00".into(),
+        })
+        .unwrap();
+
+    let released = release_orphan_dialogs_for_user(&storage, &user, true);
+    assert_eq!(released, 1);
+    assert_eq!(
+        storage.get_dialog_note("a1", 1001).unwrap().unwrap().assignee,
+        ""
+    );
+    assert_eq!(
+        storage.get_dialog_note("a1", 1002).unwrap().unwrap().assignee,
+        "agent_disabled"
+    );
+    assert_eq!(
+        storage.get_dialog_note("a1", 1003).unwrap().unwrap().assignee,
+        "agent_other"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 4. 搬运预览与运行期统一使用 fit_relay_text_to_telegram_limit（媒体配文 1024 UTF-16 保尾裁剪）
+    let body = "快讯".repeat(600);
+    let footer = "关注 @my_brand";
+    let fitted = fit_relay_text_to_telegram_limit(&body, footer, 1024);
+    assert!(fitted.encode_utf16().count() <= 1024);
+    assert!(fitted.ends_with(footer));
+}

@@ -229,6 +229,7 @@ pub async fn update_user(
 
     let mut need_revoke = false;
     let mut tags_changed = false;
+    let mut disabled_now = false;
     if let Some(ref role_raw) = req.role {
         let r = validate_role(role_raw)?;
         if user.role != r {
@@ -239,6 +240,7 @@ pub async fn update_user(
     if let Some(en) = req.enabled {
         if user.enabled && !en {
             need_revoke = true;
+            disabled_now = true;
         }
         user.enabled = en;
     }
@@ -277,20 +279,27 @@ pub async fn update_user(
     }
     user.updated_at = now_str();
     state.storage.upsert_panel_user(&user)?;
-    let released_out_of_scope =
-        if tags_changed && user.role != "admin" && !user.allowed_tags.is_empty() {
-            let st = state.storage.clone();
-            let u_clone = user.clone();
-            tokio::task::spawn_blocking(move || {
-                release_orphan_dialogs_for_user(&st, &u_clone, false)
-            })
+    let released_dialogs = if disabled_now {
+        let st = state.storage.clone();
+        let u_clone = user.clone();
+        tokio::task::spawn_blocking(move || release_orphan_dialogs_for_user(&st, &u_clone, true))
             .await
             .unwrap_or(0)
+    } else if tags_changed && user.role != "admin" && !user.allowed_tags.is_empty() {
+        let st = state.storage.clone();
+        let u_clone = user.clone();
+        tokio::task::spawn_blocking(move || release_orphan_dialogs_for_user(&st, &u_clone, false))
+            .await
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let release_note = if released_dialogs > 0 {
+        if disabled_now {
+            format!(" · 禁用同时自动释放 {released_dialogs} 条进行中会话回未认领池")
         } else {
-            0
-        };
-    let release_note = if released_out_of_scope > 0 {
-        format!(" · 自动释放 {released_out_of_scope} 条跨组进行中会话回未认领池")
+            format!(" · 自动释放 {released_dialogs} 条跨组进行中会话回未认领池")
+        }
     } else {
         String::new()
     };

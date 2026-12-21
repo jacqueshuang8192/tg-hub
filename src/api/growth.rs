@@ -18,8 +18,8 @@ use crate::models::{BroadcastTarget, RelayPreset, TaskKind, TaskRecord};
 use crate::tasks::workers::{
     ChannelRelayTaskConfig, CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig,
     SpamAppealTaskConfig, TextReplacementRule, append_rendered_relay_footer,
-    apply_relay_body_pipeline, extract_clean_username, render_relay_footer,
-    should_skip_relay_content,
+    apply_relay_body_pipeline, extract_clean_username, fit_relay_text_to_telegram_limit,
+    render_relay_footer, should_skip_relay_content,
 };
 use crate::telegram::parser::parse_message_link;
 
@@ -614,6 +614,7 @@ pub async fn preview_relay_pipeline(
     let clean_replacements = clean_bounded_replacements(req.replacements, 40);
     let clean_footer: String = req.append_footer.trim().chars().take(1000).collect();
     let clean_ai_prompt: String = req.ai_prompt.trim().chars().take(1200).collect();
+    let max_utf16_len = if req.sample_has_media { 1024 } else { 4096 };
     if let Some(skip_reason) = should_skip_relay_content(
         sample,
         req.sample_has_media,
@@ -625,6 +626,9 @@ pub async fn preview_relay_pipeline(
             "passed": false,
             "modified": false,
             "output_text": "",
+            "utf16_len": 0,
+            "max_utf16_len": max_utf16_len,
+            "truncated": false,
             "ai_used": false,
             "ai_error": serde_json::Value::Null,
             "reason": skip_reason,
@@ -646,6 +650,9 @@ pub async fn preview_relay_pipeline(
             "passed": false,
             "modified": false,
             "output_text": "",
+            "utf16_len": 0,
+            "max_utf16_len": max_utf16_len,
+            "truncated": false,
             "ai_used": false,
             "ai_error": serde_json::Value::Null,
             "reason": "未通过关键词白名单或命中了广告/排除词，该帖将被自动跳过",
@@ -671,23 +678,39 @@ pub async fn preview_relay_pipeline(
     }
 
     let rendered_footer = render_relay_footer(&clean_footer, src_title);
-    let (output_text, footer_modified) = append_rendered_relay_footer(&body_text, &rendered_footer);
+    let (raw_combined, footer_modified) = append_rendered_relay_footer(&body_text, &rendered_footer);
     if footer_modified {
         modified = true;
     }
+    let truncated = raw_combined.trim().encode_utf16().count() > max_utf16_len;
+    let output_text = if truncated {
+        modified = true;
+        fit_relay_text_to_telegram_limit(&body_text, &rendered_footer, max_utf16_len)
+    } else {
+        raw_combined
+    };
+    let utf16_len = output_text.encode_utf16().count();
 
     Ok(Json(serde_json::json!({
         "passed": true,
         "modified": modified,
         "output_text": output_text,
+        "utf16_len": utf16_len,
+        "max_utf16_len": max_utf16_len,
+        "truncated": truncated,
         "ai_used": ai_used,
         "ai_error": ai_error,
-        "reason": if ai_used {
-            "通过过滤并已完成 AI 洗稿改写"
+        "reason": if truncated {
+            format!(
+                "通过过滤；因超出 Telegram {} 上限（{max_utf16_len} UTF-16），已自动裁剪正文并保留品牌尾巴",
+                if req.sample_has_media { "媒体配文" } else { "纯文本" }
+            )
+        } else if ai_used {
+            "通过过滤并已完成 AI 洗稿改写".to_string()
         } else if modified {
-            "通过过滤并已应用文本替换 / 外链剥离 / 品牌尾巴"
+            "通过过滤并已应用文本替换 / 外链剥离 / 品牌尾巴".to_string()
         } else {
-            "通过过滤（文案无改动，同号搬运将走原生无痕转发）"
+            "通过过滤（文案无改动，同号搬运将走原生无痕转发）".to_string()
         },
     })))
 }

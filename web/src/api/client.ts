@@ -1260,6 +1260,9 @@ export const api = {
       passed: boolean
       modified: boolean
       output_text: string
+      utf16_len: number
+      max_utf16_len: number
+      truncated: boolean
       ai_used: boolean
       ai_error: string | null
       reason: string

@@ -501,7 +501,7 @@ pub(crate) fn task_allowed_for_principal(
         if !add_tag.is_empty() && !tag_allowed(add_tag) {
             return false;
         }
-        if !rem_tag.is_empty() && (!tag_allowed(rem_tag) || add_tag.is_empty()) {
+        if !rem_tag.is_empty() && add_tag.is_empty() {
             return false;
         }
     }

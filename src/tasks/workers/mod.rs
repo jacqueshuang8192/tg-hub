@@ -53,12 +53,13 @@ pub(crate) use growth_ops_tasks::{
 };
 pub use relay_tasks::{
     ChannelRelayTaskConfig, TextReplacementRule, append_rendered_relay_footer,
-    apply_relay_body_pipeline, render_relay_footer, should_skip_relay_content,
+    apply_relay_body_pipeline, fit_relay_text_to_telegram_limit, render_relay_footer,
+    should_skip_relay_content,
 };
 #[cfg(test)]
 pub(crate) use relay_tasks::{
-    apply_relay_text_pipeline, compute_backfill_watermark, fit_relay_text_to_telegram_limit,
-    format_relay_item_key, group_relay_units, resolve_standby_peer,
+    apply_relay_text_pipeline, compute_backfill_watermark, format_relay_item_key,
+    group_relay_units, resolve_standby_peer,
 };
 pub use warmup_tasks::{WarmupTaskConfig, prune_warmup_runs_for_accounts};
 #[cfg(test)]

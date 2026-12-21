@@ -298,9 +298,12 @@ pub async fn start_leave_task(
     let targets: Vec<BroadcastTarget> = req
         .targets
         .into_iter()
+        .map(|mut t| {
+            t.account_id = t.account_id.trim().to_string();
+            t
+        })
         .filter(|t| {
-            let aid = t.account_id.trim();
-            !aid.is_empty() && seen_targets.insert((aid.to_string(), t.group_id))
+            !t.account_id.is_empty() && seen_targets.insert((t.account_id.clone(), t.group_id))
         })
         .take(10_000)
         .collect();

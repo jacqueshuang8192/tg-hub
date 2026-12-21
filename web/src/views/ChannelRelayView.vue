@@ -244,6 +244,9 @@ const previewResult = ref<{
   passed: boolean
   modified: boolean
   output_text: string
+  utf16_len: number
+  max_utf16_len: number
+  truncated: boolean
   ai_used: boolean
   ai_error: string | null
   reason: string
@@ -733,6 +736,15 @@ async function del(id: string) {
               {{ previewResult.passed ? '允许搬运' : '已拦截跳过' }}
             </span>
             <span v-if="previewResult.ai_used" class="badge badge-blue">已应用 AI 洗稿</span>
+            <span
+              v-if="previewResult.passed"
+              class="badge tabular-nums"
+              :class="previewResult.truncated ? 'badge-amber' : 'badge-gray'"
+              title="按 Telegram MTProto UTF-16 码元计量（媒体配文限 1024，纯文本限 4096）"
+            >
+              {{ previewResult.utf16_len }} / {{ previewResult.max_utf16_len }} UTF-16
+            </span>
+            <span v-if="previewResult.truncated" class="badge badge-amber">已自动保尾裁剪</span>
             <span class="text-[11.5px] text-[var(--muted)]">{{ previewResult.reason }}</span>
           </div>
           <div

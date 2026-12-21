@@ -974,7 +974,8 @@ pub fn effective_daily_trigger_hm(
     Some(format!("{:02}:{:02}", eff_mins / 60, eff_mins % 60))
 }
 
-/// 根据 `payload.account_tags` 动态过滤出当前所有非失效且命中任一标签的账号 ID。
+/// 根据 `payload.account_tags` 动态过滤出当前所有非失效且命中任一标签的账号 ID（保留供单元测试兼容）。
+#[cfg(test)]
 pub fn resolve_account_ids_by_tags(
     accounts: &[AccountRecord],
     tags: &[String],
@@ -998,6 +999,67 @@ pub fn resolve_account_ids_by_tags(
         })
         .map(|a| a.id.clone())
         .collect()
+}
+
+/// 统一解析定时计划（登录检测 / 双向体检 / 同步群缓存 / 定时加群 / 沉默追单）的执行账号集合：
+/// - `login_check` 与 `restriction_check` 允许包含 `登录失效` / `疑似冻结` 账号（支持代理恢复后的定时自愈复检），
+///   其余写操作类任务（`sync_groups` / `join_groups` / `lead_followup`）自动跳过失效与疑似冻结账号；
+/// - 同时填写显式 `explicit_ids` 与动态 `account_tags` 时执行保序并集（不再互相覆盖丢弃），两者皆空时回退为全部合规账号。
+pub(crate) fn resolve_scheduled_account_ids(
+    job_type: &str,
+    all_accounts: &[AccountRecord],
+    explicit_ids: &[String],
+    account_tags: &[String],
+) -> Vec<String> {
+    let include_unhealthy = matches!(job_type, "login_check" | "restriction_check");
+    let is_eligible = |a: &AccountRecord| {
+        include_unhealthy || (a.status != "登录失效" && a.status != "疑似冻结")
+    };
+    let clean_explicit: Vec<&str> = explicit_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let wanted_tags: HashSet<String> = account_tags
+        .iter()
+        .map(|t| t.trim().trim_start_matches('#').trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    if clean_explicit.is_empty() && wanted_tags.is_empty() {
+        return all_accounts
+            .iter()
+            .filter(|a| is_eligible(a))
+            .map(|a| a.id.clone())
+            .collect();
+    }
+
+    let eligible_ids: HashSet<&str> = all_accounts
+        .iter()
+        .filter(|a| is_eligible(a))
+        .map(|a| a.id.as_str())
+        .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for id in clean_explicit {
+        if eligible_ids.contains(id) && seen.insert(id.to_string()) {
+            out.push(id.to_string());
+        }
+    }
+    if !wanted_tags.is_empty() {
+        for acc in all_accounts {
+            if !is_eligible(acc) {
+                continue;
+            }
+            let matched = acc.tags.iter().any(|t| {
+                wanted_tags.contains(&t.trim().trim_start_matches('#').trim().to_ascii_lowercase())
+            });
+            if matched && seen.insert(acc.id.clone()) {
+                out.push(acc.id.clone());
+            }
+        }
+    }
+    out
 }
 
 pub fn is_job_due(
@@ -1429,7 +1491,7 @@ pub(crate) fn execute_scheduled_job(
             }
         }
         "login_check" | "restriction_check" | "sync_groups" => {
-            let mut ids: Vec<String> = job
+            let explicit_ids: Vec<String> = job
                 .payload
                 .get("account_ids")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -1440,31 +1502,12 @@ pub(crate) fn execute_scheduled_job(
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
             let all_accounts = storage.list_accounts().unwrap_or_default();
-            if !account_tags.is_empty() {
-                ids = resolve_account_ids_by_tags(&all_accounts, &account_tags);
-            } else if ids.is_empty() {
-                // Empty account_ids & account_tags means "all current accounts" (sync_groups skips 登录失效 / 疑似冻结)
-                ids = all_accounts
-                    .into_iter()
-                    .filter(|a| {
-                        job.job_type != "sync_groups"
-                            || (a.status != "登录失效" && a.status != "疑似冻结")
-                    })
-                    .map(|a| a.id)
-                    .collect();
-            } else {
-                // 过滤已被删除的幽灵账号 ID（sync_groups 同时跳过登录失效与疑似冻结账号）
-                let eligible_ids: HashSet<String> = all_accounts
-                    .into_iter()
-                    .filter(|a| {
-                        job.job_type != "sync_groups"
-                            || (a.status != "登录失效" && a.status != "疑似冻结")
-                    })
-                    .map(|a| a.id)
-                    .collect();
-                let mut seen = HashSet::new();
-                ids.retain(|id| eligible_ids.contains(id) && seen.insert(id.clone()));
-            }
+            let ids = resolve_scheduled_account_ids(
+                &job.job_type,
+                &all_accounts,
+                &explicit_ids,
+                &account_tags,
+            );
             if ids.is_empty() {
                 Err(crate::error::AppError::bad_request(if job.job_type == "sync_groups" {
                     "当前无可同步群缓存的健康账号"
@@ -1562,26 +1605,12 @@ pub(crate) fn execute_scheduled_job(
                     }
                 }
                 let all_accounts = storage.list_accounts().unwrap_or_default();
-                if !cfg.account_tags.is_empty() {
-                    cfg.account_ids = resolve_account_ids_by_tags(&all_accounts, &cfg.account_tags);
-                } else {
-                    let healthy_ids: HashSet<String> = all_accounts
-                        .iter()
-                        .filter(|a| a.status != "登录失效" && a.status != "疑似冻结")
-                        .map(|a| a.id.clone())
-                        .collect();
-                    if cfg.account_ids.is_empty() {
-                        cfg.account_ids = all_accounts
-                            .into_iter()
-                            .filter(|a| a.status != "登录失效" && a.status != "疑似冻结")
-                            .map(|a| a.id)
-                            .collect();
-                    } else {
-                        let mut seen = HashSet::new();
-                        cfg.account_ids
-                            .retain(|id| healthy_ids.contains(id) && seen.insert(id.clone()));
-                    }
-                }
+                cfg.account_ids = resolve_scheduled_account_ids(
+                    "join_groups",
+                    &all_accounts,
+                    &cfg.account_ids,
+                    &cfg.account_tags,
+                );
                 if cfg.account_ids.is_empty() {
                     Err(crate::error::AppError::bad_request(
                         "当前无可加群的健康账号（已自动跳过登录失效与疑似冻结账号）",
@@ -1632,26 +1661,12 @@ pub(crate) fn execute_scheduled_job(
             match serde_json::from_value::<LeadFollowupSchedulePayload>(job.payload.clone()) {
                 Ok(pl) => {
                     let all_accounts = storage.list_accounts().unwrap_or_default();
-                    let sender_ids: Vec<String> = if !pl.account_tags.is_empty() {
-                        resolve_account_ids_by_tags(&all_accounts, &pl.account_tags)
-                    } else if !pl.sender_account_ids.is_empty() {
-                        let healthy: HashSet<&str> = all_accounts
-                            .iter()
-                            .filter(|a| a.status != "登录失效" && a.status != "疑似冻结")
-                            .map(|a| a.id.as_str())
-                            .collect();
-                        let mut seen = HashSet::new();
-                        pl.sender_account_ids
-                            .into_iter()
-                            .filter(|id| healthy.contains(id.as_str()) && seen.insert(id.clone()))
-                            .collect()
-                    } else {
-                        all_accounts
-                            .iter()
-                            .filter(|a| a.status != "登录失效" && a.status != "疑似冻结")
-                            .map(|a| a.id.clone())
-                            .collect()
-                    };
+                    let sender_ids = resolve_scheduled_account_ids(
+                        "lead_followup",
+                        &all_accounts,
+                        &pl.sender_account_ids,
+                        &pl.account_tags,
+                    );
                     if sender_ids.is_empty() {
                         Err(crate::error::AppError::bad_request(
                             "定时追单无可用健康发送账号",
