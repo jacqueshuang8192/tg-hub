@@ -952,11 +952,9 @@ impl Storage {
         }
     }
 
+    #[cfg(test)]
     pub fn dedup_list(&self, search: Option<&str>, limit: usize) -> AppResult<Vec<DedupEntry>> {
-        match &self.backend {
-            DbBackend::Sqlite(s) => s.dedup_list(search, limit),
-            DbBackend::Mysql(m) => m.dedup_list(search, limit),
-        }
+        self.dedup_list_filtered(search, None, limit)
     }
 
     pub fn dedup_list_filtered(

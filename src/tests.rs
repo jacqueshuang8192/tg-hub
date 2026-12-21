@@ -19256,3 +19256,270 @@ async fn test_round113_user_lifecycle_dialog_reclaim_kb_apikey_and_batch_conn_bo
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round114_autoreply_assignee_rbac_dedup_export_filter_and_lead_bounds() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, Query, State};
+    use axum::response::IntoResponse;
+
+    use crate::api::AppState;
+    use crate::api::direct::{
+        BatchUpdateLeadCrmReq, DedupListQuery, DeleteLeadPoolReq, ImportLeadPoolReq,
+        SaveAutoReplyRuleReq, SaveLeadPoolReq, batch_update_lead_pool, dedup_export_csv,
+        delete_lead_pool, import_lead_pool, save_auto_reply_rule, save_lead_pool,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{PanelUser, ScrapedLead};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::{HistoryClientPool, PhoneLoginManager};
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r114_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "round114_test_secret_123456789012345".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let now = now_str();
+    for (uname, enabled, tags) in [
+        ("cs_eu", true, vec!["EU"]),
+        ("cs_asia", true, vec!["ASIA"]),
+        ("cs_off", false, vec!["EU"]),
+    ] {
+        st.upsert_panel_user(&PanelUser {
+            id: format!("u_{uname}"),
+            username: uname.into(),
+            password_hash: "h".into(),
+            role: "support".into(),
+            enabled,
+            remark: String::new(),
+            allowed_tags: tags.into_iter().map(String::from).collect(),
+            token_version: 1,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    }
+
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        allowed_tags: vec![],
+        api_key_id: None,
+    };
+    let op_eu = AuthPrincipal {
+        username: "op_eu".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        allowed_tags: vec!["EU".into()],
+        api_key_id: None,
+    };
+
+    let mk_rule_req = |assign: &str| SaveAutoReplyRuleReq {
+        id: None,
+        name: "咨询回复".into(),
+        enabled: true,
+        priority: 10,
+        match_mode: "contains".into(),
+        keywords: vec!["价格".into()],
+        exclude_keywords: vec![],
+        reply_text: "您好，请联系客服".into(),
+        parse_mode: "plain".into(),
+        image_path: None,
+        file_path: None,
+        no_webpage: false,
+        notify_on_hit: false,
+        cooldown_minutes: 60,
+        ai_enabled: false,
+        ai_prompt: String::new(),
+        auto_lead_tag: String::new(),
+        auto_lead_status: String::new(),
+        auto_assign_to: assign.into(),
+    };
+
+    // 1. save_auto_reply_rule 严格校验自动派单坐席存在性、启用态与多租户可见性
+    let ghost_err = save_auto_reply_rule(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(mk_rule_req("ghost_agent")),
+    )
+    .await
+    .unwrap_err();
+    assert!(ghost_err.to_string().contains("不存在"));
+
+    let off_err = save_auto_reply_rule(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(mk_rule_req("cs_off")),
+    )
+    .await
+    .unwrap_err();
+    assert!(off_err.to_string().contains("已被停用"));
+
+    let cross_err = save_auto_reply_rule(
+        State(state.clone()),
+        Extension(op_eu.clone()),
+        Json(mk_rule_req("cs_asia")),
+    )
+    .await
+    .unwrap_err();
+    assert!(cross_err.to_string().contains("跨分组"));
+
+    let Json(saved_ok) = save_auto_reply_rule(
+        State(state.clone()),
+        Extension(op_eu),
+        Json(mk_rule_req("@CS_EU")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved_ok.auto_assign_to, "cs_eu");
+
+    // 2. dedup_export_csv 支持按 status / q 筛选导出并动态设置文件名
+    st.dedup_reserve(100_001, 999).unwrap();
+    st.dedup_mark_sent(100_001).unwrap();
+    st.dedup_add_blacklist(&[200_002]).unwrap();
+
+    let resp_bl = dedup_export_csv(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Query(DedupListQuery {
+            q: None,
+            status: Some("blacklist".into()),
+            limit: None,
+        }),
+    )
+    .await
+    .unwrap()
+    .into_response();
+    let cd = resp_bl
+        .headers()
+        .get(axum::http::header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(cd.contains("dedup-blacklist.csv"), "unexpected header: {cd}");
+    assert_eq!(
+        resp_bl
+            .headers()
+            .get("x-exported-count")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "1"
+    );
+    let body_bytes = axum::body::to_bytes(resp_bl.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let csv_text = String::from_utf8(body_bytes.to_vec()).unwrap();
+    assert!(csv_text.contains("200002"));
+    assert!(!csv_text.contains("100001"));
+
+    // 3. CRM 线索池导入/保存/批量更新/批量删除安全上限
+    let imp_huge = import_lead_pool(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(ImportLeadPoolReq {
+            text: "100001\n".repeat(320_000), // > 2 MB
+            account_id: None,
+            tag: String::new(),
+            note: String::new(),
+            status: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(imp_huge.to_string().contains("2 MB"));
+
+    let over_leads: Vec<ScrapedLead> = (0..20_001)
+        .map(|i| ScrapedLead {
+            user_id: 100_000 + i,
+            access_hash: None,
+            username: String::new(),
+            name: String::new(),
+            phone: String::new(),
+            source_group: String::new(),
+            source: "members".into(),
+            last_seen_label: String::new(),
+            is_premium: false,
+            is_admin: false,
+        })
+        .collect();
+    let save_over = save_lead_pool(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(SaveLeadPoolReq {
+            leads: over_leads,
+            tag: String::new(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(save_over.to_string().contains("20000"));
+
+    let over_ids: Vec<i64> = (1..=20_001).collect();
+    let upd_over = batch_update_lead_pool(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchUpdateLeadCrmReq {
+            user_ids: over_ids.clone(),
+            status: Some("contacted".into()),
+            tag: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(upd_over.to_string().contains("20000"));
+
+    let del_over = delete_lead_pool(
+        State(state),
+        Extension(admin),
+        Json(DeleteLeadPoolReq { user_ids: over_ids }),
+    )
+    .await
+    .unwrap_err();
+    assert!(del_over.to_string().contains("20000"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

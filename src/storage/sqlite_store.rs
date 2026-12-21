@@ -1900,10 +1900,6 @@ impl SqliteStore {
         Ok(n)
     }
 
-    pub fn dedup_list(&self, search: Option<&str>, limit: usize) -> AppResult<Vec<DedupEntry>> {
-        self.dedup_list_filtered(search, None, limit)
-    }
-
     pub fn dedup_list_filtered(
         &self,
         search: Option<&str>,

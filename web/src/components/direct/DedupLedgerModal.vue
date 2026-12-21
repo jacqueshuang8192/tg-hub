@@ -156,7 +156,12 @@ async function removeDedupItem(entry: DedupEntry) {
 }
 
 function exportDedupCsv() {
-  window.open('/api/direct/dedup/export', '_blank', 'noopener,noreferrer')
+  const qs = new URLSearchParams()
+  const q = dedupSearch.value.trim()
+  if (q) qs.set('q', q)
+  if (dedupStatusFilter.value !== 'all') qs.set('status', dedupStatusFilter.value)
+  const suffix = qs.toString() ? `?${qs.toString()}` : ''
+  window.open(`/api/direct/dedup/export${suffix}`, '_blank', 'noopener,noreferrer')
 }
 </script>
 
@@ -179,7 +184,7 @@ function exportDedupCsv() {
         <div class="flex items-center gap-2">
           <button class="btn btn-primary btn-xs" @click="exportDedupCsv">
             <Download class="h-3 w-3" />
-            导出 CSV
+            {{ hasActiveDedupFilter ? '导出筛选 CSV' : '导出 CSV' }}
           </button>
           <button class="btn btn-xs" @click="emit('close')">关闭</button>
         </div>

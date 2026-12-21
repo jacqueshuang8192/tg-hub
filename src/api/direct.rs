@@ -824,6 +824,9 @@ pub async fn save_lead_pool(
     if req.leads.is_empty() {
         return Err(AppError::bad_request("没有可保存的线索"));
     }
+    if req.leads.len() > 20_000 {
+        return Err(AppError::bad_request("单次最多保存 20000 条线索，请分批保存。"));
+    }
     let now = now_str();
     let tag_clean: String = req
         .tag
@@ -1014,6 +1017,11 @@ pub async fn import_lead_pool(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<ImportLeadPoolReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.text.len() > 2 * 1024 * 1024 {
+        return Err(AppError::bad_request(
+            "单次导入名单文本不能超过 2 MB，请分批导入。",
+        ));
+    }
     let (direct_ids, usernames) = parse_external_lead_tokens(&req.text);
     if direct_ids.is_empty() && usernames.is_empty() {
         return Err(AppError::bad_request(
@@ -1346,6 +1354,9 @@ pub async fn batch_update_lead_pool(
     if req.user_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选要更新的线索"));
     }
+    if req.user_ids.len() > 20_000 {
+        return Err(AppError::bad_request("单次批量更新最多支持 20000 条线索"));
+    }
     let status = match req.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => Some(normalize_lead_status(s)?),
         None => None,
@@ -1416,6 +1427,9 @@ pub async fn delete_lead_pool(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<DeleteLeadPoolReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.user_ids.len() > 20_000 {
+        return Err(AppError::bad_request("单次批量删除最多支持 20000 条线索"));
+    }
     let storage = state.storage.clone();
     let ids = req.user_ids;
     let (removed, total) = tokio::task::spawn_blocking(move || -> AppResult<_> {
@@ -1738,14 +1752,20 @@ pub async fn save_auto_reply_rule(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    // 编辑既有自动回复规则时保留原创建时间
-    let created_at = state
+    // 编辑既有自动回复规则时保留原创建时间与既有派单目标
+    let existing_rule = state
         .storage
         .list_auto_reply_rules()
         .ok()
-        .and_then(|list| list.into_iter().find(|r| r.id == rule_id))
-        .map(|r| r.created_at)
+        .and_then(|list| list.into_iter().find(|r| r.id == rule_id));
+    let created_at = existing_rule
+        .as_ref()
+        .map(|r| r.created_at.clone())
         .unwrap_or_else(|| now.clone());
+    let prev_assign = existing_rule
+        .as_ref()
+        .map(|r| r.auto_assign_to.clone())
+        .unwrap_or_default();
     let parse_mode = match req.parse_mode.trim() {
         "markdown" => "markdown".to_string(),
         "html" => "html".to_string(),
@@ -1765,10 +1785,46 @@ pub async fn save_auto_reply_rule(
         .collect();
     let auto_assign_to: String = {
         let trimmed = req.auto_assign_to.trim();
-        if trimmed == "__round_robin__" {
+        if trimmed.is_empty() {
+            String::new()
+        } else if trimmed == "__round_robin__" {
             "__round_robin__".to_string()
         } else {
-            trimmed.trim_start_matches('@').trim().chars().take(64).collect()
+            let raw_target: String = trimmed.trim_start_matches('@').trim().chars().take(64).collect();
+            if raw_target.is_empty() {
+                String::new()
+            } else if raw_target.eq_ignore_ascii_case(&state.config.admin_username) {
+                state.config.admin_username.clone()
+            } else if !prev_assign.is_empty() && raw_target.eq_ignore_ascii_case(&prev_assign) {
+                prev_assign
+            } else {
+                let users = state.storage.list_panel_users()?;
+                match users
+                    .iter()
+                    .find(|u| u.username.eq_ignore_ascii_case(&raw_target))
+                {
+                    Some(u) if !u.enabled => {
+                        return Err(AppError::bad_request(format!(
+                            "自动派单坐席「{}」已被停用，请更换其他坐席或改用均衡轮询",
+                            u.username
+                        )));
+                    }
+                    Some(u) => {
+                        if !crate::api::history::agent_visible_to_principal(&principal, u) {
+                            return Err(AppError::forbidden(format!(
+                                "无权将自动派单规则指派给跨分组坐席「{}」",
+                                u.username
+                            )));
+                        }
+                        u.username.clone()
+                    }
+                    None => {
+                        return Err(AppError::bad_request(format!(
+                            "自动派单坐席「{raw_target}」不存在"
+                        )));
+                    }
+                }
+            }
         }
     };
     let rule = AutoReplyRule {
@@ -2377,27 +2433,65 @@ pub async fn dedup_list(
     })))
 }
 
-/// 导出防重账本 CSV（上限 50,000 条并附带 `X-Total-Count` / `X-Truncated` 响应头，避免静默截断）。
+/// 导出防重账本 CSV（支持按 `q` / `status` 筛选导出；上限 50,000 条并附带 `X-Total-Count` / `X-Truncated` 响应头，避免静默截断）。
 pub async fn dedup_export_csv(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
+    Query(q): Query<DedupListQuery>,
 ) -> AppResult<impl IntoResponse> {
     let storage = state.storage.clone();
-    let (csv, exported, total) =
-        tokio::task::spawn_blocking(move || -> AppResult<(String, usize, usize)> {
+    let query_text = q
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let status_filter = q
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(|s| s.to_ascii_lowercase());
+    let is_filtered = query_text.is_some() || status_filter.is_some();
+    let filename = match status_filter.as_deref() {
+        Some("blacklist") => "dedup-blacklist.csv",
+        Some("sent") => "dedup-sent.csv",
+        Some("pending") => "dedup-pending.csv",
+        _ if query_text.is_some() => "dedup-filtered.csv",
+        _ => "dedup-recipients.csv",
+    };
+    let q_clone = query_text.clone();
+    let st_clone = status_filter.clone();
+    let (csv, exported, total, truncated) =
+        tokio::task::spawn_blocking(move || -> AppResult<(String, usize, usize, bool)> {
             let (sent, pending) = storage.dedup_stats()?;
-            let total = sent + pending;
-            let entries = storage.dedup_list(None, 50_000)?;
+            let all_total = sent + pending;
+            let entries =
+                storage.dedup_list_filtered(q_clone.as_deref(), st_clone.as_deref(), 50_000)?;
             let exported = entries.len();
-            Ok((format_dedup_as_csv(&entries), exported, total))
+            let (reported_total, truncated) = if is_filtered {
+                (exported, exported >= 50_000)
+            } else {
+                (all_total, all_total > exported)
+            };
+            Ok((format_dedup_as_csv(&entries), exported, reported_total, truncated))
         })
         .await
         .map_err(|e| AppError::internal(format!("导出防重 CSV 线程异常: {e}")))??;
+    let filter_note = if is_filtered {
+        format!(
+            "（筛选：status={}, q={}）",
+            status_filter.as_deref().unwrap_or("all"),
+            query_text.as_deref().unwrap_or("-")
+        )
+    } else {
+        String::new()
+    };
     state.tasks.append_audit_log(
         "-",
         "导出防重账本 CSV",
         "成功",
-        &format!("导出 {exported} / {total} 条防重记录"),
+        &format!("导出 {exported} / {total} 条防重记录{filter_note}"),
         &principal.username,
     );
     Ok((
@@ -2405,7 +2499,7 @@ pub async fn dedup_export_csv(
             (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
             (
                 header::CONTENT_DISPOSITION,
-                "attachment; filename=\"dedup-recipients.csv\"".to_string(),
+                format!("attachment; filename=\"{filename}\""),
             ),
             (
                 header::HeaderName::from_static("x-exported-count"),
@@ -2417,7 +2511,7 @@ pub async fn dedup_export_csv(
             ),
             (
                 header::HeaderName::from_static("x-truncated"),
-                if total > exported { "true" } else { "false" }.to_string(),
+                if truncated { "true" } else { "false" }.to_string(),
             ),
         ],
         csv,
