@@ -387,6 +387,11 @@ pub async fn test_send_to_saved_messages(
         .get_account(acc_id)?
         .ok_or_else(|| AppError::not_found("所选预览账号不存在"))?;
     principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request(
+            "所选预览账号已登录失效或疑似冻结，请更换健康账号后重试",
+        ));
+    }
     validate_broadcast_content(&req.content, true)?;
     crate::config::validate_content_upload_paths(&state.config.uploads_dir(), &req.content)?;
 

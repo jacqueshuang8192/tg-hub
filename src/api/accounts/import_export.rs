@@ -17,9 +17,9 @@ use crate::models::{AccountConnection, AccountRecord, ConnectionMode};
 use crate::storage::{now_str, read_zip_entry_limited};
 use crate::telegram::proxy::validate_proxy;
 use crate::telegram::session::{
-    build_account_metadata_json, encode_telethon_string_session, parse_tdata_zip,
-    parse_telethon_string_session, pick_deterministic_device_profile, read_account_metadata,
-    read_telethon_session, save_raw_telethon_files, session_fingerprint,
+    build_account_metadata_json, encode_telethon_string_session, is_tdata_key_data_file,
+    parse_tdata_zip, parse_telethon_string_session, pick_deterministic_device_profile,
+    read_account_metadata, read_telethon_session, save_raw_telethon_files, session_fingerprint,
 };
 
 use super::{
@@ -251,7 +251,7 @@ pub async fn import_accounts(
                         continue;
                     }
                     let lower = entry_base.to_lowercase();
-                    if lower == "key_datas" || lower == "key_data" {
+                    if is_tdata_key_data_file(&lower) {
                         looks_like_tdata = true;
                     }
                     if !lower.ends_with(".session") && !lower.ends_with(".json") {
@@ -605,21 +605,34 @@ pub struct ImportStringSessionReq {
     pub auto_assign_proxy: bool,
 }
 
-/// 批量导入 Telethon v1 StringSession（所有 SQLite 会话落盘卸载至阻塞线程池并记录审计日志）。
+/// 按行提取粘贴的 Telethon / Pyrogram StringSession 列表（自动剔除 BOM/零宽字符、空白行与 `#`/`//` 注释行）。
+pub(crate) fn parse_string_session_lines(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(|s| {
+            s.trim_matches(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}'
+                    )
+            })
+        })
+        .filter(|s| !s.is_empty() && !s.starts_with('#') && !s.starts_with("//"))
+        .map(String::from)
+        .collect()
+}
+
+/// 批量导入 Telethon v1 / Pyrogram v1·v2 StringSession（所有 SQLite 会话落盘卸载至阻塞线程池并记录审计日志）。
 pub async fn import_string_sessions(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<ImportStringSessionReq>,
 ) -> AppResult<Json<ImportSummary>> {
-    let lines: Vec<String> = req
-        .sessions_text
-        .lines()
-        .map(|s| s.trim_start_matches('\u{feff}').trim())
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect();
+    let lines = parse_string_session_lines(&req.sessions_text);
     if lines.is_empty() {
-        return Err(AppError::bad_request("请粘贴至少一条 Telethon StringSession"));
+        return Err(AppError::bad_request(
+            "请粘贴至少一条 Telethon 或 Pyrogram StringSession",
+        ));
     }
     if lines.len() > 2000 {
         return Err(AppError::bad_request("单次最多批量导入 2000 条 StringSession"));

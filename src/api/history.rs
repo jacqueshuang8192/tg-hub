@@ -1401,24 +1401,30 @@ fn default_true_inbox() -> bool {
     true
 }
 
-/// 从 777000 官方通知文本中提取 5–6 位登录验证码（使用 `OnceLock` 全局预编译正则，避免热循环重复编译）。
+/// 从 777000 官方通知文本中提取 5–6 位登录验证码（使用 `OnceLock` 全局预编译正则，支持英/简繁中/俄文模板并过滤官方号 ID `777000`）。
 pub fn extract_otp_from_text(text: &str) -> Option<String> {
     static RE_LABELED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static RE_PLAIN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
 
     let re_labeled = RE_LABELED.get_or_init(|| {
-        regex::Regex::new(r"(?i)(?:code|验证码|Login code|код)[:：\s]+([0-9]{5,6})\b")
-            .expect("valid OTP labeled regex")
+        regex::Regex::new(
+            r"(?i)(?:login code|code|验证码|驗證碼|登入代碼|登录代码|код для входа|код)[:：\s]+([0-9]{5,6})\b",
+        )
+        .expect("valid OTP labeled regex")
     });
     if let Some(c) = re_labeled.captures(text).and_then(|c| c.get(1)) {
         return Some(c.as_str().to_string());
     }
     let re_plain = RE_PLAIN
         .get_or_init(|| regex::Regex::new(r"\b([0-9]{5,6})\b").expect("valid OTP plain regex"));
-    re_plain
-        .captures(text)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
+    for cap in re_plain.captures_iter(text) {
+        if let Some(m) = cap.get(1) {
+            if m.as_str() != "777000" {
+                return Some(m.as_str().to_string());
+            }
+        }
+    }
+    None
 }
 
 /// 并发汇总多个账号的未读私聊与 777000 官方验证码，按最新消息时间倒序聚合返回。
@@ -1466,7 +1472,9 @@ pub async fn unified_inbox(
                 if tg == "__untagged__" {
                     return a.tags.is_empty();
                 }
-                return a.tags.iter().any(|t| t.to_ascii_lowercase() == *tg);
+                return a.tags.iter().any(|t| {
+                    t.trim().trim_start_matches('#').trim().to_ascii_lowercase() == *tg
+                });
             }
             true
         })
@@ -1567,9 +1575,8 @@ pub async fn unified_inbox(
     }
 
     items.sort_by(|a, b| b.last_message_ts.cmp(&a.last_message_ts));
-    items.truncate(200);
-
     let total_unread: i64 = items.iter().map(|i| i.unread_count.max(0) as i64).sum();
+    items.truncate(200);
     Ok(Json(json!({
         "items": items,
         "scanned_accounts": scanned_accounts,

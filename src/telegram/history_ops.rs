@@ -139,23 +139,32 @@ impl Default for HistoryClientPool {
     }
 }
 
-/// 生成账号连接池复用签名：覆盖账号指纹、独立代理与全局代理全部关键参数（含协议类型与认证账密），
-/// 确保任一代理参数或凭据变化都能触发平滑重建连接。
+/// 生成账号连接池复用签名：按账号实际连接模式精确隔离签名维度：
+/// - `Direct`：仅绑定账号指纹，修改全局代理不会误踢直连号或阻塞其运行中任务；
+/// - `Proxy`：绑定账号指纹与该账号专属代理配置，修改全局代理不会影响独立代理号；
+/// - `Global`：绑定账号指纹与全局代理全部关键参数（含协议类型与认证账密），全局代理变更时平滑重建。
 pub(crate) fn history_connection_signature(
     account: &AccountRecord,
     settings: &AppSettings,
 ) -> String {
-    format!(
-        "{}:{}:{}:{:?}:{}:{}:{}:{}",
-        account.fingerprint,
-        serde_json::to_string(&account.connection).unwrap_or_default(),
-        settings.proxy_mode,
-        settings.proxy_type,
-        settings.proxy_host,
-        settings.proxy_port,
-        settings.proxy_user,
-        settings.proxy_pass,
-    )
+    match account.connection.mode {
+        crate::models::ConnectionMode::Direct => format!("{}:direct", account.fingerprint),
+        crate::models::ConnectionMode::Proxy => format!(
+            "{}:proxy:{}",
+            account.fingerprint,
+            serde_json::to_string(&account.connection).unwrap_or_default()
+        ),
+        crate::models::ConnectionMode::Global => format!(
+            "{}:global:{}:{:?}:{}:{}:{}:{}",
+            account.fingerprint,
+            settings.proxy_mode,
+            settings.proxy_type,
+            settings.proxy_host,
+            settings.proxy_port,
+            settings.proxy_user,
+            settings.proxy_pass,
+        ),
+    }
 }
 
 impl HistoryClientPool {
@@ -1528,13 +1537,18 @@ pub async fn resolve_peer_to_dialog(
                     }
                 };
                 let dtype = if u.is_bot() || is_official { "bot" } else { "private" };
+                let phone = if phone_raw.is_empty() || phone_raw.starts_with('+') {
+                    phone_raw
+                } else {
+                    format!("+{phone_raw}")
+                };
                 (
                     dtype.to_string(),
                     "user".to_string(),
                     ah,
                     title,
                     u.username().unwrap_or(cleaned).to_string(),
-                    phone_raw,
+                    phone,
                     u.is_bot(),
                     is_official,
                     u.is_self(),

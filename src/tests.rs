@@ -2163,17 +2163,23 @@ fn test_rbac_hardening_secret_masking_token_isolation_and_pool_sig() {
     assert!(acc_sup.connection.username.is_empty());
     assert!(acc_sup.connection.password.is_empty());
 
-    // 3. 历史连接池签名完整覆盖 proxy_type / proxy_user / proxy_pass
-    let sig_base = history_connection_signature(&acc, &s);
+    // 3. 历史连接池签名：Global 模式完整覆盖 proxy_type / proxy_user / proxy_pass；Proxy/Direct 模式不受全局代理变更干扰
+    let mut acc_global = acc.clone();
+    acc_global.connection.mode = ConnectionMode::Global;
+    let sig_base = history_connection_signature(&acc_global, &s);
     let mut s_type = s.clone();
     s_type.proxy_type = ProxyType::Http;
-    assert_ne!(sig_base, history_connection_signature(&acc, &s_type));
+    assert_ne!(sig_base, history_connection_signature(&acc_global, &s_type));
     let mut s_user = s.clone();
     s_user.proxy_user = "other_user".into();
-    assert_ne!(sig_base, history_connection_signature(&acc, &s_user));
+    assert_ne!(sig_base, history_connection_signature(&acc_global, &s_user));
     let mut s_pass = s.clone();
     s_pass.proxy_pass = "other_pass".into();
-    assert_ne!(sig_base, history_connection_signature(&acc, &s_pass));
+    assert_ne!(sig_base, history_connection_signature(&acc_global, &s_pass));
+    assert_eq!(
+        history_connection_signature(&acc, &s),
+        history_connection_signature(&acc, &s_type)
+    );
 
     // 4. 子账号独立 token_version 持久化与会话隔离（子账号递增版本不影响主管理员全局版本）
     let tmp = std::env::temp_dir().join(format!("tg_panel_tokiso_{}", uuid::Uuid::new_v4()));
@@ -22694,4 +22700,108 @@ fn test_round132_db_compact_backup_inspect_and_rbac_guard() {
     assert!(Storage::inspect_backup_zip(b"not-a-zip").is_err());
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round133_pool_signature_isolation_otp_multilingual_and_string_session_lines() {
+    use crate::api::accounts::import_export::parse_string_session_lines;
+    use crate::api::history::extract_otp_from_text;
+    use crate::models::{AccountConnection, AccountRecord, AppSettings, ConnectionMode, ProxyType};
+    use crate::telegram::history_ops::history_connection_signature;
+    use crate::telegram::session::is_tdata_key_data_file;
+
+    // 1. MTProto 连接池签名隔离：修改全局代理不影响 Direct 与独立 Proxy 账号，仅影响 Global 账号
+    let mk_acc = |mode: ConnectionMode| AccountRecord {
+        id: "a133".into(),
+        session_path: "/tmp/a.session".into(),
+        json_path: "/tmp/a.json".into(),
+        phone: "+1000133".into(),
+        fingerprint: "fp133".into(),
+        name: "T".into(),
+        username: String::new(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection {
+            mode,
+            proxy_type: ProxyType::Socks5,
+            addr: "10.0.0.1".into(),
+            port: 1080,
+            username: "u1".into(),
+            password: "p1".into(),
+            password_required: false,
+        },
+        remark: String::new(),
+        tags: vec![],
+        is_master: false,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    let s1 = AppSettings {
+        proxy_mode: "proxy".into(),
+        proxy_type: ProxyType::Socks5,
+        proxy_host: "1.1.1.1".into(),
+        proxy_port: 1080,
+        ..AppSettings::default()
+    };
+    let s2 = AppSettings {
+        proxy_host: "2.2.2.2".into(),
+        proxy_port: 8080,
+        ..s1.clone()
+    };
+    let acc_direct = mk_acc(ConnectionMode::Direct);
+    let acc_proxy = mk_acc(ConnectionMode::Proxy);
+    let acc_global = mk_acc(ConnectionMode::Global);
+    assert_eq!(
+        history_connection_signature(&acc_direct, &s1),
+        history_connection_signature(&acc_direct, &s2)
+    );
+    assert_eq!(
+        history_connection_signature(&acc_proxy, &s1),
+        history_connection_signature(&acc_proxy, &s2)
+    );
+    assert_ne!(
+        history_connection_signature(&acc_global, &s1),
+        history_connection_signature(&acc_global, &s2)
+    );
+    let mut acc_proxy_changed = acc_proxy.clone();
+    acc_proxy_changed.connection.port = 1081;
+    assert_ne!(
+        history_connection_signature(&acc_proxy, &s1),
+        history_connection_signature(&acc_proxy_changed, &s1)
+    );
+
+    // 2. 777000 验证码提取支持俄文/繁中，并过滤官方 ID 777000 避免误报
+    assert_eq!(
+        extract_otp_from_text("Код для входа: 48291. Никому не сообщайте."),
+        Some("48291".into())
+    );
+    assert_eq!(
+        extract_otp_from_text("您的 Telegram 登入代碼：654321，請勿轉發"),
+        Some("654321".into())
+    );
+    assert_eq!(
+        extract_otp_from_text("来自官方号 777000 的安全登录提醒，无验证码"),
+        None
+    );
+    assert_eq!(
+        extract_otp_from_text("官方 777000 通知：本次动态码 91827"),
+        Some("91827".into())
+    );
+
+    // 3. StringSession 批量文本解析自动跳过 # / // 注释行与零宽空白，且 TData 双缓冲文件名识别完整
+    let lines = parse_string_session_lines(
+        "\u{feff}# 批次 A 账号\n\
+         // 注释行\n\
+         \u{200b}  \n\
+         1BVtsOHoBuExample1\n\
+         BQAAAAExample2\u{200b}\n",
+    );
+    assert_eq!(lines, vec!["1BVtsOHoBuExample1", "BQAAAAExample2"]);
+    assert!(is_tdata_key_data_file("key_data0"));
+    assert!(is_tdata_key_data_file("key_data1"));
 }
