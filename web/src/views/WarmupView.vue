@@ -87,7 +87,7 @@ async function startEngageNow() {
     engageVoteOption.value !== '' && engageVoteOption.value !== null
       ? Number(engageVoteOption.value)
       : null
-  const reactionProb = Math.max(0, Math.min(100, Number(engageReactionProb.value) || 0))
+  const reactionProb = Math.max(0, Math.min(100, Math.floor(Number(engageReactionProb.value) || 0)))
   const effectiveReaction = engageSendReaction.value && reactionProb > 0
   if (
     !engageIncrementView.value &&
@@ -113,13 +113,22 @@ async function startEngageNow() {
     .split(/[\s,，]+/)
     .map((s) => s.trim())
     .filter(Boolean)
-  const baseIv = Math.max(1, Number(engageInterval.value) || 6)
+  const rawIv = Number(engageInterval.value)
+  if (!Number.isFinite(rawIv) || rawIv < 1 || rawIv > 3600) {
+    return toast('互动基础间隔需在 1–3600 秒之间', 'error')
+  }
+  const baseIv = Math.floor(rawIv)
   const maxVal =
     engageIntervalMax.value === '' || engageIntervalMax.value === null
       ? null
       : Number(engageIntervalMax.value)
-  if (maxVal !== null && Number.isFinite(maxVal) && maxVal > 0 && maxVal < baseIv) {
-    return toast('互动间隔随机上限不能小于基础间隔', 'error')
+  if (maxVal !== null) {
+    if (!Number.isFinite(maxVal) || maxVal < 0 || maxVal > 3600) {
+      return toast('互动间隔随机上限需在 0–3600 秒之间（留空表示固定间隔）', 'error')
+    }
+    if (maxVal > 0 && Math.floor(maxVal) < baseIv) {
+      return toast('互动间隔随机上限不能小于基础间隔', 'error')
+    }
   }
   startingEngage.value = true
   try {
@@ -130,12 +139,13 @@ async function startEngageNow() {
       increment_view: engageIncrementView.value,
       send_reaction: engageSendReaction.value,
       reaction_emojis: reaction_emojis.length > 0 ? reaction_emojis : ['👍', '❤️', '🔥'],
-      reaction_probability: Math.max(0, Math.min(100, Number(engageReactionProb.value) || 0)),
-      vote_option_index: voteIdx !== null && Number.isFinite(voteIdx) && voteIdx >= 0 ? voteIdx : null,
+      reaction_probability: reactionProb,
+      vote_option_index:
+        voteIdx !== null && Number.isFinite(voteIdx) && voteIdx >= 0 ? Math.floor(voteIdx) : null,
       enable_comment: engageEnableComment.value,
       comment_texts,
-      interval: Math.max(1, Number(engageInterval.value) || 6),
-      interval_max: maxVal && maxVal > 0 ? maxVal : null,
+      interval: baseIv,
+      interval_max: maxVal !== null && maxVal > 0 ? Math.floor(maxVal) : null,
     })
     engageTaskName.value = ''
     toast(`已启动定向帖子氛围组互动（${ids.length} 个账号）`, 'success')
@@ -374,28 +384,31 @@ function buildPayload() {
     .split('\n')
     .map((s) => s.trim())
     .filter(Boolean)
+  const minIv = Math.max(1, Math.min(300, Math.floor(Number(actionMin.value) || 4)))
+  const maxIv = Math.max(minIv, Math.min(600, Math.floor(Number(actionMax.value) || 12)))
+  const rawAccIv = Number(accountInterval.value)
+  const safeAccIv = Number.isFinite(rawAccIv) ? Math.max(0, Math.min(600, Math.floor(rawAccIv))) : 5
+  const safeGradRuns = Math.max(0, Math.min(365, Math.floor(Number(graduateAfterRuns.value) || 0)))
   return {
     account_ids,
     channel_links,
-    channels_per_run: Math.max(0, Number(channelsPerRun.value) || 0),
+    channels_per_run: Math.max(0, Math.min(50, Math.floor(Number(channelsPerRun.value) || 0))),
     read_messages: readMessages.value,
     send_reactions: sendReactions.value,
-    reaction_probability: Math.max(0, Math.min(100, Number(reactionProbability.value) || 0)),
+    reaction_probability: Math.max(0, Math.min(100, Math.floor(Number(reactionProbability.value) || 0))),
     reaction_emojis: reaction_emojis.length > 0 ? reaction_emojis : ['👍', '❤️', '🔥'],
     browse_joined_groups: browseJoinedGroups.value,
     save_note_to_self: saveNoteToSelf.value,
     self_messages,
     enable_p2p_chat: enableP2pChat.value,
     p2p_messages,
-    concurrency: Math.max(1, Math.min(5, Number(concurrency.value) || 1)),
-    action_interval_min: Math.max(1, Number(actionMin.value) || 4),
-    action_interval_max: Math.max(Number(actionMin.value) || 4, Number(actionMax.value) || 12),
-    account_interval: Number.isFinite(Number(accountInterval.value))
-      ? Math.max(0, Number(accountInterval.value))
-      : 5,
-    graduate_after_runs: Math.max(0, Math.min(365, Number(graduateAfterRuns.value) || 0)),
-    graduate_remove_tag: graduateAfterRuns.value > 0 ? graduateRemoveTag.value.trim() : '',
-    graduate_add_tag: graduateAfterRuns.value > 0 ? graduateAddTag.value.trim() : '',
+    concurrency: Math.max(1, Math.min(5, Math.floor(Number(concurrency.value) || 1))),
+    action_interval_min: minIv,
+    action_interval_max: maxIv,
+    account_interval: safeAccIv,
+    graduate_after_runs: safeGradRuns,
+    graduate_remove_tag: safeGradRuns > 0 ? graduateRemoveTag.value.trim() : '',
+    graduate_add_tag: safeGradRuns > 0 ? graduateAddTag.value.trim() : '',
   }
 }
 
@@ -414,20 +427,36 @@ function onLoadChannelsFile(e: Event) {
       : content
     toast(`已载入频道列表文件 ${f.name}`, 'info')
   }
+  reader.onerror = () => {
+    toast(`读取频道列表文件「${f.name}」失败，请确认文件可读`, 'error')
+  }
   reader.readAsText(f)
   ;(e.target as HTMLInputElement).value = ''
 }
 
-async function startNow() {
-  if (launching.value) return
+function validateWarmupIntervals(): string | null {
   const rawMin = Number(actionMin.value)
   if (!Number.isFinite(rawMin) || rawMin < 1 || rawMin > 300) {
-    return toast('单步动作最小间隔需在 1–300 秒之间', 'error')
+    return '单步动作最小间隔需在 1–300 秒之间'
   }
   const rawMax = Number(actionMax.value)
-  if (Number.isFinite(rawMax) && rawMax > 0 && rawMax < rawMin) {
-    return toast('单步动作最大间隔不能小于最小间隔', 'error')
+  if (!Number.isFinite(rawMax) || rawMax < 1 || rawMax > 600) {
+    return '单步动作最大间隔需在 1–600 秒之间'
   }
+  if (Math.floor(rawMax) < Math.floor(rawMin)) {
+    return '单步动作最大间隔不能小于最小间隔'
+  }
+  const rawAcc = Number(accountInterval.value)
+  if (!Number.isFinite(rawAcc) || rawAcc < 0 || rawAcc > 600) {
+    return '切换账号等待时间需在 0–600 秒之间'
+  }
+  return null
+}
+
+async function startNow() {
+  if (launching.value) return
+  const ivErr = validateWarmupIntervals()
+  if (ivErr) return toast(ivErr, 'error')
   const payload = buildPayload()
   if (payload.account_ids.length === 0) return toast('请至少勾选一个需要养号的账号', 'error')
   const hasChannelAction =
@@ -462,14 +491,9 @@ async function startNow() {
 
 async function saveDailySchedule() {
   if (savingSchedule.value) return
-  const rawMin = Number(actionMin.value)
-  if (!Number.isFinite(rawMin) || rawMin < 1 || rawMin > 300) {
-    return toast('单步动作最小间隔需在 1–300 秒之间', 'error')
-  }
-  const rawMax = Number(actionMax.value)
-  if (Number.isFinite(rawMax) && rawMax > 0 && rawMax < rawMin) {
-    return toast('单步动作最大间隔不能小于最小间隔', 'error')
-  }
+  if (!dailyTime.value.trim()) return toast('请选择每日触发时间', 'error')
+  const ivErr = validateWarmupIntervals()
+  if (ivErr) return toast(ivErr, 'error')
   const base = buildPayload()
   const account_tags = Array.from(scheduleTags.value)
   if (base.account_ids.length === 0 && account_tags.length === 0) {
@@ -497,7 +521,7 @@ async function saveDailySchedule() {
     ...base,
     account_ids: account_tags.length > 0 ? [] : base.account_ids,
     account_tags,
-    jitter_minutes: Math.max(0, Math.min(180, Number(scheduleJitter.value) || 0)),
+    jitter_minutes: Math.max(0, Math.min(180, Math.floor(Number(scheduleJitter.value) || 0))),
     weekdays: [...scheduleWeekdays.value],
   }
   savingSchedule.value = true
@@ -553,15 +577,15 @@ async function runScheduleNow(s: ScheduledJob) {
 
 async function deleteSchedule(s: ScheduledJob) {
   if (schedBusyId.value) return
-  const ok = await askConfirm({
-    title: `删除养号计划「${s.name}」`,
-    message: '删除后该每日自动养号计划将不再触发。确认删除？',
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok) return
   schedBusyId.value = s.id
   try {
+    const ok = await askConfirm({
+      title: `删除养号计划「${s.name}」`,
+      message: '删除后该每日自动养号计划将不再触发。确认删除？',
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok) return
     await api.deleteSchedule(s.id)
     await refreshSchedules()
   } catch (e: any) {
@@ -626,15 +650,15 @@ async function retryFailedWarmupTask(id: string) {
 
 async function deleteWarmupTask(id: string) {
   if (taskActionBusyId.value) return
-  const ok = await askConfirm({
-    title: '删除养号任务记录',
-    message: '确定删除此养号任务记录？已完成的互动操作不受影响。',
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok) return
   taskActionBusyId.value = id
   try {
+    const ok = await askConfirm({
+      title: '删除养号任务记录',
+      message: '确定删除此养号任务记录？已完成的互动操作不受影响。',
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok) return
     await api.deleteTask(id)
   } catch (e: any) {
     toast(e.message || '删除养号任务失败', 'error')

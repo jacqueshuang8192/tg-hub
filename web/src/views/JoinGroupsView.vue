@@ -135,30 +135,40 @@ async function createInviteTask() {
   if (parsedInviteTargets.value.length === 0) {
     return toast('请粘贴至少一个被邀请用户的 @username 或数字 ID', 'error')
   }
-  const baseIv = Math.max(1, Number(inviteInterval.value) || 20)
+  const rawIv = Number(inviteInterval.value)
+  if (!Number.isFinite(rawIv) || rawIv < 1 || rawIv > 3600) {
+    return toast('拉人基础间隔需在 1–3600 秒之间', 'error')
+  }
+  const baseIv = Math.floor(rawIv)
   const maxVal =
     inviteIntervalMax.value === '' || inviteIntervalMax.value === null
       ? null
       : Number(inviteIntervalMax.value)
-  if (maxVal !== null && Number.isFinite(maxVal) && maxVal > 0 && maxVal < baseIv) {
-    return toast('拉人间隔随机上限不能小于基础间隔', 'error')
+  if (maxVal !== null) {
+    if (!Number.isFinite(maxVal) || maxVal < 0 || maxVal > 3600) {
+      return toast('拉人间隔随机上限需在 0–3600 秒之间（留空表示固定间隔）', 'error')
+    }
+    if (maxVal > 0 && Math.floor(maxVal) < baseIv) {
+      return toast('拉人间隔随机上限不能小于基础间隔', 'error')
+    }
   }
-  const ok = await askConfirm({
-    title: '确认启动批量拉人进群任务',
-    message: `拉人号池：${ids.length} 个账号（遇 PEER_FLOOD 自动轮转下一健康号）\n目标群组：${inviteGroupLink.value.trim()}\n待邀请名单：${parsedInviteTargets.value.length} 人（用户隐私限制或已在群自动跳过）\n单号日拉人上限：${inviteDailyLimit.value > 0 ? `${inviteDailyLimit.value} 人` : '沿用全局护栏'}`,
-    confirmText: '开始拉人进群',
-  })
-  if (!ok) return
+  const safeDailyLimit = Math.max(0, Math.min(500, Math.floor(Number(inviteDailyLimit.value) || 0)))
   creatingInvite.value = true
   try {
+    const ok = await askConfirm({
+      title: '确认启动批量拉人进群任务',
+      message: `拉人号池：${ids.length} 个账号（遇 PEER_FLOOD 自动轮转下一健康号）\n目标群组：${inviteGroupLink.value.trim()}\n待邀请名单：${parsedInviteTargets.value.length} 人（用户隐私限制或已在群自动跳过）\n单号日拉人上限：${safeDailyLimit > 0 ? `${safeDailyLimit} 人` : '沿用全局护栏'}`,
+      confirmText: '开始拉人进群',
+    })
+    if (!ok) return
     const task = await api.startInviteTask({
       name: inviteTaskName.value.trim() || undefined,
       account_ids: ids,
       group_link: inviteGroupLink.value.trim(),
       targets: parsedInviteTargets.value,
-      interval: Math.max(1, Number(inviteInterval.value) || 20),
-      interval_max: maxVal && maxVal > 0 ? maxVal : null,
-      daily_limit_per_account: Math.max(0, Number(inviteDailyLimit.value) || 0),
+      interval: baseIv,
+      interval_max: maxVal !== null && maxVal > 0 ? Math.floor(maxVal) : null,
+      daily_limit_per_account: safeDailyLimit,
     })
     inviteTaskName.value = ''
     toast('批量拉人进群任务已启动', 'success')
@@ -307,6 +317,12 @@ watch(
     if (syncExcludeMasterId.value && !valid.has(syncExcludeMasterId.value)) {
       syncExcludeMasterId.value = ''
     }
+    if (syncMasterId.value && !valid.has(syncMasterId.value)) {
+      syncMasterId.value = ''
+    }
+    if (precheckProbeAccountId.value && !valid.has(precheckProbeAccountId.value)) {
+      precheckProbeAccountId.value = ''
+    }
   },
   { immediate: true },
 )
@@ -346,6 +362,9 @@ function onLoadLinksFile(e: Event) {
     parseInfo.value = null
     toast(`已载入群链接文件 ${f.name}，可点击「整理去重」标准化`, 'info')
   }
+  reader.onerror = () => {
+    toast(`读取群链接文件「${f.name}」失败，请确认文件可读`, 'error')
+  }
   reader.readAsText(f)
   ;(e.target as HTMLInputElement).value = ''
 }
@@ -364,6 +383,9 @@ function onLoadInviteFile(e: Event) {
       ? `${inviteTargetsText.value.trim()}\n${content}`
       : content
     toast(`已载入待拉人名单 ${f.name}（已识别 ${parsedInviteTargets.value.length} 人）`, 'info')
+  }
+  reader.onerror = () => {
+    toast(`读取拉人名单文件「${f.name}」失败，请确认文件可读`, 'error')
   }
   reader.readAsText(f)
   ;(e.target as HTMLInputElement).value = ''
@@ -452,16 +474,42 @@ function precheckStatusText(status: string): string {
   return '探测异常'
 }
 
-function openScheduleModal() {
-  if (!linksText.value.trim()) return toast('请先填写目标群组/频道链接', 'error')
-  const baseIv = Number(groupInterval.value) || 0
-  const maxValCheck =
+function validateJoinIntervals():
+  | { ok: true; groupIv: number; groupIvMax: number | null; accIv: number }
+  | { ok: false; error: string } {
+  const rawG = Number(groupInterval.value)
+  if (!Number.isFinite(rawG) || rawG < 0 || rawG > 3600) {
+    return { ok: false, error: '单群间隔需在 0–3600 秒之间' }
+  }
+  const groupIv = Math.floor(rawG)
+  const rawMax =
     groupIntervalMax.value === '' || groupIntervalMax.value === null
       ? null
       : Number(groupIntervalMax.value)
-  if (maxValCheck !== null && Number.isFinite(maxValCheck) && maxValCheck > 0 && maxValCheck < baseIv) {
-    return toast('加群随机上限不能小于基础加群间隔', 'error')
+  if (rawMax !== null) {
+    if (!Number.isFinite(rawMax) || rawMax < 0 || rawMax > 3600) {
+      return { ok: false, error: '加群随机上限需在 0–3600 秒之间（留空表示固定间隔）' }
+    }
+    if (rawMax > 0 && Math.floor(rawMax) < groupIv) {
+      return { ok: false, error: '加群随机上限不能小于基础加群间隔' }
+    }
   }
+  const rawAcc = Number(accountInterval.value)
+  if (!Number.isFinite(rawAcc) || rawAcc < 0 || rawAcc > 3600) {
+    return { ok: false, error: '账号切换间隔需在 0–3600 秒之间' }
+  }
+  return {
+    ok: true,
+    groupIv,
+    groupIvMax: rawMax !== null && rawMax > 0 ? Math.floor(rawMax) : null,
+    accIv: Math.floor(rawAcc),
+  }
+}
+
+function openScheduleModal() {
+  if (!linksText.value.trim()) return toast('请先填写目标群组/频道链接', 'error')
+  const checked = validateJoinIntervals()
+  if (!checked.ok) return toast(checked.error, 'error')
   if (taskName.value.trim()) schedName.value = taskName.value.trim()
   if (!schedRunAt.value) {
     const next = new Date(Date.now() + 30 * 60000)
@@ -505,25 +553,18 @@ async function saveJoinSchedule() {
   if (schedKind.value === 'once' && !schedRunAt.value.trim()) {
     return toast('请选择单次定时执行的具体日期和时间', 'error')
   }
-  const baseIv = Number(groupInterval.value) || 0
-  const maxValCheck =
-    groupIntervalMax.value === '' || groupIntervalMax.value === null
-      ? null
-      : Number(groupIntervalMax.value)
-  if (maxValCheck !== null && Number.isFinite(maxValCheck) && maxValCheck > 0 && maxValCheck < baseIv) {
-    return toast('加群随机上限不能小于基础加群间隔', 'error')
+  if (schedKind.value === 'daily' && !schedDailyTime.value.trim()) {
+    return toast('请选择每日定时触发时间', 'error')
   }
+  const checked = validateJoinIntervals()
+  if (!checked.ok) return toast(checked.error, 'error')
   savingSched.value = true
   try {
     const parsed = await api.parseLinks(linksText.value)
     linksText.value = parsed.formatted
-    const maxVal =
-      groupIntervalMax.value === '' || groupIntervalMax.value === null
-        ? null
-        : Number(groupIntervalMax.value)
     const jitter =
       schedKind.value === 'daily'
-        ? Math.max(0, Math.min(180, Number(schedJitter.value) || 0))
+        ? Math.max(0, Math.min(180, Math.floor(Number(schedJitter.value) || 0)))
         : 0
     await api.saveSchedule({
       name: schedName.value.trim(),
@@ -536,15 +577,11 @@ async function saveJoinSchedule() {
         account_ids: tags.length > 0 ? [] : ids,
         account_tags: tags,
         targets: parsed.targets,
-        group_interval: Number.isFinite(Number(groupInterval.value))
-          ? Math.max(0, Number(groupInterval.value))
-          : 10,
-        group_interval_max: maxVal && maxVal > 0 ? maxVal : null,
-        account_interval: Number.isFinite(Number(accountInterval.value))
-          ? Math.max(0, Number(accountInterval.value))
-          : 3,
-        concurrency: Number(concurrency.value) || 1,
-        daily_limit_per_account: Math.max(0, Number(dailyLimitPerAccount.value) || 0),
+        group_interval: checked.groupIv,
+        group_interval_max: checked.groupIvMax,
+        account_interval: checked.accIv,
+        concurrency: Math.max(1, Math.min(5, Math.floor(Number(concurrency.value) || 1))),
+        daily_limit_per_account: Math.max(0, Math.min(1000, Math.floor(Number(dailyLimitPerAccount.value) || 0))),
         shuffle_targets: shuffleTargets.value,
         auto_mute_archive: autoMuteArchive.value,
         jitter_minutes: jitter,
@@ -598,37 +635,25 @@ async function createJoinTask() {
   const ids = Array.from(selectedIds.value).filter((id) => id !== syncExcludeMasterId.value)
   if (ids.length === 0) return toast('请先选择加群账号', 'error')
   if (!linksText.value.trim()) return toast('请填写目标群组/频道链接', 'error')
-  const maxValPre =
-    groupIntervalMax.value === '' || groupIntervalMax.value === null
-      ? null
-      : Number(groupIntervalMax.value)
-  if (
-    maxValPre !== null &&
-    Number.isFinite(maxValPre) &&
-    maxValPre > 0 &&
-    maxValPre < Number(groupInterval.value || 0)
-  ) {
-    return toast('加群随机上限不能小于基础加群间隔', 'error')
-  }
+  const checked = validateJoinIntervals()
+  if (!checked.ok) return toast(checked.error, 'error')
+  const safeConcurrency = Math.max(1, Math.min(5, Math.floor(Number(concurrency.value) || 1)))
+  const safeDailyLimit = Math.max(0, Math.min(1000, Math.floor(Number(dailyLimitPerAccount.value) || 0)))
   creating.value = true
   try {
     const parsed = await api.parseLinks(linksText.value)
     linksText.value = parsed.formatted
-    const maxVal =
-      groupIntervalMax.value === '' || groupIntervalMax.value === null
-        ? null
-        : Number(groupIntervalMax.value)
     const giText =
-      maxVal && maxVal > Number(groupInterval.value)
-        ? `${groupInterval.value} ~ ${maxVal} 秒随机`
-        : `${groupInterval.value} 秒`
-    const extraNotes: string[] = [`并发 ${concurrency.value} 号`]
-    if (dailyLimitPerAccount.value > 0) extraNotes.push(`单号日上限 ${dailyLimitPerAccount.value} 群`)
+      checked.groupIvMax && checked.groupIvMax > checked.groupIv
+        ? `${checked.groupIv} ~ ${checked.groupIvMax} 秒随机`
+        : `${checked.groupIv} 秒`
+    const extraNotes: string[] = [`并发 ${safeConcurrency} 号`]
+    if (safeDailyLimit > 0) extraNotes.push(`单号日上限 ${safeDailyLimit} 群`)
     if (shuffleTargets.value) extraNotes.push('每号随机乱序加群')
     if (autoMuteArchive.value) extraNotes.push('入群自动静音归档')
     const ok = await askConfirm({
       title: '确认创建批量加群任务',
-      message: `${ids.length} 个账号 × ${parsed.count} 个链接（含 ${parsed.folder_count} 个共享文件夹）\n单群间隔 ${giText}，切换账号间隔 ${accountInterval.value} 秒（${extraNotes.join(' · ')}）。\n加群成功后将自动刷新本地已加群缓存，方便直接勾选群发。\n\n停止任务不会退群或撤回已提交的入群申请。`,
+      message: `${ids.length} 个账号 × ${parsed.count} 个链接（含 ${parsed.folder_count} 个共享文件夹）\n单群间隔 ${giText}，切换账号间隔 ${checked.accIv} 秒（${extraNotes.join(' · ')}）。\n加群成功后将自动刷新本地已加群缓存，方便直接勾选群发。\n\n停止任务不会退群或撤回已提交的入群申请。`,
       confirmText: '确认加群',
     })
     if (!ok) return
@@ -636,11 +661,11 @@ async function createJoinTask() {
       name: taskName.value.trim() || undefined,
       account_ids: ids,
       text: linksText.value,
-      group_interval: Number(groupInterval.value),
-      group_interval_max: maxVal && maxVal > 0 ? maxVal : null,
-      account_interval: Number(accountInterval.value),
-      concurrency: Number(concurrency.value) || 1,
-      daily_limit_per_account: Math.max(0, Number(dailyLimitPerAccount.value) || 0),
+      group_interval: checked.groupIv,
+      group_interval_max: checked.groupIvMax,
+      account_interval: checked.accIv,
+      concurrency: safeConcurrency,
+      daily_limit_per_account: safeDailyLimit,
       shuffle_targets: shuffleTargets.value,
       auto_mute_archive: autoMuteArchive.value,
     })
@@ -711,15 +736,15 @@ async function retryFailed(id: string) {
 }
 async function del(id: string) {
   if (taskActionBusy.value) return
-  const ok = await askConfirm({
-    title: '删除加群任务',
-    message: '删除此加群任务及进度记录？已加入的群组不受影响。',
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok) return
   taskActionBusy.value = true
   try {
+    const ok = await askConfirm({
+      title: '删除加群任务',
+      message: '删除此加群任务及进度记录？已加入的群组不受影响。',
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok) return
     await api.deleteTask(id)
   } catch (e: any) {
     toast(e.message, 'error')

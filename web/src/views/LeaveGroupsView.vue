@@ -26,6 +26,7 @@ const starting = ref(false)
 watch(
   () => store.accounts,
   (accs) => {
+    if (accs.length === 0 && !store.authenticated) return
     if (targets.value.length === 0) return
     const valid = new Set(accs.map((a) => a.id))
     const filtered = targets.value.filter((t) => valid.has(t.account_id))
@@ -51,38 +52,38 @@ const leaveEstimateLabel = computed(() => {
 async function startLeave() {
   if (starting.value) return
   if (targets.value.length === 0) return toast('请先选择需要退出的群组 / 频道', 'error')
-  const iv = Number(interval.value)
-  if (!Number.isFinite(iv) || iv < 1 || iv > 86400) {
+  const rawIv = Number(interval.value)
+  if (!Number.isFinite(rawIv) || rawIv < 1 || rawIv > 86400) {
     return toast('基础退群间隔需在 1–86400 秒之间', 'error')
   }
-  const maxVal =
+  const iv = Math.floor(rawIv)
+  const rawMax =
     intervalMax.value === '' || intervalMax.value === null ? null : Number(intervalMax.value)
-  if (maxVal !== null) {
-    if (!Number.isFinite(maxVal) || maxVal < 0 || maxVal > 86400) {
-      return toast('退群间隔随机上限需在 1–86400 秒之间', 'error')
+  if (rawMax !== null) {
+    if (!Number.isFinite(rawMax) || rawMax < 0 || rawMax > 86400) {
+      return toast('退群间隔随机上限需在 0–86400 秒之间（留空表示固定间隔）', 'error')
     }
-    if (maxVal > 0 && maxVal < iv) {
+    if (rawMax > 0 && Math.floor(rawMax) < iv) {
       return toast('退群间隔随机上限不能小于基础退群间隔', 'error')
     }
   }
-  const ivText =
-    maxVal && maxVal > iv
-      ? `${iv} ~ ${maxVal} 秒随机`
-      : `${iv} 秒`
-  const ok = await askConfirm({
-    title: '确认执行批量退群',
-    message: `将退出 ${targets.value.length} 个目标，每次退群后间隔 ${ivText}。\n退出后重新加入可能需要邀请或审核；当前账号为群主的群会自动跳过。`,
-    confirmText: '确认批量退群',
-    danger: true,
-  })
-  if (!ok) return
+  const maxVal = rawMax !== null && rawMax > 0 ? Math.floor(rawMax) : null
+  const ivText = maxVal && maxVal > iv ? `${iv} ~ ${maxVal} 秒随机` : `${iv} 秒`
+  const snapshotTargets = [...targets.value]
   starting.value = true
   try {
+    const ok = await askConfirm({
+      title: '确认执行批量退群',
+      message: `将退出 ${snapshotTargets.length} 个目标，每次退群后间隔 ${ivText}。\n退出后重新加入可能需要邀请或审核；当前账号为群主的群会自动跳过。`,
+      confirmText: '确认批量退群',
+      danger: true,
+    })
+    if (!ok) return
     const task = await api.startLeaveTask({
       name: taskName.value.trim() || undefined,
-      targets: targets.value,
+      targets: snapshotTargets,
       interval: iv,
-      interval_max: maxVal && maxVal > 0 ? maxVal : null,
+      interval_max: maxVal,
     })
     targets.value = []
     taskName.value = ''
@@ -134,15 +135,15 @@ async function retryFailed(id: string) {
 }
 async function del(id: string) {
   if (taskActionBusy.value) return
-  const ok = await askConfirm({
-    title: '删除退群任务记录',
-    message: '确定删除此退群任务记录？已退出的群组不会恢复。',
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok) return
   taskActionBusy.value = true
   try {
+    const ok = await askConfirm({
+      title: '删除退群任务记录',
+      message: '确定删除此退群任务记录？已退出的群组不会恢复。',
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok) return
     await api.deleteTask(id)
   } catch (e: any) {
     toast(e.message, 'error')

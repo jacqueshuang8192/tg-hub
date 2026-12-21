@@ -55,6 +55,7 @@ const taskActionBusyId = ref('')
 watch(
   () => store.accounts,
   (accs) => {
+    if (accs.length === 0 && !store.authenticated) return
     const valid = new Set(accs.map((a) => a.id))
     let changed = false
     const next = new Set<string>()
@@ -182,6 +183,9 @@ function onLoadPoolFile(kind: 'name' | 'about', e: Event) {
       : lines.join('\n')
     toast(`已载入 ${lines.length} 条${kind === 'name' ? '姓名' : '简介'}素材（${f.name}）`, 'success')
   }
+  reader.onerror = () => {
+    toast(`读取素材文件「${f.name}」失败，请确认文件可读`, 'error')
+  }
   reader.readAsText(f)
   input.value = ''
 }
@@ -196,8 +200,12 @@ const exampleUsername = computed(() => {
 })
 
 async function onUploadAvatars(e: Event) {
-  const files = Array.from((e.target as HTMLInputElement).files || [])
-  if (files.length === 0) return
+  const input = e.target as HTMLInputElement
+  const files = Array.from(input.files || [])
+  if (files.length === 0 || uploadingAvatar.value) {
+    input.value = ''
+    return
+  }
   const remaining = Math.max(0, 500 - uploadedAvatars.value.length)
   if (remaining === 0) {
     ;(e.target as HTMLInputElement).value = ''
@@ -233,17 +241,22 @@ async function generateAndCheck() {
   if (generating.value) return
   const ids = Array.from(selectedIds.value)
   if (ids.length === 0) return toast('请先勾选要修改的账号', 'error')
+  const rawLen = Number(length.value)
+  if (!Number.isFinite(rawLen) || rawLen < 5 || rawLen > 32) {
+    return toast('用户名总长度需在 5–32 之间', 'error')
+  }
+  const safeLen = Math.floor(rawLen)
   generating.value = true
   try {
     const gen = await api.generateUsernames(ids, {
       prefix: prefix.value.trim(),
-      length: Number(length.value),
+      length: safeLen,
       suffix_mode: suffixMode.value,
     })
     candidates.value = gen.candidates
     const task = await api.checkUsernames(ids, gen.candidates, {
       prefix: prefix.value.trim(),
-      length: Number(length.value),
+      length: safeLen,
       suffix_mode: suffixMode.value,
     })
     checkTaskId.value = task.id
@@ -257,6 +270,7 @@ async function generateAndCheck() {
 
 async function startApply() {
   if (applying.value) return
+  if (uploadingAvatar.value) return toast('头像正在上传处理中，请稍候完成后再提交', 'info')
   const ids = Array.from(selectedIds.value)
   if (ids.length === 0) return toast('请先勾选账号', 'error')
 
@@ -339,16 +353,16 @@ async function startApply() {
     enableAvatar.value && clearOldAvatars.value
       ? '\n• 已开启「清理历史旧头像」：将先删除账号相册内所有旧头像后再上传新头像（若未传新图则仅清空头像）'
       : ''
-  const iv = Math.max(0, Math.min(86400, Math.round(Number(intervalSecs.value) || 0)))
+  const iv = Math.max(0, Math.min(86400, Math.floor(Number(intervalSecs.value) || 0)))
   const customName = taskName.value.trim()
-  const ok = await askConfirm({
-    title: '确认批量修改资料',
-    message: `即将修改所选的 ${ids.length} 个 Telegram 账号资料（账号间隔 ${iv} 秒）。\n\n已启用的多行资料库/多头像池将按「${randomizeOrder.value ? '随机抽样' : '顺序轮换'}」分配给各账号防同质化，未勾选项目保持原样。${clearHint}`,
-    confirmText: '确认执行修改',
-  })
-  if (!ok) return
   applying.value = true
   try {
+    const ok = await askConfirm({
+      title: '确认批量修改资料',
+      message: `即将修改所选的 ${ids.length} 个 Telegram 账号资料（账号间隔 ${iv} 秒）。\n\n已启用的多行资料库/多头像池将按「${randomizeOrder.value ? '随机抽样' : '顺序轮换'}」分配给各账号防同质化，未勾选项目保持原样。${clearHint}`,
+      confirmText: '确认执行修改',
+    })
+    if (!ok) return
     const task = await api.applyProfile(ids, plan, iv, customName || undefined)
     taskName.value = ''
     toast('已启动批量修改资料任务', 'success')
@@ -420,15 +434,15 @@ async function cloneProfileTask(id: string) {
 
 async function deleteProfileTask(id: string) {
   if (taskActionBusyId.value) return
-  const ok = await askConfirm({
-    title: '删除任务记录',
-    message: '确定删除此资料修改/用户名检测任务记录？已修改的账号资料不受影响。',
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok) return
   taskActionBusyId.value = id
   try {
+    const ok = await askConfirm({
+      title: '删除任务记录',
+      message: '确定删除此资料修改/用户名检测任务记录？已修改的账号资料不受影响。',
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok) return
     await api.deleteTask(id)
   } catch (e: any) {
     toast(e.message || '删除任务失败', 'error')
@@ -724,7 +738,7 @@ async function deleteProfileTask(id: string) {
                 <span class="mt-0.5 text-[11px] text-[var(--muted)]">
                   已传 {{ uploadedAvatars.length }} 张 · 自动居中裁切为正方形 JPEG，多图按账号自动分发
                 </span>
-                <input type="file" multiple accept="image/*" class="hidden" @change="onUploadAvatars" />
+                <input type="file" multiple accept="image/*" class="hidden" :disabled="uploadingAvatar" @change="onUploadAvatars" />
               </label>
             </div>
           </div>
@@ -808,7 +822,7 @@ async function deleteProfileTask(id: string) {
             <span v-if="profileEstimateLabel" class="badge badge-gray tabular-nums">
               {{ profileEstimateLabel }}
             </span>
-            <button class="btn btn-primary" :disabled="selectedIds.size === 0 || applying" @click="startApply">
+            <button class="btn btn-primary" :disabled="selectedIds.size === 0 || applying || uploadingAvatar" @click="startApply">
               {{ applying ? '提交中…' : `开始批量修改资料（${selectedIds.size} 个账号）` }}
             </button>
           </div>
