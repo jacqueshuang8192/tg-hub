@@ -2914,6 +2914,7 @@ impl MysqlStore {
         &self,
         snap: SqliteSnapshot,
         admin_username: &str,
+        uploads_dir: Option<&std::path::Path>,
     ) -> AppResult<SqliteMigrationReport> {
         let mut report = SqliteMigrationReport::default();
 
@@ -2959,14 +2960,18 @@ impl MysqlStore {
             report.target_presets += 1;
         }
 
-        for job in &snap.scheduled_jobs {
-            self.upsert_scheduled_job(job)?;
-            report.scheduled_jobs += 1;
+        for job in snap.scheduled_jobs {
+            if let Some(safe_job) = Storage::sanitize_restored_job(job, uploads_dir) {
+                self.upsert_scheduled_job(&safe_job)?;
+                report.scheduled_jobs += 1;
+            }
         }
 
-        for rule in &snap.auto_reply_rules {
-            self.upsert_auto_reply_rule(rule)?;
-            report.auto_reply_rules += 1;
+        for rule in snap.auto_reply_rules {
+            if let Some(safe_rule) = Storage::sanitize_restored_rule(rule, uploads_dir) {
+                self.upsert_auto_reply_rule(&safe_rule)?;
+                report.auto_reply_rules += 1;
+            }
         }
 
         for user in snap.panel_users {
@@ -3138,14 +3143,15 @@ impl MysqlStore {
                 .flatten()
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
-            for p in &snap.relay_presets {
-                if p.id.trim().is_empty() || p.name.trim().is_empty() {
-                    continue;
-                }
+            for p in snap
+                .relay_presets
+                .into_iter()
+                .filter_map(Storage::sanitize_restored_relay_preset)
+            {
                 if let Some(pos) = merged.iter().position(|x| x.id == p.id) {
-                    merged[pos] = p.clone();
+                    merged[pos] = p;
                 } else {
-                    merged.push(p.clone());
+                    merged.push(p);
                 }
                 report.relay_presets += 1;
             }
@@ -3167,14 +3173,15 @@ impl MysqlStore {
                 .flatten()
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
-            for ann in &snap.group_annotations {
-                if ann.group_id == 0 {
-                    continue;
-                }
+            for ann in snap
+                .group_annotations
+                .into_iter()
+                .filter_map(Storage::sanitize_restored_group_annotation)
+            {
                 if let Some(pos) = merged.iter().position(|x| x.group_id == ann.group_id) {
-                    merged[pos] = ann.clone();
+                    merged[pos] = ann;
                 } else {
-                    merged.push(ann.clone());
+                    merged.push(ann);
                 }
                 report.group_annotations += 1;
             }

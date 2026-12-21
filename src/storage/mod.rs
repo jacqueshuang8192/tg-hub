@@ -553,12 +553,31 @@ impl Storage {
     }
 
     /// 将本地 SQLite + JSONL 数据幂等迁移至当前激活的 MySQL 数据库（按主管理员用户名剔除重名子账号并校验角色/哈希/外键完整性）。
+    #[allow(dead_code)]
     pub fn migrate_from_sqlite_for_admin(
         &self,
         db_path: &Path,
         dedup_db_path: &Path,
         logs_path: &Path,
         admin_username: &str,
+    ) -> AppResult<SqliteMigrationReport> {
+        self.migrate_from_sqlite_for_admin_with_uploads(
+            db_path,
+            dedup_db_path,
+            logs_path,
+            admin_username,
+            None,
+        )
+    }
+
+    /// 将本地 SQLite + JSONL 数据幂等迁移至当前激活的 MySQL 数据库，并在指定 `uploads_dir` 时同步校验定时任务与自动回复规则的上传路径沙箱边界。
+    pub fn migrate_from_sqlite_for_admin_with_uploads(
+        &self,
+        db_path: &Path,
+        dedup_db_path: &Path,
+        logs_path: &Path,
+        admin_username: &str,
+        uploads_dir: Option<&Path>,
     ) -> AppResult<SqliteMigrationReport> {
         let DbBackend::Mysql(mysql) = &self.backend else {
             return Err(AppError::bad_request(
@@ -571,7 +590,7 @@ impl Storage {
             ));
         }
         let snap = SqliteStore::read_snapshot(db_path, dedup_db_path, logs_path)?;
-        mysql.import_sqlite_snapshot(snap, admin_username)
+        mysql.import_sqlite_snapshot(snap, admin_username, uploads_dir)
     }
 
     /// 生成适配当前存储后端的整库备份 ZIP（SQLite 优先使用 `VACUUM INTO` 原子热备份快照；MySQL 生成全量 JSON 快照包）。
@@ -603,17 +622,17 @@ impl Storage {
                 let target_presets = mysql.list_target_presets()?;
                 let scheduled_jobs = mysql.list_scheduled_jobs()?;
                 let auto_reply_rules = mysql.list_auto_reply_rules()?;
-                let panel_users = mysql.list_panel_users().unwrap_or_default();
+                let panel_users = mysql.list_panel_users()?;
                 let tasks = mysql.list_tasks(None)?;
                 let task_items = mysql.list_all_task_items()?;
                 let dedup = mysql.list_all_dedup_entries()?;
                 let logs = mysql.read_logs(50_000)?;
-                let daily_quotas = mysql.list_all_daily_quotas().unwrap_or_default();
-                let lead_pool = mysql.list_all_leads().unwrap_or_default();
-                let dialog_notes = mysql.list_all_dialog_notes().unwrap_or_default();
-                let proxy_pool = mysql.list_proxy_pool().unwrap_or_default();
-                let knowledge_base = mysql.list_kb_entries().unwrap_or_default();
-                let api_keys = mysql.list_api_keys().unwrap_or_default();
+                let daily_quotas = mysql.list_all_daily_quotas()?;
+                let lead_pool = mysql.list_all_leads()?;
+                let dialog_notes = mysql.list_all_dialog_notes()?;
+                let proxy_pool = mysql.list_proxy_pool()?;
+                let knowledge_base = mysql.list_kb_entries()?;
+                let api_keys = mysql.list_api_keys()?;
                 let relay_presets: Vec<crate::models::RelayPreset> = mysql
                     .get_meta_value("relay_presets_json")
                     .ok()
@@ -1202,6 +1221,8 @@ impl Storage {
         settings.new_account_protect_days = settings.new_account_protect_days.min(365);
         settings.new_account_quota_percent = settings.new_account_quota_percent.clamp(10, 100);
         settings.archive_exclusions.truncate(2_000);
+        settings.notify_events.truncate(50);
+        settings.event_webhook_events.truncate(50);
         settings.translate_api_url = settings.translate_api_url.trim().to_string();
         if crate::notify::validate_webhook_url(&settings.translate_api_url).is_err() {
             settings.translate_api_url = "https://api.openai.com/v1/chat/completions".into();
@@ -1214,11 +1235,17 @@ impl Storage {
         settings
     }
 
-    /// 清理待恢复的定时计划：仅放行受支持的类型，且若指定了 `uploads_dir` 则剥离沙箱外的图片/附件路径，防越权读取宿主文件。
-    fn sanitize_restored_job(
+    /// 清理待恢复/迁移的定时计划：校验非空 ID/名称/调度时间、仅放行受支持的类型，限制多图轮播池上限为 100，
+    /// 且若指定了 `uploads_dir` 则剥离沙箱外的图片/附件路径，防越权读取宿主文件。
+    pub(crate) fn sanitize_restored_job(
         mut job: ScheduledJob,
         uploads_dir: Option<&Path>,
     ) -> Option<ScheduledJob> {
+        job.id = job.id.trim().chars().take(128).collect();
+        job.name = job.name.trim().chars().take(120).collect();
+        if job.id.is_empty() || job.name.is_empty() {
+            return None;
+        }
         if !matches!(
             job.job_type.as_str(),
             "broadcast"
@@ -1233,13 +1260,28 @@ impl Storage {
         {
             return None;
         }
-        if let Some(dir) = uploads_dir {
-            if matches!(job.job_type.as_str(), "broadcast" | "lead_followup") {
-                if let Some(content) = job
-                    .payload
-                    .get_mut("content")
-                    .and_then(|v| v.as_object_mut())
-                {
+        if job.schedule_kind == "daily" {
+            job.daily_time = job.daily_time.trim().to_string();
+            if chrono::NaiveTime::parse_from_str(&job.daily_time, "%H:%M").is_err() {
+                return None;
+            }
+        } else {
+            job.run_at = job.run_at.trim().replace('T', " ");
+            let valid_once =
+                chrono::NaiveDateTime::parse_from_str(&job.run_at, "%Y-%m-%d %H:%M").is_ok()
+                    || chrono::NaiveDateTime::parse_from_str(&job.run_at, "%Y-%m-%d %H:%M:%S")
+                        .is_ok();
+            if !valid_once {
+                return None;
+            }
+        }
+        if matches!(job.job_type.as_str(), "broadcast" | "lead_followup") {
+            if let Some(content) = job
+                .payload
+                .get_mut("content")
+                .and_then(|v| v.as_object_mut())
+            {
+                if let Some(dir) = uploads_dir {
                     for key in ["image_path", "file_path"] {
                         if let Some(p) = content.get(key).and_then(|v| v.as_str()) {
                             let trimmed = p.trim();
@@ -1261,13 +1303,24 @@ impl Storage {
                         });
                     }
                 }
+                if let Some(arr) = content.get_mut("image_paths").and_then(|v| v.as_array_mut()) {
+                    arr.truncate(100);
+                }
             }
         }
         Some(job)
     }
 
-    /// 清理待恢复的自动回复规则：若配图或附件路径逃逸 `uploads_dir` 沙箱则自动置空，并规范化匹配/富文本模式与自动标签。
-    fn sanitize_restored_rule(mut rule: AutoReplyRule, uploads_dir: Option<&Path>) -> AutoReplyRule {
+    /// 清理待恢复/迁移的自动回复规则：校验非空 ID/名称并限长；若配图或附件路径逃逸 `uploads_dir` 沙箱则自动置空，并规范化匹配/富文本模式与自动标签。
+    pub(crate) fn sanitize_restored_rule(
+        mut rule: AutoReplyRule,
+        uploads_dir: Option<&Path>,
+    ) -> Option<AutoReplyRule> {
+        rule.id = rule.id.trim().chars().take(128).collect();
+        rule.name = rule.name.trim().chars().take(120).collect();
+        if rule.id.is_empty() || rule.name.is_empty() {
+            return None;
+        }
         if let Some(dir) = uploads_dir {
             if let Some(img) = &rule.image_path {
                 let trimmed = img.trim();
@@ -1326,7 +1379,7 @@ impl Storage {
         ) {
             rule.auto_lead_status.clear();
         }
-        rule
+        Some(rule)
     }
 
     /// 规范化恢复出的标签列表（去前导 `#`、去重、单条截断 32 字符，上限 20 条）。
@@ -1790,9 +1843,10 @@ impl Storage {
             if let Some(bytes) = read_entry(&mut archive, "auto_reply_rules.json")? {
                 if let Ok(list) = serde_json::from_slice::<Vec<AutoReplyRule>>(&bytes) {
                     for rule in list {
-                        let safe_rule = Self::sanitize_restored_rule(rule, uploads_dir);
-                        if self.upsert_auto_reply_rule(&safe_rule).is_ok() {
-                            report.auto_reply_rules += 1;
+                        if let Some(safe_rule) = Self::sanitize_restored_rule(rule, uploads_dir) {
+                            if self.upsert_auto_reply_rule(&safe_rule).is_ok() {
+                                report.auto_reply_rules += 1;
+                            }
                         }
                     }
                 }
@@ -2011,9 +2065,10 @@ impl Storage {
         }
         report.dedup_entries += self.dedup_import_batch(&snap.dedup_entries)?;
         for rule in snap.auto_reply_rules {
-            let safe_rule = Self::sanitize_restored_rule(rule, uploads_dir);
-            if self.upsert_auto_reply_rule(&safe_rule).is_ok() {
-                report.auto_reply_rules += 1;
+            if let Some(safe_rule) = Self::sanitize_restored_rule(rule, uploads_dir) {
+                if self.upsert_auto_reply_rule(&safe_rule).is_ok() {
+                    report.auto_reply_rules += 1;
+                }
             }
         }
         for mut user in snap.panel_users {
@@ -3956,7 +4011,7 @@ pub fn clean_cache_dirs_with_protected(
                 }
             }
         } else {
-            let max_age = Duration::from_secs(max_days.max(1) * 86400);
+            let max_age = Duration::from_secs(max_days.max(1).saturating_mul(86400));
             let mut kept = Vec::new();
             let mut kept_bytes = 0u64;
             for (p, sz, mtime) in entries {
@@ -3971,7 +4026,7 @@ pub fn clean_cache_dirs_with_protected(
                     kept.push((p, sz, mtime));
                 }
             }
-            let cap_bytes = max_mb.max(10) * 1024 * 1024;
+            let cap_bytes = max_mb.max(10).saturating_mul(1024 * 1024);
             if kept_bytes > cap_bytes {
                 kept.sort_by_key(|(_, _, mt)| *mt);
                 for (p, sz, _) in kept {
@@ -3990,7 +4045,7 @@ pub fn clean_cache_dirs_with_protected(
 
     if let Some(days) = clean_stale_uploads_days {
         if uploads_dir.is_dir() {
-            let max_age = Duration::from_secs(days * 86400);
+            let max_age = Duration::from_secs(days.saturating_mul(86400));
             if let Ok(rd) = std::fs::read_dir(uploads_dir) {
                 for e in rd.flatten() {
                     let Ok(ft) = e.file_type() else {

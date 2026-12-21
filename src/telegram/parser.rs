@@ -455,6 +455,9 @@ pub fn validate_broadcast_content(content: &BroadcastContent, allow_photo: bool)
             Ok(())
         }
         "photo" if allow_photo => {
+            if content.image_paths.len() > 100 {
+                return Err(AppError::bad_request("图片轮播池最多支持 100 张图片。"));
+            }
             let has_single = content
                 .image_path
                 .as_deref()

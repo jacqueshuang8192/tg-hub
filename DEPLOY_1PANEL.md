@@ -238,9 +238,9 @@ location ^~ / {
 
 ## 五、Telegram 网络代理连通配置（如服务器无法直连 Telegram）
 
-1. **海外服务器（美/欧/日/新等）**：在 Web **「软件设置 → 全局代理」** 保持「直连模式」，点击 **「测试连通性」** 验证到 Telegram DC2 延迟即可。
+1. **海外服务器（美/欧/日/新等）**：在 Web **「系统设置 → 全局代理」** 保持「直连模式」，点击 **「测试连通性」** 验证到 Telegram DC2 延迟即可。
 2. **国内或受限网络服务器**：
-   - **外部 SOCKS5 / HTTP 代理**：直接在 Web **「软件设置 → 全局代理」** 或单账号代理填写即可。
+   - **外部 SOCKS5 / HTTP 代理**：直接在 Web **「系统设置 → 全局代理」** 或单账号代理填写即可。
    - **复用宿主机代理（Mihomo / Clash / Sing-box / Xray）**：
      1. 宿主机代理开启 `allow-lan: true`（监听 `0.0.0.0:<端口>`）；
      2. 在 1Panel **「主机 → 防火墙」** 仅对 Docker 内网段（如 `172.16.0.0/12`）放行该端口，**切勿对 `0.0.0.0/0` 公网裸露无鉴权代理端口**；
@@ -277,10 +277,10 @@ location ^~ / {
 ### 3. 监控采集与 Open API / Webhook 对接
 
 - **存活探针（公开接口）**：`GET /api/health` 返回服务状态、数据库引擎与运行时长，可直接接入 1Panel 监控或 Uptime Kuma。
-- **运行指标（管理员 / API Key）**：在 **「软件设置 → 开放 API Key」** 创建 `admin` 角色的长期密钥（`tghub_...`）后，可通过请求头 `X-API-Key: tghub_...` 采集：
+- **运行指标（管理员 / API Key）**：在 **「系统设置 → 开放 API Key」** 创建 `admin` 角色的长期密钥（`tghub_...`）后，可通过请求头 `X-API-Key: tghub_...` 采集：
   - JSON 指标：`GET /api/system/metrics`（涵盖账号健康统计、运行任务数、MTProto 连接池水位、代理池健康度、CRM 线索漏斗、防重账本与近期 Webhook 投递统计）
   - Prometheus 指标：`GET /api/system/metrics?format=prometheus`（原生 `text/plain; version=0.0.4`，可直接供 Prometheus / Grafana 抓取）
-- **出站业务事件 Webhook**：在 **「软件设置 → 出站业务事件 Webhook」** 配置接收端地址与密钥，服务端会自动附带 `X-TGHub-Signature: sha256=<HMAC>` 请求头推送 `inbound_dm`、`lead_created`、`lead_status_changed`、`task_finished`、`account_error` 等结构化 JSON 事件，并可在「投递流水」中查看最近 50 条投递记录并一键重放。
+- **出站业务事件 Webhook**：在 **「系统设置 → 出站业务事件 Webhook」** 配置接收端地址与密钥，服务端会自动附带 `X-TGHub-Signature: sha256=<HMAC>` 请求头推送 `inbound_dm`、`lead_created`、`lead_status_changed`、`task_finished`、`account_error` 等结构化 JSON 事件，并可在「投递流水」中查看最近 50 条投递记录并一键重放。
 
 ---
 

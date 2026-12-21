@@ -473,6 +473,11 @@ pub fn validate_content_upload_paths(
 ) -> crate::error::AppResult<()> {
     match content.kind.as_str() {
         "photo" => {
+            if content.image_paths.len() > 100 {
+                return Err(crate::error::AppError::bad_request(
+                    "图片轮播池最多支持 100 张图片",
+                ));
+            }
             for p in &content.image_paths {
                 if !p.trim().is_empty() {
                     let _ = resolve_safe_upload_path(uploads_dir, p)?;
@@ -501,6 +506,11 @@ pub fn validate_profile_upload_paths(
     uploads_dir: &Path,
     plan: &crate::models::ProfilePlan,
 ) -> crate::error::AppResult<()> {
+    if plan.avatar_paths.len() > 500 {
+        return Err(crate::error::AppError::bad_request(
+            "头像池最多支持 500 张图片",
+        ));
+    }
     for p in &plan.avatar_paths {
         if !p.trim().is_empty() {
             let _ = resolve_safe_upload_path(uploads_dir, p)?;

@@ -35203,3 +35203,152 @@ fn test_r203_sqlite_0600_backup_sanitizers_and_twofa_ephemeral() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_r204_backup_migration_sanitizers_upload_caps_and_overflow_guards() {
+    use crate::config::{validate_content_upload_paths, validate_profile_upload_paths};
+    use crate::models::{AppSettings, AutoReplyRule, BroadcastContent, ProfilePlan, ScheduledJob};
+    use crate::storage::{Storage, clean_cache_dirs_with_protected};
+    use crate::telegram::parser::validate_broadcast_content;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "tg-hub-r204-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let uploads = tmp.join("uploads");
+    let media = tmp.join("media");
+    std::fs::create_dir_all(&uploads).unwrap();
+    std::fs::create_dir_all(&media).unwrap();
+    let img = uploads.join("ok.png");
+    std::fs::write(&img, b"fake").unwrap();
+    let img_str = img.to_string_lossy().to_string();
+
+    // 1. sanitize_restored_job rejects empty id/name & bad schedule times, caps image_paths at 100
+    let base_job = ScheduledJob {
+        id: "r204-job".into(),
+        name: "正常计划".into(),
+        job_type: "broadcast".into(),
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "09:30".into(),
+        enabled: true,
+        payload: serde_json::json!({
+            "content": {
+                "kind": "photo",
+                "text": "hi",
+                "image_paths": vec![img_str.clone(); 130],
+            }
+        }),
+        last_run_at: String::new(),
+        last_status: String::new(),
+        created_at: "2026-12-22 00:00:00".into(),
+        updated_at: "2026-12-22 00:00:00".into(),
+    };
+    let mut empty_id_job = base_job.clone();
+    empty_id_job.id = "   ".into();
+    assert!(Storage::sanitize_restored_job(empty_id_job, Some(&uploads)).is_none());
+
+    let mut bad_daily_job = base_job.clone();
+    bad_daily_job.daily_time = "25:99".into();
+    assert!(Storage::sanitize_restored_job(bad_daily_job, Some(&uploads)).is_none());
+
+    let mut bad_once_job = base_job.clone();
+    bad_once_job.schedule_kind = "once".into();
+    bad_once_job.run_at = "not-a-datetime".into();
+    assert!(Storage::sanitize_restored_job(bad_once_job, Some(&uploads)).is_none());
+
+    let clean_job = Storage::sanitize_restored_job(base_job, Some(&uploads)).unwrap();
+    assert_eq!(
+        clean_job.payload["content"]["image_paths"]
+            .as_array()
+            .unwrap()
+            .len(),
+        100
+    );
+
+    // 2. sanitize_restored_rule rejects empty id/name & caps oversized id/name
+    let base_rule = AutoReplyRule {
+        id: "r".repeat(200),
+        name: "名".repeat(160),
+        enabled: true,
+        priority: 10,
+        match_mode: "contains".into(),
+        keywords: vec!["hi".into()],
+        exclude_keywords: vec![],
+        reply_text: "ok".into(),
+        parse_mode: "plain".into(),
+        image_path: None,
+        file_path: None,
+        no_webpage: false,
+        notify_on_hit: false,
+        cooldown_minutes: 5,
+        ai_enabled: false,
+        ai_prompt: String::new(),
+        auto_lead_tag: String::new(),
+        auto_lead_status: String::new(),
+        auto_assign_to: String::new(),
+        created_at: "2026-12-22 00:00:00".into(),
+        updated_at: "2026-12-22 00:00:00".into(),
+    };
+    let mut empty_rule = base_rule.clone();
+    empty_rule.id = "".into();
+    assert!(Storage::sanitize_restored_rule(empty_rule, None).is_none());
+    let mut empty_name_rule = base_rule.clone();
+    empty_name_rule.name = "  ".into();
+    assert!(Storage::sanitize_restored_rule(empty_name_rule, None).is_none());
+    let clean_rule = Storage::sanitize_restored_rule(base_rule, None).unwrap();
+    assert_eq!(clean_rule.id.chars().count(), 128);
+    assert_eq!(clean_rule.name.chars().count(), 120);
+
+    // 3. Broadcast image_paths (>100) and Profile avatar_paths (>500) caps
+    let over_content = BroadcastContent {
+        kind: "photo".into(),
+        text: "caption".into(),
+        image_path: None,
+        image_paths: vec![img_str.clone(); 101],
+        file_path: None,
+        file_name: String::new(),
+        link: String::new(),
+        parse_mode: "plain".into(),
+        drop_author: false,
+        no_webpage: false,
+        silent: false,
+    };
+    assert!(validate_broadcast_content(&over_content, true).is_err());
+    assert!(validate_content_upload_paths(&uploads, &over_content).is_err());
+
+    let over_plan = ProfilePlan {
+        first_name: None,
+        last_name: String::new(),
+        about: None,
+        avatar_path: None,
+        usernames: Default::default(),
+        first_names: vec![],
+        abouts: vec![],
+        avatar_paths: vec![img_str; 501],
+        randomize_order: false,
+        clear_old_avatars: false,
+    };
+    assert!(validate_profile_upload_paths(&uploads, &over_plan).is_err());
+
+    // 4. sanitize_restored_settings caps event arrays & clean_cache_dirs avoids u64 overflow
+    let mut s = AppSettings::default();
+    s.notify_events = vec!["task_done".into(); 90];
+    s.event_webhook_events = vec!["inbound_dm".into(); 80];
+    let clean_s = Storage::sanitize_restored_settings(s);
+    assert_eq!(clean_s.notify_events.len(), 50);
+    assert_eq!(clean_s.event_webhook_events.len(), 50);
+
+    let (removed, freed) = clean_cache_dirs_with_protected(
+        &media,
+        &uploads,
+        u64::MAX,
+        u64::MAX,
+        false,
+        Some(u64::MAX),
+        None,
+    );
+    assert_eq!((removed, freed), (0, 0));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

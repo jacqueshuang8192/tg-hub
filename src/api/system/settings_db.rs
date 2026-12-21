@@ -683,10 +683,17 @@ pub async fn migrate_from_sqlite_handler(
     let db_path = state.config.db_path();
     let dedup_path = state.config.dedup_db_path();
     let logs_path = state.config.logs_path();
+    let uploads_dir = state.config.uploads_dir();
     let admin_username = state.config.admin_username.clone();
 
     let report = tokio::task::spawn_blocking(move || {
-        storage.migrate_from_sqlite_for_admin(&db_path, &dedup_path, &logs_path, &admin_username)
+        storage.migrate_from_sqlite_for_admin_with_uploads(
+            &db_path,
+            &dedup_path,
+            &logs_path,
+            &admin_username,
+            Some(&uploads_dir),
+        )
     })
     .await
     .map_err(|e| AppError::internal(format!("SQLite 迁移线程异常: {e}")))??;
