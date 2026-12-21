@@ -19,8 +19,8 @@ mod warmup_tasks;
 
 #[cfg(test)]
 pub(crate) use account_tasks::{
-    restriction_check_final_status, run_security_harden, security_harden_item_outcome,
-    seed_username_check_state,
+    proxy_check_final_status, restriction_check_final_status, run_security_harden,
+    security_harden_item_outcome, seed_username_check_state,
 };
 #[cfg(test)]
 pub(crate) use group_tasks::{
@@ -73,7 +73,7 @@ pub use relay_tasks::{
 pub(crate) use relay_tasks::{
     apply_relay_text_pipeline, compute_backfill_watermark, compute_relay_poll_sleep_secs,
     format_relay_item_key, group_relay_units, resolve_standby_peer, run_channel_relay,
-    should_commit_relay_poll, should_skip_empty_relay_unit,
+    sanitize_relay_document_filename, should_commit_relay_poll, should_skip_empty_relay_unit,
 };
 pub use warmup_tasks::{WarmupTaskConfig, prune_warmup_runs_for_accounts};
 #[cfg(test)]

@@ -99,7 +99,15 @@ pub(crate) async fn run_profile_edit(
             avatar_jpegs.push(Arc::clone(cached));
             continue;
         }
-        match tokio::fs::metadata(&safe_path).await {
+        let meta_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                mgr.finish_worker(task, "已停止", "批量修改已在头像预处理阶段停止，未修改资料");
+                return;
+            }
+            r = tokio::fs::metadata(&safe_path) => r,
+        };
+        match meta_res {
             Ok(meta) if meta.len() == 0 || meta.len() > 25 * 1024 * 1024 => {
                 mgr.finish_worker(task, "异常结束", "头像文件为空或超过 25 MB 上限");
                 return;
@@ -110,10 +118,19 @@ pub(crate) async fn run_profile_edit(
             }
             Ok(_) => {}
         }
-        match tokio::fs::read(&safe_path).await {
+        let read_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                mgr.finish_worker(task, "已停止", "批量修改已在头像预处理阶段停止，未修改资料");
+                return;
+            }
+            r = tokio::fs::read(&safe_path) => r,
+        };
+        match read_res {
             Ok(raw) => {
                 // 将头像居中裁剪与 JPEG 编码卸载至阻塞线程池，并响应手动取消信号
                 let jpeg_res = tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => {
                         mgr.finish_worker(task, "已停止", "批量修改已在头像预处理阶段停止，未修改资料");
                         return;

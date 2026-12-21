@@ -38630,3 +38630,150 @@ fn test_round234_storage_dsn_permissions_lead_status_and_migration_hardening() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round236_workers_and_scheduler_hardening() {
+    use crate::models::{TaskKind, TaskRecord};
+    use crate::scheduler::short_task_id;
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::{
+        CleanDialogsTaskConfig, SecurityHardenTaskConfig, SpamAppealTaskConfig,
+        proxy_check_final_status, run_clean_dialogs, run_security_harden, run_spam_appeal,
+        sanitize_relay_document_filename, security_harden_item_outcome,
+    };
+    use crate::telegram::history_ops::HistoryClientPool;
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    // 1. proxy_check_final_status：测速或故障切换阶段被取消一律记「已停止」
+    assert_eq!(proxy_check_final_status(true, 0, 0), "已停止");
+    assert_eq!(proxy_check_final_status(true, 3, 2), "已停止");
+    assert_eq!(proxy_check_final_status(false, 2, 1), "完成（有失败）");
+    assert_eq!(proxy_check_final_status(false, 2, 0), "已完成");
+    assert_eq!(proxy_check_final_status(false, 0, 0), "已完成");
+
+    // 2. security_harden_item_outcome：空加固项不得误报「成功: 已完成：」
+    let (st_empty, note_empty) = security_harden_item_outcome(false, &[], &[]);
+    assert_eq!(st_empty, "跳过");
+    assert!(note_empty.contains("未配置任何安全加固项"));
+
+    // 3. sanitize_relay_document_filename：路径穿越/控制字符/空值全部清洗或安全回退
+    assert_eq!(
+        sanitize_relay_document_filename(Some("../../etc/passwd"), 42),
+        "passwd"
+    );
+    assert_eq!(
+        sanitize_relay_document_filename(Some("C:\\evil\\a\0b\r\n.pdf"), 42),
+        "ab.pdf"
+    );
+    assert_eq!(
+        sanitize_relay_document_filename(Some(".."), 42),
+        "relay_42.bin"
+    );
+    assert_eq!(sanitize_relay_document_filename(None, 99), "relay_99.bin");
+
+    // 4. short_task_id：短 ID 与多字节 UTF-8 不 panic
+    assert_eq!(short_task_id("12345678-abcd"), "12345678");
+    assert_eq!(short_task_id("abc"), "abc");
+    assert_eq!(short_task_id(""), "");
+    assert_eq!(short_task_id("定时任务编号测试超长"), "定时任务编号测试");
+
+    // 5. run_security_harden 空操作项早退 + TwofaSecretGuard 立即擦除内存凭据；
+    //    run_spam_appeal / run_clean_dialogs 空 account_ids 立即返回「异常结束」
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r236_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.db"),
+            tmp.join("dedup.db"),
+            tmp.join("logs.db"),
+        )
+        .unwrap(),
+    );
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let pool = Arc::new(HistoryClientPool::new());
+    let mgr = TaskManager::new(Arc::clone(&storage), tmp.join("uploads"), pool, sse_tx);
+    let now = now_str();
+    let mk_task = |id: &str, kind: TaskKind, cfg: serde_json::Value| TaskRecord {
+        id: id.into(),
+        name: id.into(),
+        kind,
+        status: "执行中".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 0,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: cfg,
+        stats: serde_json::json!({}),
+    };
+
+    let cancel = CancellationToken::new();
+    let secret_tok = mgr.store_ephemeral_twofa_secret("cur".into(), "next".into());
+    assert!(mgr.get_ephemeral_twofa_secret(&secret_tok).is_some());
+    let empty_sec_cfg = SecurityHardenTaskConfig {
+        account_ids: vec!["acc_1".into()],
+        hide_phone: false,
+        restrict_group_invite: false,
+        hide_last_seen: false,
+        hide_forwards: false,
+        kick_other_devices: false,
+        set_twofa: false,
+        twofa_secret_id: Some(secret_tok.clone()),
+        twofa_hint: String::new(),
+        interval: 1,
+        concurrency: 1,
+    };
+    let mut t_sec = mk_task(
+        "r236-sec-empty",
+        TaskKind::SecurityHarden,
+        serde_json::to_value(&empty_sec_cfg).unwrap(),
+    );
+    storage.create_task(&t_sec).unwrap();
+    run_security_harden(&mgr, &mut t_sec, &HashSet::new(), &cancel).await;
+    assert_eq!(t_sec.status, "异常结束");
+    assert!(t_sec.summary.contains("未启用任何安全加固操作项"));
+    assert!(
+        mgr.get_ephemeral_twofa_secret(&secret_tok).is_none(),
+        "ephemeral 2FA secret must be erased even on early empty-flags exit"
+    );
+
+    let empty_appeal_cfg = SpamAppealTaskConfig {
+        account_ids: vec![],
+        appeal_text: String::new(),
+        interval: 5,
+    };
+    let mut t_appeal = mk_task(
+        "r236-appeal-empty",
+        TaskKind::SpamAppeal,
+        serde_json::to_value(&empty_appeal_cfg).unwrap(),
+    );
+    storage.create_task(&t_appeal).unwrap();
+    run_spam_appeal(&mgr, &mut t_appeal, &HashSet::new(), &cancel).await;
+    assert_eq!(t_appeal.status, "异常结束");
+    assert!(t_appeal.summary.contains("未选择"));
+
+    let empty_clean_cfg = CleanDialogsTaskConfig {
+        account_ids: vec![],
+        scope: "deleted_users".into(),
+        revoke: false,
+        max_per_account: 50,
+    };
+    let mut t_clean = mk_task(
+        "r236-clean-empty",
+        TaskKind::CleanDialogs,
+        serde_json::to_value(&empty_clean_cfg).unwrap(),
+    );
+    storage.create_task(&t_clean).unwrap();
+    run_clean_dialogs(&mgr, &mut t_clean, &HashSet::new(), &cancel).await;
+    assert_eq!(t_clean.status, "异常结束");
+    assert!(t_clean.summary.contains("未选择"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -152,6 +152,7 @@ pub(super) async fn run_login_check(
             let label = acc.display_label();
             mgr.record_item(&task_id, &key, idx as i64, &label, "登录检测", "执行中", "正在连接并验证登录");
             let check_opt = tokio::select! {
+                biased;
                 _ = cancel.cancelled() => None,
                 r = check_account_login(&acc, &settings, &mgr.history_pool) => Some(r),
             };
@@ -552,6 +553,7 @@ pub(super) async fn run_proxy_check(
                 password: p.password.clone(),
             };
             let res = tokio::select! {
+                biased;
                 _ = cancel.cancelled() => return None,
                 r = test_proxy_connectivity(&pcfg) => r,
             };
@@ -605,7 +607,17 @@ pub(super) async fn run_proxy_check(
 
     *task = lock_or_recover(&task_lock).clone();
     if cancel.is_cancelled() {
-        mgr.finish_worker(task, "已停止", "代理池巡检已手动停止");
+        task.stats = serde_json::json!({
+            "tested_ok": tested_ok,
+            "tested_failed": tested_failed,
+            "switched_accounts": 0,
+            "unswitched_accounts": 0,
+        });
+        mgr.finish_worker(
+            task,
+            "已停止",
+            &format!("代理池巡检已手动停止（已测速：可用 {tested_ok}，失效 {tested_failed}）"),
+        );
         return;
     }
 
@@ -613,6 +625,7 @@ pub(super) async fn run_proxy_check(
     let mut switched_accounts = 0usize;
     let mut unswitched_accounts = 0usize;
     let mut switch_details: Vec<String> = Vec::new();
+    let mut failover_cancelled = false;
     if cfg.auto_replace && !failed_endpoints.is_empty() {
         let refreshed_proxies = mgr.storage.list_proxy_pool().unwrap_or_default();
         let healthy: Vec<_> = refreshed_proxies
@@ -625,6 +638,7 @@ pub(super) async fn run_proxy_check(
 
         for acc in accounts {
             if cancel.is_cancelled() {
+                failover_cancelled = true;
                 break;
             }
             let Some(cur_ep) = account_proxy_endpoint_key(&acc.connection) else {
@@ -644,10 +658,6 @@ pub(super) async fn run_proxy_check(
                 {
                     continue;
                 }
-                if let Some(cnt) = load_map.get_mut(&cur_ep) {
-                    *cnt = cnt.saturating_sub(1);
-                }
-                *load_map.entry(next_ep.clone()).or_insert(0) += 1;
                 fresh_acc.connection = AccountConnection {
                     mode: ConnectionMode::Proxy,
                     proxy_type: best.proxy_type,
@@ -659,6 +669,11 @@ pub(super) async fn run_proxy_check(
                 };
                 fresh_acc.updated_at = now.clone();
                 if mgr.storage.upsert_account(&fresh_acc).is_ok() {
+                    // 仅在持久化切换成功后再更新负载均衡计数，防止写库失败扭曲后续账号分配
+                    if let Some(cnt) = load_map.get_mut(&cur_ep) {
+                        *cnt = cnt.saturating_sub(1);
+                    }
+                    *load_map.entry(next_ep.clone()).or_insert(0) += 1;
                     mgr.invalidate_account_session(&fresh_acc.id).await;
                     mgr.emit_account(&fresh_acc);
                     switched_accounts += 1;
@@ -676,6 +691,7 @@ pub(super) async fn run_proxy_check(
         }
     }
 
+    let cancelled_after_failover = failover_cancelled || cancel.is_cancelled();
     mgr.recount_task_from_items(task);
     task.stats = serde_json::json!({
         "tested_ok": tested_ok,
@@ -683,7 +699,11 @@ pub(super) async fn run_proxy_check(
         "switched_accounts": switched_accounts,
         "unswitched_accounts": unswitched_accounts,
     });
-    let summary = if switched_accounts > 0 || unswitched_accounts > 0 {
+    let summary = if cancelled_after_failover {
+        format!(
+            "代理池巡检在故障切换阶段已手动停止：可用 {tested_ok}，失效 {tested_failed}，已切换 {switched_accounts} 个账号"
+        )
+    } else if switched_accounts > 0 || unswitched_accounts > 0 {
         format!(
             "代理池巡检完成：可用 {tested_ok}，失效 {tested_failed}；已自动切换 {switched_accounts} 个账号至健康节点{}",
             if unswitched_accounts > 0 {
@@ -696,7 +716,7 @@ pub(super) async fn run_proxy_check(
         format!("代理池巡检完成：可用 {tested_ok}，失效 {tested_failed}")
     };
 
-    if cfg.notify && (tested_failed > 0 || switched_accounts > 0) {
+    if cfg.notify && !cancelled_after_failover && (tested_failed > 0 || switched_accounts > 0) {
         let mut body = summary.clone();
         if !switch_details.is_empty() {
             let preview: Vec<_> = switch_details.iter().take(10).cloned().collect();
@@ -705,12 +725,24 @@ pub(super) async fn run_proxy_check(
         mgr.notify_alert("account_error", "代理资产池巡检告警".into(), body);
     }
 
-    let final_status = if tested_failed > 0 && unswitched_accounts > 0 {
+    let final_status =
+        proxy_check_final_status(cancelled_after_failover, tested_failed, unswitched_accounts);
+    mgr.finish_worker(task, final_status, &summary);
+}
+
+/// 判定代理池巡检任务的终态标签：测速或故障切换阶段被取消一律记「已停止」，存在失效节点且无备用可切记「完成（有失败）」。
+pub(crate) fn proxy_check_final_status(
+    cancelled: bool,
+    tested_failed: usize,
+    unswitched_accounts: usize,
+) -> &'static str {
+    if cancelled {
+        "已停止"
+    } else if tested_failed > 0 && unswitched_accounts > 0 {
         "完成（有失败）"
     } else {
         "已完成"
-    };
-    mgr.finish_worker(task, final_status, &summary);
+    }
 }
 
 // ---------- 5. Batch Security Hardening (Privacy / Kick Devices / 2FA) ----------
@@ -731,7 +763,11 @@ pub(crate) fn security_harden_item_outcome(
             },
         )
     } else if err_parts.is_empty() {
-        ("成功", format!("已完成：{}", ok_parts.join("、")))
+        if ok_parts.is_empty() {
+            ("跳过", "未配置任何安全加固项，已跳过".to_string())
+        } else {
+            ("成功", format!("已完成：{}", ok_parts.join("、")))
+        }
     } else if ok_parts.is_empty() {
         ("失败", err_parts.join("；"))
     } else {
@@ -756,8 +792,36 @@ pub(crate) async fn run_security_harden(
             return;
         }
     };
+
+    // RAII 守卫提前至所有早退校验之前：无论配置空缺、凭据缺失、手动停止或正常结束，均立即擦除内存中的一次性 2FA 密码凭据
+    struct TwofaSecretGuard {
+        mgr: Arc<TaskManager>,
+        token: Option<String>,
+    }
+    impl Drop for TwofaSecretGuard {
+        fn drop(&mut self) {
+            if let Some(ref tok) = self.token {
+                self.mgr.remove_ephemeral_twofa_secret(tok);
+            }
+        }
+    }
+    let _secret_guard = TwofaSecretGuard {
+        mgr: Arc::clone(mgr),
+        token: cfg.twofa_secret_id.clone(),
+    };
+
     if cfg.account_ids.is_empty() {
         mgr.finish_worker(task, "异常结束", "未选择要安全加固的账号");
+        return;
+    }
+    if !cfg.hide_phone
+        && !cfg.restrict_group_invite
+        && !cfg.hide_last_seen
+        && !cfg.hide_forwards
+        && !cfg.kick_other_devices
+        && !cfg.set_twofa
+    {
+        mgr.finish_worker(task, "异常结束", "未启用任何安全加固操作项");
         return;
     }
 
@@ -779,23 +843,6 @@ pub(crate) async fn run_security_harden(
         }
     } else {
         None
-    };
-
-    // RAII 守卫：无论任务正常结束、手动停止或中途异常丢弃，均立即擦除内存中的一次性 2FA 密码凭据
-    struct TwofaSecretGuard {
-        mgr: Arc<TaskManager>,
-        token: Option<String>,
-    }
-    impl Drop for TwofaSecretGuard {
-        fn drop(&mut self) {
-            if let Some(ref tok) = self.token {
-                self.mgr.remove_ephemeral_twofa_secret(tok);
-            }
-        }
-    }
-    let _secret_guard = TwofaSecretGuard {
-        mgr: Arc::clone(mgr),
-        token: cfg.twofa_secret_id.clone(),
     };
 
     let settings = Arc::new(mgr.storage.get_settings().unwrap_or_default());
@@ -884,6 +931,7 @@ pub(crate) async fn run_security_harden(
                 || cfg_arc.hide_forwards
             {
                 let priv_opt = tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => {
                         cancelled_mid_account = true;
                         None
@@ -926,6 +974,7 @@ pub(crate) async fn run_security_harden(
                     cancelled_mid_account = true;
                 } else {
                     let kick_opt = tokio::select! {
+                        biased;
                         _ = cancel.cancelled() => {
                             cancelled_mid_account = true;
                             None
@@ -961,6 +1010,7 @@ pub(crate) async fn run_security_harden(
                     cancelled_mid_account = true;
                 } else if let Some((ref cur_pw, ref new_pw)) = *creds_arc {
                     let twofa_opt = tokio::select! {
+                        biased;
                         _ = cancel.cancelled() => {
                             cancelled_mid_account = true;
                             None

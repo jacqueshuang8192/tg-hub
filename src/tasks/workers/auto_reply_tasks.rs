@@ -1215,7 +1215,7 @@ pub(crate) async fn run_auto_reply(
                     };
                     if let Some(prev_ts) = last_ts {
                         if now_ts.saturating_sub(prev_ts) < cd_secs {
-                            task.skipped += 1;
+                            task.skipped = task.skipped.saturating_add(1);
                             mgr.save_task_snapshot(task);
                             continue;
                         }
@@ -1265,6 +1265,7 @@ pub(crate) async fn run_auto_reply(
                     let mut h_iter = sess_client.iter_messages(peer_ref).limit(7);
                     while !cancel.is_cancelled() {
                         let next_m = tokio::select! {
+                            biased;
                             _ = cancel.cancelled() => break,
                             res = tokio::time::timeout(Duration::from_secs(8), h_iter.next()) => res,
                         };
@@ -1291,6 +1292,7 @@ pub(crate) async fn run_auto_reply(
                     let kb_matched = select_relevant_kb_entries(&kb_all, &incoming_text, 5);
                     let kb_ctx = format_kb_context(&kb_matched);
                     let ai_res = tokio::select! {
+                        biased;
                         _ = cancel.cancelled() => None,
                         res = generate_ai_auto_reply(
                             &cur_settings,
@@ -1315,9 +1317,9 @@ pub(crate) async fn run_auto_reply(
                                 ai_reply_tag = format!("[AI降级静态·{e}] ");
                                 static_fallback
                             } else {
-                                item_seq += 1;
-                                task.processed += 1;
-                                task.failed += 1;
+                                item_seq = item_seq.saturating_add(1);
+                                task.processed = task.processed.saturating_add(1);
+                                task.failed = task.failed.saturating_add(1);
                                 task.total = task.total.max(task.processed);
                                 let err_note = format!("AI 生成回复失败且无静态兜底文案：{e}");
                                 mgr.record_item(
@@ -1580,13 +1582,13 @@ pub(crate) async fn run_auto_reply(
                     }
                 };
 
-                item_seq += 1;
+                item_seq = item_seq.saturating_add(1);
                 let target_label = if sender_uname.is_empty() {
                     format!("{sender_name} ({uid})")
                 } else {
                     format!("{sender_name} (@{sender_uname})")
                 };
-                task.processed += 1;
+                task.processed = task.processed.saturating_add(1);
                 task.total = task.total.max(task.processed);
 
                 match send_res {
@@ -1660,7 +1662,7 @@ pub(crate) async fn run_auto_reply(
                                 }
                             }
                         }
-                        task.succeeded += 1;
+                        task.succeeded = task.succeeded.saturating_add(1);
                         record_auto_reply_rule_hit(
                             &mgr.storage,
                             &rule.id,
@@ -1699,7 +1701,7 @@ pub(crate) async fn run_auto_reply(
                         }
                     }
                     Err(err_msg) => {
-                        task.failed += 1;
+                        task.failed = task.failed.saturating_add(1);
                         mgr.record_item(
                             &task.id,
                             &format!("ar:{}:{}:{}", sess.account_id, uid, msg_id),
@@ -2034,7 +2036,7 @@ pub(crate) async fn run_auto_reply(
                             };
                             if let Some(prev_ts) = last_ts {
                                 if now_ts.saturating_sub(prev_ts) < cd_secs {
-                                    task.skipped += 1;
+                                    task.skipped = task.skipped.saturating_add(1);
                                     mgr.save_task_snapshot(task);
                                     continue;
                                 }
@@ -2067,6 +2069,7 @@ pub(crate) async fn run_auto_reply(
                             let mut h_iter = sess_client.iter_messages(g_peer).limit(7);
                             while !cancel.is_cancelled() {
                                 let next_m = tokio::select! {
+                                    biased;
                                     _ = cancel.cancelled() => break,
                                     res = tokio::time::timeout(Duration::from_secs(8), h_iter.next()) => res,
                                 };
@@ -2093,6 +2096,7 @@ pub(crate) async fn run_auto_reply(
                             let kb_matched = select_relevant_kb_entries(&kb_all, &g_text, 5);
                             let kb_ctx = format_kb_context(&kb_matched);
                             let ai_res = tokio::select! {
+                                biased;
                                 _ = cancel.cancelled() => None,
                                 res = generate_ai_auto_reply(
                                     &cur_settings,
@@ -2125,9 +2129,9 @@ pub(crate) async fn run_auto_reply(
                                         ai_reply_tag = format!("[AI降级静态·{e}] ");
                                         static_fallback
                                     } else {
-                                        item_seq += 1;
-                                        task.processed += 1;
-                                        task.failed += 1;
+                                        item_seq = item_seq.saturating_add(1);
+                                        task.processed = task.processed.saturating_add(1);
+                                        task.failed = task.failed.saturating_add(1);
                                         task.total = task.total.max(task.processed);
                                         let err_note = format!("群聊 AI 答疑失败且无静态兜底：{e}");
                                         mgr.record_item(
@@ -2389,8 +2393,8 @@ pub(crate) async fn run_auto_reply(
                             }
                         };
 
-                        item_seq += 1;
-                        task.processed += 1;
+                        item_seq = item_seq.saturating_add(1);
+                        task.processed = task.processed.saturating_add(1);
                         task.total = task.total.max(task.processed);
                         let target_label = format!("[群] {} · {}", gt.group_title, s_name);
                         match send_res {
@@ -2469,7 +2473,7 @@ pub(crate) async fn run_auto_reply(
                                         }
                                     }
                                 }
-                                task.succeeded += 1;
+                                task.succeeded = task.succeeded.saturating_add(1);
                                 record_auto_reply_rule_hit(
                                     &mgr.storage,
                                     &rule.id,
@@ -2511,7 +2515,7 @@ pub(crate) async fn run_auto_reply(
                                 }
                             }
                             Err(err_msg) => {
-                                task.failed += 1;
+                                task.failed = task.failed.saturating_add(1);
                                 mgr.record_item(
                                     &task.id,
                                     &format!("ar:grp:{}:{}:{}", sess.account_id, gt.group_id, g_mid),
@@ -2626,8 +2630,8 @@ pub(crate) async fn run_auto_reply(
                             let new_phone = new_sess.phone.clone();
                             let inherited_groups = new_sess.group_peers.len();
                             sessions.push(new_sess);
-                            active_sessions += 1;
-                            item_seq += 1;
+                            active_sessions = active_sessions.saturating_add(1);
+                            item_seq = item_seq.saturating_add(1);
                             let grp_suffix = if inherited_groups > 0 {
                                 format!("（已同步接管 {inherited_groups} 个答疑群）")
                             } else {

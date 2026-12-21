@@ -295,6 +295,7 @@ async fn wait_for_active_window(
         }
         let step = Duration::from_secs(rem_secs.min(15));
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => return false,
             _ = tokio::time::sleep(step) => {}
         }
@@ -1959,6 +1960,7 @@ pub(crate) async fn run_broadcast(
                     }
                     let step = Duration::from_secs(rem_secs.min(15));
                     tokio::select! {
+                        biased;
                         _ = cancel.cancelled() => {
                             let mut t = lock_or_recover(&task_lock).clone();
                             mgr.finish_worker(&mut t, "已停止", "群发任务已手动停止");

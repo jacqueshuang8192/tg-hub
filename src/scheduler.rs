@@ -519,6 +519,7 @@ pub fn spawn_scheduler(
         let mut expiry_recheck_cooldown: HashMap<String, Instant> = HashMap::new();
         loop {
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => {
                     info!("background scheduler stopped");
                     break;
@@ -1726,6 +1727,11 @@ pub(crate) fn prebind_scheduled_broadcast_standby(
 
 /// 派发执行一条定时计划任务（含跨请求防并发重入互斥锁、任务启动及执行状态回写）。
 ///
+/// 安全截取任务 ID 前 8 个字符用于定时任务回执展示，杜绝短 ID 或非 ASCII 字节切片 panic。
+pub(crate) fn short_task_id(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
 /// 当 `manual == true`（手动试跑）时，保留原有的 `last_run_at` 不变，仅更新 `last_status`，
 /// 避免试跑覆盖当日触发记录而意外取消原定的一次性或每日定时执行。
 pub(crate) fn execute_scheduled_job(
@@ -1817,7 +1823,7 @@ pub(crate) fn execute_scheduled_job(
                                     let tagged = tag_scheduled_payload(val, &job.id);
                                     tasks
                                         .start_task(name, TaskKind::Broadcast, tagged, total)
-                                        .map(|t| format!("已启动群发任务 ({})", &t.id[..8]))
+                                        .map(|t| format!("已启动群发任务 ({})", short_task_id(&t.id)))
                                 })
                         }
                     }
@@ -1884,7 +1890,7 @@ pub(crate) fn execute_scheduled_job(
                         let tagged = tag_scheduled_payload(val, &job.id);
                         tasks
                             .start_task(name, kind, tagged, total)
-                            .map(|t| format!("{ok_prefix} ({})", &t.id[..8]))
+                            .map(|t| format!("{ok_prefix} ({})", short_task_id(&t.id)))
                     })
             }
         }
@@ -1944,7 +1950,7 @@ pub(crate) fn execute_scheduled_job(
                             let tagged = tag_scheduled_payload(val, &job.id);
                             tasks
                                 .start_task(name, TaskKind::Warmup, tagged, total)
-                                .map(|t| format!("已启动养号任务 ({})", &t.id[..8]))
+                                .map(|t| format!("已启动养号任务 ({})", short_task_id(&t.id)))
                         })
                 }
             }
@@ -1993,7 +1999,7 @@ pub(crate) fn execute_scheduled_job(
                             let tagged = tag_scheduled_payload(val, &job.id);
                             tasks
                                 .start_task(name, TaskKind::JoinGroups, tagged, total)
-                                .map(|t| format!("已启动加群任务 ({})", &t.id[..8]))
+                                .map(|t| format!("已启动加群任务 ({})", short_task_id(&t.id)))
                         })
                 }
             }
@@ -2020,7 +2026,7 @@ pub(crate) fn execute_scheduled_job(
                         let tagged = tag_scheduled_payload(val, &job.id);
                         tasks
                             .start_task(name, TaskKind::ProxyCheck, tagged, total)
-                            .map(|t| format!("已启动代理池巡检任务 ({})", &t.id[..8]))
+                            .map(|t| format!("已启动代理池巡检任务 ({})", short_task_id(&t.id)))
                     })
             }
         }
@@ -2106,7 +2112,7 @@ pub(crate) fn execute_scheduled_job(
                                     let tagged = tag_scheduled_payload(val, &job.id);
                                     tasks
                                         .start_task(name, TaskKind::DirectList, tagged, total)
-                                        .map(|t| format!("已启动沉默追单 {total} 人 ({})", &t.id[..8]))
+                                        .map(|t| format!("已启动沉默追单 {total} 人 ({})", short_task_id(&t.id)))
                                 })
                         }
                     }

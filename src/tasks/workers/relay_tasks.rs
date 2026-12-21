@@ -412,6 +412,15 @@ struct DownloadedRelayMedia {
 }
 
 /// 跨账号搬运媒体时，由监听读取号单次流式下载源图/视频/文件（上限 25 MB，纯内存传输无临时文件残留）。
+/// 清洗跨号搬运远程文档附件文件名，去除路径穿越字符与控制字符，异常或空值回退为 `relay_{msg_id}.bin`。
+pub(crate) fn sanitize_relay_document_filename(raw_name: Option<&str>, msg_id: i32) -> String {
+    let fallback = format!("relay_{msg_id}.bin");
+    match raw_name {
+        Some(name) => crate::telegram::broadcast_ops::sanitize_attachment_filename(name, &fallback),
+        None => fallback,
+    }
+}
+
 async fn download_relay_media_bytes(
     client: &Client,
     media: &Media,
@@ -423,12 +432,7 @@ async fn download_relay_media_bytes(
             if doc.size().is_some_and(|sz| sz > MAX_RELAY_CROSS_MEDIA_BYTES) {
                 return None;
             }
-            let fname = doc
-                .name()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .unwrap_or_else(|| format!("relay_{msg_id}.bin"));
+            let fname = sanitize_relay_document_filename(doc.name(), msg_id);
             (false, fname)
         }
         _ => return None,
@@ -538,6 +542,7 @@ async fn probe_source_watermark(
             return WatermarkProbe::Stopped;
         }
         let next_res = tokio::select! {
+            biased;
             _ = cancel.cancelled() => return WatermarkProbe::Stopped,
             res = tokio::time::timeout(Duration::from_secs(12), iter.next()) => res,
         };
@@ -939,6 +944,7 @@ pub(crate) async fn run_channel_relay(
                         break;
                     }
                     let next_msg = tokio::select! {
+                        biased;
                         _ = cancel.cancelled() => break,
                         res = tokio::time::timeout(Duration::from_secs(12), iter.next()) => res,
                     };
@@ -1033,7 +1039,7 @@ pub(crate) async fn run_channel_relay(
                         cfg.skip_forwarded,
                         cfg.skip_media_only,
                     ) {
-                        task.skipped += 1;
+                        task.skipped = task.skipped.saturating_add(1);
                         new_max_id = new_max_id.max(unit_max_id);
                         mgr.append_log(
                             &reader_acc.phone,
@@ -1052,7 +1058,7 @@ pub(crate) async fn run_channel_relay(
                         &cfg.replacements,
                         cfg.strip_links,
                     ) else {
-                        task.skipped += 1;
+                        task.skipped = task.skipped.saturating_add(1);
                         new_max_id = new_max_id.max(unit_max_id);
                         mgr.save_task_snapshot(task);
                         continue;
@@ -1062,6 +1068,7 @@ pub(crate) async fn run_channel_relay(
                     let mut ai_tag = "";
                     if cfg.ai_rewrite && !body_text.trim().is_empty() {
                         let ai_res = tokio::select! {
+                            biased;
                             _ = cancel.cancelled() => None,
                             res = rewrite_relay_text_with_ai(&cur_settings, &body_text, &cfg.ai_prompt) => Some(res),
                         };
@@ -1102,7 +1109,7 @@ pub(crate) async fn run_channel_relay(
                         4096,
                     );
                     if should_skip_empty_relay_unit(has_media, &plain_text) {
-                        task.skipped += 1;
+                        task.skipped = task.skipped.saturating_add(1);
                         new_max_id = new_max_id.max(unit_max_id);
                         mgr.append_log(
                             &reader_acc.phone,
@@ -1125,6 +1132,7 @@ pub(crate) async fn run_channel_relay(
                                 break;
                             }
                             let dl_opt = tokio::select! {
+                                biased;
                                 _ = cancel.cancelled() => break,
                                 dl = download_relay_media_bytes(reader_lease.client(), med, *m_id) => dl,
                             };
@@ -1203,9 +1211,9 @@ pub(crate) async fn run_channel_relay(
                             && downloaded_media.is_empty()
                             && final_text.trim().is_empty()
                         {
-                            seq += 1;
-                            task.processed += 1;
-                            task.skipped += 1;
+                            seq = seq.saturating_add(1);
+                            task.processed = task.processed.saturating_add(1);
+                            task.skipped = task.skipped.saturating_add(1);
                             task.total = task.total.max(task.processed);
                             mgr.record_item(
                                 &task.id,
@@ -1454,12 +1462,12 @@ pub(crate) async fn run_channel_relay(
                             break;
                         }
 
-                        seq += 1;
-                        task.processed += 1;
+                        seq = seq.saturating_add(1);
+                        task.processed = task.processed.saturating_add(1);
                         task.total = task.total.max(task.processed);
                         if sent_ok {
                             unit_any_delivered = true;
-                            task.succeeded += 1;
+                            task.succeeded = task.succeeded.saturating_add(1);
                             let cross_tag = if !same_account && !downloaded_media.is_empty() {
                                 "[跨号媒体] "
                             } else {
@@ -1485,7 +1493,7 @@ pub(crate) async fn run_channel_relay(
                                 &format!("{tgt_label} · {note}"),
                             );
                         } else {
-                            task.failed += 1;
+                            task.failed = task.failed.saturating_add(1);
                             let err_note = fail_note.unwrap_or_else(|| "发送失败".into());
                             mgr.record_item(
                                 &task.id,

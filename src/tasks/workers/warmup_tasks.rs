@@ -479,6 +479,7 @@ pub(crate) async fn run_warmup(
             mgr.record_item(&task_id, &key, idx as i64, &label, "养号保活", "执行中", "正在连接账号");
 
             let lease_res = tokio::select! {
+                biased;
                 _ = cancel.cancelled() => {
                     mgr.record_item(
                         &task_id,
@@ -532,6 +533,7 @@ pub(crate) async fn run_warmup(
                     .insert(acc.id.clone(), acc.username.trim().trim_start_matches('@').to_string());
             } else if cfg_arc.enable_p2p_chat {
                 let me_res = tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => None,
                     r = tokio::time::timeout(Duration::from_secs(10), client.get_me()) => Some(r),
                 };
@@ -566,6 +568,7 @@ pub(crate) async fn run_warmup(
                     break;
                 }
                 let resolve_res = tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => break,
                     r = tokio::time::timeout(
                         Duration::from_secs(15),
@@ -574,6 +577,7 @@ pub(crate) async fn run_warmup(
                 };
                 let peer_opt = match resolve_res {
                     Ok(Ok(Some(p))) => tokio::select! {
+                        biased;
                         _ = cancel.cancelled() => break,
                         r = tokio::time::timeout(Duration::from_secs(10), p.to_ref()) => {
                             r.ok().and_then(|inner| inner.ok()).flatten()
@@ -608,6 +612,7 @@ pub(crate) async fn run_warmup(
                         break;
                     }
                     let next_m = tokio::select! {
+                        biased;
                         _ = cancel.cancelled() => break,
                         res = tokio::time::timeout(Duration::from_secs(12), iter.next()) => res,
                     };
@@ -639,12 +644,14 @@ pub(crate) async fn run_warmup(
                 // 模拟真实阅读停留 1~3 秒后再标已读/互动
                 let dwell_ms = rand::rng().random_range(900..=2600);
                 tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => break,
                     _ = tokio::time::sleep(Duration::from_millis(dwell_ms)) => {}
                 }
 
                 if cfg_arc.read_messages && !recent_ids.is_empty() {
                     let read_res = tokio::select! {
+                        biased;
                         _ = cancel.cancelled() => break,
                         r = mark_dialog_read(&client, peer_ref) => r,
                     };
@@ -670,6 +677,7 @@ pub(crate) async fn run_warmup(
                         )]),
                     };
                     let react_res = tokio::select! {
+                        biased;
                         _ = cancel.cancelled() => break,
                         r = tokio::time::timeout(Duration::from_secs(12), client.invoke(&req)) => r,
                     };
@@ -730,6 +738,7 @@ pub(crate) async fn run_warmup(
                                     break;
                                 }
                                 let next_m = tokio::select! {
+                                    biased;
                                     _ = cancel.cancelled() => break,
                                     res = tokio::time::timeout(Duration::from_secs(10), iter.next()) => res,
                                 };
@@ -762,6 +771,7 @@ pub(crate) async fn run_warmup(
                             }
                             if saw {
                                 let g_read = tokio::select! {
+                                    biased;
                                     _ = cancel.cancelled() => break,
                                     r = mark_dialog_read(&client, pref) => r,
                                 };
@@ -771,6 +781,7 @@ pub(crate) async fn run_warmup(
                             }
                             let pause_ms = rand::rng().random_range(1200..=3000);
                             tokio::select! {
+                                biased;
                                 _ = cancel.cancelled() => break,
                                 _ = tokio::time::sleep(Duration::from_millis(pause_ms)) => {}
                             }
@@ -815,12 +826,14 @@ pub(crate) async fn run_warmup(
             // 3. 可选向自身收藏夹发送一条 Spintax 日常备忘
             if cfg_arc.save_note_to_self && !cancel.is_cancelled() && !hit_flood_wait {
                 let me_opt = tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => None,
                     r = tokio::time::timeout(Duration::from_secs(12), client.get_me()) => Some(r),
                 };
                 match me_opt {
                     Some(Ok(Ok(me))) => {
                         let ref_opt = tokio::select! {
+                            biased;
                             _ = cancel.cancelled() => None,
                             r = tokio::time::timeout(Duration::from_secs(10), me.to_ref()) => {
                                 r.ok().and_then(|inner| inner.ok()).flatten()
@@ -834,6 +847,7 @@ pub(crate) async fn run_warmup(
                             let raw_text = &pool[rand::rng().random_range(0..pool.len())];
                             let text = render_spintax(raw_text);
                             let send_opt = tokio::select! {
+                                biased;
                                 _ = cancel.cancelled() => None,
                                 r = tokio::time::timeout(
                                     Duration::from_secs(15),
@@ -1017,6 +1031,7 @@ pub(crate) async fn run_warmup(
             );
 
             let res_a = tokio::select! {
+                biased;
                 _ = cancel.cancelled() => {
                     mgr.record_item(
                         &task_id,
@@ -1050,6 +1065,7 @@ pub(crate) async fn run_warmup(
                 break;
             }
             let res_b = tokio::select! {
+                biased;
                 _ = cancel.cancelled() => {
                     mgr.record_item(
                         &task_id,
@@ -1126,6 +1142,7 @@ pub(crate) async fn run_warmup(
             let mut p2p_cancelled = false;
             // A -> B（带模拟打字状态、超时护栏与即时取消响应）
             let resolve_b_opt = tokio::select! {
+                biased;
                 _ = cancel.cancelled() => { p2p_cancelled = true; None }
                 r = tokio::time::timeout(
                     Duration::from_secs(15),
@@ -1135,6 +1152,7 @@ pub(crate) async fn run_warmup(
             match resolve_b_opt {
                 Some(Ok(Ok(Some(peer_b)))) => {
                     let ref_b_opt = tokio::select! {
+                        biased;
                         _ = cancel.cancelled() => { p2p_cancelled = true; None }
                         r = tokio::time::timeout(Duration::from_secs(10), peer_b.to_ref()) => {
                             r.ok().and_then(|inner| inner.ok()).flatten()
@@ -1148,6 +1166,7 @@ pub(crate) async fn run_warmup(
                             action: tl::enums::SendMessageAction::SendMessageTypingAction,
                         };
                         tokio::select! {
+                            biased;
                             _ = cancel.cancelled() => { p2p_cancelled = true; }
                             _ = tokio::time::timeout(
                                 Duration::from_secs(5),
@@ -1157,6 +1176,7 @@ pub(crate) async fn run_warmup(
                         if !p2p_cancelled {
                             let typing_ms = rand::rng().random_range(1500..=3200);
                             tokio::select! {
+                                biased;
                                 _ = cancel.cancelled() => { p2p_cancelled = true; }
                                 _ = tokio::time::sleep(Duration::from_millis(typing_ms)) => {}
                             }
@@ -1164,6 +1184,7 @@ pub(crate) async fn run_warmup(
                         if !p2p_cancelled {
                             let msg_a = render_spintax(&p2p_pool[rand::rng().random_range(0..p2p_pool.len())]);
                             let send_a_opt = tokio::select! {
+                                biased;
                                 _ = cancel.cancelled() => { p2p_cancelled = true; None }
                                 r = tokio::time::timeout(
                                     Duration::from_secs(15),
@@ -1208,11 +1229,13 @@ pub(crate) async fn run_warmup(
             if exchanged > 0 && !p2p_cancelled && !cancel.is_cancelled() {
                 let think_ms = rand::rng().random_range(2000..=4200);
                 tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => { p2p_cancelled = true; }
                     _ = tokio::time::sleep(Duration::from_millis(think_ms)) => {}
                 }
                 if !p2p_cancelled {
                     let resolve_a_opt = tokio::select! {
+                        biased;
                         _ = cancel.cancelled() => { p2p_cancelled = true; None }
                         r = tokio::time::timeout(
                             Duration::from_secs(15),
@@ -1222,6 +1245,7 @@ pub(crate) async fn run_warmup(
                     match resolve_a_opt {
                         Some(Ok(Ok(Some(peer_a)))) => {
                             let ref_a_opt = tokio::select! {
+                                biased;
                                 _ = cancel.cancelled() => { p2p_cancelled = true; None }
                                 r = tokio::time::timeout(Duration::from_secs(10), peer_a.to_ref()) => {
                                     r.ok().and_then(|inner| inner.ok()).flatten()
@@ -1229,6 +1253,7 @@ pub(crate) async fn run_warmup(
                             };
                             if let Some(ref_a) = ref_a_opt {
                                 tokio::select! {
+                                    biased;
                                     _ = cancel.cancelled() => { p2p_cancelled = true; }
                                     _ = mark_dialog_read(&client_b, ref_a) => {}
                                 }
@@ -1239,6 +1264,7 @@ pub(crate) async fn run_warmup(
                                         action: tl::enums::SendMessageAction::SendMessageTypingAction,
                                     };
                                     tokio::select! {
+                                        biased;
                                         _ = cancel.cancelled() => { p2p_cancelled = true; }
                                         _ = tokio::time::timeout(
                                             Duration::from_secs(5),
@@ -1249,6 +1275,7 @@ pub(crate) async fn run_warmup(
                                 if !p2p_cancelled {
                                     let typing_ms = rand::rng().random_range(1500..=3000);
                                     tokio::select! {
+                                        biased;
                                         _ = cancel.cancelled() => { p2p_cancelled = true; }
                                         _ = tokio::time::sleep(Duration::from_millis(typing_ms)) => {}
                                     }
@@ -1258,6 +1285,7 @@ pub(crate) async fn run_warmup(
                                         &p2p_pool[rand::rng().random_range(0..p2p_pool.len())],
                                     );
                                     let send_b_opt = tokio::select! {
+                                        biased;
                                         _ = cancel.cancelled() => { p2p_cancelled = true; None }
                                         r = tokio::time::timeout(
                                             Duration::from_secs(15),
@@ -1272,6 +1300,7 @@ pub(crate) async fn run_warmup(
                                             exchanged += 1;
                                             if let Some(rb) = cached_ref_b {
                                                 tokio::select! {
+                                                    biased;
                                                     _ = cancel.cancelled() => { p2p_cancelled = true; }
                                                     _ = mark_dialog_read(&client_a, rb) => {}
                                                 }

@@ -413,6 +413,7 @@ async fn wait_direct_active_window(
         }
         let step = Duration::from_secs(rem_secs.min(15));
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => return false,
             _ = tokio::time::sleep(step) => {}
         }
@@ -777,6 +778,7 @@ pub(crate) async fn run_direct(
                     // 连续批量解析 @username 时增加 350ms 轻量节流，防止短时间密集调用 ResolveUsername 触发限流
                     if resolve_calls > 0 {
                         tokio::select! {
+                            biased;
                             _ = p_cancel.cancelled() => break,
                             _ = tokio::time::sleep(Duration::from_millis(350)) => {}
                         }
@@ -1069,6 +1071,7 @@ pub(crate) async fn run_direct(
     // Consumer loop with multi-sender pool rotation, daily cap cross-day resume & FloodWait failover
     'recv_loop: loop {
         let maybe_rec = tokio::select! {
+            biased;
             _ = cancel.cancelled() => None,
             r = rx.recv() => r,
         };
@@ -1080,7 +1083,7 @@ pub(crate) async fn run_direct(
         if skip_keys.contains(&key) || !seen_this_task.insert(rec.user_id) {
             continue;
         }
-        seq += 1;
+        seq = seq.saturating_add(1);
         {
             let mut t = lock_or_recover(&task_lock);
             t.total = t.total.max(seq as usize);
@@ -1201,13 +1204,14 @@ pub(crate) async fn run_direct(
                 continue;
             }
             Err(e) => {
-                let mut t = lock_or_recover(&task_lock).clone();
-                mgr.finish_worker(&mut t, "异常结束", &format!("去重库预检失败: {e}"));
-                *task = t;
+                // 先停止并回收所有生产者任务再落盘终态，防止生产者退出时的 save_task_snapshot 将终态倒覆写回「执行中」
                 cancel.cancel();
                 for h in producer_handles {
                     let _ = h.await;
                 }
+                let mut t = lock_or_recover(&task_lock).clone();
+                mgr.finish_worker(&mut t, "异常结束", &format!("去重库预检失败: {e}"));
+                *task = t;
                 return;
             }
         }
@@ -1690,6 +1694,7 @@ pub(crate) async fn run_direct(
                             }
                             let step = Duration::from_secs(rem_secs.min(15));
                             tokio::select! {
+                                biased;
                                 _ = cancel.cancelled() => {
                                     if item_marked_sending {
                                         mgr.record_item(
@@ -1938,13 +1943,25 @@ pub(crate) async fn run_direct(
                     break;
                 }
                 Err(e) => {
-                    let mut t = lock_or_recover(&task_lock).clone();
-                    mgr.finish_worker(&mut t, "异常结束", &format!("去重库校验失败: {e}"));
-                    *task = t;
+                    if item_marked_sending {
+                        mgr.record_item(
+                            &task.id,
+                            &key,
+                            seq,
+                            &item_last_sender_label,
+                            &rec_label,
+                            "未完成",
+                            &format!("去重库校验异常中止：{e}"),
+                        );
+                    }
+                    // 先停止并回收所有生产者任务再落盘终态，防止生产者退出时的 save_task_snapshot 将终态倒覆写回「执行中」
                     cancel.cancel();
                     for h in producer_handles {
                         let _ = h.await;
                     }
+                    let mut t = lock_or_recover(&task_lock).clone();
+                    mgr.finish_worker(&mut t, "异常结束", &format!("去重库校验失败: {e}"));
+                    *task = t;
                     return;
                 }
             }

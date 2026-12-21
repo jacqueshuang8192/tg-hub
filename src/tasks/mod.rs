@@ -320,6 +320,7 @@ impl TaskManager {
         tokio::spawn(async move {
             // 等待 HTTP 与调度器完成初始化后再错峰恢复
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => return,
                 _ = tokio::time::sleep(Duration::from_secs(4)) => {}
             }
@@ -331,6 +332,7 @@ impl TaskManager {
                 }
                 if idx > 0 {
                     tokio::select! {
+                        biased;
                         _ = cancel.cancelled() => break,
                         _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                     }

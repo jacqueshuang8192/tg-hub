@@ -1520,6 +1520,10 @@ pub(crate) async fn run_spam_appeal(
             return;
         }
     };
+    if cfg.account_ids.is_empty() {
+        mgr.finish_worker(task, "异常结束", "未选择要提交申诉的账号");
+        return;
+    }
     let appeal_body = if cfg.appeal_text.trim().is_empty() {
         "Hello Telegram team, I believe this restriction was applied by mistake. I only use this account for normal communication with colleagues and friends, and I strictly follow Telegram Terms of Service. Could you please review and lift the limitation? Thank you very much."
             .to_string()
@@ -1855,6 +1859,10 @@ pub(crate) async fn run_clean_dialogs(
             return;
         }
     };
+    if cfg.account_ids.is_empty() {
+        mgr.finish_worker(task, "异常结束", "未选择要清理会话的账号");
+        return;
+    }
     let settings = mgr.storage.get_settings().unwrap_or_default();
     let acc_map = super::load_account_map(mgr);
     let max_per_acc = cfg.max_per_account.clamp(1, 1000);
@@ -2026,6 +2034,7 @@ pub(crate) async fn run_clean_dialogs(
                     cleaned += 1;
                 }
                 tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => break,
                     _ = tokio::time::sleep(Duration::from_millis(350)) => {}
                 }
