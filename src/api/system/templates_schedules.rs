@@ -1089,6 +1089,56 @@ pub(crate) fn validate_schedule_payload(
     Ok(())
 }
 
+/// 判断编辑已有定时计划时是否需要清空历史 `last_run_at`，使新的排期生效且不误触发当日重复执行。
+///
+/// - 切换调度类型（`once <-> daily`）或修改单次计划执行时刻 `run_at` 时：始终重置；
+/// - 编辑每日计划且修改了 `daily_time` 或 `jitter_minutes` 时：仅当新配置在今日的有效触发时刻严格晚于当前时间（`eff_hm > now_hm`）才重置，
+///   既确保调晚后当日按新时刻准时补跑，又避免调早至已过时刻时在 20 秒内意外立即重跑。
+pub(crate) fn should_reset_schedule_last_run(
+    prev: &ScheduledJob,
+    next_kind: &str,
+    norm_run_at: &str,
+    norm_daily_time: &str,
+    next_payload: &serde_json::Value,
+    now_dt: chrono::NaiveDateTime,
+) -> bool {
+    if prev.schedule_kind != next_kind {
+        return true;
+    }
+    if next_kind != "daily" {
+        return prev.run_at.trim().replace('T', " ") != norm_run_at;
+    }
+    let today_str = now_dt.format("%Y-%m-%d").to_string();
+    if !prev.last_run_at.starts_with(&today_str) {
+        return false;
+    }
+    let prev_jitter = prev
+        .payload
+        .get("jitter_minutes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(180) as u32;
+    let next_jitter = next_payload
+        .get("jitter_minutes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(180) as u32;
+    let time_or_jitter_changed =
+        prev.daily_time.trim() != norm_daily_time || prev_jitter != next_jitter;
+    if !time_or_jitter_changed {
+        return false;
+    }
+    let eff_hm = crate::scheduler::effective_daily_trigger_hm(
+        &prev.id,
+        norm_daily_time,
+        &today_str,
+        next_jitter,
+    )
+    .unwrap_or_else(|| norm_daily_time.to_string());
+    let now_hm = now_dt.format("%H:%M").to_string();
+    eff_hm > now_hm
+}
+
 pub async fn save_schedule(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -1162,12 +1212,19 @@ pub async fn save_schedule(
     } else {
         String::new()
     };
-    // 保留每日计划原 last_run_at 以防当日重命名/改抖动后重复触发；
-    // 但当切换调度类型（once <-> daily）或修改单次计划执行时刻 run_at 时，必须重置 last_run_at 使新排期重新生效。
+    // 保留每日计划原 last_run_at 以防当日重命名后重复触发；
+    // 若切换调度类型、改单次时刻，或将已跑过的每日计划调整到今天更晚的新时刻，则重置 last_run_at 使新排期生效。
+    let now_dt = chrono::Local::now().naive_local();
     let (created_at, last_run_at, last_status) = match existing {
         Some(prev) => {
-            let should_reset_run = prev.schedule_kind != req.schedule_kind
-                || (!is_daily && prev.run_at.trim().replace('T', " ") != norm_run_at);
+            let should_reset_run = should_reset_schedule_last_run(
+                &prev,
+                &req.schedule_kind,
+                &norm_run_at,
+                &norm_daily_time,
+                &req.payload,
+                now_dt,
+            );
             let next_last_run = if should_reset_run {
                 String::new()
             } else {

@@ -2,7 +2,7 @@
 /**
  * 系统设置视图：涵盖全局代理与测速、任务默认参数、告警通知测试、管理员在线改密、MySQL 连通/迁移、缓存清理及 ZIP 备份/跨库恢复。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   Activity,
   Bell,
@@ -525,11 +525,25 @@ async function copyPrometheusSnippet() {
   }
 }
 
+function onGlobalKeydown(e: KeyboardEvent) {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+    if (isAdmin.value && hasUnsavedChanges.value && !saving.value) {
+      e.preventDefault()
+      void save()
+    }
+  }
+}
+
 onMounted(() => {
+  window.addEventListener('keydown', onGlobalKeydown)
   if (store.role === 'admin') {
     loadSystemMetrics(true)
     loadWebhookLogs(true)
   }
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onGlobalKeydown)
 })
 
 const isAdmin = computed(() => store.role === 'admin')
@@ -561,6 +575,38 @@ function parseOptionalNum(v: unknown): number | null {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : null
 }
 
+function normalizeSettingsComparable(s: AppSettings, exclusions: string[]): string {
+  return JSON.stringify({
+    ...s,
+    group_interval_max: parseOptionalNum(s.group_interval_max),
+    send_interval_max: parseOptionalNum(s.send_interval_max),
+    notify_events: [...(s.notify_events || [])].sort(),
+    event_webhook_events: [...(s.event_webhook_events || [])].sort(),
+    archive_exclusions: exclusions,
+  })
+}
+
+const hasUnsavedChanges = computed(() => {
+  if (!isAdmin.value || !store.settings) return false
+  const curExcl = exclText.value
+    .split('\n')
+    .map((x) => x.trim())
+    .filter(Boolean)
+  const baseExcl = (store.settings.archive_exclusions || []).map((x) => x.trim()).filter(Boolean)
+  return (
+    normalizeSettingsComparable(draft.value, curExcl) !==
+    normalizeSettingsComparable(store.settings, baseExcl)
+  )
+})
+
+function discardChanges() {
+  if (!store.settings) return
+  draft.value = { ...store.settings }
+  exclText.value = (store.settings.archive_exclusions || []).join('\n')
+  testResult.value = null
+  toast('已还原为上次保存的配置', 'info')
+}
+
 async function save() {
   if (saving.value) return
   const groupMax = parseOptionalNum(draft.value.group_interval_max)
@@ -570,6 +616,14 @@ async function save() {
   }
   if (sendMax !== null && sendMax < Number(draft.value.send_interval || 0)) {
     return toast('群发随机上限不能小于群发单条间隔', 'error')
+  }
+  const quotaPct = Number(draft.value.new_account_quota_percent)
+  if (!Number.isFinite(quotaPct) || quotaPct < 10 || quotaPct > 100) {
+    return toast('新号保护配额折算比例需在 10%–100% 之间', 'error')
+  }
+  const keepBackups = Number(draft.value.auto_backup_keep)
+  if (!Number.isFinite(keepBackups) || keepBackups < 1 || keepBackups > 30) {
+    return toast('本地滚动备份保留份数需在 1–30 份之间', 'error')
   }
   saving.value = true
   try {
@@ -681,7 +735,31 @@ async function submitPasswordChange() {
     </div>
   </div>
 
-  <div v-else class="grid grid-cols-1 items-start gap-3.5 xl:grid-cols-12">
+  <div v-else class="space-y-3.5">
+    <!-- 顶部跨栏未保存变更提醒条（覆盖左侧代理/配额/告警/AI 与右侧归档白名单/缓存/自动备份） -->
+    <div
+      v-if="hasUnsavedChanges"
+      class="sticky top-2 z-20 flex flex-wrap items-center justify-between gap-2.5 rounded-[8px] border border-amber-400/70 bg-amber-50/95 px-4 py-2.5 text-xs text-amber-900 shadow-sm backdrop-blur dark:border-amber-500/40 dark:bg-amber-950/85 dark:text-amber-200"
+    >
+      <div class="flex items-center gap-2">
+        <ShieldAlert class="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+        <span class="font-medium">
+          有尚未保存的系统配置变更（含左右两栏参数），按 <kbd class="mono rounded border border-amber-400/60 px-1 py-0.5 text-[10px]">Ctrl/⌘+S</kbd> 或点击右侧保存生效。
+        </span>
+      </div>
+      <div class="flex items-center gap-1.5">
+        <button type="button" class="btn btn-xs" :disabled="saving" @click="discardChanges">
+          <RotateCcw class="h-3 w-3" />
+          还原修改
+        </button>
+        <button type="button" class="btn btn-primary btn-xs" :disabled="saving" @click="save">
+          <Save class="h-3 w-3" />
+          {{ saving ? '保存中…' : '立即保存全部设置' }}
+        </button>
+      </div>
+    </div>
+
+    <div class="grid grid-cols-1 items-start gap-3.5 xl:grid-cols-12">
     <div class="min-w-0 space-y-3.5 xl:col-span-7">
     <div class="card space-y-5 p-5">
       <div class="flex flex-wrap items-start justify-between gap-3">
@@ -1351,12 +1429,20 @@ async function submitPasswordChange() {
         </div>
       </div>
 
-      <div class="flex items-center justify-between border-t border-[var(--line-subtle)] pt-4">
-        <span class="text-xs text-[var(--muted)]">修改后对下一次新创建的任务生效</span>
-        <button class="btn btn-primary" :disabled="saving" @click="save">
-          <Save class="h-3.5 w-3.5" />
-          {{ saving ? '保存中…' : '保存全部设置' }}
-        </button>
+      <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] pt-4">
+        <span class="text-xs text-[var(--muted)]">
+          {{ hasUnsavedChanges ? '当前存在未保存的修改（包含右侧归档白名单、缓存与自动备份参数）' : '修改后对下一次新创建的任务生效' }}
+        </span>
+        <div class="flex items-center gap-2">
+          <button v-if="hasUnsavedChanges" type="button" class="btn btn-sm" :disabled="saving" @click="discardChanges">
+            <RotateCcw class="h-3.5 w-3.5" />
+            还原修改
+          </button>
+          <button class="btn btn-primary" :disabled="saving" @click="save">
+            <Save class="h-3.5 w-3.5" />
+            {{ saving ? '保存中…' : '保存全部设置' }}
+          </button>
+        </div>
       </div>
     </div>
 
@@ -1701,6 +1787,7 @@ async function submitPasswordChange() {
           文件，以免触发 Telegram <code class="mono text-[var(--ink-secondary)]">AUTH_KEY_DUPLICATED</code> 强制掉线。
         </p>
       </div>
+    </div>
     </div>
   </div>
 </template>

@@ -27110,3 +27110,85 @@ fn test_r159_log_filter_system_dash_excludes_hyphenated_phones() {
     assert!(!phone_filter.matches(&sys_dash));
     assert!(phone_filter.matches(&hyphen_phone));
 }
+
+#[test]
+fn test_r160_daily_schedule_reschedule_resets_only_future_same_day_time() {
+    use crate::api::system::templates_schedules::should_reset_schedule_last_run;
+    use crate::models::ScheduledJob;
+
+    let now_dt = chrono::NaiveDate::from_ymd_opt(2026, 12, 21)
+        .unwrap()
+        .and_hms_opt(14, 0, 0)
+        .unwrap();
+    let prev = ScheduledJob {
+        id: "sched-r160".into(),
+        name: "早间养号".into(),
+        job_type: "warmup".into(),
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "09:00".into(),
+        enabled: true,
+        payload: serde_json::json!({ "jitter_minutes": 0 }),
+        last_run_at: "2026-12-21 09:00:08".into(),
+        last_status: "成功".into(),
+        created_at: "2026-12-01 00:00:00".into(),
+        updated_at: "2026-12-21 09:00:08".into(),
+    };
+
+    // 1. 仅改名、未改时刻：不重置 last_run_at，避免当日重复触发
+    assert!(!should_reset_schedule_last_run(
+        &prev,
+        "daily",
+        "",
+        "09:00",
+        &serde_json::json!({ "jitter_minutes": 0 }),
+        now_dt
+    ));
+
+    // 2. 调晚到今天尚未到达的 16:30：重置 last_run_at，使新排期今日准时执行
+    assert!(should_reset_schedule_last_run(
+        &prev,
+        "daily",
+        "",
+        "16:30",
+        &serde_json::json!({ "jitter_minutes": 0 }),
+        now_dt
+    ));
+
+    // 3. 调早到今天已过去的 08:30：不重置 last_run_at，防止 20 秒内立即重跑
+    assert!(!should_reset_schedule_last_run(
+        &prev,
+        "daily",
+        "",
+        "08:30",
+        &serde_json::json!({ "jitter_minutes": 0 }),
+        now_dt
+    ));
+
+    // 4. 切换调度类型 daily -> once：始终重置
+    assert!(should_reset_schedule_last_run(
+        &prev,
+        "once",
+        "2026-12-22 10:00",
+        "",
+        &serde_json::json!({}),
+        now_dt
+    ));
+}
+
+#[test]
+fn test_r160_save_settings_preserves_masked_secrets_and_allows_clear_or_override() {
+    use crate::api::system::settings_db::preserve_masked_secret_on_save;
+
+    let mut val = "********".to_string();
+    preserve_masked_secret_on_save(&mut val, "real-bot-token");
+    assert_eq!(val, "real-bot-token");
+
+    let mut cleared = String::new();
+    preserve_masked_secret_on_save(&mut cleared, "real-bot-token");
+    assert_eq!(cleared, "");
+
+    let mut updated = "new-real-token".to_string();
+    preserve_masked_secret_on_save(&mut updated, "real-bot-token");
+    assert_eq!(updated, "new-real-token");
+}

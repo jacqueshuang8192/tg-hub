@@ -42,11 +42,32 @@ pub async fn get_settings(
     Ok(Json(redact_settings_for_role(settings, &principal.role)))
 }
 
+/// 若入参字段为纯 `*` 脱敏占位符（例如自动化脚本回传脱敏快照），回填数据库中已保存的真实密钥避免意外覆写损坏。
+pub(crate) fn preserve_masked_secret_on_save(incoming: &mut String, persisted: &str) {
+    let trimmed = incoming.trim();
+    if !trimmed.is_empty() && trimmed.chars().all(|c| c == '*') {
+        *incoming = persisted.to_string();
+    }
+}
+
 pub async fn save_settings(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
-    Json(settings): Json<AppSettings>,
+    Json(mut settings): Json<AppSettings>,
 ) -> AppResult<Json<AppSettings>> {
+    let prev = state.storage.get_settings()?;
+    preserve_masked_secret_on_save(&mut settings.proxy_pass, &prev.proxy_pass);
+    preserve_masked_secret_on_save(&mut settings.notify_webhook_url, &prev.notify_webhook_url);
+    preserve_masked_secret_on_save(&mut settings.notify_tg_bot_token, &prev.notify_tg_bot_token);
+    preserve_masked_secret_on_save(&mut settings.translate_api_key, &prev.translate_api_key);
+    preserve_masked_secret_on_save(&mut settings.event_webhook_secret, &prev.event_webhook_secret);
+
+    settings.auto_backup_time = settings.auto_backup_time.trim().to_string();
+    settings.daily_digest_time = settings.daily_digest_time.trim().to_string();
+    if settings.archive_exclusions.len() > 2_000 {
+        return Err(AppError::bad_request("静音归档白名单最多保留 2000 条记录"));
+    }
+
     // 保存前统一校验全局代理、Webhook SSRF 安全、Telegram Bot Token 格式及各任务默认参数边界
     let _ = global_proxy_from_settings(&settings)?;
     validate_webhook_url(&settings.notify_webhook_url)?;
@@ -108,7 +129,6 @@ pub async fn save_settings(
             return Err(AppError::bad_request("默认群发随机间隔上限必须不小于下限且不超过 86400 秒"));
         }
     }
-    let prev = state.storage.get_settings()?;
     state.storage.save_settings(&settings)?;
     // 若全局代理配置发生变化，立即驱逐聊天连接池中所有“跟随全局”的账号，确保新代理即时生效
     let proxy_changed = prev.proxy_mode != settings.proxy_mode

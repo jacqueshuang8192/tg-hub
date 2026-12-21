@@ -9,6 +9,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import {
   Activity,
   CheckCircle2,
+  Copy,
   Download,
   Eraser,
   FolderOpen,
@@ -491,6 +492,30 @@ function selectValidAccounts() {
 
 function clearSelection() {
   selectedIds.value = new Set()
+}
+
+async function copyAccountValue(val: string, label: string) {
+  if (!val) return
+  try {
+    await navigator.clipboard.writeText(val)
+    toast(`已复制${label}：${val}`, 'info')
+  } catch {
+    toast('复制失败，请检查浏览器剪贴板权限', 'error')
+  }
+}
+
+async function copySelectedPhones() {
+  const phones = store.accounts
+    .filter((a) => selectedIds.value.has(a.id))
+    .map((a) => a.phone)
+    .filter(Boolean)
+  if (phones.length === 0) return toast('请先勾选至少一个账号', 'info')
+  try {
+    await navigator.clipboard.writeText(phones.join('\n'))
+    toast(`已复制 ${phones.length} 个已选账号手机号到剪贴板`, 'success')
+  } catch {
+    toast('复制失败，请检查浏览器剪贴板权限', 'error')
+  }
 }
 
 async function exportZip() {
@@ -1010,6 +1035,15 @@ function openJoinedGroups(a: AccountRecord) {
           <button v-if="filtered.length > 0" class="btn btn-xs" @click="selectAllAccounts">
             全选当前筛选 ({{ filtered.length }})
           </button>
+          <button
+            v-if="selectedIds.size > 0"
+            class="btn btn-xs"
+            title="将已勾选账号的手机号逐行复制到剪贴板，便于号商核对或分组登记"
+            @click="copySelectedPhones"
+          >
+            <Copy class="h-3 w-3" />
+            复制已选手机号 ({{ selectedIds.size }})
+          </button>
           <button v-if="selectedIds.size > 0" class="btn btn-ghost btn-xs" @click="clearSelection">
             取消勾选 ({{ selectedIds.size }})
           </button>
@@ -1175,7 +1209,17 @@ function openJoinedGroups(a: AccountRecord) {
             <tbody>
               <tr v-if="pageAccounts.length === 0">
                 <td colspan="7" class="py-12 text-center text-xs text-[var(--muted)]">
-                  没有匹配「{{ search }}」的账号
+                  <span>
+                    {{ search.trim() ? `没有匹配「${search.trim()}」的账号` : '当前筛选条件下暂无符合条件的账号' }}
+                  </span>
+                  <button
+                    v-if="hasActiveFilters"
+                    type="button"
+                    class="ml-2 cursor-pointer font-medium text-[var(--accent)] hover:underline"
+                    @click="resetFilters"
+                  >
+                    重置筛选
+                  </button>
                 </td>
               </tr>
               <tr v-for="a in pageAccounts" :key="a.id">
@@ -1184,7 +1228,15 @@ function openJoinedGroups(a: AccountRecord) {
                 </td>
                 <td>
                   <div class="flex items-center gap-1.5">
-                    <span class="mono text-[13px] font-semibold text-[var(--ink)]">{{ a.phone }}</span>
+                    <button
+                      type="button"
+                      class="mono inline-flex cursor-pointer items-center gap-1 text-[13px] font-semibold text-[var(--ink)] transition hover:text-[var(--accent)]"
+                      :title="`点击复制手机号 ${a.phone}`"
+                      @click="copyAccountValue(a.phone, '手机号')"
+                    >
+                      <span>{{ a.phone }}</span>
+                      <Copy class="h-2.5 w-2.5 opacity-45" />
+                    </button>
                     <span v-if="a.is_master" class="badge badge-blue">主号</span>
                   </div>
                   <button
@@ -1218,7 +1270,17 @@ function openJoinedGroups(a: AccountRecord) {
                 <td>
                   <div class="font-medium text-[var(--ink)]">{{ a.name || '—' }}</div>
                   <div class="mono text-[11.5px] text-[var(--muted)]">
-                    {{ a.username ? '@' + a.username : '未设置用户名' }}
+                    <button
+                      v-if="a.username"
+                      type="button"
+                      class="inline-flex cursor-pointer items-center gap-1 transition hover:text-[var(--accent)] hover:underline"
+                      :title="`点击复制 @${a.username}`"
+                      @click="copyAccountValue(`@${a.username}`, '用户名')"
+                    >
+                      <span>@{{ a.username }}</span>
+                      <Copy class="h-2.5 w-2.5 opacity-55" />
+                    </button>
+                    <span v-else>未设置用户名</span>
                   </div>
                   <div v-if="a.about" class="mt-0.5 max-w-xs truncate text-[11.5px] text-[var(--muted)]" :title="a.about">
                     {{ a.about }}
