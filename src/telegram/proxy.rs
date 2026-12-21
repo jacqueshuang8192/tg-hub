@@ -691,60 +691,80 @@ pub fn parse_proxy_lines(raw: &str, default_type: ProxyType) -> AppResult<Vec<Pr
 }
 
 fn parse_single_proxy_line(line: &str, default_type: ProxyType) -> Result<ProxyConfig, String> {
-    if line.contains("://") {
-        let u = Url::parse(line).map_err(|e| format!("URL 解析失败: {e}"))?;
-        let proxy_type = match u.scheme().to_ascii_lowercase().as_str() {
+    if let Some((scheme_raw, rest_raw)) = line.split_once("://") {
+        let proxy_type = match scheme_raw.trim().to_ascii_lowercase().as_str() {
             "socks5" | "socks5h" | "socks" => ProxyType::Socks5,
             "http" | "https" => ProxyType::Http,
             other => return Err(format!("不支持的协议 {other}")),
         };
-        let host = u
-            .host_str()
-            .ok_or_else(|| "缺少主机地址".to_string())?
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_string();
-        // 注意：`url::Url::port()` 会把 http://...:80 与 https://...:443 的默认端口折叠为 None；
-        // 若原始 URL 的 authority 显式写了 `:80` / `:443`，则通过 port_or_known_default() 正确还原，同时仍拒绝漏写端口的地址。
-        let port = match u.port() {
-            Some(p) => p,
-            None => {
-                let authority = line
-                    .split_once("://")
-                    .map(|(_, rest)| rest.split('/').next().unwrap_or(""))
-                    .unwrap_or("");
-                let host_port = authority
-                    .rsplit_once('@')
-                    .map(|(_, hp)| hp)
-                    .unwrap_or(authority);
-                let explicit_port = if let Some(after_bracket) = host_port.strip_prefix('[') {
-                    after_bracket
-                        .split_once("]:")
-                        .map(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-                        .unwrap_or(false)
-                } else {
-                    host_port
-                        .rsplit_once(':')
-                        .map(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-                        .unwrap_or(false)
+        // 优先走标准 RFC 3986 Url::parse；若密码含未转义的 `@` / `#` / `?` 导致解析失败或错切成 query/fragment，
+        // 则按最后一个 `@` 拆出 `user:pass` 与 `host:port`（住宅代理常见含特殊字符密码）。
+        if let Ok(u) = Url::parse(line) {
+            if u.fragment().is_none() && u.query().is_none() {
+                let host = u
+                    .host_str()
+                    .ok_or_else(|| "缺少主机地址".to_string())?
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .to_string();
+                let port = match u.port() {
+                    Some(p) => Some(p),
+                    None => {
+                        let authority = rest_raw.split('/').next().unwrap_or("");
+                        let host_port = authority
+                            .rsplit_once('@')
+                            .map(|(_, hp)| hp)
+                            .unwrap_or(authority);
+                        let explicit_port = if let Some(after_bracket) = host_port.strip_prefix('[') {
+                            after_bracket
+                                .split_once("]:")
+                                .map(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                                .unwrap_or(false)
+                        } else {
+                            host_port
+                                .rsplit_once(':')
+                                .map(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                                .unwrap_or(false)
+                        };
+                        if explicit_port {
+                            u.port_or_known_default()
+                        } else {
+                            None
+                        }
+                    }
                 };
-                if explicit_port {
-                    u.port_or_known_default()
-                        .ok_or_else(|| "缺少端口号".to_string())?
-                } else {
-                    return Err("缺少端口号".to_string());
+                if let Some(port) = port {
+                    let username = percent_decode(u.username());
+                    let password = u.password().map(percent_decode).unwrap_or_default();
+                    return Ok(ProxyConfig {
+                        proxy_type,
+                        addr: host,
+                        port,
+                        username,
+                        password,
+                    });
                 }
             }
-        };
-        let username = percent_decode(u.username());
-        let password = u.password().map(percent_decode).unwrap_or_default();
-        return Ok(ProxyConfig {
-            proxy_type,
-            addr: host,
-            port,
-            username,
-            password,
-        });
+        }
+
+        // 回退解析：支持密码中含未编码 `@` / `#` / `?` 的 `scheme://user:pass@host:port[/]`
+        let trimmed_rest = rest_raw.trim_end_matches('/');
+        if let Some((auth_part, host_part)) = trimmed_rest.rsplit_once('@') {
+            let host_clean = host_part.split('/').next().unwrap_or(host_part);
+            let (addr, port) = split_host_port(host_clean)?;
+            let (username, password) = auth_part
+                .split_once(':')
+                .map(|(u, p)| (percent_decode(u), percent_decode(p)))
+                .unwrap_or_else(|| (percent_decode(auth_part), String::new()));
+            return Ok(ProxyConfig {
+                proxy_type,
+                addr,
+                port,
+                username,
+                password,
+            });
+        }
+        return Err("缺少端口号或 URL 格式无效".to_string());
     }
 
     if let Some((auth_part, host_part)) = line.rsplit_once('@') {

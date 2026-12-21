@@ -21687,3 +21687,81 @@ fn test_round123_cjk_kb_retrieval_reasoning_think_strip_and_notify_truncation() 
     assert!(tg_safe.chars().count() <= 4050);
     assert!(tg_safe.ends_with("…（内容过长已截断）"));
 }
+
+#[test]
+fn test_round124_fragment_usernames_tg_deeplinks_singlepass_template_and_special_proxy_passwords() {
+    use crate::models::{GroupTargetKind, ProxyType};
+    use crate::telegram::parser::{
+        MessageSource, TemplateContext, parse_group_targets, parse_message_link,
+        render_message_template, render_spintax,
+    };
+    use crate::telegram::proxy::parse_proxy_lines;
+
+    // 1. 4 字符 Fragment 收藏用户名（@usdt / t.me/news / tg://resolve?domain=ton1）解析通过，裸 4 字符普通词仍拦截
+    let targets = parse_group_targets("@usdt\nhttps://t.me/news\ntg://resolve?domain=ton1").unwrap();
+    assert_eq!(targets.len(), 3);
+    assert!(targets.iter().all(|t| t.kind == GroupTargetKind::Public));
+    assert_eq!(targets[0].value, "usdt");
+    assert_eq!(targets[1].value, "news");
+    assert_eq!(targets[2].value, "ton1");
+    assert!(parse_group_targets("word").is_err(), "bare 4-char word must still be rejected");
+
+    // 2. tg://privatepost 与 tg://resolve 单条消息深链支持
+    match parse_message_link("tg://privatepost?channel=1987654321&post=88").unwrap() {
+        MessageSource::ChannelId {
+            bare_channel_id,
+            msg_id,
+        } => {
+            assert_eq!(bare_channel_id, 1987654321);
+            assert_eq!(msg_id, 88);
+        }
+        other => panic!("expected ChannelId, got {other:?}"),
+    }
+    match parse_message_link("tg://resolve?domain=news&post=12").unwrap() {
+        MessageSource::Username { username, msg_id } => {
+            assert_eq!(username, "news");
+            assert_eq!(msg_id, 12);
+        }
+        other => panic!("expected Username, got {other:?}"),
+    }
+    assert!(parse_message_link("tg://resolve?domain=news").is_err());
+
+    // 3. 单遍 render_message_template 杜绝客户昵称/群名内含 {{date}}/{{group_title}} 触发二次模板注入，且支持 {{rand6}}/{{rand8}}
+    let ctx = TemplateContext {
+        name: "Alice {{date}} {{group_title}}",
+        username: "alice_tg",
+        group_title: "Crypto {{time}}",
+        keyword: "USDT",
+    };
+    let rendered = render_message_template(
+        "你好 {{name}}，来自 {{group_title}}（词={{keyword}}，保留={{unknown}}）",
+        &ctx,
+    );
+    assert_eq!(
+        rendered,
+        "你好 Alice {{date}} {{group_title}}，来自 Crypto {{time}}（词=USDT，保留={{unknown}}）"
+    );
+    let r6 = render_spintax("ID:{{rand6}}-{{rand8}}");
+    assert_eq!(r6.len(), 3 + 6 + 1 + 8);
+    assert!(!r6.contains("{{rand"));
+
+    // 4. 含未转义 @ / # / ? 特殊字符密码的住宅代理 URL 完整解析不丢密码/不错切主机
+    let proxies = parse_proxy_lines(
+        "socks5://sess_01:p@ss#123@geo.iproyal.com:12321\nhttp://sess_02:my?pass#9@1.2.3.4:8080\nsocks5://u_enc:p%3A1@2.2.2.2:1080",
+        ProxyType::Socks5,
+    )
+    .unwrap();
+    assert_eq!(proxies.len(), 3);
+    assert_eq!(proxies[0].addr, "geo.iproyal.com");
+    assert_eq!(proxies[0].port, 12321);
+    assert_eq!(proxies[0].username, "sess_01");
+    assert_eq!(proxies[0].password, "p@ss#123");
+    assert_eq!(proxies[1].proxy_type, ProxyType::Http);
+    assert_eq!(proxies[1].addr, "1.2.3.4");
+    assert_eq!(proxies[1].port, 8080);
+    assert_eq!(proxies[1].username, "sess_02");
+    assert_eq!(proxies[1].password, "my?pass#9");
+    assert_eq!(proxies[2].password, "p:1");
+    // 缺少端口的 URL 仍必须被拒绝
+    assert!(parse_proxy_lines("http://1.2.3.4", ProxyType::Http).is_err());
+}

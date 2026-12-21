@@ -457,7 +457,7 @@ async function removeApiKey(k: ApiKeyRecord) {
         <input
           v-model="newUserForm.remark"
           class="input !bg-[var(--surface)] text-xs"
-          placeholder="备注（如：白班客服 / 推广组）"
+          placeholder="备注（如：白班客服）"
         />
         <div v-if="newUserForm.role !== 'admin'" class="sm:col-span-2 space-y-1.5">
           <input
@@ -736,7 +736,7 @@ async function removeApiKey(k: ApiKeyRecord) {
         <input
           v-model="newKeyName"
           class="input !bg-[var(--surface)] text-xs"
-          placeholder="密钥名称（如：n8n 线索同步）"
+          placeholder="密钥名称（如：n8n 同步）"
         />
         <AppSelect
           v-model="newKeyRole"

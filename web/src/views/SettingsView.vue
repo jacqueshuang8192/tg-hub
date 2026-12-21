@@ -673,9 +673,11 @@ async function submitPasswordChange() {
             />
           </div>
           <div>
-            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+            <label
+              class="mb-1 block whitespace-nowrap text-xs font-medium text-[var(--ink-secondary)]"
+              title="孵化保护期内的低龄新号将按此比例自动折算每日安全配额上限"
+            >
               新号配额折算（%）
-              <span class="font-normal text-[var(--muted)]">· 新号自动打折</span>
             </label>
             <input
               v-model.number="draft.new_account_quota_percent"

@@ -24,12 +24,17 @@ pub fn parse_group_targets(text: &str) -> AppResult<Vec<GroupTarget>> {
     // 预编译并缓存高频链接解析正则，避免每次请求重复编译 DFA
     static SPLIT_RE: OnceLock<Regex> = OnceLock::new();
     static USERNAME_RE: OnceLock<Regex> = OnceLock::new();
+    static BARE_USERNAME_RE: OnceLock<Regex> = OnceLock::new();
     static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
 
-    let cleaned = text.replace(['\u{feff}', '\u{200b}'], "");
+    let cleaned = text.replace(['\u{feff}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}'], "");
     let split_re = SPLIT_RE.get_or_init(|| Regex::new(r"[\s,，;；、\\]+").expect("valid split regex"));
+    // 显式 @username / t.me/username / tg://resolve?domain= 兼容 4 字符 Fragment 收藏用户名（4..=32 字符）
     let username_re = USERNAME_RE
-        .get_or_init(|| Regex::new(r"^[A-Za-z][A-Za-z0-9_]{4,31}$").expect("valid username regex"));
+        .get_or_init(|| Regex::new(r"^[A-Za-z][A-Za-z0-9_]{3,31}$").expect("valid username regex"));
+    // 裸文本用户名保持 5..=32 字符，避免普通 4 字母英文词被误判为频道名
+    let bare_username_re = BARE_USERNAME_RE
+        .get_or_init(|| Regex::new(r"^[A-Za-z][A-Za-z0-9_]{4,31}$").expect("valid bare username regex"));
     let token_re =
         TOKEN_RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]+$").expect("valid token regex"));
 
@@ -43,7 +48,7 @@ pub fn parse_group_targets(text: &str) -> AppResult<Vec<GroupTarget>> {
         .enumerate()
     {
         let line_no = idx + 1;
-        let parsed = parse_single_target(raw, line_no, &username_re, &token_re)?;
+        let parsed = parse_single_target(raw, line_no, username_re, bare_username_re, token_re)?;
         // 仅公开 @username 不区分大小写；私有邀请 hash 与共享文件夹 slug 严格区分大小写
         let dedup_key = match parsed.kind {
             GroupTargetKind::Public => format!("public:{}", parsed.value.to_ascii_lowercase()),
@@ -65,6 +70,7 @@ fn parse_single_target(
     raw: &str,
     line_no: usize,
     username_re: &Regex,
+    bare_username_re: &Regex,
     token_re: &Regex,
 ) -> AppResult<GroupTarget> {
     // 1. @username
@@ -174,8 +180,8 @@ fn parse_single_target(
         }
     }
 
-    // 4. Bare username
-    if username_re.is_match(raw) {
+    // 4. Bare username (5..=32 chars)
+    if bare_username_re.is_match(raw) {
         return Ok(make_target(GroupTargetKind::Public, raw));
     }
 
@@ -229,8 +235,10 @@ pub enum MessageSource {
 /// - `https://t.me/channelname/123`
 /// - `https://t.me/s/channelname/123`
 /// - `https://t.me/c/1234567890/123`
+/// - `tg://privatepost?channel=1234567890&post=123`
+/// - `tg://resolve?domain=channelname&post=123`
 pub fn parse_message_link(link: &str) -> AppResult<MessageSource> {
-    let cleaned = link.replace(['\u{feff}', '\u{200b}'], "");
+    let cleaned = link.replace(['\u{feff}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}'], "");
     let raw = cleaned.trim();
     if raw.is_empty() {
         return Err(AppError::bad_request(
@@ -238,6 +246,65 @@ pub fn parse_message_link(link: &str) -> AppResult<MessageSource> {
         ));
     }
     let lower = raw.to_ascii_lowercase();
+    // 兼容 Telegram 客户端深链：tg://privatepost?channel=...&post=... / tg://resolve?domain=...&post=...
+    if lower.starts_with("tg://") {
+        static TG_DOMAIN_RE: OnceLock<Regex> = OnceLock::new();
+        let domain_re = TG_DOMAIN_RE.get_or_init(|| {
+            Regex::new(r"^[A-Za-z][A-Za-z0-9_]{3,31}$").expect("valid tg domain regex")
+        });
+        let url = Url::parse(raw).map_err(|_| {
+            AppError::bad_request("请输入单条频道消息链接，例如 https://t.me/channelname/123")
+        })?;
+        let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+        let qp = |k: &str| {
+            url.query_pairs()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.into_owned())
+        };
+        match host.as_str() {
+            "privatepost" => {
+                let chan = qp("channel")
+                    .and_then(|v| v.trim().parse::<i64>().ok())
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| AppError::bad_request("私有频道编号无效"))?;
+                let post = qp("post")
+                    .and_then(|v| v.trim().parse::<i32>().ok())
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| AppError::bad_request("消息编号无效"))?;
+                return Ok(MessageSource::ChannelId {
+                    bare_channel_id: chan,
+                    msg_id: post,
+                });
+            }
+            "resolve" => {
+                let dom = qp("domain")
+                    .map(|v| v.trim().trim_start_matches('@').to_string())
+                    .filter(|s| domain_re.is_match(s))
+                    .ok_or_else(|| {
+                        AppError::bad_request(
+                            "请输入单条频道消息链接，例如 https://t.me/channelname/123",
+                        )
+                    })?;
+                let post = qp("post")
+                    .and_then(|v| v.trim().parse::<i32>().ok())
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| {
+                        AppError::bad_request(
+                            "链接必须包含消息编号；频道首页链接无法指定要转发的消息。",
+                        )
+                    })?;
+                return Ok(MessageSource::Username {
+                    username: dom,
+                    msg_id: post,
+                });
+            }
+            _ => {
+                return Err(AppError::bad_request(
+                    "请输入单条频道消息链接，例如 https://t.me/channelname/123",
+                ));
+            }
+        }
+    }
     let normalized = if raw.contains("://") {
         raw.to_string()
     } else if lower.starts_with("t.me/")
@@ -381,13 +448,18 @@ pub fn render_spintax(input: &str) -> String {
     let mut rng = rand::rng();
     let mut current = input.to_string();
 
-    // Replace {{rand4}} placeholders first
-    while let Some(pos) = current.find("{{rand4}}") {
-        const ALPHANUM: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
-        let tag: String = (0..4)
-            .map(|_| ALPHANUM[rng.random_range(0..ALPHANUM.len())] as char)
-            .collect();
-        current.replace_range(pos..pos + 9, &tag);
+    // Replace {{rand4}} / {{rand6}} / {{rand8}} placeholders first (bounded at 128 total expansions)
+    const ALPHANUM: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+    for (needle, width) in [("{{rand4}}", 4usize), ("{{rand6}}", 6usize), ("{{rand8}}", 8usize)] {
+        for _ in 0..128 {
+            let Some(pos) = current.find(needle) else {
+                break;
+            };
+            let tag: String = (0..width)
+                .map(|_| ALPHANUM[rng.random_range(0..ALPHANUM.len())] as char)
+                .collect();
+            current.replace_range(pos..pos + needle.len(), &tag);
+        }
     }
 
     // 使用栈结构迭代展开最内层 `{a|b|...}`（支持最多 128 处展开），
@@ -463,7 +535,7 @@ pub struct TemplateContext<'a> {
 /// 渲染 Spintax 随机话术并替换上下文动态变量：
 /// `{{name}}` / `{{first_name}}` / `{{username}}` / `{{group_title}}` / `{{group}}` / `{{keyword}}` / `{{date}}` / `{{time}}`。
 pub fn render_message_template(input: &str, ctx: &TemplateContext<'_>) -> String {
-    let mut rendered = render_spintax(input);
+    let rendered = render_spintax(input);
     if !rendered.contains("{{") {
         return rendered;
     }
@@ -491,21 +563,37 @@ pub fn render_message_template(input: &str, ctx: &TemplateContext<'_>) -> String
     let date_str = now.format("%Y-%m-%d").to_string();
     let time_str = now.format("%H:%M").to_string();
 
-    for (needle, val) in [
-        ("{{name}}", display_name),
-        ("{{first_name}}", first_name),
-        ("{{username}}", uname_display.as_str()),
-        ("{{group_title}}", ctx.group_title.trim()),
-        ("{{group}}", ctx.group_title.trim()),
-        ("{{keyword}}", ctx.keyword.trim()),
-        ("{{date}}", date_str.as_str()),
-        ("{{time}}", time_str.as_str()),
-    ] {
-        if rendered.contains(needle) {
-            rendered = rendered.replace(needle, val);
+    // 单遍线性扫描替换模板变量：杜绝客户昵称或群名中自带 `{{date}}` / `{{group_title}}` 时触发二次模板注入。
+    let mut out = String::with_capacity(rendered.len() + 32);
+    let mut rest = rendered.as_str();
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        let Some(close) = after_open.find("}}") else {
+            out.push_str(&rest[open..]);
+            rest = "";
+            break;
+        };
+        let key = &after_open[..close];
+        match key {
+            "name" => out.push_str(display_name),
+            "first_name" => out.push_str(first_name),
+            "username" => out.push_str(uname_display.as_str()),
+            "group_title" | "group" => out.push_str(ctx.group_title.trim()),
+            "keyword" => out.push_str(ctx.keyword.trim()),
+            "date" => out.push_str(date_str.as_str()),
+            "time" => out.push_str(time_str.as_str()),
+            _ => {
+                // 保留未知 `{{...}}` 原样，继续扫描剩余部分（不跳过内部的 `{{`）
+                out.push_str("{{");
+                rest = after_open;
+                continue;
+            }
         }
+        rest = &after_open[close + 2..];
     }
-    rendered
+    out.push_str(rest);
+    out
 }
 
 /// Telegram 普通文本消息最大长度（UTF-16 代码单元）。
