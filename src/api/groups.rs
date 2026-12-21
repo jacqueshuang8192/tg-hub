@@ -20,6 +20,9 @@ pub struct ParseLinksReq {
 }
 
 pub async fn parse_links(Json(req): Json<ParseLinksReq>) -> AppResult<Json<serde_json::Value>> {
+    if req.text.len() > 2 * 1024 * 1024 {
+        return Err(AppError::bad_request("单次解析链接文本不能超过 2 MB，请分批提交。"));
+    }
     let targets = parse_group_targets(&req.text)?;
     let formatted = format_group_targets(&targets);
     let folder_count = targets
@@ -49,6 +52,9 @@ pub async fn precheck_links(
     let acc_id = req.account_id.trim();
     if acc_id.is_empty() {
         return Err(AppError::bad_request("请选择一个用于探测验活的健康账号。"));
+    }
+    if req.text.len() > 2 * 1024 * 1024 {
+        return Err(AppError::bad_request("单次预检链接文本不能超过 2 MB，请分批提交。"));
     }
     let targets = parse_group_targets(&req.text)?;
     if targets.len() > 50 {
@@ -207,8 +213,17 @@ pub async fn start_join_task(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先选择加群账号。"));
     }
+    if account_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次加群任务最多支持 5000 个账号。"));
+    }
+    if req.text.len() > 2 * 1024 * 1024 {
+        return Err(AppError::bad_request("单次加群链接文本不能超过 2 MB，请分批提交。"));
+    }
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     let targets = parse_group_targets(&req.text)?;
+    if targets.len() > 5_000 {
+        return Err(AppError::bad_request("单次加群任务最多支持 5000 条目标链接。"));
+    }
     let settings = state.storage.get_settings()?;
     let group_interval = req.group_interval.unwrap_or(settings.group_interval);
     if group_interval > 86_400 {
@@ -276,6 +291,9 @@ pub async fn start_leave_task(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<StartLeaveReq>,
 ) -> AppResult<Json<crate::models::TaskRecord>> {
+    if req.targets.len() > 10_000 {
+        return Err(AppError::bad_request("单次批量退群最多支持 10000 个目标。"));
+    }
     let mut seen_targets = HashSet::new();
     let targets: Vec<BroadcastTarget> = req
         .targets

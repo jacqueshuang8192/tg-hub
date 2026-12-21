@@ -656,9 +656,9 @@ async function deleteWarmupTask(id: string) {
             </label>
           </div>
 
-          <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-12 sm:items-center">
-            <label class="flex items-center gap-1.5 text-[var(--muted)] sm:col-span-5">
-              每次抽样频道数
+          <div class="flex flex-wrap items-center gap-x-5 gap-y-2.5">
+            <label class="flex items-center gap-1.5 whitespace-nowrap text-[var(--muted)]">
+              <span>每次抽样频道数</span>
               <input
                 v-model.number="channelsPerRun"
                 type="number"
@@ -667,10 +667,10 @@ async function deleteWarmupTask(id: string) {
                 class="input !w-16 !bg-[var(--surface)] !py-1 tabular-nums text-xs"
                 title="0 表示浏览全部配置频道；填 2 或 3 表示每次每号随机抽样不同子集"
               />
-              <span>(0=全部)</span>
+              <span class="text-[11px]">(0=全部)</span>
             </label>
-            <label v-if="sendReactions" class="flex items-center gap-1.5 text-[var(--muted)] sm:col-span-4">
-              点赞概率
+            <label v-if="sendReactions" class="flex items-center gap-1.5 whitespace-nowrap text-[var(--muted)]">
+              <span>点赞概率</span>
               <input
                 v-model.number="reactionProbability"
                 type="number"
@@ -680,8 +680,8 @@ async function deleteWarmupTask(id: string) {
               />
               <span>%</span>
             </label>
-            <label class="flex items-center gap-1.5 text-[var(--muted)] sm:col-span-3">
-              并发数
+            <label class="flex items-center gap-1.5 whitespace-nowrap text-[var(--muted)]">
+              <span>并发数</span>
               <AppSelect
                 v-model="concurrency"
                 :options="[
@@ -849,22 +849,24 @@ async function deleteWarmupTask(id: string) {
             </div>
           </div>
 
-          <div class="flex flex-wrap items-center gap-1.5">
-            <span class="text-[11px] text-[var(--muted)]">星期（不选=每天）：</span>
-            <button
-              v-for="w in WEEKDAY_OPTS"
-              :key="w.d"
-              type="button"
-              class="btn btn-xs !px-2"
-              :class="
-                scheduleWeekdays.includes(w.d)
-                  ? '!bg-[var(--ink-field)] !text-[var(--ink-field-text)]'
-                  : '!bg-[var(--surface)]'
-              "
-              @click="toggleScheduleWeekday(w.d)"
-            >
-              {{ w.l }}
-            </button>
+          <div class="space-y-1.5">
+            <div class="text-[11px] text-[var(--muted)]">星期（不选 = 每天）：</div>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button
+                v-for="w in WEEKDAY_OPTS"
+                :key="w.d"
+                type="button"
+                class="btn btn-xs !px-2.5"
+                :class="
+                  scheduleWeekdays.includes(w.d)
+                    ? '!bg-[var(--ink-field)] !text-[var(--ink-field-text)]'
+                    : '!bg-[var(--surface)]'
+                "
+                @click="toggleScheduleWeekday(w.d)"
+              >
+                {{ w.l }}
+              </button>
+            </div>
           </div>
 
           <div v-if="availableAccountTags.length > 0" class="space-y-1">

@@ -153,6 +153,9 @@ pub async fn create_task(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && seen_senders.insert(s.clone()))
         .collect();
+    if sender_ids.len() > 500 {
+        return Err(AppError::bad_request("单次私信任务发送账号池最多支持 500 个账号。"));
+    }
     let sender_id = if !sender_ids.is_empty() {
         for sid in &sender_ids {
             if state.storage.get_account(sid)?.is_none() {
@@ -187,6 +190,9 @@ pub async fn create_task(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    if exclude_kws.len() > 200 {
+        return Err(AppError::bad_request("排除关键词单次最多填写 200 条。"));
+    }
     let match_mode = if req.match_mode.eq_ignore_ascii_case("regex") {
         "regex".to_string()
     } else {
@@ -219,6 +225,9 @@ pub async fn create_task(
                 .collect();
             if kws.is_empty() {
                 return Err(AppError::bad_request("请至少填写一个触发关键词。"));
+            }
+            if kws.len() > 200 {
+                return Err(AppError::bad_request("触发关键词单次最多填写 200 条。"));
             }
             let wo = WatchOptions {
                 history_limit: Some(0),
@@ -2244,6 +2253,9 @@ pub async fn start_auto_reply_task(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个监听账号或附加答疑群组"));
     }
+    if account_ids.len() > 500 {
+        return Err(AppError::bad_request("单次自动回复监听任务最多支持 500 个账号"));
+    }
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     let mut seen_rids = HashSet::new();
     let rule_ids: Vec<String> = req
@@ -2252,6 +2264,9 @@ pub async fn start_auto_reply_task(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && seen_rids.insert(s.clone()))
         .collect();
+    if rule_ids.len() > 500 {
+        return Err(AppError::bad_request("单次绑定自动回复规则最多 500 条"));
+    }
     let rules = state.storage.list_auto_reply_rules()?;
     let has_active_rule = if rule_ids.is_empty() {
         rules.iter().any(|r| r.enabled)

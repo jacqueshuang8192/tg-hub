@@ -20366,3 +20366,293 @@ async fn test_round118_profile_and_security_groups_task_bounds() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round119_groups_and_direct_task_bounds() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+
+    use crate::api::AppState;
+    use crate::api::direct::{
+        CreateDirectReq, StartAutoReplyTaskReq, create_task as create_direct_task,
+        start_auto_reply_task,
+    };
+    use crate::api::groups::{
+        ParseLinksReq, PrecheckLinksReq, StartJoinReq, StartLeaveReq, parse_links, precheck_links,
+        start_join_task, start_leave_task,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, BroadcastTarget};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::{HistoryClientPool, PhoneLoginManager};
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r119_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "round119_test_secret_123456789012345".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let now = now_str();
+    st.upsert_account(&AccountRecord {
+        id: "acc_1".into(),
+        phone: "+8613800001191".into(),
+        session_path: "a1.session".into(),
+        json_path: "a1.json".into(),
+        fingerprint: "a1".into(),
+        name: "A1".into(),
+        username: "a1".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_note: String::new(),
+        restriction_checked_at: now.clone(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        is_master: false,
+        tags: vec![],
+        created_at: now.clone(),
+        updated_at: now,
+    })
+    .unwrap();
+
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        allowed_tags: vec![],
+        api_key_id: None,
+    };
+
+    let huge_text = "@telegram\n".repeat(220_000); // > 2 MB
+
+    // 1. parse_links / precheck_links 2 MB 防护
+    assert!(
+        parse_links(Json(ParseLinksReq {
+            text: huge_text.clone(),
+        }))
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("2 MB")
+    );
+    assert!(
+        precheck_links(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(PrecheckLinksReq {
+                account_id: "acc_1".into(),
+                text: huge_text.clone(),
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("2 MB")
+    );
+
+    // 2. start_join_task: >5000 账号 / >2 MB 文本 / >5000 链接 全部拦截
+    let join_over_acc = start_join_task(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(StartJoinReq {
+            name: None,
+            account_ids: (0..5_001).map(|i| format!("a_{i}")).collect(),
+            text: "@telegram".into(),
+            group_interval: None,
+            group_interval_max: None,
+            account_interval: None,
+            concurrency: None,
+            daily_limit_per_account: 0,
+            shuffle_targets: false,
+            auto_mute_archive: false,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(join_over_acc.to_string().contains("5000"));
+
+    let join_huge = start_join_task(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(StartJoinReq {
+            name: None,
+            account_ids: vec!["acc_1".into()],
+            text: huge_text,
+            group_interval: None,
+            group_interval_max: None,
+            account_interval: None,
+            concurrency: None,
+            daily_limit_per_account: 0,
+            shuffle_targets: false,
+            auto_mute_archive: false,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(join_huge.to_string().contains("2 MB"));
+
+    let many_links: String = (0..5_001)
+        .map(|i| format!("https://t.me/group_test_{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let join_over_links = start_join_task(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(StartJoinReq {
+            name: None,
+            account_ids: vec!["acc_1".into()],
+            text: many_links,
+            group_interval: None,
+            group_interval_max: None,
+            account_interval: None,
+            concurrency: None,
+            daily_limit_per_account: 0,
+            shuffle_targets: false,
+            auto_mute_archive: false,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(join_over_links.to_string().contains("5000"));
+
+    // 3. start_leave_task >10000 目标显式拒绝（不静默截断）
+    let over_leave: Vec<BroadcastTarget> = (0..10_001)
+        .map(|i| BroadcastTarget {
+            account_id: "acc_1".into(),
+            account_label: "a1".into(),
+            group_id: -100_000 - i,
+            group_title: format!("g{i}"),
+            group_type: "supergroup".into(),
+            peer_kind: "channel".into(),
+            access_hash: None,
+            topic_id: None,
+        })
+        .collect();
+    let leave_err = start_leave_task(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(StartLeaveReq {
+            name: None,
+            targets: over_leave,
+            interval: Some(5),
+            interval_max: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(leave_err.to_string().contains("10000"));
+
+    // 4. direct::create_task (>500 发送号池 / >200 关键词) 与 start_auto_reply_task (>500 监听号)
+    let over_senders: Vec<String> = (0..501).map(|i| format!("s_{i}")).collect();
+    let req_over_senders: CreateDirectReq = serde_json::from_value(serde_json::json!({
+        "name": "测试私信",
+        "mode": "batch",
+        "reader_account_id": "acc_1",
+        "sender_account_ids": over_senders,
+        "group_id": -1001,
+        "group_title": "G",
+        "content": { "kind": "text", "text": "hello" },
+        "interval": 10,
+        "consent_confirmed": true
+    }))
+    .unwrap();
+    let direct_over_senders = create_direct_task(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(req_over_senders),
+    )
+    .await
+    .unwrap_err();
+    assert!(direct_over_senders.to_string().contains("500"));
+
+    let many_kws: Vec<String> = (0..201).map(|i| format!("kw_{i}")).collect();
+    let req_over_kw: CreateDirectReq = serde_json::from_value(serde_json::json!({
+        "name": "测试关键词",
+        "mode": "keyword",
+        "reader_account_id": "acc_1",
+        "sender_account_id": "acc_1",
+        "group_id": -1001,
+        "group_title": "G",
+        "content": { "kind": "text", "text": "hello" },
+        "interval": 10,
+        "consent_confirmed": true,
+        "keywords": many_kws,
+        "capture_only": true
+    }))
+    .unwrap();
+    let direct_over_kw = create_direct_task(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(req_over_kw),
+    )
+    .await
+    .unwrap_err();
+    assert!(direct_over_kw.to_string().contains("200"));
+
+    let ar_over_acc = start_auto_reply_task(
+        State(state),
+        Extension(admin),
+        Json(StartAutoReplyTaskReq {
+            name: "自动回复".into(),
+            account_ids: over_senders,
+            rule_ids: vec![],
+            poll_interval_secs: 10,
+            reply_delay_secs: 2,
+            reply_delay_max: None,
+            skip_bots: true,
+            auto_save_lead: false,
+            lead_tag: String::new(),
+            active_start: None,
+            active_end: None,
+            simulate_typing: true,
+            standby_tag: String::new(),
+            group_targets: vec![],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(ar_over_acc.to_string().contains("500"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
