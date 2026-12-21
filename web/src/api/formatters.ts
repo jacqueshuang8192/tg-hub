@@ -170,6 +170,7 @@ export function statusBadgeClass(status: string): string {
       '未通过',
       '限流停止',
       '账号异常停止',
+      '连接异常',
       '连接异常停止',
       '失败停止',
     ].includes(status)

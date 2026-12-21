@@ -2376,28 +2376,41 @@ pub async fn batch_toggle_auto_reply_rules(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchToggleAutoReplyRulesReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    let raw_non_empty = !req.ids.is_empty();
+    if req.ids.len() > 500 {
+        return Err(AppError::bad_request("单次批量切换最多支持 500 条自动回复规则"));
+    }
     let filter_ids: HashSet<String> = req
         .ids
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .take(500)
         .collect();
-    let rules = state.storage.list_auto_reply_rules()?;
-    let mut updated = 0usize;
-    let mut skipped = 0usize;
-    for r in rules {
-        if !filter_ids.is_empty() && !filter_ids.contains(&r.id) {
-            continue;
-        }
-        if r.enabled == req.enabled {
-            skipped += 1;
-            continue;
-        }
-        if state.storage.toggle_auto_reply_rule(&r.id, req.enabled)?.is_some() {
-            updated += 1;
-        }
+    if raw_non_empty && filter_ids.is_empty() {
+        return Err(AppError::bad_request("请提供有效的自动回复规则 ID"));
     }
+    let storage = state.storage.clone();
+    let enabled = req.enabled;
+    let (updated, skipped) = tokio::task::spawn_blocking(move || -> AppResult<(usize, usize)> {
+        let rules = storage.list_auto_reply_rules()?;
+        let mut updated = 0usize;
+        let mut skipped = 0usize;
+        for r in rules {
+            if !filter_ids.is_empty() && !filter_ids.contains(&r.id) {
+                continue;
+            }
+            if r.enabled == enabled {
+                skipped += 1;
+                continue;
+            }
+            if storage.toggle_auto_reply_rule(&r.id, enabled)?.is_some() {
+                updated += 1;
+            }
+        }
+        Ok((updated, skipped))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("批量切换自动回复规则线程异常: {e}")))??;
     let action = if req.enabled {
         "批量启用自动回复规则"
     } else {

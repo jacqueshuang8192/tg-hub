@@ -1281,14 +1281,18 @@ pub async fn batch_toggle_schedules(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchToggleSchedulesReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    let raw_non_empty = !req.ids.is_empty();
+    if req.ids.len() > 500 {
+        return Err(AppError::bad_request("单次最多批量切换 500 条定时计划"));
+    }
     let explicit_ids: std::collections::HashSet<String> = req
         .ids
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    if explicit_ids.len() > 500 {
-        return Err(AppError::bad_request("单次最多批量切换 500 条定时计划"));
+    if raw_non_empty && explicit_ids.is_empty() {
+        return Err(AppError::bad_request("请提供有效的定时计划 ID"));
     }
 
     let storage = state.storage.clone();

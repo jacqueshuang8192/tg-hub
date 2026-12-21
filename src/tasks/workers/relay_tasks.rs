@@ -585,7 +585,8 @@ pub(super) async fn run_channel_relay(
             }
             let err_str = e.to_string();
             mgr.record_account_runtime_issue_from_note(&reader_acc.id, &err_str);
-            mgr.finish_worker(task, "连接异常", &format!("读取号连接失败: {err_str}"));
+            let stop_st = super::broadcast_tasks::classify_broadcast_stop_status(&err_str);
+            mgr.finish_worker(task, stop_st, &format!("读取号连接失败: {err_str}"));
             return;
         }
     };
@@ -747,9 +748,10 @@ pub(super) async fn run_channel_relay(
             WatermarkProbe::Fatal(note) => {
                 mgr.record_account_runtime_issue_from_note(&reader_id, &note);
                 reader_lease.invalidate().await;
+                let stop_st = super::broadcast_tasks::classify_broadcast_stop_status(&note);
                 mgr.finish_worker(
                     task,
-                    "连接异常",
+                    stop_st,
                     &format!("读取号初始化源频道「{}」水位失败: {note}", src.group_title),
                 );
                 return;
@@ -1726,7 +1728,8 @@ pub(super) async fn run_channel_relay(
                             format!("频道搬运读取号中断 ({})", task.name),
                             stop_note.clone(),
                         );
-                        mgr.finish_worker(task, "连接异常停止", &stop_note);
+                        let stop_st = super::broadcast_tasks::classify_broadcast_stop_status(&reason);
+                        mgr.finish_worker(task, stop_st, &stop_note);
                         return;
                     }
                 }

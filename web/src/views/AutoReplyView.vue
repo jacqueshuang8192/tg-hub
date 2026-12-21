@@ -6,11 +6,12 @@
  * 配图复用、单用户冷却时间与命中推送告警），右栏启动多账号后台私聊自动回复监听任务；
  * 下半部分实时展示运行中与历史自动回复任务。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   Bell,
   BookOpen,
   Bot,
+  ChevronDown,
   Copy,
   Download,
   FileUp,
@@ -48,6 +49,7 @@ import MessageTemplateBar from '../components/MessageTemplateBar.vue'
 import TargetPickerModal from '../components/TargetPickerModal.vue'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
 import AutoReplyKbSection from '../components/autoreply/AutoReplyKbSection.vue'
+import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, refreshAutoReplyRules, store, toast } from '../stores/app'
 
 const initialArTab = store.autoReplyOpenTab || 'rules'
@@ -120,7 +122,28 @@ const enabledKbCount = ref(0)
 const ruleSortMode = ref<'priority' | 'hits'>('priority')
 const ruleStatusFilter = ref<'all' | 'enabled' | 'disabled' | 'ai'>('all')
 const ruleSearchQuery = ref('')
+const rulesMenuOpen = ref(false)
+const rulesMenuRef = ref<HTMLElement | null>(null)
 const listenAccountSearch = ref('')
+
+useEscapeKey(
+  () => rulesMenuOpen.value,
+  () => {
+    rulesMenuOpen.value = false
+  },
+)
+
+function onDocumentPointerDown(ev: MouseEvent) {
+  if (!rulesMenuOpen.value) return
+  const el = rulesMenuRef.value
+  if (el && ev.target instanceof Node && !el.contains(ev.target)) {
+    rulesMenuOpen.value = false
+  }
+}
+
+onBeforeUnmount(() => {
+  document.removeEventListener('mousedown', onDocumentPointerDown)
+})
 const filteredListenAccounts = computed(() =>
   store.accounts.filter((a) => matchesAccountQuery(a, listenAccountSearch.value)),
 )
@@ -507,6 +530,13 @@ const standbyTagOptions = computed(() =>
 
 const autoReplyTasks = computed(() => store.tasks.filter((t) => t.kind === 'auto_reply'))
 const enabledRuleCount = computed(() => store.autoReplyRules.filter((r) => r.enabled).length)
+const effectiveListenAccountCount = computed(() => {
+  const ids = new Set(selectedAccountIds.value)
+  for (const g of groupTargets.value) {
+    if (g.account_id) ids.add(g.account_id)
+  }
+  return ids.size
+})
 
 // 自动剔除已删除账号或规则的陈旧勾选项
 watch(
@@ -540,6 +570,7 @@ watch(
 )
 
 onMounted(() => {
+  document.addEventListener('mousedown', onDocumentPointerDown)
   consumeAutoReplyPresetSearch()
   refreshAutoReplyRules()
   api
@@ -1216,26 +1247,6 @@ function crmStatusLabel(st?: string): string {
                 class="hidden"
                 @change="onImportRulesJson"
               />
-              <button
-                type="button"
-                class="btn btn-xs"
-                :disabled="importingRules"
-                title="从 JSON 规则包批量导入自动回复规则（单次最多 50 条）"
-                @click="rulesImportInput?.click()"
-              >
-                <Upload class="h-3 w-3" />
-                {{ importingRules ? '导入中…' : '导入 JSON' }}
-              </button>
-              <button
-                v-if="store.autoReplyRules.length > 0"
-                type="button"
-                class="btn btn-xs"
-                title="将全部自动回复规则导出为 JSON 便于备份或跨部署复用"
-                @click="exportRulesJson"
-              >
-                <Download class="h-3 w-3" />
-                导出 JSON
-              </button>
               <div v-if="store.autoReplyRules.length > 0" class="segmented">
                 <button
                   type="button"
@@ -1254,39 +1265,84 @@ function crmStatusLabel(st?: string): string {
                   按命中排行
                 </button>
               </div>
-              <button
-                v-if="enabledVisibleRules.length > 0"
-                type="button"
-                class="btn btn-xs"
-                :disabled="batchTogglingRules"
-                title="一键停用当前筛选范围内的全部启用规则（运行中监听任务自动热更新）"
-                @click="batchToggleVisibleRules(false)"
-              >
-                <Power class="h-3 w-3 text-amber-600 dark:text-amber-400" />
-                全部停用 ({{ enabledVisibleRules.length }})
-              </button>
-              <button
-                v-if="disabledVisibleRules.length > 0"
-                type="button"
-                class="btn btn-xs"
-                :disabled="batchTogglingRules"
-                title="一键启用当前筛选范围内的全部停用规则"
-                @click="batchToggleVisibleRules(true)"
-              >
-                <Power class="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
-                全部启用 ({{ disabledVisibleRules.length }})
-              </button>
-              <button
-                v-if="totalRuleHits > 0"
-                type="button"
-                class="btn btn-xs"
-                :disabled="resettingRuleStats"
-                title="清零全部自动回复规则的命中统计，开启新周期对比"
-                @click="resetRuleHitStats()"
-              >
-                <RotateCcw class="h-3 w-3" />
-                清零统计
-              </button>
+              <div ref="rulesMenuRef" class="relative">
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  :aria-expanded="rulesMenuOpen"
+                  @click="rulesMenuOpen = !rulesMenuOpen"
+                >
+                  <span>管理</span>
+                  <ChevronDown
+                    class="h-3 w-3 opacity-70 transition-transform"
+                    :class="rulesMenuOpen ? 'rotate-180' : ''"
+                  />
+                </button>
+                <div
+                  v-if="rulesMenuOpen"
+                  class="absolute right-0 top-full z-30 mt-1.5 w-48 rounded-[8px] border border-[var(--line)] bg-[var(--surface)] p-1 shadow-lg"
+                >
+                  <button
+                    type="button"
+                    class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                    :disabled="importingRules"
+                    @click="rulesMenuOpen = false; rulesImportInput?.click()"
+                  >
+                    <Upload class="h-3.5 w-3.5 text-[var(--muted)]" />
+                    <span>{{ importingRules ? '导入中…' : '导入规则 JSON' }}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                    :disabled="store.autoReplyRules.length === 0"
+                    @click="rulesMenuOpen = false; exportRulesJson()"
+                  >
+                    <Download class="h-3.5 w-3.5 text-[var(--muted)]" />
+                    <span>导出全部规则 JSON</span>
+                  </button>
+                  <template v-if="enabledVisibleRules.length > 0 || disabledVisibleRules.length > 0">
+                    <div class="my-1 border-t border-[var(--line-subtle)]" />
+                    <button
+                      v-if="disabledVisibleRules.length > 0"
+                      type="button"
+                      class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                      :disabled="batchTogglingRules"
+                      @click="rulesMenuOpen = false; batchToggleVisibleRules(true)"
+                    >
+                      <span class="flex items-center gap-2">
+                        <Power class="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                        <span>全部启用</span>
+                      </span>
+                      <span class="tabular-nums text-[11px] text-[var(--muted)]">{{ disabledVisibleRules.length }}</span>
+                    </button>
+                    <button
+                      v-if="enabledVisibleRules.length > 0"
+                      type="button"
+                      class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                      :disabled="batchTogglingRules"
+                      @click="rulesMenuOpen = false; batchToggleVisibleRules(false)"
+                    >
+                      <span class="flex items-center gap-2">
+                        <Power class="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                        <span>全部停用</span>
+                      </span>
+                      <span class="tabular-nums text-[11px] text-[var(--muted)]">{{ enabledVisibleRules.length }}</span>
+                    </button>
+                  </template>
+                  <template v-if="totalRuleHits > 0">
+                    <div class="my-1 border-t border-[var(--line-subtle)]" />
+                    <button
+                      type="button"
+                      class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                      :disabled="resettingRuleStats"
+                      @click="rulesMenuOpen = false; resetRuleHitStats()"
+                    >
+                      <RotateCcw class="h-3.5 w-3.5 text-[var(--muted)]" />
+                      <span>清零命中统计</span>
+                    </button>
+                  </template>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -1829,8 +1885,8 @@ function crmStatusLabel(st?: string): string {
             startingTask
               ? '正在启动…'
               : groupTargets.length > 0
-                ? `启动私聊 + ${groupTargets.length} 群自动答疑 (${Math.max(selectedAccountIds.size, 1)} 号)`
-                : `启动自动回复监听 (${selectedAccountIds.size} 号)`
+                ? `启动私聊 + ${groupTargets.length} 群自动答疑 (${effectiveListenAccountCount} 号)`
+                : `启动自动回复监听 (${effectiveListenAccountCount} 号)`
           }}
         </button>
       </div>

@@ -26,9 +26,7 @@ pub(crate) fn resolve_login_connection_and_proxy(
 ) -> AppResult<(AccountConnection, Option<ProxyConfig>)> {
     if let Some(pid) = proxy_id.map(str::trim).filter(|s| !s.is_empty()) {
         let entry = storage
-            .list_proxy_pool()?
-            .into_iter()
-            .find(|p| p.id == pid)
+            .get_proxy_pool_entry(pid)?
             .ok_or_else(|| AppError::not_found("所选代理资产池节点不存在或已被删除"))?;
         let cfg = ProxyConfig {
             proxy_type: entry.proxy_type,

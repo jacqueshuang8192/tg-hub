@@ -29081,3 +29081,184 @@ fn test_r173_direct_precheck_dedup_release_and_list_target_parser() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r174_batch_toggle_blank_ids_guard_and_login_proxy_pk_lookup() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::accounts::phone_login::resolve_login_connection_and_proxy;
+    use crate::api::direct::{BatchToggleAutoReplyRulesReq, batch_toggle_auto_reply_rules};
+    use crate::api::system::templates_schedules::{BatchToggleSchedulesReq, batch_toggle_schedules};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AppSettings, AutoReplyRule, ConnectionMode, ProxyPoolEntry, ProxyType, ScheduledJob,
+    };
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r174_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let now = now_str();
+    storage
+        .upsert_auto_reply_rule(&AutoReplyRule {
+            id: "ar-r174".into(),
+            name: "测试规则".into(),
+            enabled: true,
+            priority: 10,
+            match_mode: "contains".into(),
+            keywords: vec!["报价".into()],
+            exclude_keywords: vec![],
+            reply_text: "您好".into(),
+            parse_mode: "plain".into(),
+            image_path: None,
+            file_path: None,
+            no_webpage: false,
+            notify_on_hit: false,
+            cooldown_minutes: 30,
+            ai_enabled: false,
+            ai_prompt: String::new(),
+            auto_lead_tag: String::new(),
+            auto_lead_status: String::new(),
+            auto_assign_to: String::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    storage
+        .upsert_scheduled_job(&ScheduledJob {
+            id: "sched-r174".into(),
+            name: "测试定时".into(),
+            job_type: "login_check".into(),
+            schedule_kind: "daily".into(),
+            run_at: String::new(),
+            daily_time: "09:00".into(),
+            enabled: true,
+            payload: serde_json::json!({}),
+            last_run_at: String::new(),
+            last_status: String::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    storage
+        .upsert_proxy_pool_entries(&[ProxyPoolEntry {
+            id: "px-login-r174".into(),
+            name: "SG-Login".into(),
+            proxy_type: ProxyType::Socks5,
+            addr: "203.0.113.74".into(),
+            port: 1080,
+            username: "u74".into(),
+            password: "p74".into(),
+            status: "ok".into(),
+            latency_ms: 42,
+            last_checked_at: now.clone(),
+            last_error: String::new(),
+            note: String::new(),
+            created_at: now.clone(),
+            updated_at: now,
+        }])
+        .unwrap();
+
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 1. batch_toggle_auto_reply_rules 拒绝纯空白 ids，不误停用全部规则
+    assert!(
+        batch_toggle_auto_reply_rules(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(BatchToggleAutoReplyRulesReq {
+                enabled: false,
+                ids: vec!["  ".into(), "\n".into()],
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(storage.list_auto_reply_rules().unwrap()[0].enabled);
+
+    // 2. batch_toggle_schedules 拒绝纯空白 ids，不误停用全部定时计划
+    assert!(
+        batch_toggle_schedules(
+            State(state),
+            Extension(admin),
+            Json(BatchToggleSchedulesReq {
+                enabled: false,
+                ids: vec!["\t".into()],
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(storage.list_scheduled_jobs().unwrap()[0].enabled);
+
+    // 3. resolve_login_connection_and_proxy 通过 O(1) 主键查询代理池节点
+    let settings = AppSettings::default();
+    let (conn, px) = resolve_login_connection_and_proxy(
+        &storage,
+        &settings,
+        None,
+        Some("px-login-r174"),
+    )
+    .unwrap();
+    assert_eq!(conn.mode, ConnectionMode::Proxy);
+    assert_eq!(conn.addr, "203.0.113.74");
+    assert_eq!(px.unwrap().password, "p74");
+    assert!(
+        resolve_login_connection_and_proxy(&storage, &settings, None, Some("px-missing")).is_err()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -742,7 +742,8 @@ pub(super) async fn run_auto_reply(
         } else {
             format!("所有监听账号均连接失败：{}", connect_errors.join("；"))
         };
-        mgr.finish_worker(task, "连接异常停止", &note);
+        let stop_status = super::broadcast_tasks::classify_broadcast_stop_status(&note);
+        mgr.finish_worker(task, stop_status, &note);
         return;
     }
 
@@ -1175,9 +1176,14 @@ pub(super) async fn run_auto_reply(
                     // 拉取最近 6 条历史私聊记录作为多轮对话上下文（剔除触发本轮回复的当前来信避免重复拼接）
                     let mut ctx_turns: Vec<(bool, String)> = Vec::new();
                     let mut h_iter = sess_client.iter_messages(peer_ref).limit(7);
-                    while let Ok(Ok(Some(m))) =
-                        tokio::time::timeout(Duration::from_secs(8), h_iter.next()).await
-                    {
+                    while !cancel.is_cancelled() {
+                        let next_m = tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            res = tokio::time::timeout(Duration::from_secs(8), h_iter.next()) => res,
+                        };
+                        let Ok(Ok(Some(m))) = next_m else {
+                            break;
+                        };
                         if m.id() >= msg_id {
                             continue;
                         }
@@ -1189,26 +1195,32 @@ pub(super) async fn run_auto_reply(
                             }
                         }
                     }
+                    if cancel.is_cancelled() {
+                        break;
+                    }
                     ctx_turns.reverse();
                     let cur_settings = mgr.storage.get_settings().unwrap_or_default();
                     let kb_all = mgr.storage.list_kb_entries().unwrap_or_default();
                     let kb_matched = select_relevant_kb_entries(&kb_all, &incoming_text, 5);
                     let kb_ctx = format_kb_context(&kb_matched);
-                    match generate_ai_auto_reply(
-                        &cur_settings,
-                        &rule.ai_prompt,
-                        &kb_ctx,
-                        &ctx_turns,
-                        &sender_name,
-                        &incoming_text,
-                    )
-                    .await
-                    {
-                        Ok(ai_txt) => {
+                    let ai_res = tokio::select! {
+                        _ = cancel.cancelled() => None,
+                        res = generate_ai_auto_reply(
+                            &cur_settings,
+                            &rule.ai_prompt,
+                            &kb_ctx,
+                            &ctx_turns,
+                            &sender_name,
+                            &incoming_text,
+                        ) => Some(res),
+                    };
+                    match ai_res {
+                        None => break,
+                        Some(Ok(ai_txt)) => {
                             ai_reply_tag = "[AI] ".to_string();
                             ai_txt
                         }
-                        Err(e) => {
+                        Some(Err(e)) => {
                             if !static_fallback.trim().is_empty()
                                 || rule.image_path.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
                                 || rule.file_path.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
@@ -1930,9 +1942,14 @@ pub(super) async fn run_auto_reply(
                         let rendered = if rule.ai_enabled {
                             let mut ctx_turns: Vec<(bool, String)> = Vec::new();
                             let mut h_iter = sess_client.iter_messages(g_peer).limit(7);
-                            while let Ok(Ok(Some(m))) =
-                                tokio::time::timeout(Duration::from_secs(8), h_iter.next()).await
-                            {
+                            while !cancel.is_cancelled() {
+                                let next_m = tokio::select! {
+                                    _ = cancel.cancelled() => break,
+                                    res = tokio::time::timeout(Duration::from_secs(8), h_iter.next()) => res,
+                                };
+                                let Ok(Ok(Some(m))) = next_m else {
+                                    break;
+                                };
                                 if m.id() >= g_mid {
                                     continue;
                                 }
@@ -1944,26 +1961,32 @@ pub(super) async fn run_auto_reply(
                                     }
                                 }
                             }
+                            if cancel.is_cancelled() {
+                                break 'group_loop;
+                            }
                             ctx_turns.reverse();
                             let cur_settings = mgr.storage.get_settings().unwrap_or_default();
                             let kb_all = mgr.storage.list_kb_entries().unwrap_or_default();
                             let kb_matched = select_relevant_kb_entries(&kb_all, &g_text, 5);
                             let kb_ctx = format_kb_context(&kb_matched);
-                            match generate_ai_auto_reply(
-                                &cur_settings,
-                                &rule.ai_prompt,
-                                &kb_ctx,
-                                &ctx_turns,
-                                &s_name,
-                                &g_text,
-                            )
-                            .await
-                            {
-                                Ok(ai_txt) => {
+                            let ai_res = tokio::select! {
+                                _ = cancel.cancelled() => None,
+                                res = generate_ai_auto_reply(
+                                    &cur_settings,
+                                    &rule.ai_prompt,
+                                    &kb_ctx,
+                                    &ctx_turns,
+                                    &s_name,
+                                    &g_text,
+                                ) => Some(res),
+                            };
+                            match ai_res {
+                                None => break 'group_loop,
+                                Some(Ok(ai_txt)) => {
                                     ai_reply_tag = "[AI] ".to_string();
                                     ai_txt
                                 }
-                                Err(e) => {
+                                Some(Err(e)) => {
                                     if !static_fallback.trim().is_empty()
                                         || rule
                                             .image_path
@@ -2516,6 +2539,11 @@ pub(super) async fn run_auto_reply(
             }
         }
 
+        // 在释放退役会话前保留最后一条退役原因，确保全部账号离线时任务终态与根因精准归类（如限流/失效/冻结）
+        let last_retired_reason = sessions
+            .iter()
+            .rev()
+            .find_map(|s| s.retired_reason.clone());
         // 释放已退役异常会话的内存（last_seen / photo_cache），避免 7×24 多次热备切换后常驻内存缓慢增长
         sessions.retain(|s| s.retired_reason.is_none() && s.lease.is_some());
 
@@ -2523,7 +2551,14 @@ pub(super) async fn run_auto_reply(
             break;
         }
         if active_sessions == 0 {
-            mgr.finish_worker(task, "连接异常停止", "全部自动回复监听账号均已断线");
+            let reason = last_retired_reason
+                .unwrap_or_else(|| "全部自动回复监听账号均已断线".to_string());
+            let stop_status = super::broadcast_tasks::classify_broadcast_stop_status(&reason);
+            mgr.finish_worker(
+                task,
+                stop_status,
+                &format!("全部自动回复监听账号已停用：{reason}"),
+            );
             return;
         }
 
