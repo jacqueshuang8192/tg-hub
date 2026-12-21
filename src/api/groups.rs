@@ -224,6 +224,9 @@ pub async fn start_join_task(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<StartJoinReq>,
 ) -> AppResult<Json<crate::models::TaskRecord>> {
+    if req.account_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次加群任务最多支持 5000 个账号。"));
+    }
     // 保序去重加群账号 ID，避免重复勾选同一账号造成重复加群和进度翻倍
     let mut seen_ids = HashSet::new();
     let account_ids: Vec<String> = req
@@ -234,9 +237,6 @@ pub async fn start_join_task(
         .collect();
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先选择加群账号。"));
-    }
-    if account_ids.len() > 5_000 {
-        return Err(AppError::bad_request("单次加群任务最多支持 5000 个账号。"));
     }
     if req.text.len() > 2 * 1024 * 1024 {
         return Err(AppError::bad_request("单次加群链接文本不能超过 2 MB，请分批提交。"));
@@ -327,6 +327,7 @@ pub async fn start_leave_task(
         .into_iter()
         .map(|mut t| {
             t.account_id = t.account_id.trim().to_string();
+            t.topic_id = None;
             t
         })
         .filter(|t| {
@@ -647,6 +648,9 @@ pub async fn save_group_meta(
     if group_id == 0 {
         return Err(AppError::bad_request("无效的群组 ID"));
     }
+    if req.tags.len() > 100 {
+        return Err(AppError::bad_request("单次提交群组标签数量不能超过 100 个"));
+    }
     ensure_scoped_group_ids_access(&state.storage, &principal, &[group_id])?;
     let ann = crate::models::GroupAnnotation {
         group_id,
@@ -692,6 +696,12 @@ pub async fn batch_update_group_tags(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchGroupTagsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.group_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次批量打标最多支持 5000 个群组"));
+    }
+    if req.tags.len() > 100 {
+        return Err(AppError::bad_request("单次提交群组标签数量不能超过 100 个"));
+    }
     let mut seen_gids = HashSet::new();
     let group_ids: Vec<i64> = req
         .group_ids
@@ -700,9 +710,6 @@ pub async fn batch_update_group_tags(
         .collect();
     if group_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选需要打标的有效群组"));
-    }
-    if group_ids.len() > 5_000 {
-        return Err(AppError::bad_request("单次批量打标最多支持 5000 个群组"));
     }
     let mode = match req.mode.trim().to_ascii_lowercase().as_str() {
         "" | "add" => "add".to_string(),

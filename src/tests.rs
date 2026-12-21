@@ -37181,3 +37181,370 @@ async fn test_round227_system_api_security_creator_protection_and_bounds() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round228_accounts_profile_groups_growth_hardening() {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::accounts::security_groups::{
+        AccountIdsReq, MuteArchiveReq, UpdateTwoFaReq, batch_test_proxy, start_mute_archive,
+        update_twofa,
+    };
+    use crate::api::accounts::{
+        BatchConnectionReq, DeleteAccountsReq, batch_update_connection, delete_accounts,
+        update_connection,
+    };
+    use crate::api::groups::{BatchGroupTagsReq, StartJoinReq, batch_update_group_tags, start_join_task};
+    use crate::api::growth::{SaveRelayPresetReq, StartInviteReq, save_relay_preset, start_invite_task};
+    use crate::api::profile::{
+        CheckUsernamesReq, check_usernames, is_valid_telegram_username,
+        sanitize_and_validate_profile_usernames,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, ConnectionMode, ProxyType, SseEvent};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r228_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_jwt_secret_key_r228".into(),
+        cookie_secure: false,
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, mut sse_rx) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let shutdown = CancellationToken::new();
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: shutdown.clone(),
+        started_at: Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    let now = now_str();
+    let acc = AccountRecord {
+        id: "acc_r228".into(),
+        phone: "+12280001111".into(),
+        session_path: "acc_r228.session".into(),
+        json_path: "acc_r228.json".into(),
+        fingerprint: "fp_r228".into(),
+        name: "R228".into(),
+        username: "r228_user".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_note: String::new(),
+        restriction_checked_at: now.clone(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection {
+            mode: ConnectionMode::Proxy,
+            proxy_type: ProxyType::Socks5,
+            addr: "1.2.3.4".into(),
+            port: 1080,
+            username: "old".into(),
+            password: String::new(),
+            password_required: true,
+        },
+        remark: String::new(),
+        is_master: false,
+        tags: vec![],
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    st.upsert_account(&acc).unwrap();
+
+    // 1. update_connection 与 batch_update_connection 自动裁剪代理地址/用户名并重置 password_required=false
+    let Json(updated_one) = update_connection(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path(acc.id.clone()),
+        Json(AccountConnection {
+            mode: ConnectionMode::Proxy,
+            proxy_type: ProxyType::Socks5,
+            addr: " 5.6.7.8 ".into(),
+            port: 1080,
+            username: " user1 ".into(),
+            password: "pwd".into(),
+            password_required: true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated_one.connection.addr, "5.6.7.8");
+    assert_eq!(updated_one.connection.username, "user1");
+    assert!(!updated_one.connection.password_required);
+
+    let Json(batch_res) = batch_update_connection(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchConnectionReq {
+            account_ids: vec![acc.id.clone()],
+            mode: "single".into(),
+            connection: Some(AccountConnection {
+                mode: ConnectionMode::Proxy,
+                proxy_type: ProxyType::Http,
+                addr: " 9.9.9.9 ".into(),
+                port: 8080,
+                username: " u2 ".into(),
+                password: String::new(),
+                password_required: true,
+            }),
+            proxy_lines: None,
+            default_proxy_type: ProxyType::Socks5,
+            cycle: false,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(batch_res["updated"], 1);
+    let stored_after = st.get_account(&acc.id).unwrap().unwrap();
+    assert_eq!(stored_after.connection.addr, "9.9.9.9");
+    assert_eq!(stored_after.connection.username, "u2");
+    assert!(!stored_after.connection.password_required);
+
+    // 2. delete_accounts 对不存在的 ID 不广播假删除事件、不记 0 条审计日志，并在去重前拦截 >5000 ID
+    while sse_rx.try_recv().is_ok() {}
+    let logs_before = st.read_logs(100).unwrap().len();
+    let Json(del_missing) = delete_accounts(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(DeleteAccountsReq {
+            ids: vec!["ghost_id_1".into(), "ghost_id_2".into()],
+            remove_files: false,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(del_missing["deleted"], 0);
+    assert!(sse_rx.try_recv().is_err());
+    assert_eq!(st.read_logs(100).unwrap().len(), logs_before);
+    assert!(
+        delete_accounts(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(DeleteAccountsReq {
+                ids: vec!["dup".into(); 5001],
+                remove_files: false,
+            }),
+        )
+        .await
+        .is_err()
+    );
+
+    // 3. Telegram 用户名合法性校验（is_valid_telegram_username / sanitize_and_validate_profile_usernames / check_usernames）
+    assert!(is_valid_telegram_username("Alice_123"));
+    assert!(!is_valid_telegram_username("ab"));
+    assert!(!is_valid_telegram_username("1alice"));
+    assert!(!is_valid_telegram_username("alice_"));
+    assert!(!is_valid_telegram_username("ali__ce"));
+    assert!(!is_valid_telegram_username("中文用户12"));
+
+    let allowed = HashSet::from(["acc_r228"]);
+    let bad_map = HashMap::from([("acc_r228".to_string(), "@1bad_name".to_string())]);
+    assert!(sanitize_and_validate_profile_usernames(&allowed, bad_map).is_err());
+    assert!(
+        check_usernames(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(CheckUsernamesReq {
+                account_ids: vec![acc.id.clone()],
+                candidates: HashMap::from([(acc.id.clone(), "bad__name".into())]),
+                rule: None,
+                interval: Some(1),
+            }),
+        )
+        .await
+        .is_err()
+    );
+
+    // 4. update_twofa 提示语超长与 start_mute_archive 白名单超量在触发 MTProto 前即拦截
+    assert!(
+        update_twofa(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Path(acc.id.clone()),
+            Json(UpdateTwoFaReq {
+                current_password: String::new(),
+                new_password: "new_password".into(),
+                hint: "h".repeat(65),
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        start_mute_archive(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Path(acc.id.clone()),
+            Json(MuteArchiveReq {
+                exclusions: Some(vec!["x".into(); 2001]),
+                save_exclusions: false,
+            }),
+        )
+        .await
+        .is_err()
+    );
+
+    // 5. pre-dedup 上限防放大（join / group tags / relay preset / invite）
+    assert!(
+        start_join_task(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(StartJoinReq {
+                name: None,
+                account_ids: vec![acc.id.clone(); 5001],
+                text: "@demo_group".into(),
+                group_interval: None,
+                group_interval_max: None,
+                account_interval: None,
+                concurrency: None,
+                daily_limit_per_account: 0,
+                shuffle_targets: false,
+                auto_mute_archive: false,
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        batch_update_group_tags(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(BatchGroupTagsReq {
+                group_ids: vec![-1001; 5001],
+                mode: "add".into(),
+                tags: vec!["vip".into()],
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        start_invite_task(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(StartInviteReq {
+                name: None,
+                account_ids: vec![acc.id.clone(); 501],
+                group_link: "@demo_group".into(),
+                targets: vec!["@alice_demo".into()],
+                interval: 20,
+                interval_max: None,
+                daily_limit_per_account: 20,
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        save_relay_preset(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(SaveRelayPresetReq {
+                id: None,
+                name: "Huge".into(),
+                sources: vec![],
+                targets: vec![
+                    crate::models::BroadcastTarget {
+                        account_id: acc.id.clone(),
+                        account_label: "x".into(),
+                        group_id: -1001,
+                        group_title: "G".into(),
+                        group_type: "supergroup".into(),
+                        access_hash: None,
+                        peer_kind: "channel".into(),
+                        topic_id: None,
+                    };
+                    501
+                ],
+                poll_interval_secs: 15,
+                send_interval: 3,
+                send_interval_max: None,
+                include_keywords: vec![],
+                exclude_keywords: vec![],
+                replacements: vec![],
+                strip_links: false,
+                append_footer: String::new(),
+                drop_author: true,
+                ai_rewrite: false,
+                ai_prompt: String::new(),
+                no_webpage: false,
+                silent: false,
+                active_start: None,
+                active_end: None,
+                standby_tag: String::new(),
+                backfill_count: 0,
+                skip_forwarded: false,
+                skip_media_only: false,
+            }),
+        )
+        .await
+        .is_err()
+    );
+
+    // 6. batch_test_proxy 在 shutdown_cancel 已触发时立即安全退出并返回 0 项且不写空审计日志
+    shutdown.cancel();
+    let logs_before_cancel = st.read_logs(100).unwrap().len();
+    let Json(cancelled_px) = batch_test_proxy(
+        State(state),
+        Extension(admin),
+        Json(AccountIdsReq {
+            account_ids: vec![acc.id],
+            interval: None,
+            concurrency: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cancelled_px["total"], 0);
+    assert_eq!(st.read_logs(100).unwrap().len(), logs_before_cancel);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

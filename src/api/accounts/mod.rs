@@ -126,6 +126,9 @@ pub async fn delete_accounts(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<DeleteAccountsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次批量删除最多支持 5000 个账号"));
+    }
     let mut seen_ids = std::collections::HashSet::new();
     let ids: Vec<String> = req
         .ids
@@ -136,21 +139,23 @@ pub async fn delete_accounts(
     if ids.is_empty() {
         return Ok(Json(json!({ "deleted": 0 })));
     }
-    if ids.len() > 5_000 {
-        return Err(AppError::bad_request("单次批量删除最多支持 5000 个账号"));
-    }
     principal.ensure_account_ids_access(&state.storage, &ids)?;
-    // 先记录待删文件路径，待数据库事务提交成功并逐出连接池后再删盘，避免 DB 失败导致协议文件提前丢失
+    // 先记录真实存在的账号 ID 与待删文件路径，待数据库事务提交成功并逐出连接池后再删盘，避免对不存在 ID 广播假删除事件
+    let mut existing_ids: Vec<String> = Vec::new();
     let mut files_to_remove: Vec<(String, String)> = Vec::new();
-    if req.remove_files {
-        for id in &ids {
-            if let Ok(Some(acc)) = state.storage.get_account(id) {
+    for id in &ids {
+        if let Some(acc) = state.storage.get_account(id)? {
+            existing_ids.push(acc.id);
+            if req.remove_files {
                 files_to_remove.push((acc.session_path, acc.json_path));
             }
         }
     }
-    let count = state.storage.delete_accounts(&ids)?;
-    for id in &ids {
+    if existing_ids.is_empty() {
+        return Ok(Json(json!({ "deleted": 0 })));
+    }
+    let count = state.storage.delete_accounts(&existing_ids)?;
+    for id in &existing_ids {
         state.history_pool.force_evict(id).await;
         state
             .tasks
@@ -168,16 +173,18 @@ pub async fn delete_accounts(
         })
         .await;
     }
-    state.tasks.append_audit_log(
-        "-",
-        "批量删除账号",
-        "成功",
-        &format!(
-            "移除 {count} 个账号（{}本地文件）",
-            if req.remove_files { "含" } else { "保留" }
-        ),
-        &principal.username,
-    );
+    if count > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "批量删除账号",
+            "成功",
+            &format!(
+                "移除 {count} 个账号（{}本地文件）",
+                if req.remove_files { "含" } else { "保留" }
+            ),
+            &principal.username,
+        );
+    }
     Ok(Json(json!({ "deleted": count })))
 }
 
@@ -224,9 +231,12 @@ pub async fn update_connection(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
-    Json(conn): Json<AccountConnection>,
+    Json(mut conn): Json<AccountConnection>,
 ) -> AppResult<Json<AccountRecord>> {
     if conn.mode == ConnectionMode::Proxy {
+        conn.addr = conn.addr.trim().to_string();
+        conn.username = conn.username.trim().to_string();
+        conn.password_required = false;
         validate_proxy(&crate::models::ProxyConfig {
             proxy_type: conn.proxy_type,
             addr: conn.addr.clone(),
@@ -275,6 +285,9 @@ pub async fn batch_update_connection(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchConnectionReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.account_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次批量修改连接最多支持 5000 个账号"));
+    }
     let mut seen_ids = std::collections::HashSet::new();
     let account_ids: Vec<String> = req
         .account_ids
@@ -285,18 +298,18 @@ pub async fn batch_update_connection(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选需要修改连接的账号"));
     }
-    if account_ids.len() > 5_000 {
-        return Err(AppError::bad_request("单次批量修改连接最多支持 5000 个账号"));
-    }
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
 
     let mode = req.mode.trim().to_string();
     let updated_accounts: Vec<AccountRecord> = match mode.as_str() {
         "single" => {
-            let conn = req
+            let mut conn = req
                 .connection
                 .ok_or_else(|| AppError::bad_request("缺少连接配置"))?;
             if conn.mode == ConnectionMode::Proxy {
+                conn.addr = conn.addr.trim().to_string();
+                conn.username = conn.username.trim().to_string();
+                conn.password_required = false;
                 validate_proxy(&crate::models::ProxyConfig {
                     proxy_type: conn.proxy_type,
                     addr: conn.addr.clone(),
@@ -372,17 +385,19 @@ pub async fn batch_update_connection(
         state.tasks.emit_account(acc);
     }
 
-    state.tasks.append_audit_log(
-        "-",
-        "批量修改代理",
-        "成功",
-        &format!(
-            "更新 {} 个账号连接配置（模式：{}）并已重置对应连接池",
-            updated_accounts.len(),
-            if mode == "pool" { "代理池分配" } else { "统一设置" }
-        ),
-        &principal.username,
-    );
+    if !updated_accounts.is_empty() {
+        state.tasks.append_audit_log(
+            "-",
+            "批量修改代理",
+            "成功",
+            &format!(
+                "更新 {} 个账号连接配置（模式：{}）并已重置对应连接池",
+                updated_accounts.len(),
+                if mode == "pool" { "代理池分配" } else { "统一设置" }
+            ),
+            &principal.username,
+        );
+    }
 
     Ok(Json(json!({
         "updated": updated_accounts.len(),
@@ -401,6 +416,9 @@ pub async fn batch_update_remark(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchRemarkReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.account_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次批量修改备注最多支持 5000 个账号"));
+    }
     let mut seen_ids = std::collections::HashSet::new();
     let account_ids: Vec<String> = req
         .account_ids
@@ -410,9 +428,6 @@ pub async fn batch_update_remark(
         .collect();
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选需要修改备注的账号"));
-    }
-    if account_ids.len() > 5_000 {
-        return Err(AppError::bad_request("单次批量修改备注最多支持 5000 个账号"));
     }
     let trimmed = req.remark.trim().to_string();
     if trimmed.chars().count() > 100 {
@@ -516,6 +531,9 @@ pub async fn update_tags(
     Path(id): Path<String>,
     Json(req): Json<UpdateTagsReq>,
 ) -> AppResult<Json<AccountRecord>> {
+    if req.tags.len() > 100 {
+        return Err(AppError::bad_request("单次提交标签数量不能超过 100 个"));
+    }
     let mut acc = state
         .storage
         .get_account(&id)?
@@ -599,6 +617,12 @@ pub async fn batch_update_tags(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchTagsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.account_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次批量更新标签最多支持 5000 个账号"));
+    }
+    if req.tags.len() > 100 || req.remove_tags.len() > 100 {
+        return Err(AppError::bad_request("单次提交标签数量不能超过 100 个"));
+    }
     let mut seen_ids = std::collections::HashSet::new();
     let account_ids: Vec<String> = req
         .account_ids
@@ -608,9 +632,6 @@ pub async fn batch_update_tags(
         .collect();
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个账号"));
-    }
-    if account_ids.len() > 5_000 {
-        return Err(AppError::bad_request("单次批量更新标签最多支持 5000 个账号"));
     }
     let mode = match req.mode.trim().to_ascii_lowercase().as_str() {
         "" | "add" => "add".to_string(),

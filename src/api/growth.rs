@@ -199,6 +199,9 @@ pub async fn save_relay_preset(
     if name.is_empty() {
         return Err(AppError::bad_request("请填写搬运预设方案名称"));
     }
+    if req.sources.len() > 500 || req.targets.len() > 500 {
+        return Err(AppError::bad_request("搬运预设的源或目标列表单次最多提交 500 项"));
+    }
     let mut seen_acc = HashSet::new();
     let all_acc_ids: Vec<String> = req
         .sources
@@ -491,6 +494,9 @@ pub async fn create_relay_task(
     if req.targets.is_empty() {
         return Err(AppError::bad_request("请至少选择一个搬运发布的目标频道 / 群组"));
     }
+    if req.sources.len() > 500 || req.targets.len() > 500 {
+        return Err(AppError::bad_request("频道搬运的源或目标列表单次最多提交 500 项"));
+    }
     let normalized_sources: Vec<BroadcastTarget> = req
         .sources
         .into_iter()
@@ -702,10 +708,10 @@ pub async fn preview_relay_pipeline(
             "reason": skip_reason,
         })));
     }
-    let src_title = if req.source_title.trim().is_empty() {
-        "示例源频道"
+    let src_title: String = if req.source_title.trim().is_empty() {
+        "示例源频道".to_string()
     } else {
-        req.source_title.trim()
+        req.source_title.trim().chars().take(120).collect()
     };
     let Some((mut body_text, mut modified)) = apply_relay_body_pipeline(
         sample,
@@ -745,7 +751,7 @@ pub async fn preview_relay_pipeline(
         }
     }
 
-    let rendered_footer = render_relay_footer(&clean_footer, src_title);
+    let rendered_footer = render_relay_footer(&clean_footer, &src_title);
     let (raw_combined, footer_modified) = append_rendered_relay_footer(&body_text, &rendered_footer);
     if footer_modified {
         modified = true;
@@ -811,12 +817,15 @@ pub async fn start_invite_task(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<StartInviteReq>,
 ) -> AppResult<Json<TaskRecord>> {
+    if req.account_ids.len() > 500 {
+        return Err(AppError::bad_request("单次批量拉人进群最多支持 500 个操作账号"));
+    }
+    if req.targets.len() > 20_000 {
+        return Err(AppError::bad_request("单次提交待拉入目标最多支持 20000 条"));
+    }
     let account_ids = dedup_growth_account_ids(&req.account_ids);
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个用于拉人的健康操作账号"));
-    }
-    if account_ids.len() > 500 {
-        return Err(AppError::bad_request("单次批量拉人进群最多支持 500 个操作账号"));
     }
     let group_link = req.group_link.trim().to_string();
     if group_link.is_empty() {
@@ -919,12 +928,12 @@ pub async fn start_engage_task(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<StartEngageReq>,
 ) -> AppResult<Json<TaskRecord>> {
+    if req.account_ids.len() > 2_000 {
+        return Err(AppError::bad_request("单次帖子氛围互动最多支持 2000 个操作账号"));
+    }
     let account_ids = dedup_growth_account_ids(&req.account_ids);
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个参与互动的账号"));
-    }
-    if account_ids.len() > 2_000 {
-        return Err(AppError::bad_request("单次帖子氛围互动最多支持 2000 个操作账号"));
     }
     let post_link = req.post_link.trim().to_string();
     parse_message_link(&post_link)?;
@@ -1033,12 +1042,12 @@ pub async fn start_spam_appeal_task(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<StartSpamAppealReq>,
 ) -> AppResult<Json<TaskRecord>> {
+    if req.account_ids.len() > 2_000 {
+        return Err(AppError::bad_request("单次自动申诉任务最多支持 2000 个账号"));
+    }
     let account_ids = dedup_growth_account_ids(&req.account_ids);
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个受限账号执行 @SpamBot 自动申诉"));
-    }
-    if account_ids.len() > 2_000 {
-        return Err(AppError::bad_request("单次自动申诉任务最多支持 2000 个账号"));
     }
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     let total = account_ids.len();
@@ -1090,12 +1099,12 @@ pub async fn start_clean_dialogs_task(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<StartCleanDialogsReq>,
 ) -> AppResult<Json<TaskRecord>> {
+    if req.account_ids.len() > 2_000 {
+        return Err(AppError::bad_request("单次批量清理会话最多支持 2000 个账号"));
+    }
     let account_ids = dedup_growth_account_ids(&req.account_ids);
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个要清理历史会话的账号"));
-    }
-    if account_ids.len() > 2_000 {
-        return Err(AppError::bad_request("单次批量清理会话最多支持 2000 个账号"));
     }
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     let scope = match req.scope.trim() {

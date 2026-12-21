@@ -194,6 +194,11 @@ pub async fn import_accounts(
             .bytes()
             .await
             .map_err(|e| AppError::bad_request(format!("读取上传文件失败 ({base_name}): {e}")))?;
+        if raw_uploads.len() >= 2_000 {
+            return Err(AppError::bad_request(
+                "单次最多上传 2000 个协议号文件，请分批导入或打包为 ZIP",
+            ));
+        }
         raw_uploads.push((base_name, data.to_vec()));
     }
 
@@ -855,13 +860,13 @@ pub async fn export_accounts(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<ExportAccountsReq>,
 ) -> AppResult<impl IntoResponse> {
+    if req.ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次最多导出 5000 个账号"));
+    }
     let raw_non_empty = !req.ids.is_empty();
     let ids = normalize_export_account_ids(&req.ids);
     if raw_non_empty && ids.is_empty() {
         return Err(AppError::bad_request("请提供有效的待导出账号 ID"));
-    }
-    if ids.len() > 5_000 {
-        return Err(AppError::bad_request("单次最多导出 5000 个账号"));
     }
     if !ids.is_empty() {
         principal.ensure_account_ids_access(&state.storage, &ids)?;
@@ -982,13 +987,13 @@ pub async fn export_string_sessions(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<ExportAccountsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次最多导出 5000 个账号的 StringSession"));
+    }
     let raw_non_empty = !req.ids.is_empty();
     let ids = normalize_export_account_ids(&req.ids);
     if raw_non_empty && ids.is_empty() {
         return Err(AppError::bad_request("请提供有效的待导出账号 ID"));
-    }
-    if ids.len() > 5_000 {
-        return Err(AppError::bad_request("单次最多导出 5000 个账号的 StringSession"));
     }
     if !ids.is_empty() {
         principal.ensure_account_ids_access(&state.storage, &ids)?;

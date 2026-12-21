@@ -299,6 +299,9 @@ pub async fn create_task(
     } else {
         4096
     };
+    if req.alt_texts.len() > 200 {
+        return Err(AppError::bad_request("轮播候选文案单次最多提交 200 条。"));
+    }
     let alt_texts: Vec<String> = req
         .alt_texts
         .into_iter()
@@ -458,25 +461,30 @@ pub async fn test_send_to_saved_messages(
         .flatten()
         .ok_or_else(|| AppError::bad_request("无法定位该账号的收藏夹 (Saved Messages)"))?;
 
-    let sample_group = if req.sample_group_title.trim().is_empty() {
-        "测试目标群组"
+    let sample_group: String = if req.sample_group_title.trim().is_empty() {
+        "测试目标群组".to_string()
     } else {
-        req.sample_group_title.trim()
+        req.sample_group_title.trim().chars().take(128).collect()
     };
-    let sample_name = if req.sample_name.trim().is_empty() {
-        "测试客户"
+    let sample_name: String = if req.sample_name.trim().is_empty() {
+        "测试客户".to_string()
     } else {
-        req.sample_name.trim()
+        req.sample_name.trim().chars().take(128).collect()
     };
-    let sample_uname = if req.sample_username.trim().is_empty() {
-        "demo_user"
+    let sample_uname: String = if req.sample_username.trim().is_empty() {
+        "demo_user".to_string()
     } else {
-        req.sample_username.trim().trim_start_matches('@')
+        req.sample_username
+            .trim()
+            .trim_start_matches('@')
+            .chars()
+            .take(64)
+            .collect()
     };
     let ctx = TemplateContext {
-        name: sample_name,
-        username: sample_uname,
-        group_title: sample_group,
+        name: &sample_name,
+        username: &sample_uname,
+        group_title: &sample_group,
         keyword: "示例词",
     };
     let rendered = if req.content.kind != "forward" {

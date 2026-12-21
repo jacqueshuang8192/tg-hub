@@ -83,15 +83,32 @@ fn dedup_account_ids(ids: &[String]) -> Vec<String> {
     out
 }
 
+/// 校验 Telegram 用户名格式：5–32 位 ASCII 字母/数字/下划线，必须以字母开头、不能以下划线结尾且不含连续 `__`。
+pub(crate) fn is_valid_telegram_username(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if !(5..=32).contains(&bytes.len()) {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphabetic() || bytes[bytes.len() - 1] == b'_' {
+        return false;
+    }
+    if raw.contains("__") {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
 pub async fn generate_usernames(
     Json(req): Json<GenerateUsernamesReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.account_ids.len() > 2_000 {
+        return Err(AppError::bad_request("单次最多为 2000 个账号批量生成用户名。"));
+    }
     let account_ids = dedup_account_ids(&req.account_ids);
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选账号。"));
-    }
-    if account_ids.len() > 2000 {
-        return Err(AppError::bad_request("单次最多为 2000 个账号批量生成用户名。"));
     }
     validate_username_rule(&req.rule, account_ids.len())?;
     let mut used = HashSet::new();
@@ -116,12 +133,12 @@ pub async fn check_usernames(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<CheckUsernamesReq>,
 ) -> AppResult<Json<crate::models::TaskRecord>> {
+    if req.account_ids.len() > 2_000 {
+        return Err(AppError::bad_request("单次最多检测 2000 个账号的用户名。"));
+    }
     let account_ids = dedup_account_ids(&req.account_ids);
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选账号。"));
-    }
-    if account_ids.len() > 2_000 {
-        return Err(AppError::bad_request("单次最多检测 2000 个账号的用户名。"));
     }
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     let interval = req.interval.unwrap_or(2);
@@ -133,22 +150,23 @@ pub async fn check_usernames(
     }
     let count = account_ids.len();
     let allowed_set: HashSet<&str> = account_ids.iter().map(String::as_str).collect();
-    let candidates: HashMap<String, String> = req
-        .candidates
-        .into_iter()
-        .filter_map(|(k, v)| {
-            let clean_k = k.trim().to_string();
-            if !allowed_set.contains(clean_k.as_str()) {
-                return None;
-            }
-            let clean_v = v.trim().trim_start_matches('@').trim().to_string();
-            if clean_v.is_empty() {
-                None
-            } else {
-                Some((clean_k, clean_v))
-            }
-        })
-        .collect();
+    let mut candidates: HashMap<String, String> = HashMap::new();
+    for (k, v) in req.candidates {
+        let clean_k = k.trim().to_string();
+        if !allowed_set.contains(clean_k.as_str()) {
+            continue;
+        }
+        let clean_v = v.trim().trim_start_matches('@').trim().to_string();
+        if clean_v.is_empty() {
+            continue;
+        }
+        if !is_valid_telegram_username(&clean_v) {
+            return Err(AppError::bad_request(format!(
+                "候选用户名 @{clean_v} 格式无效（需 5–32 位字母/数字/下划线，字母开头且不能以下划线结尾或含连续下划线）。"
+            )));
+        }
+        candidates.insert(clean_k, clean_v);
+    }
     if req.rule.is_none() && candidates.is_empty() {
         return Err(AppError::bad_request(
             "请提供随机用户名生成规则或为所选账号填写有效的候选用户名。",
@@ -215,6 +233,11 @@ pub(crate) fn sanitize_and_validate_profile_usernames(
     let mut seen_usernames: HashSet<String> = HashSet::with_capacity(keys.len());
     for k in keys {
         if let Some(v) = cleaned.get(&k) {
+            if !is_valid_telegram_username(v) {
+                return Err(AppError::bad_request(format!(
+                    "目标用户名 @{v} 格式无效（需 5–32 位字母/数字/下划线，字母开头且不能以下划线结尾或含连续下划线）。"
+                )));
+            }
             let lower = v.to_ascii_lowercase();
             if !seen_usernames.insert(lower) {
                 return Err(AppError::bad_request(format!(
@@ -233,12 +256,12 @@ pub async fn apply_profile(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<ApplyProfileReq>,
 ) -> AppResult<Json<crate::models::TaskRecord>> {
+    if req.account_ids.len() > 2_000 {
+        return Err(AppError::bad_request("单次批量改资料最多支持 2000 个账号。"));
+    }
     let account_ids = dedup_account_ids(&req.account_ids);
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先导入并勾选账号。"));
-    }
-    if account_ids.len() > 2_000 {
-        return Err(AppError::bad_request("单次批量改资料最多支持 2000 个账号。"));
     }
     if req.plan.first_names.len() > 2_000 || req.plan.abouts.len() > 2_000 {
         return Err(AppError::bad_request("多行姓名库与简介库单次最多包含 2000 条。"));

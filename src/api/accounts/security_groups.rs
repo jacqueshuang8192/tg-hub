@@ -51,12 +51,12 @@ pub async fn start_login_check(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<AccountIdsReq>,
 ) -> AppResult<Json<crate::models::TaskRecord>> {
+    if req.account_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次登录检测最多支持 5000 个账号。"));
+    }
     let account_ids = dedup_account_ids(&req.account_ids);
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选账号。"));
-    }
-    if account_ids.len() > 5_000 {
-        return Err(AppError::bad_request("单次登录检测最多支持 5000 个账号。"));
     }
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     let settings = state.storage.get_settings()?;
@@ -96,12 +96,12 @@ pub async fn start_restriction_check(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<AccountIdsReq>,
 ) -> AppResult<Json<crate::models::TaskRecord>> {
+    if req.account_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次双向检测最多支持 5000 个账号。"));
+    }
     let account_ids = dedup_account_ids(&req.account_ids);
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选账号。"));
-    }
-    if account_ids.len() > 5_000 {
-        return Err(AppError::bad_request("单次双向检测最多支持 5000 个账号。"));
     }
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     let settings = state.storage.get_settings()?;
@@ -220,6 +220,9 @@ pub async fn start_mute_archive(
     let mut settings = state.storage.get_settings()?;
     let exclusions: Vec<String> = match req.exclusions {
         Some(raw) => {
+            if raw.len() > 2_000 {
+                return Err(AppError::bad_request("静音归档白名单单次最多提交 2000 条记录"));
+            }
             let mut seen = HashSet::new();
             let mut out = Vec::new();
             for item in raw {
@@ -289,13 +292,13 @@ pub async fn batch_test_proxy(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<AccountIdsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.account_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次批量测速最多支持 5000 个账号"));
+    }
     let settings = state.storage.get_settings()?;
     let deduped_ids = dedup_account_ids(&req.account_ids);
     if !req.account_ids.is_empty() && deduped_ids.is_empty() {
         return Err(AppError::bad_request("请提供有效的账号 ID"));
-    }
-    if deduped_ids.len() > 5_000 {
-        return Err(AppError::bad_request("单次批量测速最多支持 5000 个账号"));
     }
     let target_accounts: Vec<AccountRecord> = if deduped_ids.is_empty() {
         state
@@ -361,25 +364,34 @@ pub async fn batch_test_proxy(
         }));
     }
 
+    // 逐个 pop 并响应 shutdown_cancel，确保请求断开或停机退出时 BatchHandlesOnDrop 仍持有其余句柄并可靠 abort
     let mut results = Vec::new();
-    for h in handles.0.drain(..) {
-        if let Ok(Some(item)) = h.await {
+    while let Some(h) = handles.0.pop() {
+        let joined = tokio::select! {
+            biased;
+            _ = state.shutdown_cancel.cancelled() => break,
+            r = h => r,
+        };
+        if let Ok(Some(item)) = joined {
             results.push(item);
         }
     }
+    drop(handles);
     let ok_count = results
         .iter()
         .filter(|r| r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false))
         .count();
     let total = results.len();
     let fail_count = total.saturating_sub(ok_count);
-    state.tasks.append_audit_log(
-        "-",
-        "批量代理测速",
-        "成功",
-        &format!("已测速 {total} 个账号（可用 {ok_count} / 失败 {fail_count}）"),
-        &principal.username,
-    );
+    if total > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "批量代理测速",
+            "成功",
+            &format!("已测速 {total} 个账号（可用 {ok_count} / 失败 {fail_count}）"),
+            &principal.username,
+        );
+    }
     Ok(Json(json!({
         "total": total,
         "ok_count": ok_count,
@@ -393,13 +405,13 @@ pub async fn batch_refresh_groups(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<AccountIdsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.account_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次批量同步群组最多支持 5000 个账号"));
+    }
     let settings = state.storage.get_settings()?;
     let deduped_ids = dedup_account_ids(&req.account_ids);
     if !req.account_ids.is_empty() && deduped_ids.is_empty() {
         return Err(AppError::bad_request("请提供有效的账号 ID"));
-    }
-    if deduped_ids.len() > 5_000 {
-        return Err(AppError::bad_request("单次批量同步群组最多支持 5000 个账号"));
     }
     let mut skipped_unavailable = 0usize;
     let target_accounts: Vec<AccountRecord> = if deduped_ids.is_empty() {
@@ -480,31 +492,40 @@ pub async fn batch_refresh_groups(
         }));
     }
 
+    // 逐个 pop 并响应 shutdown_cancel，确保客户端断开或停机退出时立即 abort 其余同步任务
     let mut results = Vec::new();
-    for h in handles.0.drain(..) {
-        if let Ok(Some(item)) = h.await {
+    while let Some(h) = handles.0.pop() {
+        let joined = tokio::select! {
+            biased;
+            _ = state.shutdown_cancel.cancelled() => break,
+            r = h => r,
+        };
+        if let Ok(Some(item)) = joined {
             results.push(item);
         }
     }
+    drop(handles);
     let ok_count = results
         .iter()
         .filter(|r| r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false))
         .count();
-    state.tasks.append_audit_log(
-        "-",
-        "批量同步群缓存",
-        "成功",
-        &format!(
-            "已同步 {ok_count} / {} 个账号的已加群缓存{}",
-            results.len(),
-            if skipped_unavailable > 0 {
-                format!("（自动跳过 {skipped_unavailable} 个失效/冻结号）")
-            } else {
-                String::new()
-            }
-        ),
-        &principal.username,
-    );
+    if !results.is_empty() {
+        state.tasks.append_audit_log(
+            "-",
+            "批量同步群缓存",
+            "成功",
+            &format!(
+                "已同步 {ok_count} / {} 个账号的已加群缓存{}",
+                results.len(),
+                if skipped_unavailable > 0 {
+                    format!("（自动跳过 {skipped_unavailable} 个失效/冻结号）")
+                } else {
+                    String::new()
+                }
+            ),
+            &principal.username,
+        );
+    }
     Ok(Json(json!({
         "results": results,
         "skipped_unavailable": skipped_unavailable,
@@ -636,6 +657,9 @@ pub async fn update_twofa(
     Path(id): Path<String>,
     Json(req): Json<UpdateTwoFaReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.hint.chars().count() > 64 {
+        return Err(AppError::bad_request("两步验证密码提示语长度不能超过 64 字符"));
+    }
     let acc = state
         .storage
         .get_account(&id)?
@@ -714,6 +738,9 @@ pub async fn start_warmup_task(
     Extension(principal): Extension<AuthPrincipal>,
     Json(mut cfg): Json<WarmupTaskConfig>,
 ) -> AppResult<Json<crate::models::TaskRecord>> {
+    if cfg.account_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次养号任务最多支持 5000 个账号"));
+    }
     cfg.account_ids = dedup_account_ids(&cfg.account_ids);
     cfg.account_tags = validate_and_normalize_warmup_tags(&principal, &cfg.account_tags)?;
     if !cfg.account_ids.is_empty() {
@@ -903,12 +930,12 @@ pub async fn start_batch_security_harden(
     if principal.role != "admin" {
         return Err(AppError::forbidden("仅超级管理员可执行批量账号安全加固"));
     }
+    if req.account_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次批量安全加固最多支持 5000 个账号"));
+    }
     let account_ids = dedup_account_ids(&req.account_ids);
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少勾选一个要执行安全加固的账号"));
-    }
-    if account_ids.len() > 5_000 {
-        return Err(AppError::bad_request("单次批量安全加固最多支持 5000 个账号"));
     }
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     if !req.hide_phone
