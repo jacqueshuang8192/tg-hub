@@ -550,6 +550,12 @@ where
         } else {
             String::new()
         };
+    if content.kind == "text" && rendered_text.trim().is_empty() {
+        return SendOutcome::DefinitiveFailure {
+            note: "渲染后的发送文字为空（请检查动态变量或 Spintax 模板）".into(),
+            auto_left: false,
+        };
+    }
     let parse_mode = content.parse_mode.as_str();
     let drop_author = content.drop_author;
     let no_webpage = content.no_webpage;

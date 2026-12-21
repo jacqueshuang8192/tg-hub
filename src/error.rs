@@ -277,13 +277,29 @@ pub fn safe_rpc_error(rpc: &RpcError) -> String {
         "CHATLISTS_TOO_MUCH" => "已加入的共享文件夹数量达到上限".into(),
         "FILTERS_TOO_MUCH" => "聊天文件夹数量达到上限".into(),
         "INVITE_SLUG_EXPIRED" => "共享文件夹链接已过期或失效".into(),
-        "INVITE_SLUG_EMPTY" => "共享文件夹链接无效".into(),
+        "INVITE_SLUG_INVALID" | "INVITE_SLUG_EMPTY" => "共享文件夹链接无效".into(),
         "YOU_BLOCKED_USER" => "请先在 Telegram 中解除对目标的屏蔽".into(),
         "USER_PRIVACY_RESTRICTED" => "对方隐私设置限制了此操作".into(),
         "USER_IS_BLOCKED" => "对方已屏蔽当前账号，无法发送消息".into(),
         "INPUT_USER_DEACTIVATED" => "对方账号已注销，无法发送消息".into(),
+        "USER_KICKED" => "该用户曾被移出此群组，无法直接再次拉入".into(),
+        "USER_NOT_MUTUAL_CONTACT" => "对方未互加联系人，无法拉入群组".into(),
+        "USER_CHANNELS_TOO_MUCH" => "对方加入的群组/频道数量已达上限".into(),
+        "CHAT_FORBIDDEN" => "当前账号无权访问该群组".into(),
         "PEER_ID_INVALID" => "目标会话无效或当前账号无权访问".into(),
+        "MESSAGE_EMPTY" => "发送内容为空，请检查文本或动态模板变量".into(),
         "MESSAGE_TOO_LONG" => "消息字数超过 Telegram 限制，请精简后再试".into(),
+        "PHOTO_INVALID_DIMENSIONS" => "图片尺寸比例超出 Telegram 限制，建议改用文件方式发送".into(),
+        "MEDIA_EMPTY" => "媒体附件无效或已失效，请重新上传".into(),
+        "FRESH_RESET_AUTHORISATION_FORBIDDEN" => {
+            "新登录设备需满 24 小时后才能踢出其他在线设备（Telegram 安全限制）".into()
+        }
+        "FRESH_CHANGE_ADMINS_FORBIDDEN" => {
+            "新登录设备暂不允许修改管理员权限，请满 24 小时后再试".into()
+        }
+        "PASSWORD_TOO_FRESH" | "SESSION_TOO_FRESH" => {
+            "当前会话或两步验证密码刚变更，需等待安全冷却期后再执行此操作".into()
+        }
         n if n.starts_with("FROZEN_") || n == "ACCOUNT_FROZEN" => {
             "账号处于冻结限制状态，无法执行此操作".into()
         }

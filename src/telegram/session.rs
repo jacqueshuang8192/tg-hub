@@ -866,6 +866,17 @@ pub fn save_as_telethon_files_with_profile(
     let _ = std::fs::remove_file(&tmp_session);
 
     let write_res: AppResult<()> = (|| {
+        // 先以 0600 原子预建临时文件，避免 SQLite 初始化并写入 256 字节 MTProto auth_key 期间短暂暴露为 0644
+        {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let _ = opts.open(&tmp_session)?;
+        }
         let conn = Connection::open(&tmp_session)?;
         conn.execute_batch(
             "CREATE TABLE version (version integer primary key);

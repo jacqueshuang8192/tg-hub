@@ -262,6 +262,19 @@ where
                 break;
             }
             Ok(Err(e)) => {
+                if let Some(wait) = extract_wait_error(&e) {
+                    let secs = match wait {
+                        crate::error::WaitKind::FloodWait(s)
+                        | crate::error::WaitKind::SlowModeWait(s) => s,
+                    };
+                    if secs <= 120 {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(secs)) => continue,
+                        }
+                    }
+                }
                 return Err(AppError::bad_request(safe_invocation_error(&e)));
             }
             Err(_) => {
@@ -383,6 +396,24 @@ impl KeywordMatcher {
     }
 }
 
+/// 判断群聊监听拉取消息时遇到的 RPC 错误是否属于不可恢复的目标群失效（被踢/封禁/群已解散）。
+pub(crate) fn is_fatal_watch_group_loss_error(err: &grammers_mtsender::InvocationError) -> bool {
+    matches!(
+        err,
+        grammers_mtsender::InvocationError::Rpc(rpc)
+            if matches!(
+                rpc.name.as_str(),
+                "CHANNEL_PRIVATE"
+                    | "USER_BANNED_IN_CHANNEL"
+                    | "CHAT_FORBIDDEN"
+                    | "CHANNEL_INVALID"
+                    | "CHAT_ID_INVALID"
+                    | "CHAT_INVALID"
+                    | "PEER_ID_INVALID"
+            )
+    )
+}
+
 /// 决定群聊发言监控生产者是否前置过滤全局已发账本：
 /// - 仅在启用防重账本且非二次追单、非纯采集模式时提前拦截已发用户；
 /// - 关闭防重、二次追单或仅采集入库模式下放行至消费端，由消费端严格执行黑名单 / CRM 进度 / 入库逻辑。
@@ -452,15 +483,10 @@ where
                 cursor_initialized = true;
             }
             Ok(Err(e)) => {
-                let fatal_group_loss = matches!(
-                    &e,
-                    grammers_mtsender::InvocationError::Rpc(rpc)
-                        if matches!(
-                            rpc.name.as_str(),
-                            "CHANNEL_PRIVATE" | "USER_BANNED_IN_CHANNEL" | "CHAT_FORBIDDEN"
-                        )
-                );
-                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) || fatal_group_loss {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || is_fatal_watch_group_loss_error(&e)
+                {
                     return Err(AppError::bad_request(safe_invocation_error(&e)));
                 }
             }
@@ -527,10 +553,12 @@ where
                             crate::error::WaitKind::FloodWait(s)
                             | crate::error::WaitKind::SlowModeWait(s) => s,
                         };
-                        tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => return Ok(()),
-                            _ = tokio::time::sleep(Duration::from_secs(secs.min(60))) => continue,
+                        if secs <= 300 {
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return Ok(()),
+                                _ = tokio::time::sleep(Duration::from_secs(secs)) => continue,
+                            }
                         }
                     }
                     return Err(AppError::bad_request(safe_invocation_error(&e)));
@@ -586,23 +614,21 @@ where
                             crate::error::WaitKind::FloodWait(s)
                             | crate::error::WaitKind::SlowModeWait(s) => s,
                         };
+                        if secs > 300 {
+                            return Err(AppError::bad_request(safe_invocation_error(&e)));
+                        }
                         tokio::select! {
                             biased;
                             _ = cancel.cancelled() => break,
-                            _ = tokio::time::sleep(Duration::from_secs(secs.min(60))) => {}
+                            _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
                         }
                         continue;
                     }
                     let msg = safe_invocation_error(&e);
-                    let fatal_group_loss = matches!(
-                        &e,
-                        grammers_mtsender::InvocationError::Rpc(rpc)
-                            if matches!(
-                                rpc.name.as_str(),
-                                "CHANNEL_PRIVATE" | "USER_BANNED_IN_CHANNEL" | "CHAT_FORBIDDEN"
-                            )
-                    );
-                    if is_auth_invalid_error(&e) || is_account_frozen_error(&e) || fatal_group_loss {
+                    if is_auth_invalid_error(&e)
+                        || is_account_frozen_error(&e)
+                        || is_fatal_watch_group_loss_error(&e)
+                    {
                         return Err(AppError::bad_request(msg));
                     }
                     consecutive_poll_errors = consecutive_poll_errors.saturating_add(1);
@@ -655,22 +681,21 @@ where
                             crate::error::WaitKind::FloodWait(s)
                             | crate::error::WaitKind::SlowModeWait(s) => s,
                         };
+                        if secs > 300 {
+                            fetch_err = Some(safe_invocation_error(&e));
+                            break;
+                        }
                         tokio::select! {
                             biased;
                             _ = cancel.cancelled() => break,
-                            _ = tokio::time::sleep(Duration::from_secs(secs.min(60))) => break,
+                            _ = tokio::time::sleep(Duration::from_secs(secs)) => break,
                         }
                     }
                     let msg = safe_invocation_error(&e);
-                    let fatal_group_loss = matches!(
-                        &e,
-                        grammers_mtsender::InvocationError::Rpc(rpc)
-                            if matches!(
-                                rpc.name.as_str(),
-                                "CHANNEL_PRIVATE" | "USER_BANNED_IN_CHANNEL" | "CHAT_FORBIDDEN"
-                            )
-                    );
-                    if is_auth_invalid_error(&e) || is_account_frozen_error(&e) || fatal_group_loss {
+                    if is_auth_invalid_error(&e)
+                        || is_account_frozen_error(&e)
+                        || is_fatal_watch_group_loss_error(&e)
+                    {
                         fetch_err = Some(msg);
                     } else {
                         poll_failed = true;
@@ -991,6 +1016,11 @@ where
         } else {
             String::new()
         };
+    if content.kind == "text" && rendered_text.trim().is_empty() {
+        return DirectSendOutcome::FailedContinue(
+            "渲染后的发送文字为空（请检查动态变量或 Spintax 模板）".into(),
+        );
+    }
 
     if simulate_typing && !cancel.is_cancelled() {
         let typing_req = tl::functions::messages::SetTyping {

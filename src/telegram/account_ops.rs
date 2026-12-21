@@ -129,6 +129,9 @@ pub async fn check_account_login(
                 lease.invalidate().await;
                 "疑似冻结"
             } else {
+                if matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_)) {
+                    lease.invalidate().await;
+                }
                 "检测失败"
             };
             return AccountCheckResult {
@@ -343,6 +346,9 @@ pub async fn check_account_restriction(
                 lease.invalidate().await;
                 "疑似冻结"
             } else {
+                if matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_)) {
+                    lease.invalidate().await;
+                }
                 "检测失败"
             };
             return RestrictionCheckResult {
@@ -401,6 +407,9 @@ pub async fn check_account_restriction(
                 lease.invalidate().await;
                 "疑似冻结"
             } else {
+                if matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_)) {
+                    lease.invalidate().await;
+                }
                 "检测失败"
             };
             let note = match &e {
@@ -1712,7 +1721,29 @@ impl PhoneLoginManager {
             connection,
             created_at: Instant::now(),
         }));
-        self.sessions.lock().await.insert(login_id.clone(), pending);
+        {
+            let mut map = self.sessions.lock().await;
+            if map.len() >= 20 {
+                let expired: Vec<String> = map
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        v.try_lock()
+                            .ok()
+                            .filter(|g| g.created_at.elapsed() > Duration::from_secs(600))
+                            .map(|_| k.clone())
+                    })
+                    .collect();
+                for k in expired {
+                    map.remove(&k);
+                }
+            }
+            if map.len() >= 20 {
+                return Err(AppError::bad_request(
+                    "当前进行中的手机号登录会话过多（上限 20 个），请先完成或取消已有登录窗口后再试",
+                ));
+            }
+            map.insert(login_id.clone(), pending);
+        }
 
         Ok(PhoneLoginStepResult {
             login_id,
@@ -1792,6 +1823,21 @@ impl PhoneLoginManager {
                     return Err(AppError::bad_request("两步验证密码不正确，请重新输入。"));
                 }
                 Ok(Err(SignInError::Other(e))) => {
+                    let should_evict = matches!(
+                        &e,
+                        InvocationError::Rpc(rpc)
+                            if matches!(
+                                rpc.name.as_str(),
+                                "PHONE_CODE_EXPIRED"
+                                    | "CODE_HASH_EXPIRED"
+                                    | "PHONE_CODE_HASH_EMPTY"
+                                    | "AUTH_RESTART"
+                            )
+                    );
+                    if should_evict {
+                        drop(guard);
+                        self.sessions.lock().await.remove(login_id);
+                    }
                     return Err(AppError::bad_request(safe_invocation_error(&e)));
                 }
                 Ok(Err(e)) => return Err(AppError::bad_request(e.to_string())),
@@ -1831,6 +1877,21 @@ impl PhoneLoginManager {
                     ));
                 }
                 Ok(Err(SignInError::Other(e))) => {
+                    let should_evict = matches!(
+                        &e,
+                        InvocationError::Rpc(rpc)
+                            if matches!(
+                                rpc.name.as_str(),
+                                "PHONE_CODE_EXPIRED"
+                                    | "CODE_HASH_EXPIRED"
+                                    | "PHONE_CODE_HASH_EMPTY"
+                                    | "AUTH_RESTART"
+                            )
+                    );
+                    if should_evict {
+                        drop(guard);
+                        self.sessions.lock().await.remove(login_id);
+                    }
                     return Err(AppError::bad_request(safe_invocation_error(&e)));
                 }
                 Ok(Err(e)) => return Err(AppError::bad_request(e.to_string())),
@@ -1964,7 +2025,29 @@ impl PhoneLoginManager {
             connection,
             created_at: Instant::now(),
         }));
-        self.sessions.lock().await.insert(login_id.clone(), pending);
+        {
+            let mut map = self.sessions.lock().await;
+            if map.len() >= 20 {
+                let expired: Vec<String> = map
+                    .iter()
+                    .filter_map(|(k, v)| {
+                        v.try_lock()
+                            .ok()
+                            .filter(|g| g.created_at.elapsed() > Duration::from_secs(600))
+                            .map(|_| k.clone())
+                    })
+                    .collect();
+                for k in expired {
+                    map.remove(&k);
+                }
+            }
+            if map.len() >= 20 {
+                return Err(AppError::bad_request(
+                    "当前进行中的在线登录会话过多（上限 20 个），请先完成或取消已有登录窗口后再试",
+                ));
+            }
+            map.insert(login_id.clone(), pending);
+        }
 
         Ok(QrLoginStepResult {
             login_id,
@@ -2373,6 +2456,35 @@ pub async fn get_twofa_status(
     })
 }
 
+/// RAII 敏感字节缓冲：离开作用域时通过 `write_volatile` + 内存屏障强制覆写清零（防 2FA 明文密码与 SRP 中间密钥残留内存）。
+pub(crate) struct ZeroizeBytes(pub(crate) Vec<u8>);
+
+impl ZeroizeBytes {
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+pub(crate) fn zeroize_slice(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` 是有效可写引用，volatile 写确保编译器不会优化掉敏感密钥清零
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+impl Drop for ZeroizeBytes {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.0);
+    }
+}
+
 fn srp_sh(data: &[u8], salt: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(salt);
@@ -2382,10 +2494,15 @@ fn srp_sh(data: &[u8], salt: &[u8]) -> [u8; 32] {
 }
 
 fn srp_ph2(password: &[u8], salt1: &[u8], salt2: &[u8]) -> [u8; 32] {
-    let ph1 = srp_sh(&srp_sh(password, salt1), salt2);
+    let mut inner = srp_sh(password, salt1);
+    let mut ph1 = srp_sh(&inner, salt2);
+    zeroize_slice(&mut inner);
     let mut dk = [0u8; 64];
     let _ = pbkdf2::pbkdf2::<Hmac<Sha512>>(&ph1, salt1, 100_000, &mut dk);
-    srp_sh(&dk, salt2)
+    zeroize_slice(&mut ph1);
+    let out = srp_sh(&dk, salt2);
+    zeroize_slice(&mut dk);
+    out
 }
 
 fn pad_be_256(bytes: &[u8]) -> Vec<u8> {
@@ -2450,7 +2567,7 @@ pub async fn update_twofa_password(
         let srp_b = pw
             .srp_b
             .ok_or_else(|| AppError::bad_request("缺少 SRP 参数 B"))?;
-        let cur_pw_bytes = current_password.as_bytes().to_vec();
+        let cur_pw_bytes = ZeroizeBytes::new(current_password.as_bytes().to_vec());
         let (m1, g_a) = tokio::task::spawn_blocking(move || {
             let mut a_rand = vec![0u8; 256];
             rand::rng().fill(&mut a_rand[..]);
@@ -2461,7 +2578,7 @@ pub async fn update_twofa_password(
                 &cur_algo.g,
                 srp_b,
                 a_rand,
-                &cur_pw_bytes,
+                cur_pw_bytes.as_slice(),
             )
         })
         .await
@@ -2493,7 +2610,7 @@ pub async fn update_twofa_password(
         else {
             return Err(AppError::bad_request("Telegram 返回了未知的新密码算法"));
         };
-        let new_pw_bytes = new_password.as_bytes().to_vec();
+        let new_pw_bytes = ZeroizeBytes::new(new_password.as_bytes().to_vec());
         let (updated_algo, new_hash) = tokio::task::spawn_blocking(move || -> AppResult<_> {
             let big_p = BigUint::from_bytes_be(&new_algo.p);
             if big_p <= BigUint::from(1u32) || new_algo.g <= 0 {
@@ -2503,9 +2620,10 @@ pub async fn update_twofa_password(
             rand::rng().fill(&mut extra_salt);
             new_algo.salt1.extend_from_slice(&extra_salt);
 
-            let x = srp_ph2(&new_pw_bytes, &new_algo.salt1, &new_algo.salt2);
+            let mut x = srp_ph2(new_pw_bytes.as_slice(), &new_algo.salt1, &new_algo.salt2);
             let big_g = BigUint::from(new_algo.g as u32);
             let big_x = BigUint::from_bytes_be(&x);
+            zeroize_slice(&mut x);
             let big_v = big_g.modpow(&big_x, &big_p);
             let hash = pad_be_256(&big_v.to_bytes_be());
             Ok((new_algo, hash))
@@ -2609,6 +2727,9 @@ pub async fn apply_account_privacy(
     }
 
     if restrict_group_invite {
+        if !applied.is_empty() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
         match tokio::time::timeout(
             Duration::from_secs(20),
             lease.client().invoke(&tl::functions::account::SetPrivacy {
@@ -2634,6 +2755,9 @@ pub async fn apply_account_privacy(
     }
 
     if hide_last_seen {
+        if !applied.is_empty() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
         match tokio::time::timeout(
             Duration::from_secs(20),
             lease.client().invoke(&tl::functions::account::SetPrivacy {
@@ -2659,6 +2783,9 @@ pub async fn apply_account_privacy(
     }
 
     if hide_forwards {
+        if !applied.is_empty() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
         match tokio::time::timeout(
             Duration::from_secs(20),
             lease.client().invoke(&tl::functions::account::SetPrivacy {

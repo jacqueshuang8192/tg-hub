@@ -34465,3 +34465,148 @@ async fn test_r197_auto_reply_group_loss_chinese_media_bounds_and_invite_retire(
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r198_telegram_ops_zeroize_rpc_errors_session_0600_and_watch_classifiers() {
+    use crate::error::safe_rpc_error;
+    use crate::telegram::account_ops::{ZeroizeBytes, zeroize_slice};
+    use crate::telegram::direct_ops::is_fatal_watch_group_loss_error;
+    use crate::telegram::history_ops::{
+        lookup_cached_media_file, media_cache_paths, write_private_cache_file,
+    };
+    use crate::telegram::session::{
+        TelethonSessionData, build_grammers_session, save_as_telethon_files_with_profile,
+    };
+    use grammers_mtsender::{InvocationError, RpcError};
+
+    let make_rpc = |code: i32, name: &str| RpcError {
+        code,
+        name: name.to_string(),
+        value: None,
+        caused_by: None,
+    };
+
+    // 1. Newly translated RPC error codes produce clear Chinese diagnostics (no raw fallback)
+    for (code, name, expected_substr) in [
+        (400, "INVITE_SLUG_INVALID", "共享文件夹链接无效"),
+        (400, "MESSAGE_EMPTY", "发送内容为空"),
+        (400, "CHAT_FORBIDDEN", "无权访问该群组"),
+        (400, "USER_KICKED", "移出此群组"),
+        (400, "USER_NOT_MUTUAL_CONTACT", "互加联系人"),
+        (400, "USER_CHANNELS_TOO_MUCH", "数量已达上限"),
+        (400, "PHOTO_INVALID_DIMENSIONS", "尺寸比例超出"),
+        (400, "MEDIA_EMPTY", "媒体附件无效"),
+        (406, "FRESH_RESET_AUTHORISATION_FORBIDDEN", "24 小时"),
+        (400, "FRESH_CHANGE_ADMINS_FORBIDDEN", "管理员权限"),
+        (400, "PASSWORD_TOO_FRESH", "安全冷却期"),
+        (400, "SESSION_TOO_FRESH", "安全冷却期"),
+    ] {
+        let translated = safe_rpc_error(&make_rpc(code, name));
+        assert!(
+            translated.contains(expected_substr),
+            "expected `{translated}` to contain `{expected_substr}` for {name}"
+        );
+    }
+
+    // 2. Fatal watch group loss classifier covers deleted/invalid chats as well as private/banned
+    for fatal in [
+        "CHANNEL_PRIVATE",
+        "USER_BANNED_IN_CHANNEL",
+        "CHAT_FORBIDDEN",
+        "CHANNEL_INVALID",
+        "CHAT_ID_INVALID",
+        "CHAT_INVALID",
+        "PEER_ID_INVALID",
+    ] {
+        let err = InvocationError::Rpc(make_rpc(400, fatal));
+        assert!(
+            is_fatal_watch_group_loss_error(&err),
+            "expected {fatal} to be classified as fatal group loss"
+        );
+    }
+    assert!(!is_fatal_watch_group_loss_error(&InvocationError::Rpc(
+        make_rpc(420, "FLOOD_WAIT_15")
+    )));
+    assert!(!is_fatal_watch_group_loss_error(&InvocationError::Io(
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")
+    )));
+
+    // 3. Zeroize helper deterministically wipes sensitive buffers
+    let mut secret_buf = b"SuperSecret2FA!Pass".to_vec();
+    zeroize_slice(&mut secret_buf);
+    assert!(secret_buf.iter().all(|&b| b == 0));
+    let mut zb = ZeroizeBytes::new(b"AnotherSecret".to_vec());
+    assert_eq!(zb.as_slice(), b"AnotherSecret");
+    zeroize_slice(&mut zb.0);
+    assert!(zb.as_slice().iter().all(|&b| b == 0));
+
+    // 4. Telethon .session + .json creation pre-creates with 0o600 permissions before writing auth_key
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r198_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let tele = TelethonSessionData {
+        dc_id: 2,
+        server_address: "149.154.167.51".into(),
+        port: 443,
+        auth_key: [0xAB; 256],
+    };
+    let mem = build_grammers_session(&tele);
+    let (sess_path, json_path, fp) = save_as_telethon_files_with_profile(
+        &tmp,
+        "r198_acc",
+        &mem,
+        123456,
+        "0123456789abcdef0123456789abcdef",
+        "+8613800001111",
+        "Alice",
+        "Wu",
+        "alice_r198",
+        None,
+    )
+    .unwrap();
+    assert_eq!(fp.len(), 64);
+    assert!(sess_path.is_file());
+    assert!(json_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sm = std::fs::metadata(&sess_path).unwrap().permissions().mode() & 0o777;
+        let jm = std::fs::metadata(&json_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(sm, 0o600, "session file must be 0600, got {sm:o}");
+        assert_eq!(jm, 0o600, "json file must be 0600, got {jm:o}");
+    }
+
+    // 5. Async 0o600 media cache writer & non-blocking metadata lookup
+    let cache_dir = tmp.join("media_cache");
+    tokio::fs::create_dir_all(&cache_dir).await.unwrap();
+    let (_key, bin_path, meta_path) = media_cache_paths(&cache_dir, "acc_r198", -100123456, 77);
+    write_private_cache_file(&bin_path, b"fake-jpeg-payload")
+        .await
+        .unwrap();
+    write_private_cache_file(
+        &meta_path,
+        br#"{"content_type":"image/jpeg","filename":"photo_77.jpg"}"#,
+    )
+    .await
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bm = std::fs::metadata(&bin_path).unwrap().permissions().mode() & 0o777;
+        let mm = std::fs::metadata(&meta_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(bm, 0o600, "media cache bin must be 0600, got {bm:o}");
+        assert_eq!(mm, 0o600, "media cache meta must be 0600, got {mm:o}");
+    }
+    let hit = lookup_cached_media_file(&cache_dir, "acc_r198", -100123456, 77)
+        .await
+        .expect("cached media lookup must hit");
+    assert_eq!(hit.total_bytes, b"fake-jpeg-payload".len());
+    assert_eq!(hit.content_type, "image/jpeg");
+    assert_eq!(hit.filename, "photo_77.jpg");
+    assert!(
+        lookup_cached_media_file(&cache_dir, "acc_r198", -100123456, 78)
+            .await
+            .is_none()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -219,6 +219,7 @@ pub async fn fetch_joined_groups_with_client(
     let mut groups = Vec::new();
     let mut seen = HashSet::new();
     let mut iter = client.iter_dialogs();
+    let mut flood_waits = 0u8;
 
     loop {
         if cancel.is_cancelled() {
@@ -239,6 +240,20 @@ pub async fn fetch_joined_groups_with_client(
             }
             Ok(Ok(None)) => break,
             Ok(Err(e)) => {
+                if let Some(wait) = extract_wait_error(&e) {
+                    let secs = match wait {
+                        crate::error::WaitKind::FloodWait(s)
+                        | crate::error::WaitKind::SlowModeWait(s) => s,
+                    };
+                    if secs <= 60 && flood_waits < 3 {
+                        flood_waits += 1;
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Ok((false, "读取已停止".into(), groups)),
+                            _ = tokio::time::sleep(Duration::from_secs(secs)) => continue,
+                        }
+                    }
+                }
                 let msg = safe_invocation_error(&e);
                 if is_auth_invalid_error(&e) || is_account_frozen_error(&e) || groups.is_empty() {
                     return Err(AppError::bad_request(msg));
@@ -288,6 +303,7 @@ pub async fn load_dialog_map(
 ) -> AppResult<HashMap<i64, (JoinedGroupInfo, PeerRef)>> {
     let mut map = HashMap::new();
     let mut iter = client.iter_dialogs();
+    let mut flood_waits = 0u8;
     loop {
         if cancel.is_cancelled() {
             return Err(AppError::bad_request("任务已停止"));
@@ -304,7 +320,23 @@ pub async fn load_dialog_map(
                 }
             }
             Ok(Ok(None)) => break,
-            Ok(Err(e)) => return Err(AppError::bad_request(safe_invocation_error(&e))),
+            Ok(Err(e)) => {
+                if let Some(wait) = extract_wait_error(&e) {
+                    let secs = match wait {
+                        crate::error::WaitKind::FloodWait(s)
+                        | crate::error::WaitKind::SlowModeWait(s) => s,
+                    };
+                    if secs <= 60 && flood_waits < 3 {
+                        flood_waits += 1;
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(AppError::bad_request("任务已停止")),
+                            _ = tokio::time::sleep(Duration::from_secs(secs)) => continue,
+                        }
+                    }
+                }
+                return Err(AppError::bad_request(safe_invocation_error(&e)));
+            }
             Err(_) => return Err(AppError::bad_request("读取已加入群组超时")),
         }
     }
@@ -616,6 +648,7 @@ pub async fn mute_and_archive_peers(
     }
     let mut ok_count = 0usize;
     let mut folder_peers = Vec::with_capacity(peers.len());
+    let mut fatal_abort = false;
     for (i, peer) in peers.iter().enumerate() {
         if cancel.is_cancelled() {
             break;
@@ -637,13 +670,25 @@ pub async fn mute_and_archive_peers(
                 },
             ),
         };
-        if request_with_wait(limiter, account_id, &tkey, cancel, |_, _| {}, || {
+        match request_with_wait(limiter, account_id, &tkey, cancel, |_, _| {}, || {
             client.invoke(&mute_req)
         })
         .await
-        .is_ok()
         {
-            ok_count += 1;
+            Ok(_) => {
+                ok_count += 1;
+            }
+            Err(WaitOutcome::Stopped) => {
+                fatal_abort = true;
+                break;
+            }
+            Err(WaitOutcome::Error(e))
+                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) =>
+            {
+                fatal_abort = true;
+                break;
+            }
+            Err(_) => {}
         }
         folder_peers.push(tl::enums::InputFolderPeer::Peer(
             tl::types::InputFolderPeer {
@@ -652,7 +697,7 @@ pub async fn mute_and_archive_peers(
             },
         ));
     }
-    if !folder_peers.is_empty() && !cancel.is_cancelled() {
+    if !fatal_abort && !folder_peers.is_empty() && !cancel.is_cancelled() {
         let archive_req = tl::functions::folders::EditPeerFolders { folder_peers };
         let _ = request_with_wait(limiter, account_id, "auto_archive", cancel, |_, _| {}, || {
             client.invoke(&archive_req)
@@ -700,11 +745,13 @@ where
             let (kind_label, already_in, peer_ref) = match &resolved {
                 Peer::Channel(c) => {
                     let left = c.raw.left;
-                    let r = tokio::time::timeout(Duration::from_secs(10), c.to_ref())
-                        .await
-                        .ok()
-                        .and_then(|res| res.ok())
-                        .flatten();
+                    let r = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return ("已停止".into(), "已停止".into(), Vec::new()),
+                        res = tokio::time::timeout(Duration::from_secs(10), c.to_ref()) => {
+                            res.ok().and_then(|v| v.ok()).flatten()
+                        }
+                    };
                     ("频道", !left, r)
                 }
                 Peer::Group(g) => {
@@ -713,11 +760,13 @@ where
                         tl::enums::Chat::Chat(ch) => ch.left,
                         _ => true,
                     };
-                    let r = tokio::time::timeout(Duration::from_secs(10), g.to_ref())
-                        .await
-                        .ok()
-                        .and_then(|res| res.ok())
-                        .flatten();
+                    let r = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return ("已停止".into(), "已停止".into(), Vec::new()),
+                        res = tokio::time::timeout(Duration::from_secs(10), g.to_ref()) => {
+                            res.ok().and_then(|v| v.ok()).flatten()
+                        }
+                    };
                     ("群组", !left, r)
                 }
                 _ => return ("失败".into(), "目标不是群组或频道".into(), Vec::new()),

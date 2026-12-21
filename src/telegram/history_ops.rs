@@ -265,9 +265,12 @@ impl HistoryClientPool {
         let acc_lock = self.account_connect_lock(&account.id);
         let _connect_guard = acc_lock.lock().await;
 
+        // 在同一次 inner 互斥锁内原子完成二次命中复检与旧连接摘除，
+        // 彻底杜绝慢速路径释放锁的间隙被旧签名并发请求借走租约进而触发双连接 AUTH_KEY_DUPLICATED。
         {
-            let map = self.inner.lock().await;
+            let mut map = self.inner.lock().await;
             let now_ms = self.now_ms();
+            let mut should_remove_old = false;
             if let Some(entry) = map.get(&account.id) {
                 let fresh = entry.managed.is_alive()
                     && (Self::is_entry_busy(entry)
@@ -287,17 +290,12 @@ impl HistoryClientPool {
                     return Err(AppError::bad_request(
                         "该账号正由运行中的后台任务持有连接（代理/配置已变更），请先停止相关任务后再试",
                     ));
+                } else {
+                    should_remove_old = true;
                 }
             }
-        }
-
-        // 若存在同号但签名已变更的空闲旧连接或底层已死亡的僵尸连接，先移除释放旧套接字再建立新连接
-        {
-            let mut map = self.inner.lock().await;
-            if let Some(existing) = map.get(&account.id) {
-                if !existing.managed.is_alive() || !Self::is_entry_busy(existing) {
-                    map.remove(&account.id);
-                }
+            if should_remove_old {
+                map.remove(&account.id);
             }
         }
 
@@ -1689,7 +1687,7 @@ pub fn media_cache_paths(
     (cache_key, bin_path, meta_path)
 }
 
-/// 仅检查磁盘媒体缓存元信息与文件长度（零文件内容读入内存），用于 Range 拖动按需定位读取并避免触发 Telegram 建连。
+/// 仅检查磁盘媒体缓存元信息与文件长度（零文件内容读入内存、全异步元数据检查），用于 Range 拖动按需定位读取并避免触发 Telegram 建连。
 pub async fn lookup_cached_media_file(
     cache_dir: &Path,
     account_id: &str,
@@ -1697,11 +1695,16 @@ pub async fn lookup_cached_media_file(
     msg_id: i32,
 ) -> Option<CachedMediaFile> {
     let (_key, bin_path, meta_path) = media_cache_paths(cache_dir, account_id, dialog_id, msg_id);
-    if !bin_path.is_file() || !meta_path.is_file() {
+    let bin_meta = tokio::fs::metadata(&bin_path).await.ok()?;
+    if !bin_meta.is_file() {
         return None;
     }
-    let meta_len = tokio::fs::metadata(&bin_path).await.ok()?.len();
+    let meta_len = bin_meta.len();
     if meta_len == 0 || meta_len > (MAX_MEDIA_DOWNLOAD_BYTES as u64) {
+        return None;
+    }
+    let json_meta = tokio::fs::metadata(&meta_path).await.ok()?;
+    if !json_meta.is_file() {
         return None;
     }
     let meta_str = tokio::fs::read_to_string(&meta_path).await.ok()?;
@@ -1740,12 +1743,32 @@ async fn acquire_media_download_lock(cache_key: &str) -> Arc<Mutex<()>> {
     )
 }
 
+/// 以仅属主可读写权限（Unix `0600`）原子创建并写入聊天媒体缓存临时文件，防止私聊附件被同机其他用户读取。
+pub(crate) async fn write_private_cache_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).await?;
+    file.write_all(data).await?;
+    file.flush().await?;
+    Ok(())
+}
+
 async fn try_read_media_cache(bin_path: &Path, meta_path: &Path) -> Option<DownloadedMedia> {
-    if !bin_path.is_file() || !meta_path.is_file() {
+    let bin_meta = tokio::fs::metadata(bin_path).await.ok()?;
+    if !bin_meta.is_file() {
         return None;
     }
-    let bin_len = tokio::fs::metadata(bin_path).await.ok()?.len();
+    let bin_len = bin_meta.len();
     if bin_len == 0 || bin_len > (MAX_MEDIA_DOWNLOAD_BYTES as u64) {
+        return None;
+    }
+    let json_meta = tokio::fs::metadata(meta_path).await.ok()?;
+    if !json_meta.is_file() {
         return None;
     }
     let (Ok(bytes), Ok(meta_str)) = (
@@ -1891,12 +1914,12 @@ pub async fn fetch_message_media(
         content_type
     };
 
-    // Atomic best-effort persist to local disk cache (`.tmp` + `rename` prevents partial reads)
+    // Atomic best-effort persist to local disk cache (`0600` `.tmp` + `rename` prevents partial or world-readable reads)
     let _ = tokio::fs::create_dir_all(cache_dir).await;
     let nonce = uuid::Uuid::new_v4();
     let bin_tmp = cache_dir.join(format!("{cache_key}.{nonce}.bin.tmp"));
     let meta_tmp = cache_dir.join(format!("{cache_key}.{nonce}.json.tmp"));
-    if tokio::fs::write(&bin_tmp, &bytes).await.is_ok()
+    if write_private_cache_file(&bin_tmp, &bytes).await.is_ok()
         && tokio::fs::rename(&bin_tmp, &bin_path).await.is_ok()
     {
         let meta = CachedMediaMeta {
@@ -1904,7 +1927,10 @@ pub async fn fetch_message_media(
             filename: filename.clone(),
         };
         if let Ok(meta_json) = serde_json::to_string(&meta) {
-            if tokio::fs::write(&meta_tmp, meta_json).await.is_ok() {
+            if write_private_cache_file(&meta_tmp, meta_json.as_bytes())
+                .await
+                .is_ok()
+            {
                 if tokio::fs::rename(&meta_tmp, &meta_path).await.is_err() {
                     let _ = tokio::fs::remove_file(&meta_tmp).await;
                 }

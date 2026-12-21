@@ -586,7 +586,7 @@ async fn probe_socks5(cfg: &ProxyConfig) -> Result<(), String> {
                 .read_exact(&mut auth_resp)
                 .await
                 .map_err(|e| format!("SOCKS5 认证响应失败：{e}"))?;
-            if auth_resp[1] != 0x00 {
+            if auth_resp[0] != 0x01 || auth_resp[1] != 0x00 {
                 return Err("SOCKS5 代理用户名或密码认证失败".into());
             }
         }
