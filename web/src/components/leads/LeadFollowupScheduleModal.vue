@@ -120,8 +120,14 @@ function toggleFuAccountTag(tag: string) {
 async function submitFollowupSchedule() {
   if (fuSaving.value) return
   if (!fuName.value.trim()) return toast('请填写追单计划名称', 'error')
-  if (fuKind.value === 'once' && !fuRunAt.value.trim()) {
-    return toast('请选择单次执行时间', 'error')
+  if (fuKind.value === 'once') {
+    if (!fuRunAt.value.trim()) {
+      return toast('请选择单次执行时间', 'error')
+    }
+    const runTs = new Date(fuRunAt.value).getTime()
+    if (!Number.isFinite(runTs) || runTs <= Date.now()) {
+      return toast('单次执行时间需晚于当前时刻，请重新选择', 'error')
+    }
   }
   if (fuKind.value === 'daily' && !fuDailyTime.value.trim()) {
     return toast('请选择每日执行时刻', 'error')
@@ -212,7 +218,7 @@ async function submitFollowupSchedule() {
       <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div>
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">计划名称</label>
-          <input v-model="fuName" class="input text-xs" />
+          <input v-model="fuName" maxlength="100" class="input text-xs" />
         </div>
         <div>
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">触发方式</label>
@@ -245,6 +251,7 @@ async function submitFollowupSchedule() {
             type="button"
             class="btn btn-xs !px-2"
             :class="fuWeekdays.includes(d) ? '!bg-[var(--ink-field)] !text-[var(--ink-field-text)]' : ''"
+            :disabled="fuSaving"
             @click="toggleFuWeekday(d)"
           >
             周{{ WEEKDAY_LABELS[d] }}
@@ -283,7 +290,7 @@ async function submitFollowupSchedule() {
         </div>
         <div>
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">线索标签筛选</label>
-          <input v-model="fuTagFilter" class="input text-xs" placeholder="留空不限标签" />
+          <input v-model="fuTagFilter" maxlength="40" class="input text-xs" placeholder="留空不限标签" />
         </div>
         <div>
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">单次上限人数</label>
@@ -332,6 +339,7 @@ async function submitFollowupSchedule() {
             type="button"
             class="btn btn-xs"
             :class="fuAccountTags.has(tg) ? '!bg-[var(--accent)] !text-white' : ''"
+            :disabled="fuSaving"
             @click="toggleFuAccountTag(tg)"
           >
             #{{ tg }}
@@ -367,7 +375,7 @@ async function submitFollowupSchedule() {
 
       <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
         <label class="flex cursor-pointer items-center gap-2 text-[var(--ink-secondary)]">
-          <input v-model="fuSimulateTyping" type="checkbox" />
+          <input v-model="fuSimulateTyping" type="checkbox" :disabled="fuSaving" />
           <span>发送前模拟「正在输入」提升拟真度</span>
         </label>
         <AppSelect

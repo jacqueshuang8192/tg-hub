@@ -103,6 +103,7 @@ async function submit() {
             type="button"
             class="segmented-btn flex-1"
             :class="{ 'segmented-btn-active': mode === 'pool' }"
+            :disabled="busy"
             @click="mode = 'pool'"
           >
             代理池一对一分配
@@ -111,6 +112,7 @@ async function submit() {
             type="button"
             class="segmented-btn flex-1"
             :class="{ 'segmented-btn-active': mode === 'single' }"
+            :disabled="busy"
             @click="mode = 'single'"
           >
             统一连接配置
@@ -137,7 +139,7 @@ async function submit() {
             placeholder="socks5://user:pass@1.2.3.4:1080&#10;http://user:pass@5.6.7.8:8080&#10;9.10.11.12:1080:user:pass&#10;13.14.15.16:7890"
           ></textarea>
           <label class="flex cursor-pointer items-center gap-2 text-xs text-[var(--ink-secondary)]">
-            <input type="checkbox" v-model="cycle" />
+            <input type="checkbox" v-model="cycle" :disabled="busy" />
             <span>代理条数少于账号数时自动循环复用</span>
           </label>
         </template>
@@ -154,6 +156,7 @@ async function submit() {
               type="button"
               class="segmented-btn flex-1"
               :class="singleConn.mode === opt.k ? 'segmented-btn-active' : ''"
+              :disabled="busy"
               @click="singleConn.mode = opt.k as any"
             >
               {{ opt.l }}
@@ -176,7 +179,7 @@ async function submit() {
       </div>
       <div class="mt-6 flex justify-end gap-2">
         <button class="btn" :disabled="busy" @click="emit('close')">取消</button>
-        <button class="btn btn-primary" :disabled="busy" @click="submit">
+        <button class="btn btn-primary" :disabled="busy || accountIds.length === 0" @click="submit">
           {{ busy ? '应用中…' : '确认批量应用' }}
         </button>
       </div>

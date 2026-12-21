@@ -142,7 +142,7 @@ useEscapeKey(
         <div class="space-y-2">
           <div class="font-semibold text-[var(--ink-secondary)]">1. Telegram 隐私防关联策略</div>
           <label class="surface-muted flex cursor-pointer items-start gap-2.5 rounded-[6px] p-3">
-            <input v-model="hidePhone" type="checkbox" class="mt-0.5 rounded" />
+            <input v-model="hidePhone" type="checkbox" class="mt-0.5 rounded" :disabled="submitting" />
             <div>
               <div class="font-medium text-[var(--ink)]">隐藏手机号（设为无人可见）</div>
               <div class="text-[11px] text-[var(--muted)]">
@@ -151,7 +151,7 @@ useEscapeKey(
             </div>
           </label>
           <label class="surface-muted flex cursor-pointer items-start gap-2.5 rounded-[6px] p-3">
-            <input v-model="restrictGroupInvite" type="checkbox" class="mt-0.5 rounded" />
+            <input v-model="restrictGroupInvite" type="checkbox" class="mt-0.5 rounded" :disabled="submitting" />
             <div>
               <div class="font-medium text-[var(--ink)]">禁止陌生人拉进群组 / 频道</div>
               <div class="text-[11px] text-[var(--muted)]">
@@ -160,14 +160,14 @@ useEscapeKey(
             </div>
           </label>
           <label class="surface-muted flex cursor-pointer items-start gap-2.5 rounded-[6px] p-3">
-            <input v-model="hideLastSeen" type="checkbox" class="mt-0.5 rounded" />
+            <input v-model="hideLastSeen" type="checkbox" class="mt-0.5 rounded" :disabled="submitting" />
             <div>
               <div class="font-medium text-[var(--ink)]">隐藏最后上线时间（设为无人可见）</div>
               <div class="text-[11px] text-[var(--muted)]">隐藏精确在线时间戳，降低批量运营号同步上线特征暴露</div>
             </div>
           </label>
           <label class="surface-muted flex cursor-pointer items-start gap-2.5 rounded-[6px] p-3">
-            <input v-model="hideForwards" type="checkbox" class="mt-0.5 rounded" />
+            <input v-model="hideForwards" type="checkbox" class="mt-0.5 rounded" :disabled="submitting" />
             <div>
               <div class="font-medium text-[var(--ink)]">隐藏转发消息来源链接（设为无人可见）</div>
               <div class="text-[11px] text-[var(--muted)]">
@@ -180,7 +180,7 @@ useEscapeKey(
         <div class="space-y-2 border-t border-[var(--line-subtle)] pt-3.5">
           <div class="font-semibold text-[var(--ink-secondary)]">2. 设备会话清理与两步验证（2FA）</div>
           <label class="surface-muted flex cursor-pointer items-start gap-2.5 rounded-[6px] p-3">
-            <input v-model="kickOtherDevices" type="checkbox" class="mt-0.5 rounded" />
+            <input v-model="kickOtherDevices" type="checkbox" class="mt-0.5 rounded" :disabled="submitting" />
             <div class="min-w-0 flex-1">
               <div class="flex items-center gap-1.5 font-medium text-[var(--ink)]">
                 <Laptop class="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
@@ -194,7 +194,7 @@ useEscapeKey(
 
           <div class="surface-muted space-y-2.5 rounded-[6px] p-3">
             <label class="flex cursor-pointer items-start gap-2.5">
-              <input v-model="setTwofa" type="checkbox" class="mt-0.5 rounded" />
+              <input v-model="setTwofa" type="checkbox" class="mt-0.5 rounded" :disabled="submitting" />
               <div class="min-w-0 flex-1">
                 <div class="flex items-center gap-1.5 font-medium text-[var(--ink)]">
                   <KeyRound class="h-3.5 w-3.5 text-[var(--accent)]" />

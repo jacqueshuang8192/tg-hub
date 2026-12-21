@@ -221,9 +221,9 @@ async function refreshLive() {
   try {
     const res = await api.refreshJoinedGroups(targetAccountId)
     groupsByAccount.value[targetAccountId] = res
-    toast(`读取完成，共 ${res.groups.length} 个群组/频道`, 'success')
+    if (props.open) toast(`读取完成，共 ${res.groups.length} 个群组/频道`, 'success')
   } catch (e: any) {
-    toast(e.message || '读取失败', 'error')
+    if (props.open) toast(e.message || '读取失败', 'error')
   } finally {
     loadingAccount.value = false
   }
@@ -257,16 +257,16 @@ async function refreshAllAccounts() {
         }
       }
     }
-    toast(`批量刷新完成：成功 ${okCount} / ${res.results.length} 个账号`, 'success')
+    if (props.open) toast(`批量刷新完成：成功 ${okCount} / ${res.results.length} 个账号`, 'success')
   } catch (e: any) {
-    toast(e.message || '批量刷新失败', 'error')
+    if (props.open) toast(e.message || '批量刷新失败', 'error')
   } finally {
     batchRefreshing.value = false
   }
 }
 
 async function saveCurrentPreset(overwriteActive = false) {
-  if (savingPreset.value) return
+  if (isPresetMutationBusy.value) return
   if (selectedList.value.length === 0) return toast('请先勾选至少一个目标', 'error')
   const name = presetName.value.trim()
   if (!name) return toast('请填写目标组方案名称', 'error')
@@ -295,12 +295,13 @@ async function saveCurrentPreset(overwriteActive = false) {
 }
 
 function startRenamePreset(p: TargetPreset) {
+  if (isPresetMutationBusy.value) return
   editingPresetId.value = p.id
   editingPresetName.value = p.name
 }
 
 async function submitRenamePreset(p: TargetPreset) {
-  if (renamingPreset.value) return
+  if (isPresetMutationBusy.value) return
   const nextName = editingPresetName.value.trim()
   if (!nextName) return toast('方案名称不能为空', 'error')
   if (nextName === p.name) {
@@ -359,7 +360,7 @@ function applyPreset(preset: TargetPreset, merge = false) {
 }
 
 async function batchDeleteCheckedPresets() {
-  if (batchDeletingPresets.value || selectedPresetIds.value.length === 0) return
+  if (isPresetMutationBusy.value || selectedPresetIds.value.length === 0) return
   const validIds = selectedPresetIds.value.filter((id) => store.presets.some((p) => p.id === id))
   if (validIds.length === 0) {
     selectedPresetIds.value = []
@@ -415,7 +416,10 @@ function exportPresetsJson() {
 async function onImportPresetsJson(e: Event) {
   const input = e.target as HTMLInputElement
   const file = input.files?.[0]
-  if (!file || importingPresets.value) return
+  if (!file || isPresetMutationBusy.value) {
+    input.value = ''
+    return
+  }
   if (file.size > 2 * 1024 * 1024) {
     toast('方案 JSON 文件请勿超过 2MB', 'error')
     input.value = ''
@@ -464,7 +468,7 @@ async function onImportPresetsJson(e: Event) {
 }
 
 async function removePreset(preset: TargetPreset) {
-  if (deletingPresetId.value) return
+  if (isPresetMutationBusy.value) return
   const ok = await askConfirm({
     title: `删除常用目标组方案「${preset.name}」`,
     message: `确认删除包含 ${preset.targets.length} 个目标的方案「${preset.name}」？删除后无法恢复。`,
@@ -761,7 +765,7 @@ function confirm() {
             <button
               v-if="activePresetId"
               class="btn btn-primary btn-xs"
-              :disabled="savingPreset || selectedList.length === 0"
+              :disabled="isPresetMutationBusy || selectedList.length === 0"
               title="用当前勾选目标原地覆盖更新已载入的方案"
               @click="saveCurrentPreset(true)"
             >
@@ -771,7 +775,7 @@ function confirm() {
             <button
               class="btn btn-xs"
               :class="!activePresetId ? 'btn-primary' : ''"
-              :disabled="savingPreset || selectedList.length === 0"
+              :disabled="isPresetMutationBusy || selectedList.length === 0"
               @click="saveCurrentPreset(false)"
             >
               <Save class="h-3 w-3" />
@@ -783,7 +787,7 @@ function confirm() {
               v-if="selectedPresetIds.length > 0"
               type="button"
               class="btn btn-xs !border-rose-300 !bg-rose-50 !text-rose-700 dark:!border-rose-500/40 dark:!bg-rose-500/15 dark:!text-rose-200"
-              :disabled="batchDeletingPresets"
+              :disabled="isPresetMutationBusy"
               @click="batchDeleteCheckedPresets"
             >
               <Trash2 class="h-3 w-3" />
@@ -802,7 +806,7 @@ function confirm() {
             <button
               type="button"
               class="btn btn-xs"
-              :disabled="importingPresets"
+              :disabled="isPresetMutationBusy"
               title="从 JSON 导入目标组方案（自动过滤缺失账号）"
               @click="presetImportInput?.click()"
             >
@@ -851,7 +855,8 @@ function confirm() {
               </button>
               <button
                 type="button"
-                class="text-[var(--muted)] hover:text-[var(--ink)]"
+                class="text-[var(--muted)] hover:text-[var(--ink)] disabled:opacity-40"
+                :disabled="renamingPreset"
                 title="取消"
                 @click="editingPresetId = ''"
               >
@@ -864,12 +869,14 @@ function confirm() {
                 type="checkbox"
                 class="mr-0.5 cursor-pointer"
                 :checked="selectedPresetIds.includes(p.id)"
+                :disabled="isPresetMutationBusy"
                 title="勾选用于批量删除"
                 @change="togglePresetChecked(p.id)"
               />
               <button
                 type="button"
-                class="font-medium text-[var(--ink)] hover:text-[var(--accent)]"
+                class="font-medium text-[var(--ink)] hover:text-[var(--accent)] disabled:opacity-50"
+                :disabled="isPresetMutationBusy"
                 title="点击覆盖载入该目标组方案"
                 @click="applyPreset(p, false)"
               >
@@ -877,7 +884,8 @@ function confirm() {
               </button>
               <button
                 type="button"
-                class="ml-0.5 rounded p-0.5 text-[var(--muted)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                class="ml-0.5 rounded p-0.5 text-[var(--muted)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] disabled:opacity-40"
+                :disabled="isPresetMutationBusy"
                 title="叠加合并到当前已选目标（不清空既有勾选）"
                 @click="applyPreset(p, true)"
               >
@@ -885,7 +893,8 @@ function confirm() {
               </button>
               <button
                 type="button"
-                class="text-[var(--muted)] hover:text-[var(--ink)]"
+                class="text-[var(--muted)] hover:text-[var(--ink)] disabled:opacity-40"
+                :disabled="isPresetMutationBusy"
                 title="重命名方案"
                 @click="startRenamePreset(p)"
               >
@@ -894,7 +903,7 @@ function confirm() {
               <button
                 type="button"
                 class="text-[var(--muted)] hover:text-rose-600 disabled:opacity-40 dark:hover:text-rose-400"
-                :disabled="deletingPresetId === p.id"
+                :disabled="isPresetMutationBusy"
                 title="删除方案"
                 @click="removePreset(p)"
               >

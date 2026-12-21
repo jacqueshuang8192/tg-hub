@@ -213,7 +213,7 @@ function quotaBarColor(pct: number): string {
 }
 
 async function cleanAllDeadGroups() {
-  if (cleaningDeadGroups.value) return
+  if (cleaningDeadGroups.value || leavingDeadGroups.value) return
   const targets = deadGroups.value.filter((g) => g.in_presets > 0)
   if (targets.length === 0) {
     toast('当前没有存在于目标预设中的死群需要清理', 'info')
@@ -245,7 +245,7 @@ async function cleanAllDeadGroups() {
 }
 
 async function leaveAllDeadGroups() {
-  if (leavingDeadGroups.value || deadGroups.value.length === 0) return
+  if (leavingDeadGroups.value || cleaningDeadGroups.value || deadGroups.value.length === 0) return
   const ok = await askConfirm({
     title: '一键发起退出死群任务',
     message: `将根据各账号本地已加群缓存与目标预设，自动找出持有这 ${deadGroups.value.length} 个连续失败死群的健康账号并启动批量退群任务（自动跳过群主保护）。\n\n退出后不可自动撤回，确认继续？`,
@@ -425,7 +425,7 @@ async function leaveAllDeadGroups() {
                 v-if="deadGroupsInPresetsCount > 0"
                 type="button"
                 class="btn btn-xs"
-                :disabled="cleaningDeadGroups"
+                :disabled="cleaningDeadGroups || leavingDeadGroups"
                 @click="cleanAllDeadGroups"
               >
                 <Trash2 class="h-3 w-3" />
@@ -434,7 +434,7 @@ async function leaveAllDeadGroups() {
               <button
                 type="button"
                 class="btn btn-danger btn-xs"
-                :disabled="leavingDeadGroups"
+                :disabled="leavingDeadGroups || cleaningDeadGroups"
                 title="自动查找持有这些死群的账号并启动批量退群任务（自动跳过群主）"
                 @click="leaveAllDeadGroups"
               >

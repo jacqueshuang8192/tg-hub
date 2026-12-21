@@ -197,6 +197,7 @@ useEscapeKey(
             type="button"
             class="segmented-btn"
             :class="activeTab === 'devices' ? 'segmented-btn-active' : ''"
+            :disabled="kickingDevice || twoFaBusy"
             @click="
               () => {
                 activeTab = 'devices'
@@ -211,6 +212,7 @@ useEscapeKey(
             type="button"
             class="segmented-btn"
             :class="activeTab === '2fa' ? 'segmented-btn-active' : ''"
+            :disabled="kickingDevice || twoFaBusy"
             @click="
               () => {
                 activeTab = '2fa'
@@ -223,10 +225,10 @@ useEscapeKey(
           </button>
         </div>
         <div v-if="activeTab === 'devices'" class="flex items-center gap-2">
-          <button class="btn btn-xs" :disabled="devicesLoading" @click="loadDevices">刷新列表</button>
+          <button class="btn btn-xs" :disabled="devicesLoading || kickingDevice" @click="loadDevices">刷新列表</button>
           <button
             class="btn btn-danger btn-xs"
-            :disabled="kickingDevice || devicesList.length <= 1"
+            :disabled="kickingDevice || devicesLoading || devicesList.length <= 1"
             @click="kickDevice(null)"
           >
             踢出全部其他设备
@@ -294,7 +296,7 @@ useEscapeKey(
               </span>
               <span v-if="twoFaStatus.hint" class="ml-3 text-[var(--muted)]">密码提示：{{ twoFaStatus.hint }}</span>
             </div>
-            <button class="btn btn-xs" @click="loadTwoFa">刷新状态</button>
+            <button class="btn btn-xs" :disabled="twoFaLoading || twoFaBusy" @click="loadTwoFa">刷新状态</button>
           </div>
 
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -334,7 +336,7 @@ useEscapeKey(
         </template>
         <div v-else class="flex flex-col items-center gap-2.5 py-10 text-center text-xs text-[var(--muted)]">
           <span>未能读取到该账号的两步验证状态，请检查网络或代理连通性后重试。</span>
-          <button type="button" class="btn btn-xs" @click="loadTwoFa">重新读取 2FA 状态</button>
+          <button type="button" class="btn btn-xs" :disabled="twoFaLoading || twoFaBusy" @click="loadTwoFa">重新读取 2FA 状态</button>
         </div>
       </div>
     </div>

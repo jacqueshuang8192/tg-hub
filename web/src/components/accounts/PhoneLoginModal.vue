@@ -112,6 +112,7 @@ const conn = ref<AccountConnection>({
 })
 const testing = ref(false)
 const testResult = ref<ProxyTestResult | null>(null)
+let testProxySeq = 0
 
 const sortedPoolProxies = computed(() => {
   const rank = (s: string) => (s === 'ok' ? 0 : s === 'failed' ? 2 : 1)
@@ -165,6 +166,8 @@ async function loadPoolProxies(seq = openSeq) {
 }
 
 function selectNetChoice(next: 'global' | 'direct' | 'pool' | 'proxy') {
+  if (busy.value || testing.value) return
+  testProxySeq += 1
   netChoice.value = next
   testResult.value = null
   if (next === 'pool') {
@@ -173,6 +176,20 @@ function selectNetChoice(next: 'global' | 'direct' | 'pool' | 'proxy') {
   } else {
     conn.value.mode = next
   }
+}
+
+function validateManualProxyIfNeeded(): boolean {
+  if (netChoice.value !== 'proxy') return true
+  if (!conn.value.addr.trim()) {
+    toast('手动代理模式下请填写代理服务器 IP 或域名', 'error')
+    return false
+  }
+  const port = Number(conn.value.port)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    toast('代理端口需为 1–65535 之间的整数', 'error')
+    return false
+  }
+  return true
 }
 
 function stopQrTimers() {
@@ -209,10 +226,12 @@ watch(
   () => props.open,
   async (val) => {
     const seq = ++openSeq
+    testProxySeq += 1
     if (!val) {
       stopQrTimers()
       secret.value = ''
       conn.value.password = ''
+      testing.value = false
       return
     }
     stopQrTimers()
@@ -277,26 +296,31 @@ async function switchMode(nextMode: 'phone' | 'qr') {
 
 /** 在发起登录前测试当前选择的网络通道是否可连通 Telegram DC2。 */
 async function testProxy() {
-  if (testing.value) return
+  if (testing.value || busy.value) return
   if (netChoice.value === 'pool' && !selectedProxyId.value) {
     return toast('请先从代理资产池选择一个可用节点', 'error')
   }
+  if (!validateManualProxyIfNeeded()) return
+  const seq = ++testProxySeq
   testing.value = true
   testResult.value = null
   try {
-    testResult.value = await api.testProxy(
+    const res = await api.testProxy(
       netChoice.value === 'pool'
         ? { mode: 'proxy', proxy_id: selectedProxyId.value }
         : {
             mode: conn.value.mode,
             proxy_type: conn.value.proxy_type,
-            addr: conn.value.addr,
+            addr: conn.value.addr.trim(),
             port: Number(conn.value.port),
             username: conn.value.username,
             password: conn.value.password,
           },
     )
+    if (seq !== testProxySeq || !props.open) return
+    testResult.value = res
   } catch (e: any) {
+    if (seq !== testProxySeq || !props.open) return
     testResult.value = {
       ok: false,
       latency_ms: 0,
@@ -304,7 +328,7 @@ async function testProxy() {
       message: e.message || '测速失败',
     }
   } finally {
-    testing.value = false
+    if (seq === testProxySeq) testing.value = false
   }
 }
 
@@ -347,6 +371,7 @@ async function startPhoneLogin() {
   if (netChoice.value === 'pool' && !selectedProxyId.value) {
     return toast('请先从代理资产池选择一个节点，或切换为其他网络模式', 'error')
   }
+  if (!validateManualProxyIfNeeded()) return
   busy.value = true
   try {
     const res = await api.phoneLoginStart(
@@ -379,6 +404,7 @@ async function startQrLogin() {
   if (netChoice.value === 'pool' && !selectedProxyId.value) {
     return toast('请先从代理资产池选择一个节点，或切换为其他网络模式', 'error')
   }
+  if (!validateManualProxyIfNeeded()) return
   busy.value = true
   stopQrTimers()
   try {
@@ -502,6 +528,7 @@ onBeforeUnmount(() => {
           v-if="stage === 'init' && (!apiId || !apiHash)"
           type="button"
           class="btn btn-ghost btn-xs text-[var(--accent)]"
+          :disabled="busy"
           @click="fillDesktopApiDefaults"
         >
           填入官方 Desktop API
@@ -602,7 +629,7 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="btn btn-xs"
-              :disabled="testing"
+              :disabled="testing || busy"
               @click="testProxy"
             >
               <Activity class="h-3 w-3" />
@@ -621,6 +648,7 @@ onBeforeUnmount(() => {
               type="button"
               class="segmented-btn flex-1"
               :class="netChoice === opt.k ? 'segmented-btn-active' : ''"
+              :disabled="busy || testing"
               @click="selectNetChoice(opt.k as any)"
             >
               {{ opt.l }}
@@ -634,6 +662,7 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   class="btn btn-ghost btn-xs text-[var(--accent)]"
+                  :disabled="busy || testing"
                   @click="pickBestPoolProxy"
                 >
                   选最轻健康节点

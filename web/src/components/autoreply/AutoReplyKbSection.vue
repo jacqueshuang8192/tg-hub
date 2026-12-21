@@ -62,6 +62,15 @@ const kbImportText = ref('')
 const kbImportCategory = ref('产品与定价')
 const kbImporting = ref(false)
 const kbImportFileInput = ref<HTMLInputElement | null>(null)
+const isKbMutationBusy = computed(
+  () =>
+    kbSaving.value ||
+    Boolean(kbBusyId.value) ||
+    kbBatchToggling.value ||
+    kbBatchDeleting.value ||
+    kbCatBusy.value ||
+    kbImporting.value,
+)
 useEscapeKey(
   () => showKbImportModal.value || showKbCatModal.value,
   () => {
@@ -146,7 +155,7 @@ function toggleSelectAllVisibleKb() {
 }
 
 async function batchToggleSelectedKb(enable: boolean) {
-  if (!canEditKb.value || kbBatchToggling.value) return
+  if (!canEditKb.value || isKbMutationBusy.value) return
   const ids = visibleSelectedKbEntries.value
     .filter((k) => k.enabled !== enable)
     .map((k) => k.id)
@@ -169,7 +178,7 @@ async function batchToggleSelectedKb(enable: boolean) {
 }
 
 async function batchDeleteSelectedKb() {
-  if (!canEditKb.value || kbBatchDeleting.value) return
+  if (!canEditKb.value || isKbMutationBusy.value) return
   const targets = visibleSelectedKbEntries.value
   if (targets.length === 0) return
   const ok = await askConfirm({
@@ -203,7 +212,7 @@ function openKbCatModal(presetCategory?: string) {
 }
 
 async function submitKbCatManage() {
-  if (!canEditKb.value || kbCatBusy.value) return
+  if (!canEditKb.value || isKbMutationBusy.value) return
   const from = kbCatSource.value.trim()
   if (!from) return toast('请先选择要操作的原分类', 'error')
   const to = kbCatTarget.value.trim()
@@ -251,7 +260,7 @@ function resetKbFilters() {
 }
 
 async function batchToggleVisibleKb(enable: boolean) {
-  if (!canEditKb.value || kbBatchToggling.value) return
+  if (!canEditKb.value || isKbMutationBusy.value) return
   const targets = enable ? disabledVisibleKb.value : enabledVisibleKb.value
   if (targets.length === 0) return
   const ok = await askConfirm({
@@ -340,6 +349,10 @@ function cloneKbEntry(entry: KnowledgeBaseEntry) {
 
 async function onLoadKbImportFile(e: Event) {
   const input = e.target as HTMLInputElement
+  if (kbImporting.value) {
+    input.value = ''
+    return
+  }
   const file = input.files?.[0]
   if (!file) return
   if (file.size > 2 * 1024 * 1024) {
@@ -358,7 +371,7 @@ async function onLoadKbImportFile(e: Event) {
 }
 
 async function submitKbEntry() {
-  if (kbSaving.value) return
+  if (isKbMutationBusy.value) return
   if (!kbTitle.value.trim()) return toast('请填写知识条目标题', 'error')
   if (!kbContent.value.trim()) return toast('请填写标准业务口径或 FAQ 答案内容', 'error')
   const keywords = kbKeywordsText.value
@@ -397,7 +410,7 @@ async function submitKbEntry() {
 }
 
 async function toggleKbEntry(entry: KnowledgeBaseEntry) {
-  if (kbBusyId.value) return
+  if (isKbMutationBusy.value) return
   kbBusyId.value = entry.id
   try {
     await api.saveKb({
@@ -420,7 +433,7 @@ async function toggleKbEntry(entry: KnowledgeBaseEntry) {
 }
 
 async function removeKbEntry(entry: KnowledgeBaseEntry) {
-  if (kbBusyId.value) return
+  if (isKbMutationBusy.value) return
   const ok = await askConfirm({
     title: `删除知识条目「${entry.title}」`,
     message: '删除后 AI 自动回复与统一收件箱 AI 草稿将不再引用该条知识。确认删除？',
@@ -443,7 +456,7 @@ async function removeKbEntry(entry: KnowledgeBaseEntry) {
 }
 
 async function submitKbBulkImport() {
-  if (!kbImportText.value.trim() || kbImporting.value) return
+  if (!kbImportText.value.trim() || isKbMutationBusy.value) return
   kbImporting.value = true
   try {
     const res = await api.importKb({
@@ -570,7 +583,7 @@ async function runKbTest() {
                 <span>启用</span>
               </label>
             </div>
-            <button type="button" class="btn btn-primary btn-sm" :disabled="kbSaving" @click="submitKbEntry">
+            <button type="button" class="btn btn-primary btn-sm" :disabled="isKbMutationBusy" @click="submitKbEntry">
               <Plus class="h-3.5 w-3.5" />
               {{ kbSaving ? '保存中…' : kbEditingId ? '保存知识条目' : '添加知识条目' }}
             </button>
@@ -591,7 +604,7 @@ async function runKbTest() {
                 v-if="canEditKb && enabledVisibleKb.length > 0"
                 type="button"
                 class="btn btn-xs"
-                :disabled="kbBatchToggling"
+                :disabled="isKbMutationBusy"
                 title="一键停用当前筛选范围内的全部启用知识条目"
                 @click="batchToggleVisibleKb(false)"
               >
@@ -602,7 +615,7 @@ async function runKbTest() {
                 v-if="canEditKb && disabledVisibleKb.length > 0"
                 type="button"
                 class="btn btn-xs"
-                :disabled="kbBatchToggling"
+                :disabled="isKbMutationBusy"
                 title="一键启用当前筛选范围内的全部停用知识条目"
                 @click="batchToggleVisibleKb(true)"
               >
@@ -613,6 +626,7 @@ async function runKbTest() {
                 v-if="canEditKb"
                 type="button"
                 class="btn btn-xs"
+                :disabled="isKbMutationBusy"
                 @click="showKbImportModal = true"
               >
                 <Upload class="h-3 w-3" />
@@ -733,7 +747,7 @@ async function runKbTest() {
                 <button
                   type="button"
                   class="btn btn-xs"
-                  :disabled="kbBatchToggling || kbBatchDeleting"
+                  :disabled="isKbMutationBusy"
                   @click="batchToggleSelectedKb(true)"
                 >
                   <Power class="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
@@ -742,7 +756,7 @@ async function runKbTest() {
                 <button
                   type="button"
                   class="btn btn-xs"
-                  :disabled="kbBatchToggling || kbBatchDeleting"
+                  :disabled="isKbMutationBusy"
                   @click="batchToggleSelectedKb(false)"
                 >
                   <Power class="h-3 w-3 text-amber-600 dark:text-amber-400" />
@@ -751,7 +765,7 @@ async function runKbTest() {
                 <button
                   type="button"
                   class="btn btn-danger btn-xs"
-                  :disabled="kbBatchToggling || kbBatchDeleting"
+                  :disabled="isKbMutationBusy"
                   @click="batchDeleteSelectedKb"
                 >
                   <Trash2 class="h-3 w-3" />
@@ -760,7 +774,7 @@ async function runKbTest() {
                 <button
                   type="button"
                   class="btn btn-ghost btn-xs"
-                  :disabled="kbBatchDeleting"
+                  :disabled="isKbMutationBusy"
                   @click="selectedKbIds = []"
                 >
                   取消勾选
@@ -807,20 +821,20 @@ async function runKbTest() {
                   <button
                     type="button"
                     class="btn btn-xs"
-                    :disabled="kbBusyId === k.id"
+                    :disabled="isKbMutationBusy"
                     :class="k.enabled ? '!bg-[#dcf2e7] !text-[#0a6b48] dark:!bg-emerald-500/20 dark:!text-emerald-200' : ''"
                     @click="toggleKbEntry(k)"
                   >
                     <Power class="h-3 w-3" />
                     {{ k.enabled ? '已启用' : '已停用' }}
                   </button>
-                  <button type="button" class="btn btn-xs" title="编辑条目" @click="editKbEntry(k)">
+                  <button type="button" class="btn btn-xs" :disabled="isKbMutationBusy" title="编辑条目" @click="editKbEntry(k)">
                     <Pencil class="h-3 w-3" />
                   </button>
-                  <button type="button" class="btn btn-xs" title="复制为新条目副本" @click="cloneKbEntry(k)">
+                  <button type="button" class="btn btn-xs" :disabled="isKbMutationBusy" title="复制为新条目副本" @click="cloneKbEntry(k)">
                     <Copy class="h-3 w-3" />
                   </button>
-                  <button type="button" class="btn btn-danger btn-xs" :disabled="kbBusyId === k.id" title="删除条目" @click="removeKbEntry(k)">
+                  <button type="button" class="btn btn-danger btn-xs" :disabled="isKbMutationBusy" title="删除条目" @click="removeKbEntry(k)">
                     <Trash2 class="h-3 w-3" />
                   </button>
                 </div>
@@ -975,12 +989,13 @@ async function runKbTest() {
               v-for="c in kbCategoriesWithCounts"
               :key="c.category"
               type="button"
-              class="cursor-pointer rounded-[4px] px-2.5 py-1 text-xs font-medium transition-colors"
+              class="cursor-pointer rounded-[4px] px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50"
               :class="
                 kbCatSource === c.category
                   ? 'bg-[var(--accent)] text-white'
                   : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
               "
+              :disabled="kbCatBusy"
               @click="kbCatSource = c.category"
             >
               {{ c.category }} <span class="tabular-nums opacity-75">({{ c.count }})</span>
@@ -1010,7 +1025,8 @@ async function runKbTest() {
               v-for="c in kbCategoriesWithCounts.filter((x) => x.category !== kbCatSource)"
               :key="c.category"
               type="button"
-              class="cursor-pointer rounded-[4px] bg-[var(--surface-alt)] px-2 py-0.5 text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]"
+              class="cursor-pointer rounded-[4px] bg-[var(--surface-alt)] px-2 py-0.5 text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] disabled:opacity-50"
+              :disabled="kbCatBusy"
               @click="kbCatTarget = c.category"
             >
               → {{ c.category }}

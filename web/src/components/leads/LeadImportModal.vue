@@ -47,15 +47,21 @@ watch(
 )
 
 function onLoadImportFile(e: Event) {
-  const f = (e.target as HTMLInputElement).files?.[0]
+  const input = e.target as HTMLInputElement
+  if (importingLeads.value) {
+    input.value = ''
+    return
+  }
+  const f = input.files?.[0]
   if (!f) return
   if (f.size > 2 * 1024 * 1024) {
     toast('名单文件请勿超过 2 MB，请分批导入', 'error')
-    ;(e.target as HTMLInputElement).value = ''
+    input.value = ''
     return
   }
   const reader = new FileReader()
   reader.onload = () => {
+    if (importingLeads.value) return
     const content = typeof reader.result === 'string' ? reader.result : ''
     importText.value = importText.value.trim() ? `${importText.value.trim()}\n${content}` : content
     toast(`已载入文件 ${f.name}`, 'info')
@@ -64,7 +70,7 @@ function onLoadImportFile(e: Event) {
     toast('读取名单文件失败，请确认文件编码为 UTF-8', 'error')
   }
   reader.readAsText(f)
-  ;(e.target as HTMLInputElement).value = ''
+  input.value = ''
 }
 
 async function submitImportLeads() {
@@ -110,10 +116,19 @@ async function submitImportLeads() {
     <div class="modal-panel w-full max-w-lg space-y-3.5 p-6">
       <div class="flex items-center justify-between gap-2">
         <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">批量导入外部客户名单至 CRM 线索池</h3>
-        <label class="btn btn-xs cursor-pointer">
+        <label
+          class="btn btn-xs"
+          :class="importingLeads ? 'pointer-events-none opacity-50' : 'cursor-pointer'"
+        >
           <Upload class="h-3 w-3" />
           载入 TXT / CSV
-          <input type="file" accept=".txt,.csv,text/plain,text/csv" class="hidden" @change="onLoadImportFile" />
+          <input
+            type="file"
+            accept=".txt,.csv,text/plain,text/csv"
+            class="hidden"
+            :disabled="importingLeads"
+            @change="onLoadImportFile"
+          />
         </label>
       </div>
       <p class="text-xs text-[var(--muted)]">

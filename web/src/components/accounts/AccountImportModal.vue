@@ -93,6 +93,10 @@ watch(
 
 function onPickFiles(e: Event) {
   const input = e.target as HTMLInputElement
+  if (importing.value) {
+    input.value = ''
+    return
+  }
   if (input.files && input.files.length > 0) {
     importFiles.value = Array.from(input.files)
     importErrors.value = []
@@ -103,6 +107,7 @@ function onPickFiles(e: Event) {
 
 function onDropFiles(e: DragEvent) {
   importDragging.value = false
+  if (importing.value) return
   if (e.dataTransfer?.files?.length) {
     importFiles.value = Array.from(e.dataTransfer.files)
     importErrors.value = []
@@ -206,6 +211,7 @@ async function doImport() {
           type="button"
           class="segmented-btn flex-1"
           :class="importTab === 'files' ? 'segmented-btn-active' : ''"
+          :disabled="importing"
           @click="importTab = 'files'"
         >
           .session + .json / ZIP / tdata
@@ -214,6 +220,7 @@ async function doImport() {
           type="button"
           class="segmented-btn flex-1"
           :class="importTab === 'string' ? 'segmented-btn-active' : ''"
+          :disabled="importing"
           @click="importTab = 'string'"
         >
           StringSession 批量粘贴
@@ -223,9 +230,12 @@ async function doImport() {
       <div class="mt-4 space-y-3.5">
         <template v-if="importTab === 'files'">
           <label
-            class="dropzone flex cursor-pointer flex-col items-center justify-center px-4 py-6 text-center"
-            :class="importDragging ? 'dropzone-active' : ''"
-            @dragover.prevent="importDragging = true"
+            class="dropzone flex flex-col items-center justify-center px-4 py-6 text-center"
+            :class="[
+              importDragging && !importing ? 'dropzone-active' : '',
+              importing ? 'pointer-events-none opacity-60' : 'cursor-pointer',
+            ]"
+            @dragover.prevent="!importing && (importDragging = true)"
             @dragleave.prevent="importDragging = false"
             @drop.prevent="onDropFiles"
           >
@@ -239,7 +249,7 @@ async function doImport() {
             <span v-if="importFiles.length > 0" class="badge badge-blue mt-3 tabular-nums">
               已选择 {{ importFiles.length }} 个文件
             </span>
-            <input type="file" multiple accept=".session,.json,.zip" class="hidden" @change="onPickFiles" />
+            <input type="file" multiple accept=".session,.json,.zip" class="hidden" :disabled="importing" @change="onPickFiles" />
           </label>
           <div>
             <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">tdata 本地密码（仅加密 tdata 需填，通常留空）</label>
@@ -286,12 +296,13 @@ async function doImport() {
                 v-for="tg in quickImportTags"
                 :key="tg"
                 type="button"
-                class="rounded-[4px] border px-1.5 py-0.5 text-[10.5px] transition"
+                class="rounded-[4px] border px-1.5 py-0.5 text-[10.5px] transition disabled:opacity-50"
                 :class="
                   isQuickTagActive(tg)
                     ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
                     : 'border-[var(--line-subtle)] bg-[var(--surface-alt)] text-[var(--muted)] hover:text-[var(--ink)]'
                 "
+                :disabled="importing"
                 @click="toggleQuickImportTag(tg)"
               >
                 #{{ tg }}
@@ -328,13 +339,13 @@ async function doImport() {
         <label
           class="flex cursor-pointer items-center gap-2 rounded-[6px] bg-[var(--surface-alt)] px-3 py-2 text-xs text-[var(--ink-secondary)]"
         >
-          <input v-model="importAutoAssignProxy" type="checkbox" />
+          <input v-model="importAutoAssignProxy" type="checkbox" :disabled="importing" />
           <span>导入后自动从代理资产池均衡分配健康节点（优先最少绑号 + 低延迟，池空时自动跳过）</span>
         </label>
         <label
           class="flex cursor-pointer items-center gap-2 rounded-[6px] bg-[var(--surface-alt)] px-3 py-2 text-xs text-[var(--ink-secondary)]"
         >
-          <input v-model="importAutoCheckLogin" type="checkbox" />
+          <input v-model="importAutoCheckLogin" type="checkbox" :disabled="importing" />
           <span>导入后自动检测新账号登录态（并发 3 · 同步真实手机号、昵称与用户名，即刻排查死号）</span>
         </label>
       </div>

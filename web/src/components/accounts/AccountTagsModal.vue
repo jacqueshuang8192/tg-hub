@@ -39,7 +39,14 @@ const manageBusy = ref(false)
 
 useEscapeKey(
   () => props.open && !tagBusy.value && !manageBusy.value,
-  () => emit('close'),
+  () => {
+    if (!props.targetAccount && activePanel.value === 'manage' && manageFromTag.value) {
+      manageFromTag.value = ''
+      manageToTag.value = ''
+      return
+    }
+    emit('close')
+  },
 )
 
 const isAdmin = computed(() => store.role === 'admin')
@@ -309,7 +316,8 @@ async function submitDeleteTag(tag: string, count: number) {
               </span>
               <button
                 type="button"
-                class="text-[11px] text-[var(--muted)] hover:text-[var(--ink)]"
+                class="text-[11px] text-[var(--muted)] hover:text-[var(--ink)] disabled:opacity-40"
+                :disabled="manageBusy"
                 @click="manageFromTag = ''; manageToTag = ''"
               >
                 取消选中
@@ -334,7 +342,8 @@ async function submitDeleteTag(tag: string, count: number) {
                   v-for="item in otherMergeTargets.slice(0, 12)"
                   :key="`merge-${item.tag}`"
                   type="button"
-                  class="cursor-pointer rounded-[4px] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                  class="cursor-pointer rounded-[4px] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] disabled:opacity-50"
+                  :disabled="manageBusy"
                   @click="manageToTag = item.tag"
                 >
                   → #{{ item.tag }}
@@ -342,7 +351,7 @@ async function submitDeleteTag(tag: string, count: number) {
               </div>
             </div>
             <label class="flex cursor-pointer items-center gap-2 text-[11.5px] text-[var(--ink-secondary)]">
-              <input v-model="syncReferences" type="checkbox" />
+              <input v-model="syncReferences" type="checkbox" :disabled="manageBusy" />
               <span>
                 {{
                   isAdmin
@@ -384,6 +393,7 @@ async function submitDeleteTag(tag: string, count: number) {
             type="button"
             class="segmented-btn flex-1"
             :class="{ 'segmented-btn-active': tagBatchMode === 'add' }"
+            :disabled="tagBusy"
             @click="tagBatchMode = 'add'"
           >
             追加标签
@@ -392,6 +402,7 @@ async function submitDeleteTag(tag: string, count: number) {
             type="button"
             class="segmented-btn flex-1"
             :class="{ 'segmented-btn-active': tagBatchMode === 'set' }"
+            :disabled="tagBusy"
             @click="tagBatchMode = 'set'"
           >
             覆盖为指定
@@ -400,6 +411,7 @@ async function submitDeleteTag(tag: string, count: number) {
             type="button"
             class="segmented-btn flex-1"
             :class="{ 'segmented-btn-active': tagBatchMode === 'remove' }"
+            :disabled="tagBusy"
             @click="tagBatchMode = 'remove'"
           >
             移除指定
@@ -408,6 +420,7 @@ async function submitDeleteTag(tag: string, count: number) {
             type="button"
             class="segmented-btn flex-1"
             :class="{ 'segmented-btn-active': tagBatchMode === 'replace' }"
+            :disabled="tagBusy"
             @click="tagBatchMode = 'replace'"
           >
             标签流转
@@ -466,7 +479,8 @@ async function submitDeleteTag(tag: string, count: number) {
                 v-for="item in allTagsWithCounts"
                 :key="`rm-${item.tag}`"
                 type="button"
-                class="cursor-pointer rounded-[4px] bg-rose-500/10 px-2 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-500/20 dark:text-rose-300"
+                class="cursor-pointer rounded-[4px] bg-rose-500/10 px-2 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-500/20 disabled:opacity-50 dark:text-rose-300"
+                :disabled="tagBusy"
                 title="填入要移除的旧标签"
                 @click="appendTagChipToDraft(item.tag, 'remove')"
               >
@@ -476,7 +490,8 @@ async function submitDeleteTag(tag: string, count: number) {
                 v-for="item in allTagsWithCounts"
                 :key="`add-${item.tag}`"
                 type="button"
-                class="cursor-pointer rounded-[4px] bg-[var(--surface-alt)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                class="cursor-pointer rounded-[4px] bg-[var(--surface-alt)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] disabled:opacity-50"
+                :disabled="tagBusy"
                 title="填入要追加的新标签"
                 @click="appendTagChipToDraft(item.tag, 'main')"
               >
@@ -488,7 +503,8 @@ async function submitDeleteTag(tag: string, count: number) {
                 v-for="item in allTagsWithCounts"
                 :key="item.tag"
                 type="button"
-                class="cursor-pointer rounded-[4px] bg-[var(--surface-alt)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                class="cursor-pointer rounded-[4px] bg-[var(--surface-alt)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] disabled:opacity-50"
+                :disabled="tagBusy"
                 @click="appendTagChipToDraft(item.tag, 'main')"
               >
                 + {{ item.tag }}

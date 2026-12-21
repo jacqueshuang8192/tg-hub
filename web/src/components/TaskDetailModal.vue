@@ -580,7 +580,7 @@ async function retryFailedCurrent() {
                 ref="nameInputRef"
                 v-model="nameDraft"
                 class="input !h-8 !w-64 text-sm"
-                maxlength="80"
+                maxlength="120"
                 @keyup.enter="(e) => { if (!e.isComposing) saveRename() }"
                 @keydown.escape.stop="(e) => { if (!e.isComposing && !savingName) editingName = false }"
               />
@@ -588,7 +588,7 @@ async function retryFailedCurrent() {
                 <Check class="h-3 w-3" />
                 保存
               </button>
-              <button class="btn btn-xs" @click="editingName = false">取消</button>
+              <button class="btn btn-xs" :disabled="savingName" @click="editingName = false">取消</button>
             </template>
             <template v-else>
               <h3 class="truncate text-[15.5px] font-semibold text-[var(--ink)]">{{ task.name }}</h3>

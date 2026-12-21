@@ -47,6 +47,12 @@ const batchDeletingTemplates = ref(false)
 const tplImportInput = ref<HTMLInputElement | null>(null)
 const manageSearch = ref('')
 const manageCategory = ref<'all_filter' | 'all' | 'broadcast' | 'direct'>('all_filter')
+const isManageMutationBusy = computed(
+  () =>
+    importingTemplates.value ||
+    batchDeletingTemplates.value ||
+    Boolean(deletingTemplateId.value),
+)
 
 const isSupport = computed(() => store.role === 'support')
 function canModifyTemplate(t: MessageTemplate): boolean {
@@ -102,7 +108,7 @@ function toggleSelectAllVisibleTemplates() {
 }
 
 async function batchDeleteSelectedTemplates() {
-  if (batchDeletingTemplates.value) return
+  if (isManageMutationBusy.value) return
   const targets = visibleSelectedTemplates.value
   if (targets.length === 0) return
   const ok = await askConfirm({
@@ -156,6 +162,7 @@ function openSave() {
 }
 
 function openEdit(tpl: MessageTemplate) {
+  if (isManageMutationBusy.value) return
   editingTemplateId.value = tpl.id
   tplName.value = tpl.name
   tplCategory.value = isSupport.value ? 'direct' : tpl.category
@@ -169,6 +176,7 @@ function openEdit(tpl: MessageTemplate) {
 }
 
 function openClone(tpl: MessageTemplate) {
+  if (isManageMutationBusy.value) return
   editingTemplateId.value = null
   tplName.value = `${tpl.name} (副本)`
   tplCategory.value = isSupport.value ? 'direct' : tpl.category
@@ -234,7 +242,10 @@ function exportTemplatesJson() {
 async function onImportTemplatesJson(e: Event) {
   const input = e.target as HTMLInputElement
   const file = input.files?.[0]
-  if (!file || importingTemplates.value) return
+  if (!file || isManageMutationBusy.value) {
+    input.value = ''
+    return
+  }
   if (file.size > 1024 * 1024) {
     toast('模板 JSON 文件请勿超过 1MB', 'error')
     input.value = ''
@@ -281,7 +292,7 @@ async function onImportTemplatesJson(e: Event) {
 }
 
 async function removeTemplate(tpl: MessageTemplate) {
-  if (deletingTemplateId.value) return
+  if (isManageMutationBusy.value) return
   const ok = await askConfirm({
     title: '删除话术模板',
     message: `确定删除模板「${tpl.name}」？删除后无法恢复。`,
@@ -424,6 +435,7 @@ function insertExample() {
                 type="button"
                 class="segmented-btn"
                 :class="{ 'segmented-btn-active': tplCategory === 'all' }"
+                :disabled="saving"
                 @click="tplCategory = 'all'"
               >
                 通用
@@ -433,6 +445,7 @@ function insertExample() {
                 type="button"
                 class="segmented-btn"
                 :class="{ 'segmented-btn-active': tplCategory === 'broadcast' }"
+                :disabled="saving"
                 @click="tplCategory = 'broadcast'"
               >
                 仅群发
@@ -441,6 +454,7 @@ function insertExample() {
                 type="button"
                 class="segmented-btn"
                 :class="{ 'segmented-btn-active': tplCategory === 'direct' }"
+                :disabled="saving"
                 @click="tplCategory = 'direct'"
               >
                 仅私信
@@ -489,7 +503,7 @@ function insertExample() {
             <button
               type="button"
               class="btn btn-xs"
-              :disabled="importingTemplates"
+              :disabled="isManageMutationBusy"
               title="从团队共享的模板 JSON 文件批量导入"
               @click="tplImportInput?.click()"
             >
@@ -581,7 +595,7 @@ function insertExample() {
             <button
               type="button"
               class="btn btn-danger btn-xs"
-              :disabled="batchDeletingTemplates"
+              :disabled="isManageMutationBusy"
               @click="batchDeleteSelectedTemplates"
             >
               <Trash2 class="h-3 w-3" />
@@ -590,7 +604,7 @@ function insertExample() {
             <button
               type="button"
               class="btn btn-ghost btn-xs"
-              :disabled="batchDeletingTemplates"
+              :disabled="isManageMutationBusy"
               @click="selectedTemplateIds = []"
             >
               取消勾选
@@ -642,6 +656,7 @@ function insertExample() {
               <button
                 type="button"
                 class="btn btn-xs"
+                :disabled="isManageMutationBusy"
                 title="克隆为新模板用于 A/B 文案变体"
                 @click="openClone(t)"
               >
@@ -651,6 +666,7 @@ function insertExample() {
                 v-if="canModifyTemplate(t)"
                 type="button"
                 class="btn btn-xs"
+                :disabled="isManageMutationBusy"
                 title="编辑模板名称、分类或文案"
                 @click="openEdit(t)"
               >
@@ -660,7 +676,7 @@ function insertExample() {
                 v-if="canModifyTemplate(t)"
                 type="button"
                 class="btn btn-danger btn-xs"
-                :disabled="deletingTemplateId === t.id"
+                :disabled="isManageMutationBusy"
                 title="删除模板"
                 @click="removeTemplate(t)"
               >
