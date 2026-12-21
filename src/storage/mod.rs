@@ -1154,6 +1154,7 @@ impl Storage {
             settings.proxy_mode = "direct".to_string();
         }
         settings.proxy_host = settings.proxy_host.trim().to_string();
+        settings.proxy_user = settings.proxy_user.trim().to_string();
         if settings.proxy_mode == "proxy" {
             let proxy_cfg = crate::models::ProxyConfig {
                 proxy_type: settings.proxy_type,
@@ -1228,6 +1229,13 @@ impl Storage {
             settings.translate_api_url = "https://api.openai.com/v1/chat/completions".into();
             settings.translate_enabled = false;
         }
+        settings.translate_model = settings.translate_model.trim().chars().take(128).collect();
+        settings.translate_default_target = settings
+            .translate_default_target
+            .trim()
+            .chars()
+            .take(32)
+            .collect();
         settings.event_webhook_url = settings.event_webhook_url.trim().to_string();
         if crate::notify::validate_webhook_url(&settings.event_webhook_url).is_err() {
             settings.event_webhook_url.clear();
@@ -1321,16 +1329,26 @@ impl Storage {
         if rule.id.is_empty() || rule.name.is_empty() {
             return None;
         }
+        rule.image_path = rule
+            .image_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        rule.file_path = rule
+            .file_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
         if let Some(dir) = uploads_dir {
             if let Some(img) = &rule.image_path {
-                let trimmed = img.trim();
-                if !trimmed.is_empty() && crate::config::resolve_safe_upload_path(dir, trimmed).is_err() {
+                if crate::config::resolve_safe_upload_path(dir, img).is_err() {
                     rule.image_path = None;
                 }
             }
             if let Some(fp) = &rule.file_path {
-                let trimmed = fp.trim();
-                if !trimmed.is_empty() && crate::config::resolve_safe_upload_path(dir, trimmed).is_err() {
+                if crate::config::resolve_safe_upload_path(dir, fp).is_err() {
                     rule.file_path = None;
                 }
             }
@@ -1348,15 +1366,35 @@ impl Storage {
         if !matches!(rule.match_mode.as_str(), "contains" | "regex" | "any") {
             rule.match_mode = "contains".to_string();
         }
-        rule.keywords.truncate(200);
-        rule.exclude_keywords.truncate(200);
+        rule.keywords = rule
+            .keywords
+            .into_iter()
+            .map(|k| k.trim().chars().take(200).collect::<String>())
+            .filter(|k| !k.is_empty())
+            .take(200)
+            .collect();
+        rule.exclude_keywords = rule
+            .exclude_keywords
+            .into_iter()
+            .map(|k| k.trim().chars().take(200).collect::<String>())
+            .filter(|k| !k.is_empty())
+            .take(200)
+            .collect();
         if rule.match_mode == "regex" {
-            let any_invalid = rule
-                .keywords
-                .iter()
-                .chain(rule.exclude_keywords.iter())
-                .any(|kw| !kw.trim().is_empty() && regex::Regex::new(kw.trim()).is_err());
-            if any_invalid {
+            let wo = crate::models::WatchOptions {
+                history_limit: None,
+                keywords: rule.keywords.clone(),
+                exclude_keywords: rule.exclude_keywords.clone(),
+                match_mode: "regex".into(),
+            };
+            let exclude_invalid = rule.exclude_keywords.iter().any(|kw| {
+                regex::RegexBuilder::new(kw)
+                    .size_limit(256 * 1024)
+                    .dfa_size_limit(256 * 1024)
+                    .build()
+                    .is_err()
+            });
+            if crate::telegram::direct_ops::KeywordMatcher::build(&wo).is_err() || exclude_invalid {
                 rule.match_mode = "contains".to_string();
             }
         }
@@ -1379,6 +1417,17 @@ impl Storage {
         ) {
             rule.auto_lead_status.clear();
         }
+        let assign_trim = rule.auto_assign_to.trim();
+        rule.auto_assign_to = if assign_trim == "__round_robin__" {
+            "__round_robin__".to_string()
+        } else {
+            assign_trim
+                .trim_start_matches('@')
+                .trim()
+                .chars()
+                .take(64)
+                .collect()
+        };
         Some(rule)
     }
 
@@ -1445,12 +1494,33 @@ impl Storage {
         hash.starts_with("v3:") || hash.starts_with("v2:") || hash.starts_with("v1:")
     }
 
-    /// 规范化待恢复的 CRM 线索记录（剔除非法 `user_id` 并约束状态枚举）。
+    /// 规范化待恢复的 CRM 线索记录（剔除非法 `user_id`、清洗并限长文本字段，约束状态枚举）。
     pub(crate) fn sanitize_restored_leads(entries: Vec<LeadPoolEntry>) -> Vec<LeadPoolEntry> {
         entries
             .into_iter()
             .filter(|e| e.user_id > 0)
             .map(|mut e| {
+                e.username = e
+                    .username
+                    .trim()
+                    .trim_start_matches('@')
+                    .chars()
+                    .take(64)
+                    .collect();
+                e.name = e.name.trim().chars().take(120).collect();
+                e.phone = e.phone.trim().chars().take(40).collect();
+                e.source_group = e.source_group.trim().chars().take(120).collect();
+                e.source = e.source.trim().chars().take(40).collect();
+                e.last_seen_label = e.last_seen_label.trim().chars().take(40).collect();
+                e.tag = e
+                    .tag
+                    .trim()
+                    .trim_start_matches('#')
+                    .trim()
+                    .chars()
+                    .take(40)
+                    .collect();
+                e.note = e.note.trim().chars().take(400).collect();
                 if !matches!(
                     e.status.as_str(),
                     "new" | "contacted" | "replied" | "converted" | "ignored"
@@ -1462,16 +1532,60 @@ impl Storage {
             .collect()
     }
 
-    /// 规范化待恢复的客服会话备注（要求 `account_id` 非空且 `dialog_id != 0`，约束状态枚举与 `history.rs` 一致：`open` / `following` / `resolved`）。
+    /// 规范化待恢复的客服会话备注（要求 `account_id` 非空且 `dialog_id != 0`，清洗坐席/备注长度，约束状态枚举）。
     pub(crate) fn sanitize_restored_dialog_note(mut dn: DialogNoteRecord) -> Option<DialogNoteRecord> {
         dn.account_id = dn.account_id.trim().to_string();
         if dn.account_id.is_empty() || dn.dialog_id == 0 {
             return None;
         }
+        dn.assignee = dn
+            .assignee
+            .trim()
+            .trim_start_matches('@')
+            .trim()
+            .chars()
+            .take(64)
+            .collect();
+        dn.note = dn.note.trim().chars().take(480).collect();
+        dn.follow_up_at = dn.follow_up_at.trim().chars().take(32).collect();
         if !matches!(dn.status.as_str(), "open" | "following" | "resolved") {
             dn.status = "open".to_string();
         }
         Some(dn)
+    }
+
+    /// 规范化待恢复的话术模板（剔除空 ID/名称/正文并限长，保持与在线创建接口一致）。
+    pub(crate) fn sanitize_restored_template(mut tpl: MessageTemplate) -> Option<MessageTemplate> {
+        tpl.id = tpl.id.trim().chars().take(128).collect();
+        tpl.name = tpl.name.trim().chars().take(120).collect();
+        tpl.category = tpl.category.trim().chars().take(64).collect();
+        tpl.content = tpl.content.trim().chars().take(8192).collect();
+        if tpl.id.is_empty() || tpl.name.is_empty() || tpl.content.is_empty() {
+            return None;
+        }
+        Some(tpl)
+    }
+
+    /// 规范化待恢复的知识库条目（剔除空 ID/标题/正文并限长，裁剪关键词列表与优先级）。
+    pub(crate) fn sanitize_restored_kb_entry(
+        mut kb: KnowledgeBaseEntry,
+    ) -> Option<KnowledgeBaseEntry> {
+        kb.id = kb.id.trim().chars().take(128).collect();
+        kb.title = kb.title.trim().chars().take(120).collect();
+        kb.category = kb.category.trim().chars().take(64).collect();
+        kb.content = kb.content.trim().chars().take(8192).collect();
+        if kb.id.is_empty() || kb.title.is_empty() || kb.content.is_empty() {
+            return None;
+        }
+        kb.keywords = kb
+            .keywords
+            .into_iter()
+            .map(|k| k.trim().chars().take(200).collect::<String>())
+            .filter(|k| !k.is_empty())
+            .take(200)
+            .collect();
+        kb.priority = kb.priority.clamp(1, 999);
+        Some(kb)
     }
 
     /// 规范化待恢复的群发目标预设（剔除空 ID/名称与 `group_id == 0`/空账号无效目标，清洗非法 `topic_id <= 0` 并限制目标数上限）。
@@ -1802,14 +1916,8 @@ impl Storage {
             }
             if let Some(bytes) = read_entry(&mut archive, "templates.json")? {
                 if let Ok(list) = serde_json::from_slice::<Vec<MessageTemplate>>(&bytes) {
-                    for tpl in &list {
-                        if tpl.id.trim().is_empty()
-                            || tpl.name.trim().is_empty()
-                            || tpl.content.trim().is_empty()
-                        {
-                            continue;
-                        }
-                        self.upsert_template(tpl)?;
+                    for tpl in list.into_iter().filter_map(Self::sanitize_restored_template) {
+                        self.upsert_template(&tpl)?;
                         report.templates += 1;
                     }
                 }
@@ -1917,14 +2025,7 @@ impl Storage {
             }
             if let Some(bytes) = read_entry(&mut archive, "knowledge_base.json")? {
                 if let Ok(list) = serde_json::from_slice::<Vec<KnowledgeBaseEntry>>(&bytes) {
-                    for mut kb in list {
-                        if kb.id.trim().is_empty()
-                            || kb.title.trim().is_empty()
-                            || kb.content.trim().is_empty()
-                        {
-                            continue;
-                        }
-                        kb.priority = kb.priority.clamp(1, 999);
+                    for kb in list.into_iter().filter_map(Self::sanitize_restored_kb_entry) {
                         if self.upsert_kb_entry(&kb).is_ok() {
                             report.knowledge_base += 1;
                         }
@@ -2039,14 +2140,12 @@ impl Storage {
             self.save_settings(&safe_settings)?;
             report.settings += 1;
         }
-        for tpl in &snap.templates {
-            if tpl.id.trim().is_empty()
-                || tpl.name.trim().is_empty()
-                || tpl.content.trim().is_empty()
-            {
-                continue;
-            }
-            self.upsert_template(tpl)?;
+        for tpl in snap
+            .templates
+            .into_iter()
+            .filter_map(Self::sanitize_restored_template)
+        {
+            self.upsert_template(&tpl)?;
             report.templates += 1;
         }
         for preset in snap
@@ -2117,14 +2216,11 @@ impl Storage {
         if !valid_proxies.is_empty() {
             report.proxy_pool += self.upsert_proxy_pool_entries(&valid_proxies).unwrap_or(0);
         }
-        for mut kb in snap.knowledge_base {
-            if kb.id.trim().is_empty()
-                || kb.title.trim().is_empty()
-                || kb.content.trim().is_empty()
-            {
-                continue;
-            }
-            kb.priority = kb.priority.clamp(1, 999);
+        for kb in snap
+            .knowledge_base
+            .into_iter()
+            .filter_map(Self::sanitize_restored_kb_entry)
+        {
             if self.upsert_kb_entry(&kb).is_ok() {
                 report.knowledge_base += 1;
             }

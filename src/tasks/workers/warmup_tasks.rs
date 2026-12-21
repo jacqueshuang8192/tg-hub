@@ -410,6 +410,7 @@ pub(crate) async fn run_warmup(
         Arc::new(StdMutex::new(HashMap::new()));
 
     let mut handles = Vec::with_capacity(account_ids.len());
+    let mut spawned_idx = 0usize;
     for (idx, aid) in account_ids.iter().enumerate() {
         let key = format!("warmup:{aid}");
         if skip_arc.contains(&key) {
@@ -421,6 +422,8 @@ pub(crate) async fn run_warmup(
             }
             continue;
         }
+        let my_spawn_idx = spawned_idx;
+        spawned_idx += 1;
         let aid = aid.clone();
         let mgr = Arc::clone(mgr);
         let settings = Arc::clone(&settings);
@@ -445,7 +448,7 @@ pub(crate) async fn run_warmup(
             if cancel.is_cancelled() {
                 return;
             }
-            if idx > 0 && cfg_arc.account_interval > 0 {
+            if my_spawn_idx > 0 && cfg_arc.account_interval > 0 {
                 let stagger = if concurrency == 1 {
                     cfg_arc.account_interval
                 } else {

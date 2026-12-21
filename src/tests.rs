@@ -38171,3 +38171,191 @@ async fn test_round230_auth_scheduler_config_error_hardening() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round231_storage_restore_sanitization_and_worker_hardening() {
+    use crate::models::{
+        AppSettings, AutoReplyRule, DialogNoteRecord, KnowledgeBaseEntry, LeadPoolEntry,
+        MessageTemplate,
+    };
+    use crate::storage::Storage;
+
+    // 1. sanitize_restored_rule：纯空白 image_path 不误清 file_path；保留合法 regex 规则并拦截超大 ReDoS 正则
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r231_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let doc_path = tmp.join("brochure.pdf");
+    std::fs::write(&doc_path, b"%PDF-1.4 demo").unwrap();
+
+    let rule_with_blank_img = AutoReplyRule {
+        id: "r-r231-1".into(),
+        name: "报价规则".into(),
+        enabled: true,
+        priority: 10,
+        match_mode: "regex".into(),
+        keywords: vec!["^price\\s*\\d+".into(), "x".repeat(260)],
+        exclude_keywords: vec!["internal-draft".into()],
+        reply_text: "请查收报价单".into(),
+        parse_mode: "plain".into(),
+        image_path: Some("   ".into()),
+        file_path: Some(doc_path.to_string_lossy().into_owned()),
+        no_webpage: false,
+        notify_on_hit: false,
+        cooldown_minutes: 60,
+        ai_enabled: false,
+        ai_prompt: String::new(),
+        auto_lead_tag: "#vip".into(),
+        auto_lead_status: "replied".into(),
+        auto_assign_to: " @agent_alice ".into(),
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    let clean_rule = Storage::sanitize_restored_rule(rule_with_blank_img, Some(&tmp)).unwrap();
+    assert!(clean_rule.image_path.is_none());
+    assert!(clean_rule.file_path.is_some());
+    assert_eq!(clean_rule.match_mode, "regex");
+    assert_eq!(clean_rule.keywords[1].chars().count(), 200);
+    assert_eq!(clean_rule.auto_assign_to, "agent_alice");
+
+    let redos_rule = AutoReplyRule {
+        id: "r-r231-2".into(),
+        name: "巨型正则".into(),
+        enabled: true,
+        priority: 10,
+        match_mode: "regex".into(),
+        keywords: vec!["a{10000000}".into()],
+        exclude_keywords: vec![],
+        reply_text: "hi".into(),
+        parse_mode: "plain".into(),
+        image_path: None,
+        file_path: None,
+        no_webpage: false,
+        notify_on_hit: false,
+        cooldown_minutes: 10,
+        ai_enabled: false,
+        ai_prompt: String::new(),
+        auto_lead_tag: String::new(),
+        auto_lead_status: String::new(),
+        auto_assign_to: " __round_robin__ ".into(),
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    let clean_redos = Storage::sanitize_restored_rule(redos_rule, None).unwrap();
+    assert_eq!(clean_redos.match_mode, "contains");
+    assert_eq!(clean_redos.auto_assign_to, "__round_robin__");
+
+    // 2. sanitize_restored_leads / dialog_note / template / kb_entry 清洗截断超长与非法字段
+    let leads = Storage::sanitize_restored_leads(vec![
+        LeadPoolEntry {
+            user_id: 0,
+            username: "bad".into(),
+            name: "Bad".into(),
+            phone: String::new(),
+            source_group: String::new(),
+            source: String::new(),
+            last_seen_label: String::new(),
+            is_premium: false,
+            tag: String::new(),
+            status: "new".into(),
+            note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: String::new(),
+            last_variant: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        },
+        LeadPoolEntry {
+            user_id: 888001,
+            username: format!(" @{}", "a".repeat(80)),
+            name: "N".repeat(200),
+            phone: "9".repeat(80),
+            source_group: "G".repeat(200),
+            source: "member".into(),
+            last_seen_label: "在线".into(),
+            is_premium: true,
+            tag: format!(" #{} ", "t".repeat(80)),
+            status: "bogus".into(),
+            note: "M".repeat(600),
+            follow_up_count: 1,
+            last_contacted_at: String::new(),
+            last_variant: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        },
+    ]);
+    assert_eq!(leads.len(), 1);
+    assert_eq!(leads[0].username.chars().count(), 64);
+    assert_eq!(leads[0].name.chars().count(), 120);
+    assert_eq!(leads[0].phone.chars().count(), 40);
+    assert_eq!(leads[0].tag.chars().count(), 40);
+    assert_eq!(leads[0].note.chars().count(), 400);
+    assert_eq!(leads[0].status, "new");
+
+    let clean_dn = Storage::sanitize_restored_dialog_note(DialogNoteRecord {
+        account_id: " acc-1 ".into(),
+        dialog_id: 12345,
+        assignee: format!(" @{}", "s".repeat(90)),
+        note: "X".repeat(600),
+        status: "invalid_status".into(),
+        follow_up_at: " 2026-12-30 10:00 ".into(),
+        updated_at: String::new(),
+    })
+    .unwrap();
+    assert_eq!(clean_dn.account_id, "acc-1");
+    assert_eq!(clean_dn.assignee.chars().count(), 64);
+    assert_eq!(clean_dn.note.chars().count(), 480);
+    assert_eq!(clean_dn.status, "open");
+    assert_eq!(clean_dn.follow_up_at, "2026-12-30 10:00");
+
+    assert!(
+        Storage::sanitize_restored_template(MessageTemplate {
+            id: "   ".into(),
+            name: "t".into(),
+            category: "all".into(),
+            content: "hi".into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        })
+        .is_none()
+    );
+    let clean_tpl = Storage::sanitize_restored_template(MessageTemplate {
+        id: "t1".into(),
+        name: "T".repeat(200),
+        category: "C".repeat(100),
+        content: "B".repeat(9000),
+        created_at: String::new(),
+        updated_at: String::new(),
+    })
+    .unwrap();
+    assert_eq!(clean_tpl.name.chars().count(), 120);
+    assert_eq!(clean_tpl.category.chars().count(), 64);
+    assert_eq!(clean_tpl.content.chars().count(), 8192);
+
+    let clean_kb = Storage::sanitize_restored_kb_entry(KnowledgeBaseEntry {
+        id: "kb1".into(),
+        title: "K".repeat(200),
+        category: "Cat".into(),
+        keywords: vec!["k".repeat(300); 250],
+        content: "Doc".into(),
+        always_include: false,
+        enabled: true,
+        priority: 9999,
+        created_at: String::new(),
+        updated_at: String::new(),
+    })
+    .unwrap();
+    assert_eq!(clean_kb.title.chars().count(), 120);
+    assert_eq!(clean_kb.keywords.len(), 200);
+    assert_eq!(clean_kb.keywords[0].chars().count(), 200);
+    assert_eq!(clean_kb.priority, 999);
+
+    let mut sets = AppSettings::default();
+    sets.proxy_user = "  alice  ".into();
+    sets.translate_model = " gpt-4o-mini ".into();
+    sets.translate_default_target = "x".repeat(60);
+    let clean_sets = Storage::sanitize_restored_settings(sets);
+    assert_eq!(clean_sets.proxy_user, "alice");
+    assert_eq!(clean_sets.translate_model, "gpt-4o-mini");
+    assert_eq!(clean_sets.translate_default_target.chars().count(), 32);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

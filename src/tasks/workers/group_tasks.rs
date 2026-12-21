@@ -49,7 +49,7 @@ pub(crate) async fn run_join_groups(
         mgr.finish_worker(task, "异常结束", "加群账号或目标列表为空");
         return;
     }
-    task.total = cfg.account_ids.len() * cfg.targets.len();
+    task.total = cfg.account_ids.len().saturating_mul(cfg.targets.len());
     mgr.save_task_snapshot(task);
 
     let concurrency = cfg

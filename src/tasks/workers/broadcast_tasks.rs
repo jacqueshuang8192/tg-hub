@@ -342,7 +342,7 @@ pub(crate) async fn run_broadcast(
     task.total = if cfg.rounds == 0 {
         per_round
     } else {
-        per_round * cfg.rounds as usize
+        per_round.saturating_mul(cfg.rounds as usize)
     };
     mgr.save_task_snapshot(task);
 
@@ -394,7 +394,7 @@ pub(crate) async fn run_broadcast(
         if is_broadcast_round_fully_skipped(round, per_round, skip_keys) {
             if cfg.rounds == 0 {
                 let mut t = lock_or_recover(&task_lock);
-                t.total = t.total.max(per_round * round as usize);
+                t.total = t.total.max(per_round.saturating_mul(round as usize));
             }
             if cfg.rounds > 0 && round >= cfg.rounds {
                 break;
@@ -404,7 +404,7 @@ pub(crate) async fn run_broadcast(
         }
         if cfg.rounds == 0 {
             let mut t = lock_or_recover(&task_lock);
-            t.total = t.total.max(per_round * round as usize);
+            t.total = t.total.max(per_round.saturating_mul(round as usize));
             mgr.save_task_snapshot(&mut t);
         }
 
@@ -1861,7 +1861,9 @@ pub(crate) async fn run_broadcast(
                     cfg.standby_tag.trim()
                 );
                 let tid = lock_or_recover(&task_lock).id.clone();
-                let failover_seq = ((round as usize) * per_round + slot_pos + 1) as i64;
+                let failover_seq = (round as usize)
+                    .saturating_mul(per_round)
+                    .saturating_add(slot_pos + 1) as i64;
                 mgr.record_item(
                     &tid,
                     &format!("bc:failover:r{round}:{standby_id}"),
