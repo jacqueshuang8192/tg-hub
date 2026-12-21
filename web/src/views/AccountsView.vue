@@ -26,6 +26,7 @@ import {
   Trash2,
   Upload,
   Users,
+  X,
 } from 'lucide-vue-next'
 import {
   accountLabel,
@@ -913,10 +914,19 @@ function openJoinedGroups(a: AccountRecord) {
             <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
             <input
               v-model="search"
-              class="input !w-60 !pl-8"
-              placeholder="搜索手机号 / 姓名 / 备注…"
+              class="input !w-60 !pl-8 !pr-7"
+              placeholder="搜索手机号 / 姓名 / 备注 / 标签…"
               @input="page = 1"
             />
+            <button
+              v-if="search"
+              type="button"
+              class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
+              title="清除搜索词"
+              @click="search = ''; page = 1"
+            >
+              <X class="h-3.5 w-3.5" />
+            </button>
           </div>
           <AppSelect
             v-model="statusFilter"

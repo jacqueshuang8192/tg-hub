@@ -19523,3 +19523,257 @@ async fn test_round114_autoreply_assignee_rbac_dedup_export_filter_and_lead_boun
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round115_export_session_sandbox_and_dead_group_bounds() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+
+    use crate::api::AppState;
+    use crate::api::accounts::import_export::{
+        ExportAccountsReq, export_accounts, export_string_sessions,
+    };
+    use crate::api::system::templates_schedules::{
+        CleanDeadGroupsReq, LeaveDeadGroupsReq, clean_dead_groups_from_presets, leave_dead_groups,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, BroadcastTarget, TargetPreset};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::{HistoryClientPool, PhoneLoginManager};
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r115_{}", uuid::Uuid::new_v4()));
+    let sessions_dir = tmp.join("sessions");
+    let outside_dir = tmp.join("outside_secret");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "round115_test_secret_123456789012345".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let now = now_str();
+
+    // 创建一个指向沙箱外真实文件的篡改账号记录，以及一个位于 sessions/ 目录内的合法账号
+    let outside_sess = outside_dir.join("escape.session");
+    let outside_json = outside_dir.join("escape.json");
+    std::fs::write(&outside_sess, b"SECRET_OUTSIDE_FILE").unwrap();
+    std::fs::write(&outside_json, b"{\"secret\":true}").unwrap();
+
+    let inside_sess = sessions_dir.join("legit.session");
+    let inside_json = sessions_dir.join("legit.json");
+    std::fs::write(&inside_sess, b"LEGIT_SESSION_DATA").unwrap();
+    std::fs::write(&inside_json, b"{\"phone\":\"+8613800001151\"}").unwrap();
+
+    let mk_acc = |id: &str, phone: &str, sp: &std::path::Path, jp: &std::path::Path| AccountRecord {
+        id: id.into(),
+        phone: phone.into(),
+        session_path: sp.to_string_lossy().to_string(),
+        json_path: jp.to_string_lossy().to_string(),
+        fingerprint: id.into(),
+        name: id.into(),
+        username: id.into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_note: String::new(),
+        restriction_checked_at: now.clone(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        is_master: false,
+        tags: vec![],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_account(&mk_acc("acc_escape", "+8613800001150", &outside_sess, &outside_json))
+        .unwrap();
+    st.upsert_account(&mk_acc("acc_legit", "+8613800001151", &inside_sess, &inside_json))
+        .unwrap();
+
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        allowed_tags: vec![],
+        api_key_id: None,
+    };
+
+    // 1. 沙箱外文件路径在 ZIP 导出与 StringSession 导出中均被严格拦截，合法 sessions/ 文件正常导出
+    let esc_zip_err = export_accounts(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(ExportAccountsReq {
+            ids: vec!["acc_escape".into()],
+        }),
+    )
+    .await
+    .err()
+    .expect("outside-sandbox export_accounts must fail");
+    assert!(esc_zip_err.to_string().contains("不存在"));
+
+    let esc_ss_err = export_string_sessions(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(ExportAccountsReq {
+            ids: vec!["acc_escape".into()],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(esc_ss_err.to_string().contains("无法读取"));
+
+    assert!(
+        export_accounts(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(ExportAccountsReq {
+                ids: vec!["acc_legit".into()],
+            }),
+        )
+        .await
+        .is_ok()
+    );
+
+    // 2. 导出 IDs 上限 (5000) 校验
+    let over_ids: Vec<String> = (0..5_001).map(|i| format!("a_{i}")).collect();
+    let zip_cap_err = export_accounts(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(ExportAccountsReq {
+            ids: over_ids.clone(),
+        }),
+    )
+    .await
+    .err()
+    .expect("over-cap export_accounts must fail");
+    assert!(zip_cap_err.to_string().contains("5000"));
+
+    let ss_cap_err = export_string_sessions(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(ExportAccountsReq { ids: over_ids }),
+    )
+    .await
+    .unwrap_err();
+    assert!(ss_cap_err.to_string().contains("5000"));
+
+    // 3. 清理预设死群与批量退死群 2000 条件上限校验 + O(1) 异步清理验证
+    let too_many_gids: Vec<i64> = (1..=2_001).collect();
+    let clean_over = clean_dead_groups_from_presets(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(CleanDeadGroupsReq {
+            group_ids: too_many_gids.clone(),
+            group_titles: vec![],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(clean_over.to_string().contains("2000"));
+
+    let leave_over = leave_dead_groups(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(LeaveDeadGroupsReq {
+            group_ids: too_many_gids,
+            group_titles: vec![],
+            interval: None,
+            interval_max: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(leave_over.to_string().contains("2000"));
+
+    st.upsert_target_preset(&TargetPreset {
+        id: "preset_r115".into(),
+        name: "混杂预设".into(),
+        targets: vec![
+            BroadcastTarget {
+                account_id: "acc_legit".into(),
+                account_label: "acc_legit".into(),
+                group_id: -1001,
+                group_title: "死群Alpha".into(),
+                group_type: "supergroup".into(),
+                peer_kind: "channel".into(),
+                access_hash: None,
+                topic_id: None,
+            },
+            BroadcastTarget {
+                account_id: "acc_legit".into(),
+                account_label: "acc_legit".into(),
+                group_id: -1002,
+                group_title: "健康群Beta".into(),
+                group_type: "supergroup".into(),
+                peer_kind: "channel".into(),
+                access_hash: None,
+                topic_id: None,
+            },
+        ],
+        created_at: now.clone(),
+        updated_at: now,
+    })
+    .unwrap();
+    let Json(clean_res) = clean_dead_groups_from_presets(
+        State(state),
+        Extension(admin),
+        Json(CleanDeadGroupsReq {
+            group_ids: vec![],
+            group_titles: vec!["死群alpha".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(clean_res["removed_targets"].as_u64(), Some(1));
+    assert_eq!(clean_res["updated_presets"].as_u64(), Some(1));
+    let remaining = st
+        .list_target_presets()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == "preset_r115")
+        .unwrap();
+    assert_eq!(remaining.targets.len(), 1);
+    assert_eq!(remaining.targets[0].group_id, -1002);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

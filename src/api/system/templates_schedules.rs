@@ -450,45 +450,61 @@ pub async fn clean_dead_groups_from_presets(
     if req.group_ids.is_empty() && req.group_titles.is_empty() {
         return Err(AppError::bad_request("请指定要清理的死群 ID 或名称"));
     }
+    if req.group_ids.len().saturating_add(req.group_titles.len()) > 2_000 {
+        return Err(AppError::bad_request("单次最多清理 2000 个死群条件"));
+    }
     let allowed_ids = if principal.is_account_scoped() {
         Some(allowed_account_ids_for_principal(&state, &principal)?)
     } else {
         None
     };
-    let presets = state.storage.list_target_presets()?;
-    let mut updated_presets = 0usize;
-    let mut deleted_presets = 0usize;
-    let mut removed_targets = 0usize;
-    let now = now_str();
-    for mut p in presets {
-        if let Some(ref allow) = allowed_ids {
-            if !preset_allowed_for_principal(&p, &principal, allow) {
-                continue;
+    let group_id_set: std::collections::HashSet<i64> = req.group_ids.into_iter().collect();
+    let title_set: std::collections::HashSet<String> = req
+        .group_titles
+        .into_iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let storage = state.storage.clone();
+    let principal_for_scope = principal.clone();
+    let (updated_presets, deleted_presets, removed_targets) =
+        tokio::task::spawn_blocking(move || -> AppResult<(usize, usize, usize)> {
+            let presets = storage.list_target_presets()?;
+            let mut updated_presets = 0usize;
+            let mut deleted_presets = 0usize;
+            let mut removed_targets = 0usize;
+            let now = now_str();
+            for mut p in presets {
+                if let Some(ref allow) = allowed_ids {
+                    if !preset_allowed_for_principal(&p, &principal_for_scope, allow) {
+                        continue;
+                    }
+                }
+                let before = p.targets.len();
+                p.targets.retain(|t| {
+                    let match_id = group_id_set.contains(&t.group_id);
+                    let match_title = !title_set.is_empty()
+                        && title_set.contains(&t.group_title.trim().to_lowercase());
+                    !(match_id || match_title)
+                });
+                let diff = before.saturating_sub(p.targets.len());
+                if diff > 0 {
+                    if p.targets.is_empty() {
+                        // 移除死群后已无剩余目标：自动清理空壳预设，避免在分组隔离模式下残留无法查看和删除的幽灵预设
+                        let _ = storage.delete_target_preset(&p.id)?;
+                        deleted_presets += 1;
+                    } else {
+                        p.updated_at = now.clone();
+                        storage.upsert_target_preset(&p)?;
+                        updated_presets += 1;
+                    }
+                    removed_targets += diff;
+                }
             }
-        }
-        let before = p.targets.len();
-        p.targets.retain(|t| {
-            let match_id = req.group_ids.contains(&t.group_id);
-            let match_title = req
-                .group_titles
-                .iter()
-                .any(|title| title.trim().eq_ignore_ascii_case(t.group_title.trim()));
-            !(match_id || match_title)
-        });
-        let diff = before.saturating_sub(p.targets.len());
-        if diff > 0 {
-            if p.targets.is_empty() {
-                // 移除死群后已无剩余目标：自动清理空壳预设，避免在分组隔离模式下残留无法查看和删除的幽灵预设
-                let _ = state.storage.delete_target_preset(&p.id)?;
-                deleted_presets += 1;
-            } else {
-                p.updated_at = now.clone();
-                state.storage.upsert_target_preset(&p)?;
-                updated_presets += 1;
-            }
-            removed_targets += diff;
-        }
-    }
+            Ok((updated_presets, deleted_presets, removed_targets))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("清理预设死群线程异常: {e}")))??;
     if removed_targets > 0 {
         state.tasks.append_audit_log(
             "-",
@@ -531,6 +547,9 @@ pub async fn leave_dead_groups(
 ) -> AppResult<Json<serde_json::Value>> {
     if req.group_ids.is_empty() && req.group_titles.is_empty() {
         return Err(AppError::bad_request("请指定要退出的死群 ID 或名称"));
+    }
+    if req.group_ids.len().saturating_add(req.group_titles.len()) > 2_000 {
+        return Err(AppError::bad_request("单次最多指定 2000 个死群条件"));
     }
     let norm_titles: std::collections::HashSet<String> = req
         .group_titles

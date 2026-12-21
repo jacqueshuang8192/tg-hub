@@ -89,27 +89,36 @@ pub struct DeleteAccountsReq {
     pub remove_files: bool,
 }
 
-/// 仅允许删除位于受管协议号目录（`sessions/` 或 `manual_masters/`）沙箱内的文件，防止异常数据库路径误删宿主文件。
-pub(crate) fn remove_session_file_safely(allowed_roots: &[&std::path::Path], raw_path: &str) -> bool {
+/// 校验目标协议号文件路径严格位于受管目录（`sessions/` 或 `manual_masters/`）沙箱内且为常规文件，
+/// 返回规范化后的真实绝对路径，防止异常或被篡改的数据库路径越权读取或误删宿主文件。
+pub(crate) fn resolve_managed_session_file(
+    allowed_roots: &[&std::path::Path],
+    raw_path: &str,
+) -> Option<PathBuf> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
     let candidate = PathBuf::from(trimmed);
-    let Ok(canon_file) = std::fs::canonicalize(&candidate) else {
-        return false;
-    };
+    let canon_file = std::fs::canonicalize(&candidate).ok()?;
     if !canon_file.is_file() {
-        return false;
+        return None;
     }
     for root in allowed_roots {
         if let Ok(canon_root) = std::fs::canonicalize(root) {
             if canon_file.starts_with(&canon_root) {
-                return std::fs::remove_file(&canon_file).is_ok();
+                return Some(canon_file);
             }
         }
     }
-    false
+    None
+}
+
+/// 仅允许删除位于受管协议号目录（`sessions/` 或 `manual_masters/`）沙箱内的文件，防止异常数据库路径误删宿主文件。
+pub(crate) fn remove_session_file_safely(allowed_roots: &[&std::path::Path], raw_path: &str) -> bool {
+    resolve_managed_session_file(allowed_roots, raw_path)
+        .map(|canon_file| std::fs::remove_file(&canon_file).is_ok())
+        .unwrap_or(false)
 }
 
 pub async fn delete_accounts(

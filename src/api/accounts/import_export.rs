@@ -24,6 +24,7 @@ use crate::telegram::session::{
 
 use super::{
     TDESKTOP_FALLBACK_API_HASH, TDESKTOP_FALLBACK_API_ID, ensure_scoped_tags_retained,
+    resolve_managed_session_file,
 };
 
 /// 账号标签隔离导入保护：
@@ -803,12 +804,17 @@ pub async fn export_accounts(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<ExportAccountsReq>,
 ) -> AppResult<impl IntoResponse> {
+    if req.ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次最多导出 5000 个账号"));
+    }
     if !req.ids.is_empty() {
         principal.ensure_account_ids_access(&state.storage, &req.ids)?;
     }
     let storage = state.storage.clone();
     let ids = req.ids;
     let principal_for_scope = principal.clone();
+    let sessions_dir = state.config.sessions_dir();
+    let masters_dir = state.config.manual_masters_dir();
 
     let (bytes, exported_count) = tokio::task::spawn_blocking(move || -> AppResult<(Vec<u8>, usize)> {
         let all: Vec<AccountRecord> = storage
@@ -829,6 +835,7 @@ pub async fn export_accounts(
             return Err(AppError::bad_request("没有可导出的账号"));
         }
 
+        let allowed_roots = [sessions_dir.as_path(), masters_dir.as_path()];
         let mut cursor = Cursor::new(Vec::new());
         let mut exported = 0usize;
         {
@@ -838,11 +845,19 @@ pub async fn export_accounts(
             let mut used_stems: HashSet<String> = HashSet::new();
 
             for acc in &target_accounts {
-                let sess_bytes = match std::fs::read(&acc.session_path) {
+                let Some(sess_path) = resolve_managed_session_file(&allowed_roots, &acc.session_path)
+                else {
+                    continue;
+                };
+                let Some(json_path) = resolve_managed_session_file(&allowed_roots, &acc.json_path)
+                else {
+                    continue;
+                };
+                let sess_bytes = match std::fs::read(&sess_path) {
                     Ok(b) => b,
                     Err(_) => continue,
                 };
-                let json_bytes = match std::fs::read(&acc.json_path) {
+                let json_bytes = match std::fs::read(&json_path) {
                     Ok(b) => b,
                     Err(_) => continue,
                 };
@@ -917,12 +932,17 @@ pub async fn export_string_sessions(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<ExportAccountsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次最多导出 5000 个账号的 StringSession"));
+    }
     if !req.ids.is_empty() {
         principal.ensure_account_ids_access(&state.storage, &req.ids)?;
     }
     let storage = state.storage.clone();
     let ids = req.ids;
     let principal_for_scope = principal.clone();
+    let sessions_dir = state.config.sessions_dir();
+    let masters_dir = state.config.manual_masters_dir();
     let items = tokio::task::spawn_blocking(move || -> AppResult<Vec<serde_json::Value>> {
         let all: Vec<AccountRecord> = storage
             .list_accounts()?
@@ -940,9 +960,14 @@ pub async fn export_string_sessions(
         if targets.is_empty() {
             return Err(AppError::bad_request("没有可导出的账号"));
         }
+        let allowed_roots = [sessions_dir.as_path(), masters_dir.as_path()];
         let mut out = Vec::new();
         for acc in targets {
-            let Ok(telethon) = read_telethon_session(std::path::Path::new(&acc.session_path)) else {
+            let Some(sess_path) = resolve_managed_session_file(&allowed_roots, &acc.session_path)
+            else {
+                continue;
+            };
+            let Ok(telethon) = read_telethon_session(&sess_path) else {
                 continue;
             };
             let Ok(ss) = encode_telethon_string_session(&telethon) else {

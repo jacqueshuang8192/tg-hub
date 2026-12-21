@@ -1167,9 +1167,18 @@ function crmStatusLabel(st?: string): string {
                 <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
                 <input
                   v-model="ruleSearchQuery"
-                  class="input !py-1 !pl-8 !text-xs"
+                  class="input !py-1 !pl-8 !pr-7 !text-xs"
                   placeholder="筛选规则名 / 关键词 / 话术…"
                 />
+                <button
+                  v-if="ruleSearchQuery"
+                  type="button"
+                  class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
+                  title="清除搜索词"
+                  @click="ruleSearchQuery = ''"
+                >
+                  <X class="h-3.5 w-3.5" />
+                </button>
               </div>
               <button v-if="hasRuleFilters" type="button" class="btn btn-ghost btn-xs" @click="resetRuleFilters">
                 重置

@@ -3,7 +3,7 @@
  * 操作流水日志视图：支持按手机号、状态、日期区间与关键字组合查询，并提供 CSV / JSON 导出与清空。
  */
 import { computed, onMounted, ref, watch } from 'vue'
-import { Download, FileSpreadsheet, RefreshCw, Search, Trash2 } from 'lucide-vue-next'
+import { Download, FileSpreadsheet, RefreshCw, Search, Trash2, X } from 'lucide-vue-next'
 import { api, statusBadgeClass } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import { askConfirm, store, toast } from '../stores/app'
@@ -270,10 +270,19 @@ function exportCsv() {
             <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
             <input
               v-model="search"
-              class="input !pl-8"
+              class="input !pl-8 !pr-7"
               placeholder="搜索手机号 / 操作类型 / 操作人 / 详情…"
               @input="page = 1"
             />
+            <button
+              v-if="search"
+              type="button"
+              class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
+              title="清除搜索词"
+              @click="search = ''; page = 1"
+            >
+              <X class="h-3.5 w-3.5" />
+            </button>
           </div>
           <AppSelect
             v-model="phoneFilter"
