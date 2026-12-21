@@ -63,6 +63,8 @@ pub(super) async fn run_join_groups(
     let cfg_arc = Arc::new(cfg.clone());
     let skip_arc = Arc::new(skip_keys.clone());
     let sem = Arc::new(Semaphore::new(concurrency));
+    let quota_paused_accounts: Arc<StdMutex<HashSet<String>>> =
+        Arc::new(StdMutex::new(HashSet::new()));
     let mut handles = Vec::with_capacity(cfg.account_ids.len());
 
     for (a_idx, aid) in cfg.account_ids.iter().enumerate() {
@@ -75,6 +77,7 @@ pub(super) async fn run_join_groups(
         let settings = Arc::clone(&settings);
         let acc_map = Arc::clone(&acc_map);
         let sem = Arc::clone(&sem);
+        let quota_paused_accounts = Arc::clone(&quota_paused_accounts);
         let cancel = cancel.clone();
 
         handles.push(tokio::spawn(async move {
@@ -157,13 +160,14 @@ pub(super) async fn run_join_groups(
                 0
             };
             if eff_join_limit > 0 && joins_today >= eff_join_limit {
+                lock_or_recover(&quota_paused_accounts).insert(aid.clone());
                 let cap_note = format!(
-                    "已达单号今日加群上限（{eff_join_limit} 个），本次跳过"
+                    "已达单号今日加群上限（{eff_join_limit} 个），已暂停等待次日点击「继续」续跑"
                 );
                 for tgt in &pending_targets {
                     let seq = seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
                     let key = format!("join:{aid}:{}", tgt.link);
-                    mgr.record_item(&task_id, &key, seq, &label, &tgt.label, "跳过", &cap_note);
+                    mgr.record_item(&task_id, &key, seq, &label, &tgt.label, "配额暂停", &cap_note);
                 }
                 let mut t = lock_or_recover(&task_lock);
                 mgr.recount_task_from_items(&mut t);
@@ -218,13 +222,14 @@ pub(super) async fn run_join_groups(
                         );
                     }
                     if joins_today >= eff_join_limit {
+                        lock_or_recover(&quota_paused_accounts).insert(aid.clone());
                         let cap_note = format!(
-                            "已达单号今日加群上限（{eff_join_limit} 个），剩余目标已跳过"
+                            "已达单号今日加群上限（{eff_join_limit} 个），剩余目标已暂停等待次日点击「继续」续跑"
                         );
                         for rem_t in pending_targets.iter().skip(t_idx) {
                             let rseq = seq_counter.fetch_add(1, Ordering::Relaxed) + 1;
                             let rkey = format!("join:{aid}:{}", rem_t.link);
-                            mgr.record_item(&task_id, &rkey, rseq, &label, &rem_t.label, "跳过", &cap_note);
+                            mgr.record_item(&task_id, &rkey, rseq, &label, &rem_t.label, "配额暂停", &cap_note);
                         }
                         let mut t = lock_or_recover(&task_lock);
                         mgr.recount_task_from_items(&mut t);
@@ -388,15 +393,25 @@ pub(super) async fn run_join_groups(
             "加群已停止，已加入的群和已提交的申请保留",
         );
     } else {
-        let status = if final_t.failed > 0 {
+        let quota_paused_cnt = lock_or_recover(&quota_paused_accounts).len();
+        let status = if quota_paused_cnt > 0 {
+            "已达每日上限"
+        } else if final_t.failed > 0 {
             "完成（有失败）"
         } else {
             "已完成"
         };
-        let summary = format!(
-            "加群完成：成功 {}，跳过/待审核 {}，失败 {}（已自动刷新新入群缓存）",
-            final_t.succeeded, final_t.skipped, final_t.failed
-        );
+        let summary = if quota_paused_cnt > 0 {
+            format!(
+                "{quota_paused_cnt} 个账号已达今日加群上限：成功 {}，跳过/待审核 {}，失败 {}；剩余目标已暂停，次日点击「继续」自动续跑",
+                final_t.succeeded, final_t.skipped, final_t.failed
+            )
+        } else {
+            format!(
+                "加群完成：成功 {}，跳过/待审核 {}，失败 {}（已自动刷新新入群缓存）",
+                final_t.succeeded, final_t.skipped, final_t.failed
+            )
+        };
         mgr.finish_worker(&mut final_t, status, &summary);
     }
     *task = final_t;

@@ -91,18 +91,20 @@ pub(crate) fn is_broadcast_round_fully_skipped(
         && (0..per_round).all(|t_idx| skip_keys.contains(&format!("r{round}:t{t_idx}")))
 }
 
-/// 跨号同群防撞车轮值决策：收集所有覆盖同一 `(group_id, topic_id)` 且未进入隔离黑名单的目标索引，
-/// 按 `(round - 1) % candidates.len()` 确定本轮唯一负责发送的账号索引，其余覆盖账号本轮自动跳过，
-/// 多轮时自然轮换不同账号进同群，若某账号掉线隔离后余下健康账号无缝接管。
-pub(crate) fn is_target_assigned_in_round(
+/// 跨号同群防撞车轮值决策：收集所有覆盖同一 `(group_id, topic_id)` 且未进入隔离黑名单/永久排除集合的账号（同账号去重），
+/// 按 `(round - 1) % candidates.len()` 确定本轮唯一负责发送的目标索引，其余覆盖账号本轮自动跳过；
+/// 多轮时自然轮换不同账号进同群，若某账号掉线隔离或在该群永久失败（如被禁言/被踢），余下健康账号无缝接管。
+pub(crate) fn is_target_assigned_in_round_with_exclusions(
     targets: &[BroadcastTarget],
     t_idx: usize,
     round: u32,
     dead_accounts: &HashMap<String, String>,
+    excluded_targets: &HashSet<(String, i64, Option<i32>)>,
 ) -> bool {
     let Some(cur) = targets.get(t_idx) else {
         return false;
     };
+    let mut seen_accounts: HashSet<&str> = HashSet::new();
     let candidates: Vec<usize> = targets
         .iter()
         .enumerate()
@@ -110,6 +112,8 @@ pub(crate) fn is_target_assigned_in_round(
             t.group_id == cur.group_id
                 && t.topic_id == cur.topic_id
                 && !dead_accounts.contains_key(&t.account_id)
+                && !excluded_targets.contains(&(t.account_id.clone(), t.group_id, t.topic_id))
+                && seen_accounts.insert(t.account_id.as_str())
         })
         .map(|(i, _)| i)
         .collect();
@@ -118,6 +122,37 @@ pub(crate) fn is_target_assigned_in_round(
     }
     let pick = ((round.saturating_sub(1)) as usize) % candidates.len();
     candidates[pick] == t_idx
+}
+
+/// 兼容旧签名的防撞车轮值决策包装（无单群永久排除集合时直接委托）。
+#[cfg(test)]
+pub(crate) fn is_target_assigned_in_round(
+    targets: &[BroadcastTarget],
+    t_idx: usize,
+    round: u32,
+    dead_accounts: &HashMap<String, String>,
+) -> bool {
+    let empty_excluded = HashSet::new();
+    is_target_assigned_in_round_with_exclusions(targets, t_idx, round, dead_accounts, &empty_excluded)
+}
+
+/// 判断是否已不存在任何可发送的存活账号目标（即所有目标要么所属账号已熔断隔离，要么已在永久失败排除集合中）。
+pub(crate) fn are_all_live_targets_excluded(
+    targets: &[BroadcastTarget],
+    dead_accounts: &HashMap<String, String>,
+    excluded_targets: &HashSet<(String, i64, Option<i32>)>,
+) -> bool {
+    targets.iter().all(|t| {
+        dead_accounts.contains_key(&t.account_id)
+            || excluded_targets.contains(&(t.account_id.clone(), t.group_id, t.topic_id))
+    })
+}
+
+/// 根据群发模式决定触发单号每日上限时的子项状态：
+/// - 有限轮次（`rounds > 0`）：写入「配额暂停」（不会被 `resume_task` 放入 `skip_keys`，次日点击「继续」自动续发）；
+/// - 无限循环（`rounds == 0`）：写入「跳过」（当轮休眠至次日 00:00 后自动进入下一轮发送）。
+pub(crate) fn quota_pause_item_state(rounds: u32) -> &'static str {
+    if rounds > 0 { "配额暂停" } else { "跳过" }
 }
 
 /// 群发定时自毁（发后 N 秒自动撤回广告消息）：持久化写入调度器待撤回队列，容器重启后仍按期执行不丢失。
@@ -282,6 +317,7 @@ pub(super) async fn run_broadcast(
     let skip_arc = Arc::new(skip_keys.clone());
 
     let mut round: u32 = 1;
+    let mut any_quota_paused = false;
     loop {
         if cancel.is_cancelled() {
             let mut t = lock_or_recover(&task_lock).clone();
@@ -332,6 +368,8 @@ pub(super) async fn run_broadcast(
         let mut handles = Vec::with_capacity(account_groups.len());
         let round_capped_accounts: Arc<StdMutex<HashSet<String>>> =
             Arc::new(StdMutex::new(HashSet::new()));
+        let round_sent_groups: Arc<StdMutex<HashSet<(i64, Option<i32>)>>> =
+            Arc::new(StdMutex::new(HashSet::new()));
 
         for (aid, acc_targets) in &account_groups {
             let aid = aid.clone();
@@ -343,6 +381,7 @@ pub(super) async fn run_broadcast(
             let dead_accounts = Arc::clone(&dead_accounts);
             let last_sent_msg_ids = Arc::clone(&last_sent_msg_ids);
             let round_capped_accounts = Arc::clone(&round_capped_accounts);
+            let round_sent_groups = Arc::clone(&round_sent_groups);
             let sessions = Arc::clone(&sessions);
             let text_pool = Arc::clone(&text_pool);
             let cfg_arc = Arc::clone(&cfg_arc);
@@ -463,9 +502,16 @@ pub(super) async fn run_broadcast(
                 };
                 if eff_broadcast_limit > 0 && sent_today_for_acc >= eff_broadcast_limit {
                     lock_or_recover(&round_capped_accounts).insert(aid.clone());
-                    let cap_note = format!(
-                        "已达单号今日群发上限（{eff_broadcast_limit} 条），本轮自动跳过"
-                    );
+                    let q_state = quota_pause_item_state(cfg_arc.rounds);
+                    let cap_note = if cfg_arc.rounds > 0 {
+                        format!(
+                            "已达单号今日群发上限（{eff_broadcast_limit} 条），已暂停等待次日点击「继续」续跑"
+                        )
+                    } else {
+                        format!(
+                            "已达单号今日群发上限（{eff_broadcast_limit} 条），本轮自动跳过"
+                        )
+                    };
                     for (t_idx, target) in &pending_items {
                         let seq = ((round - 1) as usize * per_round + *t_idx) as i64;
                         let key = format!("r{round}:t{t_idx}");
@@ -476,7 +522,7 @@ pub(super) async fn run_broadcast(
                             seq,
                             &target.account_label,
                             &target_display,
-                            "跳过",
+                            q_state,
                             &cap_note,
                         );
                     }
@@ -625,9 +671,16 @@ pub(super) async fn run_broadcast(
                         }
                         if sent_today_for_acc >= eff_broadcast_limit {
                             lock_or_recover(&round_capped_accounts).insert(aid.clone());
-                            let cap_note = format!(
-                                "已达单号今日群发上限（{eff_broadcast_limit} 条），本轮剩余目标跳过"
-                            );
+                            let q_state = quota_pause_item_state(cfg_arc.rounds);
+                            let cap_note = if cfg_arc.rounds > 0 {
+                                format!(
+                                    "已达单号今日群发上限（{eff_broadcast_limit} 条），剩余目标已暂停等待次日点击「继续」续跑"
+                                )
+                            } else {
+                                format!(
+                                    "已达单号今日群发上限（{eff_broadcast_limit} 条），本轮剩余目标跳过"
+                                )
+                            };
                             for (rt_idx, rtarget) in pending_items.iter().skip(pos) {
                                 let rseq = ((round - 1) as usize * per_round + *rt_idx) as i64;
                                 let rkey = format!("r{round}:t{rt_idx}");
@@ -638,7 +691,7 @@ pub(super) async fn run_broadcast(
                                     rseq,
                                     &rtarget.account_label,
                                     &rdisp,
-                                    "跳过",
+                                    q_state,
                                     &cap_note,
                                 );
                             }
@@ -684,9 +737,20 @@ pub(super) async fn run_broadcast(
                         continue;
                     }
                     if cfg_arc.dedup_group_across_accounts {
-                        let assigned = {
+                        let already_sent_in_round = lock_or_recover(&round_sent_groups)
+                            .contains(&(target.group_id, target.topic_id));
+                        let assigned = if already_sent_in_round {
+                            false
+                        } else {
                             let dead_guard = lock_or_recover(&dead_accounts);
-                            is_target_assigned_in_round(&cfg_arc.targets, *t_idx, round, &dead_guard)
+                            let excl_guard = lock_or_recover(&excluded_targets);
+                            is_target_assigned_in_round_with_exclusions(
+                                &cfg_arc.targets,
+                                *t_idx,
+                                round,
+                                &dead_guard,
+                                &excl_guard,
+                            )
                         };
                         if !assigned {
                             mgr.record_item(
@@ -696,7 +760,11 @@ pub(super) async fn run_broadcast(
                                 &target.account_label,
                                 &target_display,
                                 "跳过",
-                                "跨号同群防撞车：本轮已由其他覆盖账号轮值发送",
+                                if already_sent_in_round {
+                                    "跨号同群防撞车：本轮已由其他覆盖账号完成发送"
+                                } else {
+                                    "跨号同群防撞车：本轮已由其他覆盖账号轮值发送"
+                                },
                             );
                             let mut t = lock_or_recover(&task_lock);
                             mgr.recount_task_from_items(&mut t);
@@ -844,6 +912,8 @@ pub(super) async fn run_broadcast(
                     match outcome {
                         SendOutcome::Sent { mut note, msg_id } => {
                             sent_in_round = true;
+                            lock_or_recover(&round_sent_groups)
+                                .insert((target.group_id, target.topic_id));
                             let today_ymd = Local::now().format("%Y-%m-%d").to_string();
                             let db_sent = mgr
                                 .storage
@@ -1006,6 +1076,17 @@ pub(super) async fn run_broadcast(
                                 "结果未知",
                                 &note,
                             );
+                            for (_, _, rtgt, rseq, rkey, rdisp) in &deferred_slowmode {
+                                mgr.record_item(
+                                    &task_id,
+                                    rkey,
+                                    *rseq,
+                                    &rtgt.account_label,
+                                    rdisp,
+                                    "失败",
+                                    &format!("账号隔离停止：{note}"),
+                                );
+                            }
                             // 隔离异常账号时立即释放其长连接租约，避免多轮/无限群发占用连接
                             sessions.lock().await.remove(&aid);
                             fail_account(&note, "account_error", pos + 1);
@@ -1037,6 +1118,17 @@ pub(super) async fn run_broadcast(
                                 "失败",
                                 &note,
                             );
+                            for (_, _, rtgt, rseq, rkey, rdisp) in &deferred_slowmode {
+                                mgr.record_item(
+                                    &task_id,
+                                    rkey,
+                                    *rseq,
+                                    &rtgt.account_label,
+                                    rdisp,
+                                    "失败",
+                                    &format!("账号隔离停止：{note}"),
+                                );
+                            }
                             let ev = if note.contains("反垃圾") || note.contains("限流") {
                                 "rate_limit"
                             } else {
@@ -1101,22 +1193,47 @@ pub(super) async fn run_broadcast(
                         }
                         if sent_today_for_acc >= eff_broadcast_limit {
                             lock_or_recover(&round_capped_accounts).insert(aid.clone());
+                            let q_state = quota_pause_item_state(cfg_arc.rounds);
                             mgr.record_item(
                                 &task_id,
                                 key,
                                 seq,
                                 &target.account_label,
                                 target_display,
-                                "跳过",
-                                &format!(
-                                    "已达单号今日群发上限（{eff_broadcast_limit} 条），慢速延后目标跳过"
-                                ),
+                                q_state,
+                                &if cfg_arc.rounds > 0 {
+                                    format!(
+                                        "已达单号今日群发上限（{eff_broadcast_limit} 条），慢速延后目标已暂停等待次日继续"
+                                    )
+                                } else {
+                                    format!(
+                                        "已达单号今日群发上限（{eff_broadcast_limit} 条），慢速延后目标跳过"
+                                    )
+                                },
                             );
                             let mut t = lock_or_recover(&task_lock);
                             mgr.recount_task_from_items(&mut t);
                             mgr.save_task_snapshot(&mut t);
                             continue;
                         }
+                    }
+                    if cfg_arc.dedup_group_across_accounts
+                        && lock_or_recover(&round_sent_groups)
+                            .contains(&(target.group_id, target.topic_id))
+                    {
+                        mgr.record_item(
+                            &task_id,
+                            key,
+                            seq,
+                            &target.account_label,
+                            target_display,
+                            "跳过",
+                            "跨号同群防撞车：本轮已由其他覆盖账号完成发送",
+                        );
+                        let mut t = lock_or_recover(&task_lock);
+                        mgr.recount_task_from_items(&mut t);
+                        mgr.save_task_snapshot(&mut t);
+                        continue;
                     }
                     let slow_tkey = match target.topic_id {
                         Some(tid) => format!("{}:{tid}", target.group_id),
@@ -1226,6 +1343,8 @@ pub(super) async fn run_broadcast(
                     match retry_outcome {
                         SendOutcome::Sent { mut note, msg_id } => {
                             sent_in_round = true;
+                            lock_or_recover(&round_sent_groups)
+                                .insert((target.group_id, target.topic_id));
                             let today_ymd = Local::now().format("%Y-%m-%d").to_string();
                             let db_sent = mgr
                                 .storage
@@ -1557,22 +1676,24 @@ pub(super) async fn run_broadcast(
         }
 
         let all_targets_excluded = {
+            let dead = lock_or_recover(&dead_accounts);
             let excluded = lock_or_recover(&excluded_targets);
-            cfg.targets
-                .iter()
-                .all(|t| excluded.contains(&(t.account_id.clone(), t.group_id, t.topic_id)))
+            are_all_live_targets_excluded(&cfg.targets, &dead, &excluded)
         };
         if all_targets_excluded {
             let mut t = lock_or_recover(&task_lock).clone();
-            mgr.finish_worker(&mut t, "完成（有失败）", "所有目标均已发送失败并移除，任务结束");
+            mgr.finish_worker(&mut t, "完成（有失败）", "所有存活账号目标均已发送失败并移除，任务结束");
             *task = t;
             return;
         }
 
         // 若全部存活账号均已达今日群发上限：
         // - 无限循环群发（rounds == 0）：跨日休眠至次日 00:00 自动重置配额继续；
-        // - 有限轮次群发：优雅停止并保留断点（次日可点击继续）
+        // - 有限轮次群发：优雅停止并保留「配额暂停」断点（次日点击「继续」自动续跑）
         let capped_cnt = lock_or_recover(&round_capped_accounts).len();
+        if cfg.rounds > 0 && capped_cnt > 0 {
+            any_quota_paused = true;
+        }
         let live_cnt = total_accounts.saturating_sub(dead_cnt);
         if capped_cnt >= live_cnt && live_cnt > 0 {
             let cap_hint = super::format_daily_cap_hint(
@@ -1628,9 +1749,9 @@ pub(super) async fn run_broadcast(
                 mgr.recount_task_from_items(&mut t);
                 mgr.finish_worker(
                     &mut t,
-                    "已停止",
+                    "已达每日上限",
                     &format!(
-                        "所有活跃账号已达今日群发上限（{cap_hint}），任务已暂停；次日点击「继续」自动续跑"
+                        "所有活跃账号已达今日群发上限（{cap_hint}），任务已暂停；次日点击「继续」自动续跑剩余目标"
                     ),
                 );
                 *task = t;
@@ -1667,12 +1788,19 @@ pub(super) async fn run_broadcast(
     let mut t = lock_or_recover(&task_lock).clone();
     mgr.recount_task_from_items(&mut t);
     let dead_cnt = lock_or_recover(&dead_accounts).len();
-    let status = if t.failed > 0 || dead_cnt > 0 {
+    let status = if any_quota_paused {
+        "已达每日上限"
+    } else if t.failed > 0 || dead_cnt > 0 {
         "完成（有失败）"
     } else {
         "已完成"
     };
-    let summary = if dead_cnt > 0 {
+    let summary = if any_quota_paused {
+        format!(
+            "部分账号已达今日群发上限，剩余目标已暂停等待次日点击「继续」续跑：成功 {}，失败 {}",
+            t.succeeded, t.failed
+        )
+    } else if dead_cnt > 0 {
         format!(
             "发送完成（隔离异常账号 {dead_cnt} 个）：成功 {}，失败 {}",
             t.succeeded, t.failed

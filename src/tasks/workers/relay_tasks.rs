@@ -215,17 +215,15 @@ fn strip_relay_links_and_mentions(text: &str) -> String {
         .to_string()
 }
 
-/// 纯函数文本过滤与洗稿预处理管线（供生产执行器与单元测试共用）：
-/// - 返回 `None` 表示被白名单/排除词拦截跳过；
-/// - 返回 `Some((transformed_text, was_modified))` 表示允许搬运。
-pub fn apply_relay_text_pipeline(
+/// 纯函数正文过滤与预处理管线（排除词 / 白名单 / 顺序替换 / 剥离外链与 @提及，不含底部品牌尾巴）：
+/// - 返回 `None` 表示被白名单或排除词拦截跳过；
+/// - 返回 `Some((body_text, was_modified))` 表示允许进入后续 AI 洗稿与品牌尾巴拼接。
+pub fn apply_relay_body_pipeline(
     raw_text: &str,
     include_keywords: &[String],
     exclude_keywords: &[String],
     replacements: &[TextReplacementRule],
     strip_links: bool,
-    append_footer: &str,
-    source_title: &str,
 ) -> Option<(String, bool)> {
     let lower = raw_text.to_lowercase();
     for ex in exclude_keywords {
@@ -262,24 +260,121 @@ pub fn apply_relay_text_pipeline(
         }
     }
 
-    let footer_raw = append_footer.trim();
-    if !footer_raw.is_empty() {
-        let ctx = TemplateContext {
-            group_title: source_title,
-            ..Default::default()
-        };
-        let footer = render_message_template(footer_raw, &ctx);
-        if !footer.trim().is_empty() {
-            if text.trim().is_empty() {
-                text = footer;
-            } else {
-                text = format!("{}\n\n{}", text.trim(), footer.trim());
-            }
-            modified = true;
-        }
-    }
-
     Some((text, modified))
+}
+
+/// 渲染搬运尾部品牌文案（支持 Spintax 与 `{{group_title}}`）。
+pub fn render_relay_footer(append_footer: &str, source_title: &str) -> String {
+    let footer_raw = append_footer.trim();
+    if footer_raw.is_empty() {
+        return String::new();
+    }
+    let ctx = TemplateContext {
+        group_title: source_title,
+        ..Default::default()
+    };
+    render_message_template(footer_raw, &ctx).trim().to_string()
+}
+
+/// 将已渲染的品牌尾部文案拼接至正文末尾，返回 `(最终文本, 是否发生了拼接改动)`。
+pub fn append_rendered_relay_footer(body: &str, rendered_footer: &str) -> (String, bool) {
+    let f = rendered_footer.trim();
+    if f.is_empty() {
+        return (body.to_string(), false);
+    }
+    if body.trim().is_empty() {
+        (f.to_string(), true)
+    } else {
+        (format!("{}\n\n{f}", body.trim()), true)
+    }
+}
+
+fn truncate_to_utf16_units(s: &str, max_units: usize) -> String {
+    if max_units == 0 {
+        return String::new();
+    }
+    let mut used = 0usize;
+    let mut out = String::new();
+    for ch in s.chars() {
+        let u = ch.len_utf16();
+        if used + u > max_units {
+            break;
+        }
+        out.push(ch);
+        used += u;
+    }
+    out
+}
+
+/// 按 Telegram MTProto 的 UTF-16 码元上限（媒体配文 1024、纯文本 4096）安全裁剪搬运文本，
+/// 在超长时优先完整保留底部自有品牌尾巴并截断过长正文，防止触发 `MEDIA_CAPTION_TOO_LONG` / `MESSAGE_TOO_LONG`。
+pub fn fit_relay_text_to_telegram_limit(
+    body: &str,
+    rendered_footer: &str,
+    max_utf16_units: usize,
+) -> String {
+    if max_utf16_units == 0 {
+        return String::new();
+    }
+    let b = body.trim();
+    let f = rendered_footer.trim();
+    if b.is_empty() && f.is_empty() {
+        return String::new();
+    }
+    if f.is_empty() {
+        if b.encode_utf16().count() <= max_utf16_units {
+            return b.to_string();
+        }
+        let clipped = truncate_to_utf16_units(b, max_utf16_units.saturating_sub(1));
+        return format!("{}…", clipped.trim_end());
+    }
+    if b.is_empty() {
+        if f.encode_utf16().count() <= max_utf16_units {
+            return f.to_string();
+        }
+        let clipped = truncate_to_utf16_units(f, max_utf16_units.saturating_sub(1));
+        return format!("{}…", clipped.trim_end());
+    }
+    let combined = format!("{b}\n\n{f}");
+    if combined.encode_utf16().count() <= max_utf16_units {
+        return combined;
+    }
+    let f_units = f.encode_utf16().count();
+    if f_units + 4 <= max_utf16_units {
+        let body_budget = max_utf16_units - f_units - 3;
+        let clipped = truncate_to_utf16_units(b, body_budget);
+        return format!("{}…\n\n{f}", clipped.trim_end());
+    }
+    if f_units <= max_utf16_units {
+        return f.to_string();
+    }
+    let clipped = truncate_to_utf16_units(f, max_utf16_units.saturating_sub(1));
+    format!("{}…", clipped.trim_end())
+}
+
+/// 纯函数文本过滤与洗稿预处理管线（供单元测试兼容调用）：
+/// - 返回 `None` 表示被白名单/排除词拦截跳过；
+/// - 返回 `Some((transformed_text, was_modified))` 表示允许搬运。
+#[cfg(test)]
+pub fn apply_relay_text_pipeline(
+    raw_text: &str,
+    include_keywords: &[String],
+    exclude_keywords: &[String],
+    replacements: &[TextReplacementRule],
+    strip_links: bool,
+    append_footer: &str,
+    source_title: &str,
+) -> Option<(String, bool)> {
+    let (body, body_modified) = apply_relay_body_pipeline(
+        raw_text,
+        include_keywords,
+        exclude_keywords,
+        replacements,
+        strip_links,
+    )?;
+    let rendered_footer = render_relay_footer(append_footer, source_title);
+    let (text, footer_modified) = append_rendered_relay_footer(&body, &rendered_footer);
+    Some((text, body_modified || footer_modified))
 }
 
 /// 将源频道按时间正序排列的新消息按相册组（`grouped_id`）归并成投递单元：
@@ -749,14 +844,12 @@ pub(super) async fn run_channel_relay(
                         continue;
                     }
 
-                    let Some((mut final_text, mut text_modified)) = apply_relay_text_pipeline(
+                    let Some((mut body_text, mut text_modified)) = apply_relay_body_pipeline(
                         &raw_text,
                         &cfg.include_keywords,
                         &cfg.exclude_keywords,
                         &cfg.replacements,
                         cfg.strip_links,
-                        &cfg.append_footer,
-                        &src.group_title,
                     ) else {
                         task.skipped += 1;
                         new_max_id = new_max_id.max(unit_max_id);
@@ -764,13 +857,14 @@ pub(super) async fn run_channel_relay(
                         continue;
                     };
 
+                    // AI 洗稿仅处理源帖正文，严禁将品牌尾巴一并送入大模型改写/破坏（亦不对无文案纯媒体帖空耗 AI 调用）
                     let mut ai_tag = "";
-                    if cfg.ai_rewrite && !final_text.trim().is_empty() {
-                        match rewrite_relay_text_with_ai(&cur_settings, &final_text, &cfg.ai_prompt)
+                    if cfg.ai_rewrite && !body_text.trim().is_empty() {
+                        match rewrite_relay_text_with_ai(&cur_settings, &body_text, &cfg.ai_prompt)
                             .await
                         {
                             Ok(rewritten) if !rewritten.trim().is_empty() => {
-                                final_text = rewritten;
+                                body_text = rewritten;
                                 text_modified = true;
                                 ai_tag = "[AI洗稿] ";
                             }
@@ -785,6 +879,24 @@ pub(super) async fn run_channel_relay(
                             _ => {}
                         }
                     }
+
+                    // 品牌尾巴在 AI 洗稿之后原样拼接，并按 Telegram UTF-16 限制（媒体配文 1024 / 纯文 4096）自动保尾防超长报错
+                    let rendered_footer = render_relay_footer(&cfg.append_footer, &src.group_title);
+                    let (final_text, footer_modified) =
+                        append_rendered_relay_footer(&body_text, &rendered_footer);
+                    if footer_modified {
+                        text_modified = true;
+                    }
+                    let caption_text = fit_relay_text_to_telegram_limit(
+                        &body_text,
+                        &rendered_footer,
+                        1024,
+                    );
+                    let plain_text = fit_relay_text_to_telegram_limit(
+                        &body_text,
+                        &rendered_footer,
+                        4096,
+                    );
 
                     // 若存在跨号发布目标且原帖含图片/视频/文件，由读取号提前下载一次供所有跨号目标复用上传
                     let mut downloaded_media: Vec<DownloadedRelayMedia> = Vec::new();
@@ -936,7 +1048,7 @@ pub(super) async fn run_channel_relay(
                                     break;
                                 }
                                 let cap = if m_idx == 0 {
-                                    final_text.as_str()
+                                    caption_text.as_str()
                                 } else {
                                     ""
                                 };
@@ -994,7 +1106,7 @@ pub(super) async fn run_channel_relay(
                                     break;
                                 }
                                 let cap = if m_idx == 0 {
-                                    final_text.as_str()
+                                    caption_text.as_str()
                                 } else {
                                     ""
                                 };
@@ -1084,7 +1196,7 @@ pub(super) async fn run_channel_relay(
                                     }
                                 },
                                 || {
-                                    let final_text_c = final_text.clone();
+                                    let final_text_c = plain_text.clone();
                                     async move {
                                         let mut input = apply_message_options(
                                             build_formatted_message(&final_text_c, "plain"),
@@ -1363,7 +1475,23 @@ pub(super) async fn run_channel_relay(
                             if next_sources.is_empty() {
                                 continue;
                             }
+                            // 确认切换后仍至少保留 1 个可投递发布目标（避免单号场景切到未进任何目标频道的热备号导致后续静默漏发）
+                            let has_other_publisher = resolved_targets.iter().any(|(t, _)| {
+                                t.account_id != old_reader_id
+                                    && target_leases.contains_key(&t.account_id)
+                            });
+                            let new_reader_deliverable_cnt = resolved_targets
+                                .iter()
+                                .filter(|(t, _)| {
+                                    t.account_id == old_reader_id
+                                        && resolve_standby_peer(&new_dm, t).is_some()
+                                })
+                                .count();
+                            if !has_other_publisher && new_reader_deliverable_cnt == 0 {
+                                continue;
+                            }
                             // 将原本复用原读取号发送的目标同步切换到新读取号（严禁复用旧号频道 access_hash）
+                            let mut unmatched_targets = Vec::new();
                             for (tgt, tgt_peer) in resolved_targets.iter_mut() {
                                 if tgt.account_id == old_reader_id {
                                     if let Some(np) = resolve_standby_peer(&new_dm, tgt) {
@@ -1371,8 +1499,22 @@ pub(super) async fn run_channel_relay(
                                         tgt.account_label = standby_acc.display_label();
                                         tgt.access_hash = None;
                                         *tgt_peer = np;
+                                    } else {
+                                        unmatched_targets.push(tgt.group_title.clone());
                                     }
                                 }
+                            }
+                            if !unmatched_targets.is_empty() {
+                                mgr.append_log(
+                                    &standby_acc.phone,
+                                    "频道搬运读取号热备切换",
+                                    "跳过",
+                                    &format!(
+                                        "新热备读取号 {} 尚未加入以下原同号发布目标，将暂跳过投递：{}",
+                                        standby_acc.display_label(),
+                                        unmatched_targets.join("、")
+                                    ),
+                                );
                             }
                             let old_lease = std::mem::replace(&mut reader_lease, new_lease);
                             old_lease.invalidate().await;

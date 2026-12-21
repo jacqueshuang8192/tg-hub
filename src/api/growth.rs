@@ -17,7 +17,8 @@ use crate::error::{AppError, AppResult};
 use crate::models::{BroadcastTarget, RelayPreset, TaskKind, TaskRecord};
 use crate::tasks::workers::{
     ChannelRelayTaskConfig, CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig,
-    SpamAppealTaskConfig, TextReplacementRule, apply_relay_text_pipeline, extract_clean_username,
+    SpamAppealTaskConfig, TextReplacementRule, append_rendered_relay_footer,
+    apply_relay_body_pipeline, extract_clean_username, render_relay_footer,
     should_skip_relay_content,
 };
 use crate::telegram::parser::parse_message_link;
@@ -634,14 +635,12 @@ pub async fn preview_relay_pipeline(
     } else {
         req.source_title.trim()
     };
-    let Some((mut output_text, mut modified)) = apply_relay_text_pipeline(
+    let Some((mut body_text, mut modified)) = apply_relay_body_pipeline(
         sample,
         &clean_include,
         &clean_exclude,
         &clean_replacements,
         req.strip_links,
-        &clean_footer,
-        src_title,
     ) else {
         return Ok(Json(serde_json::json!({
             "passed": false,
@@ -655,12 +654,12 @@ pub async fn preview_relay_pipeline(
 
     let mut ai_used = false;
     let mut ai_error: Option<String> = None;
-    if req.ai_rewrite && !output_text.trim().is_empty() {
+    if req.ai_rewrite && !body_text.trim().is_empty() {
         let settings = state.storage.get_settings().unwrap_or_default();
-        match crate::notify::rewrite_relay_text_with_ai(&settings, &output_text, &clean_ai_prompt).await
+        match crate::notify::rewrite_relay_text_with_ai(&settings, &body_text, &clean_ai_prompt).await
         {
             Ok(rewritten) if !rewritten.trim().is_empty() => {
-                output_text = rewritten;
+                body_text = rewritten;
                 modified = true;
                 ai_used = true;
             }
@@ -669,6 +668,12 @@ pub async fn preview_relay_pipeline(
             }
             _ => {}
         }
+    }
+
+    let rendered_footer = render_relay_footer(&clean_footer, src_title);
+    let (output_text, footer_modified) = append_rendered_relay_footer(&body_text, &rendered_footer);
+    if footer_modified {
+        modified = true;
     }
 
     Ok(Json(serde_json::json!({

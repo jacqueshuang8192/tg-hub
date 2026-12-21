@@ -21923,3 +21923,175 @@ fn test_round125_direct_blacklist_gate_watch_dedup_policy_and_admin_extraction()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round126_quota_pause_resume_broadcast_collision_and_relay_footer_limit() {
+    use crate::models::{BroadcastTarget, TaskItemRecord, TaskKind, TaskRecord};
+    use crate::tasks::is_resume_skipped_item_state;
+    use crate::tasks::workers::{
+        TextReplacementRule, append_rendered_relay_footer, apply_relay_body_pipeline,
+        are_all_live_targets_excluded, fit_relay_text_to_telegram_limit,
+        is_target_assigned_in_round_with_exclusions, quota_pause_item_state, render_relay_footer,
+    };
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+
+    // 1. 配额暂停状态：有限轮次/批量加群标记为「配额暂停」（resume_task 不跳过，次日点击继续真正续跑），
+    //    无限循环群发保持「跳过」（本轮跨午夜休眠后自动进入下一轮）
+    assert_eq!(quota_pause_item_state(1), "配额暂停");
+    assert_eq!(quota_pause_item_state(5), "配额暂停");
+    assert_eq!(quota_pause_item_state(0), "跳过");
+    assert!(!is_resume_skipped_item_state("配额暂停"));
+    assert!(is_resume_skipped_item_state("跳过"));
+    assert!(is_resume_skipped_item_state("成功"));
+
+    // 验证 recount_task_from_items 不把「配额暂停」误计为已处理/跳过
+    let tmp = std::env::temp_dir().join(format!("tg_r126_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let storage = Arc::new(
+        crate::storage::Storage::open(
+            tmp.join("db.sqlite"),
+            tmp.join("dedup.sqlite"),
+            tmp.join("logs.jsonl"),
+        )
+        .unwrap(),
+    );
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let mgr = crate::tasks::TaskManager::new(Arc::clone(&storage), tmp.clone(), pool, sse_tx);
+    let mut task = TaskRecord {
+        id: "t_r126_quota".into(),
+        name: "群发配额续跑".into(),
+        kind: TaskKind::Broadcast,
+        status: "已达每日上限".into(),
+        total: 3,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        summary: String::new(),
+        countdown: String::new(),
+        hold_until: 0.0,
+        config: serde_json::json!({}),
+        stats: serde_json::json!({}),
+        created_at: "2026-12-21 10:00:00".into(),
+        updated_at: "2026-12-21 10:00:00".into(),
+    };
+    storage.create_task(&task).unwrap();
+    for (k, st) in [("r1:t0", "成功"), ("r1:t1", "配额暂停"), ("r1:t2", "配额暂停")] {
+        storage
+            .upsert_task_item(&TaskItemRecord {
+                task_id: task.id.clone(),
+                item_key: k.into(),
+                seq: 1,
+                account_label: "acc1".into(),
+                target_label: "群A".into(),
+                state: st.into(),
+                note: String::new(),
+                updated_at: "2026-12-21 10:00:00".into(),
+            })
+            .unwrap();
+    }
+    mgr.recount_task_from_items(&mut task);
+    assert_eq!(task.processed, 1);
+    assert_eq!(task.succeeded, 1);
+    assert_eq!(task.skipped, 0);
+    assert_eq!(task.failed, 0);
+
+    // 2. 全部存活目标永久失败退出判定（涵盖「部分账号已隔离 + 其余存活号目标全部永久失败」组合，消除无限空转）
+    let mk_tgt = |aid: &str, gid: i64| BroadcastTarget {
+        account_id: aid.into(),
+        account_label: aid.into(),
+        group_id: gid,
+        group_title: format!("G{gid}"),
+        group_type: "超级群".into(),
+        access_hash: None,
+        peer_kind: "channel".into(),
+        topic_id: None,
+    };
+    let targets = vec![mk_tgt("a1", 100), mk_tgt("a2", 100), mk_tgt("a2", 200)];
+    let mut dead = HashMap::new();
+    dead.insert("a1".to_string(), "登录失效".to_string());
+    let mut excluded = HashSet::new();
+    excluded.insert(("a2".to_string(), 100, None));
+    assert!(!are_all_live_targets_excluded(&targets, &dead, &excluded));
+    excluded.insert(("a2".to_string(), 200, None));
+    assert!(are_all_live_targets_excluded(&targets, &dead, &excluded));
+
+    // 3. 跨号同群防撞车在单号被该群永久排除后，剩余健康号每轮无缝接管（不隔轮漏发），且同号重复行不歪曲轮换
+    let dup_targets = vec![
+        mk_tgt("a1", 100),
+        mk_tgt("a1", 100), // 同账号重复目标行
+        mk_tgt("a2", 100),
+    ];
+    let no_dead = HashMap::new();
+    let empty_excl = HashSet::new();
+    assert!(is_target_assigned_in_round_with_exclusions(
+        &dup_targets,
+        0,
+        1,
+        &no_dead,
+        &empty_excl
+    ));
+    assert!(!is_target_assigned_in_round_with_exclusions(
+        &dup_targets,
+        1,
+        2,
+        &no_dead,
+        &empty_excl
+    ));
+    assert!(is_target_assigned_in_round_with_exclusions(
+        &dup_targets,
+        2,
+        2,
+        &no_dead,
+        &empty_excl
+    ));
+    // a1 在群 100 永久失败后，a2 在第 1、2、3 轮均持续接管
+    let mut excl_a1 = HashSet::new();
+    excl_a1.insert(("a1".to_string(), 100, None));
+    for r in 1..=4 {
+        assert!(is_target_assigned_in_round_with_exclusions(
+            &dup_targets,
+            2,
+            r,
+            &no_dead,
+            &excl_a1
+        ));
+    }
+
+    // 4. 频道搬运正文管线与品牌尾巴分离（确保 AI 洗稿不改写/污染品牌尾巴，纯媒体空文案不白烧 AI 调用）
+    let (body_only, body_mod) = apply_relay_body_pipeline(
+        "快讯：欢迎联系 @old_handle https://spam.example",
+        &[],
+        &[],
+        &[TextReplacementRule {
+            find: "快讯".into(),
+            replace: "独家".into(),
+        }],
+        true,
+    )
+    .expect("should pass filter");
+    assert!(body_mod);
+    assert_eq!(body_only, "独家：欢迎联系");
+    let footer = render_relay_footer("官方客服 @my_brand · 来源 {{group_title}}", "前沿资讯");
+    assert_eq!(footer, "官方客服 @my_brand · 来源 前沿资讯");
+    let (merged, fmod) = append_rendered_relay_footer("AI 改写后的正文", &footer);
+    assert!(fmod);
+    assert_eq!(merged, "AI 改写后的正文\n\n官方客服 @my_brand · 来源 前沿资讯");
+    // 纯媒体无文案帖：正文管线返回空串，跳过 AI 洗稿，仅拼品牌尾巴
+    let (empty_body, _) = apply_relay_body_pipeline("", &[], &[], &[], true).unwrap();
+    assert!(empty_body.is_empty());
+    let (media_only_cap, fmod2) = append_rendered_relay_footer(&empty_body, &footer);
+    assert!(fmod2);
+    assert_eq!(media_only_cap, footer);
+
+    // 5. Telegram UTF-16 配文上限（1024 码元）保尾裁剪：长正文 + Emoji 绝不超限且完整保留品牌尾巴
+    let long_body = "🔥".repeat(600); // 600 chars = 1200 UTF-16 code units
+    let fitted = fit_relay_text_to_telegram_limit(&long_body, &footer, 1024);
+    assert!(fitted.encode_utf16().count() <= 1024);
+    assert!(fitted.ends_with(&footer));
+    assert!(fitted.contains("…\n\n"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
