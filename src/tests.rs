@@ -28087,3 +28087,162 @@ async fn test_r166_quick_unblacklist_restores_ignored_crm_lead_to_replied() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r168_csv_export_probe_limits_and_logs_truncation_headers() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::extract::{Extension, Query, State};
+    use axum::response::IntoResponse;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::direct::{LeadPoolQuery, export_lead_pool_csv};
+    use crate::api::system::logs_backup::{LogsQuery, export_logs_csv};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{DedupEntry, LeadPoolEntry};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r168_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18168,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "round168_test_secret_1234567890123456".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("tg_panel.sqlite3"),
+            tmp.join("detection_sent.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+
+    // 1. 验证 dedup_list_filtered 与 list_leads 不再将 50_001 截断为 50_000（使用 50_001 条防重样本批量写入验证）
+    let now = now_str();
+    let entries: Vec<DedupEntry> = (1..=50_002i64)
+        .map(|uid| DedupEntry {
+            user_id: uid,
+            status: "sent".into(),
+            sender_id: 1001,
+            updated: now.clone(),
+        })
+        .collect();
+    storage.dedup_import_batch(&entries).unwrap();
+    let probe_dedup = storage.dedup_list_filtered(None, Some("sent"), 50_001).unwrap();
+    assert_eq!(
+        probe_dedup.len(),
+        50_001,
+        "dedup_list_filtered 必须允许返回第 50,001 条探针记录以触发 X-Truncated"
+    );
+
+    // 2. 验证 export_lead_pool_csv 与 export_logs_csv 均返回 X-Total-Count 与 X-Truncated 响应头
+    storage
+        .upsert_leads(&[LeadPoolEntry {
+            user_id: 770001,
+            username: "lead_r168".into(),
+            name: "Lead 168".into(),
+            phone: String::new(),
+            source_group: "群A".into(),
+            source: "scrape".into(),
+            last_seen_label: "在线".into(),
+            is_premium: false,
+            tag: "测试".into(),
+            status: "new".into(),
+            note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: String::new(),
+            last_variant: String::new(),
+            created_at: now.clone(),
+            updated_at: now,
+        }])
+        .unwrap();
+    storage.append_log("+8613800000001", "测试日志", "成功", "r168").unwrap();
+
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    let logs_resp = export_logs_csv(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Query(LogsQuery {
+            limit: None,
+            phone: None,
+            state: None,
+            operator: None,
+            preset: None,
+            date_from: None,
+            date_to: None,
+            q: None,
+        }),
+    )
+    .await
+    .unwrap()
+    .into_response();
+    assert_eq!(logs_resp.headers().get("x-total-count").unwrap(), "1");
+    assert_eq!(logs_resp.headers().get("x-truncated").unwrap(), "false");
+
+    let leads_resp = export_lead_pool_csv(
+        State(state),
+        Extension(admin),
+        Query(LeadPoolQuery {
+            tag: None,
+            status: None,
+            q: None,
+            limit: None,
+            exclude_dedup: false,
+            silent_hours: None,
+            max_followups: None,
+            premium_only: false,
+            require_username: false,
+        }),
+    )
+    .await
+    .unwrap()
+    .into_response();
+    assert_eq!(leads_resp.headers().get("x-exported-count").unwrap(), "1");
+    assert_eq!(leads_resp.headers().get("x-truncated").unwrap(), "false");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

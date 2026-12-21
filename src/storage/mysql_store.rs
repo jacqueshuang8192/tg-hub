@@ -1556,7 +1556,7 @@ impl MysqlStore {
         limit: usize,
     ) -> AppResult<Vec<DedupEntry>> {
         let mut conn = self.conn()?;
-        let cap = limit.clamp(1, 50_000) as i64;
+        let cap = limit.clamp(1, 50_001) as i64;
         let q = search.map(str::trim).filter(|s| !s.is_empty());
         let st = status
             .map(str::trim)
@@ -2130,7 +2130,7 @@ impl MysqlStore {
             }
         }
         sql.push_str(" ORDER BY updated_at DESC LIMIT ?");
-        params.push((limit.clamp(1, 50_000) as i64).into());
+        params.push((limit.clamp(1, 50_001) as i64).into());
         let mut conn = self.conn()?;
         let rows: Vec<LeadPoolEntry> = conn.exec_map(&sql, params, map_lead_pool_row)?;
         Ok(rows)

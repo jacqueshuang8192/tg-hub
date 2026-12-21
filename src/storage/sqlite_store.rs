@@ -1927,7 +1927,7 @@ impl SqliteStore {
         limit: usize,
     ) -> AppResult<Vec<DedupEntry>> {
         let conn = self.dedup_conn();
-        let cap = limit.clamp(1, 50_000) as i64;
+        let cap = limit.clamp(1, 50_001) as i64;
         let q = search.map(str::trim).filter(|s| !s.is_empty());
         let st = status
             .map(str::trim)
@@ -2425,7 +2425,7 @@ impl SqliteStore {
         limit: usize,
     ) -> AppResult<Vec<LeadPoolEntry>> {
         let conn = self.db_conn();
-        let cap = limit.clamp(1, 50_000) as i64;
+        let cap = limit.clamp(1, 50_001) as i64;
         let tag_f = tag.map(str::trim).filter(|s| !s.is_empty());
         let status_f = status.map(str::trim).filter(|s| !s.is_empty() && *s != "all");
         let q_f = q.map(str::trim).filter(|s| !s.is_empty());

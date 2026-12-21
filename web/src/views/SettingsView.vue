@@ -12,6 +12,7 @@ import {
   ChevronUp,
   Clock,
   Copy,
+  Database,
   Globe,
   History,
   KeyRound,
@@ -24,6 +25,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
 } from 'lucide-vue-next'
 import {
@@ -91,6 +93,19 @@ const draft = ref<AppSettings>({
 })
 const exclText = ref('')
 const saving = ref(false)
+
+type SettingsTabKey = 'network' | 'ai_notify' | 'storage' | 'security' | 'monitor'
+const activeTab = ref<SettingsTabKey>('network')
+
+function switchSettingsTab(tab: SettingsTabKey) {
+  activeTab.value = tab
+  if (tab === 'monitor') {
+    showAutoDeleteDrawer.value = true
+    if (pendingAutoDeletes.value.length === 0 && !loadingAutoDeletes.value) {
+      void loadPendingAutoDeletes(true)
+    }
+  }
+}
 const testingNotify = ref(false)
 const testingEventWebhook = ref(false)
 const sendingDigest = ref(false)
@@ -735,33 +750,133 @@ async function submitPasswordChange() {
     </div>
   </div>
 
-  <div v-else class="space-y-3.5">
-    <!-- 顶部跨栏未保存变更提醒条（覆盖左侧代理/配额/告警/AI 与右侧归档白名单/缓存/自动备份） -->
+  <div v-else class="space-y-4">
+    <!-- 顶部粘性设置分区导航栏 + 跨页签全局保存条 -->
     <div
-      v-if="hasUnsavedChanges"
-      class="sticky top-2 z-20 flex flex-wrap items-center justify-between gap-2.5 rounded-[8px] border border-amber-400/70 bg-amber-50/95 px-4 py-2.5 text-xs text-amber-900 shadow-sm backdrop-blur dark:border-amber-500/40 dark:bg-amber-950/85 dark:text-amber-200"
+      class="sticky top-2 z-20 flex flex-wrap items-center justify-between gap-2.5 rounded-[12px] border px-3.5 py-2.5 shadow-sm backdrop-blur transition-colors"
+      :class="
+        hasUnsavedChanges
+          ? 'border-amber-400/70 bg-amber-50/95 dark:border-amber-500/40 dark:bg-amber-950/90'
+          : 'border-[var(--line-subtle)] bg-[var(--surface-glass)]'
+      "
     >
-      <div class="flex items-center gap-2">
-        <ShieldAlert class="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-        <span class="font-medium">
-          有尚未保存的系统配置变更（含左右两栏参数），按 <kbd class="mono rounded border border-amber-400/60 px-1 py-0.5 text-[10px]">Ctrl/⌘+S</kbd> 或点击右侧保存生效。
-        </span>
-      </div>
-      <div class="flex items-center gap-1.5">
-        <button type="button" class="btn btn-xs" :disabled="saving" @click="discardChanges">
-          <RotateCcw class="h-3 w-3" />
-          还原修改
+      <div class="flex flex-wrap items-center gap-1">
+        <button
+          type="button"
+          class="inline-flex cursor-pointer items-center gap-1.5 rounded-[8px] px-3 py-1.5 text-xs font-medium transition-colors"
+          :class="
+            activeTab === 'network'
+              ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
+              : 'text-[var(--muted)] hover:bg-[var(--surface-alt)] hover:text-[var(--ink)]'
+          "
+          @click="switchSettingsTab('network')"
+        >
+          <Globe class="h-3.5 w-3.5" />
+          <span>网络与配额</span>
         </button>
-        <button type="button" class="btn btn-primary btn-xs" :disabled="saving" @click="save">
+        <button
+          type="button"
+          class="inline-flex cursor-pointer items-center gap-1.5 rounded-[8px] px-3 py-1.5 text-xs font-medium transition-colors"
+          :class="
+            activeTab === 'ai_notify'
+              ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
+              : 'text-[var(--muted)] hover:bg-[var(--surface-alt)] hover:text-[var(--ink)]'
+          "
+          @click="switchSettingsTab('ai_notify')"
+        >
+          <Sparkles class="h-3.5 w-3.5" />
+          <span>AI 与通知</span>
+        </button>
+        <button
+          type="button"
+          class="inline-flex cursor-pointer items-center gap-1.5 rounded-[8px] px-3 py-1.5 text-xs font-medium transition-colors"
+          :class="
+            activeTab === 'storage'
+              ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
+              : 'text-[var(--muted)] hover:bg-[var(--surface-alt)] hover:text-[var(--ink)]'
+          "
+          @click="switchSettingsTab('storage')"
+        >
+          <Database class="h-3.5 w-3.5" />
+          <span>存储与备份</span>
+        </button>
+        <button
+          type="button"
+          class="inline-flex cursor-pointer items-center gap-1.5 rounded-[8px] px-3 py-1.5 text-xs font-medium transition-colors"
+          :class="
+            activeTab === 'security'
+              ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
+              : 'text-[var(--muted)] hover:bg-[var(--surface-alt)] hover:text-[var(--ink)]'
+          "
+          @click="switchSettingsTab('security')"
+        >
+          <ShieldCheck class="h-3.5 w-3.5" />
+          <span>团队与安全</span>
+          <span
+            v-if="store.isDefaultPassword"
+            class="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-amber-700 dark:text-amber-300"
+          >
+            默认密码
+          </span>
+        </button>
+        <button
+          type="button"
+          class="inline-flex cursor-pointer items-center gap-1.5 rounded-[8px] px-3 py-1.5 text-xs font-medium transition-colors"
+          :class="
+            activeTab === 'monitor'
+              ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
+              : 'text-[var(--muted)] hover:bg-[var(--surface-alt)] hover:text-[var(--ink)]'
+          "
+          @click="switchSettingsTab('monitor')"
+        >
+          <Activity class="h-3.5 w-3.5" />
+          <span>监控与队列</span>
+          <span
+            v-if="(systemMetrics?.pending_auto_deletes ?? pendingAutoDeletes.length) > 0"
+            class="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[var(--accent)] tabular-nums"
+          >
+            {{ systemMetrics?.pending_auto_deletes ?? pendingAutoDeletes.length }}
+          </span>
+        </button>
+      </div>
+
+      <div class="flex items-center gap-2">
+        <span
+          v-if="hasUnsavedChanges"
+          class="hidden items-center gap-1.5 text-[11.5px] font-medium text-amber-800 dark:text-amber-200 md:inline-flex"
+        >
+          <ShieldAlert class="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+          未保存变更（<kbd class="mono rounded border border-amber-400/60 px-1 py-0 text-[10px]">Ctrl/⌘+S</kbd>）
+        </span>
+        <button
+          v-if="hasUnsavedChanges"
+          type="button"
+          class="btn btn-xs"
+          :disabled="saving"
+          @click="discardChanges"
+        >
+          <RotateCcw class="h-3 w-3" />
+          还原
+        </button>
+        <button
+          type="button"
+          class="btn btn-xs"
+          :class="hasUnsavedChanges ? 'btn-primary' : ''"
+          :disabled="saving"
+          @click="save"
+        >
           <Save class="h-3 w-3" />
-          {{ saving ? '保存中…' : '立即保存全部设置' }}
+          {{ saving ? '保存中…' : '保存全部设置' }}
         </button>
       </div>
     </div>
 
-    <div class="grid grid-cols-1 items-start gap-3.5 xl:grid-cols-12">
-    <div class="min-w-0 space-y-3.5 xl:col-span-7">
-    <div class="card space-y-5 p-5">
+    <!-- ================================================================ -->
+    <!-- Tab 1: 网络与配额（全局代理 / 默认间隔 / 安全日配额 / 归档白名单）  -->
+    <!-- ================================================================ -->
+    <div v-show="activeTab === 'network'" class="grid grid-cols-1 items-start gap-4 xl:grid-cols-12">
+      <div class="min-w-0 space-y-4 xl:col-span-7">
+        <div class="card space-y-5 p-5">
       <div class="flex flex-wrap items-start justify-between gap-3">
         <div class="flex items-start gap-3">
           <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-[6px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
@@ -927,10 +1042,13 @@ async function submitPasswordChange() {
           </div>
         </div>
       </div>
+      </div>
+      </div>
 
+      <div class="min-w-0 space-y-4 xl:col-span-5">
       <!-- 账号级全局安全日配额护栏 & 新号孵化保护 -->
-      <div class="border-t border-[var(--line-subtle)] pt-5">
-        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+      <div class="card space-y-3.5 p-5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2">
             <ShieldCheck class="h-4 w-4 text-[var(--accent)]" />
             <div>
@@ -941,7 +1059,7 @@ async function submitPasswordChange() {
             </div>
           </div>
         </div>
-        <div class="surface-muted grid grid-cols-2 gap-3 p-4 md:grid-cols-3">
+        <div class="surface-muted grid grid-cols-2 gap-3 p-4">
           <div>
             <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">全局单号日私信上限</label>
             <input
@@ -1015,11 +1133,37 @@ async function submitPasswordChange() {
         </div>
       </div>
 
-      <div class="border-t border-[var(--line-subtle)] pt-5">
-        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+      <div class="card space-y-3.5 p-5">
+        <div class="flex items-start gap-2.5">
+          <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
+            <BellOff class="h-4 w-4" />
+          </div>
+          <div>
+            <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">静音归档 · 不归档白名单</h3>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
+              执行“全部静音并归档”时，下列群组/频道仍会被静音，但保留在主对话列表中（每行一个）。
+            </p>
+          </div>
+        </div>
+        <textarea
+          v-model="exclText"
+          rows="5"
+          class="textarea mono text-xs"
+          placeholder="@group_username&#10;https://t.me/+invite_hash"
+        ></textarea>
+      </div>
+      </div>
+    </div>
+
+    <!-- ================================================================ -->
+    <!-- Tab 2: AI 与通知（AI 翻译/大模型 + 远程告警战报 + 出站 JSON Webhook）-->
+    <!-- ================================================================ -->
+    <div v-show="activeTab === 'ai_notify'" class="space-y-4">
+      <div class="card space-y-4 p-5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2">
             <Bell class="h-4 w-4 text-[var(--accent)]" />
-            <h4 class="text-[13.5px] font-semibold text-[var(--ink)]">远程告警推送（Webhook / 飞书 / 钉钉 / 企业微信 / Telegram Bot）</h4>
+            <h4 class="text-[14px] font-semibold text-[var(--ink)]">远程告警推送与每日运营战报（飞书 / 钉钉 / 企微 / Telegram Bot）</h4>
           </div>
           <label class="flex cursor-pointer items-center gap-2 text-xs font-medium text-[var(--ink-secondary)]">
             <input type="checkbox" v-model="draft.notify_enabled" />
@@ -1109,8 +1253,8 @@ async function submitPasswordChange() {
       </div>
 
       <!-- 出站结构化 JSON 业务事件 Webhook（HMAC-SHA256 签名，对接 n8n / Zapier / 自建 CRM） -->
-      <div class="border-t border-[var(--line-subtle)] pt-5">
-        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+      <div class="card space-y-3.5 p-5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2">
             <Link2 class="h-4 w-4 text-[var(--accent)]" />
             <div>
@@ -1326,8 +1470,8 @@ async function submitPasswordChange() {
       </div>
 
       <!-- AI 大模型与多语翻译引擎（OpenAI 兼容 / DeepL） -->
-      <div class="border-t border-[var(--line-subtle)] pt-5">
-        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+      <div class="card space-y-3.5 p-5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2">
             <Globe class="h-4 w-4 text-[var(--accent)]" />
             <div>
@@ -1428,25 +1572,13 @@ async function submitPasswordChange() {
           </div>
         </div>
       </div>
-
-      <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] pt-4">
-        <span class="text-xs text-[var(--muted)]">
-          {{ hasUnsavedChanges ? '当前存在未保存的修改（包含右侧归档白名单、缓存与自动备份参数）' : '修改后对下一次新创建的任务生效' }}
-        </span>
-        <div class="flex items-center gap-2">
-          <button v-if="hasUnsavedChanges" type="button" class="btn btn-sm" :disabled="saving" @click="discardChanges">
-            <RotateCcw class="h-3.5 w-3.5" />
-            还原修改
-          </button>
-          <button class="btn btn-primary" :disabled="saving" @click="save">
-            <Save class="h-3.5 w-3.5" />
-            {{ saving ? '保存中…' : '保存全部设置' }}
-          </button>
-        </div>
-      </div>
     </div>
 
-      <!-- Live System Telemetry & Prometheus Monitoring (Admin only, wide column) -->
+    <!-- ================================================================ -->
+    <!-- Tab 5: 监控与队列（实时运行遥测与 Prometheus + 持久化待自毁队列）   -->
+    <!-- ================================================================ -->
+    <div v-show="activeTab === 'monitor'" class="space-y-4">
+      <!-- Live System Telemetry & Prometheus Monitoring (Admin only) -->
       <div v-if="isAdmin" class="card min-w-0 space-y-3.5 p-5">
         <div class="flex flex-wrap items-start justify-between gap-2.5">
           <div class="flex min-w-0 flex-1 items-start gap-2.5">
@@ -1674,9 +1806,12 @@ async function submitPasswordChange() {
       </div>
     </div>
 
-    <div class="min-w-0 space-y-2 xl:col-span-5">
+    <!-- ================================================================ -->
+    <!-- Tab 4: 团队与安全（管理后台密码 + 多角色子账号 RBAC + 开放 API Key） -->
+    <!-- ================================================================ -->
+    <div v-show="activeTab === 'security'" class="grid grid-cols-1 items-start gap-4 xl:grid-cols-12">
       <!-- Online Password Change Card -->
-      <div class="card space-y-3.5 p-5">
+      <div class="card space-y-3.5 p-5 xl:col-span-5">
         <div class="flex items-start justify-between gap-2">
           <div class="flex items-start gap-2.5">
             <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
@@ -1726,32 +1861,21 @@ async function submitPasswordChange() {
       </div>
 
       <!-- 团队多角色子账号管理（RBAC）与开放 API Key 管理 -->
-      <SettingsRbacApiSection />
+      <div class="min-w-0 xl:col-span-7">
+        <SettingsRbacApiSection />
+      </div>
+    </div>
 
-      <div class="card space-y-3.5 p-5">
-        <div class="flex items-start gap-2.5">
-          <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
-            <BellOff class="h-4 w-4" />
-          </div>
-          <div>
-            <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">静音归档 · 不归档白名单</h3>
-            <p class="mt-0.5 text-xs text-[var(--muted)]">
-              执行“全部静音并归档”时，下列群组/频道仍会被静音，但保留在主对话列表中（每行一个）。
-            </p>
-          </div>
-        </div>
-        <textarea
-          v-model="exclText"
-          rows="4"
-          class="textarea mono text-xs"
-          placeholder="@group_username&#10;https://t.me/+invite_hash"
-        ></textarea>
+    <!-- ================================================================ -->
+    <!-- Tab 3: 存储与备份（MySQL / MariaDB + 磁盘缓存维护 + 整库备份/恢复）  -->
+    <!-- ================================================================ -->
+    <div v-show="activeTab === 'storage'" class="grid grid-cols-1 items-start gap-4 xl:grid-cols-12">
+      <!-- MySQL / MariaDB 数据库支持、磁盘缓存维护与整库备份 -->
+      <div class="min-w-0 xl:col-span-7">
+        <SettingsDbBackupSection :draft="draft" />
       </div>
 
-      <!-- MySQL / MariaDB 数据库支持、磁盘缓存维护与整库备份 -->
-      <SettingsDbBackupSection :draft="draft" />
-
-      <div class="card space-y-3 p-5">
+      <div class="card space-y-3 p-5 xl:col-span-5">
         <div class="flex items-center gap-2">
           <Server class="h-4 w-4 text-[var(--muted)]" />
           <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">服务端运行信息</h3>
@@ -1787,7 +1911,6 @@ async function submitPasswordChange() {
           文件，以免触发 Telegram <code class="mono text-[var(--ink-secondary)]">AUTH_KEY_DUPLICATED</code> 强制掉线。
         </p>
       </div>
-    </div>
     </div>
   </div>
 </template>

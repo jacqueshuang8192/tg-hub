@@ -769,7 +769,8 @@ pub(crate) fn filter_lead_pool_entries(
     } else {
         q.status.as_deref()
     };
-    let effective_limit = q.limit.unwrap_or(default_limit).clamp(1, 50_000);
+    let max_cap = default_limit.max(50_000).min(50_001);
+    let effective_limit = q.limit.unwrap_or(default_limit).clamp(1, max_cap);
     let mut entries = storage.list_leads(
         q.tag.as_deref(),
         effective_status,

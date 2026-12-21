@@ -170,7 +170,7 @@ pub async fn export_logs(
     ))
 }
 
-/// 导出最多 50,000 条筛选后的操作日志为防公式注入 CSV（下放阻塞线程池，并遵守标签隔离）。
+/// 导出最多 50,000 条筛选后的操作日志为防公式注入 CSV（下放阻塞线程池，遵守标签隔离，并附带 `X-Total-Count` / `X-Truncated` 响应头）。
 pub async fn export_logs_csv(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -180,14 +180,19 @@ pub async fn export_logs_csv(
     let preset_slug = filter.preset.clone();
     let storage = state.storage.clone();
     let principal_for_query = principal.clone();
-    let (csv, exported_count) = tokio::task::spawn_blocking(move || -> AppResult<(String, usize)> {
-        let raw = storage.query_logs(&filter, 50_000)?;
-        let logs = filter_logs_for_principal(&storage, &principal_for_query, raw);
-        let count = logs.len();
-        Ok((format_logs_as_csv(&logs), count))
-    })
-    .await
-    .map_err(|e| AppError::internal(format!("导出 CSV 日志线程异常: {e}")))??;
+    let (csv, exported_count, truncated) =
+        tokio::task::spawn_blocking(move || -> AppResult<(String, usize, bool)> {
+            let raw = storage.query_logs(&filter, 50_001)?;
+            let mut logs = filter_logs_for_principal(&storage, &principal_for_query, raw);
+            let truncated = logs.len() > 50_000;
+            if truncated {
+                logs.truncate(50_000);
+            }
+            let count = logs.len();
+            Ok((format_logs_as_csv(&logs), count, truncated))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("导出 CSV 日志线程异常: {e}")))??;
     let preset_note = match preset_slug.as_deref() {
         Some("errors") => "（仅异常）",
         Some("audit") => "（管理审计）",
@@ -201,7 +206,11 @@ pub async fn export_logs_csv(
         "-",
         "导出操作日志",
         "成功",
-        &format!("格式：CSV{preset_note}，导出 {} 条", exported_count),
+        &format!(
+            "格式：CSV{preset_note}，导出 {} 条{}",
+            exported_count,
+            if truncated { "（已达 50000 条导出上限）" } else { "" }
+        ),
         &principal.username,
     );
     Ok((
@@ -210,6 +219,14 @@ pub async fn export_logs_csv(
             (
                 header::CONTENT_DISPOSITION,
                 format!("attachment; filename=\"{filename}\""),
+            ),
+            (
+                header::HeaderName::from_static("x-total-count"),
+                exported_count.to_string(),
+            ),
+            (
+                header::HeaderName::from_static("x-truncated"),
+                if truncated { "true" } else { "false" }.to_string(),
             ),
         ],
         csv,
