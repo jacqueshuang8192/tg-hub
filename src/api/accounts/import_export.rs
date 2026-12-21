@@ -40,9 +40,7 @@ pub(crate) fn enforce_scoped_import_tags(
     }
     if raw_tags.is_empty() {
         return Ok(principal
-            .allowed_tags
-            .first()
-            .cloned()
+            .first_normalized_allowed_tag()
             .into_iter()
             .collect());
     }

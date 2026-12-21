@@ -151,13 +151,13 @@ pub(crate) async fn persist_logged_in_account(
     } else {
         // 标签隔离主体新登录的主号默认带有「主号」标签，必须按 allows_account 判断并补齐首个授权标签，避免刚登录即不可见
         if principal.is_account_scoped() && !principal.allows_account(&new_acc) {
-            if let Some(first_tag) = principal.allowed_tags.first() {
+            if let Some(first_tag) = principal.first_normalized_allowed_tag() {
                 if !new_acc
                     .tags
                     .iter()
-                    .any(|t| t.trim().eq_ignore_ascii_case(first_tag))
+                    .any(|t| t.trim().trim_start_matches('#').trim().eq_ignore_ascii_case(&first_tag))
                 {
-                    new_acc.tags.push(first_tag.clone());
+                    new_acc.tags.push(first_tag);
                 }
             }
         }

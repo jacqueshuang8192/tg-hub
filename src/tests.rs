@@ -23412,3 +23412,116 @@ fn test_round139_direct_stop_auto_reply_and_tag_normalization() {
     );
     assert_eq!(after_replace, vec!["EU", "已养成熟"]);
 }
+
+#[test]
+fn test_round140_auth_allows_tag_structured_csv_leads_and_restriction_stop_state() {
+    use crate::api::accounts::import_export::enforce_scoped_import_tags;
+    use crate::api::direct::{parse_external_lead_records, split_csv_row};
+    use crate::api::growth::relay_preset_allowed_for_principal;
+    use crate::auth::AuthPrincipal;
+    use crate::models::{RelayPreset, TaskItemRecord};
+    use crate::tasks::workers::restriction_check_final_status;
+    use std::collections::HashSet;
+
+    // 1. AuthPrincipal::allows_tag 与 first_normalized_allowed_tag 统一剥离 `#` 与空白并忽略大小写
+    let scoped = AuthPrincipal {
+        username: "op_vip".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![" #VIP ".into(), "#EU".into()],
+    };
+    assert!(scoped.allows_tag("vip"));
+    assert!(scoped.allows_tag("#EU"));
+    assert!(!scoped.allows_tag("US"));
+    assert!(!scoped.allows_tag(" # "));
+    assert_eq!(scoped.first_normalized_allowed_tag(), Some("VIP".into()));
+    assert_eq!(
+        enforce_scoped_import_tags(&scoped, Vec::new()).unwrap(),
+        vec!["VIP".to_string()]
+    );
+
+    // 2. relay_preset_allowed_for_principal 同步支持 `#` 前缀的 allowed_tags
+    let preset = RelayPreset {
+        id: "rp1".into(),
+        name: "VIP搬运".into(),
+        sources: Vec::new(),
+        targets: Vec::new(),
+        poll_interval_secs: 15,
+        send_interval: 3,
+        send_interval_max: None,
+        include_keywords: Vec::new(),
+        exclude_keywords: Vec::new(),
+        replacements: Vec::new(),
+        strip_links: false,
+        append_footer: String::new(),
+        drop_author: true,
+        ai_rewrite: false,
+        ai_prompt: String::new(),
+        no_webpage: false,
+        silent: false,
+        active_start: None,
+        active_end: None,
+        standby_tag: "vip".into(),
+        backfill_count: 0,
+        skip_forwarded: false,
+        skip_media_only: false,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    assert!(relay_preset_allowed_for_principal(&preset, &scoped, &HashSet::new()));
+    let mut blocked_preset = preset.clone();
+    blocked_preset.standby_tag = "US".into();
+    assert!(!relay_preset_allowed_for_principal(
+        &blocked_preset,
+        &scoped,
+        &HashSet::new()
+    ));
+
+    // 3. RFC 4180 CSV 行拆分与零 RPC 结构化线索导入：
+    //    带 user_id 列的导出 CSV 直接免 RPC 保留 username/name/phone，不重复塞入在线解析队列；
+    //    缺 user_id 的行才进入 usernames 队列，且支持 tg://resolve?domain= 深链
+    assert_eq!(
+        split_csv_row(r#"12345678,alice_vip,"Alice, VIP","+8613800138000""#, ','),
+        vec!["12345678", "alice_vip", "Alice, VIP", "+8613800138000"]
+    );
+    let exported_csv = "\u{feff}user_id,username,name,phone,status\n\
+        123456789,@Alice_Vip,\"Alice, VIP\",'+8613800138000,contacted\n\
+        987654321,bob_trade,Bob,,new\n\
+        ,tg://resolve?domain=charlie_only,Charlie,,new\n";
+    let (direct_leads, online_unames) = parse_external_lead_records(exported_csv);
+    assert_eq!(direct_leads.len(), 2);
+    assert_eq!(direct_leads[0].user_id, 123456789);
+    assert_eq!(direct_leads[0].username, "Alice_Vip");
+    assert_eq!(direct_leads[0].name, "Alice, VIP");
+    assert_eq!(direct_leads[0].phone, "+8613800138000");
+    assert_eq!(direct_leads[1].user_id, 987654321);
+    assert_eq!(direct_leads[1].username, "bob_trade");
+    assert_eq!(online_unames, vec!["charlie_only".to_string()]);
+
+    // 4. 双向检测中途停止记为「未完成」时被归入可重试失败计数
+    let items = vec![
+        TaskItemRecord {
+            task_id: "t1".into(),
+            item_key: "acc:a1".into(),
+            seq: 1,
+            account_label: "a1".into(),
+            target_label: "@SpamBot".into(),
+            state: "正常".into(),
+            note: String::new(),
+            updated_at: String::new(),
+        },
+        TaskItemRecord {
+            task_id: "t1".into(),
+            item_key: "acc:a2".into(),
+            seq: 2,
+            account_label: "a2".into(),
+            target_label: "@SpamBot".into(),
+            state: "未完成".into(),
+            note: "检测已手动停止，未完成".into(),
+            updated_at: String::new(),
+        },
+    ];
+    assert_eq!(restriction_check_final_status(&items), ("完成（有失败）", 1));
+}

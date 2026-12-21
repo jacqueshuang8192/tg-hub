@@ -358,13 +358,7 @@ pub async fn create_task(
         .chars()
         .take(40)
         .collect();
-    if !standby_tag.is_empty()
-        && principal.is_account_scoped()
-        && !principal
-            .allowed_tags
-            .iter()
-            .any(|t| t.trim().eq_ignore_ascii_case(&standby_tag))
-    {
+    if !standby_tag.is_empty() && !principal.allows_tag(&standby_tag) {
         return Err(AppError::forbidden(format!(
             "当前账号无权绑定未授权的热备标签池「#{standby_tag}」"
         )));
@@ -901,11 +895,57 @@ pub async fn save_lead_pool(
     Ok(Json(json!({ "saved": saved, "total": funnel.total, "funnel": funnel })))
 }
 
-/// 从外部粘贴或 CSV 文本中提取去重后的纯数字 `user_id` 与合法 Telegram 用户名。
-///
-/// 若首行包含标准 CSV 表头（如 `user_id` / `username`），则按对应列精准提取避免把状态/备注列误判为用户名；
-/// 否则按行/空白/逗号智能解析 `@username`、`t.me/xxx`、合法裸用户名及正整数 `user_id`。
-pub(crate) fn parse_external_lead_tokens(raw: &str) -> (Vec<i64>, Vec<String>) {
+/// 从外部 CSV 或文本解析出的已带 `user_id` 线索记录（可直接免 RPC 入池并保留 CSV 中的用户名/姓名/手机号）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedDirectLead {
+    pub user_id: i64,
+    pub username: String,
+    pub name: String,
+    pub phone: String,
+}
+
+/// 兼容 RFC 4180 双引号转义的轻量单行 CSV/TSV 拆分器，防止姓名或备注中含逗号导致后续列错位。
+pub(crate) fn split_csv_row(line: &str, delim: char) -> Vec<String> {
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' && cur.trim().is_empty() {
+            cur.clear();
+            in_quotes = true;
+        } else if c == delim {
+            cells.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(c);
+        }
+    }
+    cells.push(cur.trim().to_string());
+    cells
+}
+
+fn clean_external_token_str(raw_tok: &str) -> &str {
+    raw_tok
+        .trim()
+        .trim_matches(|c: char| matches!(c, '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}'))
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim()
+}
+
+fn extract_valid_username_token(raw_tok: &str, allow_bare_word: bool) -> Option<String> {
     const STOPWORDS: &[&str] = &[
         "username", "user_id", "userid", "id", "name", "phone", "status", "tag", "note",
         "source", "source_group", "activity", "premium", "updated_at", "created_at",
@@ -913,6 +953,150 @@ pub(crate) fn parse_external_lead_tokens(raw: &str) -> (Vec<i64>, Vec<String>) {
         "inbound_dm", "manual", "import", "inbox", "true", "false", "yes", "no", "online",
         "offline", "unknown",
     ];
+    let s = clean_external_token_str(raw_tok);
+    if s.is_empty() || s.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let s_lower = s.to_ascii_lowercase();
+    let had_explicit_prefix = s.starts_with('@')
+        || s_lower.starts_with("https://")
+        || s_lower.starts_with("http://")
+        || s_lower.starts_with("www.")
+        || s_lower.starts_with("t.me/")
+        || s_lower.starts_with("telegram.me/")
+        || s_lower.starts_with("telegram.dog/")
+        || s_lower.starts_with("tg://");
+    if !had_explicit_prefix && !allow_bare_word {
+        return None;
+    }
+    let clean = normalize_telegram_username_input(s);
+    let lower = clean.to_ascii_lowercase();
+    if !had_explicit_prefix && STOPWORDS.contains(&lower.as_str()) {
+        return None;
+    }
+    if clean.len() >= 4
+        && clean.len() <= 32
+        && clean.as_bytes()[0].is_ascii_alphabetic()
+        && clean.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        Some(clean)
+    } else {
+        None
+    }
+}
+
+/// 从外部粘贴或 CSV 文本中解析结构化直接线索（已含 `user_id`，免 RPC 入池并保留 CSV 用户名/姓名/手机号）
+/// 以及需在线调用 `ResolveUsername` 的纯 `@username` 列表。
+///
+/// 当 CSV 行同时包含有效 `user_id` 与 `username` 时（例如本系统导出的 `lead-pool.csv`），
+/// 直接以该 `user_id` 入库并保留其 `username` / `name` / `phone`，不再重复将其推入在线解析队列，
+/// 彻底避免重导大份导出 CSV 时触发 50 个用户名在线解析上限或丢弃原有用户名。
+pub(crate) fn parse_external_lead_records(raw: &str) -> (Vec<ParsedDirectLead>, Vec<String>) {
+    let mut seen_ids: HashSet<i64> = HashSet::new();
+    let mut direct_leads: Vec<ParsedDirectLead> = Vec::new();
+    let mut seen_unames: HashSet<String> = HashSet::new();
+    let mut usernames: Vec<String> = Vec::new();
+
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    if let Some(first) = lines.first() {
+        let delim = if first.contains('\t') { '\t' } else { ',' };
+        if first.contains(delim) {
+            let cols: Vec<String> = split_csv_row(first, delim)
+                .into_iter()
+                .map(|c| {
+                    c.trim()
+                        .trim_start_matches('\u{feff}')
+                        .trim_matches('"')
+                        .to_ascii_lowercase()
+                })
+                .collect();
+            let id_col = cols.iter().position(|c| c == "user_id" || c == "userid" || c == "id");
+            let uname_col = cols.iter().position(|c| c == "username" || c == "handle" || c == "link");
+            let name_col = cols.iter().position(|c| c == "name" || c == "full_name" || c == "nickname");
+            let phone_col = cols.iter().position(|c| c == "phone" || c == "mobile");
+            if id_col.is_some() || uname_col.is_some() {
+                for line in lines.iter().skip(1) {
+                    let cells = split_csv_row(line, delim);
+                    let parsed_uid = id_col
+                        .and_then(|ci| cells.get(ci))
+                        .map(|v| clean_external_token_str(v))
+                        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .filter(|&uid| uid >= 10_000);
+                    let parsed_uname = uname_col
+                        .and_then(|cu| cells.get(cu))
+                        .and_then(|v| extract_valid_username_token(v, true));
+                    if let Some(uid) = parsed_uid {
+                        if seen_ids.insert(uid) {
+                            let uname = parsed_uname.unwrap_or_default();
+                            let raw_name = name_col
+                                .and_then(|cn| cells.get(cn))
+                                .map(|s| clean_external_token_str(s).trim_start_matches('\'').trim())
+                                .unwrap_or("");
+                            let clean_name: String = if raw_name.is_empty() {
+                                if uname.is_empty() {
+                                    format!("用户 {uid}")
+                                } else {
+                                    format!("@{uname}")
+                                }
+                            } else {
+                                raw_name.chars().take(120).collect()
+                            };
+                            let clean_phone: String = phone_col
+                                .and_then(|cp| cells.get(cp))
+                                .map(|s| clean_external_token_str(s).trim_start_matches('\'').trim())
+                                .unwrap_or("")
+                                .chars()
+                                .take(40)
+                                .collect();
+                            direct_leads.push(ParsedDirectLead {
+                                user_id: uid,
+                                username: uname,
+                                name: clean_name,
+                                phone: clean_phone,
+                            });
+                        }
+                    } else if let Some(uname) = parsed_uname {
+                        if seen_unames.insert(uname.to_ascii_lowercase()) {
+                            usernames.push(uname);
+                        }
+                    }
+                }
+                return (direct_leads, usernames);
+            }
+        }
+    }
+
+    for token in raw.split(|c: char| matches!(c, '\n' | '\r' | ',' | '，' | ';' | '；' | '\t' | ' ')) {
+        let s = clean_external_token_str(token);
+        if s.is_empty() {
+            continue;
+        }
+        if s.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(uid) = s.parse::<i64>() {
+                if uid >= 10_000 && seen_ids.insert(uid) {
+                    direct_leads.push(ParsedDirectLead {
+                        user_id: uid,
+                        username: String::new(),
+                        name: format!("用户 {uid}"),
+                        phone: String::new(),
+                    });
+                }
+            }
+            continue;
+        }
+        if let Some(uname) = extract_valid_username_token(s, true) {
+            if seen_unames.insert(uname.to_ascii_lowercase()) {
+                usernames.push(uname);
+            }
+        }
+    }
+    (direct_leads, usernames)
+}
+
+/// 从外部粘贴或 CSV 文本中提取去重后的纯数字 `user_id` 与合法 Telegram 用户名（兼容旧版单元测试入口）。
+#[cfg(test)]
+pub(crate) fn parse_external_lead_tokens(raw: &str) -> (Vec<i64>, Vec<String>) {
     let mut seen_ids = HashSet::new();
     let mut ids = Vec::new();
     let mut seen_unames = HashSet::new();
@@ -924,12 +1108,7 @@ pub(crate) fn parse_external_lead_tokens(raw: &str) -> (Vec<i64>, Vec<String>) {
                       ids: &mut Vec<i64>,
                       seen_unames: &mut HashSet<String>,
                       usernames: &mut Vec<String>| {
-        let s = raw_tok
-            .trim()
-            .trim_matches(|c: char| matches!(c, '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}'))
-            .trim_matches('"')
-            .trim_matches('\'')
-            .trim();
+        let s = clean_external_token_str(raw_tok);
         if s.is_empty() {
             return;
         }
@@ -941,29 +1120,10 @@ pub(crate) fn parse_external_lead_tokens(raw: &str) -> (Vec<i64>, Vec<String>) {
             }
             return;
         }
-        let s_lower = s.to_ascii_lowercase();
-        let had_explicit_prefix = s.starts_with('@')
-            || s_lower.starts_with("https://")
-            || s_lower.starts_with("http://")
-            || s_lower.starts_with("www.")
-            || s_lower.starts_with("t.me/")
-            || s_lower.starts_with("telegram.me/")
-            || s_lower.starts_with("telegram.dog/");
-        if !had_explicit_prefix && !allow_bare_word {
-            return;
-        }
-        let clean = normalize_telegram_username_input(s);
-        let lower = clean.to_ascii_lowercase();
-        if !had_explicit_prefix && STOPWORDS.contains(&lower.as_str()) {
-            return;
-        }
-        if clean.len() >= 4
-            && clean.len() <= 32
-            && clean.as_bytes()[0].is_ascii_alphabetic()
-            && clean.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            && seen_unames.insert(lower)
-        {
-            usernames.push(clean);
+        if let Some(clean) = extract_valid_username_token(s, allow_bare_word) {
+            if seen_unames.insert(clean.to_ascii_lowercase()) {
+                usernames.push(clean);
+            }
         }
     };
 
@@ -971,8 +1131,8 @@ pub(crate) fn parse_external_lead_tokens(raw: &str) -> (Vec<i64>, Vec<String>) {
     if let Some(first) = lines.first() {
         let delim = if first.contains('\t') { '\t' } else { ',' };
         if first.contains(delim) {
-            let cols: Vec<String> = first
-                .split(delim)
+            let cols: Vec<String> = split_csv_row(first, delim)
+                .into_iter()
                 .map(|c| {
                     c.trim()
                         .trim_start_matches('\u{feff}')
@@ -984,7 +1144,7 @@ pub(crate) fn parse_external_lead_tokens(raw: &str) -> (Vec<i64>, Vec<String>) {
             let uname_col = cols.iter().position(|c| c == "username" || c == "handle" || c == "link");
             if id_col.is_some() || uname_col.is_some() {
                 for line in lines.iter().skip(1) {
-                    let cells: Vec<&str> = line.split(delim).collect();
+                    let cells = split_csv_row(line, delim);
                     if let Some(ci) = id_col {
                         if let Some(val) = cells.get(ci) {
                             push_token(val, false, &mut seen_ids, &mut ids, &mut seen_unames, &mut usernames);
@@ -1031,18 +1191,18 @@ pub async fn import_lead_pool(
             "单次导入名单文本不能超过 2 MB，请分批导入。",
         ));
     }
-    let (direct_ids, usernames) = parse_external_lead_tokens(&req.text);
-    if direct_ids.is_empty() && usernames.is_empty() {
+    let (direct_leads, usernames) = parse_external_lead_records(&req.text);
+    if direct_leads.is_empty() && usernames.is_empty() {
         return Err(AppError::bad_request(
             "未识别到有效的 @用户名、t.me 链接或用户 ID，请检查名单格式。",
         ));
     }
     if usernames.len() > 50 {
         return Err(AppError::bad_request(
-            "单次在线解析 @用户名上限为 50 个（纯数字 ID 不限），请分批导入以免触发限频。",
+            "单次在线解析 @用户名上限为 50 个（纯数字 ID 或含 user_id 列的 CSV 不受此限），请分批导入以免触发限频。",
         ));
     }
-    if direct_ids.len() > 5000 {
+    if direct_leads.len() > 5000 {
         return Err(AppError::bad_request("单次最多导入 5000 条数字 ID 线索。"));
     }
 
@@ -1064,13 +1224,13 @@ pub async fn import_lead_pool(
     let mut entries: Vec<LeadPoolEntry> = Vec::new();
     let mut seen_uid: HashSet<i64> = HashSet::new();
 
-    for uid in &direct_ids {
-        if seen_uid.insert(*uid) {
+    for dl in &direct_leads {
+        if seen_uid.insert(dl.user_id) {
             entries.push(LeadPoolEntry {
-                user_id: *uid,
-                username: String::new(),
-                name: format!("用户 {uid}"),
-                phone: String::new(),
+                user_id: dl.user_id,
+                username: dl.username.clone(),
+                name: dl.name.clone(),
+                phone: dl.phone.clone(),
                 source_group: "外部名单导入".into(),
                 source: "import".into(),
                 last_seen_label: "未知".into(),
@@ -1148,6 +1308,14 @@ pub async fn import_lead_pool(
             .await
             {
                 Ok(Ok(Some(grammers_client::peer::Peer::User(u)))) => {
+                    if u.is_bot() {
+                        failed_usernames.push(format!("@{uname}（目标为机器人账号，已跳过）"));
+                        continue;
+                    }
+                    if u.deleted() {
+                        failed_usernames.push(format!("@{uname}（目标账号已注销，已跳过）"));
+                        continue;
+                    }
                     if let Some(uid) = u.id().bare_id() {
                         if seen_uid.insert(uid) {
                             let full_name = u.full_name();
@@ -1247,7 +1415,7 @@ pub async fn import_lead_pool(
         "成功",
         &format!(
             "入池 {imported} 条（直接 ID {}，解析 @用户名 {}，失败 {}）",
-            direct_ids.len(),
+            direct_leads.len(),
             resolved_usernames,
             failed_usernames.len()
         ),
@@ -1267,7 +1435,7 @@ pub async fn import_lead_pool(
     }
     Ok(Json(json!({
         "imported": imported,
-        "direct_ids": direct_ids.len(),
+        "direct_ids": direct_leads.len(),
         "resolved_usernames": resolved_usernames,
         "failed_usernames": failed_usernames,
         "total": funnel.total,
@@ -1561,47 +1729,63 @@ pub async fn export_lead_pool_csv(
     Query(q): Query<LeadPoolQuery>,
 ) -> AppResult<impl IntoResponse> {
     let storage = state.storage.clone();
-    let (csv, exported_count) = tokio::task::spawn_blocking(move || -> AppResult<(String, usize)> {
-        let rows = filter_lead_pool_entries(&storage, &q, 50_000)?;
-        let count = rows.len();
-        let mut out = String::from("\u{feff}user_id,username,name,phone,source_group,source,activity,premium,tag,status,follow_up_count,last_contacted_at,last_variant,note,updated_at\n");
-        for r in rows {
-            out.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
-                r.user_id,
-                csv_escape_cell(&r.username),
-                csv_escape_cell(&r.name),
-                csv_escape_cell(&r.phone),
-                csv_escape_cell(&r.source_group),
-                csv_escape_cell(&r.source),
-                csv_escape_cell(&r.last_seen_label),
-                if r.is_premium { "yes" } else { "no" },
-                csv_escape_cell(&r.tag),
-                csv_escape_cell(&r.status),
-                r.follow_up_count,
-                csv_escape_cell(&r.last_contacted_at),
-                csv_escape_cell(&r.last_variant),
-                csv_escape_cell(&r.note),
-                csv_escape_cell(&r.updated_at),
-            ));
-        }
-        Ok((out, count))
-    })
-    .await
-    .map_err(|e| AppError::internal(format!("导出线索池 CSV 线程异常: {e}")))??;
+    let (csv, exported_count, truncated) =
+        tokio::task::spawn_blocking(move || -> AppResult<(String, usize, bool)> {
+            let mut rows = filter_lead_pool_entries(&storage, &q, 50_001)?;
+            let truncated = rows.len() > 50_000;
+            if truncated {
+                rows.truncate(50_000);
+            }
+            let count = rows.len();
+            let mut out = String::from("\u{feff}user_id,username,name,phone,source_group,source,activity,premium,tag,status,follow_up_count,last_contacted_at,last_variant,note,updated_at\n");
+            for r in rows {
+                out.push_str(&format!(
+                    "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                    r.user_id,
+                    csv_escape_cell(&r.username),
+                    csv_escape_cell(&r.name),
+                    csv_escape_cell(&r.phone),
+                    csv_escape_cell(&r.source_group),
+                    csv_escape_cell(&r.source),
+                    csv_escape_cell(&r.last_seen_label),
+                    if r.is_premium { "yes" } else { "no" },
+                    csv_escape_cell(&r.tag),
+                    csv_escape_cell(&r.status),
+                    r.follow_up_count,
+                    csv_escape_cell(&r.last_contacted_at),
+                    csv_escape_cell(&r.last_variant),
+                    csv_escape_cell(&r.note),
+                    csv_escape_cell(&r.updated_at),
+                ));
+            }
+            Ok((out, count, truncated))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("导出线索池 CSV 线程异常: {e}")))??;
     state.tasks.append_audit_log(
         "-",
         "导出线索池 CSV",
         "成功",
-        &format!("共导出 {exported_count} 条线索记录"),
+        &format!(
+            "共导出 {exported_count} 条线索记录{}",
+            if truncated { "（已达 50000 条单次导出上限）" } else { "" }
+        ),
         &principal.username,
     );
     Ok((
         [
-            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
             (
                 header::CONTENT_DISPOSITION,
-                "attachment; filename=\"lead-pool.csv\"",
+                "attachment; filename=\"lead-pool.csv\"".to_string(),
+            ),
+            (
+                header::HeaderName::from_static("x-exported-count"),
+                exported_count.to_string(),
+            ),
+            (
+                header::HeaderName::from_static("x-truncated"),
+                if truncated { "true" } else { "false" }.to_string(),
             ),
         ],
         csv,
@@ -1713,7 +1897,7 @@ pub async fn save_auto_reply_rule(
             "请填写回复文案或上传配图/附件（或启用 AI 智能回复）",
         ));
     }
-    let match_mode = match req.match_mode.as_str() {
+    let match_mode = match req.match_mode.trim().to_ascii_lowercase().as_str() {
         "regex" => "regex".to_string(),
         "any" => "any".to_string(),
         _ => "contains".to_string(),
@@ -1723,7 +1907,14 @@ pub async fn save_auto_reply_rule(
         .keywords
         .into_iter()
         .map(|s| s.trim().chars().take(200).collect::<String>())
-        .filter(|s| !s.is_empty() && seen_kw.insert(s.clone()))
+        .filter(|s| {
+            let dedup_key = if match_mode == "regex" {
+                s.clone()
+            } else {
+                s.to_lowercase()
+            };
+            !s.is_empty() && seen_kw.insert(dedup_key)
+        })
         .take(100)
         .collect();
     if match_mode != "any" && keywords.is_empty() {
@@ -1734,7 +1925,7 @@ pub async fn save_auto_reply_rule(
         .exclude_keywords
         .into_iter()
         .map(|s| s.trim().chars().take(200).collect::<String>())
-        .filter(|s| !s.is_empty() && seen_ex.insert(s.clone()))
+        .filter(|s| !s.is_empty() && seen_ex.insert(s.to_lowercase()))
         .take(100)
         .collect();
     if match_mode == "regex" {
@@ -1775,13 +1966,15 @@ pub async fn save_auto_reply_rule(
         .as_ref()
         .map(|r| r.auto_assign_to.clone())
         .unwrap_or_default();
-    let parse_mode = match req.parse_mode.trim() {
+    let parse_mode = match req.parse_mode.trim().to_ascii_lowercase().as_str() {
         "markdown" => "markdown".to_string(),
         "html" => "html".to_string(),
         _ => "plain".to_string(),
     };
-    let auto_lead_status = match req.auto_lead_status.trim() {
-        "contacted" | "replied" | "converted" => req.auto_lead_status.trim().to_string(),
+    let auto_lead_status = match req.auto_lead_status.trim().to_ascii_lowercase().as_str() {
+        "contacted" => "contacted".to_string(),
+        "replied" => "replied".to_string(),
+        "converted" => "converted".to_string(),
         _ => String::new(),
     };
     let auto_lead_tag: String = req
@@ -2332,13 +2525,7 @@ pub async fn start_auto_reply_task(
         .chars()
         .take(40)
         .collect();
-    if !standby_tag.is_empty()
-        && principal.is_account_scoped()
-        && !principal
-            .allowed_tags
-            .iter()
-            .any(|t| t.trim().eq_ignore_ascii_case(&standby_tag))
-    {
+    if !standby_tag.is_empty() && !principal.allows_tag(&standby_tag) {
         return Err(AppError::forbidden(format!(
             "当前账号无权绑定未授权的热备标签池「#{standby_tag}」"
         )));

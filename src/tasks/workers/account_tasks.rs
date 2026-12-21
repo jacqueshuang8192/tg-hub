@@ -285,8 +285,18 @@ pub(super) async fn run_restriction_check(
                 acc.phone
             };
 
-            mgr.record_item(&task_id, &key, idx as i64, &label, "@SpamBot", &res.status, &res.note);
-            mgr.append_log(&log_phone, "双向检测", &res.status, &res.note);
+            let item_state = if res.status == "已停止" {
+                "未完成"
+            } else {
+                res.status.as_str()
+            };
+            let item_note = if res.status == "已停止" && res.note.trim().is_empty() {
+                "检测已手动停止，未完成"
+            } else {
+                res.note.as_str()
+            };
+            mgr.record_item(&task_id, &key, idx as i64, &label, "@SpamBot", item_state, item_note);
+            mgr.append_log(&log_phone, "双向检测", item_state, item_note);
             let mut t = lock_or_recover(&task_lock);
             mgr.recount_task_from_items(&mut t);
             t.summary = format!("已检测 {} / {} 个账号", t.processed, t.total);

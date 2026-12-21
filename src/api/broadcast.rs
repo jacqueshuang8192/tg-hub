@@ -302,13 +302,7 @@ pub async fn create_task(
         .chars()
         .take(40)
         .collect();
-    if !standby_tag.is_empty()
-        && principal.is_account_scoped()
-        && !principal
-            .allowed_tags
-            .iter()
-            .any(|t| t.trim().eq_ignore_ascii_case(&standby_tag))
-    {
+    if !standby_tag.is_empty() && !principal.allows_tag(&standby_tag) {
         return Err(AppError::forbidden(format!(
             "当前账号无权绑定未授权的热备标签池「#{standby_tag}」"
         )));

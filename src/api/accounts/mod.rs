@@ -499,14 +499,7 @@ pub fn ensure_scoped_tags_retained(
     if !principal.is_account_scoped() {
         return Ok(());
     }
-    let has_allowed = next_tags.iter().any(|t| {
-        let norm_t = t.trim().trim_start_matches('#').trim();
-        !norm_t.is_empty()
-            && principal.allowed_tags.iter().any(|allowed| {
-                let norm_a = allowed.trim().trim_start_matches('#').trim();
-                !norm_a.is_empty() && norm_a.eq_ignore_ascii_case(norm_t)
-            })
-    });
+    let has_allowed = next_tags.iter().any(|t| principal.allows_tag(t));
     if !has_allowed {
         return Err(AppError::forbidden(format!(
             "账号标签隔离模式下，修改后至少须保留一个授权标签（{}），防止账号脱离当前分组视野",

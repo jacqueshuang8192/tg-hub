@@ -44,11 +44,19 @@ watch(
 function onLoadImportFile(e: Event) {
   const f = (e.target as HTMLInputElement).files?.[0]
   if (!f) return
+  if (f.size > 2 * 1024 * 1024) {
+    toast('名单文件请勿超过 2 MB，请分批导入', 'error')
+    ;(e.target as HTMLInputElement).value = ''
+    return
+  }
   const reader = new FileReader()
   reader.onload = () => {
     const content = typeof reader.result === 'string' ? reader.result : ''
     importText.value = importText.value.trim() ? `${importText.value.trim()}\n${content}` : content
     toast(`已载入文件 ${f.name}`, 'info')
+  }
+  reader.onerror = () => {
+    toast('读取名单文件失败，请确认文件编码为 UTF-8', 'error')
   }
   reader.readAsText(f)
   ;(e.target as HTMLInputElement).value = ''
@@ -104,7 +112,7 @@ async function submitImportLeads() {
         </label>
       </div>
       <p class="text-xs text-[var(--muted)]">
-        支持粘贴多行 <code>@username</code>、<code>https://t.me/xxx</code>、纯数字 <code>user_id</code> 或导出 CSV 内容；若包含 @用户名将通过所选健康号在线解析补全真实 ID 与昵称（单次上限 50 个用户名，已转化老客户进度绝不被覆盖）。
+        支持粘贴多行 <code>@username</code>、<code>https://t.me/xxx</code>、纯数字 <code>user_id</code> 或导出 CSV 内容；带 <code>user_id</code> 列的 CSV 将直接免 RPC 导入并保留用户名/姓名/手机号（上限 5000 条），纯 @用户名将在线解析补全 ID 并自动跳过机器人/注销号（单次上限 50 个，已转化客户进度绝不被覆盖）。
       </p>
       <textarea
         v-model="importText"

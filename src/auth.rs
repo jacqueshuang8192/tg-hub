@@ -186,19 +186,37 @@ impl AuthPrincipal {
         self.role != "admin" && !self.allowed_tags.is_empty()
     }
 
+    /// 判断指定分组标签（自动剥离前导 `#` 与空白并忽略大小写）是否位于当前主体的授权标签白名单内。
+    /// 非标签隔离模式（`admin` 或空 `allowed_tags`）恒返回 `true`；空标签恒返回 `false`。
+    pub fn allows_tag(&self, raw_tag: &str) -> bool {
+        let needle = raw_tag.trim().trim_start_matches('#').trim();
+        if needle.is_empty() {
+            return false;
+        }
+        if !self.is_account_scoped() {
+            return true;
+        }
+        self.allowed_tags.iter().any(|allowed| {
+            let norm = allowed.trim().trim_start_matches('#').trim();
+            !norm.is_empty() && norm.eq_ignore_ascii_case(needle)
+        })
+    }
+
+    /// 返回当前标签隔离主体的首个规范化授权标签（已剥离前导 `#` 与空白），用于导入/在线登录兜底归组。
+    pub fn first_normalized_allowed_tag(&self) -> Option<String> {
+        self.allowed_tags
+            .iter()
+            .map(|t| t.trim().trim_start_matches('#').trim())
+            .find(|t| !t.is_empty())
+            .map(String::from)
+    }
+
     /// 判断当前主体是否有权查看/操作指定 Telegram 账号。
     pub fn allows_account(&self, acc: &crate::models::AccountRecord) -> bool {
         if !self.is_account_scoped() {
             return true;
         }
-        acc.tags.iter().any(|t| {
-            let tl = t.trim().trim_start_matches('#').trim();
-            !tl.is_empty()
-                && self.allowed_tags.iter().any(|allowed| {
-                    let al = allowed.trim().trim_start_matches('#').trim();
-                    !al.is_empty() && al.eq_ignore_ascii_case(tl)
-                })
-        })
+        acc.tags.iter().any(|t| self.allows_tag(t))
     }
 
     /// 校验单个账号访问权限，越权时返回 `403 Forbidden`。
