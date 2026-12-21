@@ -578,20 +578,23 @@ impl Storage {
     pub fn build_backup_zip_for_config(&self, cfg: &AppConfig) -> AppResult<Vec<u8>> {
         match &self.backend {
             DbBackend::Sqlite(s) => {
-                let tmp = std::env::temp_dir()
-                    .join(format!("tg_panel_bak_{}", uuid::Uuid::new_v4()));
-                let _ = std::fs::create_dir_all(&tmp);
+                struct TempDirGuard(PathBuf);
+                impl Drop for TempDirGuard {
+                    fn drop(&mut self) {
+                        let _ = std::fs::remove_dir_all(&self.0);
+                    }
+                }
+                let tmp = Self::create_private_temp_dir("tg_panel_bak")?;
+                let _tmp_guard = TempDirGuard(tmp.clone());
                 let snap_panel = tmp.join("panel.sqlite3");
                 let snap_dedup = tmp.join("detection_sent.sqlite3");
-                let res = if s.snapshot_databases_to(&snap_panel, &snap_dedup).is_ok() {
+                if s.snapshot_databases_to(&snap_panel, &snap_dedup).is_ok() {
                     build_backup_zip(&snap_panel, &snap_dedup, &cfg.logs_path())
                 } else {
                     // 回退：刷新 WAL 后直接读取主数据库文件
                     let _ = s.checkpoint_wal();
                     build_backup_zip(&cfg.db_path(), &cfg.dedup_db_path(), &cfg.logs_path())
-                };
-                let _ = std::fs::remove_dir_all(&tmp);
-                res
+                }
             }
             DbBackend::Mysql(mysql) => {
                 let settings = mysql.get_settings()?;
@@ -1118,7 +1121,7 @@ impl Storage {
     }
 
     /// 清理待恢复的全局设置：拦截恶意 SSRF Webhook、非法 Bot Token、异常代理配置及越界间隔/缓存参数。
-    fn sanitize_restored_settings(mut settings: AppSettings) -> AppSettings {
+    pub(crate) fn sanitize_restored_settings(mut settings: AppSettings) -> AppSettings {
         settings.proxy_mode = settings.proxy_mode.trim().to_ascii_lowercase();
         if !matches!(settings.proxy_mode.as_str(), "direct" | "proxy") {
             settings.proxy_mode = "direct".to_string();
@@ -1338,7 +1341,7 @@ impl Storage {
     }
 
     /// 过滤备份中的非法代理池节点（防止篡改备份注入非法端口或含控制字符的主机地址）。
-    fn filter_valid_restored_proxies(entries: Vec<ProxyPoolEntry>) -> Vec<ProxyPoolEntry> {
+    pub(crate) fn filter_valid_restored_proxies(entries: Vec<ProxyPoolEntry>) -> Vec<ProxyPoolEntry> {
         entries
             .into_iter()
             .filter(|p| {
@@ -1371,7 +1374,7 @@ impl Storage {
     }
 
     /// 规范化待恢复的 CRM 线索记录（剔除非法 `user_id` 并约束状态枚举）。
-    fn sanitize_restored_leads(entries: Vec<LeadPoolEntry>) -> Vec<LeadPoolEntry> {
+    pub(crate) fn sanitize_restored_leads(entries: Vec<LeadPoolEntry>) -> Vec<LeadPoolEntry> {
         entries
             .into_iter()
             .filter(|e| e.user_id > 0)
@@ -1388,7 +1391,7 @@ impl Storage {
     }
 
     /// 规范化待恢复的客服会话备注（要求 `account_id` 非空且 `dialog_id != 0`，约束状态枚举与 `history.rs` 一致：`open` / `following` / `resolved`）。
-    fn sanitize_restored_dialog_note(mut dn: DialogNoteRecord) -> Option<DialogNoteRecord> {
+    pub(crate) fn sanitize_restored_dialog_note(mut dn: DialogNoteRecord) -> Option<DialogNoteRecord> {
         dn.account_id = dn.account_id.trim().to_string();
         if dn.account_id.is_empty() || dn.dialog_id == 0 {
             return None;
@@ -1400,7 +1403,7 @@ impl Storage {
     }
 
     /// 规范化待恢复的群发目标预设（剔除空 ID/名称与 `group_id == 0`/空账号无效目标，清洗非法 `topic_id <= 0` 并限制目标数上限）。
-    fn sanitize_restored_target_preset(mut preset: TargetPreset) -> Option<TargetPreset> {
+    pub(crate) fn sanitize_restored_target_preset(mut preset: TargetPreset) -> Option<TargetPreset> {
         preset.id = preset.id.trim().to_string();
         preset.name = preset.name.trim().to_string();
         if preset.id.is_empty() || preset.name.is_empty() {
@@ -1560,7 +1563,9 @@ impl Storage {
         if let Some(b) = dedup_bytes {
             std::fs::write(&dedup_path, b)?;
         }
-        let snap = SqliteStore::read_snapshot(&db_path, &dedup_path, &logs_path)?;
+        let snap = SqliteStore::read_snapshot(&db_path, &dedup_path, &logs_path).map_err(|e| {
+            AppError::bad_request(format!("备份 ZIP 中的 SQLite 数据库文件损坏或不可读: {e}"))
+        })?;
         drop(_tmp_guard);
 
         report.has_settings = snap.app_settings.is_some();
@@ -1861,7 +1866,9 @@ impl Storage {
             std::fs::write(&dedup_path, b)?;
         }
 
-        let snap = SqliteStore::read_snapshot(&db_path, &dedup_path, &logs_path)?;
+        let snap = SqliteStore::read_snapshot(&db_path, &dedup_path, &logs_path).map_err(|e| {
+            AppError::bad_request(format!("备份 ZIP 中的 SQLite 数据库文件损坏或不可读: {e}"))
+        })?;
         drop(_tmp_guard);
 
         if let Some(s) = snap.app_settings {

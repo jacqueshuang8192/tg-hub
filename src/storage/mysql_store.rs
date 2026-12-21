@@ -491,7 +491,8 @@ impl MysqlStore {
 
     fn run_crash_recovery(conn: &mut PooledConn) -> AppResult<()> {
         let now = now_str();
-        conn.exec_drop(
+        let mut tx = conn.start_transaction(TxOpts::default())?;
+        tx.exec_drop(
             "UPDATE task_items ti
              INNER JOIN tasks t ON ti.task_id = t.id
              SET ti.state = '结果未知',
@@ -502,7 +503,7 @@ impl MysqlStore {
             (&now,),
         )?;
         // 连接/准备阶段尚未发起实际发送的明细重置为「未完成」，避免永久卡在「准备中」并支持安全续跑
-        conn.exec_drop(
+        tx.exec_drop(
             "UPDATE task_items ti
              INNER JOIN tasks t ON ti.task_id = t.id
              SET ti.state = '未完成',
@@ -512,7 +513,7 @@ impl MysqlStore {
                AND t.status IN ('执行中', '正在停止')",
             (&now,),
         )?;
-        conn.exec_drop(
+        tx.exec_drop(
             "UPDATE tasks
              SET status = '已中断，待继续',
                  countdown = '',
@@ -520,6 +521,7 @@ impl MysqlStore {
              WHERE status IN ('执行中', '正在停止')",
             (&now,),
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -546,14 +548,17 @@ impl MysqlStore {
             "accounts",
             "tasks",
             "task_items",
-            "dedup_entries",
+            "dedup_recipients",
             "task_logs",
             "lead_pool",
             "dialog_notes",
             "proxy_pool",
+            "account_daily_quotas",
             "scheduled_jobs",
             "auto_reply_rules",
             "knowledge_base",
+            "panel_users",
+            "api_keys",
         ];
         let mut optimized = 0usize;
         for tbl in core_tables {
@@ -968,27 +973,34 @@ impl MysqlStore {
     }
 
     pub fn delete_accounts(&self, ids: &[String]) -> AppResult<usize> {
-        if ids.is_empty() {
+        let clean_ids: Vec<&str> = ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if clean_ids.is_empty() {
             return Ok(0);
         }
-        // 使用单事务原子批量删除账号、已加群缓存、每日配额、收件箱标注与自动回复冷却记录，避免孤儿数据与幽灵坐席负载
+        // 按每 500 个账号分批事务原子删除账号、已加群缓存、每日配额、收件箱标注与自动回复冷却记录，避免大批量长事务锁表与孤儿数据
         let mut conn = self.conn()?;
-        let mut tx = conn.start_transaction(TxOpts::default())?;
-        let del_acc = tx.prep("DELETE FROM accounts WHERE id = ?")?;
-        let del_grp = tx.prep("DELETE FROM joined_groups_cache WHERE account_id = ?")?;
-        let del_quota = tx.prep("DELETE FROM account_daily_quotas WHERE account_id = ?")?;
-        let del_notes = tx.prep("DELETE FROM dialog_notes WHERE account_id = ?")?;
-        let del_cd = tx.prep("DELETE FROM auto_reply_cooldowns WHERE account_id = ?")?;
         let mut count = 0usize;
-        for id in ids {
-            tx.exec_drop(&del_acc, (id,))?;
-            count += tx.affected_rows() as usize;
-            tx.exec_drop(&del_grp, (id,))?;
-            tx.exec_drop(&del_quota, (id,))?;
-            tx.exec_drop(&del_notes, (id,))?;
-            tx.exec_drop(&del_cd, (id,))?;
+        for chunk in clean_ids.chunks(500) {
+            let mut tx = conn.start_transaction(TxOpts::default())?;
+            let del_acc = tx.prep("DELETE FROM accounts WHERE id = ?")?;
+            let del_grp = tx.prep("DELETE FROM joined_groups_cache WHERE account_id = ?")?;
+            let del_quota = tx.prep("DELETE FROM account_daily_quotas WHERE account_id = ?")?;
+            let del_notes = tx.prep("DELETE FROM dialog_notes WHERE account_id = ?")?;
+            let del_cd = tx.prep("DELETE FROM auto_reply_cooldowns WHERE account_id = ?")?;
+            for &id in chunk {
+                tx.exec_drop(&del_acc, (id,))?;
+                count += tx.affected_rows() as usize;
+                tx.exec_drop(&del_grp, (id,))?;
+                tx.exec_drop(&del_quota, (id,))?;
+                tx.exec_drop(&del_notes, (id,))?;
+                tx.exec_drop(&del_cd, (id,))?;
+            }
+            tx.commit()?;
         }
-        tx.commit()?;
         Ok(count)
     }
 
@@ -1534,13 +1546,19 @@ impl MysqlStore {
 
     pub fn dedup_stats(&self) -> AppResult<(usize, usize)> {
         let mut conn = self.conn()?;
-        let sent: i64 = conn
-            .query_first("SELECT COUNT(*) FROM dedup_recipients WHERE status='sent'")?
-            .unwrap_or(0);
-        let pending: i64 = conn
-            .query_first("SELECT COUNT(*) FROM dedup_recipients WHERE status!='sent'")?
-            .unwrap_or(0);
-        Ok((sent.max(0) as usize, pending.max(0) as usize))
+        let rows: Vec<(String, i64)> =
+            conn.query("SELECT status, COUNT(*) FROM dedup_recipients GROUP BY status")?;
+        let mut sent = 0usize;
+        let mut pending = 0usize;
+        for (st, cnt) in rows {
+            let c = cnt.max(0) as usize;
+            if st == "sent" {
+                sent = sent.saturating_add(c);
+            } else {
+                pending = pending.saturating_add(c);
+            }
+        }
+        Ok((sent, pending))
     }
 
     pub fn dedup_clear(&self) -> AppResult<usize> {
@@ -2515,69 +2533,71 @@ impl MysqlStore {
             return Ok(0);
         }
         let mut conn = self.conn()?;
-        let mut tx = conn.start_transaction(TxOpts::default())?;
-        let stmt = tx.prep(
-            "INSERT INTO proxy_pool(
-                id, name, proxy_type, addr, port, username, password,
-                status, latency_ms, last_checked_at, last_error, note, created_at, updated_at
-             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-             ON DUPLICATE KEY UPDATE
-                name = ?,
-                proxy_type = ?,
-                addr = ?,
-                port = ?,
-                username = ?,
-                password = ?,
-                status = ?,
-                latency_ms = ?,
-                last_checked_at = ?,
-                last_error = ?,
-                note = ?,
-                updated_at = ?",
-        )?;
         let mut count = 0usize;
-        for e in entries {
-            let safe_name = truncate_chars(&e.name, 128);
-            let safe_pt = e.proxy_type.as_str().to_string();
-            let safe_addr = truncate_chars(&e.addr, 255);
-            let safe_user = truncate_chars(&e.username, 191);
-            let safe_pass = truncate_chars(&e.password, 255);
-            let safe_status = truncate_chars(&e.status, 32);
-            let safe_err = truncate_chars(&e.last_error, 255);
-            let safe_note = truncate_chars(&e.note, 255);
-            let params: Vec<Value> = vec![
-                truncate_chars(&e.id, 64).into(),
-                safe_name.clone().into(),
-                safe_pt.clone().into(),
-                safe_addr.clone().into(),
-                (e.port as i64).into(),
-                safe_user.clone().into(),
-                safe_pass.clone().into(),
-                safe_status.clone().into(),
-                (e.latency_ms as i64).into(),
-                e.last_checked_at.clone().into(),
-                safe_err.clone().into(),
-                safe_note.clone().into(),
-                e.created_at.clone().into(),
-                e.updated_at.clone().into(),
-                // ON DUPLICATE KEY UPDATE params:
-                safe_name.into(),
-                safe_pt.into(),
-                safe_addr.into(),
-                (e.port as i64).into(),
-                safe_user.into(),
-                safe_pass.into(),
-                safe_status.into(),
-                (e.latency_ms as i64).into(),
-                e.last_checked_at.clone().into(),
-                safe_err.into(),
-                safe_note.into(),
-                e.updated_at.clone().into(),
-            ];
-            tx.exec_drop(&stmt, params)?;
-            count += 1;
+        for chunk in entries.chunks(500) {
+            let mut tx = conn.start_transaction(TxOpts::default())?;
+            let stmt = tx.prep(
+                "INSERT INTO proxy_pool(
+                    id, name, proxy_type, addr, port, username, password,
+                    status, latency_ms, last_checked_at, last_error, note, created_at, updated_at
+                 ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 ON DUPLICATE KEY UPDATE
+                    name = ?,
+                    proxy_type = ?,
+                    addr = ?,
+                    port = ?,
+                    username = ?,
+                    password = ?,
+                    status = ?,
+                    latency_ms = ?,
+                    last_checked_at = ?,
+                    last_error = ?,
+                    note = ?,
+                    updated_at = ?",
+            )?;
+            for e in chunk {
+                let safe_name = truncate_chars(&e.name, 128);
+                let safe_pt = e.proxy_type.as_str().to_string();
+                let safe_addr = truncate_chars(&e.addr, 255);
+                let safe_user = truncate_chars(&e.username, 191);
+                let safe_pass = truncate_chars(&e.password, 255);
+                let safe_status = truncate_chars(&e.status, 32);
+                let safe_err = truncate_chars(&e.last_error, 255);
+                let safe_note = truncate_chars(&e.note, 255);
+                let params: Vec<Value> = vec![
+                    truncate_chars(&e.id, 64).into(),
+                    safe_name.clone().into(),
+                    safe_pt.clone().into(),
+                    safe_addr.clone().into(),
+                    (e.port as i64).into(),
+                    safe_user.clone().into(),
+                    safe_pass.clone().into(),
+                    safe_status.clone().into(),
+                    (e.latency_ms as i64).into(),
+                    e.last_checked_at.clone().into(),
+                    safe_err.clone().into(),
+                    safe_note.clone().into(),
+                    e.created_at.clone().into(),
+                    e.updated_at.clone().into(),
+                    // ON DUPLICATE KEY UPDATE params:
+                    safe_name.into(),
+                    safe_pt.into(),
+                    safe_addr.into(),
+                    (e.port as i64).into(),
+                    safe_user.into(),
+                    safe_pass.into(),
+                    safe_status.into(),
+                    (e.latency_ms as i64).into(),
+                    e.last_checked_at.clone().into(),
+                    safe_err.into(),
+                    safe_note.into(),
+                    e.updated_at.clone().into(),
+                ];
+                tx.exec_drop(&stmt, params)?;
+                count += 1;
+            }
+            tx.commit()?;
         }
-        tx.commit()?;
         Ok(count)
     }
 
@@ -2877,8 +2897,9 @@ impl MysqlStore {
     ) -> AppResult<SqliteMigrationReport> {
         let mut report = SqliteMigrationReport::default();
 
-        if let Some(ref s) = snap.app_settings {
-            self.save_settings(s)?;
+        if let Some(s) = snap.app_settings {
+            let safe_s = Storage::sanitize_restored_settings(s);
+            self.save_settings(&safe_s)?;
             report.settings += 1;
         }
         if let Some(ref hash) = snap.admin_password_hash {
@@ -2899,12 +2920,22 @@ impl MysqlStore {
         }
 
         for tpl in &snap.templates {
+            if tpl.id.trim().is_empty()
+                || tpl.name.trim().is_empty()
+                || tpl.content.trim().is_empty()
+            {
+                continue;
+            }
             self.upsert_template(tpl)?;
             report.templates += 1;
         }
 
-        for preset in &snap.target_presets {
-            self.upsert_target_preset(preset)?;
+        for preset in snap
+            .target_presets
+            .into_iter()
+            .filter_map(Storage::sanitize_restored_target_preset)
+        {
+            self.upsert_target_preset(&preset)?;
             report.target_presets += 1;
         }
 
@@ -2918,17 +2949,22 @@ impl MysqlStore {
             report.auto_reply_rules += 1;
         }
 
-        for user in &snap.panel_users {
-            if !Storage::is_restored_panel_user_valid(user, admin_username) {
+        for user in snap.panel_users {
+            let mut clean_user = user;
+            clean_user.username = clean_user.username.trim().to_string();
+            if !Storage::is_restored_panel_user_valid(&clean_user, admin_username) {
                 continue;
             }
-            if let Ok(Some(existing)) = self.get_panel_user_by_username(user.username.trim()) {
-                if existing.id != user.id {
+            if let Ok(Some(existing)) = self.get_panel_user_by_username(&clean_user.username) {
+                if existing.id != clean_user.id {
                     continue;
                 }
             }
-            let mut clean_user = user.clone();
-            clean_user.allowed_tags = Storage::normalize_restored_tags(clean_user.allowed_tags);
+            clean_user.allowed_tags = if clean_user.role == "admin" {
+                Vec::new()
+            } else {
+                Storage::normalize_restored_tags(clean_user.allowed_tags)
+            };
             self.upsert_panel_user(&clean_user)?;
             report.panel_users += 1;
         }
@@ -3029,28 +3065,45 @@ impl MysqlStore {
             }
         }
 
-        if !snap.lead_pool.is_empty() {
-            report.lead_pool += self.upsert_leads(&snap.lead_pool).unwrap_or(0);
+        let clean_leads = Storage::sanitize_restored_leads(snap.lead_pool);
+        if !clean_leads.is_empty() {
+            report.lead_pool += self.upsert_leads(&clean_leads).unwrap_or(0);
         }
-        for dn in &snap.dialog_notes {
-            if !dn.account_id.trim().is_empty() && self.upsert_dialog_note(dn).is_ok() {
+        for dn in snap
+            .dialog_notes
+            .into_iter()
+            .filter_map(Storage::sanitize_restored_dialog_note)
+        {
+            if self.upsert_dialog_note(&dn).is_ok() {
                 report.dialog_notes += 1;
             }
         }
-        if !snap.proxy_pool.is_empty() {
-            report.proxy_pool += self.upsert_proxy_pool_entries(&snap.proxy_pool).unwrap_or(0);
+        let valid_proxies = Storage::filter_valid_restored_proxies(snap.proxy_pool);
+        if !valid_proxies.is_empty() {
+            report.proxy_pool += self.upsert_proxy_pool_entries(&valid_proxies).unwrap_or(0);
         }
-        for kb in &snap.knowledge_base {
-            if self.upsert_kb_entry(kb).is_ok() {
+        for mut kb in snap.knowledge_base {
+            if kb.id.trim().is_empty()
+                || kb.title.trim().is_empty()
+                || kb.content.trim().is_empty()
+            {
+                continue;
+            }
+            kb.priority = kb.priority.clamp(1, 999);
+            if self.upsert_kb_entry(&kb).is_ok() {
                 report.knowledge_base += 1;
             }
         }
-        for k in &snap.api_keys {
-            if !Storage::is_restored_api_key_valid(k) {
+        for mut clean_key in snap.api_keys {
+            clean_key.key_hash = clean_key.key_hash.trim().to_string();
+            if clean_key.id.trim().is_empty() || !Storage::is_restored_api_key_valid(&clean_key) {
                 continue;
             }
-            let mut clean_key = k.clone();
-            clean_key.allowed_tags = Storage::normalize_restored_tags(clean_key.allowed_tags);
+            clean_key.allowed_tags = if clean_key.role == "admin" {
+                Vec::new()
+            } else {
+                Storage::normalize_restored_tags(clean_key.allowed_tags)
+            };
             if self.upsert_api_key(&clean_key).is_ok() {
                 report.api_keys += 1;
             }
@@ -3066,6 +3119,9 @@ impl MysqlStore {
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
             for p in &snap.relay_presets {
+                if p.id.trim().is_empty() || p.name.trim().is_empty() {
+                    continue;
+                }
                 if let Some(pos) = merged.iter().position(|x| x.id == p.id) {
                     merged[pos] = p.clone();
                 } else {
@@ -3092,6 +3148,9 @@ impl MysqlStore {
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
             for ann in &snap.group_annotations {
+                if ann.group_id == 0 {
+                    continue;
+                }
                 if let Some(pos) = merged.iter().position(|x| x.group_id == ann.group_id) {
                     merged[pos] = ann.clone();
                 } else {

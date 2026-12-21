@@ -33815,3 +33815,155 @@ async fn test_r193_storage_analytics_dead_groups_and_backup_restore_hardening() 
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_r194_sqlite_mysql_parity_streaming_prune_and_corrupt_zip_400() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    use crate::error::AppError;
+    use crate::models::{AccountConnection, AccountRecord, TaskItemRecord, TaskKind, TaskRecord};
+    use crate::storage::{Storage, now_str};
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r194_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let db_path = tmp.join("panel.sqlite3");
+    let dedup_path = tmp.join("dedup.sqlite3");
+    let logs_path = tmp.join("tasks.jsonl");
+    let st = Storage::open(db_path.clone(), dedup_path.clone(), logs_path.clone()).unwrap();
+
+    // 1. 损坏/伪造的 panel.sqlite3 在 inspect_backup_zip 与 restore_from_backup_zip_safe 均返回 400 BadRequest
+    let mut bad_zip = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut bad_zip);
+        zw.start_file("panel.sqlite3", SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(b"NOT A VALID SQLITE DATABASE HEADER 1234567890")
+            .unwrap();
+        zw.finish().unwrap();
+    }
+    let bad_bytes = bad_zip.into_inner();
+    let inspect_err = Storage::inspect_backup_zip(&bad_bytes).unwrap_err();
+    assert!(
+        matches!(inspect_err, AppError::BadRequest(_)),
+        "corrupt sqlite backup inspect must be 400 BadRequest, got {inspect_err:?}"
+    );
+    let restore_err = st
+        .restore_from_backup_zip_safe(&bad_bytes, Some(&tmp), "admin")
+        .unwrap_err();
+    assert!(
+        matches!(restore_err, AppError::BadRequest(_)),
+        "corrupt sqlite backup restore must be 400 BadRequest, got {restore_err:?}"
+    );
+
+    // 2. 流式环形队列 prune_old_logs 保留最新 N 条、精确返回裁剪条数并维持 0600 权限
+    for i in 1..=12 {
+        st.append_log_with_operator("-", "测试操作", "成功", &format!("log-{i}"), "admin")
+            .unwrap();
+    }
+    let dropped = st.prune_old_logs(5).unwrap();
+    assert_eq!(dropped, 7);
+    let kept = st.read_logs(100).unwrap();
+    assert_eq!(kept.len(), 5);
+    assert_eq!(kept[0].note, "log-12");
+    assert_eq!(kept[4].note, "log-8");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&logs_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "rotated tasks.jsonl must be 0600");
+    }
+
+    // 3. 单查询 GROUP BY 版 dedup_stats 精确区分 sent 与 sending/blacklist
+    assert!(st.dedup_reserve(1001, 1).unwrap());
+    st.dedup_mark_sent(1001).unwrap();
+    assert!(st.dedup_reserve(1002, 1).unwrap());
+    assert_eq!(st.dedup_add_blacklist(&[1003, 1004]).unwrap(), 2);
+    assert_eq!(st.dedup_stats().unwrap(), (1, 3));
+
+    // 4. 启动事务级崩溃恢复：原子将「发送中」转「结果未知」、「准备中」转「未完成」、「执行中」转「已中断，待继续」
+    let now = now_str();
+    st.create_task(&TaskRecord {
+        id: "t_crash_r194".into(),
+        name: "崩溃恢复任务".into(),
+        kind: TaskKind::Broadcast,
+        status: "执行中".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: "5s".into(),
+        total: 2,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::json!({}),
+        stats: serde_json::json!({}),
+    })
+    .unwrap();
+    st.upsert_task_item(&TaskItemRecord {
+        task_id: "t_crash_r194".into(),
+        item_key: "inflight".into(),
+        seq: 1,
+        account_label: "a1".into(),
+        target_label: "g1".into(),
+        state: "发送中".into(),
+        note: String::new(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    st.upsert_task_item(&TaskItemRecord {
+        task_id: "t_crash_r194".into(),
+        item_key: "prep".into(),
+        seq: 2,
+        account_label: "a1".into(),
+        target_label: "g2".into(),
+        state: "准备中".into(),
+        note: String::new(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    drop(st);
+
+    let st2 = Storage::open(db_path, dedup_path, logs_path).unwrap();
+    let rec_task = st2.get_task("t_crash_r194").unwrap().unwrap();
+    assert_eq!(rec_task.status, "已中断，待继续");
+    assert_eq!(rec_task.countdown, "");
+    let items = st2.list_task_items("t_crash_r194").unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].state, "结果未知");
+    assert_eq!(items[1].state, "未完成");
+
+    // 5. delete_accounts 忽略空白 ID 且原子清理正常账号
+    st2.upsert_account(&AccountRecord {
+        id: "acc_r194".into(),
+        session_path: "/tmp/r194.session".into(),
+        json_path: "/tmp/r194.json".into(),
+        phone: "+10000000194".into(),
+        fingerprint: "fp194".into(),
+        name: "R194".into(),
+        username: "r194".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec![],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now,
+    })
+    .unwrap();
+    let del_n = st2
+        .delete_accounts(&["   ".into(), "acc_r194".into()])
+        .unwrap();
+    assert_eq!(del_n, 1);
+    assert!(st2.get_account("acc_r194").unwrap().is_none());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -429,35 +429,39 @@ impl SqliteStore {
             [],
         );
 
-        // Crash recovery on startup: mark interrupted tasks and uncertain in-flight items
+        // Crash recovery on startup: atomically mark interrupted tasks and uncertain in-flight items
         let now = now_str();
-        conn.execute(
-            "UPDATE task_items
-             SET state = '结果未知',
-                 note = '任务中断时未收到确认，请核实；不会自动重做此项',
-                 updated_at = ?1
-             WHERE state IN ('发送中', '执行中', '加入中')
-               AND task_id IN (SELECT id FROM tasks WHERE status IN ('执行中', '正在停止'))",
-            params![&now],
-        )?;
-        // 连接/准备阶段尚未发起实际发送的明细重置为「未完成」，避免永久卡在「准备中」并支持安全续跑
-        conn.execute(
-            "UPDATE task_items
-             SET state = '未完成',
-                 note = '任务中断时仍处于连接准备阶段，尚未发送，可安全续跑',
-                 updated_at = ?1
-             WHERE state = '准备中'
-               AND task_id IN (SELECT id FROM tasks WHERE status IN ('执行中', '正在停止'))",
-            params![&now],
-        )?;
-        conn.execute(
-            "UPDATE tasks
-             SET status = '已中断，待继续',
-                 countdown = '',
-                 updated_at = ?1
-             WHERE status IN ('执行中', '正在停止')",
-            params![&now],
-        )?;
+        {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "UPDATE task_items
+                 SET state = '结果未知',
+                     note = '任务中断时未收到确认，请核实；不会自动重做此项',
+                     updated_at = ?1
+                 WHERE state IN ('发送中', '执行中', '加入中')
+                   AND task_id IN (SELECT id FROM tasks WHERE status IN ('执行中', '正在停止'))",
+                params![&now],
+            )?;
+            // 连接/准备阶段尚未发起实际发送的明细重置为「未完成」，避免永久卡在「准备中」并支持安全续跑
+            tx.execute(
+                "UPDATE task_items
+                 SET state = '未完成',
+                     note = '任务中断时仍处于连接准备阶段，尚未发送，可安全续跑',
+                     updated_at = ?1
+                 WHERE state = '准备中'
+                   AND task_id IN (SELECT id FROM tasks WHERE status IN ('执行中', '正在停止'))",
+                params![&now],
+            )?;
+            tx.execute(
+                "UPDATE tasks
+                 SET status = '已中断，待继续',
+                     countdown = '',
+                     updated_at = ?1
+                 WHERE status IN ('执行中', '正在停止')",
+                params![&now],
+            )?;
+            tx.commit()?;
+        }
 
         let dedup = Connection::open(&dedup_db_path)?;
         dedup.execute_batch(
@@ -522,6 +526,9 @@ impl SqliteStore {
 
         if db_path.is_file() {
             let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            // 显式探针校验文件确为有效 SQLite 数据库（open_with_flags 延迟打开，避免损坏文件静默返回空快照）
+            let _: i64 =
+                conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0))?;
 
             let table_exists = |name: &str| -> bool {
                 conn.query_row(
@@ -1453,11 +1460,15 @@ impl SqliteStore {
             let mut del_cd =
                 tx.prepare_cached("DELETE FROM auto_reply_cooldowns WHERE account_id = ?1")?;
             for id in ids {
-                count += del_acc.execute(params![id])?;
-                del_grp.execute(params![id])?;
-                del_quota.execute(params![id])?;
-                del_notes.execute(params![id])?;
-                del_cd.execute(params![id])?;
+                let clean = id.trim();
+                if clean.is_empty() {
+                    continue;
+                }
+                count += del_acc.execute(params![clean])?;
+                del_grp.execute(params![clean])?;
+                del_quota.execute(params![clean])?;
+                del_notes.execute(params![clean])?;
+                del_cd.execute(params![clean])?;
             }
         }
         tx.commit()?;
@@ -1901,17 +1912,20 @@ impl SqliteStore {
 
     pub fn dedup_stats(&self) -> AppResult<(usize, usize)> {
         let conn = self.dedup_conn();
-        let sent: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM recipients WHERE status='sent'",
-            [],
-            |r| r.get(0),
-        )?;
-        let pending: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM recipients WHERE status!='sent'",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok((sent as usize, pending as usize))
+        let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM recipients GROUP BY status")?;
+        let mut sent = 0usize;
+        let mut pending = 0usize;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (st, cnt) = row?;
+            let c = cnt.max(0) as usize;
+            if st == "sent" {
+                sent = sent.saturating_add(c);
+            } else {
+                pending = pending.saturating_add(c);
+            }
+        }
+        Ok((sent, pending))
     }
 
     pub fn dedup_clear(&self) -> AppResult<usize> {
@@ -3108,10 +3122,14 @@ impl SqliteStore {
         };
         let line = serde_json::to_string(&entry).unwrap_or_else(|_| "{}".into());
         let _guard = self.logs_guard();
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.logs_path)?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&self.logs_path)?;
         writeln!(f, "{line}")?;
         Ok(entry)
     }
@@ -3429,21 +3447,36 @@ impl SqliteStore {
             return Ok(0);
         }
         let file = File::open(&self.logs_path)?;
-        let lines: Vec<String> = BufReader::new(file)
-            .lines()
-            .map_while(Result::ok)
-            .filter(|l| !l.trim().is_empty())
-            .collect();
-        if lines.len() <= max_keep {
+        // 使用定长环形队列仅保留最新 max_keep 条非空日志，将裁剪内存开销由 O(文件总行数) 降至 O(max_keep)
+        let mut ring: VecDeque<String> = VecDeque::with_capacity(max_keep.min(16_384));
+        let mut total_lines = 0usize;
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
+            if line.trim().is_empty() {
+                continue;
+            }
+            total_lines += 1;
+            if ring.len() == max_keep {
+                ring.pop_front();
+            }
+            ring.push_back(line);
+        }
+        if total_lines <= max_keep {
             return Ok(0);
         }
-        let drop_count = lines.len() - max_keep;
+        let drop_count = total_lines - ring.len();
         let tmp = self
             .logs_path
             .with_extension(format!("jsonl.{}.tmp", uuid::Uuid::new_v4()));
         let write_res = (|| -> std::io::Result<()> {
-            let mut out = File::create(&tmp)?;
-            for line in &lines[drop_count..] {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut out = opts.open(&tmp)?;
+            for line in &ring {
                 writeln!(out, "{line}")?;
             }
             out.sync_all()?;
