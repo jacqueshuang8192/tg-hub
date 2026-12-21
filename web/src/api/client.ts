@@ -1544,9 +1544,10 @@ export const api = {
     }),
   dedupStats: () => request<{ sent: number; pending: number; total: number }>('/api/direct/dedup'),
   dedupClear: () => request<{ cleared: number }>('/api/direct/dedup', { method: 'DELETE' }),
-  dedupList: (q?: string, limit = 200) => {
+  dedupList: (q?: string, limit = 200, status?: string) => {
     const qs = new URLSearchParams()
     if (q?.trim()) qs.set('q', q.trim())
+    if (status?.trim() && status !== 'all') qs.set('status', status.trim())
     qs.set('limit', String(limit))
     return request<{ entries: DedupEntry[]; sent: number; pending: number; total: number }>(
       `/api/direct/dedup/list?${qs.toString()}`,

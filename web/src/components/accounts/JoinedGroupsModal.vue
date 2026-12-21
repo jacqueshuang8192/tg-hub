@@ -6,7 +6,7 @@
  * - 静音归档严格对齐 RBAC：所有操作角色均可执行「仅本次执行」，仅超级管理员可执行「保存为全局默认并执行」。
  */
 import { computed, ref, watch } from 'vue'
-import { Copy, Search } from 'lucide-vue-next'
+import { Copy, Search, X } from 'lucide-vue-next'
 import { accountLabel, api, type AccountRecord, type JoinedGroupInfo } from '../../api/client'
 import { store, toast } from '../../stores/app'
 import { useEscapeKey } from '../../composables/useEscapeKey'
@@ -29,6 +29,8 @@ const joinedMeta = ref<{
 } | null>(null)
 const joinedLoading = ref(false)
 const joinedSearch = ref('')
+const onlyPostable = ref(false)
+const hideArchived = ref(false)
 const showExclEditor = ref(false)
 const exclText = ref('')
 const runningArchive = ref(false)
@@ -40,6 +42,8 @@ watch(
   async (acc) => {
     joinedMeta.value = null
     joinedSearch.value = ''
+    onlyPostable.value = false
+    hideArchived.value = false
     showExclEditor.value = false
     exclText.value = (store.settings?.archive_exclusions || []).join('\n')
     if (!acc) return
@@ -76,14 +80,37 @@ async function refreshJoined() {
 const filteredJoined = computed(() => {
   const list = joinedMeta.value?.groups || []
   const q = joinedSearch.value.trim().toLowerCase()
-  if (!q) return list
-  return list.filter(
-    (g) =>
+  return list.filter((g) => {
+    if (onlyPostable.value && !g.can_post) return false
+    if (hideArchived.value && g.archived) return false
+    if (!q) return true
+    return (
       g.title.toLowerCase().includes(q) ||
       String(g.id).includes(q) ||
-      g.link.toLowerCase().includes(q),
-  )
+      g.link.toLowerCase().includes(q)
+    )
+  })
 })
+
+const hasJoinedFilter = computed(
+  () => Boolean(joinedSearch.value.trim()) || onlyPostable.value || hideArchived.value,
+)
+
+function resetJoinedFilters() {
+  joinedSearch.value = ''
+  onlyPostable.value = false
+  hideArchived.value = false
+}
+
+async function copyGroupValue(value: string, label: string) {
+  if (!value) return
+  try {
+    await navigator.clipboard.writeText(value)
+    toast(`已复制${label}：${value}`, 'success')
+  } catch {
+    toast('复制失败，请手动选中复制', 'error')
+  }
+}
 
 const publicLinks = computed(() =>
   Array.from(
@@ -191,9 +218,31 @@ async function runMuteArchive(saveExcl: boolean) {
       </div>
 
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-6 py-2.5">
-        <div class="relative">
-          <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
-          <input v-model="joinedSearch" class="input !w-72 !pl-8" placeholder="搜索群名 / 群 ID / 公开链接…" />
+        <div class="flex flex-wrap items-center gap-3">
+          <div class="relative">
+            <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+            <input v-model="joinedSearch" class="input !w-64 !pl-8 !pr-7" placeholder="搜索群名 / 群 ID / 公开链接…" />
+            <button
+              v-if="joinedSearch"
+              type="button"
+              class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
+              title="清除搜索词"
+              @click="joinedSearch = ''"
+            >
+              <X class="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <label class="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--ink-secondary)]">
+            <input type="checkbox" v-model="onlyPostable" />
+            <span>仅可发言</span>
+          </label>
+          <label class="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--ink-secondary)]">
+            <input type="checkbox" v-model="hideArchived" />
+            <span>排除已归档</span>
+          </label>
+          <button v-if="hasJoinedFilter" type="button" class="btn btn-ghost btn-xs" @click="resetJoinedFilters">
+            重置
+          </button>
         </div>
         <div class="flex items-center gap-2.5">
           <button
@@ -227,14 +276,33 @@ async function runMuteArchive(saveExcl: boolean) {
               <td colspan="6" class="py-10 text-center text-xs text-[var(--muted)]">暂无数据，请点击“刷新群组 / 频道”</td>
             </tr>
             <tr v-for="g in filteredJoined" :key="g.id">
-              <td class="font-medium text-[var(--ink)]">{{ g.title }}</td>
+              <td class="font-medium text-[var(--ink)]">
+                {{ g.title }}
+                <span v-if="!g.can_post" class="badge badge-amber ml-1.5">只读</span>
+              </td>
               <td><span class="badge" :class="g.is_broadcast ? 'badge-blue' : 'badge-gray'">{{ g.group_type }}</span></td>
               <td>{{ g.role }}</td>
               <td class="tabular-nums">{{ g.participants_count ?? '—' }}</td>
               <td>{{ g.archived ? '是' : '否' }}</td>
               <td class="text-xs text-[var(--muted)]">
-                <div>{{ g.link || '私有（无公开链接）' }}</div>
-                <div class="mono text-[11px] opacity-75">{{ g.id }}</div>
+                <button
+                  v-if="g.link"
+                  type="button"
+                  class="block cursor-pointer text-left hover:text-[var(--accent)] hover:underline"
+                  title="点击复制群组链接"
+                  @click="copyGroupValue(g.link, '群组链接')"
+                >
+                  {{ g.link }}
+                </button>
+                <div v-else>私有（无公开链接）</div>
+                <button
+                  type="button"
+                  class="mono cursor-pointer text-[11px] opacity-75 hover:text-[var(--accent)] hover:opacity-100"
+                  title="点击复制群 ID"
+                  @click="copyGroupValue(String(g.id), '群 ID')"
+                >
+                  {{ g.id }}
+                </button>
               </td>
             </tr>
           </tbody>

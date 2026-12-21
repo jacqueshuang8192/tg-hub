@@ -1507,35 +1507,62 @@ impl MysqlStore {
     }
 
     pub fn dedup_list(&self, search: Option<&str>, limit: usize) -> AppResult<Vec<DedupEntry>> {
+        self.dedup_list_filtered(search, None, limit)
+    }
+
+    pub fn dedup_list_filtered(
+        &self,
+        search: Option<&str>,
+        status: Option<&str>,
+        limit: usize,
+    ) -> AppResult<Vec<DedupEntry>> {
         let mut conn = self.conn()?;
         let cap = limit.clamp(1, 50_000) as i64;
         let q = search.map(str::trim).filter(|s| !s.is_empty());
-        let rows: Vec<DedupEntry> = if let Some(kw) = q {
-            let pat = escape_like_pattern(kw);
-            conn.exec_map(
+        let st = status
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        let map_row = |mut r: Row| DedupEntry {
+            user_id: col_i64(&mut r, 0),
+            status: col_str(&mut r, 1),
+            sender_id: col_i64(&mut r, 2),
+            updated: col_str(&mut r, 3),
+        };
+        let rows: Vec<DedupEntry> = match (q, st) {
+            (Some(kw), Some(st_val)) => {
+                let pat = escape_like_pattern(kw);
+                conn.exec_map(
+                    "SELECT user_id, status, sender_id, updated FROM dedup_recipients
+                     WHERE status = ?
+                       AND (CAST(user_id AS CHAR) LIKE ? ESCAPE '!' OR CAST(sender_id AS CHAR) LIKE ? ESCAPE '!')
+                     ORDER BY updated DESC LIMIT ?",
+                    (st_val, &pat, &pat, cap),
+                    map_row,
+                )?
+            }
+            (Some(kw), None) => {
+                let pat = escape_like_pattern(kw);
+                conn.exec_map(
+                    "SELECT user_id, status, sender_id, updated FROM dedup_recipients
+                     WHERE CAST(user_id AS CHAR) LIKE ? ESCAPE '!' OR status LIKE ? ESCAPE '!' OR CAST(sender_id AS CHAR) LIKE ? ESCAPE '!'
+                     ORDER BY updated DESC LIMIT ?",
+                    (&pat, &pat, &pat, cap),
+                    map_row,
+                )?
+            }
+            (None, Some(st_val)) => conn.exec_map(
                 "SELECT user_id, status, sender_id, updated FROM dedup_recipients
-                 WHERE CAST(user_id AS CHAR) LIKE ? ESCAPE '!' OR status LIKE ? ESCAPE '!' OR CAST(sender_id AS CHAR) LIKE ? ESCAPE '!'
+                 WHERE status = ?
                  ORDER BY updated DESC LIMIT ?",
-                (&pat, &pat, &pat, cap),
-                |mut r: Row| DedupEntry {
-                    user_id: col_i64(&mut r, 0),
-                    status: col_str(&mut r, 1),
-                    sender_id: col_i64(&mut r, 2),
-                    updated: col_str(&mut r, 3),
-                },
-            )?
-        } else {
-            conn.exec_map(
+                (st_val, cap),
+                map_row,
+            )?,
+            (None, None) => conn.exec_map(
                 "SELECT user_id, status, sender_id, updated FROM dedup_recipients
                  ORDER BY updated DESC LIMIT ?",
                 (cap,),
-                |mut r: Row| DedupEntry {
-                    user_id: col_i64(&mut r, 0),
-                    status: col_str(&mut r, 1),
-                    sender_id: col_i64(&mut r, 2),
-                    updated: col_str(&mut r, 3),
-                },
-            )?
+                map_row,
+            )?,
         };
         Ok(rows)
     }

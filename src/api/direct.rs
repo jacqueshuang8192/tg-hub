@@ -2344,6 +2344,7 @@ pub async fn dedup_clear(
 #[derive(Debug, Deserialize)]
 pub struct DedupListQuery {
     pub q: Option<String>,
+    pub status: Option<String>,
     pub limit: Option<usize>,
 }
 
@@ -2353,9 +2354,16 @@ pub async fn dedup_list(
 ) -> AppResult<Json<serde_json::Value>> {
     let storage = state.storage.clone();
     let query_text = q.q;
+    let status_filter = q
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(|s| s.to_ascii_lowercase());
     let limit = q.limit.unwrap_or(200).clamp(1, 2000);
     let (entries, sent, pending) = tokio::task::spawn_blocking(move || -> AppResult<_> {
-        let entries = storage.dedup_list(query_text.as_deref(), limit)?;
+        let entries =
+            storage.dedup_list_filtered(query_text.as_deref(), status_filter.as_deref(), limit)?;
         let (sent, pending) = storage.dedup_stats()?;
         Ok((entries, sent, pending))
     })
@@ -2430,6 +2438,9 @@ pub async fn dedup_add_blacklist(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<DedupBlacklistReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.user_ids_text.len() > 2 * 1024 * 1024 {
+        return Err(AppError::bad_request("单次导入黑名单文本不能超过 2 MB，请分批提交。"));
+    }
     let mut seen_ids = HashSet::new();
     let mut ids: Vec<i64> = Vec::new();
     let mut usernames: Vec<String> = Vec::new();

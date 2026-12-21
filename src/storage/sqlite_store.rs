@@ -1901,43 +1901,76 @@ impl SqliteStore {
     }
 
     pub fn dedup_list(&self, search: Option<&str>, limit: usize) -> AppResult<Vec<DedupEntry>> {
+        self.dedup_list_filtered(search, None, limit)
+    }
+
+    pub fn dedup_list_filtered(
+        &self,
+        search: Option<&str>,
+        status: Option<&str>,
+        limit: usize,
+    ) -> AppResult<Vec<DedupEntry>> {
         let conn = self.dedup_conn();
         let cap = limit.clamp(1, 50_000) as i64;
         let q = search.map(str::trim).filter(|s| !s.is_empty());
+        let st = status
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
         let mut out = Vec::new();
-        if let Some(kw) = q {
-            let pat = escape_like_pattern(kw);
-            let mut stmt = conn.prepare(
-                "SELECT user_id, status, sender_id, updated FROM recipients
-                 WHERE CAST(user_id AS TEXT) LIKE ?1 ESCAPE '!' OR status LIKE ?1 ESCAPE '!' OR CAST(sender_id AS TEXT) LIKE ?1 ESCAPE '!'
-                 ORDER BY updated DESC LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![pat, cap], |r| {
-                Ok(DedupEntry {
-                    user_id: r.get(0)?,
-                    status: r.get(1)?,
-                    sender_id: r.get(2)?,
-                    updated: r.get(3)?,
-                })
-            })?;
-            for r in rows {
-                out.push(r?);
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<DedupEntry> {
+            Ok(DedupEntry {
+                user_id: r.get(0)?,
+                status: r.get(1)?,
+                sender_id: r.get(2)?,
+                updated: r.get(3)?,
+            })
+        };
+        match (q, st) {
+            (Some(kw), Some(st_val)) => {
+                let pat = escape_like_pattern(kw);
+                let mut stmt = conn.prepare(
+                    "SELECT user_id, status, sender_id, updated FROM recipients
+                     WHERE status = ?1
+                       AND (CAST(user_id AS TEXT) LIKE ?2 ESCAPE '!' OR CAST(sender_id AS TEXT) LIKE ?2 ESCAPE '!')
+                     ORDER BY updated DESC LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![st_val, pat, cap], map_row)?;
+                for r in rows {
+                    out.push(r?);
+                }
             }
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT user_id, status, sender_id, updated FROM recipients
-                 ORDER BY updated DESC LIMIT ?1",
-            )?;
-            let rows = stmt.query_map(params![cap], |r| {
-                Ok(DedupEntry {
-                    user_id: r.get(0)?,
-                    status: r.get(1)?,
-                    sender_id: r.get(2)?,
-                    updated: r.get(3)?,
-                })
-            })?;
-            for r in rows {
-                out.push(r?);
+            (Some(kw), None) => {
+                let pat = escape_like_pattern(kw);
+                let mut stmt = conn.prepare(
+                    "SELECT user_id, status, sender_id, updated FROM recipients
+                     WHERE CAST(user_id AS TEXT) LIKE ?1 ESCAPE '!' OR status LIKE ?1 ESCAPE '!' OR CAST(sender_id AS TEXT) LIKE ?1 ESCAPE '!'
+                     ORDER BY updated DESC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![pat, cap], map_row)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+            (None, Some(st_val)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT user_id, status, sender_id, updated FROM recipients
+                     WHERE status = ?1
+                     ORDER BY updated DESC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![st_val, cap], map_row)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+            (None, None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT user_id, status, sender_id, updated FROM recipients
+                     ORDER BY updated DESC LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![cap], map_row)?;
+                for r in rows {
+                    out.push(r?);
+                }
             }
         }
         Ok(out)

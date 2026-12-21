@@ -5,7 +5,7 @@
  * 支持按用户 ID / 状态检索防重记录、导出 CSV、手动粘贴或从 TXT/CSV 文件批量载入黑名单（支持 @用户名自动解析），以及逐条移除记录。
  */
 import { computed, ref, watch } from 'vue'
-import { Ban, Download, Search, Upload } from 'lucide-vue-next'
+import { Ban, Copy, Download, Search, Upload, X } from 'lucide-vue-next'
 import { api, type DedupEntry } from '../../api/client'
 import { askConfirm, refreshDashboard, store, toast } from '../../stores/app'
 import { useEscapeKey } from '../../composables/useEscapeKey'
@@ -38,18 +38,36 @@ const visibleDedupEntries = computed(() => {
   return dedupEntries.value.filter((e) => e.status === dedupStatusFilter.value)
 })
 
+const hasActiveDedupFilter = computed(
+  () => Boolean(dedupSearch.value.trim()) || dedupStatusFilter.value !== 'all',
+)
+
 async function loadDedupList() {
   const seq = ++dedupLoadSeq
   dedupLoading.value = true
   try {
-    const query = dedupSearch.value.trim() || (dedupStatusFilter.value === 'all' ? '' : dedupStatusFilter.value)
-    const res = await api.dedupList(query, 200)
+    const res = await api.dedupList(dedupSearch.value.trim(), 200, dedupStatusFilter.value)
     if (seq !== dedupLoadSeq) return
     dedupEntries.value = res.entries
   } catch (e: any) {
     if (seq === dedupLoadSeq) toast(e.message || '读取去重账本失败', 'error')
   } finally {
     if (seq === dedupLoadSeq) dedupLoading.value = false
+  }
+}
+
+function resetDedupFilters() {
+  dedupSearch.value = ''
+  dedupStatusFilter.value = 'all'
+  void loadDedupList()
+}
+
+async function copyDedupUserId(uid: number) {
+  try {
+    await navigator.clipboard.writeText(String(uid))
+    toast(`已复制用户 ID ${uid}`, 'success')
+  } catch {
+    toast('复制失败，请手动选中复制', 'error')
   }
 }
 
@@ -67,8 +85,13 @@ watch(
 )
 
 function onLoadBlacklistFile(e: Event) {
-  const f = (e.target as HTMLInputElement).files?.[0]
+  const input = e.target as HTMLInputElement
+  const f = input.files?.[0]
   if (!f) return
+  if (f.size > 2 * 1024 * 1024) {
+    input.value = ''
+    return toast('黑名单文件不能超过 2 MB，请分批导入', 'error')
+  }
   const reader = new FileReader()
   reader.onload = () => {
     const content = typeof reader.result === 'string' ? reader.result : ''
@@ -78,7 +101,7 @@ function onLoadBlacklistFile(e: Event) {
     toast(`已载入黑名单文件 ${f.name}，点击「加入黑名单」确认导入`, 'info')
   }
   reader.readAsText(f)
-  ;(e.target as HTMLInputElement).value = ''
+  input.value = ''
 }
 
 async function addBlacklist() {
@@ -188,12 +211,24 @@ function exportDedupCsv() {
             <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
             <input
               v-model="dedupSearch"
-              class="input !bg-[var(--surface)] !pl-8 !text-xs"
-              placeholder="按用户 ID 或状态（sent / blacklist）搜索…"
+              class="input !bg-[var(--surface)] !pl-8 !pr-7 !text-xs"
+              placeholder="按用户 ID 或发送者 ID 搜索（支持叠加状态筛选）…"
               @keyup.enter="loadDedupList"
             />
+            <button
+              v-if="dedupSearch"
+              type="button"
+              class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
+              title="清除搜索词"
+              @click="dedupSearch = ''; loadDedupList()"
+            >
+              <X class="h-3.5 w-3.5" />
+            </button>
           </div>
           <button class="btn btn-xs" :disabled="dedupLoading" @click="loadDedupList">查询</button>
+          <button v-if="hasActiveDedupFilter" type="button" class="btn btn-ghost btn-xs" @click="resetDedupFilters">
+            重置
+          </button>
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
@@ -231,7 +266,17 @@ function exportDedupCsv() {
               <td colspan="5" class="py-10 text-center text-xs text-[var(--muted)]">暂无匹配记录</td>
             </tr>
             <tr v-for="e in visibleDedupEntries" :key="e.user_id">
-              <td class="mono text-xs font-semibold text-[var(--ink)]">{{ e.user_id }}</td>
+              <td class="mono text-xs font-semibold text-[var(--ink)]">
+                <button
+                  type="button"
+                  class="inline-flex cursor-pointer items-center gap-1 hover:text-[var(--accent)]"
+                  title="点击复制用户 ID"
+                  @click="copyDedupUserId(e.user_id)"
+                >
+                  <span>{{ e.user_id }}</span>
+                  <Copy class="h-3 w-3 opacity-50" />
+                </button>
+              </td>
               <td>
                 <span
                   class="badge"
@@ -246,7 +291,9 @@ function exportDedupCsv() {
                   {{ e.status === 'sent' ? '已发送' : e.status === 'blacklist' ? '黑名单' : e.status }}
                 </span>
               </td>
-              <td class="mono text-xs text-[var(--muted)]">{{ e.sender_id || '—' }}</td>
+              <td class="mono text-xs text-[var(--muted)]">
+                {{ e.sender_id > 0 ? e.sender_id : e.status === 'blacklist' ? '手动/系统拉黑' : '—' }}
+              </td>
               <td class="tabular-nums text-xs text-[var(--muted)]">{{ e.updated }}</td>
               <td class="text-right">
                 <button

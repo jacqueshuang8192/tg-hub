@@ -41,11 +41,24 @@ useEscapeKey(
 )
 
 const activeAccountId = ref('')
+const selectedCountByAccount = computed(() => {
+  const counts = new Map<string, number>()
+  for (const t of Object.values(selectedMap.value)) {
+    counts.set(t.account_id, (counts.get(t.account_id) || 0) + 1)
+  }
+  return counts
+})
 const accountOptions = computed(() =>
-  store.accounts.map((acc) => ({
-    value: acc.id,
-    label: `${accountLabel(acc)} (${acc.status})`,
-  })),
+  store.accounts.map((acc) => {
+    const cnt = selectedCountByAccount.value.get(acc.id) || 0
+    return {
+      value: acc.id,
+      label:
+        cnt > 0
+          ? `${accountLabel(acc)} (${acc.status} · 已选 ${cnt})`
+          : `${accountLabel(acc)} (${acc.status})`,
+    }
+  }),
 )
 const groupsByAccount = ref<
   Record<string, { fetched_at: string; complete: boolean; note: string; groups: JoinedGroupInfo[] }>
@@ -516,7 +529,16 @@ function confirm() {
           </button>
           <div class="relative">
             <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
-            <input v-model="search" class="input !w-52 !pl-8" placeholder="搜索群名 / ID / 链接…" />
+            <input v-model="search" class="input !w-52 !pl-8 !pr-7" placeholder="搜索群名 / ID / 链接…" />
+            <button
+              v-if="search"
+              type="button"
+              class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
+              title="清除搜索词"
+              @click="search = ''"
+            >
+              <X class="h-3.5 w-3.5" />
+            </button>
           </div>
         </div>
 

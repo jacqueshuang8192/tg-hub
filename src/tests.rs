@@ -18366,3 +18366,142 @@ async fn test_round109_scheduled_broadcast_skips_dead_daily_digest_frozen_and_ba
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round110_dedup_list_status_filter_and_blacklist_size_guard() {
+    use axum::Json;
+    use axum::extract::{Extension, Query, State};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use crate::api::AppState;
+    use crate::api::direct::{
+        DedupBlacklistReq, DedupListQuery, dedup_add_blacklist, dedup_list,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::{HistoryClientPool, PhoneLoginManager};
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_round110_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("logs.jsonl"),
+        )
+        .unwrap(),
+    );
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "round110_test_secret_123456789012345".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+
+    // 写入 sent 与 blacklist 混合记录（含相同数字前缀 123）
+    assert!(st.dedup_reserve(123_001, 7001).unwrap());
+    st.dedup_mark_sent(123_001).unwrap();
+    st.dedup_add_blacklist(&[123_002, 999_001]).unwrap();
+
+    // 1. 组合查询 q="123" + status="blacklist" 应精确命中 123002（不被 sent 干扰）
+    let res_bl = dedup_list(
+        State(state.clone()),
+        Query(DedupListQuery {
+            q: Some("123".into()),
+            status: Some("blacklist".into()),
+            limit: Some(50),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    let bl_arr = res_bl["entries"].as_array().unwrap();
+    assert_eq!(bl_arr.len(), 1);
+    assert_eq!(bl_arr[0]["user_id"], 123_002);
+    assert_eq!(bl_arr[0]["status"], "blacklist");
+
+    // 2. 仅 status="sent" 应精确返回 123001
+    let res_sent = dedup_list(
+        State(state.clone()),
+        Query(DedupListQuery {
+            q: None,
+            status: Some("sent".into()),
+            limit: Some(50),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    let sent_arr = res_sent["entries"].as_array().unwrap();
+    assert_eq!(sent_arr.len(), 1);
+    assert_eq!(sent_arr[0]["user_id"], 123_001);
+
+    // 3. status="all" + q="123" 返回 123001 与 123002
+    let res_both = dedup_list(
+        State(state.clone()),
+        Query(DedupListQuery {
+            q: Some("123".into()),
+            status: Some("all".into()),
+            limit: Some(50),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(res_both["entries"].as_array().unwrap().len(), 2);
+
+    // 4. dedup_add_blacklist 拒绝超过 2 MB 的超大输入文本
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        allowed_tags: vec![],
+        api_key_id: None,
+    };
+    let oversized = "1 ".repeat(1_100_000); // > 2 MB
+    let bl_err = dedup_add_blacklist(
+        State(state),
+        Extension(admin),
+        Json(DedupBlacklistReq {
+            user_ids_text: oversized,
+            account_id: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(bl_err.to_string().contains("2 MB"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

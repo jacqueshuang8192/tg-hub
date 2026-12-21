@@ -64,10 +64,9 @@ const items = computed<PaletteEntry[]>(() => {
     })
   }
 
-  // 直达运行中任务明细
-  for (const t of store.tasks
-    .filter((x) => ['执行中', '正在停止'].includes(x.status))
-    .slice(0, 6)) {
+  // 直达运行中任务明细（无搜索词时仅展示前 6 条，输入关键字时检索全部运行中任务）
+  const runningTasks = store.tasks.filter((x) => ['执行中', '正在停止'].includes(x.status))
+  for (const t of q ? runningTasks : runningTasks.slice(0, 6)) {
     list.push({
       id: `task:${t.id}`,
       group: '运行中任务',
@@ -81,9 +80,9 @@ const items = computed<PaletteEntry[]>(() => {
 
   const canOpenTasks = props.navItems.some((n) => n.key === 'tasks')
 
-  // 定时计划快搜（仅限有权访问定时计划页的角色）
+  // 定时计划快搜（无搜索词时展示前 6 条，输入关键字时跨全部计划检索）
   if (canOpenTasks) {
-    for (const j of store.schedules.slice(0, 6)) {
+    for (const j of q ? store.schedules : store.schedules.slice(0, 6)) {
       list.push({
         id: `sched:${j.id}`,
         group: '定时计划',
@@ -94,20 +93,24 @@ const items = computed<PaletteEntry[]>(() => {
     }
   }
 
-  // 自动回复规则快搜（admin / operator / support 均可检索直达）
-  for (const r of store.autoReplyRules.slice(0, 8)) {
+  // 自动回复规则快搜（支持跨全部规则检索，点击直接按规则名过滤并直达规则面板）
+  for (const r of q ? store.autoReplyRules : store.autoReplyRules.slice(0, 8)) {
     list.push({
       id: `ar:${r.id}`,
       group: '自动回复规则',
       title: `P${r.priority} · ${r.name}`,
       desc: `${r.enabled ? '已启用' : '已停用'} · ${r.ai_enabled ? 'AI 智能' : r.match_mode === 'regex' ? '正则' : r.match_mode === 'any' ? '兜底欢迎语' : '关键词'} · 命中 ${r.hit_count || 0} 次`,
-      run: () => emit('select-tab', 'auto_reply'),
+      run: () => {
+        store.autoReplyOpenTab = 'rules'
+        store.autoReplyPresetSearch = r.name
+        emit('select-tab', 'auto_reply')
+      },
     })
   }
 
   // 群发目标组预设快搜（点击直接带入预设目标并跳转批量群发）
   if (store.role !== 'support') {
-    for (const p of store.presets.slice(0, 6)) {
+    for (const p of q ? store.presets : store.presets.slice(0, 6)) {
       list.push({
         id: `preset:${p.id}`,
         group: '群发目标预设',

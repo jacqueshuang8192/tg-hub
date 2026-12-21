@@ -959,6 +959,18 @@ impl Storage {
         }
     }
 
+    pub fn dedup_list_filtered(
+        &self,
+        search: Option<&str>,
+        status: Option<&str>,
+        limit: usize,
+    ) -> AppResult<Vec<DedupEntry>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.dedup_list_filtered(search, status, limit),
+            DbBackend::Mysql(m) => m.dedup_list_filtered(search, status, limit),
+        }
+    }
+
     pub fn dedup_add_blacklist(&self, user_ids: &[i64]) -> AppResult<usize> {
         match &self.backend {
             DbBackend::Sqlite(s) => s.dedup_add_blacklist(user_ids),
