@@ -11884,6 +11884,8 @@ async fn test_round60_inbox_atomic_rbac_agent_validation_followup_format_and_qui
             tag: long_tag.clone(),
             status: "replied".into(),
             note: long_note.clone(),
+            clear_tag: false,
+            clear_note: false,
         }),
     )
     .await
@@ -25758,6 +25760,219 @@ async fn test_round152_webhook_delivery_ops_and_rbac() {
         assert_eq!(clr["cleared"], 1);
         assert!(list_webhook_deliveries().is_empty());
     }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round153_inbox_crm_inline_clear_and_blacklist_parity() {
+    use crate::api::AppState;
+    use crate::api::history::{
+        QuickBlacklistReq, QuickInboxLeadReq, get_inbox_lead, quick_blacklist_inbox_user,
+        quick_save_inbox_lead, quick_unblacklist_inbox_user,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter, role_allows_route};
+    use crate::config::AppConfig;
+    use crate::models::SseEvent;
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::{HistoryClientPool, PhoneLoginManager};
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    // 1. RBAC：收件箱移除黑名单与快捷拉黑保持严格对称（admin / operator / support 均放行）
+    for role in ["admin", "operator", "support"] {
+        assert!(role_allows_route(
+            role,
+            "DELETE",
+            "/api/inbox/quick-blacklist/123456"
+        ));
+        assert!(role_allows_route(
+            role,
+            "POST",
+            "/api/inbox/quick-blacklist"
+        ));
+    }
+
+    let tmp = std::env::temp_dir().join(format!("tg-r153-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let support = AuthPrincipal {
+        username: "cs_alice".into(),
+        role: "support".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 2. 建档 -> 默认空字符串不误清空原标签/备注 -> 传 clear_tag / clear_note 显式清空
+    let Json(created) = quick_save_inbox_lead(
+        State(state.clone()),
+        Extension(support.clone()),
+        Json(QuickInboxLeadReq {
+            user_id: 90001,
+            username: "@vip_client".into(),
+            name: "Alice".into(),
+            phone: String::new(),
+            tag: "#高意向".into(),
+            status: "replied".into(),
+            note: "询价月付方案".into(),
+            clear_tag: false,
+            clear_note: false,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(created["lead"]["tag"], "高意向");
+    assert_eq!(created["lead"]["note"], "询价月付方案");
+
+    // 仅切换阶段且未勾选 clear_tag/clear_note 时，既有标签与备注必须保留（100% 向后兼容）
+    let Json(stage_only) = quick_save_inbox_lead(
+        State(state.clone()),
+        Extension(support.clone()),
+        Json(QuickInboxLeadReq {
+            user_id: 90001,
+            username: "vip_client".into(),
+            name: "Alice".into(),
+            phone: String::new(),
+            tag: String::new(),
+            status: "converted".into(),
+            note: String::new(),
+            clear_tag: false,
+            clear_note: false,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stage_only["lead"]["status"], "converted");
+    assert_eq!(stage_only["lead"]["tag"], "高意向");
+    assert_eq!(stage_only["lead"]["note"], "询价月付方案");
+
+    // 显式 clear_tag=true 仅清空标签并保留备注；随后 clear_note=true 清空备注
+    let Json(cleared_tag) = quick_save_inbox_lead(
+        State(state.clone()),
+        Extension(support.clone()),
+        Json(QuickInboxLeadReq {
+            user_id: 90001,
+            username: "vip_client".into(),
+            name: "Alice".into(),
+            phone: String::new(),
+            tag: String::new(),
+            status: "converted".into(),
+            note: String::new(),
+            clear_tag: true,
+            clear_note: false,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cleared_tag["lead"]["tag"], "");
+    assert_eq!(cleared_tag["lead"]["note"], "询价月付方案");
+
+    let Json(cleared_note) = quick_save_inbox_lead(
+        State(state.clone()),
+        Extension(support.clone()),
+        Json(QuickInboxLeadReq {
+            user_id: 90001,
+            username: "vip_client".into(),
+            name: "Alice".into(),
+            phone: String::new(),
+            tag: "老客".into(),
+            status: "converted".into(),
+            note: String::new(),
+            clear_tag: false,
+            clear_note: true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cleared_note["lead"]["tag"], "老客");
+    assert_eq!(cleared_note["lead"]["note"], "");
+
+    // 3. get_inbox_lead 返回 blacklisted 状态，拉黑/移出黑名单双向闭环
+    let Json(before_bl) = get_inbox_lead(State(state.clone()), Path(90001))
+        .await
+        .unwrap();
+    assert_eq!(before_bl["blacklisted"], false);
+
+    let Json(bl_res) = quick_blacklist_inbox_user(
+        State(state.clone()),
+        Extension(support.clone()),
+        Json(QuickBlacklistReq {
+            user_id: 90001,
+            title: "Alice".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bl_res["blacklisted"], true);
+    assert_eq!(bl_res["lead"]["status"], "ignored");
+
+    let Json(during_bl) = get_inbox_lead(State(state.clone()), Path(90001))
+        .await
+        .unwrap();
+    assert_eq!(during_bl["blacklisted"], true);
+
+    let Json(unbl_res) =
+        quick_unblacklist_inbox_user(State(state.clone()), Extension(support.clone()), Path(90001))
+            .await
+            .unwrap();
+    assert_eq!(unbl_res["removed"], true);
+    assert_eq!(unbl_res["blacklisted"], false);
+    assert!(!storage.dedup_is_blacklisted(90001).unwrap());
+
+    // 4. 安全边界：对正常已发私信防重用户（非黑名单）调用移出黑名单绝不误删其已发防重账本
+    assert!(storage.dedup_reserve(90002, 777).unwrap());
+    storage.dedup_mark_sent(90002).unwrap();
+    let Json(safe_noop) =
+        quick_unblacklist_inbox_user(State(state), Extension(support), Path(90002))
+            .await
+            .unwrap();
+    assert_eq!(safe_noop["removed"], false);
+    // 已发防重记录必须完好无损（再次 reserve 返回 false）
+    assert!(!storage.dedup_reserve(90002, 777).unwrap());
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

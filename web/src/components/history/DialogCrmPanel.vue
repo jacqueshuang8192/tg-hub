@@ -8,7 +8,17 @@
  * 3. 可展开的客服协同备注、定时回访提醒（+2h / 明早 10:00 / 24h）与拉黑防重栏。
  */
 import { ref, watch } from 'vue'
-import { Ban, CheckCircle2, Clock, Database, Sparkles, X } from 'lucide-vue-next'
+import {
+  Ban,
+  CheckCircle2,
+  Clock,
+  Database,
+  ExternalLink,
+  Pencil,
+  ShieldCheck,
+  Sparkles,
+  X,
+} from 'lucide-vue-next'
 import {
   api,
   type DialogNoteRecord,
@@ -17,7 +27,7 @@ import {
   type LeadCrmStatus,
   type LeadPoolEntry,
 } from '../../api/client'
-import { askConfirm, toast } from '../../stores/app'
+import { askConfirm, store, toast } from '../../stores/app'
 import AppSelect from '../AppSelect.vue'
 
 const props = defineProps<{
@@ -25,6 +35,7 @@ const props = defineProps<{
   dialog: DialogSummary
   dialogNote: DialogNoteRecord | null
   activeLead: LeadPoolEntry | null
+  blacklisted?: boolean
   loadingActiveLead: boolean
   isPrivateCustomer: boolean
   showCrmBar: boolean
@@ -35,6 +46,8 @@ const emit = defineEmits<{
   (e: 'note-saved', note: DialogNoteRecord): void
   (e: 'note-cleared', payload: { accountId: string; dialogId: number }): void
   (e: 'lead-updated', lead: LeadPoolEntry): void
+  (e: 'blacklisted-changed', val: boolean): void
+  (e: 'open-in-crm'): void
   (e: 'reload-lead', userId: number): void
   (e: 'dismiss-ai-summary'): void
 }>()
@@ -54,6 +67,53 @@ const crmSaving = ref(false)
 const quickSavingLead = ref(false)
 const blacklisting = ref(false)
 const savingSummaryToCrm = ref(false)
+// 已建档线索的行内 CRM 标签/备注编辑态
+const editingLeadProfile = ref(false)
+const leadTagDraft = ref('')
+const leadNoteDraft = ref('')
+
+function openLeadProfileEditor() {
+  if (!props.activeLead) return
+  if (editingLeadProfile.value) {
+    editingLeadProfile.value = false
+    return
+  }
+  leadTagDraft.value = props.activeLead.tag || ''
+  leadNoteDraft.value = props.activeLead.note || ''
+  editingLeadProfile.value = true
+}
+
+async function saveLeadProfileInline() {
+  if (!props.isPrivateCustomer || !props.activeLead || quickSavingLead.value) return
+  const reqDialogId = props.dialog.dialog_id
+  const reqKey = `${props.accountId}:${reqDialogId}`
+  const cleanTag = leadTagDraft.value.trim().replace(/^#+/, '').trim()
+  const cleanNote = leadNoteDraft.value.trim()
+  quickSavingLead.value = true
+  try {
+    const res = await api.quickSaveInboxLead({
+      user_id: reqDialogId,
+      username: props.dialog.username || '',
+      name: props.dialog.title || '',
+      phone: props.dialog.phone || '',
+      status: props.activeLead.status,
+      tag: cleanTag,
+      note: cleanNote,
+      clear_tag: !cleanTag,
+      clear_note: !cleanNote,
+    })
+    if (`${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
+      editingLeadProfile.value = false
+      if (res.lead) emit('lead-updated', res.lead)
+      else emit('reload-lead', reqDialogId)
+    }
+    toast('已更新该客户的 CRM 标签与档案备注', 'success')
+  } catch (e: any) {
+    toast(e.message || '保存 CRM 档案失败', 'error')
+  } finally {
+    quickSavingLead.value = false
+  }
+}
 
 function toLocalDatetimeInputValue(raw?: string): string {
   const s = (raw || '').trim()
@@ -73,6 +133,13 @@ watch(
     crmFollowUpDraft.value = toLocalDatetimeInputValue(props.dialogNote?.follow_up_at)
   },
   { immediate: true },
+)
+
+watch(
+  () => `${props.accountId}:${props.dialog.dialog_id}`,
+  () => {
+    editingLeadProfile.value = false
+  },
 )
 
 async function saveDialogFollowUp(value: string) {
@@ -222,13 +289,41 @@ async function quickBlacklistCustomer() {
   if (!ok) return
   blacklisting.value = true
   try {
-    await api.quickBlacklistInboxUser(reqDialogId, reqTitle)
+    const res = await api.quickBlacklistInboxUser(reqDialogId, reqTitle)
     if (props.dialog.dialog_id === reqDialogId) {
-      emit('reload-lead', reqDialogId)
+      emit('blacklisted-changed', true)
+      if (res.lead) emit('lead-updated', res.lead)
+      else emit('reload-lead', reqDialogId)
     }
     toast('已加入全局私信黑名单并同步标记 CRM 为「已忽略」', 'success')
   } catch (e: any) {
     toast(e.message || '拉黑失败', 'error')
+  } finally {
+    blacklisting.value = false
+  }
+}
+
+async function quickUnblacklistCustomer() {
+  if (!props.isPrivateCustomer || blacklisting.value) return
+  const reqDialogId = props.dialog.dialog_id
+  const reqTitle = props.dialog.title
+  const ok = await askConfirm({
+    title: '将客户移出全局私信黑名单',
+    message: `确定将「${reqTitle}」(${reqDialogId}) 移出全局私信黑名单？移出后若需恢复跟进，可在上方调整其 CRM 跟进阶段。`,
+    confirmText: '确认移出',
+  })
+  if (!ok) return
+  blacklisting.value = true
+  try {
+    const res = await api.quickUnblacklistInboxUser(reqDialogId)
+    if (props.dialog.dialog_id === reqDialogId) {
+      emit('blacklisted-changed', false)
+      if (res.lead) emit('lead-updated', res.lead)
+      else emit('reload-lead', reqDialogId)
+    }
+    toast(res.removed ? '已将该客户移出全局私信黑名单' : '该客户当前不在全局黑名单中', 'success')
+  } catch (e: any) {
+    toast(e.message || '移出黑名单失败', 'error')
   } finally {
     blacklisting.value = false
   }
@@ -288,6 +383,23 @@ function intentLabel(level: string): string {
         <Database class="h-3 w-3" />
         CRM 档案
       </span>
+      <span
+        v-if="blacklisted"
+        class="badge badge-red !py-0.5 !text-[10.5px]"
+        title="该用户位于全局私信黑名单中，自动私信与监控任务将永久跳过"
+      >
+        全局黑名单
+      </span>
+      <button
+        v-if="blacklisted"
+        type="button"
+        class="btn btn-xs !py-0 !text-[10.5px]"
+        :disabled="blacklisting"
+        @click="quickUnblacklistCustomer"
+      >
+        <ShieldCheck class="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+        {{ blacklisting ? '处理中…' : '移出黑名单' }}
+      </button>
       <template v-if="activeLead">
         <span v-if="activeLead.source_group" class="badge badge-gray !py-0.5 !text-[10.5px]">
           来源: {{ activeLead.source_group }}
@@ -308,7 +420,27 @@ function intentLabel(level: string): string {
       <span v-else-if="loadingActiveLead" class="text-[var(--muted)]">读取客户线索档案中…</span>
       <span v-else class="text-[var(--muted)]">该私聊客户尚未收录至 CRM 线索池</span>
     </div>
-    <div v-if="activeLead" class="flex shrink-0 items-center gap-1.5">
+    <div v-if="activeLead" class="flex shrink-0 flex-wrap items-center gap-1.5">
+      <button
+        type="button"
+        class="btn btn-xs !bg-[var(--surface)]"
+        :class="editingLeadProfile ? '!border-[var(--accent)] !text-[var(--accent)]' : ''"
+        title="行内编辑该客户的 CRM 标签与档案备注"
+        @click="openLeadProfileEditor"
+      >
+        <Pencil class="h-3 w-3" />
+        {{ editingLeadProfile ? '收起编辑' : '标签/备注' }}
+      </button>
+      <button
+        v-if="store.role !== 'support'"
+        type="button"
+        class="btn btn-xs !bg-[var(--surface)]"
+        title="跳转至线索 CRM 线索池查看完整档案"
+        @click="emit('open-in-crm')"
+      >
+        <ExternalLink class="h-3 w-3" />
+        线索池
+      </button>
       <span class="text-[11px] text-[var(--muted)]">跟进阶段</span>
       <AppSelect
         :model-value="activeLead.status"
@@ -346,6 +478,45 @@ function intentLabel(level: string): string {
         直接标已转化
       </button>
     </div>
+  </div>
+
+  <!-- 行内编辑已建档客户的 CRM 标签与档案备注 -->
+  <div
+    v-if="isPrivateCustomer && activeLead && editingLeadProfile"
+    class="flex flex-wrap items-center gap-2 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-4 py-2 text-xs"
+  >
+    <input
+      v-model="leadTagDraft"
+      maxlength="40"
+      class="input !h-7 !w-36 !bg-[var(--surface)] !py-0 !text-xs"
+      placeholder="CRM 标签（留空清空）"
+      @keyup.enter="saveLeadProfileInline"
+      @keyup.esc="editingLeadProfile = false"
+    />
+    <input
+      v-model="leadNoteDraft"
+      maxlength="400"
+      class="input !h-7 min-w-[200px] flex-1 !bg-[var(--surface)] !py-0 !text-xs"
+      placeholder="CRM 客户档案备注（留空清空，回车保存）…"
+      @keyup.enter="saveLeadProfileInline"
+      @keyup.esc="editingLeadProfile = false"
+    />
+    <button
+      type="button"
+      class="btn btn-primary btn-xs shrink-0"
+      :disabled="quickSavingLead"
+      @click="saveLeadProfileInline"
+    >
+      {{ quickSavingLead ? '保存中…' : '保存档案' }}
+    </button>
+    <button
+      type="button"
+      class="btn btn-ghost btn-xs shrink-0"
+      :disabled="quickSavingLead"
+      @click="editingLeadProfile = false"
+    >
+      取消
+    </button>
   </div>
 
   <!-- AI 对话摘要与客户意向评级卡片 -->
@@ -434,7 +605,16 @@ function intentLabel(level: string): string {
           <CheckCircle2 class="h-3 w-3" />
           标已转化
         </button>
-        <button class="btn btn-danger btn-xs" :disabled="blacklisting" @click="quickBlacklistCustomer">
+        <button
+          v-if="blacklisted"
+          class="btn btn-xs !border-emerald-400/50 !text-emerald-700 dark:!text-emerald-300"
+          :disabled="blacklisting"
+          @click="quickUnblacklistCustomer"
+        >
+          <ShieldCheck class="h-3 w-3" />
+          {{ blacklisting ? '处理中…' : '移出黑名单' }}
+        </button>
+        <button v-else class="btn btn-danger btn-xs" :disabled="blacklisting" @click="quickBlacklistCustomer">
           <Ban class="h-3 w-3" />
           {{ blacklisting ? '拉黑中…' : '拉黑防重' }}
         </button>

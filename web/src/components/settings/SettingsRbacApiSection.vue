@@ -134,7 +134,16 @@ curl -s -X POST "${base}/api/inbox/handover" \\
 curl -s "${base}/api/system/metrics?format=prometheus" \\
   -H "X-API-Key: tghub_YOUR_API_KEY"
 
-# 9. 通过 Bearer 令牌订阅 SSE 实时事件流
+# 9. 出站 JSON Webhook 失败事件按序批量补发与流水清空（仅 admin 密钥）
+curl -s -X POST "${base}/api/notifications/event-webhook-logs/replay-failed" \\
+  -H "Content-Type: application/json" \\
+  -H "X-API-Key: tghub_YOUR_API_KEY" \\
+  -d '{}'
+
+curl -s -X DELETE "${base}/api/notifications/event-webhook-logs" \\
+  -H "X-API-Key: tghub_YOUR_API_KEY"
+
+# 10. 通过 Bearer 令牌订阅 SSE 实时事件流
 curl -N "${base}/api/events" \\
   -H "Authorization: Bearer tghub_YOUR_API_KEY"`
 })

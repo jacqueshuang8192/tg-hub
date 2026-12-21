@@ -67,6 +67,8 @@ import {
 
 type TimePreset = 'all' | '24h' | '7d' | '30d' | 'custom'
 
+const emit = defineEmits<{ (e: 'navigate', tab: string): void }>()
+
 const initialOpenInbox = store.historyOpenInbox
 if (initialOpenInbox) {
   store.historyOpenInbox = false
@@ -143,10 +145,11 @@ function onChatScroll() {
   }
 }
 
-// 客服协同（会话认领备注、转派同事、CRM 客户档案直显）与编辑已发消息
+// 客服协同（会话认领备注、转派同事、CRM 客户档案直显与黑名单状态）与编辑已发消息
 const dialogNotesMap = ref<Record<string, DialogNoteRecord>>({})
 const inboxAgents = ref<InboxAgentInfo[]>([])
 const activeLead = ref<LeadPoolEntry | null>(null)
+const activeLeadBlacklisted = ref(false)
 const loadingActiveLead = ref(false)
 const showCrmBar = ref(false)
 const crmSaving = ref(false)
@@ -206,6 +209,7 @@ async function loadActiveLead(userId: number | null) {
   const reqSeq = ++leadLoadSeq
   if (!userId || userId <= 0) {
     activeLead.value = null
+    activeLeadBlacklisted.value = false
     loadingActiveLead.value = false
     return
   }
@@ -214,16 +218,28 @@ async function loadActiveLead(userId: number | null) {
     const res = await api.getInboxLead(userId)
     if (reqSeq === leadLoadSeq && activeDialog.value?.dialog_id === userId) {
       activeLead.value = res.lead || null
+      activeLeadBlacklisted.value = Boolean(res.blacklisted)
     }
   } catch {
     if (reqSeq === leadLoadSeq && activeDialog.value?.dialog_id === userId) {
       activeLead.value = null
+      activeLeadBlacklisted.value = false
     }
   } finally {
     if (reqSeq === leadLoadSeq) {
       loadingActiveLead.value = false
     }
   }
+}
+
+function openActiveLeadInCrm() {
+  if (!activeDialog.value || store.role === 'support') return
+  const keyword =
+    activeLead.value?.username?.trim() ||
+    activeDialog.value.username?.trim() ||
+    String(activeDialog.value.dialog_id)
+  store.leadsPresetFilter = { tab: 'pool', search: keyword }
+  emit('navigate', 'leads')
 }
 
 function onNotesUpdated(notes: DialogNoteRecord[]) {
@@ -256,6 +272,7 @@ watch(
       loadActiveLead(activeDialog.value.dialog_id)
     } else {
       activeLead.value = null
+      activeLeadBlacklisted.value = false
     }
   },
 )
@@ -1311,6 +1328,7 @@ onBeforeUnmount(() => {
           :dialog="activeDialog"
           :dialog-note="activeDialogNote"
           :active-lead="activeLead"
+          :blacklisted="activeLeadBlacklisted"
           :loading-active-lead="loadingActiveLead"
           :is-private-customer="isPrivateCustomerDialog"
           :show-crm-bar="showCrmBar"
@@ -1318,6 +1336,8 @@ onBeforeUnmount(() => {
           @note-saved="onCrmNoteSaved"
           @note-cleared="onCrmNoteCleared"
           @lead-updated="activeLead = $event"
+          @blacklisted-changed="activeLeadBlacklisted = $event"
+          @open-in-crm="openActiveLeadInCrm"
           @reload-lead="loadActiveLead"
           @dismiss-ai-summary="aiSummary = null"
         />

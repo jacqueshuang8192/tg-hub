@@ -797,7 +797,7 @@ onBeforeUnmount(() => {
           />
           <ProfileView v-else-if="activeTab === 'profile'" key="profile" />
           <WarmupView v-else-if="activeTab === 'warmup'" key="warmup" />
-          <HistoryView v-else-if="activeTab === 'history'" key="history" />
+          <HistoryView v-else-if="activeTab === 'history'" key="history" @navigate="selectTab" />
           <AutoReplyView v-else-if="activeTab === 'auto_reply'" key="auto_reply" />
           <GroupDirectoryView
             v-else-if="activeTab === 'group_directory'"

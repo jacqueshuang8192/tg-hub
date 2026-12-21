@@ -964,19 +964,29 @@ export const api = {
     tag?: string
     status?: LeadCrmStatus
     note?: string
+    clear_tag?: boolean
+    clear_note?: boolean
   }) =>
     request<{ ok: boolean; status: LeadCrmStatus; lead?: LeadPoolEntry | null }>('/api/inbox/quick-lead', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
   getInboxLead: (user_id: number) =>
-    request<{ lead: LeadPoolEntry | null }>(`/api/inbox/lead/${user_id}`),
+    request<{ lead: LeadPoolEntry | null; blacklisted?: boolean }>(`/api/inbox/lead/${user_id}`),
   listInboxAgents: () => request<{ agents: InboxAgentInfo[] }>('/api/inbox/agents'),
   quickBlacklistInboxUser: (user_id: number, title = '') =>
-    request<{ ok: boolean }>('/api/inbox/quick-blacklist', {
-      method: 'POST',
-      body: JSON.stringify({ user_id, title }),
-    }),
+    request<{ ok: boolean; blacklisted?: boolean; lead?: LeadPoolEntry | null }>(
+      '/api/inbox/quick-blacklist',
+      {
+        method: 'POST',
+        body: JSON.stringify({ user_id, title }),
+      },
+    ),
+  quickUnblacklistInboxUser: (user_id: number) =>
+    request<{ ok: boolean; removed: boolean; blacklisted: boolean; lead?: LeadPoolEntry | null }>(
+      `/api/inbox/quick-blacklist/${user_id}`,
+      { method: 'DELETE' },
+    ),
   editAccountMessage: (
     id: string,
     msgId: number,

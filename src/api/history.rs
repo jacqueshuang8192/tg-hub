@@ -2164,13 +2164,18 @@ pub async fn delete_inbox_note(
     Ok(Json(json!({ "removed": removed })))
 }
 
-/// 查询指定私聊客户在本地 CRM 线索池中的建档记录（供收件箱头部直显客户来源、标签、跟进阶段与追单次数）。
+/// 查询指定私聊客户在本地 CRM 线索池中的建档记录及全局私信黑名单状态（供收件箱头部直显客户来源、标签、跟进阶段与拉黑状态）。
 pub async fn get_inbox_lead(
     State(state): State<AppState>,
     Path(user_id): Path<i64>,
 ) -> AppResult<Json<serde_json::Value>> {
     let lead = state.storage.get_lead_by_user_id(user_id)?;
-    Ok(Json(json!({ "lead": lead })))
+    let blacklisted = if user_id > 0 {
+        state.storage.dedup_is_blacklisted(user_id).unwrap_or(false)
+    } else {
+        false
+    };
+    Ok(Json(json!({ "lead": lead, "blacklisted": blacklisted })))
 }
 
 /// 返回可用于对话转派的活跃团队成员清单（仅公开用户名与角色标签，且按标签隔离租户过滤，绝不暴露跨组名单或敏感信息）。
@@ -2221,6 +2226,12 @@ pub struct QuickInboxLeadReq {
     pub status: String,
     #[serde(default)]
     pub note: String,
+    /// 为 true 且 `tag` 为空时显式清空该线索的既有 CRM 标签（默认 false 保持向后兼容不误清空）。
+    #[serde(default)]
+    pub clear_tag: bool,
+    /// 为 true 且 `note` 为空时显式清空该线索的既有 CRM 备注（默认 false 保持向后兼容不误清空）。
+    #[serde(default)]
+    pub clear_note: bool,
 }
 
 fn default_inbox_lead_status() -> String {
@@ -2275,13 +2286,24 @@ pub async fn quick_save_inbox_lead(
         updated_at: now,
     };
     state.storage.upsert_leads(&[entry])?;
-    // 显式覆写 status、清洗后的 tag 与截断后的 note（即使该用户原先已存在于线索池且原状态为 new）
-    let _ = state.storage.update_lead_crm(
-        req.user_id,
-        Some(status),
-        if clean_tag.is_empty() { None } else { Some(clean_tag.as_str()) },
-        if clean_note.is_empty() { None } else { Some(clean_note.as_str()) },
-    );
+    // 显式覆写 status、清洗后的 tag 与截断后的 note（支持按 clear_tag / clear_note 显式清空，默认空串不覆盖原值）
+    let tag_update = if !clean_tag.is_empty() {
+        Some(clean_tag.as_str())
+    } else if req.clear_tag {
+        Some("")
+    } else {
+        None
+    };
+    let note_update = if !clean_note.is_empty() {
+        Some(clean_note.as_str())
+    } else if req.clear_note {
+        Some("")
+    } else {
+        None
+    };
+    let _ = state
+        .storage
+        .update_lead_crm(req.user_id, Some(status), tag_update, note_update);
     let saved_lead = state.storage.get_lead_by_user_id(req.user_id).ok().flatten();
     if prev_lead.is_none() {
         crate::notify::emit_business_event_async(
@@ -2328,7 +2350,7 @@ pub struct QuickBlacklistReq {
     pub title: String,
 }
 
-/// 在客服聊天窗口一键将对方加入私信防重黑名单（后续监控/群私发永久跳过，并在线索池同步标记为 ignored）。
+/// 在客服聊天窗口一键将对方加入私信防重黑名单（后续监控/群私发永久跳过，并在线索池同步标记为 ignored 且推送业务事件）。
 pub async fn quick_blacklist_inbox_user(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -2337,10 +2359,28 @@ pub async fn quick_blacklist_inbox_user(
     if req.user_id <= 0 {
         return Err(AppError::bad_request("无效的用户 ID"));
     }
+    let prev_lead = state.storage.get_lead_by_user_id(req.user_id).ok().flatten();
     state.storage.dedup_add_blacklist(&[req.user_id])?;
     let _ = state
         .storage
         .update_lead_crm(req.user_id, Some("ignored"), None, None);
+    let updated_lead = state.storage.get_lead_by_user_id(req.user_id).ok().flatten();
+    if let Some(prev) = prev_lead.as_ref() {
+        if prev.status != "ignored" {
+            crate::notify::emit_business_event_async(
+                state.storage.clone(),
+                "lead_status_changed",
+                json!({
+                    "source": "inbox_blacklist",
+                    "user_id": req.user_id,
+                    "previous_status": prev.status,
+                    "status": "ignored",
+                    "tag": prev.tag,
+                    "operator": principal.username,
+                }),
+            );
+        }
+    }
     let clean_title: String = req.title.trim().chars().take(120).collect();
     state.tasks.append_audit_log(
         "-",
@@ -2349,7 +2389,45 @@ pub async fn quick_blacklist_inbox_user(
         &format!("已拉黑用户 {} ({})", clean_title, req.user_id),
         &principal.username,
     );
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({
+        "ok": true,
+        "blacklisted": true,
+        "lead": updated_lead,
+    })))
+}
+
+/// 在客服聊天窗口一键将误拉黑用户移出全局私信黑名单（严格仅移除 `blacklisted` 状态记录，绝不误删正常已发防重账本）。
+pub async fn quick_unblacklist_inbox_user(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(user_id): Path<i64>,
+) -> AppResult<Json<serde_json::Value>> {
+    if user_id <= 0 {
+        return Err(AppError::bad_request("无效的用户 ID"));
+    }
+    let was_blacklisted = state.storage.dedup_is_blacklisted(user_id)?;
+    let removed = if was_blacklisted {
+        let ok = state.storage.dedup_remove(user_id)?;
+        if ok {
+            state.tasks.append_audit_log(
+                "-",
+                "收件箱移除黑名单",
+                "成功",
+                &format!("已将用户 {user_id} 移出全局私信黑名单"),
+                &principal.username,
+            );
+        }
+        ok
+    } else {
+        false
+    };
+    let lead = state.storage.get_lead_by_user_id(user_id).ok().flatten();
+    Ok(Json(json!({
+        "ok": true,
+        "removed": removed,
+        "blacklisted": false,
+        "lead": lead,
+    })))
 }
 
 #[derive(Debug, Deserialize)]

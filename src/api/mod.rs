@@ -247,6 +247,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/inbox/auto-assign", post(history::auto_assign_inbox_dialogs))
         .route("/inbox/handover", post(history::handover_inbox_dialogs))
         .route("/inbox/quick-blacklist", post(history::quick_blacklist_inbox_user))
+        .route(
+            "/inbox/quick-blacklist/{user_id}",
+            delete(history::quick_unblacklist_inbox_user),
+        )
         .route("/inbox/translate", post(history::translate_inbox_text))
         .route("/inbox/ai-draft", post(history::ai_draft_inbox_reply))
         .route("/inbox/summarize", post(history::summarize_inbox_dialog))
