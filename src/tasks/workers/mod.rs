@@ -56,7 +56,8 @@ pub(crate) use growth_ops_tasks::extract_clean_username;
 pub(crate) use growth_ops_tasks::{
     classify_post_engage_result, classify_post_engage_result_with_cancel,
     classify_spam_appeal_outcome, is_invite_sender_retire_error, is_protected_clean_dialog_user,
-    lookup_dialog_peer_by_id, parse_invite_group_id, resolve_discussion_target,
+    lookup_dialog_peer_by_id, parse_invite_group_id, resolve_discussion_target, run_clean_dialogs,
+    run_invite_group, run_post_engage, run_spam_appeal,
 };
 pub use relay_tasks::{
     ChannelRelayTaskConfig, TextReplacementRule, append_rendered_relay_footer,
@@ -66,7 +67,7 @@ pub use relay_tasks::{
 #[cfg(test)]
 pub(crate) use relay_tasks::{
     apply_relay_text_pipeline, compute_backfill_watermark, compute_relay_poll_sleep_secs,
-    format_relay_item_key, group_relay_units, resolve_standby_peer,
+    format_relay_item_key, group_relay_units, resolve_standby_peer, run_channel_relay,
 };
 pub use warmup_tasks::{WarmupTaskConfig, prune_warmup_runs_for_accounts};
 #[cfg(test)]

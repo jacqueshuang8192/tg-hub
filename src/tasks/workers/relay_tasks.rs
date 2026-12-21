@@ -550,7 +550,7 @@ async fn probe_source_watermark(
     }
 }
 
-pub(super) async fn run_channel_relay(
+pub(crate) async fn run_channel_relay(
     mgr: &Arc<TaskManager>,
     task: &mut TaskRecord,
     cancel: &CancellationToken,
@@ -576,7 +576,14 @@ pub(super) async fn run_channel_relay(
         return;
     };
 
-    let mut reader_lease = match mgr.acquire_account_session(&reader_acc, &settings).await {
+    let mut reader_lease = match tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            mgr.finish_worker(task, "已停止", "搬运任务在初始化连接阶段被取消");
+            return;
+        }
+        res = mgr.acquire_account_session(&reader_acc, &settings) => res,
+    } {
         Ok(l) => l,
         Err(e) => {
             if cancel.is_cancelled() {
@@ -640,7 +647,14 @@ pub(super) async fn run_channel_relay(
         let Some(acc) = accounts.get(aid) else {
             continue;
         };
-        match mgr.acquire_account_session(acc, &settings).await {
+        match tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                mgr.finish_worker(task, "已停止", "搬运任务在初始化连接阶段被取消");
+                return;
+            }
+            res = mgr.acquire_account_session(acc, &settings) => res,
+        } {
             Ok(lease) => {
                 if cancel.is_cancelled() {
                     mgr.finish_worker(task, "已停止", "搬运任务在初始化连接阶段被取消");
@@ -1447,10 +1461,11 @@ pub(super) async fn run_channel_relay(
                                                 break;
                                             }
                                             used_relay_ids.insert(standby_acc.id.clone());
-                                            let new_lease = match mgr
-                                                .acquire_account_session(&standby_acc, &cur_settings)
-                                                .await
-                                            {
+                                            let new_lease = match tokio::select! {
+                                                biased;
+                                                _ = cancel.cancelled() => break,
+                                                res = mgr.acquire_account_session(&standby_acc, &cur_settings) => res,
+                                            } {
                                                 Ok(l) => l,
                                                 Err(e) => {
                                                     if cancel.is_cancelled() {
@@ -1602,10 +1617,11 @@ pub(super) async fn run_channel_relay(
                                 break;
                             }
                             used_relay_ids.insert(standby_acc.id.clone());
-                            let new_lease = match mgr
-                                .acquire_account_session(&standby_acc, &cur_settings)
-                                .await
-                            {
+                            let new_lease = match tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => break,
+                                res = mgr.acquire_account_session(&standby_acc, &cur_settings) => res,
+                            } {
                                 Ok(l) => l,
                                 Err(e) => {
                                     if cancel.is_cancelled() {

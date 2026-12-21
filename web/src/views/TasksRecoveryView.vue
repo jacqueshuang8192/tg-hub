@@ -48,9 +48,25 @@ function canMutateTask(t: TaskRecord): boolean {
   return store.role !== 'support' || t.kind === 'auto_reply'
 }
 
+function defaultLocalRunAt(offsetMinutes = 30): string {
+  const dt = new Date(Date.now() + offsetMinutes * 60 * 1000)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`
+}
+
+const DEFAULT_SCHED_NAMES: Record<
+  'login_check' | 'restriction_check' | 'proxy_check' | 'sync_groups',
+  string
+> = {
+  login_check: '每日全号登录体检',
+  restriction_check: '每日全号双向体检',
+  proxy_check: '每日代理池巡检自愈',
+  sync_groups: '每日全号同步群缓存',
+}
+
 // Create scheduled health-check modal
 const showNewSched = ref(false)
-const newSchedName = ref('每日全号登录体检')
+const newSchedName = ref(DEFAULT_SCHED_NAMES.login_check)
 const newSchedJobType = ref<'login_check' | 'restriction_check' | 'proxy_check' | 'sync_groups'>('login_check')
 const newSchedKind = ref<'daily' | 'once'>('daily')
 const newSchedDailyTime = ref('08:30')
@@ -61,6 +77,19 @@ const newSchedConcurrency = ref(3)
 const newSchedTags = ref<Set<string>>(new Set())
 const newSchedProxyAutoReplace = ref(true)
 const savingSched = ref(false)
+
+watch(newSchedJobType, (nextType, prevType) => {
+  const cur = newSchedName.value.trim()
+  if (!cur || (prevType && cur === DEFAULT_SCHED_NAMES[prevType])) {
+    newSchedName.value = DEFAULT_SCHED_NAMES[nextType]
+  }
+})
+
+watch(newSchedKind, (kind) => {
+  if (kind === 'once' && !newSchedRunAt.value.trim()) {
+    newSchedRunAt.value = defaultLocalRunAt(30)
+  }
+})
 
 // 在线编辑既有定时计划弹窗状态（保留原 payload 业务参数，支持调整名称、周期、时间、抖动、星期与动态标签）
 const editingSched = ref<ScheduledJob | null>(null)
@@ -99,6 +128,9 @@ function openEditSchedule(job: ScheduledJob) {
 }
 
 watch([editSchedKind, editSchedRunAt], () => {
+  if (editSchedKind.value === 'once' && !editSchedRunAt.value.trim()) {
+    editSchedRunAt.value = defaultLocalRunAt(30)
+  }
   const job = editingSched.value
   if (!job || editSchedEnabled.value) return
   const prevNormRunAt = job.run_at ? job.run_at.replace(' ', 'T').slice(0, 16) : ''
@@ -240,6 +272,9 @@ function openNewSchedModal() {
     if (newSchedTags.value.size === 0 && store.allowedTags.length > 0) {
       newSchedTags.value = new Set(store.allowedTags)
     }
+  }
+  if (!newSchedRunAt.value.trim()) {
+    newSchedRunAt.value = defaultLocalRunAt(30)
   }
   showNewSched.value = true
 }
@@ -877,8 +912,8 @@ async function stopAll() {
 useEscapeKey(
   () => Boolean(!store.detailTaskId && (editingSched.value || showNewSched.value)),
   () => {
-    if (editingSched.value) editingSched.value = null
-    else if (showNewSched.value) showNewSched.value = false
+    if (editingSched.value && !savingEditSched.value) editingSched.value = null
+    else if (showNewSched.value && !savingSched.value) showNewSched.value = false
   },
 )
 
@@ -1573,7 +1608,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- New Scheduled Health Check Modal -->
-    <div v-if="showNewSched" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="showNewSched = false">
+    <div v-if="showNewSched" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!savingSched && (showNewSched = false)">
       <div class="modal-panel w-full max-w-md space-y-4 p-6">
         <div>
           <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">新建定时巡检计划</h3>
@@ -1603,16 +1638,16 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div v-if="newSchedKind === 'daily'" class="space-y-2.5">
-          <div class="grid grid-cols-3 gap-2.5">
+          <div :class="newSchedJobType !== 'proxy_check' ? 'grid grid-cols-3 gap-2.5' : 'grid grid-cols-2 gap-3'">
             <div>
               <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">每日时刻</label>
-              <input v-model="newSchedDailyTime" type="time" class="input" />
+              <input v-model="newSchedDailyTime" type="time" class="input tabular-nums" />
             </div>
             <div>
               <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">抖动(±分)</label>
               <input v-model.number="newSchedJitter" type="number" min="0" max="180" class="input tabular-nums" />
             </div>
-            <div>
+            <div v-if="newSchedJobType !== 'proxy_check'">
               <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">并发数</label>
               <AppSelect
                 v-model="newSchedConcurrency"
@@ -1640,9 +1675,24 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </div>
-        <div v-else>
-          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">单次执行时间</label>
-          <input v-model="newSchedRunAt" type="datetime-local" class="input" />
+        <div v-else :class="newSchedJobType !== 'proxy_check' ? 'grid grid-cols-3 gap-2.5' : ''">
+          <div :class="newSchedJobType !== 'proxy_check' ? 'col-span-2' : ''">
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">单次执行时间</label>
+            <input v-model="newSchedRunAt" type="datetime-local" class="input tabular-nums" />
+          </div>
+          <div v-if="newSchedJobType !== 'proxy_check'">
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">并发数</label>
+            <AppSelect
+              v-model="newSchedConcurrency"
+              :options="[
+                { value: 1, label: '1' },
+                { value: 2, label: '2' },
+                { value: 3, label: '3' },
+                { value: 5, label: '5' },
+              ]"
+              tabular
+            />
+          </div>
         </div>
         <div v-if="newSchedJobType === 'proxy_check'" class="rounded-[6px] bg-[var(--surface-alt)] px-3 py-2.5 text-xs">
           <label class="flex cursor-pointer items-center gap-2 text-[var(--ink-secondary)]">
@@ -1668,7 +1718,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="flex justify-end gap-2 pt-2">
-          <button class="btn" @click="showNewSched = false">取消</button>
+          <button class="btn" :disabled="savingSched" @click="showNewSched = false">取消</button>
           <button class="btn btn-primary" :disabled="savingSched" @click="createHealthSchedule">
             {{ savingSched ? '保存中…' : '保存计划' }}
           </button>
@@ -1682,7 +1732,7 @@ onBeforeUnmount(() => {
       class="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      @click.self="editingSched = null"
+      @click.self="!savingEditSched && (editingSched = null)"
     >
       <div class="modal-panel w-full max-w-md space-y-3.5 p-6">
         <div class="flex items-center justify-between gap-2">
@@ -1775,7 +1825,7 @@ onBeforeUnmount(() => {
           <span>保存后保持启用状态（修改单次计划执行时间或切换调度方式时自动重置触发排期）</span>
         </label>
         <div class="flex justify-end gap-2 pt-2">
-          <button class="btn" @click="editingSched = null">取消</button>
+          <button class="btn" :disabled="savingEditSched" @click="editingSched = null">取消</button>
           <button class="btn btn-primary" :disabled="savingEditSched" @click="saveEditedSchedule">
             {{ savingEditSched ? '保存中…' : '保存修改' }}
           </button>

@@ -1258,18 +1258,66 @@ pub(crate) async fn run_direct(
                 }
                 // Lazily connect non-reader senders via shared session pool & resolve forward source
                 if entry.client.is_none() {
-                    match mgr.acquire_account_session(&entry.account, &live_settings).await {
+                    let acquire_res = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            if item_marked_sending {
+                                mgr.record_item(
+                                    &task.id,
+                                    &key,
+                                    seq,
+                                    &item_last_sender_label,
+                                    &rec_label,
+                                    "未完成",
+                                    "任务在连接发送账号期间被停止，未发送",
+                                );
+                            }
+                            break 'recv_loop;
+                        }
+                        res = mgr.acquire_account_session(&entry.account, &live_settings) => res,
+                    };
+                    match acquire_res {
                         Ok(lease) => {
                             let c = lease.client().clone();
-                            if let Ok(Ok(me)) =
-                                tokio::time::timeout(Duration::from_secs(20), c.get_me()).await
-                            {
+                            let me_res = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => {
+                                    if item_marked_sending {
+                                        mgr.record_item(
+                                            &task.id,
+                                            &key,
+                                            seq,
+                                            &item_last_sender_label,
+                                            &rec_label,
+                                            "未完成",
+                                            "任务在校验发送账号身份期间被停止，未发送",
+                                        );
+                                    }
+                                    break 'recv_loop;
+                                }
+                                res = tokio::time::timeout(Duration::from_secs(20), c.get_me()) => res,
+                            };
+                            if let Ok(Ok(me)) = me_res {
                                 entry.uid = me.id().bare_id().unwrap_or(0);
                             }
                             entry.client = Some(c);
                             entry.lease = Some(lease);
                         }
                         Err(e) => {
+                            if cancel.is_cancelled() {
+                                if item_marked_sending {
+                                    mgr.record_item(
+                                        &task.id,
+                                        &key,
+                                        seq,
+                                        &item_last_sender_label,
+                                        &rec_label,
+                                        "未完成",
+                                        "任务在连接发送账号期间被停止，未发送",
+                                    );
+                                }
+                                break 'recv_loop;
+                            }
                             let err_str = e.to_string();
                             let dead_lbl = entry.account.display_label();
                             mgr.record_account_runtime_issue_from_note(&entry.account.id, &err_str);
@@ -1303,49 +1351,96 @@ pub(crate) async fn run_direct(
                         continue;
                     };
                     match load_dialog_map(c, cancel).await {
-                        Ok(dmap) => match resolve_forward_source(c, &cfg.content.link, &dmap).await
-                        {
-                            Ok(f) => entry.forward_src = Some(f),
-                            Err(e) => {
-                                let err_str = e.to_string();
-                                let dead_lbl = entry.account.display_label();
-                                mgr.record_account_runtime_issue_from_note(
-                                    &entry.account.id,
-                                    &err_str,
-                                );
-                                if matches!(
-                                    crate::tasks::classify_runtime_issue_from_note(&err_str),
-                                    Some(
-                                        crate::tasks::AccountRuntimeIssue::AuthInvalid
-                                            | crate::tasks::AccountRuntimeIssue::Frozen
-                                    )
-                                ) {
-                                    mgr.invalidate_account_session(&entry.account.id).await;
+                        Ok(dmap) => {
+                            let fwd_res = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => {
+                                    if item_marked_sending {
+                                        mgr.record_item(
+                                            &task.id,
+                                            &key,
+                                            seq,
+                                            &item_last_sender_label,
+                                            &rec_label,
+                                            "未完成",
+                                            "任务在解析转发来源期间被停止，未发送",
+                                        );
+                                    }
+                                    break 'recv_loop;
                                 }
-                                entry.retire_state = SenderRetireState::PermanentFailure(format!(
-                                    "无法读取转发来源: {err_str}"
-                                ));
-                                if !entry.same_as_reader {
-                                    entry.lease = None;
-                                    entry.client = None;
+                                res = resolve_forward_source(c, &cfg.content.link, &dmap) => res,
+                            };
+                            match fwd_res {
+                                Ok(f) => entry.forward_src = Some(f),
+                                Err(e) => {
+                                    if cancel.is_cancelled() {
+                                        if item_marked_sending {
+                                            mgr.record_item(
+                                                &task.id,
+                                                &key,
+                                                seq,
+                                                &item_last_sender_label,
+                                                &rec_label,
+                                                "未完成",
+                                                "任务在解析转发来源期间被停止，未发送",
+                                            );
+                                        }
+                                        break 'recv_loop;
+                                    }
+                                    let err_str = e.to_string();
+                                    let dead_lbl = entry.account.display_label();
+                                    mgr.record_account_runtime_issue_from_note(
+                                        &entry.account.id,
+                                        &err_str,
+                                    );
+                                    if matches!(
+                                        crate::tasks::classify_runtime_issue_from_note(&err_str),
+                                        Some(
+                                            crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                                | crate::tasks::AccountRuntimeIssue::Frozen
+                                        )
+                                    ) {
+                                        mgr.invalidate_account_session(&entry.account.id).await;
+                                    }
+                                    entry.retire_state = SenderRetireState::PermanentFailure(format!(
+                                        "无法读取转发来源: {err_str}"
+                                    ));
+                                    if !entry.same_as_reader {
+                                        entry.lease = None;
+                                        entry.client = None;
+                                    }
+                                    if try_recruit_standby_sender(
+                                        mgr,
+                                        &cfg.standby_tag,
+                                        &mut used_sender_ids,
+                                        &mut sender_pool,
+                                        &cur_day,
+                                        &dead_lbl,
+                                        "读取转发来源",
+                                        false,
+                                    ) {
+                                        rr_cursor = sender_pool.len() - 1;
+                                        checked_slots = 0;
+                                    }
+                                    continue;
                                 }
-                                if try_recruit_standby_sender(
-                                    mgr,
-                                    &cfg.standby_tag,
-                                    &mut used_sender_ids,
-                                    &mut sender_pool,
-                                    &cur_day,
-                                    &dead_lbl,
-                                    "读取转发来源",
-                                    false,
-                                ) {
-                                    rr_cursor = sender_pool.len() - 1;
-                                    checked_slots = 0;
-                                }
-                                continue;
                             }
-                        },
+                        }
                         Err(e) => {
+                            if cancel.is_cancelled() {
+                                if item_marked_sending {
+                                    mgr.record_item(
+                                        &task.id,
+                                        &key,
+                                        seq,
+                                        &item_last_sender_label,
+                                        &rec_label,
+                                        "未完成",
+                                        "任务在拉取发送号对话列表期间被停止，未发送",
+                                    );
+                                }
+                                break 'recv_loop;
+                            }
                             let err_str = e.to_string();
                             let dead_lbl = entry.account.display_label();
                             mgr.record_account_runtime_issue_from_note(&entry.account.id, &err_str);
@@ -1623,9 +1718,41 @@ pub(crate) async fn run_direct(
                 let Some(sc) = sender_pool[s_idx].client.as_ref() else {
                     continue;
                 };
-                match resolve_recipient_peer(sc, &rec, same_account).await {
+                let peer_res = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        if item_marked_sending {
+                            mgr.record_item(
+                                &task.id,
+                                &key,
+                                seq,
+                                &item_last_sender_label,
+                                &rec_label,
+                                "未完成",
+                                "任务在解析收件人期间被停止，未发送",
+                            );
+                        }
+                        break 'recv_loop;
+                    }
+                    res = resolve_recipient_peer(sc, &rec, same_account) => res,
+                };
+                match peer_res {
                     Ok(p) => p,
                     Err(reason) => {
+                        if cancel.is_cancelled() {
+                            if item_marked_sending {
+                                mgr.record_item(
+                                    &task.id,
+                                    &key,
+                                    seq,
+                                    &item_last_sender_label,
+                                    &rec_label,
+                                    "未完成",
+                                    "任务在解析收件人期间被停止，未发送",
+                                );
+                            }
+                            break 'recv_loop;
+                        }
                         if let Some(issue) = crate::tasks::classify_runtime_issue_from_note(&reason) {
                             mgr.record_account_runtime_issue_from_note(&sender_account_id, &reason);
                             if matches!(

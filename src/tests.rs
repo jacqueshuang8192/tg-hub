@@ -30518,3 +30518,220 @@ async fn test_r181_worker_cancel_fast_exit_and_direct_startup_classification() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r182_growth_ops_and_relay_cancel_fast_exit() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::models::{AccountConnection, AccountRecord, BroadcastTarget, TaskKind, TaskRecord};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::{
+        ChannelRelayTaskConfig, CleanDialogsTaskConfig, InviteGroupTaskConfig,
+        PostEngageTaskConfig, SpamAppealTaskConfig, run_channel_relay, run_clean_dialogs,
+        run_invite_group, run_post_engage, run_spam_appeal,
+    };
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_r182_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = now_str();
+    storage
+        .upsert_account(&AccountRecord {
+            id: "acc-r182".into(),
+            phone: "+1555000182".into(),
+            name: "R182".into(),
+            username: "r182_user".into(),
+            about: None,
+            status: "可用".into(),
+            remark: String::new(),
+            tags: vec![],
+            session_path: tmp.join("missing.session").to_string_lossy().into_owned(),
+            json_path: tmp.join("missing.json").to_string_lossy().into_owned(),
+            is_master: false,
+            connection: AccountConnection::default(),
+            fingerprint: Default::default(),
+            restriction_status: String::new(),
+            restriction_checked_at: String::new(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let mgr = Arc::new(TaskManager::new(
+        Arc::clone(&storage),
+        tmp.join("uploads"),
+        history_pool,
+        sse_tx,
+    ));
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    let mk_task = |id: &str, name: &str, kind: TaskKind, cfg: serde_json::Value| TaskRecord {
+        id: id.into(),
+        name: name.into(),
+        kind,
+        status: "执行中".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 1,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: cfg,
+        stats: serde_json::json!({}),
+    };
+
+    // 1. run_invite_group 预取消立即返回「已停止」且不误标账号异常
+    let invite_cfg = InviteGroupTaskConfig {
+        account_ids: vec!["acc-r182".into()],
+        group_link: "@demo_group".into(),
+        targets: vec!["@target_one".into()],
+        interval: 20,
+        interval_max: None,
+        daily_limit_per_account: 20,
+    };
+    let mut invite_task = mk_task(
+        "task-r182-invite",
+        "R182拉人",
+        TaskKind::InviteGroup,
+        serde_json::to_value(&invite_cfg).unwrap(),
+    );
+    storage.create_task(&invite_task).unwrap();
+    run_invite_group(&mgr, &mut invite_task, &HashSet::new(), &cancel).await;
+    assert_eq!(invite_task.status, "已停止");
+
+    // 2. run_post_engage 预取消立即返回「已停止」
+    let engage_cfg = PostEngageTaskConfig {
+        account_ids: vec!["acc-r182".into()],
+        post_link: "https://t.me/demo_chan/12".into(),
+        increment_view: true,
+        send_reaction: true,
+        reaction_emojis: vec!["👍".into()],
+        reaction_probability: 100,
+        vote_option_index: None,
+        enable_comment: false,
+        comment_texts: vec![],
+        interval: 5,
+        interval_max: None,
+    };
+    let mut engage_task = mk_task(
+        "task-r182-engage",
+        "R182帖子互动",
+        TaskKind::PostEngage,
+        serde_json::to_value(&engage_cfg).unwrap(),
+    );
+    storage.create_task(&engage_task).unwrap();
+    run_post_engage(&mgr, &mut engage_task, &HashSet::new(), &cancel).await;
+    assert_eq!(engage_task.status, "已停止");
+
+    // 3. run_spam_appeal 预取消立即返回「已停止」
+    let appeal_cfg = SpamAppealTaskConfig {
+        account_ids: vec!["acc-r182".into()],
+        appeal_text: String::new(),
+        interval: 5,
+    };
+    let mut appeal_task = mk_task(
+        "task-r182-appeal",
+        "R182申诉",
+        TaskKind::SpamAppeal,
+        serde_json::to_value(&appeal_cfg).unwrap(),
+    );
+    storage.create_task(&appeal_task).unwrap();
+    run_spam_appeal(&mgr, &mut appeal_task, &HashSet::new(), &cancel).await;
+    assert_eq!(appeal_task.status, "已停止");
+
+    // 4. run_clean_dialogs 预取消立即返回「已停止」
+    let clean_cfg = CleanDialogsTaskConfig {
+        account_ids: vec!["acc-r182".into()],
+        scope: "deleted_users".into(),
+        revoke: false,
+        max_per_account: 200,
+    };
+    let mut clean_task = mk_task(
+        "task-r182-clean",
+        "R182清理会话",
+        TaskKind::CleanDialogs,
+        serde_json::to_value(&clean_cfg).unwrap(),
+    );
+    storage.create_task(&clean_task).unwrap();
+    run_clean_dialogs(&mgr, &mut clean_task, &HashSet::new(), &cancel).await;
+    assert_eq!(clean_task.status, "已停止");
+
+    // 5. run_channel_relay 预取消立即返回「已停止」
+    let relay_cfg = ChannelRelayTaskConfig {
+        sources: vec![BroadcastTarget {
+            account_id: "acc-r182".into(),
+            account_label: "R182".into(),
+            group_id: -1001821,
+            group_title: "源频道".into(),
+            group_type: "频道".into(),
+            access_hash: None,
+            peer_kind: "channel".into(),
+            topic_id: None,
+        }],
+        targets: vec![BroadcastTarget {
+            account_id: "acc-r182".into(),
+            account_label: "R182".into(),
+            group_id: -1001822,
+            group_title: "目标频道".into(),
+            group_type: "频道".into(),
+            access_hash: None,
+            peer_kind: "channel".into(),
+            topic_id: None,
+        }],
+        poll_interval_secs: 15,
+        send_interval: 3,
+        send_interval_max: None,
+        include_keywords: vec![],
+        exclude_keywords: vec![],
+        replacements: vec![],
+        strip_links: false,
+        append_footer: String::new(),
+        drop_author: true,
+        ai_rewrite: false,
+        ai_prompt: String::new(),
+        no_webpage: false,
+        silent: false,
+        active_start: None,
+        active_end: None,
+        standby_tag: String::new(),
+        backfill_count: 0,
+        skip_forwarded: false,
+        skip_media_only: false,
+    };
+    let mut relay_task = mk_task(
+        "task-r182-relay",
+        "R182频道搬运",
+        TaskKind::ChannelRelay,
+        serde_json::to_value(&relay_cfg).unwrap(),
+    );
+    storage.create_task(&relay_task).unwrap();
+    run_channel_relay(&mgr, &mut relay_task, &cancel).await;
+    assert_eq!(relay_task.status, "已停止");
+
+    // 确认取消快速退出未误污染账号健康状态
+    let acc_after = storage.get_account("acc-r182").unwrap().unwrap();
+    assert_eq!(acc_after.status, "可用");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

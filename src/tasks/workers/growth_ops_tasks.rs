@@ -204,7 +204,7 @@ pub(crate) fn is_invite_sender_retire_error(err: &grammers_mtsender::InvocationE
         )
 }
 
-pub(super) async fn run_invite_group(
+pub(crate) async fn run_invite_group(
     mgr: &Arc<TaskManager>,
     task: &mut TaskRecord,
     skip_keys: &HashSet<String>,
@@ -260,7 +260,11 @@ pub(super) async fn run_invite_group(
         let Some(acc) = acc_map.get(aid) else {
             continue;
         };
-        let lease = match mgr.acquire_account_session(acc, &settings).await {
+        let lease = match tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            res = mgr.acquire_account_session(acc, &settings) => res,
+        } {
             Ok(l) => l,
             Err(e) => {
                 if cancel.is_cancelled() {
@@ -302,17 +306,21 @@ pub(super) async fn run_invite_group(
                 }
             }
         } else if let Some(ref uname) = group_uname_opt {
-            match tokio::time::timeout(
-                Duration::from_secs(15),
-                lease.client().resolve_username(uname),
-            )
-            .await
-            {
-                Ok(Ok(Some(peer))) => tokio::time::timeout(Duration::from_secs(10), peer.to_ref())
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .flatten(),
+            match tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                res = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    lease.client().resolve_username(uname),
+                ) => res,
+            } {
+                Ok(Ok(Some(peer))) => tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    res = tokio::time::timeout(Duration::from_secs(10), peer.to_ref()) => {
+                        res.ok().and_then(|r| r.ok()).flatten()
+                    }
+                },
                 Ok(Err(e)) => {
                     let err_str = safe_invocation_error(&e);
                     mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
@@ -523,11 +531,16 @@ pub(super) async fn run_invite_group(
             .await;
             task.countdown.clear();
             let resolved_user = match resolve_res {
-                Ok(Some(Peer::User(u))) => tokio::time::timeout(Duration::from_secs(10), u.to_ref())
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .flatten(),
+                Ok(Some(Peer::User(u))) => tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        stopped_during_target = true;
+                        break;
+                    }
+                    res = tokio::time::timeout(Duration::from_secs(10), u.to_ref()) => {
+                        res.ok().and_then(|r| r.ok()).flatten()
+                    }
+                },
                 Ok(_) => None,
                 Err(WaitOutcome::Stopped) => {
                     stopped_during_target = true;
@@ -967,7 +980,7 @@ pub(crate) fn is_protected_clean_dialog_user(
             .is_some_and(|n| n.trim().trim_start_matches('@').eq_ignore_ascii_case("spambot"))
 }
 
-pub(super) async fn run_post_engage(
+pub(crate) async fn run_post_engage(
     mgr: &Arc<TaskManager>,
     task: &mut TaskRecord,
     skip_keys: &HashSet<String>,
@@ -1025,7 +1038,11 @@ pub(super) async fn run_post_engage(
         };
         let label = acc.display_label();
 
-        let lease = match mgr.acquire_account_session(acc, &settings).await {
+        let lease = match tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            res = mgr.acquire_account_session(acc, &settings) => res,
+        } {
             Ok(l) => l,
             Err(e) => {
                 if cancel.is_cancelled() {
@@ -1048,17 +1065,21 @@ pub(super) async fn run_post_engage(
         let mut resolve_err_note: Option<String> = None;
         let (peer_ref_opt, msg_id) = match &parsed_src {
             MessageSource::Username { username, msg_id } => {
-                let pr = match tokio::time::timeout(
-                    Duration::from_secs(15),
-                    client.resolve_username(username),
-                )
-                .await
-                {
-                    Ok(Ok(Some(peer))) => tokio::time::timeout(Duration::from_secs(10), peer.to_ref())
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .flatten(),
+                let pr = match tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    res = tokio::time::timeout(
+                        Duration::from_secs(15),
+                        client.resolve_username(username),
+                    ) => res,
+                } {
+                    Ok(Ok(Some(peer))) => tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        res = tokio::time::timeout(Duration::from_secs(10), peer.to_ref()) => {
+                            res.ok().and_then(|r| r.ok()).flatten()
+                        }
+                    },
                     Ok(Err(e)) => {
                         let err_str = safe_invocation_error(&e);
                         mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
@@ -1132,24 +1153,30 @@ pub(super) async fn run_post_engage(
         let limiter_target_key = format!("engage:{msg_id}");
 
         // 1. 刷阅读量
-        if cfg.increment_view {
+        if cfg.increment_view && !cancel.is_cancelled() {
             let req = tl::functions::messages::GetMessagesViews {
                 peer: peer_ref.into(),
                 id: vec![msg_id],
                 increment: true,
             };
-            match tokio::time::timeout(Duration::from_secs(12), client.invoke(&req)).await {
-                Ok(Ok(_)) => actions_done.push("浏览+1".into()),
-                Ok(Err(e)) => {
-                    if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
-                        account_fatal = true;
-                    } else if let Some(wk) = extract_wait_error(&e) {
-                        mgr.limiter.defer(&acc.id, &limiter_target_key, wk);
-                        account_rate_limited = true;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {}
+                res = tokio::time::timeout(Duration::from_secs(12), client.invoke(&req)) => {
+                    match res {
+                        Ok(Ok(_)) => actions_done.push("浏览+1".into()),
+                        Ok(Err(e)) => {
+                            if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                                account_fatal = true;
+                            } else if let Some(wk) = extract_wait_error(&e) {
+                                mgr.limiter.defer(&acc.id, &limiter_target_key, wk);
+                                account_rate_limited = true;
+                            }
+                            errors.push(format!("浏览失败:{}", safe_invocation_error(&e)));
+                        }
+                        Err(_) => errors.push("浏览超时".into()),
                     }
-                    errors.push(format!("浏览失败:{}", safe_invocation_error(&e)));
                 }
-                Err(_) => errors.push("浏览超时".into()),
             }
         }
 
@@ -1172,18 +1199,24 @@ pub(super) async fn run_post_engage(
                         emoticon: emo.clone(),
                     })]),
                 };
-                match tokio::time::timeout(Duration::from_secs(12), client.invoke(&req)).await {
-                    Ok(Ok(_)) => actions_done.push(format!("反应 {emo}")),
-                    Ok(Err(e)) => {
-                        if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
-                            account_fatal = true;
-                        } else if let Some(wk) = extract_wait_error(&e) {
-                            mgr.limiter.defer(&acc.id, &limiter_target_key, wk);
-                            account_rate_limited = true;
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {}
+                    res = tokio::time::timeout(Duration::from_secs(12), client.invoke(&req)) => {
+                        match res {
+                            Ok(Ok(_)) => actions_done.push(format!("反应 {emo}")),
+                            Ok(Err(e)) => {
+                                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                                    account_fatal = true;
+                                } else if let Some(wk) = extract_wait_error(&e) {
+                                    mgr.limiter.defer(&acc.id, &limiter_target_key, wk);
+                                    account_rate_limited = true;
+                                }
+                                errors.push(format!("反应失败:{}", safe_invocation_error(&e)));
+                            }
+                            Err(_) => errors.push("反应超时".into()),
                         }
-                        errors.push(format!("反应失败:{}", safe_invocation_error(&e)));
                     }
-                    Err(_) => errors.push("反应超时".into()),
                 }
             } else {
                 skipped_by_prob = true;
@@ -1193,77 +1226,87 @@ pub(super) async fn run_post_engage(
         // 3. 投票参与
         if !account_fatal && !account_rate_limited && !cancel.is_cancelled() {
             if let Some(opt_idx) = cfg.vote_option_index {
-                match tokio::time::timeout(
-                    Duration::from_secs(12),
-                    client.get_messages_by_id(peer_ref, &[msg_id]),
-                )
-                .await
-                {
-                    Ok(Ok(msgs)) => {
-                        if let Some(Some(m)) = msgs.into_iter().next() {
-                            let poll_opt_bytes = match &m.raw {
-                                tl::enums::Message::Message(mm) => match &mm.media {
-                                    Some(tl::enums::MessageMedia::Poll(mp)) => match &mp.poll {
-                                        tl::enums::Poll::Poll(p) => {
-                                            p.answers.get(opt_idx).and_then(|ans| match ans {
-                                                tl::enums::PollAnswer::Answer(a) => {
-                                                    Some(a.option.clone())
-                                                }
-                                                _ => None,
-                                            })
-                                        }
+                let msg_ids = [msg_id];
+                let poll_res = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    res = tokio::time::timeout(
+                        Duration::from_secs(12),
+                        client.get_messages_by_id(peer_ref, &msg_ids),
+                    ) => Some(res),
+                };
+                if let Some(res) = poll_res {
+                    match res {
+                        Ok(Ok(msgs)) => {
+                            if let Some(Some(m)) = msgs.into_iter().next() {
+                                let poll_opt_bytes = match &m.raw {
+                                    tl::enums::Message::Message(mm) => match &mm.media {
+                                        Some(tl::enums::MessageMedia::Poll(mp)) => match &mp.poll {
+                                            tl::enums::Poll::Poll(p) => {
+                                                p.answers.get(opt_idx).and_then(|ans| match ans {
+                                                    tl::enums::PollAnswer::Answer(a) => {
+                                                        Some(a.option.clone())
+                                                    }
+                                                    _ => None,
+                                                })
+                                            }
+                                        },
+                                        _ => None,
                                     },
                                     _ => None,
-                                },
-                                _ => None,
-                            };
-                            if let Some(opt_bytes) = poll_opt_bytes {
-                                let req = tl::functions::messages::SendVote {
-                                    peer: peer_ref.into(),
-                                    msg_id,
-                                    options: vec![opt_bytes],
                                 };
-                                match tokio::time::timeout(
-                                    Duration::from_secs(12),
-                                    client.invoke(&req),
-                                )
-                                .await
-                                {
-                                    Ok(Ok(_)) => {
-                                        actions_done.push(format!("投票 #{}", opt_idx + 1))
-                                    }
-                                    Ok(Err(e)) => {
-                                        if is_auth_invalid_error(&e) || is_account_frozen_error(&e)
-                                        {
-                                            account_fatal = true;
-                                        } else if let Some(wk) = extract_wait_error(&e) {
-                                            mgr.limiter.defer(&acc.id, &limiter_target_key, wk);
-                                            account_rate_limited = true;
+                                if let Some(opt_bytes) = poll_opt_bytes {
+                                    let req = tl::functions::messages::SendVote {
+                                        peer: peer_ref.into(),
+                                        msg_id,
+                                        options: vec![opt_bytes],
+                                    };
+                                    tokio::select! {
+                                        biased;
+                                        _ = cancel.cancelled() => {}
+                                        vres = tokio::time::timeout(
+                                            Duration::from_secs(12),
+                                            client.invoke(&req),
+                                        ) => {
+                                            match vres {
+                                                Ok(Ok(_)) => {
+                                                    actions_done.push(format!("投票 #{}", opt_idx + 1))
+                                                }
+                                                Ok(Err(e)) => {
+                                                    if is_auth_invalid_error(&e) || is_account_frozen_error(&e)
+                                                    {
+                                                        account_fatal = true;
+                                                    } else if let Some(wk) = extract_wait_error(&e) {
+                                                        mgr.limiter.defer(&acc.id, &limiter_target_key, wk);
+                                                        account_rate_limited = true;
+                                                    }
+                                                    errors.push(format!(
+                                                        "投票失败:{}",
+                                                        safe_invocation_error(&e)
+                                                    ));
+                                                }
+                                                Err(_) => errors.push("投票超时".into()),
+                                            }
                                         }
-                                        errors.push(format!(
-                                            "投票失败:{}",
-                                            safe_invocation_error(&e)
-                                        ));
                                     }
-                                    Err(_) => errors.push("投票超时".into()),
+                                } else {
+                                    errors.push("该帖不是投票或选项索引越界".into());
                                 }
                             } else {
-                                errors.push("该帖不是投票或选项索引越界".into());
+                                errors.push("未找到对应帖子或帖子已被删除".into());
                             }
-                        } else {
-                            errors.push("未找到对应帖子或帖子已被删除".into());
                         }
-                    }
-                    Ok(Err(e)) => {
-                        if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
-                            account_fatal = true;
-                        } else if let Some(wk) = extract_wait_error(&e) {
-                            mgr.limiter.defer(&acc.id, &limiter_target_key, wk);
-                            account_rate_limited = true;
+                        Ok(Err(e)) => {
+                            if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                                account_fatal = true;
+                            } else if let Some(wk) = extract_wait_error(&e) {
+                                mgr.limiter.defer(&acc.id, &limiter_target_key, wk);
+                                account_rate_limited = true;
+                            }
+                            errors.push(format!("获取投票帖失败:{}", safe_invocation_error(&e)));
                         }
-                        errors.push(format!("获取投票帖失败:{}", safe_invocation_error(&e)));
+                        Err(_) => errors.push("获取投票帖超时".into()),
                     }
-                    Err(_) => errors.push("获取投票帖超时".into()),
                 }
             }
         }
@@ -1282,44 +1325,55 @@ pub(super) async fn run_post_engage(
                     peer: peer_ref.into(),
                     msg_id,
                 };
-                match tokio::time::timeout(Duration::from_secs(15), client.invoke(&disc_req)).await {
-                    Ok(Ok(tl::enums::messages::DiscussionMessage::Message(dm))) => {
-                        if let Some((dp, reply_id)) = resolve_discussion_target(&dm) {
-                            let input = crate::telegram::broadcast_ops::build_formatted_message(
-                                &rendered_comment,
-                                "plain",
-                            )
-                            .reply_to(Some(reply_id));
-                            match tokio::time::timeout(
-                                Duration::from_secs(15),
-                                client.send_message(dp, input),
-                            )
-                            .await
-                            {
-                                Ok(Ok(_)) => actions_done.push("评论成功".into()),
-                                Ok(Err(e)) => {
-                                    if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
-                                        account_fatal = true;
-                                    } else if let Some(wk) = extract_wait_error(&e) {
-                                        mgr.limiter.defer(&acc.id, &limiter_target_key, wk);
+                let disc_res = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    res = tokio::time::timeout(Duration::from_secs(15), client.invoke(&disc_req)) => Some(res),
+                };
+                if let Some(res) = disc_res {
+                    match res {
+                        Ok(Ok(tl::enums::messages::DiscussionMessage::Message(dm))) => {
+                            if let Some((dp, reply_id)) = resolve_discussion_target(&dm) {
+                                let input = crate::telegram::broadcast_ops::build_formatted_message(
+                                    &rendered_comment,
+                                    "plain",
+                                )
+                                .reply_to(Some(reply_id));
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => {}
+                                    sres = tokio::time::timeout(
+                                        Duration::from_secs(15),
+                                        client.send_message(dp, input),
+                                    ) => {
+                                        match sres {
+                                            Ok(Ok(_)) => actions_done.push("评论成功".into()),
+                                            Ok(Err(e)) => {
+                                                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                                                    account_fatal = true;
+                                                } else if let Some(wk) = extract_wait_error(&e) {
+                                                    mgr.limiter.defer(&acc.id, &limiter_target_key, wk);
+                                                }
+                                                errors.push(format!("评论失败:{}", safe_invocation_error(&e)))
+                                            }
+                                            Err(_) => errors.push("评论超时".into()),
+                                        }
                                     }
-                                    errors.push(format!("评论失败:{}", safe_invocation_error(&e)))
                                 }
-                                Err(_) => errors.push("评论超时".into()),
+                            } else {
+                                errors.push("该频道未开启关联讨论区".into());
                             }
-                        } else {
-                            errors.push("该频道未开启关联讨论区".into());
                         }
-                    }
-                    Ok(Err(e)) => {
-                        if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
-                            account_fatal = true;
-                        } else if let Some(wk) = extract_wait_error(&e) {
-                            mgr.limiter.defer(&acc.id, &limiter_target_key, wk);
+                        Ok(Err(e)) => {
+                            if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                                account_fatal = true;
+                            } else if let Some(wk) = extract_wait_error(&e) {
+                                mgr.limiter.defer(&acc.id, &limiter_target_key, wk);
+                            }
+                            errors.push(format!("获取评论区失败:{}", safe_invocation_error(&e)))
                         }
-                        errors.push(format!("获取评论区失败:{}", safe_invocation_error(&e)))
+                        Err(_) => errors.push("获取评论区超时".into()),
                     }
-                    Err(_) => errors.push("获取评论区超时".into()),
                 }
             }
         }
@@ -1420,7 +1474,7 @@ fn default_appeal_interval() -> u64 {
     5
 }
 
-pub(super) async fn run_spam_appeal(
+pub(crate) async fn run_spam_appeal(
     mgr: &Arc<TaskManager>,
     task: &mut TaskRecord,
     skip_keys: &HashSet<String>,
@@ -1461,7 +1515,11 @@ pub(super) async fn run_spam_appeal(
         };
         let label = acc.display_label();
 
-        let lease = match mgr.acquire_account_session(&acc, &settings).await {
+        let lease = match tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            res = mgr.acquire_account_session(&acc, &settings) => res,
+        } {
             Ok(l) => l,
             Err(e) => {
                 if cancel.is_cancelled() {
@@ -1481,17 +1539,21 @@ pub(super) async fn run_spam_appeal(
         }
         let client = lease.client();
         let mut resolve_err_note: Option<String> = None;
-        let bot_peer = match tokio::time::timeout(
-            Duration::from_secs(15),
-            client.resolve_username("SpamBot"),
-        )
-        .await
-        {
-            Ok(Ok(Some(p))) => tokio::time::timeout(Duration::from_secs(10), p.to_ref())
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .flatten(),
+        let bot_peer = match tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            res = tokio::time::timeout(
+                Duration::from_secs(15),
+                client.resolve_username("SpamBot"),
+            ) => res,
+        } {
+            Ok(Ok(Some(p))) => tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                res = tokio::time::timeout(Duration::from_secs(10), p.to_ref()) => {
+                    res.ok().and_then(|r| r.ok()).flatten()
+                }
+            },
             Ok(Err(e)) => {
                 let err_str = safe_invocation_error(&e);
                 mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
@@ -1516,27 +1578,38 @@ pub(super) async fn run_spam_appeal(
             if cancel.is_cancelled() {
                 return Ok(None);
             }
-            let sent = match tokio::time::timeout(
-                Duration::from_secs(12),
-                client.send_message(bot_ref, text),
-            )
-            .await
-            {
+            let sent = match tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(None),
+                res = tokio::time::timeout(
+                    Duration::from_secs(12),
+                    client.send_message(bot_ref, text),
+                ) => res,
+            } {
                 Ok(Ok(m)) => m,
                 Ok(Err(e)) => return Err(e),
                 Err(_) => return Ok(None),
             };
             let sent_id = sent.id();
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => return Ok(None),
                 _ = tokio::time::sleep(Duration::from_millis(2200)) => {}
             }
             let mut iter = client.iter_messages(bot_ref).limit(3);
-            while let Ok(Ok(Some(m))) =
-                tokio::time::timeout(Duration::from_secs(8), iter.next()).await
-            {
-                if !m.outgoing() && m.id() > sent_id {
-                    return Ok(Some(m.text().to_string()));
+            loop {
+                let next_res = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok(None),
+                    res = tokio::time::timeout(Duration::from_secs(8), iter.next()) => res,
+                };
+                match next_res {
+                    Ok(Ok(Some(m))) => {
+                        if !m.outgoing() && m.id() > sent_id {
+                            return Ok(Some(m.text().to_string()));
+                        }
+                    }
+                    _ => break,
                 }
             }
             Ok(None)
@@ -1545,6 +1618,9 @@ pub(super) async fn run_spam_appeal(
         let first_reply = match send_and_wait("/start".to_string()).await {
             Ok(r) => r.unwrap_or_default(),
             Err(e) => {
+                if cancel.is_cancelled() {
+                    break;
+                }
                 let err_str = safe_invocation_error(&e);
                 mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
                 if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
@@ -1724,7 +1800,7 @@ fn default_clean_limit() -> usize {
     200
 }
 
-pub(super) async fn run_clean_dialogs(
+pub(crate) async fn run_clean_dialogs(
     mgr: &Arc<TaskManager>,
     task: &mut TaskRecord,
     skip_keys: &HashSet<String>,
@@ -1759,7 +1835,11 @@ pub(super) async fn run_clean_dialogs(
         };
         let label = acc.display_label();
 
-        let lease = match mgr.acquire_account_session(acc, &settings).await {
+        let lease = match tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            res = mgr.acquire_account_session(acc, &settings) => res,
+        } {
             Ok(l) => l,
             Err(e) => {
                 if cancel.is_cancelled() {
@@ -1786,7 +1866,12 @@ pub(super) async fn run_clean_dialogs(
             if cancel.is_cancelled() || to_clean.len() >= max_per_acc {
                 break;
             }
-            match tokio::time::timeout(Duration::from_secs(15), iter.next()).await {
+            let next_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                res = tokio::time::timeout(Duration::from_secs(15), iter.next()) => res,
+            };
+            match next_res {
                 Ok(Ok(Some(dialog))) => {
                     let Peer::User(u) = dialog.peer() else {
                         continue;
@@ -1803,10 +1888,12 @@ pub(super) async fn run_clean_dialogs(
                         _ => u.deleted(),
                     };
                     if matched {
-                        if let Ok(Ok(Some(pr))) =
-                            tokio::time::timeout(Duration::from_secs(10), dialog.peer().to_ref())
-                                .await
-                        {
+                        let pr_res = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break,
+                            res = tokio::time::timeout(Duration::from_secs(10), dialog.peer().to_ref()) => res,
+                        };
+                        if let Ok(Ok(Some(pr))) = pr_res {
                             to_clean.push(pr);
                         }
                     }
