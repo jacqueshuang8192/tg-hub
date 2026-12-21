@@ -185,13 +185,19 @@ pub fn auto_delete_retry_backoff_secs(err_msg: &str, current_retries: u8) -> Opt
         || upper.contains("SESSION_EXPIRED")
         || upper.contains("FROZEN")
         || upper.contains("CHANNEL_PRIVATE")
+        || upper.contains("CHANNEL_INVALID")
+        || upper.contains("PEER_ID_INVALID")
+        || upper.contains("USER_BANNED_IN_CHANNEL")
+        || upper.contains("CHAT_FORBIDDEN")
         || upper.contains("MESSAGE_DELETE_FORBIDDEN")
         || upper.contains("MESSAGE_ID_INVALID")
         || upper.contains("MSG_ID_INVALID")
         || upper.contains("CHAT_ADMIN_REQUIRED")
         || err_msg.contains("登录失效")
         || err_msg.contains("已冻结")
-        || err_msg.contains("封禁");
+        || err_msg.contains("封禁")
+        || err_msg.contains("无权")
+        || err_msg.contains("不存在");
     if is_permanent {
         return None;
     }
@@ -418,9 +424,20 @@ pub fn spawn_scheduler(
                         let Ok(Some(acc)) = st_del.get_account(&item.account_id) else {
                             continue;
                         };
+                        let resolved_ah = item.access_hash.or_else(|| {
+                            st_del
+                                .get_joined_groups_cache(&item.account_id)
+                                .ok()
+                                .flatten()
+                                .and_then(|(_, _, _, gs)| {
+                                    gs.into_iter()
+                                        .find(|g| g.id == item.group_id)
+                                        .and_then(|g| g.access_hash)
+                                })
+                        });
                         let Some(peer_ref) = crate::telegram::group_ops::peer_ref_from_parts(
                             item.group_id,
-                            item.access_hash,
+                            resolved_ah,
                         ) else {
                             continue;
                         };
@@ -444,7 +461,7 @@ pub fn spawn_scheduler(
                                         );
                                     }
                                     Ok(Err(e)) => {
-                                        let err_s = e.to_string();
+                                        let err_s = crate::error::safe_invocation_error(&e);
                                         if crate::error::is_auth_invalid_error(&e)
                                             || crate::error::is_account_frozen_error(&e)
                                         {
@@ -1218,7 +1235,7 @@ pub fn select_due_silent_lead_targets(
         std::collections::HashMap::new()
     };
     let cutoff = now_dt - ChronoDuration::hours(silent_hours.max(1) as i64);
-    let mut out = Vec::new();
+    let mut eligible: Vec<(NaiveDateTime, String)> = Vec::new();
     for e in entries {
         if e.status != "contacted" || e.follow_up_count > max_followups {
             continue;
@@ -1231,23 +1248,94 @@ pub fn select_due_silent_lead_targets(
         } else {
             e.updated_at.trim()
         };
-        let is_silent = parse_follow_up_at(ts_raw)
-            .map(|dt| dt <= cutoff)
-            .unwrap_or(false);
-        if !is_silent {
+        let Some(dt) = parse_follow_up_at(ts_raw) else {
+            continue;
+        };
+        if dt > cutoff {
             continue;
         }
-        let target = if !e.username.trim().is_empty() {
-            format!("@{}", e.username.trim().trim_start_matches('@'))
+        let uname = e.username.trim().trim_start_matches('@');
+        if uname.is_empty() && e.user_id <= 0 {
+            continue;
+        }
+        let target = if !uname.is_empty() {
+            format!("@{uname}")
         } else {
             e.user_id.to_string()
         };
-        out.push(target);
-        if out.len() >= max_leads.clamp(1, 1000) {
-            break;
+        eligible.push((dt, target));
+    }
+    // 按最久未跟进时间升序（FIFO）优先追单，避免老沉默线索长期被新沉默线索饥饿挤压
+    eligible.sort_by_key(|(dt, _)| *dt);
+    eligible
+        .into_iter()
+        .take(max_leads.clamp(1, 1000))
+        .map(|(_, t)| t)
+        .collect()
+}
+
+/// 定时群发起跑前热备预切换：若配置了 `standby_tag` 且目标中包含已失效/疑似冻结/已删除账号，
+/// 在任务启动前即从热备池自动顶替（单轮与多轮首轮均可直接生效，且清空旧号 `access_hash` 防跨号错用），
+/// 最后过滤掉仍无健康替补的不可用目标，返回 `(原账号展示名, 新热备展示名, 接管目标数)` 列表。
+pub(crate) fn prebind_scheduled_broadcast_standby(
+    storage: &Storage,
+    cfg: &mut BroadcastTaskConfig,
+    all_accounts: &[AccountRecord],
+) -> Vec<(String, String, usize)> {
+    let acc_by_id: HashMap<&str, &AccountRecord> =
+        all_accounts.iter().map(|a| (a.id.as_str(), a)).collect();
+    let mut healthy_ids: HashSet<String> = all_accounts
+        .iter()
+        .filter(|a| a.status != "登录失效" && a.status != "疑似冻结")
+        .map(|a| a.id.clone())
+        .collect();
+    let mut used_ids: HashSet<String> = cfg
+        .targets
+        .iter()
+        .filter(|t| healthy_ids.contains(&t.account_id))
+        .map(|t| t.account_id.clone())
+        .collect();
+
+    let mut swapped = Vec::new();
+    if !cfg.standby_tag.trim().is_empty() {
+        let mut unavailable_order: Vec<String> = Vec::new();
+        let mut seen_unavail: HashSet<String> = HashSet::new();
+        for t in &cfg.targets {
+            if !healthy_ids.contains(&t.account_id) && seen_unavail.insert(t.account_id.clone()) {
+                unavailable_order.push(t.account_id.clone());
+            }
+        }
+        for dead_aid in unavailable_order {
+            let Some(standby) = crate::tasks::workers::pick_standby_account(
+                storage,
+                &cfg.standby_tag,
+                &used_ids,
+            ) else {
+                break;
+            };
+            let dead_label = acc_by_id
+                .get(dead_aid.as_str())
+                .map(|a| a.display_label())
+                .unwrap_or_else(|| dead_aid.clone());
+            let standby_id = standby.id.clone();
+            let standby_label = standby.display_label();
+            used_ids.insert(standby_id.clone());
+            healthy_ids.insert(standby_id.clone());
+            let mut rebound_cnt = 0usize;
+            for tgt in &mut cfg.targets {
+                if tgt.account_id == dead_aid {
+                    tgt.account_id = standby_id.clone();
+                    tgt.account_label = standby_label.clone();
+                    tgt.access_hash = None;
+                    rebound_cnt += 1;
+                }
+            }
+            swapped.push((dead_label, standby_label, rebound_cnt));
         }
     }
-    out
+
+    cfg.targets.retain(|t| healthy_ids.contains(&t.account_id));
+    swapped
 }
 
 /// 派发执行一条定时计划任务（含跨请求防并发重入互斥锁、任务启动及执行状态回写）。
@@ -1287,20 +1375,27 @@ pub(crate) fn execute_scheduled_job(
                     let all_accounts = storage.list_accounts().unwrap_or_default();
                     let existing_ids: HashSet<&str> =
                         all_accounts.iter().map(|a| a.id.as_str()).collect();
-                    cfg.targets.retain(|t| existing_ids.contains(t.account_id.as_str()));
-                    if cfg.targets.is_empty() {
+                    let had_any_existing = cfg
+                        .targets
+                        .iter()
+                        .any(|t| existing_ids.contains(t.account_id.as_str()));
+                    if !had_any_existing && cfg.standby_tag.is_empty() {
                         Err(crate::error::AppError::bad_request(
                             "定时群发目标对应的账号均已不存在",
                         ))
                     } else {
-                        let skip_unavailable = cfg.standby_tag.is_empty() || cfg.rounds == 1;
-                        if skip_unavailable {
-                            let healthy_ids: HashSet<&str> = all_accounts
-                                .iter()
-                                .filter(|a| a.status != "登录失效" && a.status != "疑似冻结")
-                                .map(|a| a.id.as_str())
-                                .collect();
-                            cfg.targets.retain(|t| healthy_ids.contains(t.account_id.as_str()));
+                        let swaps =
+                            prebind_scheduled_broadcast_standby(storage, &mut cfg, &all_accounts);
+                        for (dead_lbl, standby_lbl, cnt) in &swaps {
+                            tasks.append_log(
+                                "-",
+                                "定时群发热备预切换",
+                                "成功",
+                                &format!(
+                                    "定时计划「{}」原号 {dead_lbl} 不可用，已从热备池「#{}」预切换 {standby_lbl} 接管 {cnt} 个群组",
+                                    job.name, cfg.standby_tag
+                                ),
+                            );
                         }
                         if cfg.targets.is_empty() {
                             Err(crate::error::AppError::bad_request(

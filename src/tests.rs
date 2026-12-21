@@ -22327,3 +22327,152 @@ fn test_round129_warmup_channel_parser_and_multilingual_spambot_classifier() {
         classify_spambot_reply_detailed("您的帳號目前受到限制，只能給雙向聯絡人傳送訊息。");
     assert_eq!(st_tc_lim, "双向受限");
 }
+
+#[test]
+fn test_round130_scheduled_broadcast_standby_prebind_fifo_leads_autodelete_and_phone() {
+    use chrono::NaiveDate;
+    use crate::models::{
+        AccountConnection, AccountRecord, BroadcastContent, BroadcastTarget, LeadPoolEntry,
+    };
+    use crate::scheduler::{
+        auto_delete_retry_backoff_secs, prebind_scheduled_broadcast_standby,
+        select_due_silent_lead_targets,
+    };
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::workers::BroadcastTaskConfig;
+    use crate::telegram::account_ops::normalize_phone;
+
+    let tmp = std::env::temp_dir().join(format!("tg_r130_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+    let now = now_str();
+    let mk_acc = |id: &str, status: &str, tags: Vec<String>| AccountRecord {
+        id: id.into(),
+        session_path: tmp.join(format!("{id}.session")).to_string_lossy().into(),
+        json_path: tmp.join(format!("{id}.json")).to_string_lossy().into(),
+        phone: format!("+861380013000{id}"),
+        fingerprint: format!("fp_{id}"),
+        name: id.into(),
+        username: String::new(),
+        status: status.into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags,
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let dead_acc = mk_acc("dead1", "登录失效", vec!["主力".into()]);
+    let standby_acc = mk_acc("sb1", "可用", vec!["热备".into()]);
+    st.upsert_account(&dead_acc).unwrap();
+    st.upsert_account(&standby_acc).unwrap();
+
+    // 1. 定时单轮群发配置 standby_tag 时，原号登录失效可在起跑前即完成热备预切换且清空旧号 access_hash
+    let mut bc = BroadcastTaskConfig {
+        targets: vec![BroadcastTarget {
+            account_id: "dead1".into(),
+            account_label: "dead1".into(),
+            group_id: -1001234567890,
+            group_title: "测试群".into(),
+            group_type: "超级群组".into(),
+            access_hash: Some(99887766),
+            peer_kind: "channel".into(),
+            topic_id: None,
+        }],
+        content: BroadcastContent {
+            kind: "text".into(),
+            text: "hi".into(),
+            image_path: None,
+            image_paths: vec![],
+            file_path: None,
+            file_name: String::new(),
+            link: String::new(),
+            drop_author: false,
+            parse_mode: "plain".into(),
+            no_webpage: false,
+            silent: false,
+        },
+        interval: 5,
+        interval_max: None,
+        rounds: 1,
+        round_interval: 60,
+        auto_leave: false,
+        concurrency: 1,
+        active_start: None,
+        active_end: None,
+        alt_texts: vec![],
+        shuffle_targets: false,
+        daily_limit_per_account: 0,
+        delete_previous: false,
+        slowmode_skip_secs: 0,
+        dedup_group_across_accounts: false,
+        pin_after_send: false,
+        pin_silent: true,
+        auto_delete_after_secs: 0,
+        standby_tag: "热备".into(),
+    };
+    let all = st.list_accounts().unwrap();
+    let swaps = prebind_scheduled_broadcast_standby(&st, &mut bc, &all);
+    assert_eq!(swaps.len(), 1);
+    assert_eq!(bc.targets.len(), 1);
+    assert_eq!(bc.targets[0].account_id, "sb1");
+    assert_eq!(bc.targets[0].access_hash, None);
+
+    // 2. 沉默线索 FIFO 排序：最久未跟进的线索优先出队，防止老线索被新线索饿死
+    let mk_lead = |uid: i64, uname: &str, contacted_at: &str| LeadPoolEntry {
+        user_id: uid,
+        username: uname.into(),
+        name: uname.into(),
+        phone: String::new(),
+        source_group: "G".into(),
+        source: "scrape".into(),
+        last_seen_label: String::new(),
+        is_premium: false,
+        tag: "vip".into(),
+        status: "contacted".into(),
+        note: String::new(),
+        follow_up_count: 0,
+        last_contacted_at: contacted_at.into(),
+        last_variant: String::new(),
+        created_at: contacted_at.into(),
+        updated_at: contacted_at.into(),
+    };
+    st.upsert_leads(&[
+        mk_lead(101, "newest_silent", "2026-12-18 10:00:00"),
+        mk_lead(102, "oldest_silent", "2026-12-10 10:00:00"),
+        mk_lead(103, "middle_silent", "2026-12-14 10:00:00"),
+    ])
+    .unwrap();
+    let ref_now = NaiveDate::from_ymd_opt(2026, 12, 21)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    let due = select_due_silent_lead_targets(&st, 48, 2, "vip", 2, ref_now);
+    assert_eq!(due, vec!["@oldest_silent", "@middle_silent"]);
+
+    // 3. 定时自毁永久错误识别涵盖 CHANNEL_INVALID / PEER_ID_INVALID / 中文无权与不存在
+    assert!(auto_delete_retry_backoff_secs("CHANNEL_INVALID", 0).is_none());
+    assert!(auto_delete_retry_backoff_secs("PEER_ID_INVALID", 0).is_none());
+    assert!(auto_delete_retry_backoff_secs("USER_BANNED_IN_CHANNEL", 0).is_none());
+    assert!(auto_delete_retry_backoff_secs("无权删除该消息", 0).is_none());
+    assert_eq!(auto_delete_retry_backoff_secs("network timeout", 0), Some(60));
+
+    // 4. 手机号清洗兼容全角加号与零宽字符
+    assert_eq!(
+        normalize_phone("\u{feff}＋86 138-0013\u{200b}8000").unwrap(),
+        "+8613800138000"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

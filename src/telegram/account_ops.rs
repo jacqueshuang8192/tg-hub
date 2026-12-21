@@ -2055,7 +2055,23 @@ pub fn normalize_phone(raw: &str) -> AppResult<String> {
     static PHONE_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let cleaned: String = raw
         .chars()
-        .filter(|c| !matches!(c, ' ' | '\t' | '\n' | '\r' | '(' | ')' | '-'))
+        .filter(|c| {
+            !matches!(
+                c,
+                ' ' | '\t'
+                    | '\n'
+                    | '\r'
+                    | '('
+                    | ')'
+                    | '-'
+                    | '\u{feff}'
+                    | '\u{200b}'
+                    | '\u{200c}'
+                    | '\u{200d}'
+                    | '\u{2060}'
+            )
+        })
+        .map(|c| if c == '\u{ff0b}' { '+' } else { c })
         .collect();
     let re = PHONE_RE
         .get_or_init(|| Regex::new(r"^\+[1-9][0-9]{6,14}$").expect("valid phone regex"));
@@ -2258,6 +2274,11 @@ pub async fn update_twofa_password(
 
     let tl::enums::account::Password::Password(pw) = res;
 
+    // 若当前未开启两步验证且新密码为空，属于幂等清除操作，直接返回成功避免发送无效的空算法请求
+    if !pw.has_password && new_password.is_empty() {
+        return Ok(());
+    }
+
     // 1. Build current password check proof (在阻塞线程池中执行 100,000 轮 PBKDF2 与 2048 位大数模幂)
     let check_pw = if pw.has_password {
         if current_password.is_empty() {
@@ -2319,21 +2340,24 @@ pub async fn update_twofa_password(
             return Err(AppError::bad_request("Telegram 返回了未知的新密码算法"));
         };
         let new_pw_bytes = new_password.as_bytes().to_vec();
-        let (updated_algo, new_hash) = tokio::task::spawn_blocking(move || {
+        let (updated_algo, new_hash) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+            let big_p = BigUint::from_bytes_be(&new_algo.p);
+            if big_p <= BigUint::from(1u32) || new_algo.g <= 0 {
+                return Err(AppError::bad_request("Telegram 返回了异常的 2FA SRP 模数参数"));
+            }
             let mut extra_salt = [0u8; 32];
             rand::rng().fill(&mut extra_salt);
             new_algo.salt1.extend_from_slice(&extra_salt);
 
             let x = srp_ph2(&new_pw_bytes, &new_algo.salt1, &new_algo.salt2);
-            let big_p = BigUint::from_bytes_be(&new_algo.p);
             let big_g = BigUint::from(new_algo.g as u32);
             let big_x = BigUint::from_bytes_be(&x);
             let big_v = big_g.modpow(&big_x, &big_p);
             let hash = pad_be_256(&big_v.to_bytes_be());
-            (new_algo, hash)
+            Ok((new_algo, hash))
         })
         .await
-        .map_err(|e| AppError::internal(format!("2FA 新密码派生线程异常: {e}")))?;
+        .map_err(|e| AppError::internal(format!("2FA 新密码派生线程异常: {e}")))??;
 
         tl::enums::account::PasswordInputSettings::Settings(
             tl::types::account::PasswordInputSettings {
