@@ -894,11 +894,17 @@ pub async fn start_engage_task(
             ));
         }
     }
+    let effective_reaction = req.send_reaction && req.reaction_probability > 0;
     if !req.increment_view
-        && !req.send_reaction
+        && !effective_reaction
         && req.vote_option_index.is_none()
         && !req.enable_comment
     {
+        if req.send_reaction && req.reaction_probability == 0 {
+            return Err(AppError::bad_request(
+                "仅启用表情反应时，反应概率需大于 0%（否则全部账号均会跳过）",
+            ));
+        }
         return Err(AppError::bad_request("请至少启用一项互动动作（浏览 / 表情 / 投票 / 评论）"));
     }
 

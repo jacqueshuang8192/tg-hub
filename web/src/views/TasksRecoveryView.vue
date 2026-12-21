@@ -3,7 +3,7 @@
  * 任务恢复与定时计划视图：管理断点续跑、克隆、仅重跑失败项、一键清理已结束任务以及定时调度（含立即试跑）。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { CalendarClock, Copy, Pause, Pencil, Play, Plus, RotateCcw, Search, Square, Trash2, X } from 'lucide-vue-next'
+import { Activity, CalendarClock, Copy, Pause, Pencil, Play, Plus, RotateCcw, Search, Square, Trash2, X } from 'lucide-vue-next'
 import {
   api,
   canResumeTask,
@@ -19,6 +19,8 @@ import AppSelect from '../components/AppSelect.vue'
 import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, refreshSchedules, store, toast } from '../stores/app'
 
+const activeSection = ref<'tasks' | 'schedules'>('tasks')
+const enabledSchedulesTotal = computed(() => store.schedules.filter((j) => j.enabled).length)
 const kindFilter = ref<'all' | TaskKind>('all')
 const statusFilter = ref<'all' | 'running' | 'recoverable' | 'finished'>('all')
 const search = ref('')
@@ -895,9 +897,69 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="space-y-3.5">
+  <div class="space-y-4">
+    <!-- 顶部分区导航条：任务与断点恢复 vs 定时计划任务 -->
+    <div class="card flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
+      <div class="flex flex-wrap items-center gap-1">
+        <button
+          type="button"
+          class="inline-flex cursor-pointer items-center gap-1.5 rounded-[8px] px-3 py-1.5 text-xs font-medium transition-colors"
+          :class="
+            activeSection === 'tasks'
+              ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
+              : 'text-[var(--muted)] hover:bg-[var(--surface-alt)] hover:text-[var(--ink)]'
+          "
+          @click="activeSection = 'tasks'"
+        >
+          <Activity class="h-3.5 w-3.5" />
+          <span>任务与断点恢复</span>
+          <span
+            v-if="runningCount > 0"
+            class="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[var(--accent)] tabular-nums"
+          >
+            {{ runningCount }} 运行中
+          </span>
+          <span
+            v-else-if="recoverableCount > 0"
+            class="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-amber-700 tabular-nums dark:text-amber-300"
+          >
+            {{ recoverableCount }} 待恢复
+          </span>
+          <span
+            v-else
+            class="rounded-full bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10px] leading-none text-[var(--muted)] tabular-nums"
+          >
+            {{ store.tasks.length }}
+          </span>
+        </button>
+        <button
+          type="button"
+          class="inline-flex cursor-pointer items-center gap-1.5 rounded-[8px] px-3 py-1.5 text-xs font-medium transition-colors"
+          :class="
+            activeSection === 'schedules'
+              ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
+              : 'text-[var(--muted)] hover:bg-[var(--surface-alt)] hover:text-[var(--ink)]'
+          "
+          @click="activeSection = 'schedules'"
+        >
+          <CalendarClock class="h-3.5 w-3.5" />
+          <span>定时计划任务</span>
+          <span class="rounded-full bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10px] leading-none text-[var(--muted)] tabular-nums">
+            {{ enabledSchedulesTotal }}/{{ store.schedules.length }}
+          </span>
+        </button>
+      </div>
+      <div class="flex flex-wrap items-center gap-3 text-[11.5px] text-[var(--muted)] tabular-nums">
+        <span>运行中 <strong class="text-[var(--ink)]">{{ runningCount }}</strong></span>
+        <span>·</span>
+        <span>待恢复 <strong :class="recoverableCount > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-[var(--ink)]'">{{ recoverableCount }}</strong></span>
+        <span>·</span>
+        <span>启用定时 <strong class="text-[var(--accent)]">{{ enabledSchedulesTotal }}</strong></span>
+      </div>
+    </div>
+
     <!-- Scheduled Jobs Panel (Unattended Automation) -->
-    <div class="card overflow-hidden">
+    <div v-show="activeSection === 'schedules'" class="card overflow-hidden">
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-5 py-3.5">
         <div class="flex items-center gap-2">
           <CalendarClock class="h-4 w-4 text-[var(--accent)]" />
@@ -1172,7 +1234,8 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Task Recovery Toolbar -->
+    <!-- Task Recovery Toolbar + Table -->
+    <div v-show="activeSection === 'tasks'" class="space-y-3.5">
     <div class="card space-y-3.5 p-5">
       <div class="flex flex-wrap items-start justify-between gap-3">
         <div>
@@ -1506,6 +1569,7 @@ onBeforeUnmount(() => {
           <button class="btn btn-xs" :disabled="taskPage >= taskTotalPages" @click="taskPage++">下一页</button>
         </div>
       </div>
+    </div>
     </div>
 
     <!-- New Scheduled Health Check Modal -->

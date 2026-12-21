@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{
-    is_account_frozen_error, is_auth_invalid_error, is_peer_flood_error, safe_invocation_error,
+    extract_wait_error, is_account_frozen_error, is_auth_invalid_error, is_peer_flood_error,
+    safe_invocation_error,
 };
 use crate::models::{
     DailyQuotaKind, TaskRecord, effective_account_daily_limit,
@@ -68,6 +69,21 @@ pub(crate) fn extract_clean_username(raw: &str) -> Option<String> {
             )
         })
         .trim();
+    // 剥离常见项目符号与成对包裹标点，与前端名单解析保持一致
+    for bullet in ["- ", "* ", "• ", "· "] {
+        if let Some(rest) = s.strip_prefix(bullet) {
+            s = rest.trim();
+            break;
+        }
+    }
+    s = s
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | '(' | ')' | '（' | '）' | '[' | ']' | '【' | '】' | '<' | '>' | '{' | '}' | '「' | '」' | ',' | '，' | ';' | '；' | '.' | '。' | '!' | '！' | '?' | '？'
+            )
+        })
+        .trim();
     fn strip_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
         let head = input.get(..prefix.len())?;
         if head.eq_ignore_ascii_case(prefix) {
@@ -76,26 +92,41 @@ pub(crate) fn extract_clean_username(raw: &str) -> Option<String> {
             None
         }
     }
-    for p in ["https://", "http://"] {
-        if let Some(rest) = strip_ci(s, p) {
-            s = rest;
-            break;
+    if let Some(rest) = strip_ci(s, "tg://resolve?") {
+        for kv in rest.split('&') {
+            if let Some(val) = strip_ci(kv, "domain=") {
+                s = val;
+                break;
+            }
         }
-    }
-    if let Some(rest) = strip_ci(s, "www.") {
-        s = rest;
-    }
-    for dom in ["t.me/", "telegram.me/", "telegram.dog/"] {
-        if let Some(rest) = strip_ci(s, dom) {
+    } else {
+        for p in ["https://", "http://"] {
+            if let Some(rest) = strip_ci(s, p) {
+                s = rest;
+                break;
+            }
+        }
+        if let Some(rest) = strip_ci(s, "www.") {
             s = rest;
-            break;
+        }
+        for dom in ["t.me/", "telegram.me/", "telegram.dog/"] {
+            if let Some(rest) = strip_ci(s, dom) {
+                s = rest;
+                break;
+            }
         }
     }
     s = s.trim_start_matches('@');
     let clean = s
-        .split(['/', '?', '#', ',', ' ', '\t'])
+        .split(['/', '?', '#', '&', ',', ' ', '\t'])
         .next()
         .unwrap_or("")
+        .trim_end_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | ')' | '）' | ']' | '】' | '>' | '}' | '」' | ',' | '，' | ';' | '；' | '.' | '。'
+            )
+        })
         .trim();
     let Some(first) = clean.bytes().next() else {
         return None;
@@ -108,6 +139,54 @@ pub(crate) fn extract_clean_username(raw: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// 解析目标群组数字 ID 或私有超级群链接 `t.me/c/<bare_id>[/<msg_id>]`（转换为标准 Bot API `-100<id>` 或保留原始数字 ID）。
+pub(crate) fn parse_invite_group_id(raw: &str) -> Option<i64> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '\u{feff}' | '\u{200b}' | '"' | '\'' | '(' | ')' | '（' | '）' | '[' | ']'))
+        .trim();
+    if let Ok(id) = trimmed.parse::<i64>() {
+        return if id != 0 { Some(id) } else { None };
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for marker in ["t.me/c/", "telegram.me/c/", "telegram.dog/c/"] {
+        if let Some(pos) = lower.find(marker) {
+            let after = &trimmed[pos + marker.len()..];
+            let id_part = after.split(['/', '?', '#']).next().unwrap_or("").trim();
+            if let Ok(bare) = id_part.parse::<i64>() {
+                if bare > 0 {
+                    return Some(-1_000_000_000_000i64 - bare);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 在 `load_dialog_map`（以 Bot API 群 ID 为键）中按原始数字 ID、`-100<id>` 或裸正频道 ID 双向查找目标群 `PeerRef`。
+pub(crate) fn lookup_dialog_peer_by_id<T: Copy>(
+    map: &HashMap<i64, T>,
+    raw_id: i64,
+) -> Option<T> {
+    if let Some(v) = map.get(&raw_id) {
+        return Some(*v);
+    }
+    if raw_id > 0 {
+        if let Some(v) = map.get(&(-1_000_000_000_000i64 - raw_id)) {
+            return Some(*v);
+        }
+        if let Some(v) = map.get(&(-raw_id)) {
+            return Some(*v);
+        }
+    } else if raw_id < -1_000_000_000_000i64 {
+        let bare = -(raw_id + 1_000_000_000_000i64);
+        if let Some(v) = map.get(&bare) {
+            return Some(*v);
+        }
+    }
+    None
 }
 
 /// 判断拉人进群失败是否属于发送号侧确定性退役错误（可安全切换至池内其他健康号重试当前目标，不含超时/不确定网络错误）。
@@ -166,8 +245,12 @@ pub(super) async fn run_invite_group(
     }
 
     let group_raw = cfg.group_link.trim();
-    let group_id_opt = group_raw.parse::<i64>().ok();
-    let group_uname_opt = extract_clean_username(group_raw);
+    let group_id_opt = parse_invite_group_id(group_raw);
+    let group_uname_opt = if group_id_opt.is_none() {
+        extract_clean_username(group_raw)
+    } else {
+        None
+    };
 
     let mut pool: Vec<InviterSlot> = Vec::new();
     for aid in &cfg.account_ids {
@@ -194,7 +277,11 @@ pub(super) async fn run_invite_group(
         }
         let target_peer = if let Some(gid) = group_id_opt {
             match load_dialog_map(lease.client(), cancel).await {
-                Ok(m) => m.get(&gid).map(|(_, p)| *p),
+                Ok(m) => {
+                    let peers_only: HashMap<i64, PeerRef> =
+                        m.into_iter().map(|(k, (_, p))| (k, p)).collect();
+                    lookup_dialog_peer_by_id(&peers_only, gid)
+                }
                 Err(e) => {
                     if cancel.is_cancelled() {
                         break;
@@ -776,12 +863,21 @@ pub(crate) fn resolve_discussion_target(
     Some((peer_ref, reply_id))
 }
 
-/// 归类定向帖子互动的单号执行结果（避免开启互动概率时自然跳过被误判为「失败」且说明为空）。
-pub(crate) fn classify_post_engage_result(
+/// 归类定向帖子互动的单号执行结果（避免开启互动概率时自然跳过被误判为「失败」且说明为空；支持手动停止标记为可续跑「未完成」）。
+pub(crate) fn classify_post_engage_result_with_cancel(
+    cancelled: bool,
     actions_done: &[String],
     errors: &[String],
     skipped_by_prob: bool,
 ) -> (&'static str, String) {
+    if cancelled {
+        let note = if actions_done.is_empty() {
+            "互动在执行中途被手动停止（可点击继续续跑）".to_string()
+        } else {
+            format!("已手动停止（已完成：{}，可继续补齐剩余动作）", actions_done.join(" · "))
+        };
+        return ("未完成", note);
+    }
     if !actions_done.is_empty() {
         let note = if errors.is_empty() {
             actions_done.join(" · ")
@@ -798,6 +894,16 @@ pub(crate) fn classify_post_engage_result(
     } else {
         ("跳过", "未启用可执行互动项，已跳过".to_string())
     }
+}
+
+/// 兼容旧签名的定向帖子互动结果归类包装（默认未取消）。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn classify_post_engage_result(
+    actions_done: &[String],
+    errors: &[String],
+    skipped_by_prob: bool,
+) -> (&'static str, String) {
+    classify_post_engage_result_with_cancel(false, actions_done, errors, skipped_by_prob)
 }
 
 /// 归类 `@SpamBot` 自动申诉的最终子项结果（绝不吞掉手动停止、RPC 异常或明确拒申诉/重复申诉回复）。
@@ -1021,7 +1127,9 @@ pub(super) async fn run_post_engage(
         let mut actions_done: Vec<String> = Vec::new();
         let mut errors: Vec<String> = Vec::new();
         let mut account_fatal = false;
+        let mut account_rate_limited = false;
         let mut skipped_by_prob = false;
+        let limiter_target_key = format!("engage:{msg_id}");
 
         // 1. 刷阅读量
         if cfg.increment_view {
@@ -1035,6 +1143,9 @@ pub(super) async fn run_post_engage(
                 Ok(Err(e)) => {
                     if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                         account_fatal = true;
+                    } else if let Some(wk) = extract_wait_error(&e) {
+                        mgr.limiter.defer(&acc.id, &limiter_target_key, wk);
+                        account_rate_limited = true;
                     }
                     errors.push(format!("浏览失败:{}", safe_invocation_error(&e)));
                 }
@@ -1043,7 +1154,12 @@ pub(super) async fn run_post_engage(
         }
 
         // 2. Emoji 表情反应
-        if !account_fatal && !cancel.is_cancelled() && cfg.send_reaction && !emojis.is_empty() {
+        if !account_fatal
+            && !account_rate_limited
+            && !cancel.is_cancelled()
+            && cfg.send_reaction
+            && !emojis.is_empty()
+        {
             let roll: u8 = rand::rng().random_range(0..100);
             if roll < cfg.reaction_probability.min(100) {
                 let emo = emojis[rand::rng().random_range(0..emojis.len())].clone();
@@ -1061,6 +1177,9 @@ pub(super) async fn run_post_engage(
                     Ok(Err(e)) => {
                         if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                             account_fatal = true;
+                        } else if let Some(wk) = extract_wait_error(&e) {
+                            mgr.limiter.defer(&acc.id, &limiter_target_key, wk);
+                            account_rate_limited = true;
                         }
                         errors.push(format!("反应失败:{}", safe_invocation_error(&e)));
                     }
@@ -1072,7 +1191,7 @@ pub(super) async fn run_post_engage(
         }
 
         // 3. 投票参与
-        if !account_fatal && !cancel.is_cancelled() {
+        if !account_fatal && !account_rate_limited && !cancel.is_cancelled() {
             if let Some(opt_idx) = cfg.vote_option_index {
                 match tokio::time::timeout(
                     Duration::from_secs(12),
@@ -1117,6 +1236,9 @@ pub(super) async fn run_post_engage(
                                         if is_auth_invalid_error(&e) || is_account_frozen_error(&e)
                                         {
                                             account_fatal = true;
+                                        } else if let Some(wk) = extract_wait_error(&e) {
+                                            mgr.limiter.defer(&acc.id, &limiter_target_key, wk);
+                                            account_rate_limited = true;
                                         }
                                         errors.push(format!(
                                             "投票失败:{}",
@@ -1135,6 +1257,9 @@ pub(super) async fn run_post_engage(
                     Ok(Err(e)) => {
                         if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                             account_fatal = true;
+                        } else if let Some(wk) = extract_wait_error(&e) {
+                            mgr.limiter.defer(&acc.id, &limiter_target_key, wk);
+                            account_rate_limited = true;
                         }
                         errors.push(format!("获取投票帖失败:{}", safe_invocation_error(&e)));
                     }
@@ -1144,7 +1269,12 @@ pub(super) async fn run_post_engage(
         }
 
         // 4. 关联讨论区评论（氛围组）
-        if !account_fatal && !cancel.is_cancelled() && cfg.enable_comment && !comments.is_empty() {
+        if !account_fatal
+            && !account_rate_limited
+            && !cancel.is_cancelled()
+            && cfg.enable_comment
+            && !comments.is_empty()
+        {
             let comment_tpl = &comments[idx % comments.len()];
             let rendered_comment = render_spintax(comment_tpl);
             if !rendered_comment.trim().is_empty() {
@@ -1170,6 +1300,8 @@ pub(super) async fn run_post_engage(
                                 Ok(Err(e)) => {
                                     if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                                         account_fatal = true;
+                                    } else if let Some(wk) = extract_wait_error(&e) {
+                                        mgr.limiter.defer(&acc.id, &limiter_target_key, wk);
                                     }
                                     errors.push(format!("评论失败:{}", safe_invocation_error(&e)))
                                 }
@@ -1182,6 +1314,8 @@ pub(super) async fn run_post_engage(
                     Ok(Err(e)) => {
                         if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                             account_fatal = true;
+                        } else if let Some(wk) = extract_wait_error(&e) {
+                            mgr.limiter.defer(&acc.id, &limiter_target_key, wk);
                         }
                         errors.push(format!("获取评论区失败:{}", safe_invocation_error(&e)))
                     }
@@ -1191,8 +1325,12 @@ pub(super) async fn run_post_engage(
         }
 
         seq += 1;
-        let (item_state, note) =
-            classify_post_engage_result(&actions_done, &errors, skipped_by_prob);
+        let (item_state, note) = classify_post_engage_result_with_cancel(
+            cancel.is_cancelled(),
+            &actions_done,
+            &errors,
+            skipped_by_prob,
+        );
         let mut any_invalidate = account_fatal;
         for err in &errors {
             mgr.record_account_runtime_issue_from_note(&acc.id, err);

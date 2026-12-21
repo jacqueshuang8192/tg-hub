@@ -28246,3 +28246,168 @@ async fn test_r168_csv_export_probe_limits_and_logs_truncation_headers() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r169_growth_parsers_engage_cancel_and_zero_prob_guard() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::growth::{StartEngageReq, start_engage_task};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::{
+        classify_post_engage_result_with_cancel, extract_clean_username, lookup_dialog_peer_by_id,
+        parse_invite_group_id,
+    };
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. 用户名解析器兼容项目符号、包裹标点与 tg://resolve?domain=
+    assert_eq!(extract_clean_username("(@alice_demo)").as_deref(), Some("alice_demo"));
+    assert_eq!(extract_clean_username("- 【@bob_01】，").as_deref(), Some("bob_01"));
+    assert_eq!(
+        extract_clean_username("tg://resolve?domain=charlie_vip&start=1").as_deref(),
+        Some("charlie_vip")
+    );
+    assert_eq!(extract_clean_username("123456789"), None);
+
+    // 2. 群组数字 ID / 私有超级群链接 t.me/c/<id> 解析与双向匹配
+    assert_eq!(parse_invite_group_id("-1001234567890"), Some(-1001234567890));
+    assert_eq!(parse_invite_group_id("1234567890"), Some(1234567890));
+    assert_eq!(
+        parse_invite_group_id("https://t.me/c/1234567890/42"),
+        Some(-1001234567890)
+    );
+    assert_eq!(parse_invite_group_id("@public_group"), None);
+
+    let mut dialogs: HashMap<i64, u32> = HashMap::new();
+    dialogs.insert(-1001234567890, 1);
+    dialogs.insert(-987654, 2);
+    assert_eq!(lookup_dialog_peer_by_id(&dialogs, -1001234567890), Some(1));
+    assert_eq!(lookup_dialog_peer_by_id(&dialogs, 1234567890), Some(1));
+    assert_eq!(lookup_dialog_peer_by_id(&dialogs, 987654), Some(2));
+    assert_eq!(lookup_dialog_peer_by_id(&dialogs, 111111), None);
+
+    // 3. 帖子互动中途取消必须标为「未完成」以允许断点续跑，而非误判成功或跳过
+    let (st_c1, note_c1) =
+        classify_post_engage_result_with_cancel(true, &["浏览+1".into()], &[], false);
+    assert_eq!(st_c1, "未完成");
+    assert!(note_c1.contains("浏览+1"));
+    let (st_c2, _) = classify_post_engage_result_with_cancel(true, &[], &[], true);
+    assert_eq!(st_c2, "未完成");
+
+    // 4. 仅启用表情反应且反应概率为 0% 时，后端必须拒绝创建空跑任务
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r169_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18169,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "round169_test_secret_1234567890123456".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("tg_panel.sqlite3"),
+            tmp.join("detection_sent.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = now_str();
+    storage
+        .upsert_account(&AccountRecord {
+            id: "acc-r169".into(),
+            session_path: "/tmp/r169.session".into(),
+            json_path: String::new(),
+            phone: "+8613800001690".into(),
+            fingerprint: "fp169".into(),
+            name: "Tester".into(),
+            username: "tester169".into(),
+            status: "登录有效".into(),
+            about: None,
+            restriction_status: String::new(),
+            restriction_checked_at: String::new(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            connection: AccountConnection::default(),
+            remark: String::new(),
+            is_master: false,
+            tags: vec![],
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .unwrap();
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    let err = start_engage_task(
+        State(state),
+        Extension(admin),
+        Json(StartEngageReq {
+            name: Some("零概率空跑测试".into()),
+            account_ids: vec!["acc-r169".into()],
+            post_link: "https://t.me/demo_channel/42".into(),
+            increment_view: false,
+            send_reaction: true,
+            reaction_emojis: vec!["👍".into()],
+            reaction_probability: 0,
+            vote_option_index: None,
+            enable_comment: false,
+            comment_texts: vec![],
+            interval: 5,
+            interval_max: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("反应概率需大于 0%"),
+        "unexpected error: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
