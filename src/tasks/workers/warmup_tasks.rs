@@ -135,10 +135,14 @@ pub fn record_warmup_success_and_maybe_graduate(
     };
     let orig_tags = acc.tags.clone();
     if !rm.is_empty() {
-        acc.tags.retain(|t| !t.trim().eq_ignore_ascii_case(rm));
+        acc.tags
+            .retain(|t| !t.trim().trim_start_matches('#').trim().eq_ignore_ascii_case(rm));
     }
     if !ad.is_empty()
-        && !acc.tags.iter().any(|t| t.trim().eq_ignore_ascii_case(ad))
+        && !acc
+            .tags
+            .iter()
+            .any(|t| t.trim().trim_start_matches('#').trim().eq_ignore_ascii_case(ad))
         && acc.tags.len() < 12
     {
         acc.tags.push(ad.chars().take(32).collect());
@@ -866,26 +870,46 @@ pub(super) async fn run_warmup(
 
             let res_a = mgr.acquire_account_session(acc_a, &settings).await;
             let res_b = mgr.acquire_account_session(acc_b, &settings).await;
-            let (Ok(lease_a), Ok(lease_b)) = (res_a, res_b) else {
-                mgr.record_item(
-                    &task_id,
-                    &pkey,
-                    base_seq + p_idx as i64,
-                    &pair_label,
-                    "池内互聊养号",
-                    "失败",
-                    "配对账号连接失败，跳过本组互聊",
-                );
-                let mut t = lock_or_recover(&task_lock);
-                mgr.recount_task_from_items(&mut t);
-                mgr.save_task_snapshot(&mut t);
-                continue;
+            let (lease_a, lease_b) = match (res_a, res_b) {
+                (Ok(la), Ok(lb)) => (la, lb),
+                (ra, rb) => {
+                    let mut errs = Vec::new();
+                    if let Err(e) = ra {
+                        let s = e.to_string();
+                        mgr.record_account_runtime_issue_from_note(&acc_a.id, &s);
+                        errs.push(format!("{}: {s}", acc_a.display_label()));
+                    }
+                    if let Err(e) = rb {
+                        let s = e.to_string();
+                        mgr.record_account_runtime_issue_from_note(&acc_b.id, &s);
+                        errs.push(format!("{}: {s}", acc_b.display_label()));
+                    }
+                    let note = if errs.is_empty() {
+                        "配对账号连接失败，跳过本组互聊".to_string()
+                    } else {
+                        format!("配对账号连接失败（{}），跳过本组互聊", errs.join("；"))
+                    };
+                    mgr.record_item(
+                        &task_id,
+                        &pkey,
+                        base_seq + p_idx as i64,
+                        &pair_label,
+                        "池内互聊养号",
+                        "失败",
+                        &note,
+                    );
+                    let mut t = lock_or_recover(&task_lock);
+                    mgr.recount_task_from_items(&mut t);
+                    mgr.save_task_snapshot(&mut t);
+                    continue;
+                }
             };
 
             let client_a = lease_a.client().clone();
             let client_b = lease_b.client().clone();
             let mut exchanged = 0usize;
             let mut err_detail = String::new();
+            let mut cached_ref_b: Option<grammers_session::types::PeerRef> = None;
 
             let mut p2p_cancelled = false;
             // A -> B（带模拟打字状态与超时护栏）
@@ -899,6 +923,7 @@ pub(super) async fn run_warmup(
                     if let Ok(Ok(Some(ref_b))) =
                         tokio::time::timeout(Duration::from_secs(10), peer_b.to_ref()).await
                     {
+                        cached_ref_b = Some(ref_b);
                         let _ = tokio::time::timeout(
                             Duration::from_secs(5),
                             client_a.invoke(&tl::functions::messages::SetTyping {
@@ -924,9 +949,9 @@ pub(super) async fn run_warmup(
                                 Ok(Ok(_)) => exchanged += 1,
                                 Ok(Err(e)) => {
                                     let err_msg = safe_invocation_error(&e);
+                                    mgr.record_account_runtime_issue_from_note(&acc_a.id, &err_msg);
                                     if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                                         lease_a.invalidate().await;
-                                        mgr.record_account_runtime_issue_from_note(&acc_a.id, &err_msg);
                                     } else if let Some(wk) = extract_wait_error(&e) {
                                         mgr.limiter.defer(&acc_a.id, &uname_b, wk);
                                     }
@@ -939,9 +964,9 @@ pub(super) async fn run_warmup(
                 }
                 Ok(Err(e)) => {
                     let err_msg = safe_invocation_error(&e);
+                    mgr.record_account_runtime_issue_from_note(&acc_a.id, &err_msg);
                     if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                         lease_a.invalidate().await;
-                        mgr.record_account_runtime_issue_from_note(&acc_a.id, &err_msg);
                     } else if let Some(wk) = extract_wait_error(&e) {
                         mgr.limiter.defer(&acc_a.id, &uname_b, wk);
                     }
@@ -994,27 +1019,15 @@ pub(super) async fn run_warmup(
                                 {
                                     Ok(Ok(_)) => {
                                         exchanged += 1;
-                                        if let Ok(Ok(Some(pb))) = tokio::time::timeout(
-                                            Duration::from_secs(10),
-                                            client_a.resolve_username(&uname_b),
-                                        )
-                                        .await
-                                        {
-                                            if let Ok(Ok(Some(rb))) = tokio::time::timeout(
-                                                Duration::from_secs(10),
-                                                pb.to_ref(),
-                                            )
-                                            .await
-                                            {
-                                                let _ = mark_dialog_read(&client_a, rb).await;
-                                            }
+                                        if let Some(rb) = cached_ref_b {
+                                            let _ = mark_dialog_read(&client_a, rb).await;
                                         }
                                     }
                                     Ok(Err(e)) => {
                                         let err_msg = safe_invocation_error(&e);
+                                        mgr.record_account_runtime_issue_from_note(&acc_b.id, &err_msg);
                                         if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                                             lease_b.invalidate().await;
-                                            mgr.record_account_runtime_issue_from_note(&acc_b.id, &err_msg);
                                         } else if let Some(wk) = extract_wait_error(&e) {
                                             mgr.limiter.defer(&acc_b.id, &uname_a, wk);
                                         }

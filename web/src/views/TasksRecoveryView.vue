@@ -796,10 +796,10 @@ onBeforeUnmount(() => {
                   v-if="j.enabled && j.next_run_at"
                   class="mt-0.5 flex flex-wrap items-center gap-1.5 font-sans text-[11px] text-[var(--muted)]"
                 >
-                  <span class="tabular-nums">下次：{{ j.next_run_at }}</span>
+                  <span class="whitespace-nowrap tabular-nums">下次：{{ j.next_run_at }}</span>
                   <span
                     v-if="formatNextRunCountdown(j.next_run_at)"
-                    class="rounded bg-[var(--accent-soft)] px-1.5 py-0 text-[10.5px] font-medium text-[var(--accent)] tabular-nums"
+                    class="inline-block whitespace-nowrap rounded bg-[var(--accent-soft)] px-1.5 py-0 text-[10.5px] font-medium text-[var(--accent)] tabular-nums"
                   >
                     {{ formatNextRunCountdown(j.next_run_at) }}
                   </span>

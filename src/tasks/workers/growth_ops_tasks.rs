@@ -342,8 +342,6 @@ pub(super) async fn run_invite_group(
 
         let Some(uname) = extract_clean_username(raw_target) else {
             seq += 1;
-            task.processed += 1;
-            task.skipped += 1;
             mgr.record_item(
                 &task.id,
                 &item_key,
@@ -353,28 +351,46 @@ pub(super) async fn run_invite_group(
                 "跳过",
                 "邀请进群需提供有效 @用户名（不支持仅凭陌生数字 ID 拉群）",
             );
+            mgr.recount_task_from_items(task);
+            task.summary = format!(
+                "拉人进度 {}/{}：成功 {} / 失败 {} / 跳过 {}",
+                task.processed, task.total, task.succeeded, task.failed, task.skipped
+            );
             mgr.save_task_snapshot(task);
             continue;
         };
 
         let slot = &mut pool[pidx];
         let client = slot.lease.client();
-        let resolved_user = match tokio::time::timeout(
-            Duration::from_secs(15),
-            client.resolve_username(&uname),
+        let tkey = format!("inv:{}", group_raw);
+        let resolve_res = request_with_wait(
+            &mgr.limiter,
+            &slot.account_id,
+            &tkey,
+            cancel,
+            |wlabel, rem| {
+                if rem > 0 {
+                    task.countdown = format!("{wlabel} {rem}s");
+                    mgr.emit_task_countdown(task);
+                }
+            },
+            || {
+                let u_c = uname.clone();
+                async move { client.resolve_username(&u_c).await }
+            },
         )
-        .await
-        {
-            Ok(Ok(Some(Peer::User(u)))) => tokio::time::timeout(Duration::from_secs(10), u.to_ref())
+        .await;
+        task.countdown.clear();
+        let resolved_user = match resolve_res {
+            Ok(Some(Peer::User(u))) => tokio::time::timeout(Duration::from_secs(10), u.to_ref())
                 .await
                 .ok()
                 .and_then(|r| r.ok())
                 .flatten(),
-            Ok(Ok(_)) => None,
-            Ok(Err(e)) => {
+            Ok(_) => None,
+            Err(WaitOutcome::Stopped) => break,
+            Err(WaitOutcome::Error(e)) => {
                 seq += 1;
-                task.processed += 1;
-                task.failed += 1;
                 let note = safe_invocation_error(&e);
                 mgr.record_item(&task.id, &item_key, seq, &slot.label, raw_target, "失败", &note);
                 mgr.record_account_runtime_issue_from_note(&slot.account_id, &note);
@@ -384,14 +400,11 @@ pub(super) async fn run_invite_group(
                 if is_auth_invalid_error(&e) || is_account_frozen_error(&e) || is_peer_flood_error(&e) {
                     slot.retired = Some(note);
                 }
-                mgr.save_task_snapshot(task);
-                continue;
-            }
-            Err(_) => {
-                seq += 1;
-                task.processed += 1;
-                task.failed += 1;
-                mgr.record_item(&task.id, &item_key, seq, &slot.label, raw_target, "失败", "解析目标用户名超时");
+                mgr.recount_task_from_items(task);
+                task.summary = format!(
+                    "拉人进度 {}/{}：成功 {} / 失败 {} / 跳过 {}",
+                    task.processed, task.total, task.succeeded, task.failed, task.skipped
+                );
                 mgr.save_task_snapshot(task);
                 continue;
             }
@@ -399,8 +412,6 @@ pub(super) async fn run_invite_group(
 
         let Some(user_ref) = resolved_user else {
             seq += 1;
-            task.processed += 1;
-            task.skipped += 1;
             mgr.record_item(
                 &task.id,
                 &item_key,
@@ -410,13 +421,17 @@ pub(super) async fn run_invite_group(
                 "跳过",
                 "未找到对应个人用户（用户名不存在或为频道/群组）",
             );
+            mgr.recount_task_from_items(task);
+            task.summary = format!(
+                "拉人进度 {}/{}：成功 {} / 失败 {} / 跳过 {}",
+                task.processed, task.total, task.succeeded, task.failed, task.skipped
+            );
             mgr.save_task_snapshot(task);
             continue;
         };
 
         let input_user: tl::enums::InputUser = user_ref.into();
         let input_peer: tl::enums::InputPeer = slot.target_peer.into();
-        let tkey = format!("inv:{}", group_raw);
 
         let inv_res = request_with_wait(
             &mgr.limiter,
@@ -467,8 +482,6 @@ pub(super) async fn run_invite_group(
         match inv_res {
             Ok(()) => {
                 seq += 1;
-                task.processed += 1;
-                task.succeeded += 1;
                 let cur = mgr
                     .storage
                     .increment_daily_quota(&slot.account_id, &today_str, DailyQuotaKind::GroupInvite, 1)
@@ -493,7 +506,6 @@ pub(super) async fn run_invite_group(
             Err(WaitOutcome::Stopped) => break,
             Err(WaitOutcome::Error(e)) => {
                 seq += 1;
-                task.processed += 1;
                 let rpc_name = match &e {
                     grammers_mtsender::InvocationError::Rpc(r) => r.name.as_str(),
                     _ => "",
@@ -507,7 +519,6 @@ pub(super) async fn run_invite_group(
                         | "USER_KICKED"
                         | "USER_BOT"
                 ) {
-                    task.skipped += 1;
                     let reason = match rpc_name {
                         "USER_ALREADY_PARTICIPANT" => "对方已在群内，跳过",
                         "USER_PRIVACY_RESTRICTED" => "对方开启了禁止被陌生人拉群隐私设置，跳过",
@@ -526,7 +537,6 @@ pub(super) async fn run_invite_group(
                         reason,
                     );
                 } else {
-                    task.failed += 1;
                     let note = safe_invocation_error(&e);
                     mgr.record_item(
                         &task.id,
@@ -554,6 +564,7 @@ pub(super) async fn run_invite_group(
                 }
             }
         }
+        mgr.recount_task_from_items(task);
         task.summary = format!(
             "拉人进度 {}/{}：成功 {} / 失败 {} / 跳过 {}",
             task.processed, task.total, task.succeeded, task.failed, task.skipped
@@ -724,11 +735,15 @@ pub(crate) fn classify_spam_appeal_outcome(
     if snippet.is_empty() {
         return ("失败", "提交申诉后未收到 @SpamBot 确认回复，请稍后复检".to_string());
     }
-    let lower = snippet.to_ascii_lowercase();
+    let lower = snippet.to_lowercase();
     if lower.contains("already submitted")
         || lower.contains("already sent")
         || lower.contains("already reviewing")
         || lower.contains("already under review")
+        || lower.contains("уже отправили")
+        || lower.contains("на рассмотрении")
+        || snippet.contains("已提交")
+        || snippet.contains("审核中")
     {
         return ("跳过", format!("该账号已有审核中的申诉 · SpamBot 回复：{snippet}"));
     }
@@ -738,6 +753,10 @@ pub(crate) fn classify_spam_appeal_outcome(
         || lower.contains("unable to lift")
         || lower.contains("blocked permanently")
         || lower.contains("violated our terms")
+        || lower.contains("невозможно")
+        || lower.contains("заблокирован навсегда")
+        || snippet.contains("无法申诉")
+        || snippet.contains("永久限制")
     {
         return ("失败", format!("SpamBot 拒绝/不支持申诉 · 回复：{snippet}"));
     }
@@ -807,9 +826,8 @@ pub(super) async fn run_post_engage(
         }
         let Some(acc) = acc_map.get(aid) else {
             seq += 1;
-            task.processed += 1;
-            task.failed += 1;
             mgr.record_item(&task.id, &item_key, seq, aid, &cfg.post_link, "失败", "账号已移除");
+            mgr.recount_task_from_items(task);
             mgr.save_task_snapshot(task);
             continue;
         };
@@ -821,9 +839,8 @@ pub(super) async fn run_post_engage(
                 let err_str = e.to_string();
                 mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
                 seq += 1;
-                task.processed += 1;
-                task.failed += 1;
                 mgr.record_item(&task.id, &item_key, seq, &label, &cfg.post_link, "失败", &err_str);
+                mgr.recount_task_from_items(task);
                 mgr.save_task_snapshot(task);
                 continue;
             }
@@ -886,8 +903,6 @@ pub(super) async fn run_post_engage(
 
         let Some(peer_ref) = peer_ref_opt else {
             seq += 1;
-            task.processed += 1;
-            task.failed += 1;
             let err_note = resolve_err_note
                 .unwrap_or_else(|| "无法解析目标频道（私有频道请确保该账号已加入）".to_string());
             mgr.record_item(
@@ -899,6 +914,7 @@ pub(super) async fn run_post_engage(
                 "失败",
                 &err_note,
             );
+            mgr.recount_task_from_items(task);
             mgr.save_task_snapshot(task);
             continue;
         };
@@ -1040,9 +1056,11 @@ pub(super) async fn run_post_engage(
                 match tokio::time::timeout(Duration::from_secs(15), client.invoke(&disc_req)).await {
                     Ok(Ok(tl::enums::messages::DiscussionMessage::Message(dm))) => {
                         if let Some((dp, reply_id)) = resolve_discussion_target(&dm) {
-                            let input = grammers_client::message::InputMessage::new()
-                                .text(&rendered_comment)
-                                .reply_to(Some(reply_id));
+                            let input = crate::telegram::broadcast_ops::build_formatted_message(
+                                &rendered_comment,
+                                "plain",
+                            )
+                            .reply_to(Some(reply_id));
                             match tokio::time::timeout(
                                 Duration::from_secs(15),
                                 client.send_message(dp, input),
@@ -1074,14 +1092,8 @@ pub(super) async fn run_post_engage(
         }
 
         seq += 1;
-        task.processed += 1;
         let (item_state, note) =
             classify_post_engage_result(&actions_done, &errors, skipped_by_prob);
-        match item_state {
-            "成功" => task.succeeded += 1,
-            "跳过" => task.skipped += 1,
-            _ => task.failed += 1,
-        }
         let mut any_invalidate = account_fatal;
         for err in &errors {
             mgr.record_account_runtime_issue_from_note(&acc.id, err);
@@ -1113,6 +1125,7 @@ pub(super) async fn run_post_engage(
             item_state,
             &format!("{} · {note}", cfg.post_link),
         );
+        mgr.recount_task_from_items(task);
         task.summary = format!(
             "帖子互动进度 {}/{}：成功 {} / 失败 {}",
             task.processed, task.total, task.succeeded, task.failed
@@ -1204,9 +1217,8 @@ pub(super) async fn run_spam_appeal(
         }
         let Some(acc) = acc_map.get(aid).cloned() else {
             seq += 1;
-            task.processed += 1;
-            task.failed += 1;
             mgr.record_item(&task.id, &item_key, seq, aid, "@SpamBot", "失败", "账号已移除");
+            mgr.recount_task_from_items(task);
             mgr.save_task_snapshot(task);
             continue;
         };
@@ -1218,9 +1230,8 @@ pub(super) async fn run_spam_appeal(
                 let err_str = e.to_string();
                 mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
                 seq += 1;
-                task.processed += 1;
-                task.failed += 1;
                 mgr.record_item(&task.id, &item_key, seq, &label, "@SpamBot", "失败", &err_str);
+                mgr.recount_task_from_items(task);
                 mgr.save_task_snapshot(task);
                 continue;
             }
@@ -1251,10 +1262,9 @@ pub(super) async fn run_spam_appeal(
         };
         let Some(bot_ref) = bot_peer else {
             seq += 1;
-            task.processed += 1;
-            task.failed += 1;
             let err_note = resolve_err_note.unwrap_or_else(|| "无法解析 @SpamBot".to_string());
             mgr.record_item(&task.id, &item_key, seq, &label, "@SpamBot", "失败", &err_note);
+            mgr.recount_task_from_items(task);
             mgr.save_task_snapshot(task);
             continue;
         };
@@ -1298,9 +1308,8 @@ pub(super) async fn run_spam_appeal(
                     lease.invalidate().await;
                 }
                 seq += 1;
-                task.processed += 1;
-                task.failed += 1;
                 mgr.record_item(&task.id, &item_key, seq, &label, "@SpamBot", "失败", &err_str);
+                mgr.recount_task_from_items(task);
                 mgr.save_task_snapshot(task);
                 continue;
             }
@@ -1320,10 +1329,8 @@ pub(super) async fn run_spam_appeal(
             }
         }
         seq += 1;
-        task.processed += 1;
 
         if r_status == "正常" {
-            task.skipped += 1;
             mgr.record_item(&task.id, &item_key, seq, &label, "@SpamBot", "跳过", "账号当前无任何限制，无需申诉");
         } else if first_reply.trim().is_empty() {
             let (st, note) = classify_spam_appeal_outcome(
@@ -1335,9 +1342,6 @@ pub(super) async fn run_spam_appeal(
                 },
                 "",
             );
-            if st == "失败" {
-                task.failed += 1;
-            }
             mgr.record_item(&task.id, &item_key, seq, &label, "@SpamBot", st, &note);
         } else {
             // 依次走标准申诉问答分支，严禁吞掉取消或 RPC 异常误报成功
@@ -1415,16 +1419,11 @@ pub(super) async fn run_spam_appeal(
                 submit_err.as_deref(),
                 &latest_reply,
             );
-            match item_state {
-                "成功" => task.succeeded += 1,
-                "跳过" => task.skipped += 1,
-                "失败" => task.failed += 1,
-                _ => {}
-            }
             mgr.record_item(&task.id, &item_key, seq, &label, "@SpamBot", item_state, &note);
             mgr.append_log(&acc.phone, "SpamBot 申诉解封", item_state, &note);
         }
 
+        mgr.recount_task_from_items(task);
         mgr.save_task_snapshot(task);
         if idx + 1 < cfg.account_ids.len() && cfg.interval > 0 {
             if !sleep_with_countdown(cfg.interval, cancel, |rem| {
@@ -1510,9 +1509,8 @@ pub(super) async fn run_clean_dialogs(
         }
         let Some(acc) = acc_map.get(aid) else {
             seq += 1;
-            task.processed += 1;
-            task.failed += 1;
             mgr.record_item(&task.id, &item_key, seq, aid, &cfg.scope, "失败", "账号已移除");
+            mgr.recount_task_from_items(task);
             mgr.save_task_snapshot(task);
             continue;
         };
@@ -1524,9 +1522,8 @@ pub(super) async fn run_clean_dialogs(
                 let err_str = e.to_string();
                 mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
                 seq += 1;
-                task.processed += 1;
-                task.failed += 1;
                 mgr.record_item(&task.id, &item_key, seq, &label, &cfg.scope, "失败", &err_str);
+                mgr.recount_task_from_items(task);
                 mgr.save_task_snapshot(task);
                 continue;
             }
@@ -1656,9 +1653,7 @@ pub(super) async fn run_clean_dialogs(
         }
 
         seq += 1;
-        task.processed += 1;
         if let Some(fatal_msg) = fatal_clean_err {
-            task.failed += 1;
             let note = format!("已清理 {cleaned} 个后账号异常中止：{fatal_msg}");
             mgr.record_item(&task.id, &item_key, seq, &label, &cfg.scope, "失败", &note);
             mgr.append_log(&acc.phone, "回收号清理会话", "失败", &note);
@@ -1666,7 +1661,6 @@ pub(super) async fn run_clean_dialogs(
             let note = format!("已手动停止（本次已清理 {cleaned} 个对话，可后续断点续跑）");
             mgr.record_item(&task.id, &item_key, seq, &label, &cfg.scope, "未完成", &note);
         } else {
-            task.succeeded += 1;
             let note = format!(
                 "已清理 {cleaned} 个对话{}",
                 if clean_errs > 0 {
@@ -1678,6 +1672,7 @@ pub(super) async fn run_clean_dialogs(
             mgr.record_item(&task.id, &item_key, seq, &label, &cfg.scope, "成功", &note);
             mgr.append_log(&acc.phone, "回收号清理会话", "成功", &note);
         }
+        mgr.recount_task_from_items(task);
         mgr.save_task_snapshot(task);
     }
 

@@ -23174,3 +23174,67 @@ fn test_round136_sync_groups_slowmode_bucket_deeplink_and_lead_phone_search() {
     assert_eq!(found[0].user_id, 900136);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_round137_warmup_graduation_hash_tags_and_multilingual_spambot_appeal() {
+    use crate::models::{AccountConnection, AccountRecord};
+    use crate::storage::Storage;
+    use crate::tasks::workers::{
+        classify_spam_appeal_outcome, record_warmup_success_and_maybe_graduate,
+    };
+
+    // 1. 养号毕业流转对已存带 # 前缀标签去重并正确移除旧标签
+    let dir = std::env::temp_dir().join(format!("tg_r137_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&dir);
+    let storage = Storage::open(
+        dir.join("panel.sqlite3"),
+        dir.join("dedup.sqlite3"),
+        dir.join("logs.jsonl"),
+    )
+    .unwrap();
+    let acc = AccountRecord {
+        id: "wu_hash_1".into(),
+        session_path: "/tmp/wu1.session".into(),
+        json_path: "/tmp/wu1.json".into(),
+        phone: "+10001370001".into(),
+        fingerprint: "fp-wu1".into(),
+        name: "WU1".into(),
+        username: "wu1".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec!["#新号".into(), "EU".into()],
+        is_master: false,
+        created_at: "2026-01-01 00:00:00".into(),
+        updated_at: "2026-01-01 00:00:00".into(),
+    };
+    storage.upsert_account(&acc).unwrap();
+    let (runs, graduated) =
+        record_warmup_success_and_maybe_graduate(&storage, "wu_hash_1", 1, "新号", "#主力");
+    assert_eq!(runs, 1);
+    let updated = graduated.expect("should graduate account with #新号 tag");
+    assert_eq!(updated.tags, vec!["EU", "主力"]);
+    // 再次触发不应追加重复的「主力」标签
+    let (_, second) =
+        record_warmup_success_and_maybe_graduate(&storage, "wu_hash_1", 1, "新号", "主力");
+    assert!(second.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 2. SpamBot 多语种申诉回复分类（俄文与中文）
+    let (st_ru_dup, _) =
+        classify_spam_appeal_outcome(false, None, "Вы уже отправили заявку, она на рассмотрении.");
+    assert_eq!(st_ru_dup, "跳过");
+    let (st_ru_deny, _) =
+        classify_spam_appeal_outcome(false, None, "Аккаунт заблокирован навсегда, подать апелляцию невозможно.");
+    assert_eq!(st_ru_deny, "失败");
+    let (st_zh_dup, _) = classify_spam_appeal_outcome(false, None, "您的申诉已提交，正在审核中");
+    assert_eq!(st_zh_dup, "跳过");
+    let (st_zh_deny, _) = classify_spam_appeal_outcome(false, None, "该账号永久限制，无法申诉");
+    assert_eq!(st_zh_deny, "失败");
+}
