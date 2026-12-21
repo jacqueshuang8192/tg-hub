@@ -38479,3 +38479,154 @@ async fn test_round232_notify_and_telegram_ops_hardening() {
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round234_storage_dsn_permissions_lead_status_and_migration_hardening() {
+    use std::collections::HashMap;
+
+    use crate::models::{AutoReplyRuleHitStats, LeadPoolEntry};
+    use crate::storage::{
+        SqliteStore, Storage, normalize_lead_status, normalize_mysql_dsn, now_str,
+    };
+
+    // 1. normalize_mysql_dsn 统一规范化大小写协议头（含 MYSQL:// 与 MariaDB://）
+    assert_eq!(
+        normalize_mysql_dsn("MYSQL://root:p@127.0.0.1:3306/tg_panel").unwrap(),
+        "mysql://root:p@127.0.0.1:3306/tg_panel"
+    );
+    assert_eq!(
+        normalize_mysql_dsn("MariaDB://root:p@127.0.0.1:3306/tg_panel").unwrap(),
+        "mysql://root:p@127.0.0.1:3306/tg_panel"
+    );
+    assert!(normalize_mysql_dsn("postgres://root:p@127.0.0.1/db").is_err());
+
+    // 2. normalize_lead_status 统一大小写清洗与白名单兜底
+    assert_eq!(normalize_lead_status("  CONVERTED "), "converted");
+    assert_eq!(normalize_lead_status("Replied"), "replied");
+    assert_eq!(normalize_lead_status("bogus_status"), "new");
+    assert_eq!(normalize_lead_status(""), "new");
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r234_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let db_path = tmp.join("panel.sqlite3");
+    let dedup_path = tmp.join("detection_sent.sqlite3");
+    let logs_path = tmp.join("tasks.jsonl");
+
+    // 3. 启动打开旧部署遗留的宽松权限 tasks.jsonl 时自动收紧为 0600，热备份快照同样落盘为 0600
+    std::fs::write(&logs_path, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&logs_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let sqlite = SqliteStore::open(db_path.clone(), dedup_path.clone(), logs_path.clone()).unwrap();
+    let snap_panel = tmp.join("snap_panel.sqlite3");
+    let snap_dedup = tmp.join("snap_dedup.sqlite3");
+    sqlite
+        .snapshot_databases_to(&snap_panel, &snap_dedup)
+        .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let logs_mode = std::fs::metadata(&logs_path).unwrap().permissions().mode() & 0o777;
+        let panel_mode = std::fs::metadata(&snap_panel).unwrap().permissions().mode() & 0o777;
+        let dedup_mode = std::fs::metadata(&snap_dedup).unwrap().permissions().mode() & 0o777;
+        assert_eq!(logs_mode, 0o600);
+        assert_eq!(panel_mode, 0o600);
+        assert_eq!(dedup_mode, 0o600);
+    }
+
+    // 4. upsert_leads 写入大小写/非法状态时规范化，避免漏斗聚合失真
+    let now = now_str();
+    let leads = vec![
+        LeadPoolEntry {
+            user_id: 9001,
+            username: "u_conv".into(),
+            name: "Conv".into(),
+            phone: String::new(),
+            source_group: "g".into(),
+            source: "manual".into(),
+            last_seen_label: String::new(),
+            is_premium: false,
+            tag: "vip".into(),
+            status: " CONVERTED ".into(),
+            note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: String::new(),
+            last_variant: String::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        LeadPoolEntry {
+            user_id: 9002,
+            username: "u_bad".into(),
+            name: "Bad".into(),
+            phone: String::new(),
+            source_group: "g".into(),
+            source: "manual".into(),
+            last_seen_label: String::new(),
+            is_premium: false,
+            tag: String::new(),
+            status: "invalid_state".into(),
+            note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: String::new(),
+            last_variant: String::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+    ];
+    assert_eq!(sqlite.upsert_leads(&leads).unwrap(), 2);
+    assert_eq!(
+        sqlite.get_lead_by_user_id(9001).unwrap().unwrap().status,
+        "converted"
+    );
+    assert_eq!(
+        sqlite.get_lead_by_user_id(9002).unwrap().unwrap().status,
+        "new"
+    );
+    let sanitized = Storage::sanitize_restored_leads(leads);
+    assert_eq!(sanitized[0].status, "converted");
+    assert_eq!(sanitized[1].status, "new");
+
+    // 5. merge_warmup_runs 与 merge_auto_reply_rule_stats 过滤空键与 0 计数脏数据
+    drop(sqlite);
+    let storage = Storage::open(db_path, dedup_path, logs_path).unwrap();
+    let mut wu_in = HashMap::new();
+    wu_in.insert("  ".to_string(), 5);
+    wu_in.insert("acc_zero".to_string(), 0);
+    wu_in.insert(" acc_ok ".to_string(), 3);
+    storage.merge_warmup_runs(&wu_in).unwrap();
+    let wu_out = storage.list_warmup_runs();
+    assert_eq!(wu_out.len(), 1);
+    assert_eq!(wu_out.get("acc_ok"), Some(&3));
+
+    let mut ar_in = HashMap::new();
+    ar_in.insert(
+        " ".to_string(),
+        AutoReplyRuleHitStats {
+            hit_count: 10,
+            ..Default::default()
+        },
+    );
+    ar_in.insert(
+        " rule_1 ".to_string(),
+        AutoReplyRuleHitStats {
+            hit_count: 4,
+            ai_hit_count: 1,
+            group_hit_count: 2,
+            last_hit_at: now,
+        },
+    );
+    storage.merge_auto_reply_rule_stats(&ar_in).unwrap();
+    let raw_stats = storage
+        .get_meta_value("auto_reply_rule_stats_json")
+        .unwrap()
+        .unwrap();
+    let parsed_stats: HashMap<String, AutoReplyRuleHitStats> =
+        serde_json::from_str(&raw_stats).unwrap();
+    assert_eq!(parsed_stats.len(), 1);
+    assert_eq!(parsed_stats["rule_1"].hit_count, 4);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

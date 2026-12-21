@@ -30,7 +30,7 @@ use crate::models::{
 
 pub use mysql_store::{normalize_mysql_dsn, test_mysql_dsn};
 use mysql_store::MysqlStore;
-use sqlite_store::SqliteStore;
+pub(crate) use sqlite_store::SqliteStore;
 
 /// 转义 SQL `LIKE` 通配符（配合 `ESCAPE '!'`，在 SQLite 与 MySQL 任意 SQL 模式下行为 100% 一致），
 /// 避免搜索含下划线 `_` 的 Telegram 用户名（如 `vip_alice`）或百分号 `%` 时触发模糊通配误匹配。
@@ -396,6 +396,17 @@ enum DbBackend {
 
 pub struct Storage {
     backend: DbBackend,
+}
+
+/// 规范化 CRM 线索状态枚举（去除首尾空白并忽略大小写，非法值统一回退为 `"new"`）。
+pub(crate) fn normalize_lead_status(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "contacted" => "contacted",
+        "replied" => "replied",
+        "converted" => "converted",
+        "ignored" => "ignored",
+        _ => "new",
+    }
 }
 
 impl Storage {
@@ -1521,12 +1532,7 @@ impl Storage {
                     .take(40)
                     .collect();
                 e.note = e.note.trim().chars().take(400).collect();
-                if !matches!(
-                    e.status.as_str(),
-                    "new" | "contacted" | "replied" | "converted" | "ignored"
-                ) {
-                    e.status = "new".to_string();
-                }
+                e.status = normalize_lead_status(&e.status).to_string();
                 e
             })
             .collect()
@@ -2309,7 +2315,11 @@ impl Storage {
             .unwrap_or_else(|e| e.into_inner());
         let mut cur = self.list_warmup_runs();
         for (k, &v) in incoming {
-            let e = cur.entry(k.clone()).or_insert(0);
+            let clean_k = k.trim();
+            if clean_k.is_empty() || v == 0 {
+                continue;
+            }
+            let e = cur.entry(clean_k.to_string()).or_insert(0);
             if v > *e {
                 *e = v;
             }
@@ -2338,7 +2348,11 @@ impl Storage {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         for (k, v) in incoming {
-            let e = cur.entry(k.clone()).or_default();
+            let clean_k = k.trim();
+            if clean_k.is_empty() {
+                continue;
+            }
+            let e = cur.entry(clean_k.to_string()).or_default();
             e.hit_count = e.hit_count.max(v.hit_count);
             e.ai_hit_count = e.ai_hit_count.max(v.ai_hit_count);
             e.group_hit_count = e.group_hit_count.max(v.group_hit_count);

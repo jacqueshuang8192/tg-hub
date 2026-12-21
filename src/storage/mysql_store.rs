@@ -43,7 +43,7 @@ pub fn normalize_mysql_dsn(raw: &str) -> AppResult<String> {
     if lower.starts_with("mariadb://") {
         Ok(format!("mysql://{}", &trimmed["mariadb://".len()..]))
     } else if lower.starts_with("mysql://") {
-        Ok(trimmed.to_string())
+        Ok(format!("mysql://{}", &trimmed["mysql://".len()..]))
     } else {
         Err(AppError::bad_request(
             "MySQL 连接地址需以 mysql:// 或 mariadb:// 开头",
@@ -644,8 +644,11 @@ impl MysqlStore {
     }
 
     pub fn upsert_template(&self, tpl: &MessageTemplate) -> AppResult<()> {
+        let safe_id = truncate_chars(&tpl.id, 191);
         let safe_name = truncate_chars(&tpl.name, 255);
         let safe_cat = truncate_chars(&tpl.category, 64);
+        let safe_created = truncate_chars(&tpl.created_at, 32);
+        let safe_updated = truncate_chars(&tpl.updated_at, 32);
         let mut conn = self.conn()?;
         conn.exec_drop(
             "INSERT INTO message_templates (id, name, category, content, created_at, updated_at)
@@ -656,16 +659,16 @@ impl MysqlStore {
                content = ?,
                updated_at = ?",
             (
-                &tpl.id,
+                &safe_id,
                 &safe_name,
                 &safe_cat,
                 &tpl.content,
-                &tpl.created_at,
-                &tpl.updated_at,
+                &safe_created,
+                &safe_updated,
                 &safe_name,
                 &safe_cat,
                 &tpl.content,
-                &tpl.updated_at,
+                &safe_updated,
             ),
         )?;
         Ok(())
@@ -701,7 +704,10 @@ impl MysqlStore {
 
     pub fn upsert_target_preset(&self, preset: &TargetPreset) -> AppResult<()> {
         let tj = serde_json::to_string(&preset.targets).unwrap_or_else(|_| "[]".into());
+        let safe_id = truncate_chars(&preset.id, 191);
         let safe_name = truncate_chars(&preset.name, 255);
+        let safe_created = truncate_chars(&preset.created_at, 32);
+        let safe_updated = truncate_chars(&preset.updated_at, 32);
         let mut conn = self.conn()?;
         conn.exec_drop(
             "INSERT INTO target_presets (id, name, targets_json, created_at, updated_at)
@@ -711,14 +717,14 @@ impl MysqlStore {
                targets_json = ?,
                updated_at = ?",
             (
-                &preset.id,
+                &safe_id,
                 &safe_name,
                 &tj,
-                &preset.created_at,
-                &preset.updated_at,
+                &safe_created,
+                &safe_updated,
                 &safe_name,
                 &tj,
-                &preset.updated_at,
+                &safe_updated,
             ),
         )?;
         Ok(())
@@ -757,36 +763,41 @@ impl MysqlStore {
     pub fn upsert_scheduled_job(&self, job: &ScheduledJob) -> AppResult<()> {
         let pj = serde_json::to_string(&job.payload).unwrap_or_else(|_| "{}".into());
         let en = if job.enabled { 1i64 } else { 0i64 };
+        let safe_id = truncate_chars(&job.id, 191);
         let safe_name = truncate_chars(&job.name, 255);
+        let safe_job_type = truncate_chars(&job.job_type, 64);
+        let safe_sched_kind = truncate_chars(&job.schedule_kind, 32);
         let safe_run_at = truncate_chars(&job.run_at, 32);
         let safe_daily_time = truncate_chars(&job.daily_time, 16);
         let safe_last_run_at = truncate_chars(&job.last_run_at, 32);
         let safe_status = truncate_chars(&job.last_status, 255);
+        let safe_created = truncate_chars(&job.created_at, 32);
+        let safe_updated = truncate_chars(&job.updated_at, 32);
         let mut conn = self.conn()?;
         let params: Vec<Value> = vec![
-            job.id.clone().into(),
+            safe_id.into(),
             safe_name.clone().into(),
-            job.job_type.clone().into(),
-            job.schedule_kind.clone().into(),
+            safe_job_type.clone().into(),
+            safe_sched_kind.clone().into(),
             safe_run_at.clone().into(),
             safe_daily_time.clone().into(),
             en.into(),
             pj.clone().into(),
             safe_last_run_at.clone().into(),
             safe_status.clone().into(),
-            job.created_at.clone().into(),
-            job.updated_at.clone().into(),
+            safe_created.into(),
+            safe_updated.clone().into(),
             // ON DUPLICATE KEY UPDATE params:
             safe_name.into(),
-            job.job_type.clone().into(),
-            job.schedule_kind.clone().into(),
+            safe_job_type.into(),
+            safe_sched_kind.into(),
             safe_run_at.into(),
             safe_daily_time.into(),
             en.into(),
             pj.into(),
             safe_last_run_at.into(),
             safe_status.into(),
-            job.updated_at.clone().into(),
+            safe_updated.into(),
         ];
         conn.exec_drop(
             "INSERT INTO scheduled_jobs (
@@ -822,17 +833,18 @@ impl MysqlStore {
         last_status: &str,
         disable_after: bool,
     ) -> AppResult<()> {
+        let safe_last_run = truncate_chars(last_run_at, 32);
         let safe_status = truncate_chars(last_status, 255);
         let mut conn = self.conn()?;
         if disable_after {
             conn.exec_drop(
                 "UPDATE scheduled_jobs SET last_run_at=?, last_status=?, enabled=0, updated_at=? WHERE id=?",
-                (last_run_at, &safe_status, now_str(), id),
+                (&safe_last_run, &safe_status, now_str(), id),
             )?;
         } else {
             conn.exec_drop(
                 "UPDATE scheduled_jobs SET last_run_at=?, last_status=?, updated_at=? WHERE id=?",
-                (last_run_at, &safe_status, now_str(), id),
+                (&safe_last_run, &safe_status, now_str(), id),
             )?;
         }
         Ok(())
@@ -892,6 +904,7 @@ impl MysqlStore {
             Some(s) => s.clone().into(),
             None => Value::NULL,
         };
+        let safe_id = truncate_chars(&acc.id, 191);
         let safe_session = truncate_chars(&acc.session_path, 512);
         let safe_json = truncate_chars(&acc.json_path, 512);
         let safe_phone = truncate_chars(&acc.phone, 64);
@@ -903,8 +916,10 @@ impl MysqlStore {
         let safe_rchecked = truncate_chars(&acc.restriction_checked_at, 32);
         let safe_runtil = truncate_chars(&acc.restriction_until, 32);
         let safe_remark = truncate_chars(&acc.remark, 255);
+        let safe_created = truncate_chars(&acc.created_at, 32);
+        let safe_updated = truncate_chars(&acc.updated_at, 32);
         let params: Vec<Value> = vec![
-            acc.id.clone().into(),
+            safe_id.into(),
             safe_session.clone().into(),
             safe_json.clone().into(),
             safe_phone.clone().into(),
@@ -921,8 +936,8 @@ impl MysqlStore {
             conn_json.clone().into(),
             safe_remark.clone().into(),
             is_master.into(),
-            acc.created_at.clone().into(),
-            acc.updated_at.clone().into(),
+            safe_created.into(),
+            safe_updated.clone().into(),
             tags_json.clone().into(),
             // ON DUPLICATE KEY UPDATE params:
             safe_session.into(),
@@ -941,7 +956,7 @@ impl MysqlStore {
             conn_json.into(),
             safe_remark.into(),
             is_master.into(),
-            acc.updated_at.clone().into(),
+            safe_updated.into(),
             tags_json.into(),
         ];
         let mut conn = self.conn()?;
@@ -1116,9 +1131,14 @@ impl MysqlStore {
     }
 
     pub fn upsert_daily_quota_row(&self, row: &DailyQuotaRow) -> AppResult<()> {
-        if row.account_id.trim().is_empty() || row.day.trim().is_empty() {
+        let clean_aid = row.account_id.trim();
+        let clean_day = row.day.trim();
+        if clean_aid.is_empty() || clean_day.is_empty() {
             return Ok(());
         }
+        let safe_aid = truncate_chars(clean_aid, 191);
+        let safe_day = truncate_chars(clean_day, 16);
+        let safe_updated = truncate_chars(&row.updated_at, 32);
         let mut conn = self.conn()?;
         conn.exec_drop(
             "INSERT INTO account_daily_quotas(account_id, day, direct_sent, broadcast_sent, group_joins, group_invites, updated_at)
@@ -1130,18 +1150,18 @@ impl MysqlStore {
                 group_invites = GREATEST(group_invites, ?),
                 updated_at = ?",
             (
-                &row.account_id,
-                &row.day,
+                &safe_aid,
+                &safe_day,
                 row.direct_sent as i64,
                 row.broadcast_sent as i64,
                 row.group_joins as i64,
                 row.group_invites as i64,
-                &row.updated_at,
+                &safe_updated,
                 row.direct_sent as i64,
                 row.broadcast_sent as i64,
                 row.group_joins as i64,
                 row.group_invites as i64,
-                &row.updated_at,
+                &safe_updated,
             ),
         )?;
         Ok(())
@@ -1169,6 +1189,8 @@ impl MysqlStore {
     ) -> AppResult<()> {
         let json = serde_json::to_string(groups).unwrap_or_else(|_| "[]".into());
         let comp = if complete { 1i64 } else { 0i64 };
+        let safe_aid = truncate_chars(account_id, 191);
+        let safe_fetched = truncate_chars(fetched_at, 32);
         let mut conn = self.conn()?;
         conn.exec_drop(
             "INSERT INTO joined_groups_cache(account_id, fetched_at, complete, note, groups_json)
@@ -1179,12 +1201,12 @@ impl MysqlStore {
                note = ?,
                groups_json = ?",
             (
-                account_id,
-                fetched_at,
+                &safe_aid,
+                &safe_fetched,
                 comp,
                 note,
                 &json,
-                fetched_at,
+                &safe_fetched,
                 comp,
                 note,
                 &json,
@@ -1219,12 +1241,12 @@ impl MysqlStore {
         let cfg = serde_json::to_string(&task.config).unwrap_or_else(|_| "{}".into());
         let stats = serde_json::to_string(&task.stats).unwrap_or_else(|_| "{}".into());
         let params: Vec<Value> = vec![
-            task.id.clone().into(),
+            truncate_chars(&task.id, 191).into(),
             truncate_chars(&task.name, 255).into(),
             task.kind.as_str().into(),
             truncate_chars(&task.status, 64).into(),
-            task.created_at.clone().into(),
-            task.updated_at.clone().into(),
+            truncate_chars(&task.created_at, 32).into(),
+            truncate_chars(&task.updated_at, 32).into(),
             task.hold_until.into(),
             task.summary.clone().into(),
             truncate_chars(&task.countdown, 128).into(),
@@ -1250,16 +1272,19 @@ impl MysqlStore {
     fn upsert_task_for_migration(&self, task: &TaskRecord) -> AppResult<()> {
         let cfg = serde_json::to_string(&task.config).unwrap_or_else(|_| "{}".into());
         let stats = serde_json::to_string(&task.stats).unwrap_or_else(|_| "{}".into());
+        let safe_id = truncate_chars(&task.id, 191);
         let safe_name = truncate_chars(&task.name, 255);
         let safe_status = truncate_chars(&task.status, 64);
+        let safe_created = truncate_chars(&task.created_at, 32);
+        let safe_updated = truncate_chars(&task.updated_at, 32);
         let safe_countdown = truncate_chars(&task.countdown, 128);
         let params: Vec<Value> = vec![
-            task.id.clone().into(),
+            safe_id.into(),
             safe_name.clone().into(),
             task.kind.as_str().into(),
             safe_status.clone().into(),
-            task.created_at.clone().into(),
-            task.updated_at.clone().into(),
+            safe_created.into(),
+            safe_updated.clone().into(),
             task.hold_until.into(),
             task.summary.clone().into(),
             safe_countdown.clone().into(),
@@ -1273,7 +1298,7 @@ impl MysqlStore {
             // ON DUPLICATE KEY UPDATE
             safe_name.into(),
             safe_status.into(),
-            task.updated_at.clone().into(),
+            safe_updated.into(),
             task.hold_until.into(),
             task.summary.clone().into(),
             safe_countdown.into(),
@@ -1306,7 +1331,7 @@ impl MysqlStore {
         let params: Vec<Value> = vec![
             truncate_chars(&task.name, 255).into(),
             truncate_chars(&task.status, 64).into(),
-            task.updated_at.clone().into(),
+            truncate_chars(&task.updated_at, 32).into(),
             task.hold_until.into(),
             task.summary.clone().into(),
             truncate_chars(&task.countdown, 128).into(),
@@ -1317,7 +1342,7 @@ impl MysqlStore {
             (task.skipped as i64).into(),
             cfg.into(),
             stats.into(),
-            task.id.clone().into(),
+            truncate_chars(&task.id, 191).into(),
         ];
         let mut conn = self.conn()?;
         conn.exec_drop(
@@ -1408,18 +1433,20 @@ impl MysqlStore {
     }
 
     pub fn upsert_task_item(&self, item: &TaskItemRecord) -> AppResult<()> {
+        let safe_task_id = truncate_chars(&item.task_id, 191);
         let safe_acc = truncate_chars(&item.account_label, 255);
         let safe_tgt = truncate_chars(&item.target_label, 255);
         let safe_state = truncate_chars(&item.state, 64);
+        let safe_updated = truncate_chars(&item.updated_at, 32);
         let params: Vec<Value> = vec![
-            item.task_id.clone().into(),
+            safe_task_id.into(),
             truncate_chars(&item.item_key, 191).into(),
             item.seq.into(),
             safe_acc.clone().into(),
             safe_tgt.clone().into(),
             safe_state.clone().into(),
             item.note.clone().into(),
-            item.updated_at.clone().into(),
+            safe_updated.clone().into(),
             // ON DUPLICATE KEY UPDATE
             item.seq.into(),
             safe_acc.clone().into(),
@@ -1428,7 +1455,7 @@ impl MysqlStore {
             safe_tgt.into(),
             safe_state.into(),
             item.note.clone().into(),
-            item.updated_at.clone().into(),
+            safe_updated.into(),
         ];
         let mut conn = self.conn()?;
         conn.exec_drop(
@@ -1814,29 +1841,33 @@ impl MysqlStore {
         let enabled = if user.enabled { 1i64 } else { 0i64 };
         let ver = user.token_version.max(1);
         let tags_json = serde_json::to_string(&user.allowed_tags).unwrap_or_else(|_| "[]".into());
+        let safe_id = truncate_chars(&user.id, 191);
         let safe_username = truncate_chars(&user.username, 191);
+        let safe_pw_hash = truncate_chars(&user.password_hash, 255);
         let safe_role = truncate_chars(&user.role, 32);
         let safe_remark = truncate_chars(&user.remark, 255);
+        let safe_created = truncate_chars(&user.created_at, 32);
+        let safe_updated = truncate_chars(&user.updated_at, 32);
         let params: Vec<Value> = vec![
-            user.id.clone().into(),
+            safe_id.into(),
             safe_username.clone().into(),
-            user.password_hash.clone().into(),
+            safe_pw_hash.clone().into(),
             safe_role.clone().into(),
             enabled.into(),
             safe_remark.clone().into(),
             ver.into(),
             tags_json.clone().into(),
-            user.created_at.clone().into(),
-            user.updated_at.clone().into(),
+            safe_created.into(),
+            safe_updated.clone().into(),
             // ON DUPLICATE KEY UPDATE:
             safe_username.into(),
-            user.password_hash.clone().into(),
+            safe_pw_hash.into(),
             safe_role.into(),
             enabled.into(),
             safe_remark.into(),
             ver.into(),
             tags_json.into(),
-            user.updated_at.clone().into(),
+            safe_updated.into(),
         ];
         let mut conn = self.conn()?;
         conn.exec_drop(
@@ -1891,13 +1922,16 @@ impl MysqlStore {
             Some(s) => s.clone().into(),
             None => Value::NULL,
         };
+        let safe_id = truncate_chars(&rule.id, 191);
         let safe_name = truncate_chars(&rule.name, 255);
         let safe_mode = truncate_chars(&rule.match_mode, 32);
         let safe_lead_tag = truncate_chars(&rule.auto_lead_tag, 64);
         let safe_lead_status = truncate_chars(&rule.auto_lead_status, 32);
         let safe_assign = truncate_chars(&rule.auto_assign_to, 64);
+        let safe_created = truncate_chars(&rule.created_at, 32);
+        let safe_updated = truncate_chars(&rule.updated_at, 32);
         let params: Vec<Value> = vec![
-            rule.id.clone().into(),
+            safe_id.into(),
             safe_name.clone().into(),
             enabled.into(),
             (rule.priority as i64).into(),
@@ -1916,8 +1950,8 @@ impl MysqlStore {
             safe_lead_tag.clone().into(),
             safe_lead_status.clone().into(),
             safe_assign.clone().into(),
-            rule.created_at.clone().into(),
-            rule.updated_at.clone().into(),
+            safe_created.into(),
+            safe_updated.clone().into(),
             // ON DUPLICATE KEY UPDATE:
             safe_name.into(),
             enabled.into(),
@@ -1937,7 +1971,7 @@ impl MysqlStore {
             safe_lead_tag.into(),
             safe_lead_status.into(),
             safe_assign.into(),
-            rule.updated_at.clone().into(),
+            safe_updated.into(),
         ];
         let mut conn = self.conn()?;
         conn.exec_drop(
@@ -2009,12 +2043,14 @@ impl MysqlStore {
         rule_id: &str,
         ts: i64,
     ) -> AppResult<()> {
+        let safe_aid = truncate_chars(account_id, 191);
+        let safe_rid = truncate_chars(rule_id, 191);
         let mut conn = self.conn()?;
         conn.exec_drop(
             "INSERT INTO auto_reply_cooldowns(account_id, user_id, rule_id, last_replied_at_ts)
              VALUES(?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE last_replied_at_ts = ?",
-            (account_id, user_id, rule_id, ts, ts),
+            (&safe_aid, user_id, &safe_rid, ts, ts),
         )?;
         Ok(())
     }
@@ -2078,11 +2114,7 @@ impl MysqlStore {
                 if e.user_id <= 0 {
                     continue;
                 }
-                let st = if e.status.trim().is_empty() {
-                    "new".to_string()
-                } else {
-                    truncate_chars(e.status.trim(), 32)
-                };
+                let st = super::normalize_lead_status(&e.status).to_string();
                 let username = truncate_chars(&e.username, 191);
                 let name = truncate_chars(&e.name, 255);
                 let phone = truncate_chars(&e.phone, 64);
@@ -2095,6 +2127,8 @@ impl MysqlStore {
                 let fu_cnt = e.follow_up_count as i64;
                 let last_contacted = truncate_chars(&e.last_contacted_at, 32);
                 let last_variant = truncate_chars(&e.last_variant, 128);
+                let safe_created = truncate_chars(&e.created_at, 32);
+                let safe_updated = truncate_chars(&e.updated_at, 32);
                 let params: Vec<Value> = vec![
                     e.user_id.into(),
                     username.clone().into(),
@@ -2110,8 +2144,8 @@ impl MysqlStore {
                     fu_cnt.into(),
                     last_contacted.clone().into(),
                     last_variant.clone().into(),
-                    e.created_at.clone().into(),
-                    e.updated_at.clone().into(),
+                    safe_created.into(),
+                    safe_updated.clone().into(),
                     // ON DUPLICATE KEY UPDATE params (MySQL 8.4/9.x & MariaDB 兼容，无 VALUES() 弃用告警):
                     username.clone().into(),
                     username.into(),
@@ -2137,7 +2171,7 @@ impl MysqlStore {
                     last_contacted.into(),
                     last_variant.clone().into(),
                     last_variant.into(),
-                    e.updated_at.clone().into(),
+                    safe_updated.into(),
                 ];
                 tx.exec_drop(&stmt, params)?;
                 count += 1;
@@ -2534,10 +2568,12 @@ impl MysqlStore {
     }
 
     pub fn upsert_dialog_note(&self, rec: &DialogNoteRecord) -> AppResult<()> {
+        let safe_aid = truncate_chars(&rec.account_id, 191);
         let safe_assignee = truncate_chars(&rec.assignee, 64);
         let safe_note = truncate_chars(&rec.note, 512);
         let safe_status = truncate_chars(&rec.status, 32);
         let safe_fu = truncate_chars(&rec.follow_up_at, 32);
+        let safe_updated = truncate_chars(&rec.updated_at, 32);
         let mut conn = self.conn()?;
         conn.exec_drop(
             "INSERT INTO dialog_notes(account_id, dialog_id, assignee, note, status, follow_up_at, updated_at)
@@ -2549,18 +2585,18 @@ impl MysqlStore {
                 follow_up_at = ?,
                 updated_at = ?",
             (
-                &rec.account_id,
+                &safe_aid,
                 rec.dialog_id,
                 &safe_assignee,
                 &safe_note,
                 &safe_status,
                 &safe_fu,
-                &rec.updated_at,
+                &safe_updated,
                 &safe_assignee,
                 &safe_note,
                 &safe_status,
                 &safe_fu,
-                &rec.updated_at,
+                &safe_updated,
             ),
         )?;
         Ok(())
@@ -2633,8 +2669,11 @@ impl MysqlStore {
                 let safe_user = truncate_chars(&e.username, 191);
                 let safe_pass = truncate_chars(&e.password, 255);
                 let safe_status = truncate_chars(&e.status, 32);
+                let safe_checked = truncate_chars(&e.last_checked_at, 32);
                 let safe_err = truncate_chars(&e.last_error, 255);
                 let safe_note = truncate_chars(&e.note, 255);
+                let safe_created = truncate_chars(&e.created_at, 32);
+                let safe_updated = truncate_chars(&e.updated_at, 32);
                 let params: Vec<Value> = vec![
                     truncate_chars(&e.id, 64).into(),
                     safe_name.clone().into(),
@@ -2645,11 +2684,11 @@ impl MysqlStore {
                     safe_pass.clone().into(),
                     safe_status.clone().into(),
                     (e.latency_ms as i64).into(),
-                    e.last_checked_at.clone().into(),
+                    safe_checked.clone().into(),
                     safe_err.clone().into(),
                     safe_note.clone().into(),
-                    e.created_at.clone().into(),
-                    e.updated_at.clone().into(),
+                    safe_created.into(),
+                    safe_updated.clone().into(),
                     // ON DUPLICATE KEY UPDATE params:
                     safe_name.into(),
                     safe_pt.into(),
@@ -2659,10 +2698,10 @@ impl MysqlStore {
                     safe_pass.into(),
                     safe_status.into(),
                     (e.latency_ms as i64).into(),
-                    e.last_checked_at.clone().into(),
+                    safe_checked.into(),
                     safe_err.into(),
                     safe_note.into(),
-                    e.updated_at.clone().into(),
+                    safe_updated.into(),
                 ];
                 tx.exec_drop(&stmt, params)?;
                 count += 1;
@@ -2987,23 +3026,27 @@ impl MysqlStore {
         }
 
         for acc in &snap.accounts {
+            if acc.id.trim().is_empty() || acc.session_path.trim().is_empty() {
+                continue;
+            }
             self.upsert_account(acc)?;
             report.accounts += 1;
         }
 
         for (account_id, fetched_at, complete, note, groups) in &snap.joined_groups_caches {
+            if account_id.trim().is_empty() {
+                continue;
+            }
             self.save_joined_groups_with_time(account_id, fetched_at, *complete, note, groups)?;
             report.joined_groups_caches += 1;
         }
 
-        for tpl in &snap.templates {
-            if tpl.id.trim().is_empty()
-                || tpl.name.trim().is_empty()
-                || tpl.content.trim().is_empty()
-            {
-                continue;
-            }
-            self.upsert_template(tpl)?;
+        for tpl in snap
+            .templates
+            .into_iter()
+            .filter_map(Storage::sanitize_restored_template)
+        {
+            self.upsert_template(&tpl)?;
             report.templates += 1;
         }
 
@@ -3053,8 +3096,11 @@ impl MysqlStore {
         let mut migrated_task_ids: std::collections::HashSet<String> =
             std::collections::HashSet::with_capacity(snap.tasks.len());
         for task in &snap.tasks {
+            if task.id.trim().is_empty() {
+                continue;
+            }
             self.upsert_task_for_migration(task)?;
-            migrated_task_ids.insert(task.id.clone());
+            migrated_task_ids.insert(truncate_chars(&task.id, 191));
             report.tasks += 1;
         }
 
@@ -3062,7 +3108,7 @@ impl MysqlStore {
         let valid_task_items: Vec<&TaskItemRecord> = snap
             .task_items
             .iter()
-            .filter(|it| migrated_task_ids.contains(&it.task_id))
+            .filter(|it| migrated_task_ids.contains(&truncate_chars(&it.task_id, 191)))
             .collect();
         if !valid_task_items.is_empty() {
             let mut conn = self.conn()?;
@@ -3080,18 +3126,20 @@ impl MysqlStore {
                         updated_at=?",
                 )?;
                 for item in chunk {
+                    let safe_task_id = truncate_chars(&item.task_id, 191);
                     let safe_acc = truncate_chars(&item.account_label, 255);
                     let safe_tgt = truncate_chars(&item.target_label, 255);
                     let safe_state = truncate_chars(&item.state, 64);
+                    let safe_updated = truncate_chars(&item.updated_at, 32);
                     let params: Vec<Value> = vec![
-                        item.task_id.clone().into(),
+                        safe_task_id.into(),
                         truncate_chars(&item.item_key, 191).into(),
                         item.seq.into(),
                         safe_acc.clone().into(),
                         safe_tgt.clone().into(),
                         safe_state.clone().into(),
                         item.note.clone().into(),
-                        item.updated_at.clone().into(),
+                        safe_updated.clone().into(),
                         item.seq.into(),
                         safe_acc.clone().into(),
                         safe_acc.into(),
@@ -3099,7 +3147,7 @@ impl MysqlStore {
                         safe_tgt.into(),
                         safe_state.into(),
                         item.note.clone().into(),
-                        item.updated_at.clone().into(),
+                        safe_updated.into(),
                     ];
                     tx.exec_drop(&stmt, params)?;
                     report.task_items += 1;
@@ -3163,14 +3211,11 @@ impl MysqlStore {
         if !valid_proxies.is_empty() {
             report.proxy_pool += self.upsert_proxy_pool_entries(&valid_proxies).unwrap_or(0);
         }
-        for mut kb in snap.knowledge_base {
-            if kb.id.trim().is_empty()
-                || kb.title.trim().is_empty()
-                || kb.content.trim().is_empty()
-            {
-                continue;
-            }
-            kb.priority = kb.priority.clamp(1, 999);
+        for kb in snap
+            .knowledge_base
+            .into_iter()
+            .filter_map(Storage::sanitize_restored_kb_entry)
+        {
             if self.upsert_kb_entry(&kb).is_ok() {
                 report.knowledge_base += 1;
             }
@@ -3266,7 +3311,11 @@ impl MysqlStore {
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
             for (k, &v) in &snap.warmup_runs {
-                let e = merged.entry(k.clone()).or_insert(0);
+                let clean_k = k.trim();
+                if clean_k.is_empty() || v == 0 {
+                    continue;
+                }
+                let e = merged.entry(clean_k.to_string()).or_insert(0);
                 if v > *e {
                     *e = v;
                 }
@@ -3286,7 +3335,11 @@ impl MysqlStore {
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
             for (k, v) in &snap.auto_reply_rule_stats {
-                let e = merged.entry(k.clone()).or_default();
+                let clean_k = k.trim();
+                if clean_k.is_empty() {
+                    continue;
+                }
+                let e = merged.entry(clean_k.to_string()).or_default();
                 e.hit_count = e.hit_count.max(v.hit_count);
                 e.ai_hit_count = e.ai_hit_count.max(v.ai_hit_count);
                 e.group_hit_count = e.group_hit_count.max(v.group_hit_count);
@@ -3344,12 +3397,14 @@ impl MysqlStore {
                     {
                         continue;
                     }
+                    let safe_aid = truncate_chars(clean_aid, 191);
+                    let safe_day = truncate_chars(clean_day, 16);
                     let safe_updated = truncate_chars(&q.updated_at, 32);
                     tx.exec_drop(
                         &stmt,
                         (
-                            clean_aid,
-                            clean_day,
+                            &safe_aid,
+                            &safe_day,
                             q.direct_sent as i64,
                             q.broadcast_sent as i64,
                             q.group_joins as i64,
@@ -3379,7 +3434,14 @@ impl MysqlStore {
                      ON DUPLICATE KEY UPDATE last_replied_at_ts = GREATEST(last_replied_at_ts, ?)",
                 )?;
                 for (aid, uid, rid, ts) in chunk {
-                    tx.exec_drop(&stmt, (aid, *uid, rid, *ts, *ts))?;
+                    let clean_aid = aid.trim();
+                    let clean_rid = rid.trim();
+                    if clean_aid.is_empty() || clean_rid.is_empty() || *uid <= 0 || *ts <= 0 {
+                        continue;
+                    }
+                    let safe_aid = truncate_chars(clean_aid, 191);
+                    let safe_rid = truncate_chars(clean_rid, 191);
+                    tx.exec_drop(&stmt, (&safe_aid, *uid, &safe_rid, *ts, *ts))?;
                     report.auto_reply_cooldowns += 1;
                 }
                 tx.commit()?;
@@ -3405,10 +3467,13 @@ impl MysqlStore {
         let kw_json = serde_json::to_string(&entry.keywords).unwrap_or_else(|_| "[]".into());
         let always_inc = if entry.always_include { 1i64 } else { 0i64 };
         let enabled = if entry.enabled { 1i64 } else { 0i64 };
+        let safe_id = truncate_chars(&entry.id, 191);
         let safe_title = truncate_chars(&entry.title, 255);
         let safe_cat = truncate_chars(&entry.category, 64);
+        let safe_created = truncate_chars(&entry.created_at, 32);
+        let safe_updated = truncate_chars(&entry.updated_at, 32);
         let params: Vec<Value> = vec![
-            entry.id.clone().into(),
+            safe_id.into(),
             safe_title.clone().into(),
             safe_cat.clone().into(),
             kw_json.clone().into(),
@@ -3416,8 +3481,8 @@ impl MysqlStore {
             always_inc.into(),
             enabled.into(),
             (entry.priority as i64).into(),
-            entry.created_at.clone().into(),
-            entry.updated_at.clone().into(),
+            safe_created.into(),
+            safe_updated.clone().into(),
             safe_title.into(),
             safe_cat.into(),
             kw_json.into(),
@@ -3425,7 +3490,7 @@ impl MysqlStore {
             always_inc.into(),
             enabled.into(),
             (entry.priority as i64).into(),
-            entry.updated_at.clone().into(),
+            safe_updated.into(),
         ];
         let mut conn = self.conn()?;
         conn.exec_drop(
@@ -3460,19 +3525,23 @@ impl MysqlStore {
     pub fn upsert_api_key(&self, rec: &ApiKeyRecord) -> AppResult<()> {
         let tags_json = serde_json::to_string(&rec.allowed_tags).unwrap_or_else(|_| "[]".into());
         let enabled = if rec.enabled { 1i64 } else { 0i64 };
+        let safe_id = truncate_chars(&rec.id, 191);
         let safe_name = truncate_chars(&rec.name, 255);
         let safe_prefix = truncate_chars(&rec.key_prefix, 32);
+        let safe_hash = truncate_chars(&rec.key_hash, 128);
         let safe_role = truncate_chars(&rec.role, 32);
+        let safe_last_used = truncate_chars(&rec.last_used_at, 32);
+        let safe_created = truncate_chars(&rec.created_at, 32);
         let params: Vec<Value> = vec![
-            rec.id.clone().into(),
+            safe_id.into(),
             safe_name.clone().into(),
             safe_prefix.into(),
-            rec.key_hash.clone().into(),
+            safe_hash.into(),
             safe_role.clone().into(),
             tags_json.clone().into(),
             enabled.into(),
-            rec.last_used_at.clone().into(),
-            rec.created_at.clone().into(),
+            safe_last_used.into(),
+            safe_created.into(),
             safe_name.into(),
             safe_role.into(),
             tags_json.into(),

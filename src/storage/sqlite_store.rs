@@ -60,6 +60,19 @@ pub struct SqliteSnapshot {
     pub pending_auto_deletes: Vec<crate::scheduler::PendingAutoDelete>,
 }
 
+/// 将已存在的敏感本地数据文件权限收紧至 `0600`（Unix 仅属主可读写）。
+fn tighten_private_file_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
 /// 在打开 SQLite 数据库前先以 `0600`（Unix 仅属主可读写）权限预创建或收紧权限，避免保存哈希、代理凭据和线索的数据库以 `0644` 暴露。
 fn ensure_private_sqlite_file(path: &Path) {
     if let Some(parent) = path.parent() {
@@ -73,11 +86,7 @@ fn ensure_private_sqlite_file(path: &Path) {
         opts.mode(0o600);
     }
     let _ = opts.open(path);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
+    tighten_private_file_permissions(path);
 }
 
 impl SqliteStore {
@@ -501,6 +510,10 @@ impl SqliteStore {
              CREATE INDEX IF NOT EXISTS idx_recipients_updated ON recipients(updated);
              CREATE INDEX IF NOT EXISTS idx_recipients_status ON recipients(status);",
         )?;
+
+        if logs_path.is_file() {
+            tighten_private_file_permissions(&logs_path);
+        }
 
         Ok(Self {
             db: Mutex::new(conn),
@@ -2474,11 +2487,7 @@ impl SqliteStore {
                 if e.user_id <= 0 {
                     continue;
                 }
-                let st = if e.status.trim().is_empty() {
-                    "new"
-                } else {
-                    e.status.trim()
-                };
+                let st = super::normalize_lead_status(&e.status);
                 stmt.execute(params![
                     e.user_id,
                     e.username,
@@ -3386,6 +3395,7 @@ impl SqliteStore {
                 params![panel_dest.to_string_lossy().as_ref()],
             )?;
         }
+        tighten_private_file_permissions(panel_dest);
         {
             let dedup = self.dedup_conn();
             dedup.execute(
@@ -3393,6 +3403,7 @@ impl SqliteStore {
                 params![dedup_dest.to_string_lossy().as_ref()],
             )?;
         }
+        tighten_private_file_permissions(dedup_dest);
         Ok(())
     }
 
