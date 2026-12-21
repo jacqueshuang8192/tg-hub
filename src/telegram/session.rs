@@ -112,56 +112,99 @@ pub fn read_telethon_session(session_path: &Path) -> AppResult<TelethonSessionDa
     })
 }
 
-/// Parse a Telethon v1 StringSession (`1` + URL-safe base64 of dc_id + IPv4/IPv6 + port + 256-byte auth_key).
+fn decode_flexible_base64(input: &str) -> Result<Vec<u8>, AppError> {
+    base64::engine::general_purpose::URL_SAFE
+        .decode(input)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(input))
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(input))
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(input))
+        .map_err(|_| AppError::bad_request("StringSession Base64 解码失败"))
+}
+
+/// 尝试将 Base64 字节流解析为 Pyrogram v2 (`>BI?256sQ?`, 271B) 或 Pyrogram v1 (`>B?256sQ?` 267B / `>B?256sI?` 263B) StringSession。
+fn try_parse_pyrogram_string_session(raw: &str) -> Option<TelethonSessionData> {
+    let decoded = decode_flexible_base64(raw).ok()?;
+    let (dc_id, test_mode, key_slice, is_bot) = match decoded.len() {
+        // Pyrogram v2: dc_id(1) + api_id(4) + test_mode(1) + auth_key(256) + user_id(8) + is_bot(1) = 271
+        271 => (decoded[0] as i32, decoded[5], &decoded[6..262], decoded[270]),
+        // Pyrogram v1 (64-bit user_id): dc_id(1) + test_mode(1) + auth_key(256) + user_id(8) + is_bot(1) = 267
+        267 => (decoded[0] as i32, decoded[1], &decoded[2..258], decoded[266]),
+        // Pyrogram v1 (32-bit user_id): dc_id(1) + test_mode(1) + auth_key(256) + user_id(4) + is_bot(1) = 263
+        263 => (decoded[0] as i32, decoded[1], &decoded[2..258], decoded[262]),
+        _ => return None,
+    };
+    if !(1..=5).contains(&dc_id) || test_mode > 1 || is_bot > 1 {
+        return None;
+    }
+    let mut auth_key = [0u8; 256];
+    auth_key.copy_from_slice(key_slice);
+    Some(TelethonSessionData {
+        dc_id,
+        server_address: default_dc_ip(dc_id).to_string(),
+        port: 443,
+        auth_key,
+    })
+}
+
+/// Parse a Telethon v1 OR Pyrogram v1/v2 StringSession (tolerating BOM, zero-width chars, and pasted line wraps).
 pub fn parse_telethon_string_session(raw: &str) -> AppResult<TelethonSessionData> {
-    let cleaned = raw.replace(['\u{feff}', '\u{200b}'], "");
-    let trimmed = cleaned.trim();
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}'
+            ) && !c.is_whitespace()
+        })
+        .collect();
+    let trimmed = cleaned.as_str();
     if trimmed.len() < 100 {
         return Err(AppError::bad_request("StringSession 长度无效"));
     }
-    let Some(body) = trimmed.strip_prefix('1') else {
-        return Err(AppError::bad_request(
-            "仅支持 Telethon v1 StringSession（需以字符 1 开头）",
-        ));
-    };
-    let decoded = base64::engine::general_purpose::URL_SAFE
-        .decode(body)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body))
-        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(body))
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(body))
-        .map_err(|_| AppError::bad_request("StringSession Base64 解码失败"))?;
+    if let Some(body) = trimmed.strip_prefix('1') {
+        if let Ok(decoded) = decode_flexible_base64(body) {
+            // Valid Telethon v1 lengths: 1 + 4 + 2 + 256 = 263 (IPv4) OR 1 + 16 + 2 + 256 = 275 (IPv6)
+            if decoded.len() == 263 || decoded.len() == 275 {
+                let dc_id = decoded[0] as i32;
+                if dc_id <= 0 {
+                    return Err(AppError::bad_request(format!(
+                        "StringSession 包含无效的 DC 编号（{dc_id}）"
+                    )));
+                }
+                let (server_address, port_offset) = if decoded.len() == 263 {
+                    let ip = Ipv4Addr::new(decoded[1], decoded[2], decoded[3], decoded[4]);
+                    (ip.to_string(), 5)
+                } else {
+                    let mut octets = [0u8; 16];
+                    octets.copy_from_slice(&decoded[1..17]);
+                    (Ipv6Addr::from(octets).to_string(), 17)
+                };
+                let port = u16::from_be_bytes([decoded[port_offset], decoded[port_offset + 1]]);
+                let mut auth_key = [0u8; 256];
+                auth_key.copy_from_slice(&decoded[port_offset + 2..port_offset + 258]);
 
-    // Valid lengths: 1 + 4 + 2 + 256 = 263 (IPv4) OR 1 + 16 + 2 + 256 = 275 (IPv6)
-    if decoded.len() != 263 && decoded.len() != 275 {
+                return Ok(TelethonSessionData {
+                    dc_id,
+                    server_address,
+                    port: if port == 0 { 443 } else { port },
+                    auth_key,
+                });
+            }
+        }
+    }
+    if let Some(pyro) = try_parse_pyrogram_string_session(trimmed) {
+        return Ok(pyro);
+    }
+    if let Some(body) = trimmed.strip_prefix('1') {
+        let decoded = decode_flexible_base64(body)?;
         return Err(AppError::bad_request(format!(
             "StringSession 数据结构长度异常（{} 字节）",
             decoded.len()
         )));
     }
-    let dc_id = decoded[0] as i32;
-    if dc_id <= 0 {
-        return Err(AppError::bad_request(format!(
-            "StringSession 包含无效的 DC 编号（{dc_id}）"
-        )));
-    }
-    let (server_address, port_offset) = if decoded.len() == 263 {
-        let ip = Ipv4Addr::new(decoded[1], decoded[2], decoded[3], decoded[4]);
-        (ip.to_string(), 5)
-    } else {
-        let mut octets = [0u8; 16];
-        octets.copy_from_slice(&decoded[1..17]);
-        (Ipv6Addr::from(octets).to_string(), 17)
-    };
-    let port = u16::from_be_bytes([decoded[port_offset], decoded[port_offset + 1]]);
-    let mut auth_key = [0u8; 256];
-    auth_key.copy_from_slice(&decoded[port_offset + 2..port_offset + 258]);
-
-    Ok(TelethonSessionData {
-        dc_id,
-        server_address,
-        port: if port == 0 { 443 } else { port },
-        auth_key,
-    })
+    Err(AppError::bad_request(
+        "仅支持 Telethon v1 或 Pyrogram v1/v2 StringSession",
+    ))
 }
 
 /// 将 [`TelethonSessionData`] 编码为标准 Telethon v1 StringSession（`1` + URL-safe Base64）。
@@ -387,14 +430,19 @@ fn parse_tdata_mtp_block(data: &[u8]) -> Option<TelethonSessionData> {
     })
 }
 
-/// 判断文件名是否为 Telegram Desktop 账号授权密钥文件（如 `D877F783D5D3EF8Cs` 或 16 位十六进制 + `s`）。
-fn is_tdata_account_key_file(fname: &str) -> bool {
+/// 判断文件名是否为 Telegram Desktop 本地主密钥文件（兼容双缓冲原子写出的 `key_datas` / `key_data` / `key_data0` / `key_data1`）。
+pub(crate) fn is_tdata_key_data_file(fname: &str) -> bool {
+    matches!(fname, "key_datas" | "key_data" | "key_data0" | "key_data1")
+}
+
+/// 判断文件名是否为 Telegram Desktop 账号授权密钥文件（如 `D877F783D5D3EF8Cs` 或 16 位十六进制 + `s`/`0`/`1` 双缓冲后缀）。
+pub(crate) fn is_tdata_account_key_file(fname: &str) -> bool {
     if fname.starts_with("key_data") {
         return false;
     }
     fname.starts_with("D877F783D5D3EF8C")
         || (fname.len() == 17
-            && fname.ends_with('s')
+            && matches!(fname.as_bytes().last(), Some(b's' | b'0' | b'1'))
             && fname[..16].chars().all(|c| c.is_ascii_hexdigit()))
 }
 
@@ -449,6 +497,8 @@ fn parse_single_tdata_dir(
     let key_file = files
         .get("key_datas")
         .or_else(|| files.get("key_data"))
+        .or_else(|| files.get("key_data0"))
+        .or_else(|| files.get("key_data1"))
         .ok_or_else(|| AppError::bad_request("tdata 目录中未找到 key_datas 文件"))?;
     let payload = read_tdf_payload(key_file)
         .ok_or_else(|| AppError::bad_request("tdata key_datas 文件头无效"))?;
@@ -527,7 +577,7 @@ pub fn parse_tdata_zip(zip_bytes: &[u8], passcode: &str) -> AppResult<Vec<Teleth
         if base.is_empty() || base.starts_with("._") {
             continue;
         }
-        let is_needed = base == "key_datas" || base == "key_data" || is_tdata_account_key_file(&base);
+        let is_needed = is_tdata_key_data_file(&base) || is_tdata_account_key_file(&base);
         if !is_needed {
             continue;
         }
@@ -545,7 +595,7 @@ pub fn parse_tdata_zip(zip_bytes: &[u8], passcode: &str) -> AppResult<Vec<Teleth
 
     let mut tdata_dirs: Vec<(String, HashMap<String, Vec<u8>>)> = dir_groups
         .into_iter()
-        .filter(|(_, m)| m.contains_key("key_datas") || m.contains_key("key_data"))
+        .filter(|(_, m)| m.keys().any(|k| is_tdata_key_data_file(k)))
         .collect();
     if tdata_dirs.is_empty() {
         return Err(AppError::bad_request("tdata 压缩包中未找到 key_datas 文件"));
@@ -688,6 +738,9 @@ pub fn build_grammers_session(telethon: &TelethonSessionData) -> Arc<MemorySessi
     let mut data = SessionData::default();
     data.home_dc = telethon.dc_id;
 
+    let default_v4: Ipv4Addr = default_dc_ip(telethon.dc_id)
+        .parse()
+        .unwrap_or(Ipv4Addr::new(149, 154, 167, 51));
     let parsed_ip: Option<IpAddr> = telethon.server_address.trim().parse().ok();
     let entry = data
         .dc_options
@@ -695,7 +748,7 @@ pub fn build_grammers_session(telethon: &TelethonSessionData) -> Arc<MemorySessi
         .or_insert_with(|| {
             let v4 = match parsed_ip {
                 Some(IpAddr::V4(ip)) => SocketAddrV4::new(ip, telethon.port),
-                _ => SocketAddrV4::new(Ipv4Addr::new(149, 154, 167, 51), telethon.port),
+                _ => SocketAddrV4::new(default_v4, telethon.port),
             };
             let v6 = match parsed_ip {
                 Some(IpAddr::V6(ip)) => SocketAddrV6::new(ip, telethon.port, 0, 0),

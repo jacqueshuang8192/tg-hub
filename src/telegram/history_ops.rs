@@ -1428,7 +1428,7 @@ pub async fn pin_dialog_message(
     Ok(())
 }
 
-/// 清洗用户输入的 `@username` 或各形态 `t.me` / `telegram.me` / `telegram.dog` 链接（含 BOM/零宽字符与大小写兼容）。
+/// 清洗用户输入的 `@username`、各形态 `t.me` / `t.me/s/` / `telegram.me` / `telegram.dog` 链接及 `tg://resolve?domain=` 深链（含 BOM/零宽字符与大小写兼容）。
 pub(crate) fn normalize_telegram_username_input(raw_input: &str) -> String {
     fn strip_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
         let head = input.get(..prefix.len())?;
@@ -1442,6 +1442,23 @@ pub(crate) fn normalize_telegram_username_input(raw_input: &str) -> String {
         .trim()
         .trim_matches(|c: char| matches!(c, '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}'))
         .trim();
+    if let Some(rest) = strip_ci(s, "tg://resolve?") {
+        for part in rest.split('&') {
+            if let Some((k, v)) = part.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("domain") {
+                    return v
+                        .trim()
+                        .trim_start_matches('@')
+                        .split(['/', '?', '#'])
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                }
+            }
+        }
+        return String::new();
+    }
     if let Some(rest) = strip_ci(s, "https://").or_else(|| strip_ci(s, "http://")) {
         s = rest;
     }
@@ -1451,6 +1468,9 @@ pub(crate) fn normalize_telegram_username_input(raw_input: &str) -> String {
     for domain in ["t.me/", "telegram.me/", "telegram.dog/"] {
         if let Some(rest) = strip_ci(s, domain) {
             s = rest;
+            if let Some(after_s) = strip_ci(s, "s/") {
+                s = after_s;
+            }
             break;
         }
     }

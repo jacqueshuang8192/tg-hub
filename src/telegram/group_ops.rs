@@ -802,15 +802,15 @@ where
             .await;
 
             match import_res {
-                Ok(join_out) => {
-                    let peers = match &join_out {
-                        tl::enums::messages::ChatInviteJoinResult::Ok(ok) => {
-                            extract_input_peers_from_updates(&ok.updates)
-                        }
-                        _ => Vec::new(),
-                    };
+                Ok(tl::enums::messages::ChatInviteJoinResult::Ok(ok)) => {
+                    let peers = extract_input_peers_from_updates(&ok.updates);
                     ("成功".into(), "私有邀请 · 加入成功".into(), peers)
                 }
+                Ok(tl::enums::messages::ChatInviteJoinResult::WebView(_)) => (
+                    "待审核".into(),
+                    "该私有邀请需在 Telegram 小程序完成验证后方可入群".into(),
+                    Vec::new(),
+                ),
                 Err(WaitOutcome::Stopped) => ("已停止".into(), "已停止".into(), Vec::new()),
                 Err(WaitOutcome::Error(e)) => {
                     let (s, n) = classify_join_error(&e);
@@ -1084,12 +1084,16 @@ where
     }
 }
 
+/// 按 Bot API 风格 `dialog_id` 与可选 `access_hash` 构造 `PeerRef`：
+/// - 超级群/频道（`Channel`）与个人用户（`User`）必须携带有效 `access_hash`，缺失时返回 `None`，严禁伪造 `0` 触发 `CHANNEL_INVALID`；
+/// - 传统普通群（`Chat`）无需 `access_hash`，允许 `None`。
 #[allow(dead_code)]
 pub fn peer_ref_from_parts(id: i64, access_hash: Option<i64>) -> Option<PeerRef> {
     let pid = PeerId::from_bot_api_dialog_id(id)?;
-    let auth = access_hash
-        .map(PeerAuth::from_hash)
-        .unwrap_or_else(PeerAuth::default);
+    let auth = match pid.kind() {
+        PeerKind::Chat => PeerAuth::default(),
+        PeerKind::Channel | PeerKind::User => PeerAuth::from_hash(access_hash?),
+    };
     Some(PeerRef { id: pid, auth })
 }
 

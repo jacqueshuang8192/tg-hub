@@ -22167,3 +22167,104 @@ fn test_round127_autoreply_prestartup_blacklist_and_growth_ops_guards() {
     assert!(is_protected_clean_dialog_user(Some(178220800), false, Some("SpamBot")));
     assert!(!is_protected_clean_dialog_user(Some(88888), false, Some("deleted_user")));
 }
+
+#[test]
+fn test_round128_pyrogram_sessions_ipv6_dc_tdata_peer_ref_and_deeplinks() {
+    use base64::Engine;
+    use grammers_session::Session;
+    use crate::telegram::group_ops::peer_ref_from_parts;
+    use crate::telegram::history_ops::normalize_telegram_username_input;
+    use crate::telegram::session::{
+        TelethonSessionData, build_grammers_session, default_dc_ip, is_tdata_account_key_file,
+        is_tdata_key_data_file, parse_telethon_string_session,
+    };
+
+    // 1. Pyrogram v2 StringSession (>BI?256sQ?, 271B) 与 Pyrogram v1 (267B) 解析 + 换行/零宽容错
+    let mut key = [0u8; 256];
+    for (i, b) in key.iter_mut().enumerate() {
+        *b = ((i * 7 + 13) & 0xff) as u8;
+    }
+    let mut pyro_v2_raw = Vec::with_capacity(271);
+    pyro_v2_raw.push(5u8); // dc_id = 5
+    pyro_v2_raw.extend_from_slice(&2040u32.to_be_bytes()); // api_id
+    pyro_v2_raw.push(0u8); // test_mode = false
+    pyro_v2_raw.extend_from_slice(&key);
+    pyro_v2_raw.extend_from_slice(&1234567890u64.to_be_bytes()); // user_id
+    pyro_v2_raw.push(0u8); // is_bot = false
+    let pyro_v2_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&pyro_v2_raw);
+    let wrapped = format!(
+        "\u{feff}{}\n\u{200b}{}",
+        &pyro_v2_b64[..120],
+        &pyro_v2_b64[120..]
+    );
+    let parsed_v2 = parse_telethon_string_session(&wrapped).expect("Pyrogram v2 should parse");
+    assert_eq!(parsed_v2.dc_id, 5);
+    assert_eq!(parsed_v2.server_address, default_dc_ip(5));
+    assert_eq!(parsed_v2.port, 443);
+    assert_eq!(parsed_v2.auth_key, key);
+
+    let mut pyro_v1_raw = Vec::with_capacity(267);
+    pyro_v1_raw.push(4u8); // dc_id = 4
+    pyro_v1_raw.push(0u8); // test_mode
+    pyro_v1_raw.extend_from_slice(&key);
+    pyro_v1_raw.extend_from_slice(&987654321u64.to_be_bytes());
+    pyro_v1_raw.push(0u8); // is_bot
+    let pyro_v1_b64 = base64::engine::general_purpose::URL_SAFE.encode(&pyro_v1_raw);
+    let parsed_v1 = parse_telethon_string_session(&pyro_v1_b64).expect("Pyrogram v1 should parse");
+    assert_eq!(parsed_v1.dc_id, 4);
+    assert_eq!(parsed_v1.server_address, default_dc_ip(4));
+    assert_eq!(parsed_v1.auth_key, key);
+
+    // 非法 Pyrogram dc_id = 9 必须拒绝
+    let mut bad_pyro = pyro_v2_raw.clone();
+    bad_pyro[0] = 9;
+    let bad_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bad_pyro);
+    assert!(parse_telethon_string_session(&bad_b64).is_err());
+
+    // 2. build_grammers_session 对 IPv6-only 非 DC2 会话保留对应 DC5 IPv4 端点（不错误回退到 DC2）并写入 IPv6 地址
+    let dc5_v6 = TelethonSessionData {
+        dc_id: 5,
+        server_address: "2001:b28:f23f:f005::a".into(),
+        port: 443,
+        auth_key: key,
+    };
+    let mem = build_grammers_session(&dc5_v6);
+    let opt = mem.dc_option(5).unwrap().expect("dc5 option present");
+    assert!(opt.ipv4.ip().to_string().starts_with("91.108.56."));
+    assert_eq!(opt.ipv6.ip().to_string(), "2001:b28:f23f:f005::a");
+    let mem_v4 = build_grammers_session(&parsed_v2);
+    let opt_v4 = mem_v4.dc_option(5).unwrap().expect("dc5 ipv4 option present");
+    assert_eq!(opt_v4.ipv4.ip().to_string(), default_dc_ip(5));
+
+    // 3. TData 双缓冲主密钥与多号位密钥文件识别（s / 0 / 1）
+    assert!(is_tdata_key_data_file("key_datas"));
+    assert!(is_tdata_key_data_file("key_data0"));
+    assert!(is_tdata_key_data_file("key_data1"));
+    assert!(!is_tdata_key_data_file("maps"));
+    assert!(is_tdata_account_key_file("D877F783D5D3EF8Cs"));
+    assert!(is_tdata_account_key_file("A7FDF864FBC10B77s"));
+    assert!(is_tdata_account_key_file("A7FDF864FBC10B770"));
+    assert!(is_tdata_account_key_file("A7FDF864FBC10B771"));
+    assert!(!is_tdata_account_key_file("A7FDF864FBC10B779"));
+
+    // 4. peer_ref_from_parts 严禁为缺失 access_hash 的 Channel/User 伪造 0；普通群（Chat）仍允许 None
+    assert!(peer_ref_from_parts(-1001234567890, None).is_none());
+    assert!(peer_ref_from_parts(12345678, None).is_none());
+    assert!(peer_ref_from_parts(-1001234567890, Some(987654321)).is_some());
+    assert!(peer_ref_from_parts(12345678, Some(11223344)).is_some());
+    assert!(peer_ref_from_parts(-123456, None).is_some());
+
+    // 5. 收件箱打开对话用户名清洗支持 t.me/s/ 预览链接与 tg://resolve?domain= 深链
+    assert_eq!(
+        normalize_telegram_username_input("https://t.me/s/MyChannel/42"),
+        "MyChannel"
+    );
+    assert_eq!(
+        normalize_telegram_username_input("tg://resolve?domain=VipDesk&post=9"),
+        "VipDesk"
+    );
+    assert_eq!(
+        normalize_telegram_username_input("TG://RESOLVE?post=1&domain=@SupportBot"),
+        "SupportBot"
+    );
+}
