@@ -20,6 +20,8 @@ const togglingSchedId = ref('')
 const cloningSchedId = ref('')
 const deletingSchedId = ref('')
 const taskActionBusyId = ref('')
+const selectedTaskIds = ref<Set<string>>(new Set())
+const batchTaskBusy = ref(false)
 const taskPage = ref(1)
 const taskPageSize = ref(20)
 const stoppingAll = ref(false)
@@ -308,6 +310,114 @@ const taskPageRows = computed(() => {
   const start = (taskPage.value - 1) * taskPageSize.value
   return filtered.value.slice(start, start + taskPageSize.value)
 })
+
+// 任务多选与精准批量操作状态（自动剔除已被删除或不可操作的任务 ID）
+watch(
+  () => store.tasks.map((t) => t.id),
+  (ids) => {
+    const valid = new Set(ids)
+    let changed = false
+    const next = new Set<string>()
+    for (const id of selectedTaskIds.value) {
+      if (valid.has(id)) next.add(id)
+      else changed = true
+    }
+    if (changed) selectedTaskIds.value = next
+  },
+)
+
+const selectableFilteredTasks = computed(() => filtered.value.filter((t) => canMutateTask(t)))
+const selectablePageRows = computed(() => taskPageRows.value.filter((t) => canMutateTask(t)))
+const allPageTasksSelected = computed(
+  () =>
+    selectablePageRows.value.length > 0 &&
+    selectablePageRows.value.every((t) => selectedTaskIds.value.has(t.id)),
+)
+const selectedTasksList = computed(() =>
+  store.tasks.filter((t) => selectedTaskIds.value.has(t.id) && canMutateTask(t)),
+)
+const selectedRunningIds = computed(() =>
+  selectedTasksList.value.filter((t) => ['执行中', '正在停止'].includes(t.status)).map((t) => t.id),
+)
+const selectedDeletableIds = computed(() =>
+  selectedTasksList.value.filter((t) => !['执行中', '正在停止'].includes(t.status)).map((t) => t.id),
+)
+
+function toggleTaskRow(id: string) {
+  const next = new Set(selectedTaskIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  selectedTaskIds.value = next
+}
+
+function toggleCurrentTaskPage() {
+  const next = new Set(selectedTaskIds.value)
+  if (allPageTasksSelected.value) {
+    for (const t of selectablePageRows.value) next.delete(t.id)
+  } else {
+    for (const t of selectablePageRows.value) next.add(t.id)
+  }
+  selectedTaskIds.value = next
+}
+
+function selectAllFilteredTasks() {
+  selectedTaskIds.value = new Set(selectableFilteredTasks.value.map((t) => t.id))
+}
+
+async function batchStopSelectedTasks() {
+  const ids = selectedRunningIds.value
+  if (ids.length === 0 || batchTaskBusy.value) return
+  const ok = await askConfirm({
+    title: `批量停止 ${ids.length} 个运行中任务`,
+    message: '仅向当前勾选的运行中任务发送安全停止信号，其余常驻监听与群发任务不受影响。确认停止？',
+    confirmText: '确认批量停止',
+    danger: true,
+  })
+  if (!ok) return
+  batchTaskBusy.value = true
+  try {
+    const res = await api.batchTasks('stop', ids)
+    toast(
+      `已向 ${res.succeeded} 个勾选任务发送停止指令${res.skipped > 0 ? `（跳过非运行 ${res.skipped} 项）` : ''}`,
+      'info',
+    )
+    selectedTaskIds.value = new Set()
+  } catch (e: any) {
+    toast(e.message || '批量停止任务失败', 'error')
+  } finally {
+    batchTaskBusy.value = false
+  }
+}
+
+async function batchDeleteSelectedTasks() {
+  const ids = selectedDeletableIds.value
+  if (ids.length === 0 || batchTaskBusy.value) return
+  const runningSkipped = selectedRunningIds.value.length
+  const ok = await askConfirm({
+    title: `批量删除 ${ids.length} 条任务记录`,
+    message: `将永久删除所选 ${ids.length} 条已结束/待恢复任务及其断点明细（已执行的 Telegram 操作不会撤回）${
+      runningSkipped > 0 ? `；另有 ${runningSkipped} 个运行中任务将自动跳过保留` : ''
+    }。确认删除？`,
+    confirmText: '确认批量删除',
+    danger: true,
+  })
+  if (!ok) return
+  batchTaskBusy.value = true
+  try {
+    const res = await api.batchTasks('delete', ids)
+    toast(
+      `已删除 ${res.succeeded} 条勾选任务记录${res.skipped > 0 ? `（跳过运行中 ${res.skipped} 项）` : ''}`,
+      'success',
+    )
+    const next = new Set(selectedTaskIds.value)
+    for (const id of ids) next.delete(id)
+    selectedTaskIds.value = next
+  } catch (e: any) {
+    toast(e.message || '批量删除任务失败', 'error')
+  } finally {
+    batchTaskBusy.value = false
+  }
+}
 const hasTaskFilters = computed(
   () => Boolean(kindFilter.value !== 'all' || statusFilter.value !== 'all' || search.value.trim()),
 )
@@ -983,6 +1093,59 @@ onBeforeUnmount(() => {
         </div>
         <span class="tabular-nums text-xs text-[var(--muted)]">共 {{ filtered.length }} 条任务</span>
       </div>
+
+      <!-- 勾选批量操作条 -->
+      <div
+        v-if="selectedTasksList.length > 0"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-[6px] bg-[var(--accent-soft)] px-3.5 py-2 text-xs"
+      >
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="font-semibold text-[var(--accent)] tabular-nums">
+            已勾选 {{ selectedTasksList.length }} 条任务
+          </span>
+          <span class="text-[11px] text-[var(--ink-secondary)] tabular-nums">
+            （运行中 {{ selectedRunningIds.length }} · 可删除 {{ selectedDeletableIds.length }}）
+          </span>
+          <button
+            v-if="selectableFilteredTasks.length > selectedTasksList.length"
+            type="button"
+            class="cursor-pointer font-medium text-[var(--accent)] hover:underline"
+            @click="selectAllFilteredTasks"
+          >
+            全选当前筛选 ({{ selectableFilteredTasks.length }})
+          </button>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button
+            v-if="selectedRunningIds.length > 0"
+            type="button"
+            class="btn btn-danger btn-xs"
+            :disabled="batchTaskBusy"
+            @click="batchStopSelectedTasks"
+          >
+            <Square class="h-3 w-3 fill-current" />
+            批量停止 ({{ selectedRunningIds.length }})
+          </button>
+          <button
+            v-if="selectedDeletableIds.length > 0"
+            type="button"
+            class="btn btn-danger btn-xs"
+            :disabled="batchTaskBusy"
+            @click="batchDeleteSelectedTasks"
+          >
+            <Trash2 class="h-3 w-3" />
+            批量删除 ({{ selectedDeletableIds.length }})
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs"
+            :disabled="batchTaskBusy"
+            @click="selectedTaskIds = new Set()"
+          >
+            取消勾选
+          </button>
+        </div>
+      </div>
     </div>
 
     <div class="card overflow-hidden">
@@ -990,6 +1153,15 @@ onBeforeUnmount(() => {
         <table class="data-table">
           <thead>
             <tr>
+              <th class="w-9">
+                <input
+                  type="checkbox"
+                  :checked="allPageTasksSelected"
+                  :disabled="selectablePageRows.length === 0"
+                  title="全选当前页可操作任务"
+                  @change="toggleCurrentTaskPage"
+                />
+              </th>
               <th>任务名称</th>
               <th>类型</th>
               <th>状态</th>
@@ -1001,9 +1173,22 @@ onBeforeUnmount(() => {
           </thead>
           <tbody>
             <tr v-if="filtered.length === 0">
-              <td colspan="7" class="py-12 text-center text-xs text-[var(--muted)]">暂无匹配的任务记录</td>
+              <td colspan="8" class="py-12 text-center text-xs text-[var(--muted)]">暂无匹配的任务记录</td>
             </tr>
-            <tr v-for="t in taskPageRows" :key="t.id">
+            <tr
+              v-for="t in taskPageRows"
+              :key="t.id"
+              :class="selectedTaskIds.has(t.id) ? 'bg-[var(--accent-soft)]/50' : ''"
+            >
+              <td>
+                <input
+                  type="checkbox"
+                  :checked="selectedTaskIds.has(t.id)"
+                  :disabled="!canMutateTask(t)"
+                  :title="canMutateTask(t) ? '勾选参与批量操作' : '当前角色无权操作此类型任务'"
+                  @change="toggleTaskRow(t.id)"
+                />
+              </td>
               <td class="font-medium text-[var(--ink)]">{{ t.name }}</td>
               <td><span class="badge badge-gray">{{ taskKindName(t.kind) }}</span></td>
               <td><span class="badge" :class="statusBadgeClass(t.status)">{{ t.status }}</span></td>

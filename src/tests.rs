@@ -24232,3 +24232,311 @@ async fn test_round146_api_key_update_rotate_and_relay_preset_tag_governance() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round147_batch_tasks_and_group_directory_tag_governance() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::groups::{ManageGroupTagReq, manage_group_tag, rewrite_group_tag_list};
+    use crate::api::system::{BatchTasksReq, batch_tasks};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter, role_allows_route};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, GroupAnnotation, JoinedGroupInfo, SseEvent, TaskKind,
+        TaskRecord,
+    };
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. RBAC 路由：support 允许进入 /tasks/batch，由 handler 做资源级 AutoReply 校验
+    assert!(role_allows_route("support", "POST", "/api/tasks/batch"));
+    assert!(role_allows_route("operator", "POST", "/api/tasks/batch"));
+
+    // 2. 纯函数 rewrite_group_tag_list 改名/合并/大小写规范化/移除
+    assert_eq!(
+        rewrite_group_tag_list(&["#旧活动".into(), "高活".into()], "旧活动", Some("主力群")),
+        Some(vec!["主力群".to_string(), "高活".to_string()])
+    );
+    assert_eq!(
+        rewrite_group_tag_list(&["旧活动".into(), "主力群".into()], "旧活动", Some("主力群")),
+        Some(vec!["主力群".to_string()])
+    );
+    assert_eq!(
+        rewrite_group_tag_list(&["vip".into()], "vip", Some("VIP")),
+        Some(vec!["VIP".to_string()])
+    );
+    assert_eq!(
+        rewrite_group_tag_list(&["高活".into(), "活动A".into()], "活动A", None),
+        Some(vec!["高活".to_string()])
+    );
+    assert_eq!(rewrite_group_tag_list(&["高活".into()], "不存在", None), None);
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r147_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    let now = now_str();
+    let mk_acc = |id: &str, phone: &str, tags: Vec<&str>| AccountRecord {
+        id: id.into(),
+        phone: phone.into(),
+        session_path: tmp.join(format!("{id}.session")).to_string_lossy().into(),
+        json_path: tmp.join(format!("{id}.json")).to_string_lossy().into(),
+        fingerprint: format!("fp_{id}"),
+        name: id.into(),
+        username: String::new(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_note: String::new(),
+        restriction_checked_at: now.clone(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        is_master: false,
+        tags: tags.into_iter().map(String::from).collect(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    storage.upsert_account(&mk_acc("acc_a", "+8613000000001", vec!["组A"])).unwrap();
+    storage.upsert_account(&mk_acc("acc_b", "+8613000000002", vec!["组B"])).unwrap();
+
+    let mk_task = |id: &str, kind: TaskKind, status: &str, acc_id: &str| TaskRecord {
+        id: id.into(),
+        name: format!("任务_{id}"),
+        kind,
+        status: status.into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 1,
+        processed: 1,
+        succeeded: 1,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::json!({ "account_ids": [acc_id] }),
+        stats: serde_json::Value::Null,
+    };
+    storage
+        .create_task(&mk_task("t_ar_a", TaskKind::AutoReply, "已停止", "acc_a"))
+        .unwrap();
+    storage
+        .create_task(&mk_task("t_bc_a", TaskKind::Broadcast, "已完成", "acc_a"))
+        .unwrap();
+    storage
+        .create_task(&mk_task("t_bc_b", TaskKind::Broadcast, "已完成", "acc_b"))
+        .unwrap();
+
+    let support_a = AuthPrincipal {
+        username: "sup_a".into(),
+        role: "support".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["组A".into()],
+    };
+    let op_a = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["组A".into()],
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 3. 原子 RBAC 预校验：support 尝试批量删除含 Broadcast 任务时整批 403 且 AutoReply 不被误删
+    assert!(
+        batch_tasks(
+            State(state.clone()),
+            Extension(support_a.clone()),
+            Json(BatchTasksReq {
+                action: "delete".into(),
+                task_ids: vec!["t_ar_a".into(), "t_bc_a".into()],
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(storage.get_task("t_ar_a").unwrap().is_some());
+
+    // support 仅批量删除自己组内的 AutoReply 任务 -> 成功
+    let Json(sup_res) = batch_tasks(
+        State(state.clone()),
+        Extension(support_a),
+        Json(BatchTasksReq {
+            action: "delete".into(),
+            task_ids: vec!["t_ar_a".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sup_res["succeeded"], 1);
+    assert!(storage.get_task("t_ar_a").unwrap().is_none());
+
+    // 标签隔离运营员尝试混入跨组任务 t_bc_b -> 整批 403 且 t_bc_a 不被删除
+    assert!(
+        batch_tasks(
+            State(state.clone()),
+            Extension(op_a.clone()),
+            Json(BatchTasksReq {
+                action: "delete".into(),
+                task_ids: vec!["t_bc_a".into(), "t_bc_b".into()],
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(storage.get_task("t_bc_a").unwrap().is_some());
+
+    // admin 批量删除剩余两条 + 不存在的 ID
+    let Json(adm_res) = batch_tasks(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchTasksReq {
+            action: "delete".into(),
+            task_ids: vec!["t_bc_a".into(), "t_bc_b".into(), "missing_id".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(adm_res["succeeded"], 2);
+    assert_eq!(adm_res["not_found"], 1);
+
+    // 4. 群组资产库全局标签治理（遵守账号标签隔离范围）
+    let mk_grp = |id: i64, title: &str| JoinedGroupInfo {
+        id,
+        access_hash: Some(111),
+        peer_kind: "channel".into(),
+        title: title.into(),
+        username: String::new(),
+        link: String::new(),
+        group_type: "群组（超级群）".into(),
+        participants_count: Some(500),
+        role: "成员".into(),
+        archived: false,
+        is_creator: false,
+        is_broadcast: false,
+        can_post: true,
+    };
+    storage
+        .save_joined_groups("acc_a", true, "ok", &[mk_grp(-100101, "群A")])
+        .unwrap();
+    storage
+        .save_joined_groups("acc_b", true, "ok", &[mk_grp(-100202, "群B")])
+        .unwrap();
+    storage
+        .upsert_group_annotation(&GroupAnnotation {
+            group_id: -100101,
+            tags: vec!["旧词".into(), "留存".into()],
+            note: "备注A".into(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    storage
+        .upsert_group_annotation(&GroupAnnotation {
+            group_id: -100202,
+            tags: vec!["旧词".into()],
+            note: "备注B".into(),
+            updated_at: now,
+        })
+        .unwrap();
+
+    // 隔离运营员 op_a 改名 #旧词 -> #新词：仅更新组A 的群 -100101，绝不改动组B 的群 -100202
+    let Json(g_ren) = manage_group_tag(
+        State(state.clone()),
+        Extension(op_a),
+        Json(ManageGroupTagReq {
+            action: "rename".into(),
+            from_tag: "#旧词".into(),
+            to_tag: "新词".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(g_ren["updated_groups"], 1);
+    let anns = storage.list_group_annotations().unwrap();
+    let ann_a = anns.iter().find(|x| x.group_id == -100101).unwrap();
+    let ann_b = anns.iter().find(|x| x.group_id == -100202).unwrap();
+    assert_eq!(ann_a.tags, vec!["新词", "留存"]);
+    assert_eq!(ann_a.note, "备注A");
+    assert_eq!(ann_b.tags, vec!["旧词"]);
+
+    // admin 移除 #新词
+    let Json(g_del) = manage_group_tag(
+        State(state),
+        Extension(admin),
+        Json(ManageGroupTagReq {
+            action: "delete".into(),
+            from_tag: "新词".into(),
+            to_tag: String::new(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(g_del["updated_groups"], 1);
+    let ann_a_after = storage
+        .list_group_annotations()
+        .unwrap()
+        .into_iter()
+        .find(|x| x.group_id == -100101)
+        .unwrap();
+    assert_eq!(ann_a_after.tags, vec!["留存"]);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

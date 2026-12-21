@@ -737,3 +737,165 @@ pub async fn batch_update_group_tags(
     }
     Ok(Json(json!({ "updated": updated })))
 }
+
+fn normalize_single_group_tag(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .take(24)
+        .collect()
+}
+
+/// 纯函数：对单个群组的标签数组执行全库改名/合并（`to_tag = Some(new)`）或移除（`to_tag = None`），
+/// 保持原有顺序、清洗 `#` 前缀并忽略大小写去重（上限 10 个）；仅当实际产生变化时返回 `Some(next)`。
+pub(crate) fn rewrite_group_tag_list(
+    tags: &[String],
+    from_norm: &str,
+    to_tag: Option<&str>,
+) -> Option<Vec<String>> {
+    if from_norm.is_empty() {
+        return None;
+    }
+    let mut matched = false;
+    let mut rebuilt: Vec<String> = Vec::with_capacity(tags.len());
+    for raw in tags {
+        let cleaned = normalize_single_group_tag(raw);
+        if cleaned.is_empty() {
+            continue;
+        }
+        if cleaned.eq_ignore_ascii_case(from_norm) {
+            matched = true;
+            if let Some(target) = to_tag {
+                if !rebuilt.iter().any(|x| x.eq_ignore_ascii_case(target)) && rebuilt.len() < 10 {
+                    rebuilt.push(target.to_string());
+                }
+            }
+        } else if !rebuilt.iter().any(|x| x.eq_ignore_ascii_case(&cleaned)) && rebuilt.len() < 10 {
+            rebuilt.push(cleaned);
+        }
+    }
+    if !matched || rebuilt == tags {
+        return None;
+    }
+    Some(rebuilt)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ManageGroupTagReq {
+    /// `"rename"`（改名或合并到已有标签）| `"delete"`（全库移除）
+    pub action: String,
+    pub from_tag: String,
+    #[serde(default)]
+    pub to_tag: String,
+}
+
+/// 群组资产库全局标签治理：一键跨页重命名、合并重复群标签或移除过期群标签（自动遵守账号标签隔离范围）。
+pub async fn manage_group_tag(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<ManageGroupTagReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let action = match req.action.trim().to_ascii_lowercase().as_str() {
+        "rename" | "merge" => "rename".to_string(),
+        "delete" | "remove" => "delete".to_string(),
+        _ => {
+            return Err(AppError::bad_request(
+                "不支持的群组标签治理操作，请使用 rename 或 delete",
+            ));
+        }
+    };
+    let from_clean = normalize_single_group_tag(&req.from_tag);
+    if from_clean.is_empty() {
+        return Err(AppError::bad_request("请指定要操作的原群组标签"));
+    }
+    let to_clean = if action == "rename" {
+        let t = normalize_single_group_tag(&req.to_tag);
+        if t.is_empty() {
+            return Err(AppError::bad_request("请输入改名或合并后的目标群组标签"));
+        }
+        if t == from_clean {
+            return Err(AppError::bad_request("目标标签与原标签完全相同，无需修改"));
+        }
+        t
+    } else {
+        String::new()
+    };
+
+    let storage = state.storage.clone();
+    let principal_b = principal.clone();
+    let action_b = action.clone();
+    let from_b = from_clean.clone();
+    let to_b = to_clean.clone();
+
+    let updated_groups = tokio::task::spawn_blocking(move || -> AppResult<usize> {
+        let allowed_gids: Option<HashSet<i64>> = if principal_b.is_account_scoped() {
+            let mut set = HashSet::new();
+            for acc in storage.list_accounts()? {
+                if !principal_b.allows_account(&acc) {
+                    continue;
+                }
+                if let Ok(Some((_, _, _, groups))) = storage.get_joined_groups_cache(&acc.id) {
+                    for g in groups {
+                        set.insert(g.id);
+                    }
+                }
+            }
+            Some(set)
+        } else {
+            None
+        };
+
+        let to_opt = if action_b == "rename" {
+            Some(to_b.as_str())
+        } else {
+            None
+        };
+        let now = crate::storage::now_str();
+        let mut updated = 0usize;
+        for mut ann in storage.list_group_annotations()? {
+            if let Some(ref allow) = allowed_gids {
+                if !allow.contains(&ann.group_id) {
+                    continue;
+                }
+            }
+            if let Some(next_tags) = rewrite_group_tag_list(&ann.tags, &from_b, to_opt) {
+                ann.tags = next_tags;
+                ann.updated_at = now.clone();
+                storage.upsert_group_annotation(&ann)?;
+                updated += 1;
+            }
+        }
+        Ok(updated)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("群组标签治理线程异常: {e}")))??;
+
+    if updated_groups > 0 {
+        let (op_label, detail) = if action == "rename" {
+            (
+                "全局群组标签改名/合并",
+                format!("#{from_clean} → #{to_clean}，影响 {updated_groups} 个群组"),
+            )
+        } else {
+            (
+                "全局移除群组标签",
+                format!("已从 {updated_groups} 个群组移除标签 #{from_clean}"),
+            )
+        };
+        state.tasks.append_audit_log(
+            "-",
+            op_label,
+            "成功",
+            &detail,
+            &principal.username,
+        );
+    }
+
+    Ok(Json(json!({
+        "action": action,
+        "from_tag": from_clean,
+        "to_tag": to_clean,
+        "updated_groups": updated_groups,
+    })))
+}

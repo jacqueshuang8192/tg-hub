@@ -760,3 +760,121 @@ pub async fn purge_finished_tasks(
     Ok(Json(json!({ "deleted": deleted })))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct BatchTasksReq {
+    /// `"stop"` | `"delete"`
+    pub action: String,
+    pub task_ids: Vec<String>,
+}
+
+/// 批量精准停止或删除勾选的任务记录（原子预校验 RBAC 与标签分组权限，不误伤其他运行中任务或保留报告）。
+pub async fn batch_tasks(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<BatchTasksReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let action = match req.action.trim().to_ascii_lowercase().as_str() {
+        "stop" => "stop",
+        "delete" => "delete",
+        _ => {
+            return Err(AppError::bad_request(
+                "不支持的批量任务操作，请使用 stop 或 delete",
+            ));
+        }
+    };
+    let mut seen = std::collections::HashSet::new();
+    let task_ids: Vec<String> = req
+        .task_ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+        .collect();
+    if task_ids.is_empty() {
+        return Err(AppError::bad_request("请先勾选要操作的任务"));
+    }
+    if task_ids.len() > 500 {
+        return Err(AppError::bad_request("单次批量操作最多支持 500 条任务"));
+    }
+
+    // 原子预校验：任一勾选任务超出当前主体角色或分组权限即整批拒绝，避免半执行状态
+    let allowed_ids = if principal.is_account_scoped() {
+        Some(allowed_account_id_set(&state, &principal)?)
+    } else {
+        None
+    };
+    let mut existing_tasks: Vec<TaskRecord> = Vec::with_capacity(task_ids.len());
+    let mut not_found = 0usize;
+    for tid in &task_ids {
+        match state.storage.get_task(tid)? {
+            Some(task) => {
+                ensure_task_mutation_allowed(&principal.role, task.kind)?;
+                if let Some(ref allow) = allowed_ids {
+                    if !task_allowed_for_principal(&task, &principal, allow) {
+                        return Err(AppError::forbidden(format!(
+                            "当前子账号仅授权访问标签 [{}] 下的任务，无权批量操作「{}」",
+                            principal.allowed_tags.join(" / "),
+                            task.name
+                        )));
+                    }
+                }
+                existing_tasks.push(task);
+            }
+            None => {
+                not_found += 1;
+            }
+        }
+    }
+
+    let mut succeeded = 0usize;
+    let mut skipped = 0usize;
+    match action {
+        "stop" => {
+            for task in &existing_tasks {
+                if state.tasks.stop_task(&task.id).unwrap_or(false) {
+                    succeeded += 1;
+                } else {
+                    skipped += 1;
+                }
+            }
+            if succeeded > 0 {
+                state.tasks.append_audit_log(
+                    "-",
+                    "批量停止任务",
+                    "成功",
+                    &format!("已向 {succeeded} 个勾选的运行中任务发送停止指令（跳过非运行 {skipped} 项）"),
+                    &principal.username,
+                );
+            }
+        }
+        _ => {
+            for task in &existing_tasks {
+                if state.tasks.is_running(&task.id) {
+                    skipped += 1;
+                    continue;
+                }
+                if state.tasks.delete_task(&task.id).is_ok() {
+                    succeeded += 1;
+                } else {
+                    skipped += 1;
+                }
+            }
+            if succeeded > 0 {
+                state.tasks.append_audit_log(
+                    "-",
+                    "批量删除任务",
+                    "成功",
+                    &format!("已删除 {succeeded} 条勾选任务记录及明细（跳过运行中 {skipped} 项）"),
+                    &principal.username,
+                );
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "action": action,
+        "succeeded": succeeded,
+        "skipped": skipped,
+        "not_found": not_found,
+    })))
+}
+

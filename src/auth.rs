@@ -794,12 +794,15 @@ pub fn role_allows_route(role: &str, method: &str, raw_path: &str) -> bool {
     {
         return true;
     }
-    // 放行单条任务的启停/改名/删除路由进入 Handler，由资源级校验限制 support 仅可操作 AutoReply 任务
+    // 放行单条/批量任务的启停/改名/删除路由进入 Handler，由资源级校验限制 support 仅可操作 AutoReply 任务
     if path.starts_with("/tasks/")
         && !matches!(path, "/tasks/stop-all" | "/tasks/purge-finished")
         && (method == "DELETE"
             || method == "PATCH"
-            || (method == "POST" && (path.ends_with("/stop") || path.ends_with("/resume"))))
+            || (method == "POST"
+                && (path == "/tasks/batch"
+                    || path.ends_with("/stop")
+                    || path.ends_with("/resume"))))
     {
         return true;
     }

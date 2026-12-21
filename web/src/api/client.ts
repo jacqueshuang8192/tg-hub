@@ -506,6 +506,11 @@ export const api = {
   retryFailedTask: (id: string) =>
     request<TaskRecord>(`/api/tasks/${id}/retry-failed`, { method: 'POST' }),
   deleteTask: (id: string) => request<{ ok: boolean }>(`/api/tasks/${id}`, { method: 'DELETE' }),
+  batchTasks: (action: 'stop' | 'delete', task_ids: string[]) =>
+    request<{ action: string; succeeded: number; skipped: number; not_found: number }>('/api/tasks/batch', {
+      method: 'POST',
+      body: JSON.stringify({ action, task_ids }),
+    }),
   stopAllTasks: () => request<{ stopping: number }>('/api/tasks/stop-all', { method: 'POST' }),
   purgeFinishedTasks: () =>
     request<{ deleted: number }>('/api/tasks/purge-finished', { method: 'POST' }),
@@ -1150,6 +1155,16 @@ export const api = {
     tags: string[]
   }) =>
     request<{ updated: number }>('/api/groups/directory/batch-tags', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  manageGroupTag: (payload: { action: 'rename' | 'delete'; from_tag: string; to_tag?: string }) =>
+    request<{
+      action: string
+      from_tag: string
+      to_tag: string
+      updated_groups: number
+    }>('/api/groups/directory/tags/manage', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

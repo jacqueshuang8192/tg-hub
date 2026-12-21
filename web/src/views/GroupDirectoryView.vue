@@ -5,6 +5,7 @@
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import {
+  ArrowRightLeft,
   BookmarkPlus,
   Copy,
   Crosshair,
@@ -17,6 +18,7 @@ import {
   Search,
   Send,
   Tag,
+  Trash2,
   UserPlus,
   Users,
   X,
@@ -35,9 +37,16 @@ import { askConfirm, refreshPresets, store, toast } from '../stores/app'
 const emit = defineEmits<{ (e: 'navigate', tab: string): void }>()
 
 useEscapeKey(
-  () => Boolean(showSavePresetModal.value || inspectEntry.value || editingEntry.value),
+  () =>
+    Boolean(
+      showTagManageModal.value ||
+        showSavePresetModal.value ||
+        inspectEntry.value ||
+        editingEntry.value,
+    ),
   () => {
-    if (showSavePresetModal.value) showSavePresetModal.value = false
+    if (showTagManageModal.value) showTagManageModal.value = false
+    else if (showSavePresetModal.value) showSavePresetModal.value = false
     else if (inspectEntry.value) inspectEntry.value = null
     else if (editingEntry.value) editingEntry.value = null
   },
@@ -84,6 +93,82 @@ const presetNameDraft = ref('')
 const savingPreset = ref(false)
 const presetPreviewTargets = ref<BroadcastTarget[]>([])
 const presetSkippedNoPost = ref(0)
+
+// 全库群组标签治理弹窗（改名 / 合并 / 移除）
+const showTagManageModal = ref(false)
+const manageFromTag = ref('')
+const manageToTag = ref('')
+const manageTagBusy = ref(false)
+
+const otherMergeGroupTags = computed(() =>
+  allTagsWithCounts.value.filter((t) => t.tag.toLowerCase() !== manageFromTag.value.toLowerCase()),
+)
+
+function openGroupTagManager() {
+  manageFromTag.value = tagFilter.value || allTagsWithCounts.value[0]?.tag || ''
+  manageToTag.value = ''
+  showTagManageModal.value = true
+}
+
+function selectGroupTagToRename(tag: string) {
+  manageFromTag.value = tag
+  manageToTag.value = tag
+}
+
+async function submitRenameGroupTag() {
+  const from = manageFromTag.value.trim().replace(/^#+/, '').trim()
+  const to = manageToTag.value.trim().replace(/^#+/, '').trim()
+  if (!from) return toast('请先选择需要改名或合并的原群组标签', 'error')
+  if (!to) return toast('请输入改名或合并后的目标群组标签', 'error')
+  if (from === to) return toast('目标标签与原标签相同，无需修改', 'error')
+  if (manageTagBusy.value) return
+  manageTagBusy.value = true
+  try {
+    const res = await api.manageGroupTag({ action: 'rename', from_tag: from, to_tag: to })
+    if (tagFilter.value && tagFilter.value.toLowerCase() === res.from_tag.toLowerCase()) {
+      tagFilter.value = res.to_tag
+    }
+    toast(
+      `已将群标签 #${res.from_tag} 改名/合并为 #${res.to_tag}（更新 ${res.updated_groups} 个群组）`,
+      'success',
+    )
+    manageFromTag.value = ''
+    manageToTag.value = ''
+    await loadDirectory(true)
+  } catch (e: any) {
+    toast(e.message || '群组标签改名/合并失败', 'error')
+  } finally {
+    manageTagBusy.value = false
+  }
+}
+
+async function submitDeleteGroupTag(tag: string, count: number) {
+  if (manageTagBusy.value) return
+  const ok = await askConfirm({
+    title: `全库移除群组标签 #${tag}`,
+    message: `将从当前可见的 ${count} 个群组标注中移除标签 #${tag}（群备注与其他标签不受影响）。确认继续？`,
+    confirmText: '确认全库移除',
+    danger: true,
+  })
+  if (!ok) return
+  manageTagBusy.value = true
+  try {
+    const res = await api.manageGroupTag({ action: 'delete', from_tag: tag })
+    if (tagFilter.value && tagFilter.value.toLowerCase() === res.from_tag.toLowerCase()) {
+      tagFilter.value = ''
+    }
+    toast(`已从 ${res.updated_groups} 个群组移除标签 #${res.from_tag}`, 'success')
+    if (manageFromTag.value.toLowerCase() === tag.toLowerCase()) {
+      manageFromTag.value = ''
+      manageToTag.value = ''
+    }
+    await loadDirectory(true)
+  } catch (e: any) {
+    toast(e.message || '移除群组标签失败', 'error')
+  } finally {
+    manageTagBusy.value = false
+  }
+}
 
 function buildAntiCollisionTargets(): { targets: BroadcastTarget[]; skippedNoPost: number } {
   const src = selectedEntries.value.length > 0 ? selectedEntries.value : filtered.value
@@ -970,6 +1055,15 @@ function exportDirectoryCsv() {
           >
             #{{ t.tag }} <span class="tabular-nums opacity-75">({{ t.count }})</span>
           </button>
+          <button
+            type="button"
+            class="ml-auto inline-flex cursor-pointer items-center gap-1 rounded-[4px] border border-[var(--line-subtle)] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--muted)] transition hover:border-[var(--accent)] hover:text-[var(--accent)]"
+            title="跨页重命名、合并重复群标签或全库移除过期群标签"
+            @click="openGroupTagManager"
+          >
+            <Tag class="h-3 w-3" />
+            管理标签
+          </button>
         </div>
 
         <!-- 多选批量打标栏 -->
@@ -1281,6 +1375,142 @@ function exportDirectoryCsv() {
             <BookmarkPlus class="h-3.5 w-3.5" />
             {{ savingPreset ? '保存中…' : '确认保存预设' }}
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 群组资产标签全局治理弹窗（改名 / 合并 / 移除） -->
+    <div
+      v-if="showTagManageModal"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="showTagManageModal = false"
+    >
+      <div class="modal-panel w-full max-w-lg space-y-4 p-6">
+        <div class="flex items-start justify-between gap-2">
+          <div>
+            <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">群组标签治理（改名 / 合并 / 移除）</h3>
+            <p class="mt-1 text-xs text-[var(--muted)]">
+              跨页一键重命名、合并重复群标签或移除过期活动标签，保留各群备注及其他既有标签。
+            </p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-xs" @click="showTagManageModal = false">
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+
+        <div
+          v-if="allTagsWithCounts.length === 0"
+          class="rounded-[6px] bg-[var(--surface-alt)] px-4 py-6 text-center text-xs text-[var(--muted)]"
+        >
+          当前暂无已使用的群组业务标签。
+        </div>
+
+        <template v-else>
+          <div class="max-h-56 divide-y divide-[var(--line-subtle)] overflow-y-auto rounded-[6px] border border-[var(--line-subtle)]">
+            <div
+              v-for="item in allTagsWithCounts"
+              :key="item.tag"
+              class="flex items-center justify-between gap-2 px-3 py-2 text-xs transition-colors"
+              :class="
+                manageFromTag === item.tag ? 'bg-[var(--accent-soft)]' : 'hover:bg-[var(--surface-hover)]'
+              "
+            >
+              <div class="flex min-w-0 items-center gap-2">
+                <span class="truncate font-medium text-[var(--ink)]">#{{ item.tag }}</span>
+                <span class="badge badge-gray shrink-0 tabular-nums">{{ item.count }} 群</span>
+              </div>
+              <div class="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  :disabled="manageTagBusy"
+                  @click="selectGroupTagToRename(item.tag)"
+                >
+                  <Pencil class="h-3 w-3" />
+                  改名 / 合并
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs text-rose-700 hover:bg-rose-500/10 dark:text-rose-300"
+                  :disabled="manageTagBusy"
+                  title="从当前可见全部群组中移除此标签"
+                  @click="submitDeleteGroupTag(item.tag, item.count)"
+                >
+                  <Trash2 class="h-3 w-3" />
+                  移除
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div
+            v-if="manageFromTag"
+            class="space-y-3 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3.5"
+          >
+            <div class="flex items-center justify-between gap-2 text-xs">
+              <span class="inline-flex items-center gap-1.5 font-semibold text-[var(--ink)]">
+                <ArrowRightLeft class="h-3.5 w-3.5 text-[var(--accent)]" />
+                重命名或合并群标签：<code>#{{ manageFromTag }}</code>
+              </span>
+              <button
+                type="button"
+                class="text-[11px] text-[var(--muted)] hover:text-[var(--ink)]"
+                @click="manageFromTag = ''; manageToTag = ''"
+              >
+                取消选中
+              </button>
+            </div>
+            <div>
+              <label class="mb-1 block text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                目标群标签名（输入已有群标签名将自动合并去重）
+              </label>
+              <input
+                v-model="manageToTag"
+                class="input"
+                maxlength="24"
+                placeholder="例如：北美币圈高活"
+                @keyup.enter="submitRenameGroupTag"
+              />
+            </div>
+            <div v-if="otherMergeGroupTags.length > 0" class="space-y-1">
+              <div class="text-[11px] text-[var(--muted)]">快速合并到已有群标签：</div>
+              <div class="flex flex-wrap gap-1.5">
+                <button
+                  v-for="item in otherMergeGroupTags.slice(0, 12)"
+                  :key="`gmerge-${item.tag}`"
+                  type="button"
+                  class="cursor-pointer rounded-[4px] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                  @click="manageToTag = item.tag"
+                >
+                  → #{{ item.tag }}
+                </button>
+              </div>
+            </div>
+            <div class="flex justify-end gap-2">
+              <button
+                type="button"
+                class="btn btn-sm"
+                :disabled="manageTagBusy"
+                @click="manageFromTag = ''; manageToTag = ''"
+              >
+                重置
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                :disabled="manageTagBusy || !manageToTag.trim() || manageToTag.trim() === manageFromTag"
+                @click="submitRenameGroupTag"
+              >
+                {{ manageTagBusy ? '处理中…' : '确认改名 / 合并' }}
+              </button>
+            </div>
+          </div>
+        </template>
+
+        <div class="flex justify-end">
+          <button type="button" class="btn btn-sm" @click="showTagManageModal = false">关闭</button>
         </div>
       </div>
     </div>

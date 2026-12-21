@@ -178,6 +178,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/logs/export-csv", get(system::export_logs_csv))
         // Unified tasks & recovery
         .route("/tasks", get(system::list_tasks))
+        .route("/tasks/batch", post(system::batch_tasks))
         .route("/tasks/stop-all", post(system::stop_all_tasks))
         .route("/tasks/purge-finished", post(system::purge_finished_tasks))
         .route("/tasks/{id}", get(system::get_task).patch(system::rename_task).delete(system::delete_task))
@@ -262,6 +263,7 @@ pub fn build_router(state: AppState) -> Router {
         // Groups (join / sync / leave / directory)
         .route("/groups/directory", get(groups::list_group_directory))
         .route("/groups/directory/batch-tags", post(groups::batch_update_group_tags))
+        .route("/groups/directory/tags/manage", post(groups::manage_group_tag))
         .route("/groups/directory/{group_id}/meta", axum::routing::put(groups::save_group_meta))
         .route("/groups/parse", post(groups::parse_links))
         .route("/groups/precheck", post(groups::precheck_links))
