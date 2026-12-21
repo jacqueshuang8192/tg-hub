@@ -357,11 +357,24 @@ pub async fn import_kb(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<ImportKbReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let entries = parse_kb_bulk_import(&req.raw_text, &req.default_category)?;
-    let count = entries.len();
-    for entry in &entries {
-        state.storage.upsert_kb_entry(entry)?;
+    if req.raw_text.len() > 2 * 1024 * 1024 {
+        return Err(AppError::bad_request(
+            "单次导入知识库文本不能超过 2 MB，请拆分后导入",
+        ));
     }
+    let storage = state.storage.clone();
+    let raw_text = req.raw_text;
+    let default_category = req.default_category;
+    let entries = tokio::task::spawn_blocking(move || -> AppResult<Vec<KnowledgeBaseEntry>> {
+        let entries = parse_kb_bulk_import(&raw_text, &default_category)?;
+        for entry in &entries {
+            storage.upsert_kb_entry(entry)?;
+        }
+        Ok(entries)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("批量导入知识库线程异常: {e}")))??;
+    let count = entries.len();
     state.tasks.append_audit_log(
         "-",
         "批量导入 AI 知识库",
@@ -451,9 +464,14 @@ pub async fn create_api_key(
         return Err(AppError::bad_request("请填写 API Key 名称（例如：n8n 线索对接）"));
     }
     let role = match req.role.trim() {
+        "" | "operator" => "operator",
         "admin" => "admin",
         "support" => "support",
-        _ => "operator",
+        other => {
+            return Err(AppError::bad_request(format!(
+                "不支持的 API Key 角色「{other}」，仅允许 admin / operator / support"
+            )));
+        }
     };
     let allowed_tags: Vec<String> = if role == "admin" {
         Vec::new()

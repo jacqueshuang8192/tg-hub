@@ -42,6 +42,8 @@ const resetPassTargetId = ref<string | null>(null)
 const resetPassValue = ref('')
 const editScopeTargetId = ref<string | null>(null)
 const editScopeTagsText = ref('')
+const editRemarkTargetId = ref<string | null>(null)
+const editRemarkValue = ref('')
 
 // 开放 API Key 管理与接入文档弹窗状态
 const apiKeys = ref<ApiKeyRecord[]>([])
@@ -232,7 +234,7 @@ async function submitEditSubUserScope(u: PanelUser) {
     await api.updateUser(u.id, { allowed_tags })
     toast(
       allowed_tags.length > 0
-        ? `已将 ${u.username} 权限隔离至标签 [${allowed_tags.join(' / ')}]`
+        ? `已将 ${u.username} 权限隔离至标签 [${allowed_tags.join(' / ')}]（超出范围的进行中会话将自动释放回未认领池）`
         : `已解除 ${u.username} 的账号分组限制（可访问全部账号）`,
       'success',
     )
@@ -297,19 +299,42 @@ async function submitResetSubUserPassword(u: PanelUser) {
   }
 }
 
+async function submitEditSubUserRemark(u: PanelUser) {
+  if (updatingUserId.value) return
+  updatingUserId.value = u.id
+  try {
+    const trimmed = editRemarkValue.value.trim()
+    await api.updateUser(u.id, { remark: trimmed })
+    toast(trimmed ? `已更新 ${u.username} 备注为「${trimmed}」` : `已清空 ${u.username} 备注`, 'success')
+    editRemarkTargetId.value = null
+    editRemarkValue.value = ''
+    await refreshPanelUsers()
+  } catch (e: any) {
+    toast(e.message || '更新备注失败', 'error')
+  } finally {
+    updatingUserId.value = null
+  }
+}
+
 async function removeSubUser(u: PanelUser) {
   if (updatingUserId.value) return
   const ok = await askConfirm({
     title: `删除子账号「${u.username}」`,
-    message: '删除后该成员将立即无法登录控制台，此操作不可撤销。确认删除？',
+    message: '删除后该成员将立即无法登录控制台，其名下未结单的收件箱会话将自动释放回未认领池，此操作不可撤销。确认删除？',
     confirmText: '确认删除',
     danger: true,
   })
   if (!ok) return
   updatingUserId.value = u.id
   try {
-    await api.deleteUser(u.id)
-    toast(`已删除子账号 ${u.username}`, 'success')
+    const res = await api.deleteUser(u.id)
+    const released = res?.released_dialogs || 0
+    toast(
+      released > 0
+        ? `已删除子账号 ${u.username}（自动释放 ${released} 条进行中会话回未认领池）`
+        : `已删除子账号 ${u.username}`,
+      'success',
+    )
     await refreshPanelUsers()
   } catch (e: any) {
     toast(e.message || '删除失败', 'error')
@@ -552,6 +577,22 @@ async function removeApiKey(k: ApiKeyRecord) {
                 class="btn btn-xs"
                 @click="
                   () => {
+                    if (editRemarkTargetId === u.id) {
+                      editRemarkTargetId = null
+                    } else {
+                      editRemarkTargetId = u.id
+                      editRemarkValue = u.remark || ''
+                    }
+                  }
+                "
+              >
+                改备注
+              </button>
+              <button
+                type="button"
+                class="btn btn-xs"
+                @click="
+                  () => {
                     resetPassTargetId = resetPassTargetId === u.id ? null : u.id
                     resetPassValue = ''
                   }
@@ -602,6 +643,23 @@ async function removeApiKey(k: ApiKeyRecord) {
                 #{{ tg }}
               </button>
             </div>
+          </div>
+          <div v-if="editRemarkTargetId === u.id" class="mt-2 flex items-center gap-1.5">
+            <input
+              v-model="editRemarkValue"
+              maxlength="100"
+              class="input !h-7 !bg-[var(--surface)] text-xs"
+              placeholder="输入成员备注（如：夜班客服 / 欧洲推广组，留空清空）"
+              @keyup.enter="submitEditSubUserRemark(u)"
+            />
+            <button
+              type="button"
+              class="btn btn-primary btn-xs shrink-0"
+              :disabled="updatingUserId === u.id"
+              @click="submitEditSubUserRemark(u)"
+            >
+              保存备注
+            </button>
           </div>
           <div v-if="resetPassTargetId === u.id" class="mt-2 flex items-center gap-1.5">
             <input

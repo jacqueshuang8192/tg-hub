@@ -626,13 +626,17 @@ pub(super) async fn run_direct(
                     }
                 }
                 let mut t = lock_or_recover(&task_lock_prod);
-                t.stats = serde_json::to_value(&prog).unwrap_or_default();
+                if let Ok(v) = serde_json::to_value(&prog) {
+                    t.stats = v;
+                }
                 mgr_prod.emit_task_countdown(&t);
             }
             prog.read_complete = true;
             prog.phase = "名单解析完成".into();
             let mut t = lock_or_recover(&task_lock_prod);
-            t.stats = serde_json::to_value(&prog).unwrap_or_default();
+            if let Ok(v) = serde_json::to_value(&prog) {
+                t.stats = v;
+            }
             mgr_prod.save_task_snapshot(&mut t);
             Ok::<(), crate::error::AppError>(())
         }));
@@ -683,7 +687,9 @@ pub(super) async fn run_direct(
                     }
                 };
                 let mut t = lock_or_recover(&task_lock_prod);
-                t.stats = serde_json::to_value(&merged).unwrap_or_default();
+                if let Ok(v) = serde_json::to_value(&merged) {
+                    t.stats = v;
+                }
                 if should_persist {
                     mgr_prod.save_task_snapshot(&mut t);
                 } else {

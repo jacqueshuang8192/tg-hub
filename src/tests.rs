@@ -19008,3 +19008,251 @@ async fn test_round112_inbox_multitenant_assign_save_handover_and_agent_tags() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round113_user_lifecycle_dialog_reclaim_kb_apikey_and_batch_conn_bounds() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+
+    use crate::api::AppState;
+    use crate::api::accounts::{BatchConnectionReq, DeleteAccountsReq, batch_update_connection, delete_accounts};
+    use crate::api::system::kb_apikeys::{CreateApiKeyReq, ImportKbReq, create_api_key, import_kb};
+    use crate::api::system::users::{UpdateUserReq, delete_user, update_user};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, DialogNoteRecord, PanelUser, ProxyType};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::{HistoryClientPool, PhoneLoginManager};
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r113_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "round113_test_secret_123456789012345".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let now = now_str();
+    for (id, tag) in [("acc_eu", "EU"), ("acc_asia", "ASIA")] {
+        st.upsert_account(&AccountRecord {
+            id: id.into(),
+            phone: format!("+861390000{id}"),
+            session_path: format!("{id}.session"),
+            json_path: format!("{id}.json"),
+            fingerprint: id.into(),
+            name: id.into(),
+            username: id.into(),
+            status: "可用".into(),
+            about: None,
+            restriction_status: "正常".into(),
+            restriction_note: String::new(),
+            restriction_checked_at: now.clone(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            connection: AccountConnection::default(),
+            remark: String::new(),
+            is_master: false,
+            tags: vec![tag.into()],
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    }
+    st.upsert_panel_user(&PanelUser {
+        id: "u_alice".into(),
+        username: "alice".into(),
+        password_hash: "h".into(),
+        role: "support".into(),
+        enabled: true,
+        remark: "白班".into(),
+        allowed_tags: vec!["EU".into(), "ASIA".into()],
+        token_version: 1,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+
+    // 为 alice 创建 3 条会话：EU 进行中、EU 已解决、ASIA 进行中
+    for (aid, did, status) in [
+        ("acc_eu", 101, "following"),
+        ("acc_eu", 102, "resolved"),
+        ("acc_asia", 201, "following"),
+    ] {
+        st.upsert_dialog_note(&DialogNoteRecord {
+            account_id: aid.into(),
+            dialog_id: did,
+            assignee: "alice".into(),
+            note: "lead".into(),
+            status: status.into(),
+            follow_up_at: String::new(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    }
+
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        allowed_tags: vec![],
+        api_key_id: None,
+    };
+
+    // 1. update_user 收窄标签范围 (["EU","ASIA"] -> ["ASIA"])：自动释放 EU 进行中会话，保留 EU 已解决历史与 ASIA 进行中会话
+    let Json(updated_u) = update_user(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path("u_alice".into()),
+        Json(UpdateUserReq {
+            role: None,
+            enabled: None,
+            remark: Some("亚洲组".into()),
+            password: None,
+            allowed_tags: Some(vec!["ASIA".into()]),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated_u.remark, "亚洲组");
+    assert_eq!(updated_u.allowed_tags, vec!["ASIA".to_string()]);
+    assert_eq!(st.get_dialog_note("acc_eu", 101).unwrap().unwrap().assignee, "");
+    assert_eq!(st.get_dialog_note("acc_eu", 102).unwrap().unwrap().assignee, "alice");
+    assert_eq!(st.get_dialog_note("acc_asia", 201).unwrap().unwrap().assignee, "alice");
+
+    // 2. delete_user 删除子账号：自动释放剩余未结单会话 (acc_asia:201)，并返回 released_dialogs == 1
+    let Json(del_res) = delete_user(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path("u_alice".into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(del_res["ok"].as_bool(), Some(true));
+    assert_eq!(del_res["released_dialogs"].as_u64(), Some(1));
+    assert_eq!(st.get_dialog_note("acc_asia", 201).unwrap().unwrap().assignee, "");
+    assert_eq!(st.get_dialog_note("acc_eu", 102).unwrap().unwrap().assignee, "alice");
+
+    // 3. create_api_key 拒绝未知非法角色，而不是静默降级
+    let bad_key = create_api_key(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(CreateApiKeyReq {
+            name: "bad-role".into(),
+            role: "superadmin".into(),
+            allowed_tags: vec![],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(bad_key.to_string().contains("admin / operator / support"));
+
+    // 4. import_kb 2 MB 体积上限防护与正常 Markdown 异步导入
+    let huge_kb = format!("## FAQ\n{}", "A".repeat(2 * 1024 * 1024 + 16));
+    let kb_err = import_kb(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(ImportKbReq {
+            raw_text: huge_kb,
+            default_category: "常规".into(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(kb_err.to_string().contains("2 MB"));
+
+    let Json(kb_ok) = import_kb(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(ImportKbReq {
+            raw_text: "## 收费标准\n关键词: 价格, 套餐\n支持月付与年付。".into(),
+            default_category: "售前".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(kb_ok["imported"].as_u64(), Some(1));
+
+    // 5. batch_update_connection & delete_accounts 5000 账号上限 + 2 MB 代理池上限
+    let over_ids: Vec<String> = (0..5_001).map(|i| format!("acc_{i}")).collect();
+    let del_over = delete_accounts(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(DeleteAccountsReq {
+            ids: over_ids.clone(),
+            remove_files: false,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(del_over.to_string().contains("5000"));
+
+    let conn_over = batch_update_connection(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchConnectionReq {
+            account_ids: over_ids,
+            mode: "single".into(),
+            connection: Some(AccountConnection::default()),
+            proxy_lines: None,
+            default_proxy_type: ProxyType::Socks5,
+            cycle: false,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(conn_over.to_string().contains("5000"));
+
+    let pool_over = batch_update_connection(
+        State(state),
+        Extension(admin),
+        Json(BatchConnectionReq {
+            account_ids: vec!["acc_eu".into()],
+            mode: "pool".into(),
+            connection: None,
+            proxy_lines: Some("socks5://1.2.3.4:1080\n".repeat(120_000)),
+            default_proxy_type: ProxyType::Socks5,
+            cycle: true,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(pool_over.to_string().contains("2 MB"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

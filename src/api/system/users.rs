@@ -5,16 +5,73 @@
 //! - `operator`：运营员（日常群发/加退群/采集/养号/任务管理，禁止导出协议号、管理子账号与改系统库配置）
 //! - `support`：仅客服回复（仅可使用聚合收件箱、聊天历史回复与只读查看基础数据）
 
+use std::collections::HashMap;
+
 use axum::Json;
 use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::api::AppState;
+use crate::api::history::panel_user_can_access_account;
 use crate::auth::{AuthPrincipal, hash_password, role_label};
 use crate::error::{AppError, AppResult};
-use crate::models::PanelUser;
-use crate::storage::now_str;
+use crate::models::{AccountRecord, PanelUser};
+use crate::storage::{Storage, now_str};
+
+/// 回收指定子账号名下已失联或越权的进行中收件箱会话（`status != "resolved"`），避免客户对话滞留在已删除或无权查看该分组的坐席名下。
+///
+/// - `release_all_active == true`：用于子账号被永久删除时，释放其名下全部未结单会话回未认领池；
+/// - `release_all_active == false`：用于收窄 `allowed_tags` 时，仅释放其新权限范围已无权访问的账号下的未结单会话。
+pub(crate) fn release_orphan_dialogs_for_user(
+    storage: &Storage,
+    user: &PanelUser,
+    release_all_active: bool,
+) -> usize {
+    let Ok(notes) = storage.list_dialog_notes(None) else {
+        return 0;
+    };
+    let mut scope_probe = user.clone();
+    scope_probe.enabled = true;
+    let accounts_by_id: HashMap<String, AccountRecord> = if release_all_active {
+        HashMap::new()
+    } else {
+        storage
+            .list_accounts()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| (a.id.clone(), a))
+            .collect()
+    };
+
+    let now = now_str();
+    let mut released = 0usize;
+    for mut dn in notes {
+        if !dn.assignee.trim().eq_ignore_ascii_case(&user.username) {
+            continue;
+        }
+        if dn.status.eq_ignore_ascii_case("resolved") {
+            continue;
+        }
+        let should_release = if release_all_active {
+            true
+        } else {
+            !accounts_by_id
+                .get(&dn.account_id)
+                .map(|acc| panel_user_can_access_account(&scope_probe, acc))
+                .unwrap_or(false)
+        };
+        if !should_release {
+            continue;
+        }
+        dn.assignee.clear();
+        dn.updated_at = now.clone();
+        if storage.upsert_dialog_note(&dn).is_ok() {
+            released += 1;
+        }
+    }
+    released
+}
 
 fn validate_role(role: &str) -> AppResult<&'static str> {
     match role.trim() {
@@ -171,6 +228,7 @@ pub async fn update_user(
     }
 
     let mut need_revoke = false;
+    let mut tags_changed = false;
     if let Some(ref role_raw) = req.role {
         let r = validate_role(role_raw)?;
         if user.role != r {
@@ -196,9 +254,11 @@ pub async fn update_user(
         if user.allowed_tags != next_tags {
             user.allowed_tags = next_tags;
             need_revoke = true;
+            tags_changed = true;
         }
     } else if user.role == "admin" && !user.allowed_tags.is_empty() {
         user.allowed_tags.clear();
+        tags_changed = true;
     }
     if let Some(ref pw_raw) = req.password {
         let pw = pw_raw.trim().to_string();
@@ -217,12 +277,29 @@ pub async fn update_user(
     }
     user.updated_at = now_str();
     state.storage.upsert_panel_user(&user)?;
+    let released_out_of_scope =
+        if tags_changed && user.role != "admin" && !user.allowed_tags.is_empty() {
+            let st = state.storage.clone();
+            let u_clone = user.clone();
+            tokio::task::spawn_blocking(move || {
+                release_orphan_dialogs_for_user(&st, &u_clone, false)
+            })
+            .await
+            .unwrap_or(0)
+        } else {
+            0
+        };
+    let release_note = if released_out_of_scope > 0 {
+        format!(" · 自动释放 {released_out_of_scope} 条跨组进行中会话回未认领池")
+    } else {
+        String::new()
+    };
     state.tasks.append_audit_log(
         "-",
         "更新子账号",
         "成功",
         &format!(
-            "{}（{} / {}）",
+            "{}（{} / {}）{release_note}",
             user.username,
             role_label(&user.role),
             if user.enabled { "启用" } else { "禁用" }
@@ -232,7 +309,7 @@ pub async fn update_user(
     Ok(Json(user))
 }
 
-/// 删除子账号（防误删当前登录的副管理员自身）。
+/// 删除子账号（防误删当前登录的副管理员自身），并自动释放其名下进行中会话回未认领池。
 pub async fn delete_user(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -245,16 +322,29 @@ pub async fn delete_user(
         }
     }
     let ok = state.storage.delete_panel_user(&id)?;
+    let mut released_dialogs = 0usize;
     if ok {
         if let Some(u) = existing {
+            let st = state.storage.clone();
+            let u_clone = u.clone();
+            released_dialogs = tokio::task::spawn_blocking(move || {
+                release_orphan_dialogs_for_user(&st, &u_clone, true)
+            })
+            .await
+            .unwrap_or(0);
+            let detail = if released_dialogs > 0 {
+                format!("{}（自动释放 {released_dialogs} 条进行中会话回未认领池）", u.username)
+            } else {
+                u.username
+            };
             state.tasks.append_audit_log(
                 "-",
                 "删除子账号",
                 "成功",
-                &u.username,
+                &detail,
                 &principal.username,
             );
         }
     }
-    Ok(Json(json!({ "ok": ok })))
+    Ok(Json(json!({ "ok": ok, "released_dialogs": released_dialogs })))
 }

@@ -109,7 +109,8 @@ export const api = {
       allowed_tags?: string[]
     },
   ) => request<PanelUser>(`/api/users/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
-  deleteUser: (id: string) => request<{ ok: boolean }>(`/api/users/${id}`, { method: 'DELETE' }),
+  deleteUser: (id: string) =>
+    request<{ ok: boolean; released_dialogs?: number }>(`/api/users/${id}`, { method: 'DELETE' }),
 
   // Dashboard & System
   dashboard: (days = 7) => request<DashboardData>(`/api/dashboard?days=${days}`),

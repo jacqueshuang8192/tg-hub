@@ -127,6 +127,9 @@ pub async fn delete_accounts(
     if ids.is_empty() {
         return Ok(Json(json!({ "deleted": 0 })));
     }
+    if ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次批量删除最多支持 5000 个账号"));
+    }
     principal.ensure_account_ids_access(&state.storage, &ids)?;
     // 先记录待删文件路径，待数据库事务提交成功并逐出连接池后再删盘，避免 DB 失败导致协议文件提前丢失
     let mut files_to_remove: Vec<(String, String)> = Vec::new();
@@ -273,10 +276,13 @@ pub async fn batch_update_connection(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选需要修改连接的账号"));
     }
+    if account_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次批量修改连接最多支持 5000 个账号"));
+    }
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
 
-    let mut updated_accounts = Vec::new();
-    match req.mode.as_str() {
+    let mode = req.mode.trim().to_string();
+    let updated_accounts: Vec<AccountRecord> = match mode.as_str() {
         "single" => {
             let conn = req
                 .connection
@@ -290,50 +296,71 @@ pub async fn batch_update_connection(
                     password: conn.password.clone(),
                 })?;
             }
-            for id in &account_ids {
-                if let Some(mut acc) = state.storage.get_account(id)? {
-                    acc.connection = conn.clone();
-                    acc.updated_at = now_str();
-                    state.storage.upsert_account(&acc)?;
-                    // 立即逐出历史聊天连接池中的旧连接，确保新代理配置马上生效
-                    state.history_pool.force_evict(&acc.id).await;
-                    state.tasks.emit_account(&acc);
-                    updated_accounts.push(acc);
+            let storage = state.storage.clone();
+            let ids_clone = account_ids.clone();
+            tokio::task::spawn_blocking(move || -> AppResult<Vec<AccountRecord>> {
+                let mut updated = Vec::new();
+                for id in &ids_clone {
+                    if let Some(mut acc) = storage.get_account(id)? {
+                        acc.connection = conn.clone();
+                        acc.updated_at = now_str();
+                        storage.upsert_account(&acc)?;
+                        updated.push(acc);
+                    }
                 }
-            }
+                Ok(updated)
+            })
+            .await
+            .map_err(|e| AppError::internal(format!("批量修改代理线程异常: {e}")))??
         }
         "pool" => {
-            let raw = req.proxy_lines.as_deref().unwrap_or("");
-            let proxies = parse_proxy_lines(raw, req.default_proxy_type)?;
-            if !req.cycle && proxies.len() < account_ids.len() {
-                return Err(AppError::bad_request(format!(
-                    "代理数量（{} 条）少于所选账号数量（{} 个）；请补充代理或开启「代理不足时循环复用」",
-                    proxies.len(),
-                    account_ids.len()
-                )));
+            let raw = req.proxy_lines.unwrap_or_default();
+            if raw.len() > 2 * 1024 * 1024 {
+                return Err(AppError::bad_request("单次提交代理池文本不能超过 2 MB"));
             }
-            for (idx, id) in account_ids.iter().enumerate() {
-                if let Some(mut acc) = state.storage.get_account(id)? {
-                    let p = &proxies[idx % proxies.len()];
-                    acc.connection = AccountConnection {
-                        mode: ConnectionMode::Proxy,
-                        proxy_type: p.proxy_type,
-                        addr: p.addr.clone(),
-                        port: p.port,
-                        username: p.username.clone(),
-                        password: p.password.clone(),
-                        password_required: false,
-                    };
-                    acc.updated_at = now_str();
-                    state.storage.upsert_account(&acc)?;
-                    // 立即逐出历史聊天连接池中的旧连接，确保代理池分配结果马上生效
-                    state.history_pool.force_evict(&acc.id).await;
-                    state.tasks.emit_account(&acc);
-                    updated_accounts.push(acc);
+            let default_proxy_type = req.default_proxy_type;
+            let cycle = req.cycle;
+            let storage = state.storage.clone();
+            let ids_clone = account_ids.clone();
+            tokio::task::spawn_blocking(move || -> AppResult<Vec<AccountRecord>> {
+                let proxies = parse_proxy_lines(&raw, default_proxy_type)?;
+                if !cycle && proxies.len() < ids_clone.len() {
+                    return Err(AppError::bad_request(format!(
+                        "代理数量（{} 条）少于所选账号数量（{} 个）；请补充代理或开启「代理不足时循环复用」",
+                        proxies.len(),
+                        ids_clone.len()
+                    )));
                 }
-            }
+                let mut updated = Vec::new();
+                for (idx, id) in ids_clone.iter().enumerate() {
+                    if let Some(mut acc) = storage.get_account(id)? {
+                        let p = &proxies[idx % proxies.len()];
+                        acc.connection = AccountConnection {
+                            mode: ConnectionMode::Proxy,
+                            proxy_type: p.proxy_type,
+                            addr: p.addr.clone(),
+                            port: p.port,
+                            username: p.username.clone(),
+                            password: p.password.clone(),
+                            password_required: false,
+                        };
+                        acc.updated_at = now_str();
+                        storage.upsert_account(&acc)?;
+                        updated.push(acc);
+                    }
+                }
+                Ok(updated)
+            })
+            .await
+            .map_err(|e| AppError::internal(format!("批量分配代理池线程异常: {e}")))??
         }
         _ => return Err(AppError::bad_request("不支持的批量分配模式")),
+    };
+
+    // 立即逐出历史聊天连接池中的旧连接并广播 SSE，确保新代理配置马上生效
+    for acc in &updated_accounts {
+        state.history_pool.force_evict(&acc.id).await;
+        state.tasks.emit_account(acc);
     }
 
     state.tasks.append_audit_log(
@@ -343,7 +370,7 @@ pub async fn batch_update_connection(
         &format!(
             "更新 {} 个账号连接配置（模式：{}）并已重置对应连接池",
             updated_accounts.len(),
-            if req.mode == "pool" { "代理池分配" } else { "统一设置" }
+            if mode == "pool" { "代理池分配" } else { "统一设置" }
         ),
         &principal.username,
     );
