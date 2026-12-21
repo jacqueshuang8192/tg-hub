@@ -57,3 +57,74 @@ export async function request<T>(url: string, init?: RequestInit): Promise<T> {
   }
   return data as T
 }
+
+export interface DownloadedFileMeta {
+  filename: string
+  exportedCount: number | null
+  totalCount: number | null
+  truncated: boolean
+}
+
+function parseContentDispositionFilename(headerVal: string | null, fallback: string): string {
+  if (!headerVal) return fallback
+  const utf8Match = headerVal.match(/filename\*\s*=\s*UTF-8''([^;]+)/i)
+  if (utf8Match?.[1]) {
+    try {
+      const decoded = decodeURIComponent(utf8Match[1].trim().replace(/^"|"$/g, ''))
+      if (decoded) return decoded
+    } catch {
+      // fall through to ASCII filename
+    }
+  }
+  const plainMatch = headerVal.match(/filename\s*=\s*"?([^";]+)"?/i)
+  if (plainMatch?.[1]?.trim()) return plainMatch[1].trim()
+  return fallback
+}
+
+function parseOptionalHeaderInt(val: string | null): number | null {
+  if (!val) return null
+  const n = Number.parseInt(val.trim(), 10)
+  return Number.isFinite(n) ? n : null
+}
+
+/**
+ * 鉴权文件下载封装：携带 Cookie 请求后端导出接口，统一处理 401 登出、JSON 错误提示
+ * 与 `X-Truncated` / `X-Total-Count` / `X-Exported-Count` 截断响应头，避免 `window.open` 弹出原始 JSON 错误页。
+ */
+export async function downloadAuthenticatedFile(
+  url: string,
+  fallbackFilename: string,
+): Promise<DownloadedFileMeta> {
+  const resp = await fetch(url, { credentials: 'include' })
+  if (!resp.ok) {
+    if (resp.status === 401) notifyUnauthorized()
+    const text = await resp.text().catch(() => '')
+    let msg = `导出失败 (${resp.status})`
+    try {
+      const parsed = text ? JSON.parse(text) : null
+      if (parsed?.error) msg = parsed.error
+    } catch {
+      if (text.trim()) msg = text.trim().slice(0, 160)
+    }
+    throw new ApiError(resp.status, msg)
+  }
+  const blob = await resp.blob()
+  const filename = parseContentDispositionFilename(
+    resp.headers.get('content-disposition'),
+    fallbackFilename,
+  )
+  const blobUrl = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = blobUrl
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 1500)
+  return {
+    filename,
+    exportedCount: parseOptionalHeaderInt(resp.headers.get('x-exported-count')),
+    totalCount: parseOptionalHeaderInt(resp.headers.get('x-total-count')),
+    truncated: (resp.headers.get('x-truncated') || '').toLowerCase() === 'true',
+  }
+}

@@ -6,10 +6,11 @@
  * 本地线索池支持完整转化漏斗（未触达 → 已触达 → 已回复 → 已转化）统计、批量打标改状态、
  * 备注跟进，以及按需跳过防重库一键带入「指定名单私发」。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   ArrowRightLeft,
   CalendarClock,
+  ChevronDown,
   Clock,
   Copy,
   Crosshair,
@@ -33,6 +34,7 @@ import {
 } from 'lucide-vue-next'
 import {
   api,
+  downloadAuthenticatedFile,
   isAccountUnavailable,
   type BroadcastTarget,
   type LeadCrmStatus,
@@ -104,6 +106,9 @@ const batchTag = ref('')
 const batchBusy = ref(false)
 const savingNote = ref(false)
 const clearingPool = ref(false)
+const exportingPoolCsv = ref(false)
+const poolActionsMenuOpen = ref(false)
+const poolActionsMenuRef = ref<HTMLElement | null>(null)
 const removingLeadId = ref<number | null>(null)
 const poolPage = ref(1)
 const poolPageSize = ref(20)
@@ -129,12 +134,25 @@ let poolLoadSeq = 0
 const canClearPool = computed(() => store.role === 'admin' || store.allowedTags.length === 0)
 
 useEscapeKey(
-  () => Boolean(showLeadTagModal.value || editingNoteLead.value),
+  () => Boolean(showLeadTagModal.value || editingNoteLead.value || poolActionsMenuOpen.value),
   () => {
-    if (showLeadTagModal.value) showLeadTagModal.value = false
+    if (poolActionsMenuOpen.value) poolActionsMenuOpen.value = false
+    else if (showLeadTagModal.value) showLeadTagModal.value = false
     else editingNoteLead.value = null
   },
 )
+
+function onDocumentPointerDown(ev: MouseEvent) {
+  if (!poolActionsMenuOpen.value) return
+  const el = poolActionsMenuRef.value
+  if (el && ev.target instanceof Node && !el.contains(ev.target)) {
+    poolActionsMenuOpen.value = false
+  }
+}
+
+onBeforeUnmount(() => {
+  document.removeEventListener('mousedown', onDocumentPointerDown)
+})
 
 /** 若读取账号被删除，自动清理待采集群组中的对应条目。 */
 watch(
@@ -386,6 +404,7 @@ function consumeLeadsPresetFilter(): boolean {
 }
 
 onMounted(() => {
+  document.addEventListener('mousedown', onDocumentPointerDown)
   if (store.leadScrapeDraftGroups.length > 0) {
     pickedGroups.value = [...store.leadScrapeDraftGroups]
     store.leadScrapeDraftGroups = []
@@ -782,7 +801,8 @@ async function clearPool() {
   }
 }
 
-function exportPoolCsv() {
+async function exportPoolCsv() {
+  if (exportingPoolCsv.value) return
   const url = api.buildLeadPoolExportUrl({
     tag: poolTagFilter.value.trim() || undefined,
     status: poolStatusFilter.value,
@@ -793,7 +813,23 @@ function exportPoolCsv() {
     premium_only: poolPremiumOnly.value || undefined,
     require_username: poolRequireUsername.value || undefined,
   })
-  window.open(url, '_blank', 'noopener,noreferrer')
+  exportingPoolCsv.value = true
+  try {
+    const meta = await downloadAuthenticatedFile(url, 'lead-pool.csv')
+    const count = meta.exportedCount ?? meta.totalCount
+    if (meta.truncated) {
+      toast(
+        `已导出前 ${count ?? 50000} 条线索 CSV（已达单次导出上限，请按标签或状态缩小范围分批导出）`,
+        'info',
+      )
+    } else {
+      toast(count !== null ? `已导出 ${count} 条线索 CSV` : '已开始下载线索 CSV', 'success')
+    }
+  } catch (e: any) {
+    toast(e?.message || '导出线索 CSV 失败', 'error')
+  } finally {
+    exportingPoolCsv.value = false
+  }
 }
 
 function sendPoolToDirectList(followup = false) {
@@ -1274,25 +1310,9 @@ function activityBadgeClass(label?: string): string {
 
       <div class="card overflow-hidden">
         <div class="space-y-2.5 border-b border-[var(--line-subtle)] px-5 py-3.5">
+          <!-- 第一行：核心搜索筛选 + 主行动与更多操作下拉 -->
           <div class="flex flex-wrap items-center justify-between gap-2.5">
             <div class="flex flex-wrap items-center gap-2">
-              <div class="relative">
-                <input
-                  v-model="poolTagFilter"
-                  class="input !w-36 !py-1 !pr-7 !text-xs"
-                  placeholder="标签筛选…"
-                  @keyup.enter="loadLeadPool(false)"
-                />
-                <button
-                  v-if="poolTagFilter"
-                  type="button"
-                  class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
-                  title="清除标签筛选"
-                  @click="poolTagFilter = ''; loadLeadPool(false)"
-                >
-                  <X class="h-3.5 w-3.5" />
-                </button>
-              </div>
               <div class="relative">
                 <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
                 <input
@@ -1307,6 +1327,23 @@ function activityBadgeClass(label?: string): string {
                   class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
                   title="清除搜索词"
                   @click="poolSearch = ''; loadLeadPool(false)"
+                >
+                  <X class="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <div class="relative">
+                <input
+                  v-model="poolTagFilter"
+                  class="input !w-32 !py-1 !pr-7 !text-xs"
+                  placeholder="标签筛选…"
+                  @keyup.enter="loadLeadPool(false)"
+                />
+                <button
+                  v-if="poolTagFilter"
+                  type="button"
+                  class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
+                  title="清除标签筛选"
+                  @click="poolTagFilter = ''; loadLeadPool(false)"
                 >
                   <X class="h-3.5 w-3.5" />
                 </button>
@@ -1328,18 +1365,6 @@ function activityBadgeClass(label?: string): string {
                 :menu-min-width="148"
                 @update:model-value="loadLeadPool(false)"
               />
-              <label class="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--ink-secondary)]">
-                <input v-model="poolExcludeDedup" type="checkbox" :disabled="poolSilentHours > 0" @change="loadLeadPool(false)" />
-                <span>跳过防重库已发</span>
-              </label>
-              <label class="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--ink-secondary)]" title="仅筛选 Telegram Premium 大会员线索">
-                <input v-model="poolPremiumOnly" type="checkbox" @change="loadLeadPool(false)" />
-                <span>仅大会员</span>
-              </label>
-              <label class="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--ink-secondary)]" title="仅筛选带公开 @username 的线索，便于名单私发或拉人进群">
-                <input v-model="poolRequireUsername" type="checkbox" @change="loadLeadPool(false)" />
-                <span>仅有 @用户名</span>
-              </label>
               <AppSelect
                 v-model="poolSort"
                 :options="POOL_SORT_OPTIONS"
@@ -1355,36 +1380,9 @@ function activityBadgeClass(label?: string): string {
               <button v-if="hasActivePoolFilters" class="btn btn-ghost btn-xs" @click="resetPoolFilters">
                 重置筛选
               </button>
-              <button
-                v-if="poolEntries.length > poolPageRows.length && selectedPoolEntries.length < poolEntries.length"
-                type="button"
-                class="cursor-pointer text-xs font-medium text-[var(--accent)] hover:underline"
-                @click="selectAllPoolEntries"
-              >
-                全选结果 ({{ poolEntries.length }})
-              </button>
-              <span class="text-xs text-[var(--muted)] tabular-nums">
-                展示 {{ poolEntries.length }} / 总计 {{ poolTotal }} 条
-              </span>
             </div>
 
             <div class="flex flex-wrap items-center gap-2">
-              <button class="btn btn-xs" @click="openFollowupSchedModal" title="创建每日全自动沉默线索追单计划">
-                <CalendarClock class="h-3 w-3 text-[var(--accent)]" />
-                定时自动追单
-              </button>
-              <button class="btn btn-xs" :disabled="poolEntries.length === 0" @click="sendPoolToInviteGroup">
-                <UserPlus class="h-3 w-3" />
-                带入拉人进群
-              </button>
-              <button class="btn btn-xs" @click="openImportModal">
-                <Upload class="h-3 w-3" />
-                导入外部名单
-              </button>
-              <button class="btn btn-xs" :disabled="poolTotal === 0" @click="exportPoolCsv">
-                <FileSpreadsheet class="h-3 w-3" />
-                导出 CSV
-              </button>
               <button
                 v-if="poolSilentHours > 0 || poolStatusFilter === 'contacted'"
                 class="btn btn-primary btn-xs"
@@ -1404,13 +1402,106 @@ function activityBadgeClass(label?: string): string {
                 {{
                   selectedPoolIds.size > 0
                     ? `带入已选去私发 (${selectedPoolIds.size})`
-                    : `全部带入名单私发 (${poolEntries.length})`
+                    : `带入名单私发 (${poolEntries.length})`
                 }}
               </button>
-              <button v-if="canClearPool" class="btn btn-danger btn-xs" :disabled="poolTotal === 0" @click="clearPool">
-                <Trash2 class="h-3 w-3" />
-                清空
+              <div ref="poolActionsMenuRef" class="relative">
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  :aria-expanded="poolActionsMenuOpen"
+                  @click="poolActionsMenuOpen = !poolActionsMenuOpen"
+                >
+                  <span>更多操作</span>
+                  <ChevronDown
+                    class="h-3 w-3 opacity-70 transition-transform"
+                    :class="poolActionsMenuOpen ? 'rotate-180' : ''"
+                  />
+                </button>
+                <div
+                  v-if="poolActionsMenuOpen"
+                  class="absolute right-0 top-full z-30 mt-1.5 w-48 rounded-[8px] border border-[var(--line)] bg-[var(--surface)] p-1 shadow-lg"
+                >
+                  <button
+                    type="button"
+                    class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)]"
+                    @click="poolActionsMenuOpen = false; openFollowupSchedModal()"
+                  >
+                    <CalendarClock class="h-3.5 w-3.5 text-[var(--accent)]" />
+                    <span>定时自动追单计划</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                    :disabled="poolEntries.length === 0"
+                    @click="poolActionsMenuOpen = false; sendPoolToInviteGroup()"
+                  >
+                    <UserPlus class="h-3.5 w-3.5 text-[var(--muted)]" />
+                    <span>带入批量拉人进群</span>
+                  </button>
+                  <div class="my-1 border-t border-[var(--line-subtle)]" />
+                  <button
+                    type="button"
+                    class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)]"
+                    @click="poolActionsMenuOpen = false; openImportModal()"
+                  >
+                    <Upload class="h-3.5 w-3.5 text-[var(--muted)]" />
+                    <span>导入外部客户名单</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                    :disabled="poolTotal === 0 || exportingPoolCsv"
+                    @click="poolActionsMenuOpen = false; exportPoolCsv()"
+                  >
+                    <FileSpreadsheet class="h-3.5 w-3.5 text-[var(--muted)]" />
+                    <span>{{ exportingPoolCsv ? '导出 CSV 中…' : '导出当前筛选 CSV' }}</span>
+                  </button>
+                  <template v-if="canClearPool">
+                    <div class="my-1 border-t border-[var(--line-subtle)]" />
+                    <button
+                      type="button"
+                      class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-rose-600 transition hover:bg-rose-500/10 disabled:cursor-not-allowed disabled:opacity-45 dark:text-rose-400"
+                      :disabled="poolTotal === 0 || clearingPool"
+                      @click="poolActionsMenuOpen = false; clearPool()"
+                    >
+                      <Trash2 class="h-3.5 w-3.5" />
+                      <span>清空本地线索池</span>
+                    </button>
+                  </template>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 第二行：快捷布尔过滤 + 结果计数与全选 -->
+          <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] pt-2 text-xs">
+            <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[var(--ink-secondary)]">
+              <label class="flex cursor-pointer items-center gap-1.5">
+                <input v-model="poolExcludeDedup" type="checkbox" :disabled="poolSilentHours > 0" @change="loadLeadPool(false)" />
+                <span>跳过防重库已发</span>
+              </label>
+              <label class="flex cursor-pointer items-center gap-1.5" title="仅筛选 Telegram Premium 大会员线索">
+                <input v-model="poolPremiumOnly" type="checkbox" @change="loadLeadPool(false)" />
+                <span>仅大会员</span>
+              </label>
+              <label class="flex cursor-pointer items-center gap-1.5" title="仅筛选带公开 @username 的线索，便于名单私发或拉人进群">
+                <input v-model="poolRequireUsername" type="checkbox" @change="loadLeadPool(false)" />
+                <span>仅有 @用户名</span>
+              </label>
+            </div>
+            <div class="flex flex-wrap items-center gap-3">
+              <button
+                v-if="poolEntries.length > poolPageRows.length && selectedPoolEntries.length < poolEntries.length"
+                type="button"
+                class="cursor-pointer text-xs font-medium text-[var(--accent)] hover:underline"
+                @click="selectAllPoolEntries"
+              >
+                全选结果 ({{ poolEntries.length }})
               </button>
+              <span class="text-xs text-[var(--muted)] tabular-nums">
+                展示 {{ poolEntries.length }} / 总计 {{ poolTotal }} 条
+              </span>
             </div>
           </div>
 

@@ -28760,3 +28760,175 @@ async fn test_r171_export_accounts_synthesizes_missing_json_and_trims_ids_and_pr
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r172_kb_guards_multilingual_matching_ai_dedup_and_log_json_headers() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, Query, State};
+    use axum::response::IntoResponse;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::system::kb_apikeys::{
+        BatchToggleKbReq, TestKbReq, batch_toggle_kb, parse_kb_bulk_import, test_kb,
+    };
+    use crate::api::system::logs_backup::{LogsQuery, export_logs};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::KnowledgeBaseEntry;
+    use crate::notify::{build_ai_reply_messages, select_relevant_kb_entries};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. Markdown FAQ 批量导入支持逐条 `分类：` / `Category:` 与全角 `Keywords：`
+    let md = "## 付款方式\n分类：支付结算\nKeywords：USDT，PayPal\n支持 TRC20 与对公转账。\n\n## 售后保障\nCategory: 售后支持\n关键词：退款、质保\n7 天无理由处理。\n\n## 默认归类\n无分类行时回退默认分类。";
+    let parsed = parse_kb_bulk_import(md, "通用FAQ").unwrap();
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(parsed[0].category, "支付结算");
+    assert_eq!(parsed[0].keywords, vec!["USDT", "PayPal"]);
+    assert_eq!(parsed[1].category, "售后支持");
+    assert_eq!(parsed[1].keywords, vec!["退款", "质保"]);
+    assert_eq!(parsed[2].category, "通用FAQ");
+
+    // 2. select_relevant_kb_entries 支持俄语/德语等非 ASCII 语种大小写无关召回
+    let ru_entry = KnowledgeBaseEntry {
+        id: "kb-ru".into(),
+        title: "Тарифы и оплата".into(),
+        category: "RU".into(),
+        keywords: vec!["цена".into(), "überweisung".into()],
+        content: "Месячный план стоит 49 USD.".into(),
+        always_include: false,
+        enabled: true,
+        priority: 10,
+        created_at: now_str(),
+        updated_at: now_str(),
+    };
+    let hit_ru = select_relevant_kb_entries(&[ru_entry.clone()], "КАКАЯ ЦЕНА НА МЕСЯЦ?", 3);
+    assert_eq!(hit_ru.len(), 1);
+    assert_eq!(hit_ru[0].id, "kb-ru");
+    let hit_de = select_relevant_kb_entries(&[ru_entry.clone()], "Akzeptieren Sie ÜBERWEISUNG?", 3);
+    assert_eq!(hit_de.len(), 1);
+
+    // 3. build_ai_reply_messages 遇到 >500 字符最新消息且已位于 history 末尾时不重复追加并保留至 1000 字符
+    let long_customer_msg = "A".repeat(720);
+    let history = vec![
+        (false, "你好".to_string()),
+        (true, "您好，请问有什么需要帮忙？".to_string()),
+        (false, long_customer_msg.clone()),
+    ];
+    let msgs = build_ai_reply_messages("sys".into(), &history, &long_customer_msg);
+    assert_eq!(msgs.len(), 4); // system + 3 turns（绝不出现 5 条重复用户消息）
+    assert_eq!(msgs[3]["role"], "user");
+    assert_eq!(msgs[3]["content"].as_str().unwrap().chars().count(), 720);
+
+    // 4. batch_toggle_kb 拦截全空白 IDs 防止误切全库 + test_kb 超长提问返回 400 + export_logs JSON 响应头
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r172_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    storage.upsert_kb_entry(&ru_entry).unwrap();
+    storage
+        .append_log_with_operator("-", "测试日志", "成功", "r172", "admin")
+        .unwrap();
+
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 非空但全是空白的 ids 必须被拒绝，不能误把整库禁用
+    assert!(
+        batch_toggle_kb(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(BatchToggleKbReq {
+                enabled: false,
+                ids: vec!["   ".into(), "\t".into()],
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(storage.list_kb_entries().unwrap()[0].enabled);
+
+    // 超过 2000 字符的模拟提问返回 400
+    assert!(
+        test_kb(
+            State(state.clone()),
+            Json(TestKbReq {
+                query: "问".repeat(2001),
+                with_ai: false,
+                rule_prompt: String::new(),
+            }),
+        )
+        .await
+        .is_err()
+    );
+
+    // export_logs JSON 输出 X-Total-Count 与 X-Truncated 响应头
+    let resp = export_logs(
+        State(state),
+        Extension(admin),
+        Query(LogsQuery {
+            limit: None,
+            phone: None,
+            state: None,
+            operator: None,
+            preset: None,
+            date_from: None,
+            date_to: None,
+            q: None,
+        }),
+    )
+    .await
+    .unwrap()
+    .into_response();
+    assert_eq!(resp.headers().get("x-total-count").unwrap(), "1");
+    assert_eq!(resp.headers().get("x-truncated").unwrap(), "false");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

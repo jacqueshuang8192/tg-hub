@@ -4,7 +4,7 @@
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import { Copy, Download, FileSpreadsheet, RefreshCw, Search, Trash2, X } from 'lucide-vue-next'
-import { api, statusBadgeClass } from '../api/client'
+import { api, downloadAuthenticatedFile, statusBadgeClass } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import { askConfirm, store, toast } from '../stores/app'
 
@@ -19,6 +19,7 @@ const page = ref(1)
 const pageSize = ref(20)
 const reloading = ref(false)
 const clearing = ref(false)
+const exporting = ref<'csv' | 'json' | null>(null)
 let logLoadSeq = 0
 
 const hasSystemLogs = computed(() =>
@@ -353,18 +354,62 @@ async function clearLogs() {
   }
 }
 
-function exportJson() {
+async function exportJson() {
+  if (exporting.value) return
   if (dateFrom.value && dateTo.value && dateFrom.value > dateTo.value) {
     return toast('开始日期不能晚于结束日期', 'error')
   }
-  window.open(`/api/logs/export${buildExportQuery()}`, '_blank', 'noopener,noreferrer')
+  exporting.value = 'json'
+  try {
+    const meta = await downloadAuthenticatedFile(
+      `/api/logs/export${buildExportQuery()}`,
+      'task-logs.json',
+    )
+    if (meta.truncated) {
+      toast(
+        `已导出最新 ${meta.totalCount ?? 50000} 条日志（已达单次导出上限，请缩小日期或筛选范围分批导出）`,
+        'info',
+      )
+    } else {
+      toast(
+        meta.totalCount !== null ? `已导出 ${meta.totalCount} 条 JSON 日志` : '已开始下载 JSON 日志',
+        'success',
+      )
+    }
+  } catch (e: any) {
+    toast(e?.message || '导出 JSON 日志失败', 'error')
+  } finally {
+    exporting.value = null
+  }
 }
 
-function exportCsv() {
+async function exportCsv() {
+  if (exporting.value) return
   if (dateFrom.value && dateTo.value && dateFrom.value > dateTo.value) {
     return toast('开始日期不能晚于结束日期', 'error')
   }
-  window.open(`/api/logs/export-csv${buildExportQuery()}`, '_blank', 'noopener,noreferrer')
+  exporting.value = 'csv'
+  try {
+    const meta = await downloadAuthenticatedFile(
+      `/api/logs/export-csv${buildExportQuery()}`,
+      'task-logs.csv',
+    )
+    if (meta.truncated) {
+      toast(
+        `已导出最新 ${meta.totalCount ?? 50000} 条 CSV 日志（已达单次导出上限，请缩小日期或筛选范围分批导出）`,
+        'info',
+      )
+    } else {
+      toast(
+        meta.totalCount !== null ? `已导出 ${meta.totalCount} 条 CSV 日志` : '已开始下载 CSV 日志',
+        'success',
+      )
+    }
+  } catch (e: any) {
+    toast(e?.message || '导出 CSV 日志失败', 'error')
+  } finally {
+    exporting.value = null
+  }
 }
 </script>
 
@@ -488,13 +533,18 @@ function exportCsv() {
             <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': reloading }" />
             {{ hasServerFilters ? '检索服务端' : '刷新' }}
           </button>
-          <button class="btn btn-primary btn-sm" title="按当前筛选（含异常/审计快捷视图）导出 Excel 可直接打开的 CSV" @click="exportCsv">
+          <button
+            class="btn btn-primary btn-sm"
+            :disabled="Boolean(exporting)"
+            title="按当前筛选（含异常/审计快捷视图）导出 Excel 可直接打开的 CSV"
+            @click="exportCsv"
+          >
             <FileSpreadsheet class="h-3.5 w-3.5" />
-            导出 CSV
+            {{ exporting === 'csv' ? '导出中…' : '导出 CSV' }}
           </button>
-          <button class="btn btn-sm" @click="exportJson">
+          <button class="btn btn-sm" :disabled="Boolean(exporting)" @click="exportJson">
             <Download class="h-3.5 w-3.5" />
-            JSON
+            {{ exporting === 'json' ? '导出中…' : 'JSON' }}
           </button>
           <button
             v-if="store.role === 'admin'"

@@ -888,7 +888,7 @@ pub fn select_relevant_kb_entries(
     max_items: usize,
 ) -> Vec<crate::models::KnowledgeBaseEntry> {
     let cap = max_items.clamp(1, 12);
-    let q_low = query.trim().to_ascii_lowercase();
+    let q_low = query.trim().to_lowercase();
     let q_tokens: Vec<&str> = q_low
         .split(|c: char| !c.is_alphanumeric() && !('\u{4e00}'..='\u{9fff}').contains(&c))
         .map(str::trim)
@@ -912,13 +912,13 @@ pub fn select_relevant_kb_entries(
         }
         let mut score = 0i32;
         for kw in &e.keywords {
-            let k = kw.trim().to_ascii_lowercase();
+            let k = kw.trim().to_lowercase();
             if !k.is_empty() && q_low.contains(&k) {
                 score += 20;
             }
         }
-        let title_low = e.title.to_ascii_lowercase();
-        let body_low = e.content.to_ascii_lowercase();
+        let title_low = e.title.to_lowercase();
+        let body_low = e.content.to_lowercase();
         if !title_low.is_empty() && q_low.contains(&title_low) {
             score += 15;
         }
@@ -983,6 +983,53 @@ pub fn format_kb_context(entries: &[crate::models::KnowledgeBaseEntry]) -> Strin
     buf.trim().to_string()
 }
 
+/// 构造 OpenAI 兼容自动回复消息数组：保留最近 8 轮对话，若末尾已是同一条客户超长消息（>500 字符）则直接升级至 1000 字符上限而非重复追加。
+pub(crate) fn build_ai_reply_messages(
+    sys_content: String,
+    history: &[(bool, String)],
+    latest_message: &str,
+) -> Vec<serde_json::Value> {
+    let mut messages = vec![json!({ "role": "system", "content": sys_content })];
+    let recent: Vec<&(bool, String)> = history
+        .iter()
+        .rev()
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let latest_raw = latest_message.trim();
+    let latest_trimmed: String = latest_raw.chars().take(1000).collect();
+
+    let last_non_empty_idx = recent.iter().rposition(|(_, b)| !b.trim().is_empty());
+    let mut latest_merged = false;
+
+    for (idx, (outgoing, body)) in recent.iter().enumerate() {
+        let raw = body.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let is_same_as_latest = last_non_empty_idx == Some(idx)
+            && !*outgoing
+            && !latest_raw.is_empty()
+            && (raw == latest_raw || raw == latest_trimmed);
+        let content: String = if is_same_as_latest {
+            latest_merged = true;
+            latest_trimmed.clone()
+        } else {
+            raw.chars().take(500).collect()
+        };
+        messages.push(json!({
+            "role": if *outgoing { "assistant" } else { "user" },
+            "content": content
+        }));
+    }
+    if !latest_merged && !latest_trimmed.is_empty() {
+        messages.push(json!({ "role": "user", "content": latest_trimmed }));
+    }
+    messages
+}
+
 /// 借助系统设置中配置的 OpenAI 兼容大模型生成拟人私聊自动回复（结合最近对话上下文、单规则指令与企业共享知识库 FAQ）。
 pub async fn generate_ai_auto_reply(
     settings: &AppSettings,
@@ -1025,27 +1072,7 @@ pub async fn generate_ai_auto_reply(
         sys_parts.push(format!("【当前场景回复要求】\n{custom_prompt}"));
     }
     let sys_content = sys_parts.join("\n\n");
-
-    let mut messages = vec![json!({ "role": "system", "content": sys_content })];
-    // 取最近 8 轮对话（按时间顺序），避免长对话误取最旧历史丢失最新语境
-    for (outgoing, body) in history.iter().rev().take(8).rev() {
-        let trimmed: String = body.trim().chars().take(500).collect();
-        if trimmed.is_empty() {
-            continue;
-        }
-        messages.push(json!({
-            "role": if *outgoing { "assistant" } else { "user" },
-            "content": trimmed
-        }));
-    }
-    let latest_trimmed: String = latest_message.trim().chars().take(1000).collect();
-    let already_last = history
-        .last()
-        .map(|(out, txt)| !*out && txt.trim() == latest_trimmed)
-        .unwrap_or(false);
-    if !already_last && !latest_trimmed.is_empty() {
-        messages.push(json!({ "role": "user", "content": latest_trimmed }));
-    }
+    let messages = build_ai_reply_messages(sys_content, history, latest_message);
 
     let payload = json!({
         "model": model,

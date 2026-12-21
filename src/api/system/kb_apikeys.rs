@@ -73,7 +73,7 @@ pub async fn save_kb(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(String::from)
+        .map(|s| s.chars().take(128).collect::<String>())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let created_at = state
         .storage
@@ -146,13 +146,21 @@ pub async fn batch_toggle_kb(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchToggleKbReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    let raw_non_empty = !req.ids.is_empty();
+    if req.ids.len() > 500 {
+        return Err(AppError::bad_request(
+            "单次批量切换最多支持 500 条知识库条目",
+        ));
+    }
     let filter_ids: std::collections::HashSet<String> = req
         .ids
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .take(500)
         .collect();
+    if raw_non_empty && filter_ids.is_empty() {
+        return Err(AppError::bad_request("请提供有效的知识库条目 ID"));
+    }
     let storage = state.storage.clone();
     let enabled = req.enabled;
     let (updated, skipped) = tokio::task::spawn_blocking(move || -> AppResult<(usize, usize)> {
@@ -409,21 +417,28 @@ pub fn parse_kb_bulk_import(
             });
         }
     } else {
-        // Markdown 分段解析：以 `# ` / `## ` / `### ` 开头的行作为条目标题，支持可选 `关键词：...` / `Keywords: ...` 行
+        // Markdown 分段解析：以 `# ` / `## ` / `### ` 开头的行作为条目标题，支持可选 `关键词：...` / `Keywords: ...` 与 `分类：...` / `Category: ...` 行
         let mut cur_title = String::new();
+        let mut cur_category = String::new();
         let mut cur_keywords: Vec<String> = Vec::new();
         let mut cur_lines: Vec<String> = Vec::new();
         let flush = |entries: &mut Vec<KnowledgeBaseEntry>,
                      title: &mut String,
+                     cat: &mut String,
                      kws: &mut Vec<String>,
                      lines: &mut Vec<String>| {
             let t: String = title.trim().chars().take(120).collect();
             let body: String = lines.join("\n").trim().chars().take(4000).collect();
             if !t.is_empty() && !body.is_empty() && entries.len() < 200 {
+                let entry_cat: String = if cat.trim().is_empty() {
+                    fallback_cat.clone()
+                } else {
+                    cat.trim().chars().take(40).collect()
+                };
                 entries.push(KnowledgeBaseEntry {
                     id: uuid::Uuid::new_v4().to_string(),
                     title: t,
-                    category: fallback_cat.clone(),
+                    category: entry_cat,
                     keywords: kws.iter().take(30).cloned().collect(),
                     content: body,
                     always_include: false,
@@ -434,6 +449,7 @@ pub fn parse_kb_bulk_import(
                 });
             }
             title.clear();
+            cat.clear();
             kws.clear();
             lines.clear();
         };
@@ -445,7 +461,13 @@ pub fn parse_kb_bulk_import(
                 .or_else(|| l.strip_prefix("## "))
                 .or_else(|| l.strip_prefix("# "))
             {
-                flush(&mut entries, &mut cur_title, &mut cur_keywords, &mut cur_lines);
+                flush(
+                    &mut entries,
+                    &mut cur_title,
+                    &mut cur_category,
+                    &mut cur_keywords,
+                    &mut cur_lines,
+                );
                 cur_title = rest.trim().to_string();
                 continue;
             }
@@ -453,12 +475,33 @@ pub fn parse_kb_bulk_import(
                 continue;
             }
             let lower = l.to_ascii_lowercase();
+            let cat_rest = l
+                .strip_prefix("分类：")
+                .or_else(|| l.strip_prefix("分类:"))
+                .or_else(|| {
+                    if lower.starts_with("category:") {
+                        Some(&l["category:".len()..])
+                    } else if lower.starts_with("category：") {
+                        Some(&l["category：".len()..])
+                    } else {
+                        None
+                    }
+                });
+            if let Some(rest) = cat_rest {
+                let c = rest.trim();
+                if !c.is_empty() {
+                    cur_category = c.chars().take(40).collect();
+                }
+                continue;
+            }
             let kw_rest = l
                 .strip_prefix("关键词：")
                 .or_else(|| l.strip_prefix("关键词:"))
                 .or_else(|| {
                     if lower.starts_with("keywords:") {
                         Some(&l["keywords:".len()..])
+                    } else if lower.starts_with("keywords：") {
+                        Some(&l["keywords：".len()..])
                     } else {
                         None
                     }
@@ -469,7 +512,7 @@ pub fn parse_kb_bulk_import(
                     if !clean.is_empty()
                         && !cur_keywords
                             .iter()
-                            .any(|existing| existing.eq_ignore_ascii_case(&clean))
+                            .any(|existing| existing.to_lowercase() == clean.to_lowercase())
                     {
                         cur_keywords.push(clean);
                     }
@@ -478,7 +521,13 @@ pub fn parse_kb_bulk_import(
                 cur_lines.push(line.to_string());
             }
         }
-        flush(&mut entries, &mut cur_title, &mut cur_keywords, &mut cur_lines);
+        flush(
+            &mut entries,
+            &mut cur_title,
+            &mut cur_category,
+            &mut cur_keywords,
+            &mut cur_lines,
+        );
     }
 
     if entries.is_empty() {
@@ -548,7 +597,13 @@ pub async fn test_kb(
     if q.is_empty() {
         return Err(AppError::bad_request("请输入模拟客户提问内容"));
     }
-    let all = state.storage.list_kb_entries().unwrap_or_default();
+    if q.chars().count() > 2000 {
+        return Err(AppError::bad_request("模拟提问内容不能超过 2000 字符"));
+    }
+    let storage = state.storage.clone();
+    let all = tokio::task::spawn_blocking(move || storage.list_kb_entries())
+        .await
+        .map_err(|e| AppError::internal(format!("读取知识库线程异常: {e}")))??;
     let matched = select_relevant_kb_entries(&all, q, 6);
     let context = format_kb_context(&matched);
 

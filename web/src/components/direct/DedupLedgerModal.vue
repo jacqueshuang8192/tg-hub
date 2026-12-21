@@ -6,7 +6,7 @@
  */
 import { computed, ref, watch } from 'vue'
 import { Ban, Copy, Download, Search, Trash2, Upload, X } from 'lucide-vue-next'
-import { api, type DedupEntry } from '../../api/client'
+import { api, downloadAuthenticatedFile, type DedupEntry } from '../../api/client'
 import { askConfirm, refreshDashboard, store, toast } from '../../stores/app'
 import { useEscapeKey } from '../../composables/useEscapeKey'
 
@@ -29,6 +29,7 @@ const blacklistBusy = ref(false)
 const removingUserId = ref<number | null>(null)
 const selectedUserIds = ref<number[]>([])
 const batchRemoving = ref(false)
+const exportingCsv = ref(false)
 let dedupLoadSeq = 0
 
 const isAccountScoped = computed(
@@ -223,13 +224,33 @@ async function batchRemoveSelectedDedup() {
   }
 }
 
-function exportDedupCsv() {
+async function exportDedupCsv() {
+  if (exportingCsv.value) return
   const qs = new URLSearchParams()
   const q = dedupSearch.value.trim()
   if (q) qs.set('q', q)
   if (dedupStatusFilter.value !== 'all') qs.set('status', dedupStatusFilter.value)
   const suffix = qs.toString() ? `?${qs.toString()}` : ''
-  window.open(`/api/direct/dedup/export${suffix}`, '_blank', 'noopener,noreferrer')
+  exportingCsv.value = true
+  try {
+    const meta = await downloadAuthenticatedFile(
+      `/api/direct/dedup/export${suffix}`,
+      'dedup-recipients.csv',
+    )
+    const count = meta.exportedCount ?? meta.totalCount
+    if (meta.truncated) {
+      toast(
+        `已导出前 ${count ?? 50000} 条防重记录（数据超出单次 50,000 条导出上限，请按状态或关键词缩小范围分批导出）`,
+        'info',
+      )
+    } else {
+      toast(count !== null ? `已导出 ${count} 条防重记录 CSV` : '已开始下载防重记录 CSV', 'success')
+    }
+  } catch (e: any) {
+    toast(e?.message || '导出防重 CSV 失败', 'error')
+  } finally {
+    exportingCsv.value = false
+  }
 }
 </script>
 
@@ -250,9 +271,9 @@ function exportDedupCsv() {
           </p>
         </div>
         <div class="flex items-center gap-2">
-          <button class="btn btn-primary btn-xs" @click="exportDedupCsv">
+          <button class="btn btn-primary btn-xs" :disabled="exportingCsv" @click="exportDedupCsv">
             <Download class="h-3 w-3" />
-            {{ hasActiveDedupFilter ? '导出筛选 CSV' : '导出 CSV' }}
+            {{ exportingCsv ? '导出中…' : hasActiveDedupFilter ? '导出筛选 CSV' : '导出 CSV' }}
           </button>
           <button class="btn btn-xs" @click="emit('close')">关闭</button>
         </div>

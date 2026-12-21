@@ -202,9 +202,7 @@ pub async fn test_proxy_handler(
             let cfg = if let Some(pid) = pool_id.as_deref() {
                 let entry = state
                     .storage
-                    .list_proxy_pool()?
-                    .into_iter()
-                    .find(|p| p.id == pid)
+                    .get_proxy_pool_entry(pid)?
                     .ok_or_else(|| AppError::not_found("所选代理资产池节点不存在或已被删除"))?;
                 ProxyConfig {
                     proxy_type: entry.proxy_type,
