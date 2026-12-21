@@ -285,8 +285,8 @@ const textCounterClass = computed(() => {
   return 'text-[var(--muted)]'
 })
 const overLimitAltCount = computed(() => {
-  if (contentMode.value !== 'text') return 0
-  return parsedAltTexts.value.filter((t) => t.length > 4096).length
+  if (contentMode.value === 'forward') return 0
+  return parsedAltTexts.value.filter((t) => t.length > textUtf16Limit.value).length
 })
 
 /** 指定名单模式下的发送耗时与号池配额预估（直观提示操作者是否需要加号或放宽单号上限）。 */
@@ -647,7 +647,10 @@ async function submit() {
     )
   }
   if (!isCaptureMode && overLimitAltCount.value > 0) {
-    return toast(`多文案轮播池中有 ${overLimitAltCount.value} 条备选话术超过 4096 字符单位上限，请精简后再提交`, 'error')
+    return toast(
+      `多${contentMode.value === 'text' ? '文案' : '配文'}轮播池中有 ${overLimitAltCount.value} 条备选话术超过 ${textUtf16Limit.value} 字符单位上限，请精简后再提交`,
+      'error',
+    )
   }
   const winStart = activeStart.value.trim()
   const winEnd = activeEnd.value.trim()
@@ -737,7 +740,7 @@ async function submit() {
       use_dedup_ledger: useDedupLedger.value,
       active_start: activeStart.value.trim() || null,
       active_end: activeEnd.value.trim() || null,
-      alt_texts: altTexts,
+      alt_texts: contentMode.value === 'forward' ? [] : altTexts,
       save_to_lead_pool: saveToLeadPool.value || isCaptureOnly,
       lead_tag: leadTag.value.trim(),
       capture_only: isCaptureOnly,
@@ -1291,35 +1294,12 @@ async function del(id: string) {
         <textarea v-model="text" rows="3" class="textarea" placeholder="请输入要发送的私信内容，支持 {词A|词B} 随机化与 {{name}} 变量…"></textarea>
         <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
           <span v-if="overLimitAltCount > 0" class="font-medium text-rose-600 dark:text-rose-400">
-            轮播池中有 {{ overLimitAltCount }} 条备选话术超过 4096 字符单位上限
+            轮播池中有 {{ overLimitAltCount }} 条备选话术超过 {{ textUtf16Limit }} 字符单位上限
           </span>
           <span v-else class="text-[var(--muted)]">
             Telegram 纯文本上限 4096 UTF-16 单位{{ parsedAltTexts.length > 0 ? ` · 已配置 ${parsedAltTexts.length} 条备选话术` : '' }}
           </span>
           <span :class="textCounterClass">{{ textUtf16Len }} / {{ textUtf16Limit }}</span>
-        </div>
-        <div>
-          <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
-            <label class="block text-[11.5px] font-medium text-[var(--muted)]">
-              多文案轮播候选池（选填，用单独一行 <code class="mono">---</code> 分隔多套话术，按序号轮换防同质化）
-            </label>
-            <button
-              type="button"
-              class="btn btn-xs text-[var(--accent)]"
-              :disabled="aiGeneratingVariants || !text.trim()"
-              title="根据主私信文案一键生成 3 套防重变体填入下方候选池"
-              @click="generateAiAltVariants"
-            >
-              <Sparkles class="h-3 w-3" :class="aiGeneratingVariants ? 'animate-spin' : ''" />
-              {{ aiGeneratingVariants ? 'AI 扩写中…' : 'AI 生成防重变体' }}
-            </button>
-          </div>
-          <textarea
-            v-model="altTextsRaw"
-            rows="2"
-            class="textarea text-xs"
-            placeholder="备选话术 2（支持 Spintax 与 {{name}} / {{keyword}}）&#10;---&#10;备选话术 3"
-          ></textarea>
         </div>
       </div>
       <div v-else-if="contentMode === 'photo'" class="space-y-2.5">
@@ -1362,8 +1342,11 @@ async function del(id: string) {
         </div>
         <textarea v-model="text" rows="2" class="textarea" placeholder="图片配文（选填，最多 1024 字符单位）"></textarea>
         <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
-          <span class="text-[var(--muted)]">
-            已上传 {{ uploadedImages.length }} / 12 张配图 · 图片配文上限 1024 UTF-16 单位
+          <span v-if="overLimitAltCount > 0" class="font-medium text-rose-600 dark:text-rose-400">
+            轮播池中有 {{ overLimitAltCount }} 条备选配文超过 1024 字符单位上限
+          </span>
+          <span v-else class="text-[var(--muted)]">
+            已上传 {{ uploadedImages.length }} / 12 张配图 · 图片配文上限 1024 UTF-16 单位{{ parsedAltTexts.length > 0 ? ` · 已配置 ${parsedAltTexts.length} 条备选配文` : '' }}
           </span>
           <span :class="textCounterClass">{{ textUtf16Len }} / {{ textUtf16Limit }}</span>
         </div>
@@ -1419,7 +1402,12 @@ async function del(id: string) {
         </div>
         <textarea v-model="text" rows="2" class="textarea" placeholder="视频/文档附带文字（选填，最多 1024 字符单位）"></textarea>
         <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
-          <span class="text-[var(--muted)]">附件配文上限 1024 UTF-16 单位</span>
+          <span v-if="overLimitAltCount > 0" class="font-medium text-rose-600 dark:text-rose-400">
+            轮播池中有 {{ overLimitAltCount }} 条备选配文超过 1024 字符单位上限
+          </span>
+          <span v-else class="text-[var(--muted)]">
+            附件配文上限 1024 UTF-16 单位{{ parsedAltTexts.length > 0 ? ` · 已配置 ${parsedAltTexts.length} 条备选配文` : '' }}
+          </span>
           <span :class="textCounterClass">{{ textUtf16Len }} / {{ textUtf16Limit }}</span>
         </div>
       </div>
@@ -1432,6 +1420,30 @@ async function del(id: string) {
           <input type="checkbox" v-model="dropAuthor" />
           <span>无来源复制转发（隐藏原频道转发标识）</span>
         </label>
+      </div>
+      <!-- 多文案/多配文轮播候选池（文字、图片配文与附件配文共用，避免切换模式隐藏超长备选话术） -->
+      <div v-if="contentMode !== 'forward'">
+        <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+          <label class="block text-[11.5px] font-medium text-[var(--muted)]">
+            多{{ contentMode === 'text' ? '文案' : '配文' }}轮播候选池（选填，用单独一行 <code class="mono">---</code> 分隔多套话术，按序号轮换防同质化；单条上限 {{ textUtf16Limit }} 字符单位）
+          </label>
+          <button
+            type="button"
+            class="btn btn-xs text-[var(--accent)]"
+            :disabled="aiGeneratingVariants || !text.trim()"
+            title="根据主私信文案一键生成 3 套防重变体填入下方候选池"
+            @click="generateAiAltVariants"
+          >
+            <Sparkles class="h-3 w-3" :class="aiGeneratingVariants ? 'animate-spin' : ''" />
+            {{ aiGeneratingVariants ? 'AI 扩写中…' : 'AI 生成防重变体' }}
+          </button>
+        </div>
+        <textarea
+          v-model="altTextsRaw"
+          rows="2"
+          class="textarea text-xs"
+          :placeholder="`备选${contentMode === 'text' ? '话术' : '配文'} 2（支持 Spintax 与 {{name}} / {{keyword}}）\n---\n备选${contentMode === 'text' ? '话术' : '配文'} 3`"
+        ></textarea>
       </div>
       <div class="flex flex-wrap items-center gap-4 text-xs text-[var(--ink-secondary)]">
         <label class="flex cursor-pointer items-center gap-1.5">

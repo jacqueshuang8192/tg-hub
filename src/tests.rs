@@ -29262,3 +29262,98 @@ async fn test_r174_batch_toggle_blank_ids_guard_and_login_proxy_pk_lookup() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r175_worker_cancel_safety_and_security_harden_outcome() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use tokio_util::sync::CancellationToken;
+
+    use crate::models::{TaskKind, TaskRecord};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::{run_profile_edit, security_harden_item_outcome};
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. security_harden_item_outcome 全分支校验（中途取消必记「未完成」便于断点续跑）
+    let (st, note) = security_harden_item_outcome(true, &[], &[]);
+    assert_eq!(st, "未完成");
+    assert!(note.contains("未执行后续"));
+
+    let (st, note) = security_harden_item_outcome(true, &["隐藏手机号".into()], &[]);
+    assert_eq!(st, "未完成");
+    assert!(note.contains("已完成：隐藏手机号"));
+
+    let (st, note) =
+        security_harden_item_outcome(false, &["隐藏手机号".into(), "踢出其他设备".into()], &[]);
+    assert_eq!(st, "成功");
+    assert!(note.contains("隐藏手机号、踢出其他设备"));
+
+    let (st, note) = security_harden_item_outcome(
+        false,
+        &["隐藏手机号".into()],
+        &["2FA 失败: PASSWORD_HASH_INVALID".into()],
+    );
+    assert_eq!(st, "失败");
+    assert!(note.contains("部分成功（隐藏手机号）"));
+    assert!(note.contains("PASSWORD_HASH_INVALID"));
+
+    let (st, note) = security_harden_item_outcome(false, &[], &["连接超时".into()]);
+    assert_eq!(st, "失败");
+    assert_eq!(note, "连接超时");
+
+    // 2. profile_tasks 头像预处理阶段响应取消信号立即结束为「已停止」
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r175_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(tmp.join("uploads")).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("logs.jsonl"),
+        )
+        .unwrap(),
+    );
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let mgr = Arc::new(TaskManager::new(
+        Arc::clone(&storage),
+        tmp.join("uploads"),
+        history_pool,
+        sse_tx,
+    ));
+
+    let now = now_str();
+    let mut task = TaskRecord {
+        id: "task-r175-profile".into(),
+        kind: TaskKind::ProfileEdit,
+        name: "取消头像预处理测试".into(),
+        status: "运行中".into(),
+        created_at: now.clone(),
+        updated_at: now,
+        total: 1,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        summary: String::new(),
+        countdown: String::new(),
+        hold_until: 0.0,
+        config: serde_json::json!({
+            "account_ids": ["acc-1"],
+            "plan": {
+                "avatar_paths": ["nonexistent.jpg"]
+            },
+            "interval": 0
+        }),
+        stats: serde_json::json!({}),
+    };
+    storage.create_task(&task).unwrap();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    run_profile_edit(&mgr, &mut task, &HashSet::new(), &cancel).await;
+    assert_eq!(task.status, "已停止");
+    assert!(task.summary.contains("头像预处理阶段停止"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

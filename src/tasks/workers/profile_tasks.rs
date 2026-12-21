@@ -41,7 +41,7 @@ fn pick_pool_item<'a>(pool: &'a [String], idx: usize, randomize: bool) -> Option
 }
 
 /// 执行批量资料修改任务：支持姓名/简介/头像多池随机分配、Spintax 渲染与用户名更新。
-pub(super) async fn run_profile_edit(
+pub(crate) async fn run_profile_edit(
     mgr: &TaskManager,
     task: &mut TaskRecord,
     skip_keys: &HashSet<String>,
@@ -75,6 +75,10 @@ pub(super) async fn run_profile_edit(
 
     let mut avatar_jpegs: Vec<Vec<u8>> = Vec::with_capacity(raw_avatar_paths.len());
     for p in &raw_avatar_paths {
+        if cancel.is_cancelled() {
+            mgr.finish_worker(task, "已停止", "批量修改已在头像预处理阶段停止，未修改资料");
+            return;
+        }
         let safe_path = match crate::config::resolve_safe_upload_path(&mgr.uploads_dir, p) {
             Ok(sp) => sp,
             Err(e) => {
@@ -95,9 +99,14 @@ pub(super) async fn run_profile_edit(
         }
         match tokio::fs::read(&safe_path).await {
             Ok(raw) => {
-                // 将头像居中裁剪与 JPEG 编码卸载至阻塞线程池，避免批量头像池预处理卡顿异步工作线程
-                let jpeg_res =
-                    tokio::task::spawn_blocking(move || process_avatar_square_jpeg(&raw)).await;
+                // 将头像居中裁剪与 JPEG 编码卸载至阻塞线程池，并响应手动取消信号
+                let jpeg_res = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        mgr.finish_worker(task, "已停止", "批量修改已在头像预处理阶段停止，未修改资料");
+                        return;
+                    }
+                    r = tokio::task::spawn_blocking(move || process_avatar_square_jpeg(&raw)) => r,
+                };
                 match jpeg_res {
                     Ok(Ok(jpeg)) => avatar_jpegs.push(jpeg),
                     Ok(Err(e)) => {

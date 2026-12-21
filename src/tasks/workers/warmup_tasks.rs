@@ -452,7 +452,40 @@ pub(super) async fn run_warmup(
             let label = acc.display_label();
             mgr.record_item(&task_id, &key, idx as i64, &label, "养号保活", "执行中", "正在连接账号");
 
-            let lease = match mgr.acquire_account_session(acc, &settings).await {
+            let lease_res = tokio::select! {
+                _ = cancel.cancelled() => {
+                    mgr.record_item(
+                        &task_id,
+                        &key,
+                        idx as i64,
+                        &label,
+                        "养号保活",
+                        "未完成",
+                        "养号已手动停止，可后续断点续跑",
+                    );
+                    let mut t = lock_or_recover(&task_lock);
+                    mgr.recount_task_from_items(&mut t);
+                    mgr.save_task_snapshot(&mut t);
+                    return;
+                }
+                res = mgr.acquire_account_session(acc, &settings) => res,
+            };
+            if cancel.is_cancelled() {
+                mgr.record_item(
+                    &task_id,
+                    &key,
+                    idx as i64,
+                    &label,
+                    "养号保活",
+                    "未完成",
+                    "养号已手动停止，可后续断点续跑",
+                );
+                let mut t = lock_or_recover(&task_lock);
+                mgr.recount_task_from_items(&mut t);
+                mgr.save_task_snapshot(&mut t);
+                return;
+            }
+            let lease = match lease_res {
                 Ok(l) => l,
                 Err(e) => {
                     let err_str = e.to_string();
@@ -472,9 +505,11 @@ pub(super) async fn run_warmup(
                 lock_or_recover(&discovered_usernames)
                     .insert(acc.id.clone(), acc.username.trim().trim_start_matches('@').to_string());
             } else if cfg_arc.enable_p2p_chat {
-                if let Ok(Ok(me)) =
-                    tokio::time::timeout(Duration::from_secs(10), client.get_me()).await
-                {
+                let me_res = tokio::select! {
+                    _ = cancel.cancelled() => None,
+                    r = tokio::time::timeout(Duration::from_secs(10), client.get_me()) => Some(r),
+                };
+                if let Some(Ok(Ok(me))) = me_res {
                     if let Some(u) = me.username() {
                         if !u.trim().is_empty() {
                             lock_or_recover(&discovered_usernames)
@@ -504,17 +539,20 @@ pub(super) async fn run_warmup(
                 if cancel.is_cancelled() || hit_flood_wait {
                     break;
                 }
-                let peer_opt = match tokio::time::timeout(
-                    Duration::from_secs(15),
-                    client.resolve_username(uname),
-                )
-                .await
-                {
-                    Ok(Ok(Some(p))) => tokio::time::timeout(Duration::from_secs(10), p.to_ref())
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .flatten(),
+                let resolve_res = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    r = tokio::time::timeout(
+                        Duration::from_secs(15),
+                        client.resolve_username(uname),
+                    ) => r,
+                };
+                let peer_opt = match resolve_res {
+                    Ok(Ok(Some(p))) => tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        r = tokio::time::timeout(Duration::from_secs(10), p.to_ref()) => {
+                            r.ok().and_then(|inner| inner.ok()).flatten()
+                        }
+                    },
                     Ok(Err(e)) => {
                         let msg = safe_invocation_error(&e);
                         if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
@@ -580,7 +618,11 @@ pub(super) async fn run_warmup(
                 }
 
                 if cfg_arc.read_messages && !recent_ids.is_empty() {
-                    if mark_dialog_read(&client, peer_ref).await.is_ok() {
+                    let read_res = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        r = mark_dialog_read(&client, peer_ref) => r,
+                    };
+                    if read_res.is_ok() {
                         read_ok += 1;
                     }
                 }
@@ -601,7 +643,11 @@ pub(super) async fn run_warmup(
                             tl::types::ReactionEmoji { emoticon: emoji },
                         )]),
                     };
-                    match tokio::time::timeout(Duration::from_secs(12), client.invoke(&req)).await {
+                    let react_res = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        r = tokio::time::timeout(Duration::from_secs(12), client.invoke(&req)) => r,
+                    };
+                    match react_res {
                         Ok(Ok(_)) => react_ok += 1,
                         Ok(Err(e)) => {
                             if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
@@ -669,8 +715,14 @@ pub(super) async fn run_warmup(
                             if cancel.is_cancelled() {
                                 break;
                             }
-                            if saw && mark_dialog_read(&client, pref).await.is_ok() {
-                                group_read_ok += 1;
+                            if saw {
+                                let g_read = tokio::select! {
+                                    _ = cancel.cancelled() => break,
+                                    r = mark_dialog_read(&client, pref) => r,
+                                };
+                                if g_read.is_ok() {
+                                    group_read_ok += 1;
+                                }
                             }
                             let pause_ms = rand::rng().random_range(1200..=3000);
                             tokio::select! {
@@ -717,11 +769,19 @@ pub(super) async fn run_warmup(
 
             // 3. 可选向自身收藏夹发送一条 Spintax 日常备忘
             if cfg_arc.save_note_to_self && !cancel.is_cancelled() && !hit_flood_wait {
-                match tokio::time::timeout(Duration::from_secs(12), client.get_me()).await {
-                    Ok(Ok(me)) => {
-                        if let Ok(Ok(Some(self_ref))) =
-                            tokio::time::timeout(Duration::from_secs(10), me.to_ref()).await
-                        {
+                let me_opt = tokio::select! {
+                    _ = cancel.cancelled() => None,
+                    r = tokio::time::timeout(Duration::from_secs(12), client.get_me()) => Some(r),
+                };
+                match me_opt {
+                    Some(Ok(Ok(me))) => {
+                        let ref_opt = tokio::select! {
+                            _ = cancel.cancelled() => None,
+                            r = tokio::time::timeout(Duration::from_secs(10), me.to_ref()) => {
+                                r.ok().and_then(|inner| inner.ok()).flatten()
+                            }
+                        };
+                        if let Some(self_ref) = ref_opt {
                             let pool = if cfg_arc.self_messages.is_empty() {
                                 vec!["{今日签到|每日保活|日常记录} · {OK|正常|备忘}".to_string()]
                             } else {
@@ -729,14 +789,16 @@ pub(super) async fn run_warmup(
                             };
                             let raw_text = &pool[rand::rng().random_range(0..pool.len())];
                             let text = render_spintax(raw_text);
-                            match tokio::time::timeout(
-                                Duration::from_secs(15),
-                                client.send_message(self_ref, InputMessage::new().text(text)),
-                            )
-                            .await
-                            {
-                                Ok(Ok(_)) => note_ok = true,
-                                Ok(Err(e)) => {
+                            let send_opt = tokio::select! {
+                                _ = cancel.cancelled() => None,
+                                r = tokio::time::timeout(
+                                    Duration::from_secs(15),
+                                    client.send_message(self_ref, InputMessage::new().text(text)),
+                                ) => Some(r),
+                            };
+                            match send_opt {
+                                Some(Ok(Ok(_))) => note_ok = true,
+                                Some(Ok(Err(e))) => {
                                     if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                                         let msg = safe_invocation_error(&e);
                                         lease.invalidate().await;
@@ -748,11 +810,11 @@ pub(super) async fn run_warmup(
                                         mgr.limiter.defer(&acc.id, "saved_messages", wk);
                                     }
                                 }
-                                Err(_) => {}
+                                _ => {}
                             }
                         }
                     }
-                    Ok(Err(e)) => {
+                    Some(Ok(Err(e))) => {
                         if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                             let msg = safe_invocation_error(&e);
                             lease.invalidate().await;
@@ -762,7 +824,7 @@ pub(super) async fn run_warmup(
                             notes.push(format!("收藏夹: {msg}"));
                         }
                     }
-                    Err(_) => {}
+                    _ => {}
                 }
             }
 
@@ -906,7 +968,24 @@ pub(super) async fn run_warmup(
                 "正在配对互发日常消息",
             );
 
-            let res_a = mgr.acquire_account_session(acc_a, &settings).await;
+            let res_a = tokio::select! {
+                _ = cancel.cancelled() => {
+                    mgr.record_item(
+                        &task_id,
+                        &pkey,
+                        base_seq + p_idx as i64,
+                        &pair_label,
+                        "池内互聊养号",
+                        "未完成",
+                        "互聊阶段已手动停止，可后续断点续跑",
+                    );
+                    let mut t = lock_or_recover(&task_lock);
+                    mgr.recount_task_from_items(&mut t);
+                    mgr.save_task_snapshot(&mut t);
+                    break;
+                }
+                r = mgr.acquire_account_session(acc_a, &settings) => r,
+            };
             if cancel.is_cancelled() {
                 mgr.record_item(
                     &task_id,
@@ -922,7 +1001,24 @@ pub(super) async fn run_warmup(
                 mgr.save_task_snapshot(&mut t);
                 break;
             }
-            let res_b = mgr.acquire_account_session(acc_b, &settings).await;
+            let res_b = tokio::select! {
+                _ = cancel.cancelled() => {
+                    mgr.record_item(
+                        &task_id,
+                        &pkey,
+                        base_seq + p_idx as i64,
+                        &pair_label,
+                        "池内互聊养号",
+                        "未完成",
+                        "互聊阶段已手动停止，可后续断点续跑",
+                    );
+                    let mut t = lock_or_recover(&task_lock);
+                    mgr.recount_task_from_items(&mut t);
+                    mgr.save_task_snapshot(&mut t);
+                    break;
+                }
+                r = mgr.acquire_account_session(acc_b, &settings) => r,
+            };
             if cancel.is_cancelled() {
                 mgr.record_item(
                     &task_id,
@@ -980,42 +1076,55 @@ pub(super) async fn run_warmup(
             let mut cached_ref_b: Option<grammers_session::types::PeerRef> = None;
 
             let mut p2p_cancelled = false;
-            // A -> B（带模拟打字状态与超时护栏）
-            match tokio::time::timeout(
-                Duration::from_secs(15),
-                client_a.resolve_username(&uname_b),
-            )
-            .await
-            {
-                Ok(Ok(Some(peer_b))) => {
-                    if let Ok(Ok(Some(ref_b))) =
-                        tokio::time::timeout(Duration::from_secs(10), peer_b.to_ref()).await
-                    {
+            // A -> B（带模拟打字状态、超时护栏与即时取消响应）
+            let resolve_b_opt = tokio::select! {
+                _ = cancel.cancelled() => { p2p_cancelled = true; None }
+                r = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    client_a.resolve_username(&uname_b),
+                ) => Some(r),
+            };
+            match resolve_b_opt {
+                Some(Ok(Ok(Some(peer_b)))) => {
+                    let ref_b_opt = tokio::select! {
+                        _ = cancel.cancelled() => { p2p_cancelled = true; None }
+                        r = tokio::time::timeout(Duration::from_secs(10), peer_b.to_ref()) => {
+                            r.ok().and_then(|inner| inner.ok()).flatten()
+                        }
+                    };
+                    if let Some(ref_b) = ref_b_opt {
                         cached_ref_b = Some(ref_b);
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(5),
-                            client_a.invoke(&tl::functions::messages::SetTyping {
-                                peer: ref_b.into(),
-                                top_msg_id: None,
-                                action: tl::enums::SendMessageAction::SendMessageTypingAction,
-                            }),
-                        )
-                        .await;
-                        let typing_ms = rand::rng().random_range(1500..=3200);
+                        let typing_req_a = tl::functions::messages::SetTyping {
+                            peer: ref_b.into(),
+                            top_msg_id: None,
+                            action: tl::enums::SendMessageAction::SendMessageTypingAction,
+                        };
                         tokio::select! {
                             _ = cancel.cancelled() => { p2p_cancelled = true; }
-                            _ = tokio::time::sleep(Duration::from_millis(typing_ms)) => {}
+                            _ = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                client_a.invoke(&typing_req_a),
+                            ) => {}
+                        }
+                        if !p2p_cancelled {
+                            let typing_ms = rand::rng().random_range(1500..=3200);
+                            tokio::select! {
+                                _ = cancel.cancelled() => { p2p_cancelled = true; }
+                                _ = tokio::time::sleep(Duration::from_millis(typing_ms)) => {}
+                            }
                         }
                         if !p2p_cancelled {
                             let msg_a = render_spintax(&p2p_pool[rand::rng().random_range(0..p2p_pool.len())]);
-                            match tokio::time::timeout(
-                                Duration::from_secs(15),
-                                client_a.send_message(ref_b, InputMessage::new().text(msg_a)),
-                            )
-                            .await
-                            {
-                                Ok(Ok(_)) => exchanged += 1,
-                                Ok(Err(e)) => {
+                            let send_a_opt = tokio::select! {
+                                _ = cancel.cancelled() => { p2p_cancelled = true; None }
+                                r = tokio::time::timeout(
+                                    Duration::from_secs(15),
+                                    client_a.send_message(ref_b, InputMessage::new().text(msg_a)),
+                                ) => Some(r),
+                            };
+                            match send_a_opt {
+                                Some(Ok(Ok(_))) => exchanged += 1,
+                                Some(Ok(Err(e))) => {
                                     let err_msg = safe_invocation_error(&e);
                                     mgr.record_account_runtime_issue_from_note(&acc_a.id, &err_msg);
                                     if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
@@ -1025,12 +1134,13 @@ pub(super) async fn run_warmup(
                                     }
                                     err_detail = err_msg;
                                 }
-                                Err(_) => err_detail = "发送超时".into(),
+                                Some(Err(_)) => err_detail = "发送超时".into(),
+                                None => {}
                             }
                         }
                     }
                 }
-                Ok(Err(e)) => {
+                Some(Ok(Err(e))) => {
                     let err_msg = safe_invocation_error(&e);
                     mgr.record_account_runtime_issue_from_note(&acc_a.id, &err_msg);
                     if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
@@ -1051,48 +1161,69 @@ pub(super) async fn run_warmup(
                     _ = tokio::time::sleep(Duration::from_millis(think_ms)) => {}
                 }
                 if !p2p_cancelled {
-                    match tokio::time::timeout(
-                        Duration::from_secs(15),
-                        client_b.resolve_username(&uname_a),
-                    )
-                    .await
-                    {
-                        Ok(Ok(Some(peer_a))) => {
-                            if let Ok(Ok(Some(ref_a))) =
-                                tokio::time::timeout(Duration::from_secs(10), peer_a.to_ref()).await
-                            {
-                                let _ = mark_dialog_read(&client_b, ref_a).await;
-                                let _ = tokio::time::timeout(
-                                    Duration::from_secs(5),
-                                    client_b.invoke(&tl::functions::messages::SetTyping {
+                    let resolve_a_opt = tokio::select! {
+                        _ = cancel.cancelled() => { p2p_cancelled = true; None }
+                        r = tokio::time::timeout(
+                            Duration::from_secs(15),
+                            client_b.resolve_username(&uname_a),
+                        ) => Some(r),
+                    };
+                    match resolve_a_opt {
+                        Some(Ok(Ok(Some(peer_a)))) => {
+                            let ref_a_opt = tokio::select! {
+                                _ = cancel.cancelled() => { p2p_cancelled = true; None }
+                                r = tokio::time::timeout(Duration::from_secs(10), peer_a.to_ref()) => {
+                                    r.ok().and_then(|inner| inner.ok()).flatten()
+                                }
+                            };
+                            if let Some(ref_a) = ref_a_opt {
+                                tokio::select! {
+                                    _ = cancel.cancelled() => { p2p_cancelled = true; }
+                                    _ = mark_dialog_read(&client_b, ref_a) => {}
+                                }
+                                if !p2p_cancelled {
+                                    let typing_req_b = tl::functions::messages::SetTyping {
                                         peer: ref_a.into(),
                                         top_msg_id: None,
                                         action: tl::enums::SendMessageAction::SendMessageTypingAction,
-                                    }),
-                                )
-                                .await;
-                                let typing_ms = rand::rng().random_range(1500..=3000);
-                                tokio::select! {
-                                    _ = cancel.cancelled() => { p2p_cancelled = true; }
-                                    _ = tokio::time::sleep(Duration::from_millis(typing_ms)) => {}
+                                    };
+                                    tokio::select! {
+                                        _ = cancel.cancelled() => { p2p_cancelled = true; }
+                                        _ = tokio::time::timeout(
+                                            Duration::from_secs(5),
+                                            client_b.invoke(&typing_req_b),
+                                        ) => {}
+                                    }
+                                }
+                                if !p2p_cancelled {
+                                    let typing_ms = rand::rng().random_range(1500..=3000);
+                                    tokio::select! {
+                                        _ = cancel.cancelled() => { p2p_cancelled = true; }
+                                        _ = tokio::time::sleep(Duration::from_millis(typing_ms)) => {}
+                                    }
                                 }
                                 if !p2p_cancelled {
                                     let msg_b = render_spintax(
                                         &p2p_pool[rand::rng().random_range(0..p2p_pool.len())],
                                     );
-                                    match tokio::time::timeout(
-                                        Duration::from_secs(15),
-                                        client_b.send_message(ref_a, InputMessage::new().text(msg_b)),
-                                    )
-                                    .await
-                                    {
-                                        Ok(Ok(_)) => {
+                                    let send_b_opt = tokio::select! {
+                                        _ = cancel.cancelled() => { p2p_cancelled = true; None }
+                                        r = tokio::time::timeout(
+                                            Duration::from_secs(15),
+                                            client_b.send_message(ref_a, InputMessage::new().text(msg_b)),
+                                        ) => Some(r),
+                                    };
+                                    match send_b_opt {
+                                        Some(Ok(Ok(_))) => {
                                             exchanged += 1;
                                             if let Some(rb) = cached_ref_b {
-                                                let _ = mark_dialog_read(&client_a, rb).await;
+                                                tokio::select! {
+                                                    _ = cancel.cancelled() => { p2p_cancelled = true; }
+                                                    _ = mark_dialog_read(&client_a, rb) => {}
+                                                }
                                             }
                                         }
-                                        Ok(Err(e)) => {
+                                        Some(Ok(Err(e))) => {
                                             let err_msg = safe_invocation_error(&e);
                                             mgr.record_account_runtime_issue_from_note(&acc_b.id, &err_msg);
                                             if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
@@ -1101,12 +1232,12 @@ pub(super) async fn run_warmup(
                                                 mgr.limiter.defer(&acc_b.id, &uname_a, wk);
                                             }
                                         }
-                                        Err(_) => {}
+                                        _ => {}
                                     }
                                 }
                             }
                         }
-                        Ok(Err(e)) => {
+                        Some(Ok(Err(e))) => {
                             let err_msg = safe_invocation_error(&e);
                             mgr.record_account_runtime_issue_from_note(&acc_b.id, &err_msg);
                             if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {

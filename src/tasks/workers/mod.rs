@@ -18,11 +18,13 @@ mod relay_tasks;
 mod warmup_tasks;
 
 #[cfg(test)]
-pub(crate) use account_tasks::{restriction_check_final_status, seed_username_check_state};
+pub(crate) use account_tasks::{
+    restriction_check_final_status, security_harden_item_outcome, seed_username_check_state,
+};
 #[cfg(test)]
 pub(crate) use group_tasks::sync_groups_item_outcome;
 #[cfg(test)]
-pub(crate) use profile_tasks::profile_edit_summary_state;
+pub(crate) use profile_tasks::{profile_edit_summary_state, run_profile_edit};
 
 pub use auto_reply_tasks::{
     AutoReplyTaskConfig, load_auto_reply_rule_stats, match_group_auto_reply_rule,

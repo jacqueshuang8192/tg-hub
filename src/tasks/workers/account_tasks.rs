@@ -143,7 +143,42 @@ pub(super) async fn run_login_check(
 
             let label = acc.display_label();
             mgr.record_item(&task_id, &key, idx as i64, &label, "登录检测", "执行中", "正在连接并验证登录");
-            let res = check_account_login(&acc, &settings, &mgr.history_pool).await;
+            let check_opt = tokio::select! {
+                _ = cancel.cancelled() => None,
+                r = check_account_login(&acc, &settings, &mgr.history_pool) => Some(r),
+            };
+            let Some(res) = check_opt else {
+                mgr.record_item(
+                    &task_id,
+                    &key,
+                    idx as i64,
+                    &label,
+                    "登录检测",
+                    "未完成",
+                    "登录检测已手动停止，可后续断点续跑",
+                );
+                let mut t = lock_or_recover(&task_lock);
+                mgr.recount_task_from_items(&mut t);
+                t.summary = format!("已检测 {} / {} 个账号", t.processed, t.total);
+                mgr.save_task_snapshot(&mut t);
+                return;
+            };
+            if cancel.is_cancelled() {
+                mgr.record_item(
+                    &task_id,
+                    &key,
+                    idx as i64,
+                    &label,
+                    "登录检测",
+                    "未完成",
+                    "登录检测已手动停止，可后续断点续跑",
+                );
+                let mut t = lock_or_recover(&task_lock);
+                mgr.recount_task_from_items(&mut t);
+                t.summary = format!("已检测 {} / {} 个账号", t.processed, t.total);
+                mgr.save_task_snapshot(&mut t);
+                return;
+            }
 
             // 回写前重读最新记录：若体检期间账号已被用户删除，绝不通过 upsert 将僵尸记录复活回库
             let log_phone = if let Ok(Some(mut fresh_acc)) = mgr.storage.get_account(&aid) {
@@ -645,6 +680,33 @@ pub(super) async fn run_proxy_check(
 
 // ---------- 5. Batch Security Hardening (Privacy / Kick Devices / 2FA) ----------
 
+/// 汇总单账号安全加固的执行状态与说明（中途取消必记「未完成」便于断点续跑，避免被误判为「失败」）。
+pub(crate) fn security_harden_item_outcome(
+    cancelled_mid_account: bool,
+    ok_parts: &[String],
+    err_parts: &[String],
+) -> (&'static str, String) {
+    if cancelled_mid_account {
+        (
+            "未完成",
+            if ok_parts.is_empty() {
+                "已手动停止，未执行后续加固步骤".to_string()
+            } else {
+                format!("已手动停止（已完成：{}，后续步骤未执行）", ok_parts.join("、"))
+            },
+        )
+    } else if err_parts.is_empty() {
+        ("成功", format!("已完成：{}", ok_parts.join("、")))
+    } else if ok_parts.is_empty() {
+        ("失败", err_parts.join("；"))
+    } else {
+        (
+            "失败",
+            format!("部分成功（{}）；失败：{}", ok_parts.join("、"), err_parts.join("；")),
+        )
+    }
+}
+
 /// 执行批量账号安全加固任务（隐藏手机号、禁止陌生人拉群、隐藏上线时间、踢出其他设备、统一设 2FA 云密码）。
 pub(super) async fn run_security_harden(
     mgr: &Arc<TaskManager>,
@@ -742,43 +804,24 @@ pub(super) async fn run_security_harden(
                 || cfg_arc.hide_last_seen
                 || cfg_arc.hide_forwards
             {
-                match apply_account_privacy(
-                    acc,
-                    &settings,
-                    &mgr.history_pool,
-                    cfg_arc.hide_phone,
-                    cfg_arc.restrict_group_invite,
-                    cfg_arc.hide_last_seen,
-                    cfg_arc.hide_forwards,
-                )
-                .await
-                {
-                    Ok(applied) => ok_parts.extend(applied),
-                    Err(e) => {
-                        let msg = e.to_string();
-                        mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
-                        let issue = crate::tasks::classify_runtime_issue_from_note(&msg);
-                        if matches!(
-                            issue,
-                            Some(
-                                crate::tasks::AccountRuntimeIssue::AuthInvalid
-                                    | crate::tasks::AccountRuntimeIssue::Frozen
-                            )
-                        ) {
-                            mgr.invalidate_account_session(&acc.id).await;
-                            account_fatal = true;
-                        }
-                        err_parts.push(msg);
+                let priv_opt = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        cancelled_mid_account = true;
+                        None
                     }
-                }
-            }
-
-            if !account_fatal && cfg_arc.kick_other_devices {
-                if cancel.is_cancelled() {
-                    cancelled_mid_account = true;
-                } else {
-                    match kick_account_devices(acc, &settings, &mgr.history_pool, None).await {
-                        Ok(()) => ok_parts.push("踢出其他设备".to_string()),
+                    r = apply_account_privacy(
+                        acc,
+                        &settings,
+                        &mgr.history_pool,
+                        cfg_arc.hide_phone,
+                        cfg_arc.restrict_group_invite,
+                        cfg_arc.hide_last_seen,
+                        cfg_arc.hide_forwards,
+                    ) => Some(r),
+                };
+                if let Some(priv_res) = priv_opt {
+                    match priv_res {
+                        Ok(applied) => ok_parts.extend(applied),
                         Err(e) => {
                             let msg = e.to_string();
                             mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
@@ -793,7 +836,42 @@ pub(super) async fn run_security_harden(
                                 mgr.invalidate_account_session(&acc.id).await;
                                 account_fatal = true;
                             }
-                            err_parts.push(format!("踢设备失败: {msg}"));
+                            err_parts.push(msg);
+                        }
+                    }
+                }
+            }
+
+            if !account_fatal && !cancelled_mid_account && cfg_arc.kick_other_devices {
+                if cancel.is_cancelled() {
+                    cancelled_mid_account = true;
+                } else {
+                    let kick_opt = tokio::select! {
+                        _ = cancel.cancelled() => {
+                            cancelled_mid_account = true;
+                            None
+                        }
+                        r = kick_account_devices(acc, &settings, &mgr.history_pool, None) => Some(r),
+                    };
+                    if let Some(kick_res) = kick_opt {
+                        match kick_res {
+                            Ok(()) => ok_parts.push("踢出其他设备".to_string()),
+                            Err(e) => {
+                                let msg = e.to_string();
+                                mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
+                                let issue = crate::tasks::classify_runtime_issue_from_note(&msg);
+                                if matches!(
+                                    issue,
+                                    Some(
+                                        crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                            | crate::tasks::AccountRuntimeIssue::Frozen
+                                    )
+                                ) {
+                                    mgr.invalidate_account_session(&acc.id).await;
+                                    account_fatal = true;
+                                }
+                                err_parts.push(format!("踢设备失败: {msg}"));
+                            }
                         }
                     }
                 }
@@ -803,54 +881,44 @@ pub(super) async fn run_security_harden(
                 if cancel.is_cancelled() {
                     cancelled_mid_account = true;
                 } else if let Some((ref cur_pw, ref new_pw)) = *creds_arc {
-                    match update_twofa_password(
-                        acc,
-                        &settings,
-                        &mgr.history_pool,
-                        cur_pw,
-                        new_pw,
-                        &cfg_arc.twofa_hint,
-                    )
-                    .await
-                    {
-                        Ok(()) => ok_parts.push("更新 2FA 密码".to_string()),
-                        Err(e) => {
-                            let msg = e.to_string();
-                            mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
-                            if matches!(
-                                crate::tasks::classify_runtime_issue_from_note(&msg),
-                                Some(
-                                    crate::tasks::AccountRuntimeIssue::AuthInvalid
-                                        | crate::tasks::AccountRuntimeIssue::Frozen
-                                )
-                            ) {
-                                mgr.invalidate_account_session(&acc.id).await;
+                    let twofa_opt = tokio::select! {
+                        _ = cancel.cancelled() => {
+                            cancelled_mid_account = true;
+                            None
+                        }
+                        r = update_twofa_password(
+                            acc,
+                            &settings,
+                            &mgr.history_pool,
+                            cur_pw,
+                            new_pw,
+                            &cfg_arc.twofa_hint,
+                        ) => Some(r),
+                    };
+                    if let Some(twofa_res) = twofa_opt {
+                        match twofa_res {
+                            Ok(()) => ok_parts.push("更新 2FA 密码".to_string()),
+                            Err(e) => {
+                                let msg = e.to_string();
+                                mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
+                                if matches!(
+                                    crate::tasks::classify_runtime_issue_from_note(&msg),
+                                    Some(
+                                        crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                            | crate::tasks::AccountRuntimeIssue::Frozen
+                                    )
+                                ) {
+                                    mgr.invalidate_account_session(&acc.id).await;
+                                }
+                                err_parts.push(format!("2FA 失败: {msg}"));
                             }
-                            err_parts.push(format!("2FA 失败: {msg}"));
                         }
                     }
                 }
             }
 
-            let (state, note) = if cancelled_mid_account {
-                (
-                    "未完成",
-                    if ok_parts.is_empty() {
-                        "已手动停止，未执行后续加固步骤".to_string()
-                    } else {
-                        format!("已手动停止（已完成：{}，后续步骤未执行）", ok_parts.join("、"))
-                    },
-                )
-            } else if err_parts.is_empty() {
-                ("成功", format!("已完成：{}", ok_parts.join("、")))
-            } else if ok_parts.is_empty() {
-                ("失败", err_parts.join("；"))
-            } else {
-                (
-                    "失败",
-                    format!("部分成功（{}）；失败：{}", ok_parts.join("、"), err_parts.join("；")),
-                )
-            };
+            let (state, note) =
+                security_harden_item_outcome(cancelled_mid_account, &ok_parts, &err_parts);
 
             mgr.record_item(&task_id, &key, idx as i64, &label, "安全加固", state, &note);
             mgr.append_log(&acc.phone, "批量安全加固", state, &note);
