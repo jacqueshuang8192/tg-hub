@@ -1389,7 +1389,7 @@ pub fn select_due_silent_lead_targets(
         Some(clean_tag)
     };
     let entries = storage
-        .list_leads(tag_opt, Some("contacted"), None, 5000)
+        .list_leads(tag_opt, Some("contacted"), None, 50_000)
         .unwrap_or_default();
     let dedup_map = if !entries.is_empty() {
         let ids: Vec<i64> = entries.iter().map(|e| e.user_id).collect();

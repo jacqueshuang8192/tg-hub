@@ -483,9 +483,43 @@ function validateBroadcastTiming(): string | null {
   return null
 }
 
+function validateBroadcastContentClient(): string | null {
+  if (mode.value === 'text') {
+    if (!text.value.trim()) return '请输入要群发的文字内容'
+  } else if (mode.value === 'photo') {
+    if (uploadedImages.value.length === 0) return '请先上传至少一张群发配图'
+  } else if (mode.value === 'document') {
+    if (!uploadedMedia.value) return '请先上传要发送的视频、PDF 或文档附件'
+  } else if (mode.value === 'forward') {
+    if (!link.value.trim()) return '请输入要转发的频道或群组消息链接'
+  }
+  if (mode.value !== 'forward') {
+    if (textUtf16Len.value > textUtf16Limit.value) {
+      return `主文案长度 (${textUtf16Len.value}) 超过 Telegram 上限（${textUtf16Limit.value} UTF-16），请精简后再发`
+    }
+    if (overLimitAltCount.value > 0) {
+      return `有 ${overLimitAltCount.value} 条轮播候选文案超过 ${textUtf16Limit.value} 字符上限，请精简后再发`
+    }
+  }
+  return null
+}
+
+function formatAutoDeleteLabel(secs: number): string {
+  if (secs < 60) return `${secs} 秒`
+  const m = Math.floor(secs / 60)
+  const rem = secs % 60
+  return rem === 0 ? `${m} 分钟` : `${m} 分 ${rem} 秒`
+}
+
+function removeBroadcastTarget(idx: number) {
+  targets.value.splice(idx, 1)
+}
+
 async function createTask() {
   if (creatingTask.value) return
   if (targets.value.length === 0) return toast('请先选择发送账号与已加入群组 / 频道', 'error')
+  const contentErr = validateBroadcastContentClient()
+  if (contentErr) return toast(contentErr, 'error')
   const timingErr = validateBroadcastTiming()
   if (timingErr) return toast(timingErr, 'error')
   const payload = buildBroadcastPayload()
@@ -511,7 +545,7 @@ async function createTask() {
   if (payload.pin_after_send) extraFlags.push('发后静默置顶')
   if (payload.dedup_group_across_accounts) extraFlags.push('跨号同群防撞车轮发')
   if (payload.auto_delete_after_secs > 0) {
-    extraFlags.push(`发后 ${Math.round(payload.auto_delete_after_secs / 60)} 分钟定时自毁`)
+    extraFlags.push(`发后 ${formatAutoDeleteLabel(payload.auto_delete_after_secs)}定时自毁`)
   }
   if (payload.daily_limit_per_account > 0) extraFlags.push(`单号日上限 ${payload.daily_limit_per_account} 条`)
   if (payload.standby_tag) extraFlags.push(`热备池 #${payload.standby_tag}`)
@@ -549,6 +583,8 @@ function openScheduleModal() {
 
 async function submitSchedule() {
   if (schedBusy.value) return
+  const contentErr = validateBroadcastContentClient()
+  if (contentErr) return toast(contentErr, 'error')
   const timingErr = validateBroadcastTiming()
   if (timingErr) return toast(timingErr, 'error')
   schedBusy.value = true
@@ -698,9 +734,22 @@ async function del(id: string) {
           <span class="tabular-nums font-semibold text-[var(--ink)]">
             已选 {{ targetAccountsCount }} 个账号、{{ targets.length }} 个目标：
           </span>
-          <span v-for="(t, i) in targets.slice(0, 10)" :key="i" class="badge badge-blue">
-            {{ t.account_label }} → {{ t.group_title }}
-            <template v-if="t.topic_id"> #{{ t.topic_id }}</template>
+          <span
+            v-for="(t, i) in targets.slice(0, 10)"
+            :key="`${t.account_id}_${t.group_id}_${t.topic_id ?? 0}_${i}`"
+            class="badge badge-blue inline-flex items-center gap-1"
+          >
+            <span>
+              {{ t.account_label }} → {{ t.group_title }}<template v-if="t.topic_id"> #{{ t.topic_id }}</template>
+            </span>
+            <button
+              type="button"
+              class="cursor-pointer rounded-full opacity-70 transition-opacity hover:opacity-100"
+              title="移除此目标"
+              @click="removeBroadcastTarget(i)"
+            >
+              <X class="h-3 w-3" />
+            </button>
           </span>
           <span v-if="targets.length > 10" class="text-[var(--muted)]">…等共 {{ targets.length }} 个</span>
           <button

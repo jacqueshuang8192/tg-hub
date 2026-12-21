@@ -28411,3 +28411,173 @@ async fn test_r169_growth_parsers_engage_cancel_and_zero_prob_guard() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r170_broadcast_interval_max_respects_explicit_fixed_interval_and_trims_targets() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::broadcast::{
+        CreateBroadcastReq, create_task, resolve_broadcast_interval_max,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, BroadcastContent, BroadcastTarget};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. 纯函数校验：仅当同时未传 interval 与 interval_max 时继承全局默认上限
+    assert_eq!(resolve_broadcast_interval_max(None, None, Some(20)), Some(20));
+    assert_eq!(resolve_broadcast_interval_max(Some(30), None, Some(20)), None);
+    assert_eq!(resolve_broadcast_interval_max(Some(30), Some(45), Some(20)), Some(45));
+    assert_eq!(resolve_broadcast_interval_max(None, Some(25), Some(20)), Some(25));
+
+    // 2. 端到端校验：全局 send_interval_max = Some(15)，调用方显式传固定间隔 30s 且带空格 account_id，可正常建任务且 interval_max 为 null
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r170_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18170,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "round170_test_secret_1234567890123456".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("tg_panel.sqlite3"),
+            tmp.join("detection_sent.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let mut sets = storage.get_settings().unwrap();
+    sets.send_interval = 10;
+    sets.send_interval_max = Some(15);
+    storage.save_settings(&sets).unwrap();
+
+    let now = now_str();
+    storage
+        .upsert_account(&AccountRecord {
+            id: "acc-r170".into(),
+            session_path: tmp.join("missing_r170.session").to_string_lossy().to_string(),
+            json_path: String::new(),
+            phone: "+8613800001700".into(),
+            fingerprint: "fp170".into(),
+            name: "Broadcaster".into(),
+            username: "broadcaster170".into(),
+            status: "登录有效".into(),
+            about: None,
+            restriction_status: String::new(),
+            restriction_checked_at: String::new(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            connection: AccountConnection::default(),
+            remark: String::new(),
+            is_master: false,
+            tags: vec![],
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .unwrap();
+
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks: Arc::clone(&tasks),
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    let Json(task) = create_task(
+        State(state),
+        Extension(admin),
+        Json(CreateBroadcastReq {
+            name: Some("固定间隔测试".into()),
+            targets: vec![BroadcastTarget {
+                account_id: "  acc-r170  ".into(),
+                account_label: "Broadcaster".into(),
+                group_id: -1001234567890,
+                group_title: "测试群".into(),
+                group_type: "超级群".into(),
+                peer_kind: "channel".into(),
+                access_hash: None,
+                topic_id: None,
+            }],
+            content: BroadcastContent {
+                kind: "text".into(),
+                text: "Hello broadcast".into(),
+                image_path: None,
+                image_paths: vec![],
+                file_path: None,
+                file_name: String::new(),
+                link: String::new(),
+                parse_mode: "plain".into(),
+                drop_author: false,
+                no_webpage: false,
+                silent: false,
+            },
+            interval: Some(30),
+            interval_max: None,
+            rounds: Some(1),
+            round_interval: Some(60),
+            auto_leave: false,
+            concurrency: Some(1),
+            active_start: None,
+            active_end: None,
+            slowmode_skip_secs: None,
+            shuffle_targets: false,
+            alt_texts: vec![],
+            delete_previous: false,
+            dedup_group_across_accounts: false,
+            auto_delete_after_secs: 0,
+            daily_limit_per_account: 0,
+            standby_tag: String::new(),
+            pin_after_send: false,
+            pin_silent: true,
+        }),
+    )
+    .await
+    .unwrap();
+    let _ = tasks.stop_task(&task.id);
+    assert_eq!(task.config["interval"], 30);
+    assert!(task.config["interval_max"].is_null());
+    assert_eq!(task.config["targets"][0]["account_id"], "acc-r170");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -191,6 +191,24 @@ fn default_pin_silent_req() -> bool {
     true
 }
 
+/// 解析群发随机发送间隔上限：
+/// - 显式传入 `req_interval_max` 时始终采用传入值；
+/// - 仅在调用方同时未传 `req_interval` 与 `req_interval_max` 时，才回退继承全局 `settings.send_interval_max`；
+/// - 若调用方显式指定固定间隔 `req_interval = Some(x)` 且未填 `req_interval_max`，绝不复活更小的全局默认上限导致误报 400。
+pub(crate) fn resolve_broadcast_interval_max(
+    req_interval: Option<u64>,
+    req_interval_max: Option<u64>,
+    default_max: Option<u64>,
+) -> Option<u64> {
+    if req_interval_max.is_some() {
+        req_interval_max
+    } else if req_interval.is_none() {
+        default_max
+    } else {
+        None
+    }
+}
+
 pub async fn create_task(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -202,7 +220,32 @@ pub async fn create_task(
     if req.targets.len() > 10_000 {
         return Err(AppError::bad_request("单次群发任务最多支持 10000 个目标，请分批创建。"));
     }
-    let target_acc_ids: Vec<String> = req.targets.iter().map(|t| t.account_id.clone()).collect();
+    let mut seen_targets = std::collections::HashSet::new();
+    let targets: Vec<BroadcastTarget> = req
+        .targets
+        .into_iter()
+        .map(|mut t| {
+            t.account_id = t.account_id.trim().to_string();
+            if t.topic_id.is_some_and(|v| v <= 0) {
+                t.topic_id = None;
+            }
+            t
+        })
+        .filter(|t| {
+            !t.account_id.is_empty()
+                && seen_targets.insert((t.account_id.clone(), t.group_id, t.topic_id))
+        })
+        .take(10_000)
+        .collect();
+    if targets.is_empty() {
+        return Err(AppError::bad_request("请先选择账号与已加入的群组 / 频道。"));
+    }
+    let mut seen_acc = std::collections::HashSet::new();
+    let target_acc_ids: Vec<String> = targets
+        .iter()
+        .filter(|t| seen_acc.insert(t.account_id.as_str()))
+        .map(|t| t.account_id.clone())
+        .collect();
     principal.ensure_account_ids_access(&state.storage, &target_acc_ids)?;
     validate_broadcast_content(&req.content, true)?;
     crate::config::validate_content_upload_paths(&state.config.uploads_dir(), &req.content)?;
@@ -211,7 +254,8 @@ pub async fn create_task(
     if !(1..=86400).contains(&interval) {
         return Err(AppError::bad_request("发送间隔必须为 1–86400 秒。"));
     }
-    let interval_max = req.interval_max.or(settings.send_interval_max);
+    let interval_max =
+        resolve_broadcast_interval_max(req.interval, req.interval_max, settings.send_interval_max);
     if let Some(mx) = interval_max {
         if mx < interval || mx > 86400 {
             return Err(AppError::bad_request("随机间隔上限必须不小于下限且不超过 86400 秒。"));
@@ -268,26 +312,6 @@ pub async fn create_task(
                 idx + 1
             )));
         }
-    }
-    let mut seen_targets = std::collections::HashSet::new();
-    let targets: Vec<BroadcastTarget> = req
-        .targets
-        .into_iter()
-        .map(|mut t| {
-            t.account_id = t.account_id.trim().to_string();
-            if t.topic_id.is_some_and(|v| v <= 0) {
-                t.topic_id = None;
-            }
-            t
-        })
-        .filter(|t| {
-            !t.account_id.is_empty()
-                && seen_targets.insert((t.account_id.clone(), t.group_id, t.topic_id))
-        })
-        .take(10_000)
-        .collect();
-    if targets.is_empty() {
-        return Err(AppError::bad_request("请先选择账号与已加入的群组 / 频道。"));
     }
     let total = if rounds == 0 {
         targets.len()
