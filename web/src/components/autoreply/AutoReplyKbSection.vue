@@ -7,6 +7,7 @@
  */
 import { computed, onMounted, ref } from 'vue'
 import {
+  ArrowRightLeft,
   BookOpen,
   Copy,
   Download,
@@ -16,6 +17,7 @@ import {
   Power,
   Search,
   Sparkles,
+  Tag,
   Trash2,
   Upload,
   X,
@@ -40,10 +42,19 @@ const kbEnabled = ref(true)
 const kbSaving = ref(false)
 const kbBusyId = ref('')
 const kbBatchToggling = ref(false)
+const kbBatchDeleting = ref(false)
+const selectedKbIds = ref<string[]>([])
 const kbSearch = ref('')
 const kbStatusFilter = ref<'all' | 'enabled' | 'always' | 'disabled'>('all')
 const kbCategoryFilter = ref('')
 const canEditKb = computed(() => store.role !== 'support')
+
+// 知识库分类治理弹窗状态
+const showKbCatModal = ref(false)
+const kbCatAction = ref<'rename' | 'delete'>('rename')
+const kbCatSource = ref('')
+const kbCatTarget = ref('')
+const kbCatBusy = ref(false)
 
 // 知识库批量导入弹窗状态
 const showKbImportModal = ref(false)
@@ -52,9 +63,10 @@ const kbImportCategory = ref('产品与定价')
 const kbImporting = ref(false)
 const kbImportFileInput = ref<HTMLInputElement | null>(null)
 useEscapeKey(
-  () => showKbImportModal.value,
+  () => showKbImportModal.value || showKbCatModal.value,
   () => {
-    showKbImportModal.value = false
+    if (showKbCatModal.value) showKbCatModal.value = false
+    else showKbImportModal.value = false
   },
 )
 
@@ -101,9 +113,136 @@ const filteredKbEntries = computed(() => {
 
 const enabledVisibleKb = computed(() => filteredKbEntries.value.filter((k) => k.enabled))
 const disabledVisibleKb = computed(() => filteredKbEntries.value.filter((k) => !k.enabled))
+const selectedKbIdSet = computed(() => new Set(selectedKbIds.value))
+const visibleSelectedKbEntries = computed(() =>
+  filteredKbEntries.value.filter((k) => selectedKbIdSet.value.has(k.id)),
+)
+const allVisibleKbSelected = computed(
+  () =>
+    filteredKbEntries.value.length > 0 &&
+    filteredKbEntries.value.every((k) => selectedKbIdSet.value.has(k.id)),
+)
 const hasKbFilters = computed(
   () => Boolean(kbSearch.value.trim() || kbStatusFilter.value !== 'all' || kbCategoryFilter.value),
 )
+
+function toggleSelectKb(id: string) {
+  if (selectedKbIdSet.value.has(id)) {
+    selectedKbIds.value = selectedKbIds.value.filter((x) => x !== id)
+  } else {
+    selectedKbIds.value = [...selectedKbIds.value, id]
+  }
+}
+
+function toggleSelectAllVisibleKb() {
+  const visIds = filteredKbEntries.value.map((k) => k.id)
+  if (visIds.length === 0) return
+  if (allVisibleKbSelected.value) {
+    const visSet = new Set(visIds)
+    selectedKbIds.value = selectedKbIds.value.filter((x) => !visSet.has(x))
+  } else {
+    selectedKbIds.value = Array.from(new Set([...selectedKbIds.value, ...visIds]))
+  }
+}
+
+async function batchToggleSelectedKb(enable: boolean) {
+  if (!canEditKb.value || kbBatchToggling.value) return
+  const ids = visibleSelectedKbEntries.value
+    .filter((k) => k.enabled !== enable)
+    .map((k) => k.id)
+  if (ids.length === 0) {
+    return toast(enable ? '所选条目均已处于启用状态' : '所选条目均已处于停用状态', 'info')
+  }
+  kbBatchToggling.value = true
+  try {
+    const res = await api.batchToggleKb(enable, ids)
+    await loadKbEntries(true)
+    toast(
+      `已${enable ? '启用' : '停用'} ${res.updated} 条所选知识库条目`,
+      res.updated > 0 ? 'success' : 'info',
+    )
+  } catch (e: any) {
+    toast(e.message || '批量切换状态失败', 'error')
+  } finally {
+    kbBatchToggling.value = false
+  }
+}
+
+async function batchDeleteSelectedKb() {
+  if (!canEditKb.value || kbBatchDeleting.value) return
+  const targets = visibleSelectedKbEntries.value
+  if (targets.length === 0) return
+  const ok = await askConfirm({
+    title: `批量删除 ${targets.length} 条知识库条目`,
+    message: `确定永久删除已勾选的 ${targets.length} 条企业知识库条目？删除后 AI 自动回复与统一收件箱草稿将不再引用这些知识。`,
+    confirmText: `确认删除 (${targets.length})`,
+    danger: true,
+  })
+  if (!ok) return
+  kbBatchDeleting.value = true
+  try {
+    const ids = targets.map((k) => k.id)
+    const res = await api.batchDeleteKb(ids)
+    if (kbEditingId.value && ids.includes(kbEditingId.value)) resetKbForm()
+    selectedKbIds.value = selectedKbIds.value.filter((id) => !ids.includes(id))
+    await loadKbEntries(true)
+    toast(`已批量删除 ${res.deleted} 条知识库条目`, res.deleted > 0 ? 'success' : 'info')
+  } catch (e: any) {
+    toast(e.message || '批量删除知识库失败', 'error')
+  } finally {
+    kbBatchDeleting.value = false
+  }
+}
+
+function openKbCatModal(presetCategory?: string) {
+  const firstCat = presetCategory || kbCategoryFilter.value || kbCategoriesWithCounts.value[0]?.category || ''
+  kbCatAction.value = 'rename'
+  kbCatSource.value = firstCat
+  kbCatTarget.value = ''
+  showKbCatModal.value = true
+}
+
+async function submitKbCatManage() {
+  if (!canEditKb.value || kbCatBusy.value) return
+  const from = kbCatSource.value.trim()
+  if (!from) return toast('请先选择要操作的原分类', 'error')
+  const to = kbCatTarget.value.trim()
+  if (kbCatAction.value === 'rename') {
+    if (!to) return toast('请输入改名或合并后的目标分类名称', 'error')
+    if (to === from) return toast('目标分类与原分类相同，无需修改', 'error')
+  } else {
+    const ok = await askConfirm({
+      title: `清空知识库分类「${from}」`,
+      message: `确定清空该分类下所有条目的分类标签？知识条目的标题、关键词与正文将被完整保留。`,
+      confirmText: '确认清空分类',
+      danger: true,
+    })
+    if (!ok) return
+  }
+  kbCatBusy.value = true
+  try {
+    const res = await api.manageKbCategory({
+      action: kbCatAction.value,
+      from_category: from,
+      to_category: kbCatAction.value === 'rename' ? to : '',
+    })
+    if (kbCategoryFilter.value && kbCategoryFilter.value.toLowerCase() === from.toLowerCase()) {
+      kbCategoryFilter.value = kbCatAction.value === 'rename' ? res.to_category : ''
+    }
+    showKbCatModal.value = false
+    await loadKbEntries(true)
+    toast(
+      kbCatAction.value === 'rename'
+        ? `已将「${res.from_category}」统一为「${res.to_category}」（更新 ${res.updated} 条条目）`
+        : `已清空 ${res.updated} 条条目的分类「${res.from_category}」`,
+      res.updated > 0 ? 'success' : 'info',
+    )
+  } catch (e: any) {
+    toast(e.message || '知识库分类治理失败', 'error')
+  } finally {
+    kbCatBusy.value = false
+  }
+}
 
 function resetKbFilters() {
   kbSearch.value = ''
@@ -149,6 +288,8 @@ async function loadKbEntries(silent = false) {
     const list = await api.listKb()
     if (seq !== kbLoadSeq) return
     kbEntries.value = list
+    const liveIds = new Set(list.map((k) => k.id))
+    selectedKbIds.value = selectedKbIds.value.filter((id) => liveIds.has(id))
     emit('update:enabled-count', enabledKbCount.value)
   } catch (e: any) {
     if (seq === kbLoadSeq && !silent) toast(e.message || '加载知识库失败', 'error')
@@ -543,6 +684,72 @@ async function runKbTest() {
               >
                 {{ c.category }} <span class="tabular-nums opacity-75">({{ c.count }})</span>
               </button>
+              <button
+                v-if="canEditKb"
+                type="button"
+                class="btn btn-ghost btn-xs !px-1.5 !py-0.5 text-[11px]"
+                title="批量重命名、合并或清空知识库分类"
+                @click="openKbCatModal()"
+              >
+                <Tag class="h-3 w-3" />
+                管理分类
+              </button>
+            </div>
+            <div
+              v-if="canEditKb && filteredKbEntries.length > 0"
+              class="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-1.5"
+            >
+              <label class="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-[var(--ink)]">
+                <input
+                  type="checkbox"
+                  :checked="allVisibleKbSelected"
+                  @change="toggleSelectAllVisibleKb"
+                />
+                <span>
+                  {{
+                    visibleSelectedKbEntries.length > 0
+                      ? `已勾选 ${visibleSelectedKbEntries.length} / ${filteredKbEntries.length} 条`
+                      : `全选当前列表 (${filteredKbEntries.length})`
+                  }}
+                </span>
+              </label>
+              <div v-if="visibleSelectedKbEntries.length > 0" class="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  :disabled="kbBatchToggling || kbBatchDeleting"
+                  @click="batchToggleSelectedKb(true)"
+                >
+                  <Power class="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                  批量启用
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  :disabled="kbBatchToggling || kbBatchDeleting"
+                  @click="batchToggleSelectedKb(false)"
+                >
+                  <Power class="h-3 w-3 text-amber-600 dark:text-amber-400" />
+                  批量停用
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-danger btn-xs"
+                  :disabled="kbBatchToggling || kbBatchDeleting"
+                  @click="batchDeleteSelectedKb"
+                >
+                  <Trash2 class="h-3 w-3" />
+                  {{ kbBatchDeleting ? '删除中…' : `批量删除 (${visibleSelectedKbEntries.length})` }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs"
+                  :disabled="kbBatchDeleting"
+                  @click="selectedKbIds = []"
+                >
+                  取消勾选
+                </button>
+              </div>
             </div>
           </div>
 
@@ -568,6 +775,13 @@ async function runKbTest() {
             >
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex flex-wrap items-center gap-1.5">
+                  <input
+                    v-if="canEditKb"
+                    type="checkbox"
+                    :checked="selectedKbIdSet.has(k.id)"
+                    title="勾选条目用于批量操作"
+                    @change="toggleSelectKb(k.id)"
+                  />
                   <span class="badge badge-gray mono">P{{ k.priority }}</span>
                   <span class="font-semibold text-[var(--ink)]">{{ k.title }}</span>
                   <span v-if="k.category" class="badge badge-blue">{{ k.category }}</span>
@@ -690,6 +904,120 @@ async function runKbTest() {
               {{ kbTestResult.ai_reply }}
             </div>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- AI 知识库分类治理弹窗（重命名 / 合并 / 清空分类） -->
+    <div
+      v-if="showKbCatModal"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="showKbCatModal = false"
+    >
+      <div class="modal-panel w-full max-w-lg space-y-4 p-6">
+        <div class="flex items-start justify-between gap-2">
+          <div>
+            <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">知识库分类治理</h3>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
+              批量重命名、合并重复分类或清空过期分类（不删除条目正文与关键词）。
+            </p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-xs" @click="showKbCatModal = false">
+            <X class="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        <div class="segmented w-fit">
+          <button
+            type="button"
+            class="segmented-btn !px-3 !py-1 !text-xs"
+            :class="{ 'segmented-btn-active': kbCatAction === 'rename' }"
+            @click="kbCatAction = 'rename'"
+          >
+            <ArrowRightLeft class="mr-1 inline h-3 w-3" />
+            改名 / 合并
+          </button>
+          <button
+            type="button"
+            class="segmented-btn !px-3 !py-1 !text-xs"
+            :class="{ 'segmented-btn-active': kbCatAction === 'delete' }"
+            @click="kbCatAction = 'delete'"
+          >
+            <Trash2 class="mr-1 inline h-3 w-3" />
+            清空分类
+          </button>
+        </div>
+
+        <div class="space-y-1.5">
+          <label class="block text-xs font-medium text-[var(--ink-secondary)]">选择原知识库分类</label>
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              v-for="c in kbCategoriesWithCounts"
+              :key="c.category"
+              type="button"
+              class="cursor-pointer rounded-[4px] px-2.5 py-1 text-xs font-medium transition-colors"
+              :class="
+                kbCatSource === c.category
+                  ? 'bg-[var(--accent)] text-white'
+                  : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
+              "
+              @click="kbCatSource = c.category"
+            >
+              {{ c.category }} <span class="tabular-nums opacity-75">({{ c.count }})</span>
+            </button>
+          </div>
+        </div>
+
+        <div v-if="kbCatAction === 'rename'" class="space-y-2">
+          <div>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+              目标分类名称（填写已有分类可一键合并）
+            </label>
+            <input
+              v-model="kbCatTarget"
+              class="input text-xs"
+              maxlength="40"
+              placeholder="输入新的统一分类名称"
+              @keyup.enter="submitKbCatManage"
+            />
+          </div>
+          <div
+            v-if="kbCategoriesWithCounts.filter((c) => c.category !== kbCatSource).length > 0"
+            class="flex flex-wrap items-center gap-1.5 text-[11px]"
+          >
+            <span class="text-[var(--muted)]">快速合并到：</span>
+            <button
+              v-for="c in kbCategoriesWithCounts.filter((x) => x.category !== kbCatSource)"
+              :key="c.category"
+              type="button"
+              class="cursor-pointer rounded-[4px] bg-[var(--surface-alt)] px-2 py-0.5 text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]"
+              @click="kbCatTarget = c.category"
+            >
+              → {{ c.category }}
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-else
+          class="rounded-[6px] border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+        >
+          仅清空所选分类下条目的分类字段，知识标题、检索关键词与正文内容不会被删除。
+        </div>
+
+        <div class="flex justify-end gap-2">
+          <button type="button" class="btn" @click="showKbCatModal = false">取消</button>
+          <button
+            type="button"
+            class="btn"
+            :class="kbCatAction === 'delete' ? 'btn-danger' : 'btn-primary'"
+            :disabled="kbCatBusy || !kbCatSource.trim() || (kbCatAction === 'rename' && !kbCatTarget.trim())"
+            @click="submitKbCatManage"
+          >
+            {{ kbCatBusy ? '处理中…' : kbCatAction === 'delete' ? '确认清空分类' : '确认改名 / 合并' }}
+          </button>
         </div>
       </div>
     </div>

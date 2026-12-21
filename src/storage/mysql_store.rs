@@ -1637,6 +1637,24 @@ impl MysqlStore {
         Ok(conn.affected_rows() > 0)
     }
 
+    pub fn dedup_remove_batch(&self, user_ids: &[i64]) -> AppResult<usize> {
+        if user_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn()?;
+        let mut removed = 0usize;
+        for chunk in user_ids.chunks(500) {
+            let mut tx = conn.start_transaction(TxOpts::default())?;
+            let stmt = tx.prep("DELETE FROM dedup_recipients WHERE user_id=?")?;
+            for &uid in chunk {
+                tx.exec_drop(&stmt, (uid,))?;
+                removed += tx.affected_rows() as usize;
+            }
+            tx.commit()?;
+        }
+        Ok(removed)
+    }
+
     /// 供整库备份导出全量私信防重账本（避免 50,000 行查询上限静默截断）。
     pub fn list_all_dedup_entries(&self) -> AppResult<Vec<DedupEntry>> {
         let mut conn = self.conn()?;

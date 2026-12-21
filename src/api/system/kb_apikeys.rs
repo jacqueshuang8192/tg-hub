@@ -202,6 +202,146 @@ pub async fn batch_toggle_kb(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct BatchDeleteKbReq {
+    pub ids: Vec<String>,
+}
+
+/// 批量删除勾选的 AI 企业知识库条目（单次上限 500 条，写入操作人审计日志）。
+pub async fn batch_delete_kb(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<BatchDeleteKbReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<String> = req
+        .ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+        .collect();
+    if ids.is_empty() {
+        return Err(AppError::bad_request("请先勾选要删除的知识库条目"));
+    }
+    if ids.len() > 500 {
+        return Err(AppError::bad_request("单次批量删除最多支持 500 条知识库条目"));
+    }
+    let storage = state.storage.clone();
+    let deleted = tokio::task::spawn_blocking(move || -> AppResult<usize> {
+        let mut count = 0usize;
+        for id in ids {
+            if storage.delete_kb_entry(&id)? {
+                count += 1;
+            }
+        }
+        Ok(count)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("批量删除知识库线程异常: {e}")))??;
+
+    if deleted > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "批量删除 AI 知识库",
+            "成功",
+            &format!("已批量删除 {deleted} 条企业知识库条目"),
+            &principal.username,
+        );
+    }
+    Ok(Json(json!({ "ok": true, "deleted": deleted })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ManageKbCategoryReq {
+    /// `"rename"`（改名或合并到已有分类）| `"delete"`（清空该分类标签，保留知识条目本身）
+    pub action: String,
+    pub from_category: String,
+    #[serde(default)]
+    pub to_category: String,
+}
+
+/// AI 企业知识库分类全局治理：一键重命名、合并重复分类或清空过期分类（不删除条目内容与关键词）。
+pub async fn manage_kb_category(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<ManageKbCategoryReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let action = match req.action.trim().to_ascii_lowercase().as_str() {
+        "rename" | "merge" => "rename".to_string(),
+        "delete" | "remove" => "delete".to_string(),
+        _ => {
+            return Err(AppError::bad_request(
+                "不支持的知识库分类治理操作，请使用 rename 或 delete",
+            ));
+        }
+    };
+    let from_clean: String = req.from_category.trim().chars().take(40).collect();
+    if from_clean.is_empty() {
+        return Err(AppError::bad_request("请指定要操作的原知识库分类"));
+    }
+    let to_clean: String = if action == "rename" {
+        let t: String = req.to_category.trim().chars().take(40).collect();
+        if t.is_empty() {
+            return Err(AppError::bad_request("请输入改名或合并后的目标分类名称"));
+        }
+        if t == from_clean {
+            return Err(AppError::bad_request("目标分类与原分类完全相同，无需修改"));
+        }
+        t
+    } else {
+        String::new()
+    };
+
+    let storage = state.storage.clone();
+    let from_b = from_clean.clone();
+    let to_b = to_clean.clone();
+    let updated = tokio::task::spawn_blocking(move || -> AppResult<usize> {
+        let entries = storage.list_kb_entries()?;
+        let now = now_str();
+        let mut count = 0usize;
+        for mut entry in entries {
+            let cur = entry.category.trim();
+            if cur.eq_ignore_ascii_case(&from_b) && cur != to_b {
+                entry.category = to_b.clone();
+                entry.updated_at = now.clone();
+                storage.upsert_kb_entry(&entry)?;
+                count += 1;
+            }
+        }
+        Ok(count)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("知识库分类治理线程异常: {e}")))??;
+
+    if updated > 0 {
+        let (op_label, detail) = if action == "rename" {
+            (
+                "全局知识库分类改名/合并",
+                format!("「{from_clean}」→「{to_clean}」，更新 {updated} 条知识条目"),
+            )
+        } else {
+            (
+                "全局清空知识库分类",
+                format!("已从 {updated} 条知识条目清除分类「{from_clean}」"),
+            )
+        };
+        state.tasks.append_audit_log(
+            "-",
+            op_label,
+            "成功",
+            &detail,
+            &principal.username,
+        );
+    }
+
+    Ok(Json(json!({
+        "action": action,
+        "from_category": from_clean,
+        "to_category": to_clean,
+        "updated": updated,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
 struct BulkKbJsonItem {
     #[serde(default)]
     title: String,

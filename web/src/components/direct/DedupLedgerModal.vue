@@ -5,7 +5,7 @@
  * 支持按用户 ID / 状态检索防重记录、导出 CSV、手动粘贴或从 TXT/CSV 文件批量载入黑名单（支持 @用户名自动解析），以及逐条移除记录。
  */
 import { computed, ref, watch } from 'vue'
-import { Ban, Copy, Download, Search, Upload, X } from 'lucide-vue-next'
+import { Ban, Copy, Download, Search, Trash2, Upload, X } from 'lucide-vue-next'
 import { api, type DedupEntry } from '../../api/client'
 import { askConfirm, refreshDashboard, store, toast } from '../../stores/app'
 import { useEscapeKey } from '../../composables/useEscapeKey'
@@ -27,6 +27,8 @@ const dedupLoading = ref(false)
 const blacklistInput = ref('')
 const blacklistBusy = ref(false)
 const removingUserId = ref<number | null>(null)
+const selectedUserIds = ref<number[]>([])
+const batchRemoving = ref(false)
 let dedupLoadSeq = 0
 
 const isAccountScoped = computed(
@@ -37,6 +39,35 @@ const visibleDedupEntries = computed(() => {
   if (dedupStatusFilter.value === 'all') return dedupEntries.value
   return dedupEntries.value.filter((e) => e.status === dedupStatusFilter.value)
 })
+
+const selectedIdSet = computed(() => new Set(selectedUserIds.value))
+const visibleSelectedEntries = computed(() =>
+  visibleDedupEntries.value.filter((e) => selectedIdSet.value.has(e.user_id)),
+)
+const allVisibleSelected = computed(
+  () =>
+    visibleDedupEntries.value.length > 0 &&
+    visibleDedupEntries.value.every((e) => selectedIdSet.value.has(e.user_id)),
+)
+
+function toggleSelectRow(uid: number) {
+  if (selectedIdSet.value.has(uid)) {
+    selectedUserIds.value = selectedUserIds.value.filter((id) => id !== uid)
+  } else {
+    selectedUserIds.value = [...selectedUserIds.value, uid]
+  }
+}
+
+function toggleSelectAllVisible() {
+  const visIds = visibleDedupEntries.value.map((e) => e.user_id)
+  if (visIds.length === 0) return
+  if (allVisibleSelected.value) {
+    const visSet = new Set(visIds)
+    selectedUserIds.value = selectedUserIds.value.filter((id) => !visSet.has(id))
+  } else {
+    selectedUserIds.value = Array.from(new Set([...selectedUserIds.value, ...visIds]))
+  }
+}
 
 const hasActiveDedupFilter = computed(
   () => Boolean(dedupSearch.value.trim()) || dedupStatusFilter.value !== 'all',
@@ -49,6 +80,8 @@ async function loadDedupList() {
     const res = await api.dedupList(dedupSearch.value.trim(), 200, dedupStatusFilter.value)
     if (seq !== dedupLoadSeq) return
     dedupEntries.value = res.entries
+    const liveIds = new Set(res.entries.map((e) => e.user_id))
+    selectedUserIds.value = selectedUserIds.value.filter((id) => liveIds.has(id))
   } catch (e: any) {
     if (seq === dedupLoadSeq) toast(e.message || '读取去重账本失败', 'error')
   } finally {
@@ -80,7 +113,10 @@ function selectDedupStatusFilter(next: 'all' | 'sent' | 'blacklist') {
 watch(
   () => props.open,
   (val) => {
-    if (val) void loadDedupList()
+    if (val) {
+      selectedUserIds.value = []
+      void loadDedupList()
+    }
   },
 )
 
@@ -146,12 +182,44 @@ async function removeDedupItem(entry: DedupEntry) {
   try {
     await api.dedupRemove(entry.user_id)
     dedupEntries.value = dedupEntries.value.filter((e) => e.user_id !== entry.user_id)
+    selectedUserIds.value = selectedUserIds.value.filter((id) => id !== entry.user_id)
     await refreshDashboard()
     toast(`已移除记录 ${entry.user_id}`, 'info')
   } catch (e: any) {
     toast(e.message, 'error')
   } finally {
     removingUserId.value = null
+  }
+}
+
+async function batchRemoveSelectedDedup() {
+  if (isAccountScoped.value || batchRemoving.value) return
+  const targets = visibleSelectedEntries.value
+  if (targets.length === 0) return
+  const blacklistCount = targets.filter((e) => e.status === 'blacklist').length
+  const ok = await askConfirm({
+    title: `批量移出 ${targets.length} 条防重/黑名单记录`,
+    message:
+      blacklistCount > 0
+        ? `当前勾选包含 ${blacklistCount} 条全局黑名单记录。移出后后续私信任务可能重新触达这些用户，确认批量移出？`
+        : `确定将已勾选的 ${targets.length} 条去重记录从账本中移除？移出后这些用户可被后续私信任务重新触达。`,
+    confirmText: `确认移出 (${targets.length})`,
+    danger: true,
+  })
+  if (!ok) return
+  batchRemoving.value = true
+  try {
+    const ids = targets.map((e) => e.user_id)
+    const res = await api.dedupBatchRemove(ids)
+    const removedSet = new Set(ids)
+    dedupEntries.value = dedupEntries.value.filter((e) => !removedSet.has(e.user_id))
+    selectedUserIds.value = selectedUserIds.value.filter((id) => !removedSet.has(id))
+    await refreshDashboard()
+    toast(`已批量移出 ${res.removed} 条防重/黑名单记录`, res.removed > 0 ? 'success' : 'info')
+  } catch (e: any) {
+    toast(e.message || '批量移出失败', 'error')
+  } finally {
+    batchRemoving.value = false
   }
 }
 
@@ -252,6 +320,33 @@ function exportDedupCsv() {
             加入黑名单
           </button>
         </div>
+        <div
+          v-if="!isAccountScoped && visibleSelectedEntries.length > 0"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface)] px-3 py-2 text-xs"
+        >
+          <span class="font-medium text-[var(--ink)]">
+            已勾选 <strong class="tabular-nums">{{ visibleSelectedEntries.length }}</strong> 条记录
+          </span>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="btn btn-danger btn-xs"
+              :disabled="batchRemoving"
+              @click="batchRemoveSelectedDedup"
+            >
+              <Trash2 class="h-3 w-3" />
+              {{ batchRemoving ? '移出中…' : `批量移出 (${visibleSelectedEntries.length})` }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs"
+              :disabled="batchRemoving"
+              @click="selectedUserIds = []"
+            >
+              取消勾选
+            </button>
+          </div>
+        </div>
       </div>
 
       <div class="table-wrap flex-1 overflow-y-auto px-2 py-2">
@@ -259,6 +354,15 @@ function exportDedupCsv() {
         <table v-else class="data-table">
           <thead>
             <tr>
+              <th v-if="!isAccountScoped" class="w-9">
+                <input
+                  type="checkbox"
+                  :checked="allVisibleSelected"
+                  :disabled="visibleDedupEntries.length === 0"
+                  title="全选/取消全选当前列表"
+                  @change="toggleSelectAllVisible"
+                />
+              </th>
               <th>目标用户 ID</th>
               <th>状态</th>
               <th>发送账号 ID</th>
@@ -268,9 +372,16 @@ function exportDedupCsv() {
           </thead>
           <tbody>
             <tr v-if="visibleDedupEntries.length === 0">
-              <td colspan="5" class="py-10 text-center text-xs text-[var(--muted)]">暂无匹配记录</td>
+              <td :colspan="isAccountScoped ? 5 : 6" class="py-10 text-center text-xs text-[var(--muted)]">暂无匹配记录</td>
             </tr>
             <tr v-for="e in visibleDedupEntries" :key="e.user_id">
+              <td v-if="!isAccountScoped">
+                <input
+                  type="checkbox"
+                  :checked="selectedIdSet.has(e.user_id)"
+                  @change="toggleSelectRow(e.user_id)"
+                />
+              </td>
               <td class="mono text-xs font-semibold text-[var(--ink)]">
                 <button
                   type="button"

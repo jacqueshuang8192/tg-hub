@@ -24763,3 +24763,232 @@ async fn test_round148_lead_pool_tag_counts_and_governance() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round149_dedup_batch_remove_and_kb_batch_category_governance() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::direct::{BatchDedupRemoveReq, dedup_batch_remove};
+    use crate::api::system::kb_apikeys::{
+        BatchDeleteKbReq, ManageKbCategoryReq, batch_delete_kb, manage_kb_category,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter, role_allows_route};
+    use crate::config::AppConfig;
+    use crate::models::{KnowledgeBaseEntry, SseEvent};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. 路由级 RBAC：客服角色(support) 禁止调用防重批量移出、知识库批量删除及分类治理
+    assert!(!role_allows_route(
+        "support",
+        "POST",
+        "/api/direct/dedup/batch-remove"
+    ));
+    assert!(!role_allows_route(
+        "support",
+        "POST",
+        "/api/kb/batch-delete"
+    ));
+    assert!(!role_allows_route(
+        "support",
+        "POST",
+        "/api/kb/categories/manage"
+    ));
+    assert!(role_allows_route(
+        "operator",
+        "POST",
+        "/api/kb/batch-delete"
+    ));
+    assert!(role_allows_route(
+        "operator",
+        "POST",
+        "/api/kb/categories/manage"
+    ));
+    assert!(role_allows_route(
+        "operator",
+        "POST",
+        "/api/direct/dedup/batch-remove"
+    ));
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r149_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    let scoped = AuthPrincipal {
+        username: "op_scoped".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["华东组".into()],
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 2. 防重/黑名单账本批量移出：隔离运营禁止，管理员精准删除指定 ID 并保留其余记录
+    assert_eq!(
+        storage.dedup_add_blacklist(&[14901, 14902, 14903]).unwrap(),
+        3
+    );
+    assert!(
+        dedup_batch_remove(
+            State(state.clone()),
+            Extension(scoped),
+            Json(BatchDedupRemoveReq {
+                user_ids: vec![14901, 14902],
+            }),
+        )
+        .await
+        .is_err()
+    );
+    let Json(dedup_res) = dedup_batch_remove(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchDedupRemoveReq {
+            user_ids: vec![14901, 14902, 14902, -5, 999999],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dedup_res["removed"], 2);
+    let remaining_dedup = storage.dedup_list(None, 50).unwrap();
+    assert_eq!(remaining_dedup.len(), 1);
+    assert_eq!(remaining_dedup[0].user_id, 14903);
+
+    // 3. 知识库分类全局改名/合并 + 清空分类（保留正文与关键词）+ 勾选批量删除
+    let now = now_str();
+    let mk_kb = |id: &str, title: &str, cat: &str| KnowledgeBaseEntry {
+        id: id.into(),
+        title: title.into(),
+        category: cat.into(),
+        keywords: vec!["报价".into()],
+        content: format!("标准答案-{id}"),
+        always_include: false,
+        enabled: true,
+        priority: 10,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    storage
+        .upsert_kb_entry(&mk_kb("kb_149_1", "基础报价", "pricing"))
+        .unwrap();
+    storage
+        .upsert_kb_entry(&mk_kb("kb_149_2", "进阶报价", "PRICING"))
+        .unwrap();
+    storage
+        .upsert_kb_entry(&mk_kb("kb_149_3", "售后说明", "售后"))
+        .unwrap();
+
+    // 大小写不敏感统一重命名
+    let Json(cat_ren) = manage_kb_category(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(ManageKbCategoryReq {
+            action: "rename".into(),
+            from_category: "pricing".into(),
+            to_category: "产品与定价".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cat_ren["updated"], 2);
+    let all_kb = storage.list_kb_entries().unwrap();
+    assert_eq!(
+        all_kb
+            .iter()
+            .filter(|k| k.category == "产品与定价")
+            .count(),
+        2
+    );
+
+    // 清空分类保留内容
+    let Json(cat_del) = manage_kb_category(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(ManageKbCategoryReq {
+            action: "delete".into(),
+            from_category: "产品与定价".into(),
+            to_category: String::new(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cat_del["updated"], 2);
+    let k1 = storage
+        .list_kb_entries()
+        .unwrap()
+        .into_iter()
+        .find(|k| k.id == "kb_149_1")
+        .unwrap();
+    assert_eq!(k1.category, "");
+    assert_eq!(k1.content, "标准答案-kb_149_1");
+
+    // 批量删除所选知识库条目
+    let Json(kb_del) = batch_delete_kb(
+        State(state),
+        Extension(admin),
+        Json(BatchDeleteKbReq {
+            ids: vec!["kb_149_1".into(), "kb_149_2".into(), "not_exist".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(kb_del["deleted"], 2);
+    let left_kb = storage.list_kb_entries().unwrap();
+    assert_eq!(left_kb.len(), 1);
+    assert_eq!(left_kb[0].id, "kb_149_3");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

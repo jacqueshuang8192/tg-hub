@@ -3155,3 +3155,47 @@ pub async fn dedup_remove(
     }
     Ok(Json(json!({ "removed": ok })))
 }
+
+#[derive(Debug, Deserialize)]
+pub struct BatchDedupRemoveReq {
+    pub user_ids: Vec<i64>,
+}
+
+/// 批量将勾选的用户 ID 移出全局私信防重与黑名单账本（标签隔离模式禁止操作全局账本）。
+pub async fn dedup_batch_remove(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<BatchDedupRemoveReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "账号标签隔离模式下的子账号不可批量删除全局私信防重与黑名单记录",
+        ));
+    }
+    let mut seen = HashSet::new();
+    let ids: Vec<i64> = req
+        .user_ids
+        .into_iter()
+        .filter(|&uid| uid > 0 && seen.insert(uid))
+        .collect();
+    if ids.is_empty() {
+        return Err(AppError::bad_request("请先勾选要移出的防重记录"));
+    }
+    if ids.len() > 20_000 {
+        return Err(AppError::bad_request("单次最多批量移出 20000 条防重记录"));
+    }
+    let storage = state.storage.clone();
+    let removed = tokio::task::spawn_blocking(move || storage.dedup_remove_batch(&ids))
+        .await
+        .map_err(|e| AppError::internal(format!("批量移出防重账本线程异常: {e}")))??;
+    if removed > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "批量移出防重账本",
+            "成功",
+            &format!("已移出 {removed} 条防重/黑名单记录"),
+            &principal.username,
+        );
+    }
+    Ok(Json(json!({ "removed": removed })))
+}

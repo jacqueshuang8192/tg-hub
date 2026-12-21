@@ -1089,6 +1089,13 @@ impl Storage {
         }
     }
 
+    pub fn dedup_remove_batch(&self, user_ids: &[i64]) -> AppResult<usize> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.dedup_remove_batch(user_ids),
+            DbBackend::Mysql(m) => m.dedup_remove_batch(user_ids),
+        }
+    }
+
     /// 批量查询多个 `user_id` 在私信防重账本中的状态映射（`user_id -> "sent" | "sending" | "blacklist"`），消除列表筛选 N+1 查询。
     pub fn dedup_lookup_statuses(&self, user_ids: &[i64]) -> AppResult<HashMap<i64, String>> {
         match &self.backend {

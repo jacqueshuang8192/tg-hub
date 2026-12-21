@@ -261,6 +261,25 @@ export const api = {
         body: JSON.stringify({ enabled, ids }),
       },
     ),
+  batchDeleteKb: (ids: string[]) =>
+    request<{ ok: boolean; deleted: number }>('/api/kb/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+  manageKbCategory: (payload: {
+    action: 'rename' | 'delete'
+    from_category: string
+    to_category?: string
+  }) =>
+    request<{
+      action: string
+      from_category: string
+      to_category: string
+      updated: number
+    }>('/api/kb/categories/manage', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   saveKb: (payload: {
     id?: string
     title: string
@@ -1681,5 +1700,10 @@ export const api = {
     ),
   dedupRemove: (user_id: number) =>
     request<{ removed: boolean }>(`/api/direct/dedup/${user_id}`, { method: 'DELETE' }),
+  dedupBatchRemove: (user_ids: number[]) =>
+    request<{ removed: number }>('/api/direct/dedup/batch-remove', {
+      method: 'POST',
+      body: JSON.stringify({ user_ids }),
+    }),
 }
 

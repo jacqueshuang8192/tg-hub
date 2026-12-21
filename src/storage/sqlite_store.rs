@@ -2023,6 +2023,23 @@ impl SqliteStore {
         Ok(n > 0)
     }
 
+    pub fn dedup_remove_batch(&self, user_ids: &[i64]) -> AppResult<usize> {
+        if user_ids.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.dedup_conn();
+        let tx = conn.unchecked_transaction()?;
+        let mut removed = 0usize;
+        {
+            let mut stmt = tx.prepare_cached("DELETE FROM recipients WHERE user_id=?1")?;
+            for &uid in user_ids {
+                removed += stmt.execute(params![uid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
     /// 批量查询多个 `user_id` 的防重账本状态映射（每 500 个 ID 一批 `IN (...)`，避免 N+1 锁竞争）。
     pub fn dedup_lookup_statuses(&self, user_ids: &[i64]) -> AppResult<HashMap<i64, String>> {
         let valid_ids: Vec<i64> = user_ids.iter().copied().filter(|&id| id > 0).collect();
