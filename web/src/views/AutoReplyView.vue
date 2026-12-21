@@ -92,7 +92,7 @@ const agentAssignOptions = computed(() => [
   { value: '__round_robin__', label: '均衡轮询派单 (Round-Robin)' },
   ...inboxAgents.value.map((a) => ({
     value: a.username,
-    label: `指定坐席 · @${a.username} (${a.role_label})`,
+    label: `指定坐席 · @${a.username} (${a.role_label}${a.allowed_tags?.length ? ` · #${a.allowed_tags.join(' #')}` : ''})`,
   })),
 ])
 

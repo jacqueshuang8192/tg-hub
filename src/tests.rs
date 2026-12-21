@@ -18731,3 +18731,280 @@ async fn test_round111_autoreply_tenant_aware_assignment_and_proxy_bounds() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round112_inbox_multitenant_assign_save_handover_and_agent_tags() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+
+    use crate::api::AppState;
+    use crate::api::history::{
+        AutoAssignInboxReq, AutoAssignItem, HandoverInboxReq, SaveInboxNoteReq,
+        auto_assign_inbox_dialogs, handover_inbox_dialogs, list_inbox_agents, save_inbox_note,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, DialogNoteRecord, PanelUser};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::{HistoryClientPool, PhoneLoginManager};
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r112_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "round112_test_secret_123456789012345".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let now = now_str();
+    for (id, tag) in [("acc_eu", "EU"), ("acc_asia", "ASIA")] {
+        st.upsert_account(&AccountRecord {
+            id: id.into(),
+            phone: format!("+861380000{id}"),
+            session_path: format!("{id}.session"),
+            json_path: format!("{id}.json"),
+            fingerprint: id.into(),
+            name: id.into(),
+            username: id.into(),
+            status: "可用".into(),
+            about: None,
+            restriction_status: "正常".into(),
+            restriction_note: String::new(),
+            restriction_checked_at: now.clone(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            connection: AccountConnection::default(),
+            remark: String::new(),
+            is_master: false,
+            tags: vec![tag.into()],
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    }
+    for (uname, tags) in [("cs_eu", vec!["EU"]), ("cs_asia", vec!["ASIA"])] {
+        st.upsert_panel_user(&PanelUser {
+            id: format!("u_{uname}"),
+            username: uname.into(),
+            password_hash: "h".into(),
+            role: "support".into(),
+            enabled: true,
+            remark: String::new(),
+            allowed_tags: tags.into_iter().map(String::from).collect(),
+            token_version: 1,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    }
+
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        allowed_tags: vec![],
+        api_key_id: None,
+    };
+
+    // 1. save_inbox_note: 即使未受限主管理员也不能把 EU 账号对话指派给仅有 ASIA 标签的坐席
+    let save_cross = save_inbox_note(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(SaveInboxNoteReq {
+            account_id: "acc_eu".into(),
+            dialog_id: 1001,
+            assignee: "cs_asia".into(),
+            note: "test".into(),
+            status: "following".into(),
+            follow_up_at: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(save_cross.to_string().contains("无权查看账号"));
+
+    let Json(saved_ok) = save_inbox_note(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(SaveInboxNoteReq {
+            account_id: "acc_eu".into(),
+            dialog_id: 1001,
+            assignee: "CS_EU".into(),
+            note: "eu lead".into(),
+            status: "following".into(),
+            follow_up_at: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved_ok.assignee, "cs_eu");
+
+    // 2. auto_assign_inbox_dialogs: 跨租户混合批派自动按账号标签路由到同组坐席，绝不串组
+    let Json(auto_res) = auto_assign_inbox_dialogs(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(AutoAssignInboxReq {
+            items: vec![
+                AutoAssignItem {
+                    account_id: "acc_eu".into(),
+                    dialog_id: 2001,
+                },
+                AutoAssignItem {
+                    account_id: "acc_asia".into(),
+                    dialog_id: 2002,
+                },
+            ],
+            agent_usernames: vec![],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(auto_res["assigned"].as_u64(), Some(2));
+    assert_eq!(
+        st.get_dialog_note("acc_eu", 2001).unwrap().unwrap().assignee,
+        "cs_eu"
+    );
+    assert_eq!(
+        st.get_dialog_note("acc_asia", 2002).unwrap().unwrap().assignee,
+        "cs_asia"
+    );
+
+    // 显式只传 cs_asia 来派发 EU 对话必须被拒绝
+    let auto_bad = auto_assign_inbox_dialogs(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(AutoAssignInboxReq {
+            items: vec![AutoAssignItem {
+                account_id: "acc_eu".into(),
+                dialog_id: 2003,
+            }],
+            agent_usernames: vec!["cs_asia".into()],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(auto_bad.to_string().contains("无权访问账号"));
+
+    // 3. handover_inbox_dialogs: 校验 mode 非法值、纯跨组拒绝、混合交接自动跳过跨组会话
+    let bad_mode = handover_inbox_dialogs(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(HandoverInboxReq {
+            from_assignee: "cs_eu".into(),
+            mode: "invalid_mode".into(),
+            to_assignee: String::new(),
+            include_resolved: false,
+            account_ids: vec![],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(bad_mode.to_string().contains("transfer"));
+
+    // 纯跨组（cs_eu 名下全是 EU 对话 -> cs_asia）必须拦截
+    let pure_cross = handover_inbox_dialogs(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(HandoverInboxReq {
+            from_assignee: "cs_eu".into(),
+            mode: "transfer".into(),
+            to_assignee: "cs_asia".into(),
+            include_resolved: false,
+            account_ids: vec![],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(pure_cross.to_string().contains("已阻止跨组交接"));
+
+    // 混合交接（admin 同时持有 EU 与 ASIA 对话 -> cs_eu）：仅转 EU，跳过 ASIA 并计数
+    for (aid, did) in [("acc_eu", 3001), ("acc_asia", 3002)] {
+        st.upsert_dialog_note(&DialogNoteRecord {
+            account_id: aid.into(),
+            dialog_id: did,
+            assignee: "admin".into(),
+            note: String::new(),
+            status: "following".into(),
+            follow_up_at: String::new(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    }
+    let Json(mixed_res) = handover_inbox_dialogs(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(HandoverInboxReq {
+            from_assignee: "admin".into(),
+            mode: "transfer".into(),
+            to_assignee: "cs_eu".into(),
+            include_resolved: false,
+            account_ids: vec![],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mixed_res["count"].as_u64(), Some(1));
+    assert_eq!(mixed_res["skipped_out_of_scope"].as_u64(), Some(1));
+    assert_eq!(
+        st.get_dialog_note("acc_eu", 3001).unwrap().unwrap().assignee,
+        "cs_eu"
+    );
+    assert_eq!(
+        st.get_dialog_note("acc_asia", 3002).unwrap().unwrap().assignee,
+        "admin"
+    );
+
+    // 4. list_inbox_agents 透出每个坐席的 allowed_tags
+    let Json(agents_res) = list_inbox_agents(State(state), Extension(admin))
+        .await
+        .unwrap();
+    let agents = agents_res["agents"].as_array().unwrap();
+    let eu_agent = agents
+        .iter()
+        .find(|a| a["username"].as_str() == Some("cs_eu"))
+        .unwrap();
+    assert_eq!(eu_agent["allowed_tags"], serde_json::json!(["EU"]));
+    let admin_agent = agents
+        .iter()
+        .find(|a| a["username"].as_str() == Some("admin"))
+        .unwrap();
+    assert_eq!(admin_agent["allowed_tags"], serde_json::json!([]));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

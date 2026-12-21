@@ -66,6 +66,27 @@ pub(crate) fn agent_visible_to_principal(
     })
 }
 
+/// 判断启用子账号坐席是否有权访问指定 Telegram 账号（防止管理员或跨组操作把会话派发给看不到该账号的坐席）。
+pub(crate) fn panel_user_can_access_account(
+    user: &crate::models::PanelUser,
+    acc: &crate::models::AccountRecord,
+) -> bool {
+    if !user.enabled {
+        return false;
+    }
+    if user.role == "admin" || user.allowed_tags.is_empty() {
+        return true;
+    }
+    acc.tags.iter().any(|t| {
+        let tl = t.trim().trim_start_matches('#').trim();
+        !tl.is_empty()
+            && user.allowed_tags.iter().any(|allowed| {
+                let al = allowed.trim().trim_start_matches('#').trim();
+                !al.is_empty() && al.eq_ignore_ascii_case(tl)
+            })
+    })
+}
+
 /// 校验并标准化收件箱回访提醒时间（空串清空；支持 `YYYY-MM-DD HH:MM[:SS]`、`YYYY-MM-DDTHH:MM[:SS]` 或 `YYYY-MM-DD`）。
 pub(crate) fn normalize_follow_up_at(raw: &str) -> AppResult<String> {
     let cleaned = raw.trim().replace('T', " ");
@@ -1660,6 +1681,14 @@ pub async fn save_inbox_note(
                             u.username
                         )));
                     }
+                    if !panel_user_can_access_account(u, &acc) {
+                        return Err(AppError::bad_request(format!(
+                            "目标坐席「{}」仅授权访问标签 [{}]，无权查看账号 {} 的对话",
+                            u.username,
+                            u.allowed_tags.join(" / "),
+                            acc.display_label()
+                        )));
+                    }
                     u.username.clone()
                 }
                 None => {
@@ -1733,56 +1762,45 @@ pub async fn auto_assign_inbox_dialogs(
         return Err(AppError::bad_request("单次最多批量派单 200 条对话"));
     }
 
-    let explicit_agents: Vec<String> = req
+    let raw_explicit: Vec<String> = req
         .agent_usernames
         .iter()
         .map(|s| s.trim().trim_start_matches('@').trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
     let enabled_users = state.storage.list_panel_users()?;
-    if !explicit_agents.is_empty() {
-        for candidate in &explicit_agents {
-            let valid = candidate.eq_ignore_ascii_case(&state.config.admin_username)
-                || enabled_users.iter().any(|u| {
-                    u.enabled
-                        && u.username.eq_ignore_ascii_case(candidate)
-                        && agent_visible_to_principal(&principal, u)
-                });
-            if !valid {
+    let mut explicit_agents: Vec<String> = Vec::new();
+    let mut seen_explicit = std::collections::HashSet::new();
+    for candidate in &raw_explicit {
+        if candidate.eq_ignore_ascii_case(&state.config.admin_username) {
+            let canon = state.config.admin_username.clone();
+            if seen_explicit.insert(canon.to_ascii_lowercase()) {
+                explicit_agents.push(canon);
+            }
+            continue;
+        }
+        let found = enabled_users.iter().find(|u| {
+            u.enabled
+                && u.username.eq_ignore_ascii_case(candidate)
+                && agent_visible_to_principal(&principal, u)
+        });
+        match found {
+            Some(u) => {
+                if seen_explicit.insert(u.username.to_ascii_lowercase()) {
+                    explicit_agents.push(u.username.clone());
+                }
+            }
+            None => {
                 return Err(AppError::bad_request(format!(
                     "指定派单坐席「{candidate}」不存在、已禁用或不在当前分组授权范围内"
                 )));
             }
         }
     }
-    let scoped_default_agents: Vec<String> =
-        if explicit_agents.is_empty() && principal.is_account_scoped() {
-            let mut list: Vec<String> = enabled_users
-                .iter()
-                .filter(|u| {
-                    u.enabled
-                        && matches!(u.role.as_str(), "support" | "operator")
-                        && agent_visible_to_principal(&principal, u)
-                })
-                .map(|u| u.username.clone())
-                .collect();
-            if list.is_empty() {
-                list.push(state.config.admin_username.clone());
-            }
-            list
-        } else {
-            Vec::new()
-        };
-    let explicit_slice = if !explicit_agents.is_empty() {
-        Some(explicit_agents.as_slice())
-    } else if !scoped_default_agents.is_empty() {
-        Some(scoped_default_agents.as_slice())
-    } else {
-        None
-    };
 
     // 先原子校验全部待派单对话对应的账号存在且当前角色有权访问，避免前半批落库后半批 403 导致半完成状态
-    let mut deduped_items: Vec<(String, i64)> = Vec::with_capacity(req.items.len());
+    let mut deduped_items: Vec<(crate::models::AccountRecord, i64)> =
+        Vec::with_capacity(req.items.len());
     let mut seen = std::collections::HashSet::new();
     for item in &req.items {
         let aid = item.account_id.trim();
@@ -1795,7 +1813,60 @@ pub async fn auto_assign_inbox_dialogs(
             .get_account(aid)?
             .ok_or_else(|| AppError::not_found("账号不存在"))?;
         principal.ensure_account_access(&acc)?;
-        deduped_items.push((aid.to_string(), item.dialog_id));
+        deduped_items.push((acc, item.dialog_id));
+    }
+
+    let eligible_agents_for_account = |acc: &crate::models::AccountRecord| -> Vec<String> {
+        if !explicit_agents.is_empty() {
+            return explicit_agents
+                .iter()
+                .filter(|name| {
+                    name.eq_ignore_ascii_case(&state.config.admin_username)
+                        || enabled_users.iter().any(|u| {
+                            u.username.eq_ignore_ascii_case(name)
+                                && panel_user_can_access_account(u, acc)
+                        })
+                })
+                .cloned()
+                .collect();
+        }
+        let mut pool: Vec<String> = enabled_users
+            .iter()
+            .filter(|u| {
+                u.enabled
+                    && matches!(u.role.as_str(), "support" | "operator")
+                    && agent_visible_to_principal(&principal, u)
+                    && panel_user_can_access_account(u, acc)
+            })
+            .map(|u| u.username.clone())
+            .collect();
+        if pool.is_empty() {
+            pool = enabled_users
+                .iter()
+                .filter(|u| {
+                    u.enabled
+                        && agent_visible_to_principal(&principal, u)
+                        && panel_user_can_access_account(u, acc)
+                })
+                .map(|u| u.username.clone())
+                .collect();
+        }
+        if pool.is_empty() {
+            pool.push(state.config.admin_username.clone());
+        }
+        pool
+    };
+
+    // 显式指定坐席时前置校验每个账号都至少有一位有权限的指定坐席，避免部分派单后中途 400
+    if !explicit_agents.is_empty() {
+        for (acc, _) in &deduped_items {
+            if eligible_agents_for_account(acc).is_empty() {
+                return Err(AppError::bad_request(format!(
+                    "所选指定派单坐席均无权访问账号 {} 所属标签分组，请核对坐席权限范围",
+                    acc.display_label()
+                )));
+            }
+        }
     }
 
     let mut assigned = 0usize;
@@ -1803,8 +1874,8 @@ pub async fn auto_assign_inbox_dialogs(
     let mut updated_notes: Vec<crate::models::DialogNoteRecord> = Vec::new();
     let mut breakdown: HashMap<String, usize> = HashMap::new();
 
-    for (aid, dialog_id) in deduped_items {
-        let existing = state.storage.get_dialog_note(&aid, dialog_id).ok().flatten();
+    for (acc, dialog_id) in deduped_items {
+        let existing = state.storage.get_dialog_note(&acc.id, dialog_id).ok().flatten();
         if existing
             .as_ref()
             .is_some_and(|dn| !dn.assignee.trim().is_empty())
@@ -1812,14 +1883,15 @@ pub async fn auto_assign_inbox_dialogs(
             skipped += 1;
             continue;
         }
-        let Some(agent) = state
-            .storage
-            .pick_least_loaded_agent(explicit_slice, Some(&state.config.admin_username))
-        else {
+        let candidates = eligible_agents_for_account(&acc);
+        let Some(agent) = state.storage.pick_least_loaded_agent(
+            Some(candidates.as_slice()),
+            Some(&state.config.admin_username),
+        ) else {
             return Err(AppError::bad_request("未找到可参与均衡派单的活跃客服或管理员账号"));
         };
         let rec = crate::models::DialogNoteRecord {
-            account_id: aid,
+            account_id: acc.id,
             dialog_id,
             assignee: agent.clone(),
             note: existing
@@ -1894,29 +1966,45 @@ pub async fn handover_inbox_dialogs(
     if principal.role == "support" && !from_agent.eq_ignore_ascii_case(&principal.username) {
         return Err(AppError::forbidden("客服角色仅允许交接本人名下的跟进会话"));
     }
-    let mode = match req.mode.trim() {
+    let mode = match req.mode.trim().to_ascii_lowercase().as_str() {
+        "" | "transfer" => "transfer",
         "resolve" => "resolve",
-        _ => "transfer",
+        _ => {
+            return Err(AppError::bad_request(
+                "不支持的交接模式，请使用 transfer 或 resolve",
+            ));
+        }
     };
-    let to_agent = req.to_assignee.trim().trim_start_matches('@').trim().to_string();
-    if mode == "transfer" && !to_agent.is_empty() {
-        if to_agent.eq_ignore_ascii_case(from_agent) {
+    let raw_to = req.to_assignee.trim().trim_start_matches('@').trim();
+    let mut to_agent = String::new();
+    let mut target_panel_user: Option<crate::models::PanelUser> = None;
+    if mode == "transfer" && !raw_to.is_empty() {
+        if raw_to.eq_ignore_ascii_case(from_agent) {
             return Err(AppError::bad_request("接收坐席不能与源坐席相同"));
         }
-        let valid_target = to_agent.eq_ignore_ascii_case(&state.config.admin_username)
-            || state
+        if raw_to.eq_ignore_ascii_case(&state.config.admin_username) {
+            to_agent = state.config.admin_username.clone();
+        } else {
+            let found = state
                 .storage
                 .list_panel_users()?
                 .into_iter()
-                .any(|u| {
+                .find(|u| {
                     u.enabled
-                        && u.username.eq_ignore_ascii_case(&to_agent)
-                        && agent_visible_to_principal(&principal, &u)
+                        && u.username.eq_ignore_ascii_case(raw_to)
+                        && agent_visible_to_principal(&principal, u)
                 });
-        if !valid_target {
-            return Err(AppError::bad_request(format!(
-                "目标坐席「{to_agent}」不存在、已禁用或不在当前分组授权范围内"
-            )));
+            match found {
+                Some(u) => {
+                    to_agent = u.username.clone();
+                    target_panel_user = Some(u);
+                }
+                None => {
+                    return Err(AppError::bad_request(format!(
+                        "目标坐席「{raw_to}」不存在、已禁用或不在当前分组授权范围内"
+                    )));
+                }
+            }
         }
     }
 
@@ -1930,12 +2018,16 @@ pub async fn handover_inbox_dialogs(
         let explicit_ids: Vec<String> = filter_accounts.iter().cloned().collect();
         principal.ensure_account_ids_access(&state.storage, &explicit_ids)?;
     }
+    let all_accounts = state.storage.list_accounts()?;
+    let accounts_by_id: HashMap<String, crate::models::AccountRecord> = all_accounts
+        .iter()
+        .cloned()
+        .map(|a| (a.id.clone(), a))
+        .collect();
     let allowed_accounts: Option<std::collections::HashSet<String>> = if principal.is_account_scoped()
     {
         Some(
-            state
-                .storage
-                .list_accounts()?
+            all_accounts
                 .into_iter()
                 .filter(|a| principal.allows_account(a))
                 .map(|a| a.id)
@@ -1948,6 +2040,7 @@ pub async fn handover_inbox_dialogs(
     let now = crate::storage::now_str();
     let notes = state.storage.list_dialog_notes(None)?;
     let mut updated_notes: Vec<crate::models::DialogNoteRecord> = Vec::new();
+    let mut skipped_out_of_scope = 0usize;
 
     for mut dn in notes {
         if !dn.assignee.trim().eq_ignore_ascii_case(from_agent) {
@@ -1962,6 +2055,20 @@ pub async fn handover_inbox_dialogs(
         if let Some(ref allowed) = allowed_accounts {
             if !allowed.contains(&dn.account_id) {
                 continue;
+            }
+        }
+        if mode == "transfer" {
+            if let Some(ref target_u) = target_panel_user {
+                if target_u.role != "admin" && !target_u.allowed_tags.is_empty() {
+                    let can_access = accounts_by_id
+                        .get(&dn.account_id)
+                        .map(|acc| panel_user_can_access_account(target_u, acc))
+                        .unwrap_or(false);
+                    if !can_access {
+                        skipped_out_of_scope += 1;
+                        continue;
+                    }
+                }
             }
         }
         if mode == "resolve" {
@@ -1982,11 +2089,20 @@ pub async fn handover_inbox_dialogs(
     }
 
     let count = updated_notes.len();
+    if count == 0 && skipped_out_of_scope > 0 {
+        return Err(AppError::bad_request(format!(
+            "目标坐席「{to_agent}」的标签权限范围无法查看这 {skipped_out_of_scope} 条会话所属账号，已阻止跨组交接"
+        )));
+    }
     if count > 0 {
         let action_desc = if mode == "resolve" {
             format!("@{from_agent} 名下 {count} 条会话已批量标为已解决")
         } else if to_agent.is_empty() {
             format!("@{from_agent} 名下 {count} 条会话已释放回未认领池")
+        } else if skipped_out_of_scope > 0 {
+            format!(
+                "@{from_agent} → @{to_agent} 共交接 {count} 条会话（跳过跨组无权会话 {skipped_out_of_scope} 条）"
+            )
         } else {
             format!("@{from_agent} → @{to_agent} 共交接 {count} 条会话")
         };
@@ -2001,6 +2117,7 @@ pub async fn handover_inbox_dialogs(
 
     Ok(Json(json!({
         "count": count,
+        "skipped_out_of_scope": skipped_out_of_scope,
         "mode": mode,
         "from_assignee": from_agent,
         "to_assignee": to_agent,
@@ -2056,6 +2173,7 @@ pub async fn list_inbox_agents(
         "username": state.config.admin_username,
         "role": "admin",
         "role_label": crate::auth::role_label("admin"),
+        "allowed_tags": Vec::<String>::new(),
     })];
     if let Ok(users) = state.storage.list_panel_users() {
         for u in users {
@@ -2072,6 +2190,7 @@ pub async fn list_inbox_agents(
                 "username": u.username,
                 "role": u.role,
                 "role_label": crate::auth::role_label(&u.role),
+                "allowed_tags": u.allowed_tags,
             }));
         }
     }

@@ -160,7 +160,7 @@ const handoffAgentOptions = computed(() => [
   ...inboxAgents.value.map((a) => ({
     value: a.username,
     label: a.username === store.username ? `${a.username} (我)` : a.username,
-    hint: a.role_label,
+    hint: a.allowed_tags?.length ? `${a.role_label} · #${a.allowed_tags.join(' #')}` : a.role_label,
   })),
 ])
 

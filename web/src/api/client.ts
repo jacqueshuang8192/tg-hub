@@ -799,6 +799,7 @@ export const api = {
   }) =>
     request<{
       count: number
+      skipped_out_of_scope?: number
       mode: 'transfer' | 'resolve'
       from_assignee: string
       to_assignee: string

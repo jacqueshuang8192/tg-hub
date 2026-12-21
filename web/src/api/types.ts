@@ -505,6 +505,7 @@ export interface InboxAgentInfo {
   username: string
   role: UserRole
   role_label: string
+  allowed_tags?: string[]
 }
 
 export interface AutoReplyRule {

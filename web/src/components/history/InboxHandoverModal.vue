@@ -62,9 +62,10 @@ const fromOptions = computed(() => {
       const cnt = activeCountsByAgent.value[u] || 0
       const info = agents.value.find((x) => x.username === u)
       const roleTag = info?.role_label || ''
+      const scopeHint = info?.allowed_tags?.length ? ` · #${info.allowed_tags.join(' #')}` : ''
       return {
         value: u,
-        label: `@${u}${roleTag ? ` · ${roleTag}` : ''}（${cnt} 条）`,
+        label: `@${u}${roleTag ? ` · ${roleTag}` : ''}${scopeHint}（${cnt} 条）`,
       }
     })
 })
@@ -75,9 +76,10 @@ const toOptions = computed(() => {
     .filter((ag) => ag.username.toLowerCase() !== fromAssignee.value.toLowerCase())
     .map((ag) => {
       const cnt = activeCountsByAgent.value[ag.username] || 0
+      const scopeHint = ag.allowed_tags?.length ? ` · #${ag.allowed_tags.join(' #')}` : ''
       return {
         value: ag.username,
-        label: `@${ag.username} · ${ag.role_label}（跟进 ${cnt} 条）`,
+        label: `@${ag.username} · ${ag.role_label}${scopeHint}（跟进 ${cnt} 条）`,
       }
     })
   return [...base, ...list]
@@ -139,7 +141,11 @@ async function submitHandover() {
     } else if (!res.to_assignee) {
       toast(`已将 @${res.from_assignee} 名下 ${res.count} 条会话释放回未认领池`, 'success')
     } else {
-      toast(`换班交接完成：@${res.from_assignee} → @${res.to_assignee}（共 ${res.count} 条会话）`, 'success')
+      const skippedText =
+        res.skipped_out_of_scope && res.skipped_out_of_scope > 0
+          ? `，已跳过 ${res.skipped_out_of_scope} 条跨组无权会话`
+          : ''
+      toast(`换班交接完成：@${res.from_assignee} → @${res.to_assignee}（共 ${res.count} 条会话${skippedText}）`, 'success')
     }
     emit('close')
   } catch (e: any) {
