@@ -30311,3 +30311,210 @@ async fn test_r180_webhook_replay_and_autodelete_cancel_blank_id_guards() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r181_worker_cancel_fast_exit_and_direct_startup_classification() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use tokio_util::sync::CancellationToken;
+
+    use crate::models::{
+        AccountConnection, AccountRecord, BroadcastContent, BroadcastTarget, TaskKind, TaskRecord,
+    };
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::{
+        AccountIdsTaskConfig, DirectTaskConfig, LeaveGroupsTaskConfig,
+        classify_broadcast_stop_status, run_direct, run_leave_groups, run_sync_groups,
+    };
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. classify_broadcast_stop_status 精确区分代理超时、认证失效与反垃圾限流
+    assert_eq!(
+        classify_broadcast_stop_status("代理握手或连接 Telegram 超时（10 秒）"),
+        "连接异常停止"
+    );
+    assert_eq!(
+        classify_broadcast_stop_status("账号登录已失效（AUTH_KEY_UNREGISTERED）"),
+        "账号异常停止"
+    );
+    assert_eq!(
+        classify_broadcast_stop_status("账号触发反垃圾限制（PEER_FLOOD）"),
+        "限流停止"
+    );
+
+    // 2. 预取消令牌下 run_leave_groups / run_sync_groups / run_direct 均秒退为「已停止」而非误报失败
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r181_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("tg_panel.sqlite3"),
+            tmp.join("detection_sent.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = now_str();
+    storage
+        .upsert_account(&AccountRecord {
+            id: "acc-r181".into(),
+            phone: "+15550001811".into(),
+            name: "R181".into(),
+            username: "r181".into(),
+            about: None,
+            status: "可用".into(),
+            remark: String::new(),
+            tags: vec![],
+            session_path: tmp.join("missing.session").to_string_lossy().to_string(),
+            json_path: tmp.join("missing.json").to_string_lossy().to_string(),
+            is_master: false,
+            connection: AccountConnection::default(),
+            fingerprint: Default::default(),
+            restriction_status: String::new(),
+            restriction_checked_at: String::new(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let mgr = Arc::new(TaskManager::new(
+        Arc::clone(&storage),
+        tmp.join("uploads"),
+        history_pool,
+        sse_tx,
+    ));
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    // 2a. run_direct 预取消立即返回「已停止」
+    let direct_cfg = DirectTaskConfig {
+        reader_account_id: "acc-r181".into(),
+        sender_account_id: "acc-r181".into(),
+        sender_account_ids: vec!["acc-r181".into()],
+        group_id: -100181,
+        group_title: "R181群".into(),
+        extra_groups: vec![],
+        content: BroadcastContent {
+            kind: "text".into(),
+            text: "hi".into(),
+            image_path: None,
+            image_paths: vec![],
+            file_path: None,
+            file_name: String::new(),
+            link: String::new(),
+            parse_mode: "plain".into(),
+            drop_author: false,
+            no_webpage: false,
+            silent: false,
+        },
+        alt_texts: vec![],
+        interval: 10,
+        interval_max: None,
+        daily_limit_per_account: 0,
+        use_dedup_ledger: true,
+        followup_mode: false,
+        capture_only: false,
+        save_to_lead_pool: false,
+        lead_tag: String::new(),
+        simulate_typing: false,
+        watch_options: None,
+        active_start: None,
+        active_end: None,
+        custom_targets: vec![],
+        standby_tag: String::new(),
+    };
+    let mut direct_task = TaskRecord {
+        id: "task-r181-direct".into(),
+        name: "R181单发".into(),
+        kind: TaskKind::DirectBatch,
+        status: "执行中".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 1,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::to_value(&direct_cfg).unwrap(),
+        stats: serde_json::json!({}),
+    };
+    storage.create_task(&direct_task).unwrap();
+    run_direct(&mgr, &mut direct_task, &HashSet::new(), &cancel).await;
+    assert_eq!(direct_task.status, "已停止");
+
+    // 2b. run_leave_groups 预取消立即返回「已停止」
+    let leave_cfg = LeaveGroupsTaskConfig {
+        targets: vec![BroadcastTarget {
+            account_id: "acc-r181".into(),
+            account_label: "R181".into(),
+            group_id: -100181,
+            group_title: "R181群".into(),
+            group_type: "群组".into(),
+            access_hash: None,
+            peer_kind: "channel".into(),
+            topic_id: None,
+        }],
+        interval: 3,
+        interval_max: None,
+    };
+    let mut leave_task = TaskRecord {
+        id: "task-r181-leave".into(),
+        name: "R181退群".into(),
+        kind: TaskKind::LeaveGroups,
+        status: "执行中".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 1,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::to_value(&leave_cfg).unwrap(),
+        stats: serde_json::json!({}),
+    };
+    storage.create_task(&leave_task).unwrap();
+    run_leave_groups(&mgr, &mut leave_task, &HashSet::new(), &cancel).await;
+    assert_eq!(leave_task.status, "已停止");
+
+    // 2c. run_sync_groups 预取消立即返回「已停止」
+    let sync_cfg = AccountIdsTaskConfig {
+        account_ids: vec!["acc-r181".into()],
+        interval: 2,
+        concurrency: 1,
+    };
+    let mut sync_task = TaskRecord {
+        id: "task-r181-sync".into(),
+        name: "R181同步".into(),
+        kind: TaskKind::SyncGroups,
+        status: "执行中".into(),
+        created_at: now.clone(),
+        updated_at: now,
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 1,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::to_value(&sync_cfg).unwrap(),
+        stats: serde_json::json!({}),
+    };
+    storage.create_task(&sync_task).unwrap();
+    run_sync_groups(&mgr, &mut sync_task, &HashSet::new(), &cancel).await;
+    assert_eq!(sync_task.status, "已停止");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

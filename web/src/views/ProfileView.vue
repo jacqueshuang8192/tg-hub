@@ -287,9 +287,21 @@ async function startApply() {
     if (namePoolMode.value && nameLines.length === 0) {
       return toast('已开启多行姓名库，请至少录入一条姓名素材', 'error')
     }
+    if (namePoolMode.value && nameLines.some((s) => Array.from(s).length > 128)) {
+      return toast('多行姓名库中存在超过 128 字符的条目，请精简后再提交', 'error')
+    }
     if (!namePoolMode.value && !firstName.value.trim()) {
       return toast('已勾选修改姓名，请填写名字（Telegram 不允许空名字）', 'error')
     }
+    if (!namePoolMode.value && Array.from(firstName.value.trim()).length > 128) {
+      return toast('名字长度不能超过 128 字符', 'error')
+    }
+    if (!namePoolMode.value && Array.from(lastName.value.trim()).length > 128) {
+      return toast('姓氏长度不能超过 128 字符', 'error')
+    }
+  }
+  if (enableAbout.value && !aboutPoolMode.value && aboutCharCount.value > 200) {
+    return toast('统一简介模板长度超过 200 字上限，请精简后再提交（普通号限 70 字，大会员 140 字）', 'error')
   }
   if (enableAbout.value && aboutPoolMode.value && aboutLines.length === 0) {
     return toast('已开启多行简介库，请至少录入一条简介素材', 'error')
@@ -615,7 +627,7 @@ async function deleteProfileTask(id: string) {
                       : 'text-[var(--muted)]'
                 "
               >
-                {{ aboutCharCount }} / 70 字（大会员 140 字）
+                {{ aboutCharCount }} / 70 字（大会员 140 · 模板上限 200）
               </span>
             </div>
           </div>

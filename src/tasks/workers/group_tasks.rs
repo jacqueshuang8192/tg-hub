@@ -176,7 +176,12 @@ pub(super) async fn run_join_groups(
                 return;
             }
 
-            let lease = match mgr.acquire_account_session(acc, &settings).await {
+            let lease_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                r = mgr.acquire_account_session(acc, &settings) => r,
+            };
+            let lease = match lease_res {
                 Ok(l) => l,
                 Err(e) => {
                     if cancel.is_cancelled() {
@@ -439,7 +444,7 @@ pub(super) async fn run_join_groups(
 // ---------- 6. Bulk Leave Groups ----------
 
 /// 执行批量退群任务：自动跳过群主身份的群组，退出后刷新本地已加群缓存。
-pub(super) async fn run_leave_groups(
+pub(crate) async fn run_leave_groups(
     mgr: &TaskManager,
     task: &mut TaskRecord,
     skip_keys: &HashSet<String>,
@@ -498,7 +503,15 @@ pub(super) async fn run_leave_groups(
             continue;
         };
 
-        let lease = match mgr.acquire_account_session(acc, &settings).await {
+        let lease_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                mgr.finish_worker(task, "已停止", "退群任务已停止");
+                return;
+            }
+            r = mgr.acquire_account_session(acc, &settings) => r,
+        };
+        let lease = match lease_res {
             Ok(l) => l,
             Err(e) => {
                 if cancel.is_cancelled() {
@@ -874,7 +887,7 @@ pub(crate) fn sync_groups_item_outcome(
 }
 
 /// 批量并发同步指定账号的已加群/频道列表至本地缓存（常用于夜间定时刷新跨账号群组资产库）。
-pub(super) async fn run_sync_groups(
+pub(crate) async fn run_sync_groups(
     mgr: &Arc<TaskManager>,
     task: &mut TaskRecord,
     skip_keys: &HashSet<String>,
@@ -965,8 +978,14 @@ pub(super) async fn run_sync_groups(
                 return;
             };
             let label = acc.display_label();
-            let res = match mgr.acquire_account_session(acc, &settings).await {
-                Ok(lease) => match fetch_joined_groups_with_client(lease.client(), &cancel).await {
+            let acquire_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                r = mgr.acquire_account_session(acc, &settings) => Some(r),
+            };
+            let res = match acquire_res {
+                None => Err("已停止".to_string()),
+                Some(Ok(lease)) => match fetch_joined_groups_with_client(lease.client(), &cancel).await {
                     Ok(v) => Ok(v),
                     Err(e) => {
                         let msg = e.to_string();
@@ -979,7 +998,7 @@ pub(super) async fn run_sync_groups(
                         Err(msg)
                     }
                 },
-                Err(e) => Err(e.to_string()),
+                Some(Err(e)) => Err(e.to_string()),
             };
             match res {
                 Ok((complete, note, groups)) => {

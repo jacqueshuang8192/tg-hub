@@ -556,9 +556,26 @@ pub(super) async fn run_broadcast(
                             "准备中",
                             "连接 Telegram 并核对已加入群组",
                         );
-                        let lease = match mgr.acquire_account_session(acc, &settings).await {
-                            Ok(l) => l,
-                            Err(e) => {
+                        let lease_opt = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => None,
+                            r = mgr.acquire_account_session(acc, &settings) => Some(r),
+                        };
+                        let lease = match lease_opt {
+                            None => {
+                                mgr.record_item(
+                                    &task_id,
+                                    format!("r{round}:t{first_idx}"),
+                                    first_seq,
+                                    &first_target.account_label,
+                                    format_broadcast_target_display(round, first_target),
+                                    "未完成",
+                                    "群发已手动停止，未发送",
+                                );
+                                return;
+                            }
+                            Some(Ok(l)) => l,
+                            Some(Err(e)) => {
                                 if cancel.is_cancelled() {
                                     mgr.record_item(
                                         &task_id,
@@ -608,15 +625,30 @@ pub(super) async fn run_broadcast(
                             }
                         };
                         let fwd = if cfg_arc.content.kind == "forward" {
-                            match resolve_forward_source(
-                                lease.client(),
-                                &cfg_arc.content.link,
-                                &dmap,
-                            )
-                            .await
-                            {
-                                Ok(f) => Some(f),
-                                Err(e) => {
+                            let fwd_opt = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => None,
+                                r = resolve_forward_source(
+                                    lease.client(),
+                                    &cfg_arc.content.link,
+                                    &dmap,
+                                ) => Some(r),
+                            };
+                            match fwd_opt {
+                                None => {
+                                    mgr.record_item(
+                                        &task_id,
+                                        format!("r{round}:t{first_idx}"),
+                                        first_seq,
+                                        &first_target.account_label,
+                                        format_broadcast_target_display(round, first_target),
+                                        "未完成",
+                                        "群发已手动停止，未发送",
+                                    );
+                                    return;
+                                }
+                                Some(Ok(f)) => Some(f),
+                                Some(Err(e)) => {
                                     if cancel.is_cancelled() {
                                         mgr.record_item(
                                             &task_id,

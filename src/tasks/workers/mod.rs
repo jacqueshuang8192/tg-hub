@@ -22,7 +22,7 @@ pub(crate) use account_tasks::{
     restriction_check_final_status, security_harden_item_outcome, seed_username_check_state,
 };
 #[cfg(test)]
-pub(crate) use group_tasks::sync_groups_item_outcome;
+pub(crate) use group_tasks::{run_leave_groups, run_sync_groups, sync_groups_item_outcome};
 #[cfg(test)]
 pub(crate) use profile_tasks::{profile_edit_summary_state, run_profile_edit};
 
@@ -45,7 +45,7 @@ pub(crate) use broadcast_tasks::{
 #[cfg(test)]
 pub(crate) use direct_tasks::{
     BoundedSeenSet, DirectSendGate, direct_task_final_status, evaluate_direct_send_gate,
-    parse_direct_list_target, precheck_direct_send_gate,
+    parse_direct_list_target, precheck_direct_send_gate, run_direct,
     should_release_dedup_on_direct_outcome, should_retry_direct_recipient_on_sender_failover,
 };
 pub use growth_ops_tasks::{

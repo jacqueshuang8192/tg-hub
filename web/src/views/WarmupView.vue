@@ -87,13 +87,20 @@ async function startEngageNow() {
     engageVoteOption.value !== '' && engageVoteOption.value !== null
       ? Number(engageVoteOption.value)
       : null
+  const reactionProb = Math.max(0, Math.min(100, Number(engageReactionProb.value) || 0))
+  const effectiveReaction = engageSendReaction.value && reactionProb > 0
   if (
     !engageIncrementView.value &&
-    !engageSendReaction.value &&
+    !effectiveReaction &&
     voteIdx === null &&
     !engageEnableComment.value
   ) {
-    return toast('请至少勾选一项互动动作（浏览量 / 表情点赞 / 投票 / 讨论区评论）', 'error')
+    return toast(
+      engageSendReaction.value && reactionProb === 0
+        ? '仅开启表情点赞时，点赞概率必须大于 0%'
+        : '请至少勾选一项互动动作（浏览量 / 表情点赞 / 投票 / 讨论区评论）',
+      'error',
+    )
   }
   const comment_texts = engageCommentsText.value
     .split('\n')
@@ -419,14 +426,20 @@ async function startNow() {
   const payload = buildPayload()
   if (payload.account_ids.length === 0) return toast('请至少勾选一个需要养号的账号', 'error')
   const hasChannelAction =
-    payload.channel_links.length > 0 && (payload.read_messages || payload.send_reactions)
+    payload.channel_links.length > 0 &&
+    (payload.read_messages || (payload.send_reactions && payload.reaction_probability > 0))
   if (
     !hasChannelAction &&
     !payload.save_note_to_self &&
     !payload.browse_joined_groups &&
     !payload.enable_p2p_chat
   ) {
-    return toast('请至少启用一项有效的养号动作（公开频道阅读/点赞、浏览已加群、收藏夹备忘或池内互聊）', 'error')
+    return toast(
+      payload.send_reactions && payload.reaction_probability === 0 && !payload.read_messages
+        ? '仅开启公开频道表情点赞时，点赞概率必须大于 0%'
+        : '请至少启用一项有效的养号动作（公开频道阅读/点赞、浏览已加群、收藏夹备忘或池内互聊）',
+      'error',
+    )
   }
   const gradErr = validateScopedGraduation(payload)
   if (gradErr) return toast(gradErr, 'error')
@@ -453,14 +466,20 @@ async function saveDailySchedule() {
     return toast('请先勾选定时养号账号，或绑定动态账号分组标签', 'error')
   }
   const hasChannelAction =
-    base.channel_links.length > 0 && (base.read_messages || base.send_reactions)
+    base.channel_links.length > 0 &&
+    (base.read_messages || (base.send_reactions && base.reaction_probability > 0))
   if (
     !hasChannelAction &&
     !base.save_note_to_self &&
     !base.browse_joined_groups &&
     !base.enable_p2p_chat
   ) {
-    return toast('请至少启用一项有效的养号动作（公开频道阅读/点赞、浏览已加群、收藏夹备忘或池内互聊）', 'error')
+    return toast(
+      base.send_reactions && base.reaction_probability === 0 && !base.read_messages
+        ? '仅开启公开频道表情点赞时，点赞概率必须大于 0%'
+        : '请至少启用一项有效的养号动作（公开频道阅读/点赞、浏览已加群、收藏夹备忘或池内互聊）',
+      'error',
+    )
   }
   const gradErr = validateScopedGraduation(base)
   if (gradErr) return toast(gradErr, 'error')

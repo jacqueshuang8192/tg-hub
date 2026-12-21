@@ -420,7 +420,7 @@ async fn wait_direct_active_window(
 }
 
 /// 执行批量单发 / 多群发言监控 / 关键词触发私信任务（生产者-消费者管线 + 全局防重账本）。
-pub(super) async fn run_direct(
+pub(crate) async fn run_direct(
     mgr: &Arc<TaskManager>,
     task: &mut TaskRecord,
     skip_keys: &HashSet<String>,
@@ -483,24 +483,49 @@ pub(super) async fn run_direct(
     }
 
     // Connect reader via unified shared session pool (prevents AUTH_KEY_DUPLICATED across tasks/inbox)
-    let reader_lease = match mgr.acquire_account_session(&reader_acc, &settings).await {
-        Ok(l) => l,
-        Err(e) => {
+    let reader_lease_opt = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        r = mgr.acquire_account_session(&reader_acc, &settings) => Some(r),
+    };
+    let reader_lease = match reader_lease_opt {
+        None => {
+            mgr.finish_worker(task, "已停止", "任务已手动停止");
+            return;
+        }
+        Some(Ok(l)) => l,
+        Some(Err(e)) => {
+            if cancel.is_cancelled() {
+                mgr.finish_worker(task, "已停止", "任务已手动停止");
+                return;
+            }
             let err_str = e.to_string();
             mgr.record_account_runtime_issue_from_note(&reader_acc.id, &err_str);
-            mgr.finish_worker(task, "账号异常停止", &format!("读取账号连接/鉴权失败: {err_str}"));
+            let st = classify_broadcast_stop_status(&err_str);
+            mgr.finish_worker(task, st, &format!("读取账号连接/鉴权失败: {err_str}"));
             return;
         }
     };
     let reader_client = reader_lease.client().clone();
-    let reader_me = match tokio::time::timeout(
-        Duration::from_secs(20),
-        reader_client.get_me(),
-    )
-    .await
-    {
-        Ok(Ok(u)) => u,
-        Ok(Err(e)) => {
+    let reader_me_opt = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        r = tokio::time::timeout(
+            Duration::from_secs(20),
+            reader_client.get_me(),
+        ) => Some(r),
+    };
+    let reader_me = match reader_me_opt {
+        None => {
+            mgr.finish_worker(task, "已停止", "任务已手动停止");
+            return;
+        }
+        Some(Ok(Ok(u))) => u,
+        Some(Ok(Err(e))) => {
+            if cancel.is_cancelled() {
+                mgr.finish_worker(task, "已停止", "任务已手动停止");
+                return;
+            }
             let msg = crate::error::safe_invocation_error(&e);
             mgr.record_account_runtime_issue_from_note(&reader_acc.id, &msg);
             if crate::error::is_auth_invalid_error(&e) || crate::error::is_account_frozen_error(&e)
@@ -511,7 +536,7 @@ pub(super) async fn run_direct(
             mgr.finish_worker(task, st, &format!("读取账号信息失败: {msg}"));
             return;
         }
-        Err(_) => {
+        Some(Err(_)) => {
             mgr.finish_worker(task, "连接异常停止", "读取账号信息超时（20s）");
             return;
         }
@@ -579,6 +604,10 @@ pub(super) async fn run_direct(
         }
 
         for (gid, gtitle) in &group_specs {
+            if cancel.is_cancelled() {
+                mgr.finish_worker(task, "已停止", "任务已手动停止");
+                return;
+            }
             match find_group_for_direct(&reader_client, *gid, !is_watch, cancel).await {
                 Ok((info, peer)) => {
                     let eff_title = if info.title.trim().is_empty() {
@@ -589,12 +618,20 @@ pub(super) async fn run_direct(
                     resolved_groups.push((*gid, eff_title, peer));
                 }
                 Err(e) => {
+                    if cancel.is_cancelled() {
+                        mgr.finish_worker(task, "已停止", "任务已手动停止");
+                        return;
+                    }
                     if resolved_groups.is_empty() && group_specs.len() == 1 {
                         mgr.finish_worker(task, "失败停止", &e.to_string());
                         return;
                     }
                 }
             }
+        }
+        if cancel.is_cancelled() {
+            mgr.finish_worker(task, "已停止", "任务已手动停止");
+            return;
         }
         if resolved_groups.is_empty() {
             mgr.finish_worker(task, "失败停止", "所选群组均不可读取");
@@ -690,11 +727,17 @@ pub(super) async fn run_direct(
                     // 若解析 @用户名 命中 FloodWait，同步写入限流器并按服务端要求退避后自动重试一次，避免整份名单批量报错
                     let mut attempt = 0u8;
                     let resolved_res = loop {
-                        let r = tokio::time::timeout(
-                            Duration::from_secs(15),
-                            reader_client_clone.resolve_username(token),
-                        )
-                        .await;
+                        let r_opt = tokio::select! {
+                            biased;
+                            _ = p_cancel.cancelled() => None,
+                            r = tokio::time::timeout(
+                                Duration::from_secs(15),
+                                reader_client_clone.resolve_username(token),
+                            ) => Some(r),
+                        };
+                        let Some(r) = r_opt else {
+                            break None;
+                        };
                         if let Ok(Err(ref inv_err)) = r {
                             if attempt == 0 {
                                 if let Some(wk) = crate::error::extract_wait_error(inv_err) {
@@ -717,10 +760,14 @@ pub(super) async fn run_direct(
                                         attempt += 1;
                                         continue;
                                     }
+                                    break None;
                                 }
                             }
                         }
-                        break r;
+                        break Some(r);
+                    };
+                    let Some(resolved_res) = resolved_res else {
+                        break;
                     };
                     match resolved_res
                     {
