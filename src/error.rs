@@ -133,12 +133,24 @@ pub fn is_definitive_send_error(err: &InvocationError) -> bool {
                 | "CHAT_SEND_VIDEOS_FORBIDDEN"
                 | "CHAT_SEND_DOCS_FORBIDDEN"
                 | "CHAT_SEND_STICKERS_FORBIDDEN"
+                | "CHAT_SEND_GIFS_FORBIDDEN"
+                | "CHAT_SEND_WEBPAGE_FORBIDDEN"
+                | "CHAT_SEND_POLL_FORBIDDEN"
+                | "CHAT_SEND_INLINE_FORBIDDEN"
+                | "CHAT_SEND_VOICES_FORBIDDEN"
+                | "CHAT_SEND_ROUNDVIDEOS_FORBIDDEN"
                 | "CHAT_FORWARDS_RESTRICTED"
                 | "CHAT_ADMIN_REQUIRED"
                 | "USER_BANNED_IN_CHANNEL"
                 | "CHANNEL_PRIVATE"
+                | "CHANNEL_INVALID"
+                | "CHAT_ID_INVALID"
+                | "CHAT_INVALID"
                 | "CHAT_GUEST_SEND_FORBIDDEN"
-                | "CHAT_SEND_GIFS_FORBIDDEN"
+                | "ALLOW_PAYMENT_REQUIRED"
+                | "TOPIC_CLOSED"
+                | "TOPIC_DELETED"
+                | "BROADCAST_FORBIDDEN"
                 | "PEER_ID_INVALID"
         )
     } else {
@@ -152,6 +164,8 @@ pub fn is_auth_invalid_error(err: &InvocationError) -> bool {
             || matches!(
                 rpc.name.as_str(),
                 "AUTH_KEY_UNREGISTERED"
+                    | "AUTH_KEY_INVALID"
+                    | "AUTH_KEY_PERM_EMPTY"
                     | "SESSION_REVOKED"
                     | "AUTH_KEY_DUPLICATED"
                     | "USER_DEACTIVATED"
@@ -205,11 +219,29 @@ pub fn safe_rpc_error(rpc: &RpcError) -> String {
         "CHAT_SEND_VIDEOS_FORBIDDEN" => "该目标禁止发送视频".into(),
         "CHAT_SEND_DOCS_FORBIDDEN" => "该目标禁止发送文件/文档".into(),
         "CHAT_SEND_STICKERS_FORBIDDEN" => "该目标禁止发送贴纸".into(),
+        "CHAT_SEND_GIFS_FORBIDDEN" => "该目标禁止发送动图/GIF".into(),
+        "CHAT_SEND_WEBPAGE_FORBIDDEN" => "该目标禁止发送网页链接预览".into(),
+        "CHAT_SEND_POLL_FORBIDDEN" => "该目标禁止发送投票".into(),
+        "CHAT_SEND_INLINE_FORBIDDEN" => "该目标禁止通过内联机器人发言".into(),
+        "CHAT_SEND_VOICES_FORBIDDEN" => "该目标禁止发送语音消息".into(),
+        "CHAT_SEND_ROUNDVIDEOS_FORBIDDEN" => "该目标禁止发送圆形视频".into(),
+        "CHAT_GUEST_SEND_FORBIDDEN" => "需先加入该群组才能发言".into(),
+        "ALLOW_PAYMENT_REQUIRED" => "目标开启了付费消息限制（需消耗 Telegram Stars）".into(),
+        "TOPIC_CLOSED" => "该论坛话题已关闭，无法发言".into(),
+        "TOPIC_DELETED" => "该论坛话题已被删除".into(),
+        "BROADCAST_FORBIDDEN" => "当前频道禁止普通成员发帖".into(),
         "CHAT_FORWARDS_RESTRICTED" => "消息或目标禁止转发".into(),
         "CHANNEL_PRIVATE" => "目标不可访问或账号已失去访问权限".into(),
-        "MESSAGE_ID_INVALID" => "转发的消息不存在或已被删除".into(),
+        "CHANNEL_INVALID" | "CHAT_ID_INVALID" | "CHAT_INVALID" => {
+            "目标群组或频道无效或已解散".into()
+        }
+        "MESSAGE_ID_INVALID" | "MSG_ID_INVALID" => "转发或引用的消息不存在或已被删除".into(),
+        "MEDIA_CAPTION_TOO_LONG" => "媒体配文超过 Telegram 1024 字符上限，请精简后再试".into(),
         "SESSION_PASSWORD_NEEDED" => "账号开启了两步验证，需要输入密码".into(),
-        "AUTH_KEY_UNREGISTERED" => "登录已失效，请重新导入有效协议号".into(),
+        "AUTH_KEY_UNREGISTERED" | "AUTH_KEY_INVALID" | "AUTH_KEY_PERM_EMPTY" => {
+            "登录已失效，请重新导入有效协议号".into()
+        }
+        "SESSION_EXPIRED" => "登录会话已过期失效，请重新导入有效协议号".into(),
         "SESSION_REVOKED" => "登录已被撤销".into(),
         "AUTH_KEY_DUPLICATED" => "登录密钥被多处同时使用，请重新登录".into(),
         "USER_DEACTIVATED_BAN" => "账号已被封禁".into(),

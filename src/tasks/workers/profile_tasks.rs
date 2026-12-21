@@ -16,6 +16,17 @@ use super::{ProfileEditTaskConfig, load_account_map};
 
 // ---------- 4. Bulk Profile Edit (with Random / Pool Variety) ----------
 
+/// 根据取消信号与字段失败标记判定单账号资料修改汇总状态（中途手动停止严禁记为「成功」，确保断点恢复可续跑）。
+pub(crate) fn profile_edit_summary_state(cancelled: bool, any_failed: bool) -> &'static str {
+    if cancelled {
+        "未完成"
+    } else if any_failed {
+        "失败"
+    } else {
+        "成功"
+    }
+}
+
 /// 从多素材候选池中按轮询或随机策略抽取一条素材。
 fn pick_pool_item<'a>(pool: &'a [String], idx: usize, randomize: bool) -> Option<&'a str> {
     if pool.is_empty() {
@@ -220,7 +231,17 @@ pub(super) async fn run_profile_edit(
             }
         }
 
-        let summary_state = if any_failed { "失败" } else { "成功" };
+        let cancelled = cancel.is_cancelled();
+        let summary_state = profile_edit_summary_state(cancelled, any_failed);
+        let summary_note = if cancelled {
+            if field_notes.is_empty() {
+                "已手动停止，未修改资料".to_string()
+            } else {
+                format!("已手动停止（{}）", field_notes.join("，"))
+            }
+        } else {
+            field_notes.join("，")
+        };
         mgr.record_item(
             &task.id,
             &key,
@@ -228,10 +249,14 @@ pub(super) async fn run_profile_edit(
             &label,
             "资料汇总",
             summary_state,
-            field_notes.join("，"),
+            &summary_note,
         );
         mgr.recount_task_from_items(task);
         task.summary = format!("已处理 {} / {} 个账号", task.processed, task.total);
+        if cancelled {
+            mgr.finish_worker(task, "已停止", "批量修改已停止，已完成的修改仍然生效");
+            return;
+        }
         mgr.save_task_snapshot(task);
 
         if idx + 1 < cfg.account_ids.len() && cfg.interval > 0 {

@@ -420,7 +420,8 @@ impl TaskManager {
                 changed = true;
             }
             AccountRuntimeIssue::Frozen => {
-                acc.status = "登录失效".into();
+                // 与登录检测/双向检测/每日战报/账号健康分保持完全一致：运行时触发冻号标记为「疑似冻结」
+                acc.status = "疑似冻结".into();
                 acc.restriction_status = "永久受限".into();
                 acc.restriction_checked_at = now.clone();
                 acc.restriction_note = format!("运行时触发账号冻结限制：{brief}");

@@ -3445,7 +3445,7 @@ async fn test_round13_business_phase1_risk_and_delivery_hardening() {
     st.upsert_account(&acc_frz).unwrap();
     mgr.record_account_runtime_issue_from_note("a_frz", "账号处于冻结限制状态，无法执行此操作");
     let after_frz = st.get_account("a_frz").unwrap().unwrap();
-    assert_eq!(after_frz.status, "登录失效");
+    assert_eq!(after_frz.status, "疑似冻结");
     assert_eq!(after_frz.restriction_status, "永久受限");
 
     // 4. 独立持久化每日配额表：不受日志清空影响，并正确叠加进首页统计 & 随账号删除级联清理
@@ -22475,4 +22475,116 @@ fn test_round130_scheduled_broadcast_standby_prebind_fifo_leads_autodelete_and_p
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round131_worker_resume_status_frozen_rpc_and_proxy_remarks() {
+    use grammers_mtsender::{InvocationError, RpcError};
+    use std::collections::HashMap;
+
+    use crate::error::{is_auth_invalid_error, is_definitive_send_error, safe_rpc_error};
+    use crate::models::{ProxyType, TaskItemRecord};
+    use crate::tasks::workers::{
+        profile_edit_summary_state, restriction_check_final_status, seed_username_check_state,
+    };
+    use crate::telegram::account_ops::classify_auth_check_error;
+    use crate::telegram::proxy::parse_proxy_lines;
+
+    // 1. 双向检测终态区分明确结论与可重试检测失败，确保超时/失败项触发「完成（有失败）」便于 UI 重试
+    let mk_item = |key: &str, state: &str| TaskItemRecord {
+        task_id: "t131".into(),
+        item_key: key.into(),
+        seq: 0,
+        account_label: "a".into(),
+        target_label: "@SpamBot".into(),
+        state: state.into(),
+        note: String::new(),
+        updated_at: String::new(),
+    };
+    assert_eq!(
+        restriction_check_final_status(&[
+            mk_item("acc:1", "正常"),
+            mk_item("acc:2", "双向受限"),
+            mk_item("acc:3", "登录失效"),
+            mk_item("acc:4", "疑似冻结"),
+        ]),
+        ("已完成", 0)
+    );
+    assert_eq!(
+        restriction_check_final_status(&[
+            mk_item("acc:1", "正常"),
+            mk_item("acc:2", "检测失败"),
+            mk_item("acc:3", "连接超时"),
+        ]),
+        ("完成（有失败）", 2)
+    );
+
+    // 2. 用户名查重续跑保留既有 stats.results 并将其写入 reserved 防止后续号生成重名
+    let prev_stats = serde_json::json!({
+        "results": {
+            "a1": { "username": "Brand_8842", "ok": true, "note": "可用（检测时）" }
+        }
+    });
+    let mut candidates = HashMap::new();
+    candidates.insert("a2".to_string(), "@Brand_9911".to_string());
+    let (resolved, reserved) = seed_username_check_state(&prev_stats, &candidates);
+    assert_eq!(resolved.len(), 1);
+    assert!(resolved.contains_key("a1"));
+    assert!(reserved.contains("brand_8842"));
+    assert!(reserved.contains("brand_9911"));
+
+    // 3. 资料修改中途取消必须记录「未完成」而非「成功」，确保断点续跑可重新执行该账号
+    assert_eq!(profile_edit_summary_state(true, false), "未完成");
+    assert_eq!(profile_edit_summary_state(true, true), "未完成");
+    assert_eq!(profile_edit_summary_state(false, true), "失败");
+    assert_eq!(profile_edit_summary_state(false, false), "成功");
+
+    // 4. RPC 错误分类与中文化补齐（CHANNEL_INVALID / ALLOW_PAYMENT_REQUIRED / TOPIC_CLOSED / SESSION_EXPIRED / AUTH_KEY_INVALID）
+    let mk_rpc = |code: i32, name: &str| {
+        InvocationError::Rpc(RpcError {
+            code,
+            name: name.to_string(),
+            value: None,
+            caused_by: None,
+        })
+    };
+    for name in [
+        "CHANNEL_INVALID",
+        "ALLOW_PAYMENT_REQUIRED",
+        "TOPIC_CLOSED",
+        "CHAT_SEND_WEBPAGE_FORBIDDEN",
+        "BROADCAST_FORBIDDEN",
+    ] {
+        assert!(is_definitive_send_error(&mk_rpc(400, name)), "{name}");
+    }
+    assert!(is_auth_invalid_error(&mk_rpc(400, "AUTH_KEY_INVALID")));
+    assert!(is_auth_invalid_error(&mk_rpc(400, "AUTH_KEY_PERM_EMPTY")));
+    let expired_msg = safe_rpc_error(&RpcError {
+        code: 401,
+        name: "SESSION_EXPIRED".into(),
+        value: None,
+        caused_by: None,
+    });
+    assert!(expired_msg.contains("失效"));
+    assert_eq!(classify_auth_check_error(&expired_msg), "登录失效");
+    assert_eq!(classify_auth_check_error("登录已被撤销"), "登录失效");
+    assert_eq!(
+        classify_auth_check_error("登录密钥被多处同时使用，请重新登录"),
+        "登录失效"
+    );
+
+    // 5. 代理链接解析兼容带 #remark / ?query 后缀（含鉴权与无鉴权）及密码中含 @/#/? 特殊字符
+    let parsed = parse_proxy_lines(
+        "http://1.2.3.4:8080#US-Node1\n\
+         socks5://5.6.7.8:1080?remark=jp\n\
+         http://user:pass@9.10.11.12:3128#EU-Res\n\
+         socks5://u1:p@ss#1?2@13.14.15.16:1080#HK",
+        ProxyType::Socks5,
+    )
+    .unwrap();
+    assert_eq!(parsed.len(), 4);
+    assert_eq!((parsed[0].addr.as_str(), parsed[0].port, parsed[0].proxy_type), ("1.2.3.4", 8080, ProxyType::Http));
+    assert_eq!((parsed[1].addr.as_str(), parsed[1].port, parsed[1].proxy_type), ("5.6.7.8", 1080, ProxyType::Socks5));
+    assert_eq!((parsed[2].addr.as_str(), parsed[2].port, parsed[2].username.as_str(), parsed[2].password.as_str()), ("9.10.11.12", 3128, "user", "pass"));
+    assert_eq!((parsed[3].addr.as_str(), parsed[3].port, parsed[3].username.as_str(), parsed[3].password.as_str()), ("13.14.15.16", 1080, "u1", "p@ss#1?2"));
 }

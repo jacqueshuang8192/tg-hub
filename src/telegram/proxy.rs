@@ -344,7 +344,7 @@ async fn handle_socks5_to_http(
                 break;
             }
             resp_buf.push(byte[0]);
-            if resp_buf.ends_with(b"\r\n\r\n") {
+            if resp_buf.ends_with(b"\r\n\r\n") || resp_buf.ends_with(b"\n\n") {
                 header_complete = true;
                 break;
             }
@@ -640,7 +640,7 @@ async fn probe_http_connect(cfg: &ProxyConfig) -> Result<(), String> {
             break;
         }
         resp_buf.push(byte[0]);
-        if resp_buf.ends_with(b"\r\n\r\n") {
+        if resp_buf.ends_with(b"\r\n\r\n") || resp_buf.ends_with(b"\n\n") {
             header_complete = true;
             break;
         }
@@ -747,10 +747,14 @@ fn parse_single_proxy_line(line: &str, default_type: ProxyType) -> Result<ProxyC
             }
         }
 
-        // 回退解析：支持密码中含未编码 `@` / `#` / `?` 的 `scheme://user:pass@host:port[/]`
+        // 回退解析：支持密码中含未编码 `@` / `#` / `?` 的 `scheme://user:pass@host:port[/][?query][#remark]`，
+        // 以及带备注/查询后缀的无鉴权链接 `scheme://host:port#remark`
         let trimmed_rest = rest_raw.trim_end_matches('/');
         if let Some((auth_part, host_part)) = trimmed_rest.rsplit_once('@') {
-            let host_clean = host_part.split('/').next().unwrap_or(host_part);
+            let host_clean = host_part
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or(host_part);
             let (addr, port) = split_host_port(host_clean)?;
             let (username, password) = auth_part
                 .split_once(':')
@@ -762,6 +766,19 @@ fn parse_single_proxy_line(line: &str, default_type: ProxyType) -> Result<ProxyC
                 port,
                 username,
                 password,
+            });
+        }
+        let host_clean = trimmed_rest
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or(trimmed_rest);
+        if let Ok((addr, port)) = split_host_port(host_clean) {
+            return Ok(ProxyConfig {
+                proxy_type,
+                addr,
+                port,
+                username: String::new(),
+                password: String::new(),
             });
         }
         return Err("缺少端口号或 URL 格式无效".to_string());

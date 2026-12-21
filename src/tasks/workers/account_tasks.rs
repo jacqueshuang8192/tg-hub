@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use crate::api::system::proxies::{
     account_proxy_endpoint_key, compute_proxy_bound_counts, pick_least_loaded_proxy,
 };
-use crate::models::{AccountConnection, ConnectionMode, ProxyConfig, TaskRecord};
+use crate::models::{AccountConnection, ConnectionMode, ProxyConfig, TaskItemRecord, TaskRecord};
 use crate::storage::now_str;
 use crate::tasks::TaskManager;
 use crate::telegram::account_ops::{
@@ -26,6 +26,49 @@ use super::{
 
 fn lock_or_recover<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 根据双向受限检测明细判断是否包含可重试的临时检测失败项（区分明确结论「正常/双向受限/永久受限/登录失效/疑似冻结」与「检测失败/连接超时」）。
+pub(crate) fn restriction_check_final_status(items: &[TaskItemRecord]) -> (&'static str, usize) {
+    let retryable_failed = items
+        .iter()
+        .filter(|it| {
+            matches!(
+                it.state.as_str(),
+                "失败" | "未完成" | "检测失败" | "连接失败" | "连接超时"
+            )
+        })
+        .count();
+    if retryable_failed > 0 {
+        ("完成（有失败）", retryable_failed)
+    } else {
+        ("已完成", 0)
+    }
+}
+
+/// 恢复/重跑用户名查重前，从历史 `task.stats.results` 还原已查重结果与已占用用户名集合，避免续跑清空前序结果或分配重名。
+pub(crate) fn seed_username_check_state(
+    existing_stats: &serde_json::Value,
+    candidates: &HashMap<String, String>,
+) -> (HashMap<String, serde_json::Value>, HashSet<String>) {
+    let mut reserved: HashSet<String> = candidates
+        .values()
+        .map(|s| s.trim().trim_start_matches('@').to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut resolved_map: HashMap<String, serde_json::Value> = HashMap::new();
+    if let Some(obj) = existing_stats.get("results").and_then(|v| v.as_object()) {
+        for (aid, val) in obj {
+            resolved_map.insert(aid.clone(), val.clone());
+            if let Some(u) = val.get("username").and_then(|v| v.as_str()) {
+                let clean = u.trim().trim_start_matches('@').to_lowercase();
+                if !clean.is_empty() {
+                    reserved.insert(clean);
+                }
+            }
+        }
+    }
+    (resolved_map, reserved)
 }
 
 // ---------- 1. Login Check ----------
@@ -260,8 +303,17 @@ pub(super) async fn run_restriction_check(
     if cancel.is_cancelled() {
         mgr.finish_worker(&mut final_t, "已停止", "双向检测已停止，已完成结果保留");
     } else {
-        let summary = format!("双向检测完成（共 {} 个账号）", final_t.processed);
-        mgr.finish_worker(&mut final_t, "已完成", &summary);
+        let items = mgr.storage.list_task_items(&final_t.id).unwrap_or_default();
+        let (status, retryable_failed) = restriction_check_final_status(&items);
+        let summary = if retryable_failed > 0 {
+            format!(
+                "双向检测完成（共 {} 个账号，其中 {} 个检测失败可重试）",
+                final_t.processed, retryable_failed
+            )
+        } else {
+            format!("双向检测完成（共 {} 个账号）", final_t.processed)
+        };
+        mgr.finish_worker(&mut final_t, status, &summary);
     }
     *task = final_t;
 }
@@ -284,16 +336,12 @@ pub(super) async fn run_username_check(
     };
     let settings = mgr.storage.get_settings().unwrap_or_default();
     let acc_map = load_account_map(mgr);
-    let mut reserved: HashSet<String> = cfg
-        .candidates
-        .values()
-        .map(|s| s.to_lowercase())
-        .collect();
-    let mut resolved_map: HashMap<String, serde_json::Value> = HashMap::new();
+    let (mut resolved_map, mut reserved) = seed_username_check_state(&task.stats, &cfg.candidates);
     task.total = cfg.account_ids.len();
 
     for (idx, aid) in cfg.account_ids.iter().enumerate() {
         if cancel.is_cancelled() {
+            task.stats = serde_json::json!({ "results": resolved_map });
             mgr.finish_worker(task, "已停止", "用户名检测已停止，未修改资料");
             return;
         }
@@ -322,8 +370,26 @@ pub(super) async fn run_username_check(
             cancel,
         )
         .await;
+        if cancel.is_cancelled() || (!ok && note == "已停止") {
+            mgr.record_item(
+                &task.id,
+                &key,
+                idx as i64,
+                &label,
+                format!("@{final_uname}"),
+                "未完成",
+                "已停止，未修改资料",
+            );
+            mgr.recount_task_from_items(task);
+            task.stats = serde_json::json!({ "results": resolved_map });
+            task.summary = format!("已检测 {} / {} 个账号", task.processed, task.total);
+            mgr.finish_worker(task, "已停止", "用户名检测已停止，未修改资料");
+            return;
+        }
         if !ok {
             mgr.record_account_runtime_issue_from_note(&acc.id, &note);
+        } else if !final_uname.is_empty() {
+            reserved.insert(final_uname.to_lowercase());
         }
 
         let state = if ok { "可用" } else { "未通过" };
@@ -344,6 +410,7 @@ pub(super) async fn run_username_check(
 
         if idx + 1 < cfg.account_ids.len() && cfg.interval > 0 {
             if !sleep_with_countdown(cfg.interval, cancel, |_| {}).await {
+                task.stats = serde_json::json!({ "results": resolved_map });
                 mgr.finish_worker(task, "已停止", "用户名检测已停止，未修改资料");
                 return;
             }
@@ -351,6 +418,7 @@ pub(super) async fn run_username_check(
     }
 
     mgr.recount_task_from_items(task);
+    task.stats = serde_json::json!({ "results": resolved_map });
     let status = if task.failed > 0 { "完成（有失败）" } else { "已完成" };
     mgr.finish_worker(
         task,

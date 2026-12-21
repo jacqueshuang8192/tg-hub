@@ -67,8 +67,12 @@ pub fn classify_auth_check_error(err_msg: &str) -> &'static str {
         || err_msg.contains("停用")
         || err_msg.contains("封禁")
         || err_msg.contains("未登录")
+        || err_msg.contains("已撤销")
+        || err_msg.contains("被撤销")
+        || err_msg.contains("多处同时使用")
         || lower.contains("auth_key")
         || lower.contains("session_revoked")
+        || lower.contains("session_expired")
         || lower.contains("user_deactivated")
     {
         "登录失效"
