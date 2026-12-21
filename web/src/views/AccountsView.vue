@@ -75,13 +75,13 @@ useEscapeKey(
   () => {
     if (showExportMenu.value) showExportMenu.value = false
     else if (exportedStringData.value) exportedStringData.value = null
-    else if (showCleanDialogs.value) showCleanDialogs.value = false
-    else if (showSpamAppeal.value) showSpamAppeal.value = false
+    else if (showCleanDialogs.value && !startingClean.value) showCleanDialogs.value = false
+    else if (showSpamAppeal.value && !startingAppeal.value) showSpamAppeal.value = false
     else if (showBatchTest.value) showBatchTest.value = false
     else if (restrictionAccount.value) restrictionAccount.value = null
-    else if (connAccount.value) connAccount.value = null
-    else if (remarkAccount.value) remarkAccount.value = null
-    else if (showBatchRemark.value) showBatchRemark.value = false
+    else if (connAccount.value && !savingConn.value && !connTesting.value) connAccount.value = null
+    else if (remarkAccount.value && !savingRemark.value) remarkAccount.value = null
+    else if (showBatchRemark.value && !batchRemarkBusy.value) showBatchRemark.value = false
   },
 )
 
@@ -1472,7 +1472,7 @@ function openJoinedGroups(a: AccountRecord) {
     />
 
     <!-- Batch Remark Modal -->
-    <div v-if="showBatchRemark" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="showBatchRemark = false">
+    <div v-if="showBatchRemark" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!batchRemarkBusy && (showBatchRemark = false)">
       <div class="modal-panel w-full max-w-md p-6">
         <h3 class="text-[15px] font-semibold text-[var(--ink)]">批量修改备注（已选 {{ selectedIds.size }} 个账号）</h3>
         <input
@@ -1482,7 +1482,7 @@ function openJoinedGroups(a: AccountRecord) {
           @keyup.enter="submitBatchRemark"
         />
         <div class="mt-5 flex justify-end gap-2">
-          <button class="btn" @click="showBatchRemark = false">取消</button>
+          <button class="btn" :disabled="batchRemarkBusy" @click="showBatchRemark = false">取消</button>
           <button class="btn btn-primary" :disabled="batchRemarkBusy" @click="submitBatchRemark">
             {{ batchRemarkBusy ? '保存中…' : '保存备注' }}
           </button>
@@ -1491,19 +1491,21 @@ function openJoinedGroups(a: AccountRecord) {
     </div>
 
     <!-- Remark Modal -->
-    <div v-if="remarkAccount" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="remarkAccount = null">
+    <div v-if="remarkAccount" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!savingRemark && (remarkAccount = null)">
       <div class="modal-panel w-full max-w-md p-6">
         <h3 class="text-[15px] font-semibold text-[var(--ink)]">修改备注 · <span class="mono">{{ remarkAccount.phone }}</span></h3>
         <input v-model="remarkDraft" class="input mt-3.5" placeholder="留空可清除备注（最多 100 字）" @keyup.enter="saveRemark" />
         <div class="mt-5 flex justify-end gap-2">
-          <button class="btn" @click="remarkAccount = null">取消</button>
-          <button class="btn btn-primary" @click="saveRemark">保存</button>
+          <button class="btn" :disabled="savingRemark" @click="remarkAccount = null">取消</button>
+          <button class="btn btn-primary" :disabled="savingRemark" @click="saveRemark">
+            {{ savingRemark ? '保存中…' : '保存' }}
+          </button>
         </div>
       </div>
     </div>
 
     <!-- Connection Modal -->
-    <div v-if="connAccount" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="connAccount = null">
+    <div v-if="connAccount" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!savingConn && !connTesting && (connAccount = null)">
       <div class="modal-panel w-full max-w-md p-6">
         <h3 class="text-[15px] font-semibold text-[var(--ink)]">单账号连接设置 · {{ accountLabel(connAccount) }}</h3>
         <div class="mt-4 space-y-3">
@@ -1560,13 +1562,15 @@ function openJoinedGroups(a: AccountRecord) {
           </div>
         </div>
         <div class="mt-6 flex items-center justify-between gap-2">
-          <button class="btn btn-sm" :disabled="connTesting" @click="testAccountConn">
+          <button class="btn btn-sm" :disabled="connTesting || savingConn" @click="testAccountConn">
             <Activity class="h-3.5 w-3.5" />
             {{ connTesting ? '测速中…' : '测试连通' }}
           </button>
           <div class="flex gap-2">
-            <button class="btn" @click="connAccount = null">取消</button>
-            <button class="btn btn-primary" @click="saveConnection">保存配置</button>
+            <button class="btn" :disabled="savingConn || connTesting" @click="connAccount = null">取消</button>
+            <button class="btn btn-primary" :disabled="savingConn || connTesting" @click="saveConnection">
+              {{ savingConn ? '保存中…' : '保存配置' }}
+            </button>
           </div>
         </div>
       </div>
@@ -1682,7 +1686,7 @@ function openJoinedGroups(a: AccountRecord) {
       class="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      @click.self="showSpamAppeal = false"
+      @click.self="!startingAppeal && (showSpamAppeal = false)"
     >
       <div class="modal-panel w-full max-w-lg space-y-3.5 p-6">
         <div class="flex items-center gap-2">
@@ -1703,7 +1707,7 @@ function openJoinedGroups(a: AccountRecord) {
           <input v-model.number="appealInterval" type="number" min="1" max="300" class="input !w-28 tabular-nums text-xs" />
         </div>
         <div class="flex justify-end gap-2 pt-1">
-          <button class="btn" @click="showSpamAppeal = false">取消</button>
+          <button class="btn" :disabled="startingAppeal" @click="showSpamAppeal = false">取消</button>
           <button class="btn btn-primary" :disabled="startingAppeal" @click="submitSpamAppeal">
             <LifeBuoy class="h-3.5 w-3.5" />
             {{ startingAppeal ? '启动中…' : '立即发起批量申诉' }}
@@ -1718,7 +1722,7 @@ function openJoinedGroups(a: AccountRecord) {
       class="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      @click.self="showCleanDialogs = false"
+      @click.self="!startingClean && (showCleanDialogs = false)"
     >
       <div class="modal-panel w-full max-w-md space-y-3.5 p-6">
         <div class="flex items-center gap-2">
@@ -1750,7 +1754,7 @@ function openJoinedGroups(a: AccountRecord) {
           <span>同时为对方删除聊天记录（Revoke，双边撤回）</span>
         </label>
         <div class="flex justify-end gap-2 pt-1">
-          <button class="btn" @click="showCleanDialogs = false">取消</button>
+          <button class="btn" :disabled="startingClean" @click="showCleanDialogs = false">取消</button>
           <button class="btn btn-primary" :disabled="startingClean" @click="submitCleanDialogs">
             <Eraser class="h-3.5 w-3.5" />
             {{ startingClean ? '启动中…' : '开始清理会话' }}

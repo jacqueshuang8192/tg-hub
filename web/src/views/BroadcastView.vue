@@ -341,9 +341,9 @@ const healthyAccounts = computed(() => store.accounts.filter((a) => !isAccountUn
 useEscapeKey(
   () => Boolean(renameTarget.value || showTestSend.value || showSchedule.value),
   () => {
-    if (renameTarget.value) renameTarget.value = null
-    else if (showTestSend.value) showTestSend.value = false
-    else if (showSchedule.value) showSchedule.value = false
+    if (renameTarget.value && !renamingTask.value) renameTarget.value = null
+    else if (showTestSend.value && !testSending.value) showTestSend.value = false
+    else if (showSchedule.value && !schedBusy.value) showSchedule.value = false
   },
 )
 
@@ -611,6 +611,12 @@ function openScheduleModal() {
 
 async function submitSchedule() {
   if (schedBusy.value) return
+  if (schedKind.value === 'once' && !schedRunAt.value.trim()) {
+    return toast('请选择计划启动时间', 'error')
+  }
+  if (schedKind.value === 'daily' && !schedDailyTime.value.trim()) {
+    return toast('请选择每日启动时刻', 'error')
+  }
   const contentErr = validateBroadcastContentClient()
   if (contentErr) return toast(contentErr, 'error')
   const timingErr = validateBroadcastTiming()
@@ -1362,7 +1368,7 @@ async function del(id: string) {
     </div>
 
     <!-- Schedule Modal -->
-    <div v-if="showSchedule" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="showSchedule = false">
+    <div v-if="showSchedule" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!schedBusy && (showSchedule = false)">
       <div class="modal-panel w-full max-w-md space-y-4 p-6">
         <div>
           <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">保存为定时群发计划</h3>
@@ -1428,7 +1434,7 @@ async function del(id: string) {
           </div>
         </div>
         <div class="flex justify-end gap-2 pt-2">
-          <button class="btn" @click="showSchedule = false">取消</button>
+          <button class="btn" :disabled="schedBusy" @click="showSchedule = false">取消</button>
           <button class="btn btn-primary" :disabled="schedBusy" @click="submitSchedule">
             {{ schedBusy ? '保存中…' : '确认保存计划' }}
           </button>
@@ -1437,7 +1443,7 @@ async function del(id: string) {
     </div>
 
     <!-- 收藏夹试投预览弹窗 -->
-    <div v-if="showTestSend" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="showTestSend = false">
+    <div v-if="showTestSend" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!testSending && (showTestSend = false)">
       <div class="modal-panel w-full max-w-md space-y-3.5 p-6">
         <div class="flex items-center gap-2">
           <Eye class="h-4.5 w-4.5 text-[var(--accent)]" />
@@ -1456,7 +1462,7 @@ async function del(id: string) {
           />
         </div>
         <div class="flex justify-end gap-2 pt-1">
-          <button class="btn" @click="showTestSend = false">取消</button>
+          <button class="btn" :disabled="testSending" @click="showTestSend = false">取消</button>
           <button class="btn btn-primary" :disabled="testSending || !testSendAccountId" @click="submitTestSend">
             <Send class="h-3.5 w-3.5" />
             {{ testSending ? '试投中…' : '立即发往收藏夹' }}
@@ -1466,13 +1472,15 @@ async function del(id: string) {
     </div>
 
     <!-- Rename Modal -->
-    <div v-if="renameTarget" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="renameTarget = null">
+    <div v-if="renameTarget" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!renamingTask && (renameTarget = null)">
       <div class="modal-panel w-full max-w-md p-6">
         <h3 class="text-[15px] font-semibold text-[var(--ink)]">修改任务名称</h3>
         <input v-model="renameTarget.name" class="input mt-3.5" @keyup.enter="submitRename" />
         <div class="mt-5 flex justify-end gap-2">
-          <button class="btn" @click="renameTarget = null">取消</button>
-          <button class="btn btn-primary" @click="submitRename">保存</button>
+          <button class="btn" :disabled="renamingTask" @click="renameTarget = null">取消</button>
+          <button class="btn btn-primary" :disabled="renamingTask || !renameTarget.name.trim()" @click="submitRename">
+            {{ renamingTask ? '保存中…' : '保存' }}
+          </button>
         </div>
       </div>
     </div>

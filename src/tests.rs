@@ -30885,3 +30885,167 @@ async fn test_r183_auto_reply_and_warmup_cancel_fast_exit() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_r184_scheduler_auto_delete_requeue_and_lead_followup_zero_max_interval() {
+    use crate::models::{
+        AccountConnection, AccountRecord, BroadcastContent, LeadPoolEntry, ScheduledJob,
+    };
+    use crate::scheduler::{
+        LeadFollowupSchedulePayload, PendingAutoDelete, execute_scheduled_job,
+        list_pending_auto_deletes, pop_due_auto_deletes, requeue_auto_deletes_on_shutdown,
+    };
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+    use std::sync::Arc;
+
+    let tmp = std::env::temp_dir().join(format!("tg_r184_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+
+    // 1. requeue_auto_deletes_on_shutdown 无损原子回队当前条目与剩余批次，不丢单不增 retries
+    let mk = |mid: i32, ts: i64| PendingAutoDelete {
+        account_id: "acc-1".into(),
+        group_id: -100184,
+        access_hash: Some(999),
+        group_title: "R184群".into(),
+        msg_id: mid,
+        delay_secs: 60,
+        delete_at_ts: ts,
+        retries: 1,
+    };
+    let rest = vec![mk(102, 1002), mk(103, 1003)];
+    let restored = requeue_auto_deletes_on_shutdown(&storage, mk(101, 1001), rest);
+    assert_eq!(restored, 3);
+    let listed = list_pending_auto_deletes(&storage);
+    assert_eq!(listed.len(), 3);
+    assert_eq!(listed[0].msg_id, 101);
+    assert_eq!(listed[0].retries, 1);
+    assert_eq!(listed[2].msg_id, 103);
+    let popped = pop_due_auto_deletes(&storage, 1005, 10);
+    assert_eq!(popped.len(), 3);
+    assert!(list_pending_auto_deletes(&storage).is_empty());
+
+    // 2. lead_followup 定时计划 interval_max == Some(0) 规范化为 None（固定间隔）而非 Some(interval)
+    let now = now_str();
+    storage
+        .upsert_account(&AccountRecord {
+            id: "acc-r184".into(),
+            phone: "+1555000184".into(),
+            name: "R184".into(),
+            username: "r184_sender".into(),
+            about: None,
+            status: "可用".into(),
+            remark: String::new(),
+            tags: vec!["vip".into()],
+            session_path: tmp.join("missing.session").to_string_lossy().into_owned(),
+            json_path: tmp.join("missing.json").to_string_lossy().into_owned(),
+            is_master: false,
+            connection: AccountConnection::default(),
+            fingerprint: Default::default(),
+            restriction_status: String::new(),
+            restriction_checked_at: String::new(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    storage
+        .upsert_leads(&[LeadPoolEntry {
+            user_id: 888184,
+            username: "silent_r184".into(),
+            name: "Silent".into(),
+            phone: String::new(),
+            source_group: "G".into(),
+            source: "manual".into(),
+            last_seen_label: String::new(),
+            is_premium: false,
+            tag: "promo".into(),
+            status: "contacted".into(),
+            note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: "2020-01-01 00:00:00".into(),
+            last_variant: String::new(),
+            created_at: "2020-01-01 00:00:00".into(),
+            updated_at: "2020-01-01 00:00:00".into(),
+        }])
+        .unwrap();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+        let history_pool = Arc::new(HistoryClientPool::new());
+        let tasks = TaskManager::new(
+            Arc::clone(&storage),
+            tmp.join("uploads"),
+            history_pool,
+            sse_tx,
+        );
+        let payload = LeadFollowupSchedulePayload {
+            silent_hours: 24,
+            max_followups: 1,
+            tag_filter: "promo".into(),
+            max_leads_per_run: 10,
+            sender_account_ids: vec!["acc-r184".into()],
+            account_tags: vec![],
+            daily_limit_per_account: 0,
+            content: BroadcastContent {
+                kind: "text".into(),
+                text: "follow up".into(),
+                image_path: None,
+                image_paths: vec![],
+                file_path: None,
+                file_name: String::new(),
+                link: String::new(),
+                parse_mode: "plain".into(),
+                drop_author: false,
+                no_webpage: false,
+                silent: false,
+            },
+            alt_texts: vec![],
+            interval: 25,
+            interval_max: Some(0),
+            active_start: None,
+            active_end: None,
+            simulate_typing: false,
+            standby_tag: String::new(),
+        };
+        let job = ScheduledJob {
+            id: "sched-r184".into(),
+            name: "R184追单".into(),
+            job_type: "lead_followup".into(),
+            schedule_kind: "daily".into(),
+            run_at: String::new(),
+            daily_time: "09:00".into(),
+            enabled: true,
+            payload: serde_json::to_value(&payload).unwrap(),
+            last_run_at: String::new(),
+            last_status: String::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        storage.upsert_scheduled_job(&job).unwrap();
+        let msg = execute_scheduled_job(&job, &storage, &tasks, true).unwrap();
+        assert!(msg.contains("已启动沉默追单"), "unexpected msg: {msg}");
+        let all_tasks = storage.list_tasks(None).unwrap();
+        assert_eq!(all_tasks.len(), 1);
+        assert!(
+            all_tasks[0].config["interval_max"].is_null(),
+            "interval_max=0 should normalize to null, got {:?}",
+            all_tasks[0].config["interval_max"]
+        );
+        let _ = tasks.wait_all_stopped(std::time::Duration::from_secs(3)).await;
+    });
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

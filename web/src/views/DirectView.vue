@@ -178,13 +178,37 @@ const healthyAccounts = computed(() => store.accounts.filter((a) => !isAccountUn
 const canClearDedup = computed(() => store.role === 'admin' || store.allowedTags.length === 0)
 
 useEscapeKey(
-  () => showTestSend.value,
+  () => showTestSend.value && !testSending.value,
   () => {
     showTestSend.value = false
   },
 )
 
+function validateDirectContentForPreview(): string | null {
+  if (contentMode.value === 'text' && !text.value.trim()) {
+    return '请先输入私信文案再试投预览'
+  }
+  if (contentMode.value === 'photo' && uploadedImages.value.length === 0) {
+    return '图片模式下请先上传至少一张图片再试投预览'
+  }
+  if (contentMode.value === 'document' && !uploadedMedia.value) {
+    return '附件模式下请先上传视频、音频或文档附件再试投预览'
+  }
+  if (contentMode.value === 'forward' && !link.value.trim()) {
+    return '转发模式下请先填写来源频道/群组消息链接再试投预览'
+  }
+  if (contentMode.value !== 'forward') {
+    const maxLen = contentMode.value === 'photo' || contentMode.value === 'document' ? 1024 : 4096
+    if (text.value.length > maxLen) {
+      return `主文案长度 (${text.value.length}) 超过 Telegram 上限（${maxLen} UTF-16），请精简后再试投`
+    }
+  }
+  return null
+}
+
 function openTestSendModal() {
+  const err = validateDirectContentForPreview()
+  if (err) return toast(err, 'error')
   if (!testSendAccountId.value || !healthyAccounts.value.some((a) => a.id === testSendAccountId.value)) {
     testSendAccountId.value =
       senderPoolIds.value[0] ||
@@ -197,6 +221,8 @@ function openTestSendModal() {
 
 async function submitTestSend() {
   if (testSending.value) return
+  const err = validateDirectContentForPreview()
+  if (err) return toast(err, 'error')
   if (!testSendAccountId.value) return toast('请先选择用于接收预览的账号', 'error')
   testSending.value = true
   try {
@@ -1570,7 +1596,7 @@ async function del(id: string) {
     <DedupLedgerModal :open="showDedupModal" @close="showDedupModal = false" />
 
     <!-- 收藏夹试投预览弹窗 -->
-    <div v-if="showTestSend" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="showTestSend = false">
+    <div v-if="showTestSend" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!testSending && (showTestSend = false)">
       <div class="modal-panel w-full max-w-md space-y-3.5 p-6">
         <div class="flex items-center gap-2">
           <Eye class="h-4.5 w-4.5 text-[var(--accent)]" />
@@ -1589,7 +1615,7 @@ async function del(id: string) {
           />
         </div>
         <div class="flex justify-end gap-2 pt-1">
-          <button class="btn" @click="showTestSend = false">取消</button>
+          <button class="btn" :disabled="testSending" @click="showTestSend = false">取消</button>
           <button class="btn btn-primary" :disabled="testSending || !testSendAccountId" @click="submitTestSend">
             <Send class="h-3.5 w-3.5" />
             {{ testSending ? '试投中…' : '立即发往收藏夹' }}

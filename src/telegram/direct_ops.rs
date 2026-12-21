@@ -94,6 +94,17 @@ pub async fn find_group_in_dialogs(
     group_id: i64,
     require_members: bool,
 ) -> AppResult<(JoinedGroupInfo, PeerRef)> {
+    find_group_in_dialogs_with_cancel(client, dialogs, group_id, require_members, None).await
+}
+
+/// 带可选取消信号的群组权限校验（供后台单发/监控任务在 `GetFullChannel` 阶段支持秒级停止）。
+pub async fn find_group_in_dialogs_with_cancel(
+    client: &Client,
+    dialogs: &HashMap<i64, (JoinedGroupInfo, PeerRef)>,
+    group_id: i64,
+    require_members: bool,
+    cancel: Option<&CancellationToken>,
+) -> AppResult<(JoinedGroupInfo, PeerRef)> {
     let (info, peer_ref) = dialogs
         .get(&group_id)
         .cloned()
@@ -106,15 +117,24 @@ pub async fn find_group_in_dialogs(
     }
 
     if require_members && peer_ref.id.kind() == PeerKind::Channel {
-        let full = tokio::time::timeout(
-            Duration::from_secs(20),
-            client.invoke(&tl::functions::channels::GetFullChannel {
-                channel: peer_ref.into(),
-            }),
-        )
-        .await
-        .map_err(|_| AppError::bad_request("检查群组权限超时"))?
-        .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(AppError::bad_request("读取已停止"));
+        }
+        let full_req = tl::functions::channels::GetFullChannel {
+            channel: peer_ref.into(),
+        };
+        let full_res = if let Some(tok) = cancel {
+            tokio::select! {
+                biased;
+                _ = tok.cancelled() => return Err(AppError::bad_request("读取已停止")),
+                res = tokio::time::timeout(Duration::from_secs(20), client.invoke(&full_req)) => res,
+            }
+        } else {
+            tokio::time::timeout(Duration::from_secs(20), client.invoke(&full_req)).await
+        };
+        let full = full_res
+            .map_err(|_| AppError::bad_request("检查群组权限超时"))?
+            .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
 
         let tl::enums::messages::ChatFull::Full(cf) = full;
         if let tl::enums::ChatFull::ChannelFull(chf) = cf.full_chat {
@@ -138,7 +158,8 @@ pub async fn find_group_for_direct(
     cancel: &CancellationToken,
 ) -> AppResult<(JoinedGroupInfo, PeerRef)> {
     let dialogs = load_dialog_map(client, cancel).await?;
-    find_group_in_dialogs(client, &dialogs, group_id, require_members).await
+    find_group_in_dialogs_with_cancel(client, &dialogs, group_id, require_members, Some(cancel))
+        .await
 }
 
 fn user_to_recipient(
@@ -206,15 +227,27 @@ where
         if cancel.is_cancelled() {
             break;
         }
-        match tokio::time::timeout(Duration::from_secs(25), iter.next()).await {
+        let next_part = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            res = tokio::time::timeout(Duration::from_secs(25), iter.next()) => res,
+        };
+        match next_part {
             Ok(Ok(Some(part))) => {
                 prog.scanned += 1;
                 match user_to_recipient(&part.user, own_id, &source_group_title) {
                     Ok(rec) => {
                         if !seen.insert(rec.user_id) {
                             prog.duplicate += 1;
-                        } else if tx.send(rec).await.is_err() {
-                            break;
+                        } else {
+                            let sent = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => break,
+                                res = tx.send(rec) => res.is_ok(),
+                            };
+                            if !sent {
+                                break;
+                            }
                         }
                     }
                     Err("bot") => {
@@ -410,9 +443,17 @@ where
     // 1. Establish latest message ID boundary (never default watermark to 0 on transient RPC/timeout error)
     let mut boundary_id: i32 = 0;
     let mut cursor_initialized = false;
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
     {
         let mut latest_iter = client.iter_messages(peer_ref).limit(1);
-        match tokio::time::timeout(Duration::from_secs(20), latest_iter.next()).await {
+        let latest_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(()),
+            res = tokio::time::timeout(Duration::from_secs(20), latest_iter.next()) => res,
+        };
+        match latest_res {
             Ok(Ok(Some(msg))) => {
                 boundary_id = msg.id();
                 cursor_initialized = true;
@@ -454,7 +495,12 @@ where
             if cancel.is_cancelled() {
                 return Ok(());
             }
-            match tokio::time::timeout(Duration::from_secs(25), iter.next()).await {
+            let hist_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(()),
+                res = tokio::time::timeout(Duration::from_secs(25), iter.next()) => res,
+            };
+            match hist_res {
                 Ok(Ok(Some(msg))) => {
                     if msg.id() > boundary_id {
                         boundary_id = msg.id();
@@ -472,6 +518,7 @@ where
                         &mut seen_users,
                         &mut prog,
                         &tx,
+                        &cancel,
                     )
                     .await
                     {
@@ -492,6 +539,7 @@ where
                             | crate::error::WaitKind::SlowModeWait(s) => s,
                         };
                         tokio::select! {
+                            biased;
                             _ = cancel.cancelled() => return Ok(()),
                             _ = tokio::time::sleep(Duration::from_secs(secs.min(60))) => continue,
                         }
@@ -516,6 +564,7 @@ where
 
     while !cancel.is_cancelled() {
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => break,
             _ = tokio::time::sleep(Duration::from_secs(3)) => {}
         }
@@ -526,7 +575,12 @@ where
         // 若冷启动水位尚未成功锚定（例如启动瞬时超时），先做轻量 limit(1) 锚定，绝不将历史旧消息误当新消息触发私发
         if !cursor_initialized {
             let mut probe = client.iter_messages(peer_ref).limit(1);
-            match tokio::time::timeout(Duration::from_secs(20), probe.next()).await {
+            let probe_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                res = tokio::time::timeout(Duration::from_secs(20), probe.next()) => res,
+            };
+            match probe_res {
                 Ok(Ok(Some(msg))) => {
                     cursor_id = msg.id();
                     cursor_initialized = true;
@@ -544,6 +598,7 @@ where
                             | crate::error::WaitKind::SlowModeWait(s) => s,
                         };
                         tokio::select! {
+                            biased;
                             _ = cancel.cancelled() => break,
                             _ = tokio::time::sleep(Duration::from_secs(secs.min(60))) => {}
                         }
@@ -592,7 +647,12 @@ where
             if cancel.is_cancelled() {
                 break;
             }
-            match tokio::time::timeout(Duration::from_secs(20), iter.next()).await {
+            let poll_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                res = tokio::time::timeout(Duration::from_secs(20), iter.next()) => res,
+            };
+            match poll_res {
                 Ok(Ok(Some(msg))) => {
                     if msg.id() <= cursor_id {
                         break;
@@ -607,6 +667,7 @@ where
                             | crate::error::WaitKind::SlowModeWait(s) => s,
                         };
                         tokio::select! {
+                            biased;
                             _ = cancel.cancelled() => break,
                             _ = tokio::time::sleep(Duration::from_secs(secs.min(60))) => break,
                         }
@@ -636,6 +697,9 @@ where
             }
         }
 
+        if cancel.is_cancelled() {
+            break;
+        }
         if let Some(err_msg) = fetch_err {
             return Err(AppError::bad_request(err_msg));
         }
@@ -672,6 +736,7 @@ where
                     &mut seen_users,
                     &mut prog,
                     &tx,
+                    &cancel,
                 )
                 .await
                 {
@@ -689,7 +754,7 @@ where
     Ok(())
 }
 
-/// 返回 `false` 表示下游发送通道已关闭，调用方可立即退出监听循环以防空转。
+/// 返回 `false` 表示下游发送通道已关闭或任务已取消，调用方可立即退出监听循环以防空转。
 #[allow(clippy::too_many_arguments)]
 async fn process_message_author(
     msg: &grammers_client::message::Message,
@@ -703,6 +768,7 @@ async fn process_message_author(
     seen_users: &mut BoundedSeenSet,
     prog: &mut ReadProgress,
     tx: &mpsc::Sender<DirectRecipient>,
+    cancel: &CancellationToken,
 ) -> bool {
     // Skip service messages
     if msg.action().is_some() {
@@ -791,7 +857,7 @@ async fn process_message_author(
 
     // Bound in-memory seen_users cache via FIFO eviction in 7x24 runs (persistent dedup ledger remains authoritative)
     seen_users.insert(uid);
-    tx.send(DirectRecipient {
+    let rec = DirectRecipient {
         user_id: uid,
         access_hash,
         name,
@@ -799,9 +865,12 @@ async fn process_message_author(
         min,
         source_group_title: source_group_title.to_string(),
         matched_keyword: matched_kw,
-    })
-    .await
-    .is_ok()
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => false,
+        res = tx.send(rec) => res.is_ok(),
+    }
 }
 
 /// Resolve a recipient's `PeerRef` on the sender client.
@@ -935,17 +1004,22 @@ where
         };
 
     if simulate_typing && !cancel.is_cancelled() {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            sender_client.invoke(&tl::functions::messages::SetTyping {
-                peer: recipient_peer.into(),
-                top_msg_id: None,
-                action: tl::enums::SendMessageAction::SendMessageTypingAction,
-            }),
-        )
-        .await;
+        let typing_req = tl::functions::messages::SetTyping {
+            peer: recipient_peer.into(),
+            top_msg_id: None,
+            action: tl::enums::SendMessageAction::SendMessageTypingAction,
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return DirectSendOutcome::Stopped,
+            _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                sender_client.invoke(&typing_req),
+            ) => {}
+        }
         let pause_ms = rand::Rng::random_range(&mut rand::rng(), 900u64..=2100u64);
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => return DirectSendOutcome::Stopped,
             _ = tokio::time::sleep(Duration::from_millis(pause_ms)) => {}
         }

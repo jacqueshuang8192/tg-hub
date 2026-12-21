@@ -51,10 +51,10 @@ useEscapeKey(
     ),
   () => {
     if (moreActionsOpen.value) moreActionsOpen.value = false
-    else if (showTagManageModal.value) showTagManageModal.value = false
-    else if (showSavePresetModal.value) showSavePresetModal.value = false
+    else if (showTagManageModal.value && !manageTagBusy.value) showTagManageModal.value = false
+    else if (showSavePresetModal.value && !savingPreset.value) showSavePresetModal.value = false
     else if (inspectEntry.value) inspectEntry.value = null
-    else if (editingEntry.value) editingEntry.value = null
+    else if (editingEntry.value && !savingMeta.value) editingEntry.value = null
   },
 )
 
@@ -1402,7 +1402,7 @@ function exportDirectoryCsv() {
       class="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      @click.self="editingEntry = null"
+      @click.self="!savingMeta && (editingEntry = null)"
     >
       <div class="modal-panel w-full max-w-md space-y-3.5 p-6">
         <div class="flex items-start justify-between gap-2">
@@ -1410,7 +1410,7 @@ function exportDirectoryCsv() {
             <h3 class="text-[15px] font-semibold text-[var(--ink)]">编辑群组资产标注</h3>
             <p class="mt-0.5 text-xs text-[var(--muted)]">{{ editingEntry.title }} (ID {{ editingEntry.group_id }})</p>
           </div>
-          <button class="btn btn-ghost btn-xs" @click="editingEntry = null">
+          <button class="btn btn-ghost btn-xs" :disabled="savingMeta" @click="editingEntry = null">
             <X class="h-4 w-4" />
           </button>
         </div>
@@ -1432,7 +1432,7 @@ function exportDirectoryCsv() {
           ></textarea>
         </div>
         <div class="flex justify-end gap-2 pt-1">
-          <button class="btn btn-sm" @click="editingEntry = null">取消</button>
+          <button class="btn btn-sm" :disabled="savingMeta" @click="editingEntry = null">取消</button>
           <button class="btn btn-primary btn-sm" :disabled="savingMeta" @click="saveMetaEditor">
             {{ savingMeta ? '保存中…' : '保存标注' }}
           </button>
@@ -1500,7 +1500,7 @@ function exportDirectoryCsv() {
       class="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      @click.self="showSavePresetModal = false"
+      @click.self="!savingPreset && (showSavePresetModal = false)"
     >
       <div class="modal-panel w-full max-w-md space-y-4 p-6">
         <div>
@@ -1524,7 +1524,7 @@ function exportDirectoryCsv() {
           />
         </div>
         <div class="flex justify-end gap-2">
-          <button type="button" class="btn btn-sm" @click="showSavePresetModal = false">取消</button>
+          <button type="button" class="btn btn-sm" :disabled="savingPreset" @click="showSavePresetModal = false">取消</button>
           <button
             type="button"
             class="btn btn-primary btn-sm"
@@ -1544,7 +1544,7 @@ function exportDirectoryCsv() {
       class="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      @click.self="showTagManageModal = false"
+      @click.self="!manageTagBusy && (showTagManageModal = false)"
     >
       <div class="modal-panel w-full max-w-lg space-y-4 p-6">
         <div class="flex items-start justify-between gap-2">
@@ -1554,7 +1554,7 @@ function exportDirectoryCsv() {
               跨页一键重命名、合并重复群标签或移除过期活动标签，保留各群备注及其他既有标签。
             </p>
           </div>
-          <button type="button" class="btn btn-ghost btn-xs" @click="showTagManageModal = false">
+          <button type="button" class="btn btn-ghost btn-xs" :disabled="manageTagBusy" @click="showTagManageModal = false">
             <X class="h-4 w-4" />
           </button>
         </div>
@@ -1669,7 +1669,7 @@ function exportDirectoryCsv() {
         </template>
 
         <div class="flex justify-end">
-          <button type="button" class="btn btn-sm" @click="showTagManageModal = false">关闭</button>
+          <button type="button" class="btn btn-sm" :disabled="manageTagBusy" @click="showTagManageModal = false">关闭</button>
         </div>
       </div>
     </div>

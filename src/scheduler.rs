@@ -282,6 +282,17 @@ pub fn merge_pending_auto_deletes(storage: &Storage, incoming: &[PendingAutoDele
     valid_count
 }
 
+/// 优雅停机时将尚未完成撤回的当前条目与批次内剩余条目无损原子回队，避免丢单或误记失败。
+pub(crate) fn requeue_auto_deletes_on_shutdown(
+    storage: &Storage,
+    current: PendingAutoDelete,
+    remaining: impl IntoIterator<Item = PendingAutoDelete>,
+) -> usize {
+    let mut batch = vec![current];
+    batch.extend(remaining);
+    merge_pending_auto_deletes(storage, &batch)
+}
+
 /// 将一条群发定时自毁撤回记录原子写入持久化队列（按 `(account_id, group_id, msg_id)` 去重，上限 5000 条）。
 pub fn enqueue_pending_auto_delete(storage: &Storage, entry: PendingAutoDelete) {
     let lock = PENDING_AUTO_DELETE_LOCK.get_or_init(|| Mutex::new(()));
@@ -492,10 +503,7 @@ pub fn spawn_scheduler(
                     let mut iter = due_deletes.into_iter();
                     while let Some(item) = iter.next() {
                         if cancel_del.is_cancelled() {
-                            enqueue_pending_auto_delete(&st_del, item);
-                            for rest in iter {
-                                enqueue_pending_auto_delete(&st_del, rest);
-                            }
+                            requeue_auto_deletes_on_shutdown(&st_del, item, iter);
                             break;
                         }
                         let Ok(Some(acc)) = st_del.get_account(&item.account_id) else {
@@ -531,11 +539,9 @@ pub fn spawn_scheduler(
                             continue;
                         };
                         let lease_opt = tokio::select! {
+                            biased;
                             _ = cancel_del.cancelled() => {
-                                enqueue_pending_auto_delete(&st_del, item);
-                                for rest in iter {
-                                    enqueue_pending_auto_delete(&st_del, rest);
-                                }
+                                requeue_auto_deletes_on_shutdown(&st_del, item, iter);
                                 break;
                             }
                             r = tasks_del.acquire_account_session(&acc, &settings) => r,
@@ -544,11 +550,9 @@ pub fn spawn_scheduler(
                             Ok(lease) => {
                                 let msg_ids = [item.msg_id];
                                 let del_res = tokio::select! {
+                                    biased;
                                     _ = cancel_del.cancelled() => {
-                                        enqueue_pending_auto_delete(&st_del, item);
-                                        for rest in iter {
-                                            enqueue_pending_auto_delete(&st_del, rest);
-                                        }
+                                        requeue_auto_deletes_on_shutdown(&st_del, item, iter);
                                         break;
                                     }
                                     r = tokio::time::timeout(
@@ -569,6 +573,10 @@ pub fn spawn_scheduler(
                                         );
                                     }
                                     Ok(Err(e)) => {
+                                        if cancel_del.is_cancelled() {
+                                            requeue_auto_deletes_on_shutdown(&st_del, item, iter);
+                                            break;
+                                        }
                                         let err_s = crate::error::safe_invocation_error(&e);
                                         if crate::error::is_auth_invalid_error(&e)
                                             || crate::error::is_account_frozen_error(&e)
@@ -618,6 +626,10 @@ pub fn spawn_scheduler(
                                         }
                                     }
                                     Err(_) => {
+                                        if cancel_del.is_cancelled() {
+                                            requeue_auto_deletes_on_shutdown(&st_del, item, iter);
+                                            break;
+                                        }
                                         if let Some(backoff) =
                                             auto_delete_retry_backoff_secs("timeout", item.retries)
                                         {
@@ -649,6 +661,10 @@ pub fn spawn_scheduler(
                                 }
                             }
                             Err(e) => {
+                                if cancel_del.is_cancelled() {
+                                    requeue_auto_deletes_on_shutdown(&st_del, item, iter);
+                                    break;
+                                }
                                 let err_s = e.to_string();
                                 tasks_del.record_account_runtime_issue_from_note(&acc.id, &err_s);
                                 if let Some(backoff) =
@@ -1830,6 +1846,7 @@ pub(crate) fn execute_scheduled_job(
                                 interval: clamped_interval,
                                 interval_max: pl
                                     .interval_max
+                                    .filter(|&m| m > 0)
                                     .map(|m| m.clamp(clamped_interval, 3600)),
                                 watch_options: None,
                                 use_dedup_ledger: true,
