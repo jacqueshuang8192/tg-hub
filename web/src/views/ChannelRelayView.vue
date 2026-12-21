@@ -6,7 +6,7 @@
  * 顺序文本替换（如替换 @handle）、自动剥离外链水印、无痕复制转发、追加自有尾部文案以及 AI 自动洗稿。
  */
 import { computed, onMounted, ref, watch } from 'vue'
-import { Bookmark, CopyPlus, Download, FlaskConical, FolderOpen, Pencil, Play, Repeat, Save, Sparkles, Square, Trash2, Upload } from 'lucide-vue-next'
+import { AlertTriangle, Bookmark, CopyPlus, Download, FlaskConical, FolderOpen, Pencil, Play, Repeat, Save, Sparkles, Square, Trash2, Upload, X } from 'lucide-vue-next'
 import {
   api,
   buildStandbyTagOptions,
@@ -423,6 +423,38 @@ async function runRelayPreview() {
 
 const relayTasks = computed(() => store.tasks.filter((t) => t.kind === 'channel_relay'))
 
+/** 检测监听源与发布目标是否存在同 group_id 重叠（防止 7×24 死循环自转发）。 */
+const sourceGroupIdSet = computed(() => new Set(sources.value.map((s) => s.group_id)))
+const selfRelayOverlaps = computed(() => {
+  const seen = new Set<number>()
+  const list: { group_id: number; group_title: string }[] = []
+  for (const t of targets.value) {
+    if (sourceGroupIdSet.value.has(t.group_id) && !seen.has(t.group_id)) {
+      seen.add(t.group_id)
+      list.push({ group_id: t.group_id, group_title: t.group_title || String(t.group_id) })
+    }
+  }
+  return list
+})
+
+function removeOverlappingTargets() {
+  const srcSet = sourceGroupIdSet.value
+  const before = targets.value.length
+  targets.value = targets.value.filter((t) => !srcSet.has(t.group_id))
+  const removed = before - targets.value.length
+  if (removed > 0) {
+    toast(`已从发布目标中移除 ${removed} 个与监听源冲突的频道/群组`, 'success')
+  }
+}
+
+function removeSourceAt(idx: number) {
+  sources.value.splice(idx, 1)
+}
+
+function removeTargetAt(idx: number) {
+  targets.value.splice(idx, 1)
+}
+
 function onPickSources(list: BroadcastTarget[]) {
   if (list.length === 0) {
     sources.value = []
@@ -464,6 +496,10 @@ async function startRelay() {
   if (launching.value) return
   if (sources.value.length === 0) return toast('请先选择至少一个监听源频道或群组', 'error')
   if (targets.value.length === 0) return toast('请先选择至少一个搬运目标频道或群组', 'error')
+  if (selfRelayOverlaps.value.length > 0) {
+    const names = selfRelayOverlaps.value.slice(0, 3).map((x) => `「${x.group_title}」`).join('、')
+    return toast(`监听源与发布目标存在相同频道/群组（${names}），请先移除冲突目标以防死循环自转发`, 'error')
+  }
   const timingErr = validateRelayTiming()
   if (timingErr) return toast(timingErr, 'error')
   launching.value = true
@@ -717,6 +753,93 @@ async function del(id: string) {
             </span>
             <span class="shrink-0 text-xs font-medium text-[var(--accent)]">选择</span>
           </button>
+        </div>
+      </div>
+
+      <!-- 自转发死循环冲突告警 -->
+      <div
+        v-if="selfRelayOverlaps.length > 0"
+        class="flex flex-wrap items-center justify-between gap-2.5 rounded-[8px] border border-rose-300/80 bg-rose-50/85 px-3.5 py-2.5 text-xs text-rose-800 dark:border-rose-500/40 dark:bg-rose-500/15 dark:text-rose-200"
+      >
+        <div class="flex min-w-0 items-center gap-2">
+          <AlertTriangle class="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
+          <span>
+            检测到监听源与发布目标包含相同频道/群组（{{
+              selfRelayOverlaps
+                .slice(0, 3)
+                .map((x) => `「${x.group_title}」`)
+                .join('、')
+            }}{{ selfRelayOverlaps.length > 3 ? ` 等 ${selfRelayOverlaps.length} 个` : '' }}），直接启动将触发 7×24 死循环自转发。
+          </span>
+        </div>
+        <button
+          type="button"
+          class="btn btn-danger btn-xs shrink-0"
+          @click="removeOverlappingTargets"
+        >
+          一键剔除冲突目标
+        </button>
+      </div>
+
+      <!-- 已选源与目标芯片预览（支持快速单个移除，载入预设/任务时一目了然） -->
+      <div
+        v-if="sources.length > 0 || targets.length > 0"
+        class="surface-muted space-y-2 rounded-[8px] px-3.5 py-2.5 text-xs"
+      >
+        <div v-if="sources.length > 0" class="flex flex-wrap items-center gap-1.5">
+          <span class="shrink-0 font-medium text-[var(--ink-secondary)]">
+            监听源 ({{ sources.length }})：
+          </span>
+          <span
+            v-for="(s, idx) in sources.slice(0, 12)"
+            :key="`src-${s.account_id}-${s.group_id}`"
+            class="badge badge-blue inline-flex items-center gap-1"
+          >
+            <span class="max-w-[200px] truncate">{{ s.group_title || s.group_id }}</span>
+            <button
+              type="button"
+              class="ml-0.5 rounded-full p-0.5 hover:bg-black/10 dark:hover:bg-white/15"
+              title="移除该监听源"
+              @click="removeSourceAt(idx)"
+            >
+              <X class="h-2.5 w-2.5" />
+            </button>
+          </span>
+          <span v-if="sources.length > 12" class="text-[11px] text-[var(--muted)]">
+            …共 {{ sources.length }} 个
+          </span>
+        </div>
+        <div v-if="targets.length > 0" class="flex flex-wrap items-center gap-1.5">
+          <span class="shrink-0 font-medium text-[var(--ink-secondary)]">
+            发布目标 ({{ targets.length }})：
+          </span>
+          <span
+            v-for="(t, idx) in targets.slice(0, 12)"
+            :key="`tgt-${t.account_id}-${t.group_id}-${t.topic_id || 0}`"
+            class="badge inline-flex items-center gap-1"
+            :class="sourceGroupIdSet.has(t.group_id) ? 'badge-red' : 'badge-green'"
+            :title="
+              sourceGroupIdSet.has(t.group_id)
+                ? '与监听源重叠（存在死循环自转发风险）'
+                : `${t.account_label} → ${t.group_title}`
+            "
+          >
+            <span class="max-w-[220px] truncate">
+              {{ t.account_label }} → {{ t.group_title || t.group_id
+              }}{{ t.topic_id ? ` #${t.topic_id}` : '' }}
+            </span>
+            <button
+              type="button"
+              class="ml-0.5 rounded-full p-0.5 hover:bg-black/10 dark:hover:bg-white/15"
+              title="移除该发布目标"
+              @click="removeTargetAt(idx)"
+            >
+              <X class="h-2.5 w-2.5" />
+            </button>
+          </span>
+          <span v-if="targets.length > 12" class="text-[11px] text-[var(--muted)]">
+            …共 {{ targets.length }} 个
+          </span>
         </div>
       </div>
 

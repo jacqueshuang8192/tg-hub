@@ -4,6 +4,7 @@
  */
 import { computed, ref, watch } from 'vue'
 import {
+  Clock,
   Copy,
   Database,
   Eye,
@@ -248,7 +249,12 @@ const parsedCustomTargets = computed(() => {
   const seen = new Set<string>()
   const out: string[] = []
   for (const raw of customTargetsText.value.split(/[\n,，;；]+/)) {
-    const cleaned = raw.trim()
+    // 容错清洗常见文档/表格复制自带的前置序号、列表符号与外层标点
+    const cleaned = raw
+      .trim()
+      .replace(/^(?:[-*•·▪▫►▶]+|\d{1,4}\s*[.、)\]}）])\s*/, '')
+      .replace(/^["'`(<\[【]+|["'`>\]】.!！?？]+$/g, '')
+      .trim()
     if (!cleaned) continue
     const key = cleaned.toLowerCase()
     if (!seen.has(key)) {
@@ -257,6 +263,57 @@ const parsedCustomTargets = computed(() => {
     }
   }
   return out
+})
+
+const parsedAltTexts = computed(() =>
+  altTextsRaw.value
+    .split(/^\s*---\s*$/m)
+    .map((s) => s.trim())
+    .filter(Boolean),
+)
+
+/** Telegram 文本/配文按 UTF-16 码元计长（JS 字符串 `.length` 即 UTF-16 码元数）：纯文本上限 4096，图片/附件配文上限 1024。 */
+const textUtf16Limit = computed(() => (contentMode.value === 'text' ? 4096 : 1024))
+const textUtf16Len = computed(() => text.value.length)
+const textOverLimit = computed(() => contentMode.value !== 'forward' && textUtf16Len.value > textUtf16Limit.value)
+const textCounterClass = computed(() => {
+  if (textUtf16Len.value > textUtf16Limit.value) return 'font-semibold text-rose-600 dark:text-rose-400'
+  if (textUtf16Len.value > textUtf16Limit.value * 0.88) return 'font-medium text-amber-600 dark:text-amber-400'
+  return 'text-[var(--muted)]'
+})
+const overLimitAltCount = computed(() => {
+  if (contentMode.value !== 'text') return 0
+  return parsedAltTexts.value.filter((t) => t.length > 4096).length
+})
+
+/** 指定名单模式下的发送耗时与号池配额预估（直观提示操作者是否需要加号或放宽单号上限）。 */
+const directListEstimateLabel = computed(() => {
+  if (props.mode !== 'list' || captureOnly.value) return ''
+  const targetCount = parsedCustomTargets.value.length
+  if (targetCount === 0) return ''
+  const sendersCount = Math.max(
+    1,
+    senderPoolIds.value.length > 0 ? senderPoolIds.value.length : listReaderAccountId.value ? 1 : 0,
+  )
+  const ivMin = Math.max(1, Number(interval.value) || 1)
+  const rawMax =
+    intervalMax.value === '' || intervalMax.value === null ? ivMin : Number(intervalMax.value)
+  const ivAvg = Number.isFinite(rawMax) && rawMax > ivMin ? (ivMin + rawMax) / 2 : ivMin
+  const typingSecs = simulateTyping.value ? 1.5 : 0
+  const totalSecs = Math.round(targetCount * (ivAvg + typingSecs))
+  const dur =
+    totalSecs < 60
+      ? `约 ${totalSecs} 秒`
+      : totalSecs < 3600
+        ? `约 ${Math.ceil(totalSecs / 60)} 分钟`
+        : `约 ${(totalSecs / 3600).toFixed(1)} 小时`
+  const dailyLim = Math.max(0, Number(dailyLimitPerAccount.value) || 0)
+  const dailyCap = dailyLim > 0 ? dailyLim * sendersCount : 0
+  const capHint =
+    dailyCap > 0 && targetCount > dailyCap
+      ? ` · 今日额度上限 ${dailyCap} 条`
+      : ''
+  return `预计向 ${targetCount} 人发送 · ${sendersCount} 号轮询 · ${dur}${capHint}`
 })
 
 function hydrateDraftForMode(m: DirectMode) {
@@ -518,15 +575,25 @@ function toggleSenderPool(aid: string) {
 async function onUploadPhotos(e: Event) {
   const files = Array.from((e.target as HTMLInputElement).files || [])
   if (files.length === 0) return
+  const remaining = Math.max(0, 12 - uploadedImages.value.length)
+  if (remaining === 0) {
+    ;(e.target as HTMLInputElement).value = ''
+    return toast('私信配图池最多支持 12 张图片，请先移除旧图再上传', 'info')
+  }
+  const batch = files.slice(0, remaining)
   uploadingImg.value = true
   try {
-    for (const f of files.slice(0, 8)) {
+    for (const f of batch) {
       const fd = new FormData()
       fd.append('file', f, f.name)
       const res = await api.uploadBroadcastImage(fd)
       uploadedImages.value.push({ path: res.path, preview: res.preview_data_url })
     }
-    toast(`已上传 ${Math.min(files.length, 8)} 张私信配图`, 'success')
+    const clipped =
+      files.length > batch.length
+        ? `（已达 12 张上限，忽略其余 ${files.length - batch.length} 张）`
+        : ''
+    toast(`已上传 ${batch.length} 张私信配图${clipped}`, 'success')
   } catch (e: any) {
     toast(e.message, 'error')
   } finally {
@@ -557,7 +624,9 @@ async function submit() {
   if (submitting.value) return
   if (!taskName.value.trim()) return toast('请填写任务名称', 'error')
   if (props.mode === 'list') {
-    if (!listReaderAccountId.value) return toast('请先选择用于解析用户名的读取账号', 'error')
+    if (!listReaderAccountId.value && senderPoolIds.value.length === 0) {
+      return toast('请先选择解析账号，或在发送账号轮询池中至少勾选一个账号', 'error')
+    }
     if (parsedCustomTargets.value.length === 0) {
       return toast('请至少粘贴一个目标 @用户名 或数字用户 ID', 'error')
     }
@@ -567,6 +636,15 @@ async function submit() {
   const isCaptureMode = (props.mode === 'watch' || props.mode === 'keyword') && captureOnly.value
   if (!isCaptureMode && !consent.value) {
     return toast('请勾选确认接收成员已同意接收此次私信', 'error')
+  }
+  if (!isCaptureMode && textOverLimit.value) {
+    return toast(
+      `${contentMode.value === 'text' ? '私信正文' : '媒体配文'}长度 (${textUtf16Len.value}) 超过 Telegram 上限 (${textUtf16Limit.value} UTF-16 字符单位)`,
+      'error',
+    )
+  }
+  if (!isCaptureMode && overLimitAltCount.value > 0) {
+    return toast(`多文案轮播池中有 ${overLimitAltCount.value} 条备选话术超过 4096 字符单位上限，请精简后再提交`, 'error')
   }
   const winStart = activeStart.value.trim()
   const winEnd = activeEnd.value.trim()
@@ -592,7 +670,9 @@ async function submit() {
     .filter(Boolean)
 
   const readerAccountId =
-    props.mode === 'list' ? listReaderAccountId.value : pickedGroups.value[0].account_id
+    props.mode === 'list'
+      ? listReaderAccountId.value || senderPoolIds.value[0] || ''
+      : pickedGroups.value[0].account_id
   const primaryGroupId = props.mode === 'list' ? 0 : pickedGroups.value[0].group_id
   const extraGroups =
     props.mode === 'list'
@@ -1206,6 +1286,15 @@ async function del(id: string) {
         </div>
         <MessageTemplateBar v-model="text" category="direct" />
         <textarea v-model="text" rows="3" class="textarea" placeholder="请输入要发送的私信内容，支持 {词A|词B} 随机化与 {{name}} 变量…"></textarea>
+        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
+          <span v-if="overLimitAltCount > 0" class="font-medium text-rose-600 dark:text-rose-400">
+            轮播池中有 {{ overLimitAltCount }} 条备选话术超过 4096 字符单位上限
+          </span>
+          <span v-else class="text-[var(--muted)]">
+            Telegram 纯文本上限 4096 UTF-16 单位{{ parsedAltTexts.length > 0 ? ` · 已配置 ${parsedAltTexts.length} 条备选话术` : '' }}
+          </span>
+          <span :class="textCounterClass">{{ textUtf16Len }} / {{ textUtf16Limit }}</span>
+        </div>
         <div>
           <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
             <label class="block text-[11.5px] font-medium text-[var(--muted)]">
@@ -1269,6 +1358,12 @@ async function del(id: string) {
           />
         </div>
         <textarea v-model="text" rows="2" class="textarea" placeholder="图片配文（选填，最多 1024 字符单位）"></textarea>
+        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
+          <span class="text-[var(--muted)]">
+            已上传 {{ uploadedImages.length }} / 12 张配图 · 图片配文上限 1024 UTF-16 单位
+          </span>
+          <span :class="textCounterClass">{{ textUtf16Len }} / {{ textUtf16Limit }}</span>
+        </div>
       </div>
       <div v-else-if="contentMode === 'document'" class="space-y-2.5">
         <div class="flex flex-wrap items-center gap-3">
@@ -1320,6 +1415,10 @@ async function del(id: string) {
           />
         </div>
         <textarea v-model="text" rows="2" class="textarea" placeholder="视频/文档附带文字（选填，最多 1024 字符单位）"></textarea>
+        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
+          <span class="text-[var(--muted)]">附件配文上限 1024 UTF-16 单位</span>
+          <span :class="textCounterClass">{{ textUtf16Len }} / {{ textUtf16Limit }}</span>
+        </div>
       </div>
       <div v-else class="space-y-2">
         <div>
@@ -1355,6 +1454,14 @@ async function del(id: string) {
           </label>
         </div>
         <div class="flex shrink-0 flex-wrap items-center gap-2">
+          <span
+            v-if="directListEstimateLabel"
+            class="badge badge-gray inline-flex items-center gap-1 tabular-nums"
+            title="按当前目标人数、有效发送号池、发送间隔与拟真打字停顿估算"
+          >
+            <Clock class="h-3 w-3 text-[var(--accent)]" />
+            {{ directListEstimateLabel }}
+          </span>
           <button
             v-if="!captureOnly"
             type="button"

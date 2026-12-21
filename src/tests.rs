@@ -27387,3 +27387,229 @@ async fn test_r162_direct_list_optional_reader_fallback_and_group_id_guard() {
     assert!(list_req.reader_account_id.is_empty());
     assert_eq!(list_req.sender_account_ids, vec!["acc-1".to_string()]);
 }
+
+#[tokio::test]
+async fn test_r163_relay_self_loop_guard_blocks_same_group_even_across_accounts_and_topics() {
+    use crate::api::AppState;
+    use crate::api::growth::{CreateRelayReq, create_relay_task, find_self_relay_overlap};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::BroadcastTarget;
+    use crate::{HistoryClientPool, PhoneLoginManager, TaskManager};
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use tokio_util::sync::CancellationToken;
+
+    let mk = |acc: &str, gid: i64, title: &str, topic: Option<i32>| BroadcastTarget {
+        account_id: acc.into(),
+        account_label: acc.into(),
+        group_id: gid,
+        group_title: title.into(),
+        group_type: "channel".into(),
+        access_hash: None,
+        peer_kind: "channel".into(),
+        topic_id: topic,
+    };
+
+    // 1. 纯函数检测：即使跨账号、跨子话题，同 group_id 仍会形成 7×24 自转发死循环
+    let overlaps = find_self_relay_overlap(
+        &[mk("acc-reader", 1001, "快讯源频道", None)],
+        &[
+            mk("acc-pub-1", 2002, "自有频道", None),
+            mk("acc-pub-2", 1001, "快讯源频道", Some(42)),
+            mk("acc-pub-3", 1001, "", None),
+        ],
+    );
+    assert_eq!(overlaps, vec![(1001, "快讯源频道".to_string())]);
+    assert!(find_self_relay_overlap(
+        &[mk("acc-reader", 1001, "快讯源频道", None)],
+        &[mk("acc-pub-1", 2002, "自有频道", None)],
+    )
+    .is_empty());
+
+    // 2. HTTP Handler 拦截：create_relay_task 直接返回 400 并指出冲突频道名
+    let tmp = std::env::temp_dir().join(format!("tg_r163_relay_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_key_r163".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage,
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let req: CreateRelayReq = serde_json::from_value(serde_json::json!({
+        "name": "自转发冲突测试",
+        "sources": [mk("acc-1", 9988, "核心快讯频道", None)],
+        "targets": [mk("acc-2", 9988, "核心快讯频道", Some(5))]
+    }))
+    .unwrap();
+    let err = create_relay_task(State(state), Extension(admin), Json(req))
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("死循环自转发"), "unexpected error: {msg}");
+    assert!(msg.contains("核心快讯频道"), "unexpected error: {msg}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_r163_batch_group_tags_rejects_empty_add_or_remove_but_allows_set_clear() {
+    use crate::api::AppState;
+    use crate::api::groups::{BatchGroupTagsReq, batch_update_group_tags};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::GroupAnnotation;
+    use crate::{HistoryClientPool, PhoneLoginManager, TaskManager};
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tg_r163_gtags_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_key_r163_gt".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    storage
+        .upsert_group_annotation(&GroupAnnotation {
+            group_id: 777001,
+            tags: vec!["高转化".into()],
+            note: "重点社群".into(),
+            updated_at: now_str(),
+        })
+        .unwrap();
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // add/remove 空标签（或仅 # 空白）必须报错 400，避免无意义写库
+    let add_err = batch_update_group_tags(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchGroupTagsReq {
+            group_ids: vec![777001],
+            mode: "add".into(),
+            tags: vec![],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(add_err.to_string().contains("至少输入一个"));
+
+    let rm_err = batch_update_group_tags(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchGroupTagsReq {
+            group_ids: vec![777001],
+            mode: "remove".into(),
+            tags: vec!["  ".into(), "#".into()],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(rm_err.to_string().contains("至少输入一个"));
+
+    // 原有标签未被篡改
+    let anns = storage.list_group_annotations().unwrap();
+    assert_eq!(anns.len(), 1);
+    assert_eq!(anns[0].tags, vec!["高转化".to_string()]);
+
+    // set 模式允许传空数组以显式清空标签
+    let Json(ok_res) = batch_update_group_tags(
+        State(state),
+        Extension(admin),
+        Json(BatchGroupTagsReq {
+            group_ids: vec![777001],
+            mode: "set".into(),
+            tags: vec![],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_res["updated"], 1);
+    let cleared = storage.list_group_annotations().unwrap();
+    assert!(cleared[0].tags.is_empty());
+    assert_eq!(cleared[0].note, "重点社群");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

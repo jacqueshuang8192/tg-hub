@@ -301,7 +301,7 @@ pub async fn save_relay_preset(
         append_footer: req.append_footer.trim().chars().take(1000).collect(),
         drop_author: req.drop_author,
         ai_rewrite: req.ai_rewrite,
-        ai_prompt: req.ai_prompt.chars().take(1200).collect(),
+        ai_prompt: req.ai_prompt.trim().chars().take(1200).collect(),
         no_webpage: req.no_webpage,
         silent: req.silent,
         active_start,
@@ -421,6 +421,33 @@ fn default_true_req() -> bool {
     true
 }
 
+/// 纯函数：检测频道搬运监听源与发布目标之间是否存在相同 `group_id` 的重叠（无论是否跨账号或跨子话题，
+/// 因为源轮询会拉取整个频道/群组的新消息，若目标也发回同一 `group_id` 会触发 7×24 死循环自转发）。
+/// 返回按目标顺序去重后的 `(group_id, title)` 列表。
+pub(crate) fn find_self_relay_overlap(
+    sources: &[BroadcastTarget],
+    targets: &[BroadcastTarget],
+) -> Vec<(i64, String)> {
+    let source_gids: HashSet<i64> = sources.iter().map(|s| s.group_id).collect();
+    let mut seen = HashSet::new();
+    let mut overlaps = Vec::new();
+    for t in targets {
+        if source_gids.contains(&t.group_id) && seen.insert(t.group_id) {
+            let label = if t.group_title.trim().is_empty() {
+                sources
+                    .iter()
+                    .find(|s| s.group_id == t.group_id && !s.group_title.trim().is_empty())
+                    .map(|s| s.group_title.trim().to_string())
+                    .unwrap_or_else(|| t.group_id.to_string())
+            } else {
+                t.group_title.trim().to_string()
+            };
+            overlaps.push((t.group_id, label));
+        }
+    }
+    overlaps
+}
+
 pub async fn create_relay_task(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -477,6 +504,24 @@ pub async fn create_relay_task(
     }
     if targets.is_empty() {
         return Err(AppError::bad_request("请至少选择一个搬运发布的目标频道 / 群组"));
+    }
+    let self_overlaps = find_self_relay_overlap(&sources, &targets);
+    if !self_overlaps.is_empty() {
+        let names: Vec<String> = self_overlaps
+            .iter()
+            .take(3)
+            .map(|(_, title)| format!("「{title}」"))
+            .collect();
+        let extra = if self_overlaps.len() > 3 {
+            format!(" 等 {} 个", self_overlaps.len())
+        } else {
+            String::new()
+        };
+        return Err(AppError::bad_request(format!(
+            "监听源与发布目标存在相同频道/群组（{}{}），为防止 7×24 死循环自转发已拦截，请先从发布目标中移除冲突项",
+            names.join("、"),
+            extra
+        )));
     }
 
     let mut all_acc_ids: Vec<String> = sources.iter().map(|s| s.account_id.clone()).collect();

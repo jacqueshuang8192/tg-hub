@@ -678,6 +678,11 @@ pub async fn batch_update_group_tags(
         }
     };
     let clean_tags = normalize_group_tags(&req.tags);
+    if (mode == "add" || mode == "remove") && clean_tags.is_empty() {
+        return Err(AppError::bad_request(
+            "请至少输入一个需要追加或移除的群组标签（若要清空全部标签，请使用覆写模式 set）",
+        ));
+    }
     let storage = state.storage.clone();
     let principal_for_blocking = principal.clone();
     let mode_for_blocking = mode.clone();

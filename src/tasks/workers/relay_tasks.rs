@@ -672,8 +672,22 @@ pub(super) async fn run_channel_relay(
         }
     }
 
+    let source_gids: HashSet<i64> = source_peers.iter().map(|(s, _)| s.group_id).collect();
     let mut resolved_targets: Vec<(BroadcastTarget, PeerRef)> = Vec::new();
     for t in &cfg.targets {
+        // 运行期纵深防御：禁止将消息发布回任何正在监听的源 group_id，防止历史旧任务重启后形成死循环自转发
+        if source_gids.contains(&t.group_id) {
+            mgr.append_log(
+                &reader_acc.phone,
+                "频道实时搬运",
+                "跳过",
+                &format!(
+                    "目标「{}」({}) 与监听源重叠，运行期自动剔除以防死循环自转发",
+                    t.group_title, t.group_id
+                ),
+            );
+            continue;
+        }
         let dm = if t.account_id == reader_id {
             Some(&reader_dialogs)
         } else {
@@ -689,7 +703,11 @@ pub(super) async fn run_channel_relay(
         }
     }
     if resolved_targets.is_empty() {
-        mgr.finish_worker(task, "异常结束", "所有搬运目标频道/群组均不可达或账号连接失败");
+        mgr.finish_worker(
+            task,
+            "异常结束",
+            "所有有效搬运目标频道/群组均不可达、与监听源重叠或账号连接失败",
+        );
         return;
     }
 
