@@ -25,9 +25,9 @@ pub use logs_backup::{
     restore_local_backup, run_local_backup, system_metrics,
 };
 pub use proxies::{
-    assign_proxies_from_pool, delete_proxy, import_proxies, list_proxies, prune_failed_proxies,
-    rebalance_overloaded_proxies, replace_failed_proxies, sync_proxies_from_accounts, test_proxies,
-    update_proxy,
+    assign_proxies_from_pool, batch_delete_proxies, batch_update_proxy_note, delete_proxy,
+    import_proxies, list_proxies, prune_failed_proxies, rebalance_overloaded_proxies,
+    replace_failed_proxies, sync_proxies_from_accounts, test_proxies, update_proxy,
 };
 pub use settings_db::{
     get_settings, list_event_webhook_logs, migrate_from_sqlite_handler, replay_event_webhook_log,

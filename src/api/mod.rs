@@ -102,6 +102,8 @@ pub fn build_router(state: AppState) -> Router {
             post(system::sync_proxies_from_accounts),
         )
         .route("/proxies/prune-failed", post(system::prune_failed_proxies))
+        .route("/proxies/batch-note", post(system::batch_update_proxy_note))
+        .route("/proxies/batch-delete", post(system::batch_delete_proxies))
         .route(
             "/proxies/{id}",
             patch(system::update_proxy).delete(system::delete_proxy),

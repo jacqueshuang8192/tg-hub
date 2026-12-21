@@ -195,88 +195,124 @@ pub async fn import_proxies(
     let default_proxy_type = req.default_proxy_type;
     let note_clean: String = req.note.trim().chars().take(120).collect();
 
-    let (added, updated, skipped, total) =
-        tokio::task::spawn_blocking(move || -> AppResult<(usize, usize, usize, usize)> {
-            let parsed = parse_proxy_lines(&proxy_lines, default_proxy_type)?;
-            if parsed.len() > 5_000 {
-                return Err(AppError::bad_request("单次最多批量导入 5000 条代理节点"));
-            }
-            let existing = storage.list_proxy_pool()?;
-            let mut existing_by_key: HashMap<String, ProxyPoolEntry> = existing
-                .iter()
-                .map(|p| (p.endpoint_key(), p.clone()))
-                .collect();
-            let mut seen_in_batch: HashSet<String> = HashSet::new();
-
-            let now = now_str();
-            let mut to_upsert = Vec::new();
-            let mut added = 0usize;
-            let mut updated = 0usize;
-            let mut skipped = 0usize;
-
-            for p in parsed {
-                let dedup_key = format_proxy_endpoint_key(p.proxy_type, &p.addr, p.port, &p.username);
-                if !seen_in_batch.insert(dedup_key.clone()) {
-                    skipped += 1;
-                    continue;
+    let (added, updated, skipped, total, synced_accounts) =
+        tokio::task::spawn_blocking(
+            move || -> AppResult<(usize, usize, usize, usize, Vec<crate::models::AccountRecord>)> {
+                let parsed = parse_proxy_lines(&proxy_lines, default_proxy_type)?;
+                if parsed.len() > 5_000 {
+                    return Err(AppError::bad_request("单次最多批量导入 5000 条代理节点"));
                 }
-                if let Some(mut old) = existing_by_key.remove(&dedup_key) {
-                    // 代理续费轮换密码时支持原位刷新凭据并重置测速态，无需先删后导
-                    if old.password != p.password {
-                        old.password = p.password;
-                        old.status = "untested".to_string();
-                        old.latency_ms = 0;
-                        old.last_error.clear();
-                        if !note_clean.is_empty() {
-                            old.note = note_clean.clone();
-                        }
-                        old.updated_at = now.clone();
-                        to_upsert.push(old);
-                        updated += 1;
-                    } else {
+                let existing = storage.list_proxy_pool()?;
+                let mut existing_by_key: HashMap<String, ProxyPoolEntry> = existing
+                    .iter()
+                    .map(|p| (p.endpoint_key(), p.clone()))
+                    .collect();
+                let mut seen_in_batch: HashSet<String> = HashSet::new();
+
+                let now = now_str();
+                let mut to_upsert = Vec::new();
+                let mut rotated_passwords: HashMap<String, String> = HashMap::new();
+                let mut added = 0usize;
+                let mut updated = 0usize;
+                let mut skipped = 0usize;
+
+                for p in parsed {
+                    let dedup_key =
+                        format_proxy_endpoint_key(p.proxy_type, &p.addr, p.port, &p.username);
+                    if !seen_in_batch.insert(dedup_key.clone()) {
                         skipped += 1;
+                        continue;
                     }
-                    continue;
+                    if let Some(mut old) = existing_by_key.remove(&dedup_key) {
+                        // 代理续费轮换密码时支持原位刷新凭据、重置测速态，并同步级联至已绑定该节点的账号
+                        if old.password != p.password {
+                            old.password = p.password.clone();
+                            old.status = "untested".to_string();
+                            old.latency_ms = 0;
+                            old.last_error.clear();
+                            if !note_clean.is_empty() {
+                                old.note = note_clean.clone();
+                            }
+                            old.updated_at = now.clone();
+                            rotated_passwords.insert(dedup_key, p.password);
+                            to_upsert.push(old);
+                            updated += 1;
+                        } else {
+                            skipped += 1;
+                        }
+                        continue;
+                    }
+                    to_upsert.push(ProxyPoolEntry {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        name: format!("{}:{}", p.addr, p.port),
+                        proxy_type: p.proxy_type,
+                        addr: p.addr,
+                        port: p.port,
+                        username: p.username,
+                        password: p.password,
+                        status: "untested".to_string(),
+                        latency_ms: 0,
+                        last_checked_at: String::new(),
+                        last_error: String::new(),
+                        note: note_clean.clone(),
+                        created_at: now.clone(),
+                        updated_at: now.clone(),
+                    });
+                    added += 1;
                 }
-                to_upsert.push(ProxyPoolEntry {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    name: format!("{}:{}", p.addr, p.port),
-                    proxy_type: p.proxy_type,
-                    addr: p.addr,
-                    port: p.port,
-                    username: p.username,
-                    password: p.password,
-                    status: "untested".to_string(),
-                    latency_ms: 0,
-                    last_checked_at: String::new(),
-                    last_error: String::new(),
-                    note: note_clean.clone(),
-                    created_at: now.clone(),
-                    updated_at: now.clone(),
-                });
-                added += 1;
-            }
 
-            if !to_upsert.is_empty() {
-                storage.upsert_proxy_pool_entries(&to_upsert)?;
-            }
-            Ok((added, updated, skipped, existing.len() + added))
-        })
+                if !to_upsert.is_empty() {
+                    storage.upsert_proxy_pool_entries(&to_upsert)?;
+                }
+
+                // 若存在代理密码轮换，级联更新已绑定同 endpoint 的所有账号连接密码，防止续费换密后全批 407 掉线
+                let mut synced_accounts = Vec::new();
+                if !rotated_passwords.is_empty() {
+                    for mut acc in storage.list_accounts()? {
+                        let Some(ep) = account_proxy_endpoint_key(&acc.connection) else {
+                            continue;
+                        };
+                        if let Some(new_pwd) = rotated_passwords.get(&ep) {
+                            if acc.connection.password != *new_pwd {
+                                acc.connection.password = new_pwd.clone();
+                                acc.connection.password_required = false;
+                                acc.updated_at = now.clone();
+                                storage.upsert_account(&acc)?;
+                                synced_accounts.push(acc);
+                            }
+                        }
+                    }
+                }
+                Ok((added, updated, skipped, existing.len() + added, synced_accounts))
+            },
+        )
         .await
         .map_err(|e| AppError::internal(format!("导入代理资产池线程异常: {e}")))??;
 
+    let synced_count = synced_accounts.len();
+    for acc in &synced_accounts {
+        state.history_pool.force_evict(&acc.id).await;
+        state.tasks.emit_account(acc);
+    }
+
     if added > 0 || updated > 0 {
+        let sync_note = if synced_count > 0 {
+            format!("，级联刷新已绑账号密码 {synced_count} 个")
+        } else {
+            String::new()
+        };
         state.tasks.append_audit_log(
             "-",
             "导入代理资产池",
             "成功",
-            &format!("新增 {added} 条、更新密码 {updated} 条（跳过重复 {skipped} 条）"),
+            &format!("新增 {added} 条、更新密码 {updated} 条{sync_note}（跳过重复 {skipped} 条）"),
             &principal.username,
         );
     }
     Ok(Json(json!({
         "added": added,
         "updated": updated,
+        "synced_accounts": synced_count,
         "skipped": skipped,
         "total": total,
     })))
@@ -361,6 +397,163 @@ pub async fn delete_proxy(
         &principal.username,
     );
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchProxyNoteReq {
+    pub ids: Vec<String>,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// 批量更新勾选代理节点的备注（供应商 / 地区 / 到期日），标签隔离主体无权修改全局代理池。
+pub async fn batch_update_proxy_note(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<BatchProxyNoteReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "账号标签隔离模式下无权批量修改全局共享代理池备注",
+        ));
+    }
+    let id_set: HashSet<String> = req
+        .ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if id_set.is_empty() {
+        return Err(AppError::bad_request("请先勾选要更新备注的代理节点"));
+    }
+    if id_set.len() > 2_000 {
+        return Err(AppError::bad_request("单次最多批量更新 2000 条代理节点备注"));
+    }
+    let note_clean: String = req.note.trim().chars().take(160).collect();
+    let storage = state.storage.clone();
+    let note_for_blocking = note_clean.clone();
+    let updated = tokio::task::spawn_blocking(move || -> AppResult<usize> {
+        let pool = storage.list_proxy_pool()?;
+        let now = now_str();
+        let mut to_upsert = Vec::new();
+        for mut p in pool {
+            if !id_set.contains(&p.id) {
+                continue;
+            }
+            p.note = note_for_blocking.clone();
+            p.updated_at = now.clone();
+            to_upsert.push(p);
+        }
+        let cnt = to_upsert.len();
+        if !to_upsert.is_empty() {
+            storage.upsert_proxy_pool_entries(&to_upsert)?;
+        }
+        Ok(cnt)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("批量更新代理备注线程异常: {e}")))??;
+
+    if updated > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "批量更新代理备注",
+            "成功",
+            &format!(
+                "已更新 {updated} 条代理节点备注 → {}",
+                if note_clean.is_empty() { "（清空）" } else { &note_clean }
+            ),
+            &principal.username,
+        );
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "updated": updated,
+        "note": note_clean,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchDeleteProxiesReq {
+    pub ids: Vec<String>,
+    /// 默认 true：自动跳过仍绑定账号中的节点防误删；设为 false 时强制移除所有勾选节点
+    #[serde(default = "default_true_px")]
+    pub skip_bound: bool,
+}
+
+/// 批量删除勾选的代理资产池节点（支持默认跳过仍在绑号的受保护节点），标签隔离主体无权删除全局池节点。
+pub async fn batch_delete_proxies(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<BatchDeleteProxiesReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "账号标签隔离模式下无权批量删除全局共享代理池节点",
+        ));
+    }
+    let id_set: HashSet<String> = req
+        .ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if id_set.is_empty() {
+        return Err(AppError::bad_request("请先勾选要删除的代理节点"));
+    }
+    if id_set.len() > 2_000 {
+        return Err(AppError::bad_request("单次最多批量删除 2000 条代理节点"));
+    }
+    let skip_bound = req.skip_bound;
+    let storage = state.storage.clone();
+    let (removed, skipped_bound) =
+        tokio::task::spawn_blocking(move || -> AppResult<(usize, usize)> {
+            let pool = storage.list_proxy_pool()?;
+            let bound_counts = if skip_bound {
+                let accounts = storage.list_accounts()?;
+                compute_proxy_bound_counts(&accounts)
+            } else {
+                HashMap::new()
+            };
+            let mut removed = 0usize;
+            let mut skipped_bound = 0usize;
+            for p in pool {
+                if !id_set.contains(&p.id) {
+                    continue;
+                }
+                if skip_bound && bound_counts.get(&p.endpoint_key()).copied().unwrap_or(0) > 0 {
+                    skipped_bound += 1;
+                    continue;
+                }
+                if storage.delete_proxy_pool_entry(&p.id)? {
+                    removed += 1;
+                }
+            }
+            Ok((removed, skipped_bound))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("批量删除代理节点线程异常: {e}")))??;
+
+    if removed > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "批量删除代理节点",
+            "成功",
+            &format!(
+                "已删除 {removed} 条勾选代理节点{}",
+                if skipped_bound > 0 {
+                    format!("（安全跳过仍绑号节点 {skipped_bound} 条）")
+                } else {
+                    String::new()
+                }
+            ),
+            &principal.username,
+        );
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "removed": removed,
+        "skipped_bound": skipped_bound,
+    })))
 }
 
 #[derive(Debug, Deserialize)]

@@ -3,7 +3,7 @@
  * 跨账号群组目标选择器弹窗：支持按账号批量刷新已加群、搜索筛选及目标预设方案保存/载入。
  */
 import { computed, ref, watch } from 'vue'
-import { Bookmark, Layers, RefreshCw, Save, Search, Trash2, X } from 'lucide-vue-next'
+import { Bookmark, Check, Layers, Pencil, RefreshCw, Save, Search, Trash2, X } from 'lucide-vue-next'
 import {
   accountLabel,
   api,
@@ -32,6 +32,10 @@ const emit = defineEmits<{
 useEscapeKey(
   () => props.open,
   () => {
+    if (editingPresetId.value) {
+      editingPresetId.value = ''
+      return
+    }
     if (showPresets.value) {
       showPresets.value = false
       return
@@ -74,9 +78,13 @@ const selectedMap = ref<Record<string, BroadcastTarget>>({})
 
 // Target presets state
 const showPresets = ref(false)
+const activePresetId = ref('')
 const presetName = ref('')
 const savingPreset = ref(false)
 const deletingPresetId = ref<string | null>(null)
+const editingPresetId = ref('')
+const editingPresetName = ref('')
+const renamingPreset = ref(false)
 let loadCachedSeq = 0
 
 watch(
@@ -85,6 +93,9 @@ watch(
     if (!val) return
     search.value = ''
     showPresets.value = false
+    editingPresetId.value = ''
+    activePresetId.value = ''
+    presetName.value = ''
     const nextMap: Record<string, BroadcastTarget> = {}
     for (const t of props.initialTargets || []) {
       nextMap[`${t.account_id}:${t.group_id}`] = t
@@ -167,20 +178,58 @@ async function refreshAllAccounts() {
   }
 }
 
-async function saveCurrentPreset() {
+async function saveCurrentPreset(overwriteActive = false) {
   if (savingPreset.value) return
   if (selectedList.value.length === 0) return toast('请先勾选至少一个目标', 'error')
-  if (!presetName.value.trim()) return toast('请填写目标组方案名称', 'error')
+  const name = presetName.value.trim()
+  if (!name) return toast('请填写目标组方案名称', 'error')
   savingPreset.value = true
   try {
-    await api.savePreset({ name: presetName.value.trim(), targets: selectedList.value })
+    const saved = await api.savePreset({
+      id: overwriteActive && activePresetId.value ? activePresetId.value : undefined,
+      name,
+      targets: selectedList.value,
+    })
     await refreshPresets()
-    presetName.value = ''
-    toast('常用目标组方案已保存', 'success')
+    activePresetId.value = saved.id
+    presetName.value = saved.name
+    toast(
+      overwriteActive && activePresetId.value
+        ? `目标组方案「${saved.name}」已覆盖更新`
+        : `目标组方案「${saved.name}」已保存`,
+      'success',
+    )
   } catch (e: any) {
     toast(e.message || '保存方案失败', 'error')
   } finally {
     savingPreset.value = false
+  }
+}
+
+function startRenamePreset(p: TargetPreset) {
+  editingPresetId.value = p.id
+  editingPresetName.value = p.name
+}
+
+async function submitRenamePreset(p: TargetPreset) {
+  if (renamingPreset.value) return
+  const nextName = editingPresetName.value.trim()
+  if (!nextName) return toast('方案名称不能为空', 'error')
+  if (nextName === p.name) {
+    editingPresetId.value = ''
+    return
+  }
+  renamingPreset.value = true
+  try {
+    await api.savePreset({ id: p.id, name: nextName, targets: p.targets })
+    await refreshPresets()
+    if (activePresetId.value === p.id) presetName.value = nextName
+    editingPresetId.value = ''
+    toast(`方案已重命名为「${nextName}」`, 'success')
+  } catch (e: any) {
+    toast(e.message || '重命名方案失败', 'error')
+  } finally {
+    renamingPreset.value = false
   }
 }
 
@@ -190,6 +239,8 @@ function applyPreset(preset: TargetPreset) {
     nextMap[`${t.account_id}:${t.group_id}`] = t
   }
   selectedMap.value = nextMap
+  activePresetId.value = preset.id
+  presetName.value = preset.name
   showPresets.value = false
   toast(`已载入方案「${preset.name}」（共 ${preset.targets.length} 个目标）`, 'success')
 }
@@ -206,6 +257,11 @@ async function removePreset(preset: TargetPreset) {
   deletingPresetId.value = preset.id
   try {
     await api.deletePreset(preset.id)
+    if (activePresetId.value === preset.id) {
+      activePresetId.value = ''
+      presetName.value = ''
+    }
+    if (editingPresetId.value === preset.id) editingPresetId.value = ''
     await refreshPresets()
     toast('方案已删除', 'info')
   } catch (e: any) {
@@ -463,15 +519,26 @@ function confirm() {
             v-model="presetName"
             class="input !w-64 !bg-[var(--surface)] !py-1.5 !text-xs"
             placeholder="输入方案名称，保存当前已选目标…"
-            @keyup.enter="saveCurrentPreset"
+            @keyup.enter="saveCurrentPreset(Boolean(activePresetId))"
           />
           <button
+            v-if="activePresetId"
             class="btn btn-primary btn-xs"
             :disabled="savingPreset || selectedList.length === 0"
-            @click="saveCurrentPreset"
+            title="用当前勾选目标原地覆盖更新已载入的方案"
+            @click="saveCurrentPreset(true)"
           >
             <Save class="h-3 w-3" />
-            保存当前 {{ selectedList.length }} 个目标为方案
+            覆盖更新当前方案 ({{ selectedList.length }})
+          </button>
+          <button
+            class="btn btn-xs"
+            :class="!activePresetId ? 'btn-primary' : ''"
+            :disabled="savingPreset || selectedList.length === 0"
+            @click="saveCurrentPreset(false)"
+          >
+            <Save class="h-3 w-3" />
+            {{ activePresetId ? '另存为新方案' : `保存当前 ${selectedList.length} 个目标为方案` }}
           </button>
         </div>
         <div v-if="store.presets.length === 0" class="text-xs text-[var(--muted)]">
@@ -481,24 +548,65 @@ function confirm() {
           <div
             v-for="p in store.presets"
             :key="p.id"
-            class="inline-flex items-center gap-1 rounded-[6px] bg-[var(--surface)] px-2.5 py-1 text-xs"
+            class="inline-flex items-center gap-1 rounded-[6px] border px-2.5 py-1 text-xs"
+            :class="
+              activePresetId === p.id
+                ? 'border-[var(--accent)] bg-[var(--surface)]'
+                : 'border-transparent bg-[var(--surface)]'
+            "
           >
-            <button
-              type="button"
-              class="font-medium text-[var(--ink)] hover:text-[var(--accent)]"
-              @click="applyPreset(p)"
-            >
-              {{ p.name }} <span class="tabular-nums text-[11px] text-[var(--muted)]">({{ p.targets.length }})</span>
-            </button>
-            <button
-              type="button"
-              class="ml-1 text-[var(--muted)] hover:text-rose-600 disabled:opacity-40 dark:hover:text-rose-400"
-              :disabled="deletingPresetId === p.id"
-              title="删除方案"
-              @click="removePreset(p)"
-            >
-              <Trash2 class="h-3 w-3" />
-            </button>
+            <template v-if="editingPresetId === p.id">
+              <input
+                v-model="editingPresetName"
+                maxlength="80"
+                class="input !h-6 !w-36 !py-0 !text-xs"
+                @keyup.enter="submitRenamePreset(p)"
+                @keyup.esc="editingPresetId = ''"
+              />
+              <button
+                type="button"
+                class="text-emerald-600 hover:opacity-80 disabled:opacity-40 dark:text-emerald-400"
+                :disabled="renamingPreset"
+                title="保存重命名"
+                @click="submitRenamePreset(p)"
+              >
+                <Check class="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                class="text-[var(--muted)] hover:text-[var(--ink)]"
+                title="取消"
+                @click="editingPresetId = ''"
+              >
+                <X class="h-3 w-3" />
+              </button>
+            </template>
+            <template v-else>
+              <button
+                type="button"
+                class="font-medium text-[var(--ink)] hover:text-[var(--accent)]"
+                @click="applyPreset(p)"
+              >
+                {{ p.name }} <span class="tabular-nums text-[11px] text-[var(--muted)]">({{ p.targets.length }})</span>
+              </button>
+              <button
+                type="button"
+                class="ml-1 text-[var(--muted)] hover:text-[var(--ink)]"
+                title="重命名方案"
+                @click="startRenamePreset(p)"
+              >
+                <Pencil class="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                class="text-[var(--muted)] hover:text-rose-600 disabled:opacity-40 dark:hover:text-rose-400"
+                :disabled="deletingPresetId === p.id"
+                title="删除方案"
+                @click="removePreset(p)"
+              >
+                <Trash2 class="h-3 w-3" />
+              </button>
+            </template>
           </div>
         </div>
       </div>

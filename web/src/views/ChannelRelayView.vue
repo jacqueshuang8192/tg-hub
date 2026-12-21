@@ -6,7 +6,7 @@
  * 顺序文本替换（如替换 @handle）、自动剥离外链水印、无痕复制转发、追加自有尾部文案以及 AI 自动洗稿。
  */
 import { computed, onMounted, ref, watch } from 'vue'
-import { Bookmark, CopyPlus, FlaskConical, FolderOpen, Pencil, Play, Repeat, Save, Sparkles, Square, Trash2 } from 'lucide-vue-next'
+import { Bookmark, CopyPlus, Download, FlaskConical, FolderOpen, Pencil, Play, Repeat, Save, Sparkles, Square, Trash2, Upload } from 'lucide-vue-next'
 import {
   api,
   buildStandbyTagOptions,
@@ -75,6 +75,8 @@ const presets = ref<RelayPreset[]>([])
 const selectedPresetId = ref('')
 const presetNameDraft = ref('')
 const savingPreset = ref(false)
+const importingPresets = ref(false)
+const presetImportInput = ref<HTMLInputElement | null>(null)
 
 async function loadRelayPresets(silent = true) {
   try {
@@ -231,6 +233,136 @@ async function removeSelectedPreset() {
     toast(e.message || '删除搬运预设失败', 'error')
   } finally {
     deletingPreset.value = false
+  }
+}
+
+function exportRelayPresetsJson() {
+  if (presets.value.length === 0) return toast('当前暂无可导出的搬运方案预设', 'info')
+  const payload = presets.value.map((p) => ({
+    name: p.name,
+    sources: p.sources,
+    targets: p.targets,
+    poll_interval_secs: p.poll_interval_secs,
+    send_interval: p.send_interval,
+    send_interval_max: p.send_interval_max ?? null,
+    include_keywords: p.include_keywords,
+    exclude_keywords: p.exclude_keywords,
+    replacements: p.replacements,
+    strip_links: p.strip_links,
+    append_footer: p.append_footer,
+    drop_author: p.drop_author,
+    ai_rewrite: p.ai_rewrite,
+    ai_prompt: p.ai_prompt,
+    no_webpage: p.no_webpage,
+    silent: p.silent,
+    active_start: p.active_start ?? null,
+    active_end: p.active_end ?? null,
+    standby_tag: p.standby_tag || '',
+    backfill_count: p.backfill_count || 0,
+    skip_forwarded: Boolean(p.skip_forwarded),
+    skip_media_only: Boolean(p.skip_media_only),
+  }))
+  const blob = new Blob([JSON.stringify(payload, null, 2) + '\n'], {
+    type: 'application/json;charset=utf-8',
+  })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `tg-relay-presets-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}.json`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+  toast(`已导出 ${payload.length} 套频道搬运预设 JSON`, 'success')
+}
+
+async function onImportRelayPresetsJson(e: Event) {
+  const input = e.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file || importingPresets.value) return
+  if (file.size > 1024 * 1024) {
+    toast('搬运预设 JSON 文件请勿超过 1MB', 'error')
+    input.value = ''
+    return
+  }
+  importingPresets.value = true
+  try {
+    const raw = await file.text()
+    const parsed = JSON.parse(raw)
+    const rows = Array.isArray(parsed) ? parsed : parsed && typeof parsed === 'object' ? [parsed] : null
+    if (!rows) {
+      throw new Error('JSON 格式无效：应为搬运预设对象或数组')
+    }
+    const localAccIds = new Set(store.accounts.map((a) => a.id))
+    const isScoped = store.role !== 'admin' && store.allowedTags.length > 0
+    const allowedTagLowers = new Set(
+      store.allowedTags.map((t) => t.trim().replace(/^#+/, '').trim().toLowerCase()).filter(Boolean),
+    )
+    let imported = 0
+    let skipped = 0
+    let strippedForeign = 0
+    for (const row of rows.slice(0, 50)) {
+      const name = String(row?.name ?? '').trim().slice(0, 80)
+      if (!name) {
+        skipped++
+        continue
+      }
+      const rawSources: BroadcastTarget[] = Array.isArray(row?.sources) ? row.sources : []
+      const rawTargets: BroadcastTarget[] = Array.isArray(row?.targets) ? row.targets : []
+      const validSources = rawSources.filter((s) => s && typeof s.account_id === 'string' && localAccIds.has(s.account_id))
+      const validTargets = rawTargets.filter((t) => t && typeof t.account_id === 'string' && localAccIds.has(t.account_id))
+      strippedForeign += (rawSources.length - validSources.length) + (rawTargets.length - validTargets.length)
+      let standby = typeof row?.standby_tag === 'string' ? row.standby_tag.trim().replace(/^#+/, '').trim() : ''
+      if (isScoped && standby && !allowedTagLowers.has(standby.toLowerCase())) {
+        standby = ''
+      }
+      const replacements: TextReplacementRule[] = Array.isArray(row?.replacements)
+        ? row.replacements
+            .filter((r: any) => r && typeof r.find === 'string' && r.find.trim())
+            .map((r: any) => ({ find: String(r.find), replace: String(r.replace ?? '') }))
+        : []
+      await api.saveRelayPreset({
+        name,
+        sources: validSources,
+        targets: validTargets,
+        poll_interval_secs: Math.max(5, Number(row?.poll_interval_secs || 15)),
+        send_interval: Math.max(0, Number(row?.send_interval ?? 3)),
+        send_interval_max:
+          row?.send_interval_max != null && Number(row.send_interval_max) > 0
+            ? Number(row.send_interval_max)
+            : null,
+        include_keywords: Array.isArray(row?.include_keywords) ? row.include_keywords.map(String) : [],
+        exclude_keywords: Array.isArray(row?.exclude_keywords) ? row.exclude_keywords.map(String) : [],
+        replacements,
+        strip_links: Boolean(row?.strip_links),
+        append_footer: typeof row?.append_footer === 'string' ? row.append_footer : '',
+        drop_author: row?.drop_author !== false,
+        ai_rewrite: Boolean(row?.ai_rewrite),
+        ai_prompt: typeof row?.ai_prompt === 'string' ? row.ai_prompt : '',
+        no_webpage: Boolean(row?.no_webpage),
+        silent: Boolean(row?.silent),
+        active_start: typeof row?.active_start === 'string' && row.active_start.trim() ? row.active_start.trim() : null,
+        active_end: typeof row?.active_end === 'string' && row.active_end.trim() ? row.active_end.trim() : null,
+        standby_tag: standby,
+        backfill_count: Math.max(0, Math.min(30, Number(row?.backfill_count || 0))),
+        skip_forwarded: Boolean(row?.skip_forwarded),
+        skip_media_only: Boolean(row?.skip_media_only),
+      })
+      imported++
+    }
+    await loadRelayPresets(true)
+    const foreignNote =
+      strippedForeign > 0 ? `（已剥离 ${strippedForeign} 条跨实例失效频道绑定，载入后重选本地频道即可）` : ''
+    const skipNote = skipped > 0 ? `，跳过无效 ${skipped} 条` : ''
+    toast(
+      `已导入 ${imported} 套搬运方案预设${skipNote}${foreignNote}`,
+      imported > 0 ? 'success' : 'info',
+    )
+  } catch (err: any) {
+    toast(err?.message || '导入搬运预设 JSON 失败', 'error')
+  } finally {
+    importingPresets.value = false
+    input.value = ''
   }
 }
 
@@ -507,6 +639,33 @@ async function del(id: string) {
           >
             <CopyPlus class="h-3 w-3" />
             另存为
+          </button>
+          <input
+            ref="presetImportInput"
+            type="file"
+            accept=".json,application/json"
+            class="hidden"
+            @change="onImportRelayPresetsJson"
+          />
+          <button
+            type="button"
+            class="btn btn-xs"
+            :disabled="importingPresets"
+            title="从团队共享或跨实例导出的 JSON 文件批量导入搬运过滤与洗稿预设"
+            @click="presetImportInput?.click()"
+          >
+            <Upload class="h-3 w-3" />
+            {{ importingPresets ? '导入中…' : '导入 JSON' }}
+          </button>
+          <button
+            v-if="presets.length > 0"
+            type="button"
+            class="btn btn-xs"
+            title="将全部搬运方案预设导出为 JSON 便于跨实例迁移或备份"
+            @click="exportRelayPresetsJson"
+          >
+            <Download class="h-3 w-3" />
+            导出 JSON
           </button>
         </div>
       </div>

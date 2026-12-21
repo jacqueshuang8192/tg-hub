@@ -45,6 +45,10 @@ const rebalancing = ref(false)
 const pruning = ref(false)
 const assigning = ref(false)
 const deletingProxyId = ref<string | null>(null)
+const selectedProxyIds = ref<string[]>([])
+const batchNoteDraft = ref('')
+const batchNoteBusy = ref(false)
+const batchDeleteBusy = ref(false)
 const showImport = ref(false)
 let loadProxySeq = 0
 
@@ -100,6 +104,87 @@ const filteredProxies = computed(() => {
     )
   })
 })
+
+const selectedProxyIdSet = computed(() => new Set(selectedProxyIds.value))
+const visibleSelectedProxies = computed(() =>
+  filteredProxies.value.filter((p) => selectedProxyIdSet.value.has(p.id)),
+)
+const allVisibleProxiesSelected = computed(
+  () =>
+    filteredProxies.value.length > 0 &&
+    filteredProxies.value.every((p) => selectedProxyIdSet.value.has(p.id)),
+)
+
+function toggleSelectProxy(id: string) {
+  if (selectedProxyIdSet.value.has(id)) {
+    selectedProxyIds.value = selectedProxyIds.value.filter((x) => x !== id)
+  } else {
+    selectedProxyIds.value = [...selectedProxyIds.value, id]
+  }
+}
+
+function toggleSelectAllVisibleProxies() {
+  const visIds = filteredProxies.value.map((p) => p.id)
+  if (visIds.length === 0) return
+  if (allVisibleProxiesSelected.value) {
+    const visSet = new Set(visIds)
+    selectedProxyIds.value = selectedProxyIds.value.filter((id) => !visSet.has(id))
+  } else {
+    selectedProxyIds.value = Array.from(new Set([...selectedProxyIds.value, ...visIds]))
+  }
+}
+
+async function batchApplyProxyNote() {
+  if (isAccountScoped.value || batchNoteBusy.value) return
+  const ids = visibleSelectedProxies.value.map((p) => p.id)
+  if (ids.length === 0) return
+  batchNoteBusy.value = true
+  try {
+    const res = await api.batchUpdateProxyNote(ids, batchNoteDraft.value.trim())
+    await loadProxies()
+    toast(
+      res.note
+        ? `已批量更新 ${res.updated} 条代理备注为「${res.note}」`
+        : `已批量清空 ${res.updated} 条代理备注`,
+      'success',
+    )
+    batchNoteDraft.value = ''
+  } catch (e: any) {
+    toast(e.message || '批量更新备注失败', 'error')
+  } finally {
+    batchNoteBusy.value = false
+  }
+}
+
+async function batchDeleteSelectedProxies() {
+  if (isAccountScoped.value || batchDeleteBusy.value) return
+  const targets = visibleSelectedProxies.value
+  if (targets.length === 0) return
+  const boundCount = targets.filter((p) => p.bound_accounts > 0).length
+  const ok = await askConfirm({
+    title: `批量删除 ${targets.length} 条代理节点`,
+    message:
+      boundCount > 0
+        ? `当前勾选包含 ${boundCount} 条仍绑定着账号的代理节点。确认强制从代理资产池移除这 ${targets.length} 条节点？（建议对已失效节点先执行「迁移」）`
+        : `确定从代理资产池永久删除已勾选的 ${targets.length} 条闲置代理节点？`,
+    confirmText: `确认删除 (${targets.length})`,
+    danger: true,
+  })
+  if (!ok) return
+  batchDeleteBusy.value = true
+  try {
+    const ids = targets.map((p) => p.id)
+    const res = await api.batchDeleteProxies(ids, false)
+    const deletedSet = new Set(ids)
+    selectedProxyIds.value = selectedProxyIds.value.filter((id) => !deletedSet.has(id))
+    await loadProxies()
+    toast(`已批量删除 ${res.removed} 条代理节点`, res.removed > 0 ? 'success' : 'info')
+  } catch (e: any) {
+    toast(e.message || '批量删除代理节点失败', 'error')
+  } finally {
+    batchDeleteBusy.value = false
+  }
+}
 
 function onLoadProxyFile(e: Event) {
   const input = e.target as HTMLInputElement
@@ -197,6 +282,8 @@ watch(
   (val) => {
     if (val) {
       showImport.value = false
+      selectedProxyIds.value = []
+      batchNoteDraft.value = ''
       loadProxies()
     }
   },
@@ -210,6 +297,8 @@ async function loadProxies() {
     if (seq !== loadProxySeq) return
     proxies.value = res.proxies
     summary.value = res.summary
+    const liveIds = new Set(res.proxies.map((p) => p.id))
+    selectedProxyIds.value = selectedProxyIds.value.filter((id) => liveIds.has(id))
   } catch (e: any) {
     if (seq === loadProxySeq) toast(e.message || '加载代理资产池失败', 'error')
   } finally {
@@ -228,7 +317,14 @@ async function doImport() {
       note: importNote.value.trim(),
     })
     const updatedText = res.updated && res.updated > 0 ? `，更新密码 ${res.updated} 条` : ''
-    toast(`代理池导入完成：新增 ${res.added} 条${updatedText}，跳过重复 ${res.skipped} 条`, 'success')
+    const syncedText =
+      res.synced_accounts && res.synced_accounts > 0
+        ? `（同步刷新已绑账号 ${res.synced_accounts} 个）`
+        : ''
+    toast(
+      `代理池导入完成：新增 ${res.added} 条${updatedText}${syncedText}，跳过重复 ${res.skipped} 条`,
+      'success',
+    )
     importLines.value = ''
     importNote.value = ''
     showImport.value = false
@@ -665,6 +761,63 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
         </div>
       </div>
 
+      <!-- 代理多选批量操作栏 -->
+      <div
+        v-if="visibleSelectedProxies.length > 0"
+        class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] bg-[var(--accent-soft)]/35 px-6 py-2 text-xs"
+      >
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="font-medium text-[var(--ink)]">
+            已勾选 <strong class="tabular-nums">{{ visibleSelectedProxies.length }}</strong> 条节点
+          </span>
+          <button
+            type="button"
+            class="btn btn-xs"
+            :disabled="testing"
+            @click="testAll(visibleSelectedProxies.map((p) => p.id))"
+          >
+            <Activity class="h-3 w-3" />
+            批量测速 ({{ visibleSelectedProxies.length }})
+          </button>
+          <template v-if="!isAccountScoped">
+            <div class="flex items-center gap-1">
+              <input
+                v-model="batchNoteDraft"
+                maxlength="160"
+                class="input !h-7 !w-44 !bg-[var(--surface)] !py-0.5 !text-xs"
+                placeholder="统一备注（留空可清空）…"
+                @keyup.enter="batchApplyProxyNote"
+              />
+              <button
+                type="button"
+                class="btn btn-xs"
+                :disabled="batchNoteBusy"
+                @click="batchApplyProxyNote"
+              >
+                {{ batchNoteBusy ? '应用中…' : '批量改备注' }}
+              </button>
+            </div>
+            <button
+              type="button"
+              class="btn btn-danger btn-xs"
+              :disabled="batchDeleteBusy"
+              @click="batchDeleteSelectedProxies"
+            >
+              <Trash2 class="h-3 w-3" />
+              {{ batchDeleteBusy ? '删除中…' : `批量删除 (${visibleSelectedProxies.length})` }}
+            </button>
+          </template>
+        </div>
+        <button
+          type="button"
+          class="btn btn-ghost btn-xs"
+          :disabled="batchNoteBusy || batchDeleteBusy"
+          @click="selectedProxyIds = []"
+        >
+          取消勾选
+        </button>
+      </div>
+
       <!-- 代理列表表格 -->
       <div class="table-wrap flex-1 overflow-y-auto px-2 py-2">
         <div v-if="loading && proxies.length === 0" class="py-12 text-center text-xs text-[var(--muted)]">
@@ -673,6 +826,15 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
         <table v-else class="data-table">
           <thead>
             <tr>
+              <th class="w-9">
+                <input
+                  type="checkbox"
+                  :checked="allVisibleProxiesSelected"
+                  :disabled="filteredProxies.length === 0"
+                  title="全选/取消全选当前列表"
+                  @change="toggleSelectAllVisibleProxies"
+                />
+              </th>
               <th>代理节点</th>
               <th>状态 / 延迟</th>
               <th>已绑账号数</th>
@@ -682,11 +844,18 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
           </thead>
           <tbody>
             <tr v-if="filteredProxies.length === 0">
-              <td colspan="5" class="py-12 text-center text-xs text-[var(--muted)]">
+              <td colspan="6" class="py-12 text-center text-xs text-[var(--muted)]">
                 {{ proxies.length === 0 ? '暂无保存的代理资产，点击左上角「批量导入代理」建立可复用代理库。' : '当前筛选条件下没有匹配的代理节点。' }}
               </td>
             </tr>
             <tr v-for="p in filteredProxies" :key="p.id">
+              <td>
+                <input
+                  type="checkbox"
+                  :checked="selectedProxyIdSet.has(p.id)"
+                  @change="toggleSelectProxy(p.id)"
+                />
+              </td>
               <td>
                 <div class="mono text-xs font-semibold text-[var(--ink)]">{{ p.endpoint }}</div>
                 <div class="mt-0.5 text-[11px] text-[var(--muted)]">

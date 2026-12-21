@@ -24992,3 +24992,273 @@ async fn test_round149_dedup_batch_remove_and_kb_batch_category_governance() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round150_proxy_password_cascade_and_batch_ops() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::system::proxies::{
+        BatchDeleteProxiesReq, BatchProxyNoteReq, ImportProxiesReq, batch_delete_proxies,
+        batch_update_proxy_note, import_proxies,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter, role_allows_route};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, ConnectionMode, ProxyType, SseEvent};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. RBAC 路由边界：support 禁止调用代理批量改备注/删除，operator 允许进入由 handler 二次校验标签隔离
+    assert!(!role_allows_route("support", "POST", "/api/proxies/batch-note"));
+    assert!(!role_allows_route("support", "POST", "/api/proxies/batch-delete"));
+    assert!(role_allows_route("operator", "POST", "/api/proxies/batch-note"));
+    assert!(role_allows_route("operator", "POST", "/api/proxies/batch-delete"));
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r150_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let scoped = AuthPrincipal {
+        username: "op_scoped".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["美洲组".into()],
+    };
+
+    // 2. 导入 2 条代理并绑定 2 个账号到节点1、1 个账号到节点2
+    let Json(imp1) = import_proxies(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(ImportProxiesReq {
+            proxy_lines: "socks5://u1:oldpass1@198.51.100.11:1080\nsocks5://u2:keeppass@198.51.100.12:1080".into(),
+            default_proxy_type: ProxyType::Socks5,
+            note: "首期节点".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(imp1["added"], 2);
+    assert_eq!(imp1["synced_accounts"], 0);
+
+    let now = now_str();
+    let mk_acc = |id: &str, addr: &str, user: &str, pass: &str| AccountRecord {
+        id: id.into(),
+        session_path: format!("/tmp/{id}.session"),
+        json_path: format!("/tmp/{id}.json"),
+        phone: format!("+1555000{id}"),
+        fingerprint: format!("fp-{id}"),
+        name: id.into(),
+        username: id.into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection {
+            mode: ConnectionMode::Proxy,
+            proxy_type: ProxyType::Socks5,
+            addr: addr.into(),
+            port: 1080,
+            username: user.into(),
+            password: pass.into(),
+            password_required: false,
+        },
+        remark: String::new(),
+        tags: vec![],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    storage
+        .upsert_account(&mk_acc("101", "198.51.100.11", "u1", "oldpass1"))
+        .unwrap();
+    storage
+        .upsert_account(&mk_acc("102", "198.51.100.11", "u1", "oldpass1"))
+        .unwrap();
+    storage
+        .upsert_account(&mk_acc("103", "198.51.100.12", "u2", "keeppass"))
+        .unwrap();
+
+    // 3. 节点1 续费换密重导：自动级联更新 2 个已绑账号的代理密码，节点2 的账号保持不变
+    let Json(imp2) = import_proxies(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(ImportProxiesReq {
+            proxy_lines: "socks5://u1:newpass99@198.51.100.11:1080".into(),
+            default_proxy_type: ProxyType::Socks5,
+            note: "已续费".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(imp2["added"], 0);
+    assert_eq!(imp2["updated"], 1);
+    assert_eq!(imp2["synced_accounts"], 2);
+    assert_eq!(
+        storage.get_account("101").unwrap().unwrap().connection.password,
+        "newpass99"
+    );
+    assert_eq!(
+        storage.get_account("102").unwrap().unwrap().connection.password,
+        "newpass99"
+    );
+    assert_eq!(
+        storage.get_account("103").unwrap().unwrap().connection.password,
+        "keeppass"
+    );
+
+    // 再导入一条未绑号的闲置代理节点3
+    let _ = import_proxies(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(ImportProxiesReq {
+            proxy_lines: "socks5://198.51.100.13:1080".into(),
+            default_proxy_type: ProxyType::Socks5,
+            note: String::new(),
+        }),
+    )
+    .await
+    .unwrap();
+    let pool = storage.list_proxy_pool().unwrap();
+    assert_eq!(pool.len(), 3);
+    let p1 = pool.iter().find(|p| p.addr == "198.51.100.11").unwrap().id.clone();
+    let p2 = pool.iter().find(|p| p.addr == "198.51.100.12").unwrap().id.clone();
+    let p3 = pool.iter().find(|p| p.addr == "198.51.100.13").unwrap().id.clone();
+
+    // 4. 批量更新代理备注：隔离角色禁止；管理员仅修改勾选的 p1/p3，不影响 p2
+    assert!(
+        batch_update_proxy_note(
+            State(state.clone()),
+            Extension(scoped.clone()),
+            Json(BatchProxyNoteReq {
+                ids: vec![p1.clone()],
+                note: "越权备注".into(),
+            }),
+        )
+        .await
+        .is_err()
+    );
+    let Json(note_res) = batch_update_proxy_note(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchProxyNoteReq {
+            ids: vec![p1.clone(), p3.clone()],
+            note: "美西住宅-2027到期".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(note_res["updated"], 2);
+    assert_eq!(
+        storage.get_proxy_pool_entry(&p1).unwrap().unwrap().note,
+        "美西住宅-2027到期"
+    );
+    assert_eq!(
+        storage.get_proxy_pool_entry(&p3).unwrap().unwrap().note,
+        "美西住宅-2027到期"
+    );
+    assert_eq!(
+        storage.get_proxy_pool_entry(&p2).unwrap().unwrap().note,
+        "首期节点"
+    );
+
+    // 5. 批量删除代理：隔离角色禁止；skip_bound=true 跳过已绑号的 p1 仅删闲置 p3；skip_bound=false 强制删除 p1
+    assert!(
+        batch_delete_proxies(
+            State(state.clone()),
+            Extension(scoped),
+            Json(BatchDeleteProxiesReq {
+                ids: vec![p3.clone()],
+                skip_bound: true,
+            }),
+        )
+        .await
+        .is_err()
+    );
+    let Json(del_safe) = batch_delete_proxies(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchDeleteProxiesReq {
+            ids: vec![p1.clone(), p3.clone()],
+            skip_bound: true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(del_safe["removed"], 1);
+    assert_eq!(del_safe["skipped_bound"], 1);
+    assert!(storage.get_proxy_pool_entry(&p3).unwrap().is_none());
+    assert!(storage.get_proxy_pool_entry(&p1).unwrap().is_some());
+
+    let Json(del_force) = batch_delete_proxies(
+        State(state),
+        Extension(admin),
+        Json(BatchDeleteProxiesReq {
+            ids: vec![p1.clone()],
+            skip_bound: false,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(del_force["removed"], 1);
+    assert!(storage.get_proxy_pool_entry(&p1).unwrap().is_none());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

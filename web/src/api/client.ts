@@ -143,9 +143,25 @@ export const api = {
     default_proxy_type?: ProxyType
     note?: string
   }) =>
-    request<{ added: number; updated?: number; skipped: number; total: number }>('/api/proxies/import', {
+    request<{
+      added: number
+      updated?: number
+      synced_accounts?: number
+      skipped: number
+      total: number
+    }>('/api/proxies/import', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+  batchUpdateProxyNote: (ids: string[], note: string) =>
+    request<{ ok: boolean; updated: number; note: string }>('/api/proxies/batch-note', {
+      method: 'POST',
+      body: JSON.stringify({ ids, note }),
+    }),
+  batchDeleteProxies: (ids: string[], skip_bound = true) =>
+    request<{ ok: boolean; removed: number; skipped_bound: number }>('/api/proxies/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ ids, skip_bound }),
     }),
   updateProxy: (id: string, payload: { name?: string; note?: string }) =>
     request<{ ok: boolean; id: string; name: string; note: string; updated_at: string }>(
