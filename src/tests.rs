@@ -26929,3 +26929,184 @@ async fn test_r158_scoped_proxy_subset_assignment_filters_and_balances() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r159_test_proxy_handler_persists_pool_health_and_secret_override_clears_empty() {
+    use crate::api::AppState;
+    use crate::api::system::settings_db::{
+        TestProxyReq, apply_optional_notify_secret, test_proxy_handler,
+    };
+    use crate::auth::LoginRateLimiter;
+    use crate::config::AppConfig;
+    use crate::models::{ProxyPoolEntry, ProxyType};
+    use crate::{HistoryClientPool, PhoneLoginManager, TaskManager};
+    use axum::Json;
+    use axum::extract::State;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use tokio_util::sync::CancellationToken;
+
+    // 1. 验证 apply_optional_notify_secret 在空字符串时清空密钥、纯星号时保留原密钥、新值时覆盖
+    let mut secret = "persisted-hmac-secret".to_string();
+    apply_optional_notify_secret(&mut secret, Some("********".into()));
+    assert_eq!(secret, "persisted-hmac-secret");
+    apply_optional_notify_secret(&mut secret, Some("".into()));
+    assert_eq!(secret, "");
+    apply_optional_notify_secret(&mut secret, Some("fresh-secret".into()));
+    assert_eq!(secret, "fresh-secret");
+
+    // 2. 验证 test_proxy_handler 对代理资产池节点测速后自动持久化健康状态（不再停留在 untested）
+    let tmp = std::env::temp_dir().join(format!("tg_r159_px_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_key_r159".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+
+    // 绑定一个本地端口再立即释放，确保连接立即被拒绝（无需等待数秒超时）
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let now = now_str();
+    let px = ProxyPoolEntry {
+        id: "px-r159-closed".into(),
+        name: "Closed Local".into(),
+        proxy_type: ProxyType::Socks5,
+        addr: "127.0.0.1".into(),
+        port: closed_port,
+        username: String::new(),
+        password: String::new(),
+        note: String::new(),
+        status: "untested".into(),
+        latency_ms: 0,
+        last_checked_at: String::new(),
+        last_error: String::new(),
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    storage.upsert_proxy_pool_entries(&[px]).unwrap();
+
+    let Json(res) = test_proxy_handler(
+        State(state),
+        Json(TestProxyReq {
+            mode: "proxy".into(),
+            proxy_type: ProxyType::Socks5,
+            addr: String::new(),
+            port: 0,
+            username: String::new(),
+            password: String::new(),
+            proxy_id: Some("px-r159-closed".into()),
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!res.ok);
+
+    let saved = storage
+        .list_proxy_pool()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == "px-r159-closed")
+        .unwrap();
+    assert_eq!(saved.status, "failed");
+    assert!(!saved.last_checked_at.is_empty());
+    assert!(!saved.last_error.is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_r159_log_filter_system_dash_excludes_hyphenated_phones() {
+    use crate::models::LogEntry;
+    use crate::storage::LogFilter;
+
+    let sys_dash = LogEntry {
+        id: "1".into(),
+        time: "2026-12-21 12:00:00".into(),
+        phone: "-".into(),
+        op: "修改全局设置".into(),
+        state: "成功".into(),
+        note: "ok".into(),
+        operator: "admin".into(),
+    };
+    let sys_empty = LogEntry {
+        id: "2".into(),
+        time: "2026-12-21 12:01:00".into(),
+        phone: "".into(),
+        op: "后台清理".into(),
+        state: "成功".into(),
+        note: "ok".into(),
+        operator: String::new(),
+    };
+    let hyphen_phone = LogEntry {
+        id: "3".into(),
+        time: "2026-12-21 12:02:00".into(),
+        phone: "+1-555-0100".into(),
+        op: "批量群发".into(),
+        state: "失败".into(),
+        note: "FLOOD_WAIT_30".into(),
+        operator: String::new(),
+    };
+
+    let sys_filter = LogFilter {
+        phone: Some("-".into()),
+        state: None,
+        operator: None,
+        preset: None,
+        date_from: None,
+        date_to: None,
+        q: None,
+    };
+    assert!(sys_filter.matches(&sys_dash));
+    assert!(sys_filter.matches(&sys_empty));
+    assert!(
+        !sys_filter.matches(&hyphen_phone),
+        "筛选系统日志 '-' 不应误匹配带连字符的手机号"
+    );
+
+    let phone_filter = LogFilter {
+        phone: Some("555".into()),
+        state: None,
+        operator: None,
+        preset: None,
+        date_from: None,
+        date_to: None,
+        q: None,
+    };
+    assert!(!phone_filter.matches(&sys_dash));
+    assert!(phone_filter.matches(&hyphen_phone));
+}

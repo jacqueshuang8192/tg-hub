@@ -3,7 +3,7 @@
  * 操作流水日志视图：支持按手机号、状态、日期区间与关键字组合查询，并提供 CSV / JSON 导出与清空。
  */
 import { computed, onMounted, ref, watch } from 'vue'
-import { Download, FileSpreadsheet, RefreshCw, Search, Trash2, X } from 'lucide-vue-next'
+import { Copy, Download, FileSpreadsheet, RefreshCw, Search, Trash2, X } from 'lucide-vue-next'
 import { api, statusBadgeClass } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import { askConfirm, store, toast } from '../stores/app'
@@ -21,13 +21,24 @@ const reloading = ref(false)
 const clearing = ref(false)
 let logLoadSeq = 0
 
+const hasSystemLogs = computed(() =>
+  store.logs.some((l) => !l.phone || l.phone.trim() === '-'),
+)
+
 const distinctPhones = computed(() => {
   const s = new Set<string>()
   for (const l of store.logs) {
-    if (l.phone) s.add(l.phone)
+    const p = (l.phone || '').trim()
+    if (p && p !== '-') s.add(p)
   }
   return Array.from(s)
 })
+
+const phoneFilterOptions = computed(() => [
+  { value: '', label: '全部账号' },
+  ...(hasSystemLogs.value ? [{ value: '-', label: '系统 / 全局操作' }] : []),
+  ...distinctPhones.value.map((p) => ({ value: p, label: p })),
+])
 
 const distinctOperators = computed(() => {
   const s = new Set<string>()
@@ -77,7 +88,12 @@ const filtered = computed(() => {
     ) {
       return false
     }
-    if (phoneFilter.value && l.phone !== phoneFilter.value) return false
+    if (phoneFilter.value === '-') {
+      const lp = (l.phone || '').trim()
+      if (lp && lp !== '-') return false
+    } else if (phoneFilter.value && l.phone !== phoneFilter.value) {
+      return false
+    }
     if (stateFilter.value && l.state !== stateFilter.value) return false
     if (operatorFilter.value && (l.operator || '').trim() !== operatorFilter.value) return false
     if (dateFrom.value && l.time.slice(0, 10) < dateFrom.value) return false
@@ -104,6 +120,91 @@ const filteredSummary = computed(() => {
   }
   return { ok, fail, skip }
 })
+
+function normalizeLogFailureReason(note: string, state: string): { label: string; query: string } {
+  const raw = (note || '').trim()
+  if (!raw) return { label: state || '未知异常', query: state || '' }
+  if (/FLOOD_WAIT[_\s]?\d+/i.test(raw)) return { label: 'FLOOD_WAIT 频控限流', query: 'FLOOD_WAIT' }
+  if (/SLOWMODE_WAIT[_\s]?\d+/i.test(raw)) return { label: 'SLOWMODE_WAIT 慢速模式', query: 'SLOWMODE_WAIT' }
+  if (/PEER_FLOOD/i.test(raw)) return { label: 'PEER_FLOOD 陌生人风控', query: 'PEER_FLOOD' }
+  if (/USER_PRIVACY_RESTRICTED/i.test(raw)) {
+    return { label: 'USER_PRIVACY_RESTRICTED 隐私拦截', query: 'USER_PRIVACY_RESTRICTED' }
+  }
+  const authHit = raw.match(/AUTH_KEY_UNREGISTERED|SESSION_REVOKED|USER_DEACTIVATED/i)
+  if (authHit) return { label: '会话失效 / 账号被封', query: authHit[0] }
+  if (/FROZEN_METHOD_INVALID|FROZEN_PARTICIPANT_MISSING|疑似冻结/i.test(raw)) {
+    return { label: '账号疑似受限 / 冻结', query: 'FROZEN' }
+  }
+  if (/超时|timeout|timed out/i.test(raw)) return { label: '网络 / 代理连接超时', query: '超时' }
+  const label = raw.length > 30 ? `${raw.slice(0, 30)}…` : raw
+  const query = raw.length > 22 ? raw.slice(0, 22) : raw
+  return { label, query }
+}
+
+const failureBreakdown = computed(() => {
+  const counts = new Map<string, { label: string; query: string; count: number }>()
+  for (const l of filtered.value) {
+    if (!ERROR_STATES.has(l.state)) continue
+    const norm = normalizeLogFailureReason(l.note, l.state)
+    const hit = counts.get(norm.label)
+    if (hit) hit.count += 1
+    else counts.set(norm.label, { ...norm, count: 1 })
+  }
+  return Array.from(counts.values())
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+    .slice(0, 6)
+})
+
+function localDateYmd(offsetDays = 0): string {
+  const d = new Date()
+  d.setDate(d.getDate() + offsetDays)
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+const activeDatePreset = computed<'today' | '7d' | '30d' | ''>(() => {
+  const today = localDateYmd(0)
+  if (!dateFrom.value || dateTo.value !== today) return ''
+  if (dateFrom.value === today) return 'today'
+  if (dateFrom.value === localDateYmd(-6)) return '7d'
+  if (dateFrom.value === localDateYmd(-29)) return '30d'
+  return ''
+})
+
+function applyDatePreset(preset: 'today' | '7d' | '30d') {
+  if (activeDatePreset.value === preset) {
+    dateFrom.value = ''
+    dateTo.value = ''
+    page.value = 1
+    return
+  }
+  dateTo.value = localDateYmd(0)
+  dateFrom.value =
+    preset === 'today' ? localDateYmd(0) : preset === '7d' ? localDateYmd(-6) : localDateYmd(-29)
+  page.value = 1
+  void reload()
+}
+
+function toggleSearchKeyword(kw: string) {
+  const clean = kw.trim()
+  if (!clean) return
+  search.value = search.value.trim().toLowerCase() === clean.toLowerCase() ? '' : clean
+  page.value = 1
+}
+
+async function copyLogDetail(l: { time: string; phone: string; op: string; state: string; note: string; operator?: string }) {
+  const who = l.phone && l.phone !== '-' ? l.phone : '系统'
+  const actor = l.operator ? ` (@${l.operator})` : ''
+  const line = `[${l.time}] [${who}] ${l.op}${actor} · ${l.state}${l.note ? ` — ${l.note}` : ''}`
+  try {
+    await navigator.clipboard.writeText(line)
+    toast('已复制日志明细到剪贴板', 'info')
+  } catch {
+    toast('复制失败，请检查浏览器剪贴板权限', 'error')
+  }
+}
 
 function setQuickPreset(preset: 'all' | 'errors' | 'mine' | 'audit') {
   quickPreset.value = preset
@@ -292,10 +393,7 @@ function exportCsv() {
           </div>
           <AppSelect
             v-model="phoneFilter"
-            :options="[
-              { value: '', label: '全部账号' },
-              ...distinctPhones.map((p) => ({ value: p, label: p })),
-            ]"
+            :options="phoneFilterOptions"
             fit
             @change="page = 1"
           />
@@ -329,6 +427,47 @@ function exportCsv() {
           <input v-model="dateFrom" type="date" class="input !w-auto !text-xs" title="开始日期" @change="page = 1" />
           <span class="text-xs text-[var(--muted)]">~</span>
           <input v-model="dateTo" type="date" class="input !w-auto !text-xs" title="结束日期" @change="page = 1" />
+          <div class="inline-flex items-center gap-1">
+            <button
+              type="button"
+              class="cursor-pointer rounded-[4px] px-2 py-1 text-[11px] font-medium transition-colors"
+              :class="
+                activeDatePreset === 'today'
+                  ? 'bg-[var(--accent)] text-white'
+                  : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
+              "
+              title="快速检索今天的全部服务端日志"
+              @click="applyDatePreset('today')"
+            >
+              今天
+            </button>
+            <button
+              type="button"
+              class="cursor-pointer rounded-[4px] px-2 py-1 text-[11px] font-medium transition-colors"
+              :class="
+                activeDatePreset === '7d'
+                  ? 'bg-[var(--accent)] text-white'
+                  : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
+              "
+              title="快速检索近 7 天服务端日志"
+              @click="applyDatePreset('7d')"
+            >
+              近 7 天
+            </button>
+            <button
+              type="button"
+              class="cursor-pointer rounded-[4px] px-2 py-1 text-[11px] font-medium transition-colors"
+              :class="
+                activeDatePreset === '30d'
+                  ? 'bg-[var(--accent)] text-white'
+                  : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
+              "
+              title="快速检索近 30 天服务端日志"
+              @click="applyDatePreset('30d')"
+            >
+              近 30 天
+            </button>
+          </div>
           <button
             v-if="search || phoneFilter || stateFilter || operatorFilter || quickPreset !== 'all' || dateFrom || dateTo"
             class="btn btn-ghost btn-xs"
@@ -426,6 +565,30 @@ function exportCsv() {
           <span>其他/跳过 <strong class="text-[var(--ink)]">{{ filteredSummary.skip }}</strong></span>
         </div>
       </div>
+
+      <!-- Top 异常原因归因条（点击即过滤对应故障流水） -->
+      <div
+        v-if="failureBreakdown.length > 0"
+        class="flex flex-wrap items-center gap-1.5 border-t border-[var(--line-subtle)] pt-2.5 text-xs"
+      >
+        <span class="mr-0.5 text-[11.5px] font-medium text-rose-700 dark:text-rose-300">Top 异常归因：</span>
+        <button
+          v-for="item in failureBreakdown"
+          :key="item.label"
+          type="button"
+          class="cursor-pointer rounded-[4px] border px-2 py-0.5 text-[11px] font-medium transition-colors"
+          :class="
+            search.trim().toLowerCase() === item.query.toLowerCase()
+              ? 'border-rose-500 bg-rose-600 text-white'
+              : 'border-rose-300/60 bg-rose-500/10 text-rose-700 hover:bg-rose-500/20 dark:border-rose-500/30 dark:text-rose-300'
+          "
+          :title="`点击按「${item.query}」筛选匹配日志`"
+          @click="toggleSearchKeyword(item.query)"
+        >
+          {{ item.label }}
+          <span class="ml-1 tabular-nums opacity-80">×{{ item.count }}</span>
+        </button>
+      </div>
     </div>
 
     <div class="card overflow-hidden">
@@ -448,7 +611,7 @@ function exportCsv() {
               <td class="tabular-nums text-xs text-[var(--muted)]">{{ l.time }}</td>
               <td class="mono text-xs font-medium text-[var(--ink)]">
                 <button
-                  v-if="l.phone"
+                  v-if="l.phone && l.phone.trim() !== '-'"
                   type="button"
                   class="cursor-pointer rounded px-1 py-0.5 text-left transition hover:bg-[var(--surface-hover)] hover:text-[var(--accent)]"
                   :class="phoneFilter === l.phone ? 'bg-[var(--accent-soft)] text-[var(--accent)]' : ''"
@@ -457,10 +620,30 @@ function exportCsv() {
                 >
                   {{ l.phone }}
                 </button>
-                <span v-else class="text-[var(--muted)]">—</span>
+                <button
+                  v-else
+                  type="button"
+                  class="cursor-pointer rounded-[4px] px-1.5 py-0.5 font-sans text-[11px] font-medium transition"
+                  :class="
+                    phoneFilter === '-'
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                      : 'bg-[var(--surface-alt)] text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]'
+                  "
+                  :title="phoneFilter === '-' ? '点击取消仅看系统日志' : '点击仅查看系统 / 全局操作日志'"
+                  @click="togglePhoneFilter('-')"
+                >
+                  系统
+                </button>
               </td>
               <td class="text-[var(--ink-secondary)]">
-                <span>{{ l.op }}</span>
+                <button
+                  type="button"
+                  class="cursor-pointer text-left transition hover:text-[var(--accent)] hover:underline"
+                  :title="`点击按操作「${l.op}」快速筛选`"
+                  @click="toggleSearchKeyword(l.op)"
+                >
+                  {{ l.op }}
+                </button>
                 <button
                   v-if="l.operator"
                   type="button"
@@ -477,7 +660,19 @@ function exportCsv() {
                 </button>
               </td>
               <td><span class="badge" :class="statusBadgeClass(l.state)">{{ l.state }}</span></td>
-              <td class="break-all text-xs text-[var(--ink-secondary)]">{{ l.note }}</td>
+              <td class="text-xs text-[var(--ink-secondary)]">
+                <div class="group flex items-start justify-between gap-2">
+                  <span class="break-all">{{ l.note }}</span>
+                  <button
+                    type="button"
+                    class="shrink-0 cursor-pointer rounded p-1 text-[var(--muted)] opacity-60 transition hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] group-hover:opacity-100"
+                    title="复制该条日志明细"
+                    @click="copyLogDetail(l)"
+                  >
+                    <Copy class="h-3 w-3" />
+                  </button>
+                </div>
+              </td>
             </tr>
           </tbody>
         </table>

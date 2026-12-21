@@ -322,7 +322,12 @@ impl LogFilter {
             }
         }
         if let Some(p) = self.phone.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if !l.phone.contains(p) {
+            if p == "-" {
+                let lp = l.phone.trim();
+                if !lp.is_empty() && lp != "-" {
+                    return false;
+                }
+            } else if !l.phone.contains(p) {
                 return false;
             }
         }

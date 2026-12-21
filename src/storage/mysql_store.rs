@@ -2791,8 +2791,12 @@ impl MysqlStore {
             }
         }
         if let Some(p) = filter.phone.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            sql.push_str(" AND phone LIKE ? ESCAPE '!'");
-            params.push(escape_like_pattern(p).into());
+            if p == "-" {
+                sql.push_str(" AND (TRIM(COALESCE(phone, '')) = '' OR TRIM(phone) = '-')");
+            } else {
+                sql.push_str(" AND phone LIKE ? ESCAPE '!'");
+                params.push(escape_like_pattern(p).into());
+            }
         }
         if let Some(st) = filter.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             sql.push_str(" AND state = ?");

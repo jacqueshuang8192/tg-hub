@@ -173,7 +173,13 @@ pub async fn test_proxy_handler(
             }
         }
         "proxy" => {
-            let cfg = if let Some(pid) = req.proxy_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let pool_id = req
+                .proxy_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let cfg = if let Some(pid) = pool_id.as_deref() {
                 let entry = state
                     .storage
                     .list_proxy_pool()?
@@ -196,7 +202,19 @@ pub async fn test_proxy_handler(
                     password: req.password,
                 }
             };
-            Ok(Json(test_proxy_connectivity(&cfg).await))
+            let res = test_proxy_connectivity(&cfg).await;
+            if let Some(pid) = pool_id.as_deref() {
+                let status = if res.ok { "ok" } else { "failed" };
+                let err = if res.ok {
+                    String::new()
+                } else {
+                    res.message.clone()
+                };
+                let _ = state
+                    .storage
+                    .update_proxy_pool_health(pid, status, res.latency_ms, &err);
+            }
+            Ok(Json(res))
         }
         _ => Err(AppError::bad_request("不支持的连接测速模式")),
     }
@@ -293,12 +311,7 @@ pub async fn test_event_webhook_handler(
     if let Some(u) = req.event_webhook_url {
         settings.event_webhook_url = u;
     }
-    if let Some(s) = req.event_webhook_secret {
-        let trimmed = s.trim();
-        if !trimmed.is_empty() && !trimmed.chars().all(|c| c == '*') {
-            settings.event_webhook_secret = s;
-        }
-    }
+    apply_optional_notify_secret(&mut settings.event_webhook_secret, req.event_webhook_secret);
     let msg = crate::notify::send_business_event_webhook(
         &settings,
         "test",
@@ -483,12 +496,7 @@ pub async fn test_translate_handler(
     if let Some(u) = req.translate_api_url {
         settings.translate_api_url = u;
     }
-    if let Some(k) = req.translate_api_key {
-        let trimmed = k.trim();
-        if !trimmed.is_empty() && !trimmed.chars().all(|c| c == '*') {
-            settings.translate_api_key = k;
-        }
-    }
+    apply_optional_notify_secret(&mut settings.translate_api_key, req.translate_api_key);
     if let Some(m) = req.translate_model {
         settings.translate_model = m;
     }

@@ -11,6 +11,7 @@ import {
   ArrowRightLeft,
   CalendarClock,
   Clock,
+  Copy,
   Crosshair,
   Database,
   Download,
@@ -106,6 +107,14 @@ const clearingPool = ref(false)
 const removingLeadId = ref<number | null>(null)
 const poolPage = ref(1)
 const poolPageSize = ref(20)
+const poolSort = ref<'updated_desc' | 'contacted_desc' | 'activity_desc' | 'followups_desc' | 'premium_first'>('updated_desc')
+const POOL_SORT_OPTIONS = [
+  { value: 'updated_desc', label: '最近更新' },
+  { value: 'contacted_desc', label: '最近触达' },
+  { value: 'activity_desc', label: '活跃度优先' },
+  { value: 'followups_desc', label: '追单最多' },
+  { value: 'premium_first', label: '大会员优先' },
+]
 const knownPoolTags = ref<{ tag: string; count: number }[]>([])
 const editingNoteLead = ref<LeadPoolEntry | null>(null)
 const editingNoteDraft = ref('')
@@ -283,20 +292,53 @@ async function submitDeleteLeadTag(tag: string, count: number) {
   }
 }
 
+function activityRank(label?: string): number {
+  if (label === '在线') return 5
+  if (label === '近期活跃') return 4
+  if (label === '一周内') return 3
+  if (label === '一月内') return 2
+  return 1
+}
+
+const sortedPoolEntries = computed(() => {
+  const list = [...poolEntries.value]
+  switch (poolSort.value) {
+    case 'contacted_desc':
+      return list.sort((a, b) => (b.last_contacted_at || '').localeCompare(a.last_contacted_at || '') || (b.updated_at || '').localeCompare(a.updated_at || ''))
+    case 'activity_desc':
+      return list.sort((a, b) => activityRank(b.last_seen_label) - activityRank(a.last_seen_label) || (b.updated_at || '').localeCompare(a.updated_at || ''))
+    case 'followups_desc':
+      return list.sort((a, b) => (b.follow_up_count ?? 0) - (a.follow_up_count ?? 0) || (b.last_contacted_at || '').localeCompare(a.last_contacted_at || ''))
+    case 'premium_first':
+      return list.sort((a, b) => Number(Boolean(b.is_premium)) - Number(Boolean(a.is_premium)) || activityRank(b.last_seen_label) - activityRank(a.last_seen_label))
+    default:
+      return list
+  }
+})
+
 const selectedPoolEntries = computed(() =>
-  poolEntries.value.filter((e) => selectedPoolIds.value.has(e.user_id)),
+  sortedPoolEntries.value.filter((e) => selectedPoolIds.value.has(e.user_id)),
 )
 
 const poolTotalPages = computed(() =>
-  Math.max(1, Math.ceil(poolEntries.value.length / poolPageSize.value)),
+  Math.max(1, Math.ceil(sortedPoolEntries.value.length / poolPageSize.value)),
 )
 watch(poolTotalPages, (tp) => {
   if (poolPage.value > tp) poolPage.value = tp
 })
 const poolPageRows = computed(() => {
   const start = (poolPage.value - 1) * poolPageSize.value
-  return poolEntries.value.slice(start, start + poolPageSize.value)
+  return sortedPoolEntries.value.slice(start, start + poolPageSize.value)
 })
+
+async function copyLeadHandle(handle: string) {
+  try {
+    await navigator.clipboard.writeText(handle)
+    toast(`已复制 ${handle}`, 'info')
+  } catch {
+    toast('复制失败，请检查浏览器剪贴板权限', 'error')
+  }
+}
 
 const hasActivePoolFilters = computed(
   () =>
@@ -755,7 +797,7 @@ function exportPoolCsv() {
 }
 
 function sendPoolToDirectList(followup = false) {
-  const rawSrc = selectedPoolEntries.value.length > 0 ? selectedPoolEntries.value : poolEntries.value
+  const rawSrc = selectedPoolEntries.value.length > 0 ? selectedPoolEntries.value : sortedPoolEntries.value
   if (rawSrc.length === 0) return toast('当前没有可带入的线索', 'info')
   const src = followup
     ? rawSrc.filter((l) => l.status !== 'replied' && l.status !== 'converted' && l.status !== 'ignored')
@@ -820,7 +862,7 @@ function exportTxt() {
 }
 
 function sendPoolToInviteGroup() {
-  const src = selectedPoolEntries.value.length > 0 ? selectedPoolEntries.value : poolEntries.value
+  const src = selectedPoolEntries.value.length > 0 ? selectedPoolEntries.value : sortedPoolEntries.value
   const lines = src
     .map((l) => (l.username ? `@${l.username}` : ''))
     .filter(Boolean)
@@ -1096,7 +1138,17 @@ function activityBadgeClass(label?: string): string {
               <tr v-for="l in scrapePageRows" :key="l.user_id">
                 <td class="mono text-xs text-[var(--muted)]">{{ l.user_id }}</td>
                 <td class="mono text-xs font-semibold text-[var(--accent)]">
-                  {{ l.username ? `@${l.username}` : '—' }}
+                  <button
+                    v-if="l.username"
+                    type="button"
+                    class="inline-flex cursor-pointer items-center gap-1 hover:underline"
+                    :title="`点击复制 @${l.username}`"
+                    @click="copyLeadHandle(`@${l.username}`)"
+                  >
+                    <span>@{{ l.username }}</span>
+                    <Copy class="h-3 w-3 opacity-60" />
+                  </button>
+                  <span v-else>—</span>
                 </td>
                 <td class="text-xs font-medium text-[var(--ink)]">{{ l.name || '—' }}</td>
                 <td class="max-w-[180px] truncate text-xs text-[var(--muted)]">{{ l.source_group || '—' }}</td>
@@ -1288,6 +1340,14 @@ function activityBadgeClass(label?: string): string {
                 <input v-model="poolRequireUsername" type="checkbox" @change="loadLeadPool(false)" />
                 <span>仅有 @用户名</span>
               </label>
+              <AppSelect
+                v-model="poolSort"
+                :options="POOL_SORT_OPTIONS"
+                size="xs"
+                fit
+                :menu-min-width="126"
+                @change="poolPage = 1"
+              />
               <button class="btn btn-xs" :disabled="poolLoading" @click="loadLeadPool(false)">
                 <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': poolLoading }" />
                 查询
@@ -1500,9 +1560,19 @@ function activityBadgeClass(label?: string): string {
                     <span class="text-xs font-semibold text-[var(--ink)]">{{ e.name || '未命名' }}</span>
                     <span v-if="e.is_premium" class="badge badge-blue">Premium</span>
                   </div>
-                  <div class="mono mt-0.5 text-[11px] text-[var(--muted)]">
-                    <span v-if="e.username" class="text-[var(--accent)]">@{{ e.username }} · </span>
-                    ID {{ e.user_id }}
+                  <div class="mono mt-0.5 flex items-center gap-1 text-[11px] text-[var(--muted)]">
+                    <button
+                      v-if="e.username"
+                      type="button"
+                      class="inline-flex cursor-pointer items-center gap-0.5 text-[var(--accent)] hover:underline"
+                      :title="`点击复制 @${e.username}`"
+                      @click="copyLeadHandle(`@${e.username}`)"
+                    >
+                      <span>@{{ e.username }}</span>
+                      <Copy class="h-2.5 w-2.5 opacity-65" />
+                    </button>
+                    <span v-if="e.username">·</span>
+                    <span>ID {{ e.user_id }}</span>
                   </div>
                 </td>
                 <td>
