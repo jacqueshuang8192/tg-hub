@@ -86,3 +86,15 @@ export function clearChatDraft(accountId: string, dialogId: number) {
     persist()
   }
 }
+
+/** 退出登录或会话失效时清空全部内存与 sessionStorage 私聊草稿，防止共用浏览器切换低权限子账号时泄露客户对话草稿。 */
+export function clearAllChatDrafts() {
+  for (const key of Object.keys(state.entries)) {
+    delete state.entries[key]
+  }
+  try {
+    sessionStorage.removeItem(STORAGE_KEY)
+  } catch {
+    // ignore storage errors
+  }
+}

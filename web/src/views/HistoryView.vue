@@ -1901,7 +1901,7 @@ onBeforeUnmount(() => {
                         :class="
                           entry.msg.outgoing
                             ? r.chosen
-                              ? 'bg-white text-[var(--accent)] font-semibold'
+                              ? 'bg-white text-emerald-700 font-semibold dark:bg-emerald-950/85 dark:text-emerald-200 dark:ring-1 dark:ring-emerald-400/50'
                               : 'bg-white/20 text-white hover:bg-white/30'
                             : r.chosen
                               ? 'bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent)]/40 font-semibold'

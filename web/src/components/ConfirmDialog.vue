@@ -50,10 +50,11 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
       </div>
 
       <div class="mt-6 flex justify-end gap-2">
-        <button class="btn" @click="resolveConfirm(false)">
+        <button type="button" class="btn" @click="resolveConfirm(false)">
           {{ store.confirmDialog.cancelText || '取消' }}
         </button>
         <button
+          type="button"
           class="btn"
           :class="store.confirmDialog.danger ? 'btn-danger-solid' : 'btn-primary'"
           @click="resolveConfirm(true)"

@@ -33,6 +33,24 @@ export function removeSessionDraft(key: string) {
   }
 }
 
+/** 退出登录或切换账号时清空当前标签页内全部业务表单草稿（`tg_panel_draft_*`），防止跨用户残留目标名单与文案。 */
+export function clearAllSessionDrafts() {
+  try {
+    const toRemove: string[] = []
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const k = sessionStorage.key(i)
+      if (k && k.startsWith('tg_panel_draft_')) {
+        toRemove.push(k)
+      }
+    }
+    for (const k of toRemove) {
+      sessionStorage.removeItem(k)
+    }
+  } catch {
+    // 忽略存储访问异常
+  }
+}
+
 /**
  * 创建带「写回抑制开关」的草稿控制器，避免代码主动重置表单字段时重新触发 `watch` 写入空草稿。
  */

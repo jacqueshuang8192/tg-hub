@@ -307,7 +307,7 @@ function onGlobalKeydown(e: KeyboardEvent) {
     scrollActiveIntoView()
     return
   }
-  if (e.key === 'Enter') {
+  if (e.key === 'Enter' && !e.isComposing) {
     const opt = filteredOptions.value[activeIdx.value]
     if (opt && !opt.disabled) {
       e.preventDefault()

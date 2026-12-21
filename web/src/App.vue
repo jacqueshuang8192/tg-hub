@@ -767,7 +767,11 @@ onBeforeUnmount(() => {
           </span>
         </div>
         <div class="flex items-center gap-1.5">
-          <button type="button" class="btn btn-primary btn-xs" @click="selectTab('settings')">
+          <button
+            type="button"
+            class="btn btn-primary btn-xs"
+            @click="store.settingsOpenTab = 'security'; selectTab('settings')"
+          >
             立即修改密码
           </button>
           <button

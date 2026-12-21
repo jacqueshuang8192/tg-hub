@@ -563,6 +563,18 @@ onBeforeUnmount(() => {
 
 const isAdmin = computed(() => store.role === 'admin')
 
+watch(
+  () => store.settingsOpenTab,
+  (target) => {
+    if (!target) return
+    const safeTarget: SettingsTabKey =
+      !isAdmin.value && (target === 'storage' || target === 'monitor') ? 'security' : target
+    switchSettingsTab(safeTarget)
+    store.settingsOpenTab = ''
+  },
+  { immediate: true },
+)
+
 // Proxy test state
 const testingProxy = ref(false)
 const testResult = ref<ProxyTestResult | null>(null)

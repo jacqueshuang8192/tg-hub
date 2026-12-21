@@ -38,6 +38,16 @@ const emit = defineEmits<{
 const query = ref('')
 const activeIdx = ref(0)
 const inputRef = ref<HTMLInputElement | null>(null)
+const listRef = ref<HTMLDivElement | null>(null)
+
+function scrollActiveIntoView() {
+  nextTick(() => {
+    const container = listRef.value
+    if (!container) return
+    const el = container.querySelector<HTMLElement>(`[data-palette-idx="${activeIdx.value}"]`)
+    if (el) el.scrollIntoView({ block: 'nearest' })
+  })
+}
 
 watch(
   () => props.open,
@@ -189,7 +199,10 @@ const items = computed<PaletteEntry[]>(() => {
       group: '子模块直达',
       title: '开放 API Key 与出站 JSON Webhook 集成',
       desc: '签发 tghub_ 自动化令牌、查看 HMAC-SHA256 验签文档与 Webhook 投递流水',
-      run: () => emit('select-tab', 'settings'),
+      run: () => {
+        store.settingsOpenTab = 'security'
+        emit('select-tab', 'settings')
+      },
     })
   }
 
@@ -261,6 +274,17 @@ const items = computed<PaletteEntry[]>(() => {
     .slice(0, 14)
 })
 
+watch(
+  () => items.value.length,
+  (len) => {
+    if (len === 0) {
+      activeIdx.value = 0
+    } else if (activeIdx.value >= len) {
+      activeIdx.value = len - 1
+    }
+  },
+)
+
 function runEntry(entry: PaletteEntry) {
   emit('close')
   entry.run()
@@ -270,10 +294,16 @@ function onKeydown(e: KeyboardEvent) {
   const list = items.value
   if (e.key === 'ArrowDown') {
     e.preventDefault()
-    if (list.length > 0) activeIdx.value = (activeIdx.value + 1) % list.length
+    if (list.length > 0) {
+      activeIdx.value = (activeIdx.value + 1) % list.length
+      scrollActiveIntoView()
+    }
   } else if (e.key === 'ArrowUp') {
     e.preventDefault()
-    if (list.length > 0) activeIdx.value = (activeIdx.value - 1 + list.length) % list.length
+    if (list.length > 0) {
+      activeIdx.value = (activeIdx.value - 1 + list.length) % list.length
+      scrollActiveIntoView()
+    }
   } else if (e.key === 'Enter' && !e.isComposing) {
     e.preventDefault()
     const target = list[activeIdx.value] || list[0]
@@ -288,6 +318,7 @@ function onKeydown(e: KeyboardEvent) {
     class="modal-backdrop !items-start !pt-[11vh]"
     role="dialog"
     aria-modal="true"
+    aria-label="全局快捷命令面板"
     @click.self="emit('close')"
   >
     <div class="bezel-outer w-full max-w-xl shadow-[var(--shadow-float)]">
@@ -315,7 +346,7 @@ function onKeydown(e: KeyboardEvent) {
             ESC
           </kbd>
         </div>
-        <div class="max-h-88 overflow-y-auto p-2">
+        <div ref="listRef" role="listbox" class="max-h-88 overflow-y-auto p-2">
           <div v-if="items.length === 0" class="py-10 text-center text-xs text-[var(--muted)]">
             没有匹配的页面、账号或操作
           </div>
@@ -323,6 +354,9 @@ function onKeydown(e: KeyboardEvent) {
             v-for="(item, idx) in items"
             :key="item.id"
             type="button"
+            role="option"
+            :data-palette-idx="idx"
+            :aria-selected="idx === activeIdx"
             class="flex w-full items-center justify-between gap-3 rounded-[10px] px-3.5 py-2.5 text-left transition-all duration-150"
             :class="
               idx === activeIdx

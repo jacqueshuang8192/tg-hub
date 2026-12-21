@@ -7,6 +7,8 @@
  */
 
 import { reactive } from 'vue'
+import { clearAllChatDrafts } from '../composables/useChatDrafts'
+import { clearAllSessionDrafts } from '../composables/useSessionDraft'
 import {
   api,
   setUnauthorizedHandler,
@@ -148,6 +150,7 @@ export const store = reactive({
   joinOpenTab: '' as '' | 'join' | 'invite',
   warmupOpenTab: '' as '' | 'warmup' | 'engage',
   autoReplyOpenTab: '' as '' | 'rules' | 'kb',
+  settingsOpenTab: '' as '' | 'network' | 'ai_notify' | 'storage' | 'security' | 'monitor',
   /** 由「运营驾驶舱」点击标签健康/过密代理/风险号钻取到「账号管理」的一次性预置筛选条件 */
   accountsPresetFilter: null as AccountsPresetFilter | null,
   /** 由「运营驾驶舱」失败归因 / 团队工作量钻取到「审计日志」的一次性预置筛选条件 */
@@ -166,9 +169,14 @@ if (typeof document !== 'undefined') {
   document.documentElement.classList.toggle('dark', store.theme === 'dark')
 }
 
-/** 退出登录或会话失效时清空内存中的全部敏感业务数据与弹窗状态，防止同浏览器切换低权限子账号时残留高权限缓存。 */
+/** 退出登录或会话失效时清空内存与 sessionStorage 中的全部敏感业务数据、草稿与弹窗状态，防止同浏览器切换低权限子账号时残留高权限缓存或旧请求回写。 */
 export function clearSessionState() {
+  refreshAllSeq += 1
+  dashboardRefreshSeq += 1
+  sseWasDisconnected = false
   disconnectSse()
+  clearAllChatDrafts()
+  clearAllSessionDrafts()
   store.authenticated = false
   store.username = ''
   store.role = 'admin'
@@ -200,6 +208,7 @@ export function clearSessionState() {
   store.joinOpenTab = ''
   store.warmupOpenTab = ''
   store.autoReplyOpenTab = ''
+  store.settingsOpenTab = ''
   store.accountsPresetFilter = null
   store.logsPresetFilter = null
   store.groupDirPresetFilter = null

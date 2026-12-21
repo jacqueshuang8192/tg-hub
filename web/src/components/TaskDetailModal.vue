@@ -132,6 +132,10 @@ const SENSITIVE_CFG_KEYS = new Set([
   'current_twofa_password',
   'new_twofa_password',
   'api_hash',
+  'proxy_pass',
+  'translate_api_key',
+  'notify_tg_bot_token',
+  'event_webhook_secret',
 ])
 
 function sanitizeConfigObject(val: unknown): unknown {
