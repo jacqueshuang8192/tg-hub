@@ -55,10 +55,14 @@ pub fn classify_runtime_issue_from_err(
 /// 从已翻译的中文/英文错误摘要中识别账号级风控/失效事件（供已封装错误文本的 worker 统一回写）。
 pub fn classify_runtime_issue_from_note(note: &str) -> Option<AccountRuntimeIssue> {
     let lower = note.to_lowercase();
+    if note.contains("对方账号已注销") || lower.contains("input_user_deactivated") {
+        return None;
+    }
     if note.contains("冻结限制")
         || note.contains("已冻结")
-        || lower.contains("frozen_method_invalid")
-        || lower.contains("frozen_participant_missing")
+        || note.contains("疑似冻结")
+        || lower.contains("frozen_")
+        || lower.contains("account_frozen")
     {
         return Some(AccountRuntimeIssue::Frozen);
     }
@@ -297,17 +301,20 @@ impl TaskManager {
                 if cancel.is_cancelled() {
                     break;
                 }
-                {
+                let Ok(Some(t)) = mgr.storage.get_task(tid) else {
                     let mut q = mgr
                         .pending_boot_resume
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     q.retain(|id| id != tid);
-                }
-                let Ok(Some(t)) = mgr.storage.get_task(tid) else {
                     continue;
                 };
                 if !is_resident_task(&t) || mgr.is_running(tid) {
+                    let mut q = mgr
+                        .pending_boot_resume
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    q.retain(|id| id != tid);
                     continue;
                 }
                 match mgr.resume_task(tid) {
@@ -323,6 +330,14 @@ impl TaskManager {
                     Err(e) => {
                         failed_notes.push(format!("{} ({e})", t.name));
                     }
+                }
+                // 成功移交 running（或确定失败）后再从 pending_boot_resume 移除，杜绝启动瞬间二次停机丢单窗口
+                {
+                    let mut q = mgr
+                        .pending_boot_resume
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    q.retain(|id| id != tid);
                 }
             }
             if !resumed_names.is_empty() || !failed_notes.is_empty() {
@@ -527,14 +542,15 @@ impl TaskManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(task.id.clone(), cancel.clone());
+        let guard = RunningTaskGuard {
+            mgr: Arc::clone(self),
+            task_id: task.id.clone(),
+        };
 
         let mgr = Arc::clone(self);
         let task_clone = task.clone();
         tokio::spawn(async move {
-            let _guard = RunningTaskGuard {
-                mgr: Arc::clone(&mgr),
-                task_id: task_clone.id.clone(),
-            };
+            let _guard = guard;
             workers::run_task(mgr, task_clone, HashSet::new(), cancel).await;
         });
 
@@ -697,8 +713,12 @@ impl TaskManager {
         let mut skip_keys = HashSet::new();
         let mut failed_count = 0usize;
         for it in &items {
-            // 资料修改任务同时记录字段明细（field:*）与账号汇总（acc:*），仅按账号汇总项判定失败与跳过
-            if task.kind == TaskKind::ProfileEdit && !it.item_key.starts_with("acc:") {
+            // 资料修改任务同时记录字段明细（field:*）与账号汇总（acc:*），仅按账号汇总项判定失败与跳过；
+            // 故障切换审计条目（:failover: / :reader-failover:）仅作记录，不计入可重跑业务失败项。
+            if (task.kind == TaskKind::ProfileEdit && !it.item_key.starts_with("acc:"))
+                || it.item_key.contains(":failover:")
+                || it.item_key.contains(":reader-failover:")
+            {
                 continue;
             }
             let is_retryable_fail = matches!(
@@ -744,14 +764,12 @@ impl TaskManager {
             .get(task_id)
             .cloned();
         if let Some(tok) = token {
-            tok.cancel();
-            if let Ok(Some(mut t)) = self.storage.get_task(task_id) {
-                t.status = "正在停止".into();
-                t.countdown = "等待当前请求结束".into();
-                t.updated_at = now_str();
-                let _ = self.storage.update_task(&t);
+            // 先执行条件更新（WHERE status = '执行中'），再发出取消信号：
+            // 彻底杜绝 worker 抢先写完「已停止/已完成」后被 stop_task 倒覆写回「正在停止」导致永久卡死。
+            if let Ok(Some(t)) = self.storage.mark_task_stopping(task_id) {
                 self.emit(SseEvent::TaskUpdated(Box::new(t)));
             }
+            tok.cancel();
             return Ok(true);
         }
         Ok(false)
@@ -767,14 +785,10 @@ impl TaskManager {
             .collect();
         let count = tokens.len();
         for (id, tok) in tokens {
-            tok.cancel();
-            if let Ok(Some(mut t)) = self.storage.get_task(&id) {
-                t.status = "正在停止".into();
-                t.countdown = "等待当前请求结束".into();
-                t.updated_at = now_str();
-                let _ = self.storage.update_task(&t);
+            if let Ok(Some(t)) = self.storage.mark_task_stopping(&id) {
                 self.emit(SseEvent::TaskUpdated(Box::new(t)));
             }
+            tok.cancel();
         }
         count
     }
@@ -783,7 +797,9 @@ impl TaskManager {
         if self.is_running(task_id) {
             return Err(AppError::conflict("请先停止运行中的任务后再删除"));
         }
-        self.storage.delete_task(task_id)?;
+        if !self.storage.delete_task(task_id)? {
+            return Err(AppError::not_found("任务不存在"));
+        }
         self.emit(SseEvent::TaskDeleted {
             id: task_id.to_string(),
         });

@@ -967,6 +967,14 @@ impl Storage {
         }
     }
 
+    /// 原子条件将仍处于「执行中」的任务标记为「正在停止」，避免并发停止与 worker 收尾竞争覆盖终态。
+    pub fn mark_task_stopping(&self, id: &str) -> AppResult<Option<TaskRecord>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.mark_task_stopping(id),
+            DbBackend::Mysql(m) => m.mark_task_stopping(id),
+        }
+    }
+
     pub fn get_task(&self, id: &str) -> AppResult<Option<TaskRecord>> {
         match &self.backend {
             DbBackend::Sqlite(s) => s.get_task(id),

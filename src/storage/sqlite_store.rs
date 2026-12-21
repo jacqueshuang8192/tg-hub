@@ -1722,6 +1722,29 @@ impl SqliteStore {
         Ok(n > 0)
     }
 
+    /// 原子条件将仍处于「执行中」的任务标记为「正在停止」；若任务已先一步进入终态（如「已停止」「已完成」）则不做覆盖并返回 `None`。
+    pub fn mark_task_stopping(&self, id: &str) -> AppResult<Option<TaskRecord>> {
+        let conn = self.db_conn();
+        let n = conn.execute(
+            "UPDATE tasks SET status='正在停止', countdown='等待当前请求结束', updated_at=?2
+             WHERE id=?1 AND status='执行中'",
+            params![id, now_str()],
+        )?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let row = conn
+            .query_row(
+                "SELECT id, name, kind, status, created_at, updated_at, hold_until, summary, countdown,
+                        total, processed, succeeded, failed, skipped, config_json, stats_json
+                 FROM tasks WHERE id=?1",
+                params![id],
+                map_task_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
     pub fn get_task(&self, id: &str) -> AppResult<Option<TaskRecord>> {
         let conn = self.db_conn();
         let row = conn

@@ -52,18 +52,28 @@ pub struct AccountCheckResult {
     pub note: String,
 }
 
-/// 区分真正的账号登录失效（需重导协议号）、疑似冻结与临时网络/代理超时（避免代理抖动把健康账号误标为「登录失效」）。
+/// 区分真正的账号登录失效（需重导协议号）、疑似冻结与临时网络/代理超时（避免代理抖动、对方注销或失效邀请链接把健康账号误标为「登录失效」）。
 pub fn classify_auth_check_error(err_msg: &str) -> &'static str {
     let lower = err_msg.to_lowercase();
+    if err_msg.contains("对方账号已注销") || lower.contains("input_user_deactivated") {
+        return "连接失败";
+    }
     if err_msg.contains("冻结限制")
         || err_msg.contains("已冻结")
         || err_msg.contains("疑似冻结")
-        || lower.contains("frozen_method_invalid")
-        || lower.contains("frozen_participant_missing")
+        || lower.contains("frozen_")
+        || lower.contains("account_frozen")
     {
         "疑似冻结"
-    } else if err_msg.contains("失效")
-        || err_msg.contains("注销")
+    } else if err_msg.contains("登录失效")
+        || err_msg.contains("登录已失效")
+        || err_msg.contains("会话失效")
+        || err_msg.contains("会话已过期")
+        || err_msg.contains("认证失效")
+        || err_msg.contains("授权失效")
+        || err_msg.contains("授权已失效")
+        || err_msg.contains("账号已注销")
+        || err_msg.contains("账号注销")
         || err_msg.contains("停用")
         || err_msg.contains("封禁")
         || err_msg.contains("未登录")

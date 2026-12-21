@@ -33967,3 +33967,153 @@ fn test_r194_sqlite_mysql_parity_streaming_prune_and_corrupt_zip_400() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r195_runtime_classifier_false_positive_guard_atomic_stop_and_retry_failover() {
+    use std::sync::Arc;
+    use tokio::sync::broadcast;
+
+    use crate::error::AppError;
+    use crate::models::{SseEvent, TaskItemRecord, TaskKind, TaskRecord};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::{AccountRuntimeIssue, TaskManager, classify_runtime_issue_from_note};
+    use crate::telegram::account_ops::classify_auth_check_error;
+    use crate::HistoryClientPool;
+
+    // 1. 杜绝对方注销与邀请链接过期把健康发信/加群账号误标为「登录失效」
+    for benign_target_err in [
+        "对方账号已注销，无法发送消息",
+        "Telegram 返回错误（400 INPUT_USER_DEACTIVATED）",
+        "邀请已过期或失效",
+        "共享文件夹链接已过期或失效",
+    ] {
+        assert_eq!(
+            classify_auth_check_error(benign_target_err),
+            "连接失败",
+            "must not classify {benign_target_err} as auth invalid"
+        );
+        assert_eq!(
+            classify_runtime_issue_from_note(benign_target_err),
+            None,
+            "must not record runtime auth issue for {benign_target_err}"
+        );
+    }
+
+    // 2. 全量 FROZEN_* / ACCOUNT_FROZEN 与真实自身认证失效仍精准命中
+    for frozen_msg in [
+        "FROZEN_CHAT_ACTION_INVALID",
+        "ACCOUNT_FROZEN",
+        "账号处于冻结限制状态，无法执行此操作",
+    ] {
+        assert_eq!(classify_auth_check_error(frozen_msg), "疑似冻结");
+        assert_eq!(
+            classify_runtime_issue_from_note(frozen_msg),
+            Some(AccountRuntimeIssue::Frozen)
+        );
+    }
+    for auth_msg in [
+        "登录已失效，请重新导入有效协议号",
+        "登录会话已过期失效，请重新导入有效协议号",
+        "登录已被撤销",
+        "登录密钥被多处同时使用，请重新登录",
+        "账号已被封禁",
+        "账号已停用",
+        "RPC USER_DEACTIVATED_BAN",
+    ] {
+        assert_eq!(classify_auth_check_error(auth_msg), "登录失效");
+        assert_eq!(
+            classify_runtime_issue_from_note(auth_msg),
+            Some(AccountRuntimeIssue::AuthInvalid)
+        );
+    }
+
+    // 3. mark_task_stopping + stop_task 条件更新：严禁把已落终态的任务倒覆写回「正在停止」
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r195_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("db.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("logs.jsonl"),
+        )
+        .unwrap(),
+    );
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(16);
+    let pool = Arc::new(HistoryClientPool::new());
+    let mgr = TaskManager::new(Arc::clone(&st), tmp.clone(), pool, sse_tx);
+    let now = now_str();
+
+    let mk_task = |id: &str, status: &str| TaskRecord {
+        id: id.into(),
+        name: id.into(),
+        kind: TaskKind::Broadcast,
+        status: status.into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 1,
+        processed: 1,
+        succeeded: 1,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::json!({}),
+        stats: serde_json::json!({}),
+    };
+
+    // 3a. 执行中任务可条件推进到「正在停止」
+    st.create_task(&mk_task("t_running_r195", "执行中")).unwrap();
+    mgr.insert_running_for_test("t_running_r195");
+    assert!(mgr.stop_task("t_running_r195").unwrap());
+    assert_eq!(
+        st.get_task("t_running_r195").unwrap().unwrap().status,
+        "正在停止"
+    );
+
+    // 3b. 竞态场景：worker 刚把任务落库为「已停止」时收到 stop_task，绝不倒覆写回「正在停止」
+    st.create_task(&mk_task("t_already_stopped_r195", "已停止"))
+        .unwrap();
+    mgr.insert_running_for_test("t_already_stopped_r195");
+    assert!(mgr.stop_task("t_already_stopped_r195").unwrap());
+    assert_eq!(
+        st.get_task("t_already_stopped_r195").unwrap().unwrap().status,
+        "已停止"
+    );
+
+    // 4. retry_failed_task 忽略 :failover: / :reader-failover: 诊断条目，避免无真实失败项时拉起空转任务
+    st.create_task(&mk_task("t_failover_r195", "已完成")).unwrap();
+    st.upsert_task_item(&TaskItemRecord {
+        task_id: "t_failover_r195".into(),
+        item_key: "r1:acc1:-1001".into(),
+        seq: 1,
+        account_label: "acc1".into(),
+        target_label: "Group1".into(),
+        state: "成功".into(),
+        note: String::new(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    st.upsert_task_item(&TaskItemRecord {
+        task_id: "t_failover_r195".into(),
+        item_key: "r1:failover:acc1".into(),
+        seq: 2,
+        account_label: "acc1".into(),
+        target_label: "热备切换".into(),
+        state: "失败".into(),
+        note: "备号池为空".into(),
+        updated_at: now,
+    })
+    .unwrap();
+    let retry_err = mgr.retry_failed_task("t_failover_r195").unwrap_err();
+    assert!(
+        matches!(retry_err, AppError::BadRequest(_)),
+        "failover-only failure must not be retryable, got {retry_err:?}"
+    );
+
+    // 5. delete_task 删除不存在的任务返回 NotFound
+    let del_err = mgr.delete_task("nonexistent_task_r195").unwrap_err();
+    assert!(matches!(del_err, AppError::NotFound(_)));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
