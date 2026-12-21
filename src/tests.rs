@@ -29764,3 +29764,216 @@ async fn test_r177_account_security_blank_ids_and_warmup_zero_prob_guard() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r178_proxy_blank_ids_and_batch_account_tags_empty_guard() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::accounts::{BatchTagsReq, batch_update_tags};
+    use crate::api::system::proxies::{
+        AssignFromPoolReq, ReplaceFailedProxiesReq, TestProxiesReq, assign_proxies_from_pool,
+        replace_failed_proxies, test_proxies,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, ProxyPoolEntry, ProxyType};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r178_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let now = now_str();
+    storage
+        .upsert_account(&AccountRecord {
+            id: "acc-r178".into(),
+            phone: "+15550001788".into(),
+            name: "R178".into(),
+            username: "r178user".into(),
+            about: None,
+            status: "可用".into(),
+            remark: String::new(),
+            tags: vec!["主力".into()],
+            session_path: String::new(),
+            json_path: String::new(),
+            is_master: false,
+            connection: AccountConnection::default(),
+            fingerprint: Default::default(),
+            restriction_status: String::new(),
+            restriction_checked_at: String::new(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    storage
+        .upsert_proxy_pool_entries(&[ProxyPoolEntry {
+            id: "px-r178-ok".into(),
+            name: "OK".into(),
+            proxy_type: ProxyType::Socks5,
+            addr: "203.0.113.78".into(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+            status: "ok".into(),
+            latency_ms: 30,
+            last_checked_at: now.clone(),
+            last_error: String::new(),
+            note: String::new(),
+            created_at: now.clone(),
+            updated_at: now,
+        }])
+        .unwrap();
+
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 1. test_proxies 拒绝纯空白 ids，并对不存在的 ID 返回「未找到」而非「代理池为空」
+    let blank_test = test_proxies(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(TestProxiesReq {
+            ids: vec!["  ".into(), "\n".into()],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(blank_test.to_string().contains("有效"));
+    let missing_test = test_proxies(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(TestProxiesReq {
+            ids: vec!["px-nonexistent".into()],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(missing_test.to_string().contains("未找到"));
+
+    // 2. assign_proxies_from_pool 拒绝纯空白 proxy_ids（不回退全池分配）
+    assert!(
+        assign_proxies_from_pool(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(AssignFromPoolReq {
+                account_ids: vec!["acc-r178".into()],
+                prefer_healthy: true,
+                proxy_ids: vec!["   ".into()],
+            }),
+        )
+        .await
+        .is_err()
+    );
+
+    // 3. replace_failed_proxies 拒绝纯空白 dead_proxy_id
+    assert!(
+        replace_failed_proxies(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(ReplaceFailedProxiesReq {
+                dead_proxy_id: Some("   ".into()),
+            }),
+        )
+        .await
+        .is_err()
+    );
+
+    // 4. batch_update_tags 拒绝空的 add / remove 标签，允许 set 清空标签
+    assert!(
+        batch_update_tags(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(BatchTagsReq {
+                account_ids: vec!["acc-r178".into()],
+                mode: "add".into(),
+                tags: vec![" # ".into()],
+                remove_tags: vec![],
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        batch_update_tags(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(BatchTagsReq {
+                account_ids: vec!["acc-r178".into()],
+                mode: "remove".into(),
+                tags: vec![],
+                remove_tags: vec![],
+            }),
+        )
+        .await
+        .is_err()
+    );
+    let cleared = batch_update_tags(
+        State(state),
+        Extension(admin),
+        Json(BatchTagsReq {
+            account_ids: vec!["acc-r178".into()],
+            mode: "set".into(),
+            tags: vec![],
+            remove_tags: vec![],
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(cleared.get("updated").and_then(|v| v.as_u64()), Some(1));
+    assert!(storage.get_account("acc-r178").unwrap().unwrap().tags.is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

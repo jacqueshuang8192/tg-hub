@@ -1622,7 +1622,12 @@ pub async fn list_inbox_notes(
     Extension(principal): Extension<AuthPrincipal>,
     Query(q): Query<InboxNotesQuery>,
 ) -> AppResult<Json<Vec<crate::models::DialogNoteRecord>>> {
-    let mut notes = state.storage.list_dialog_notes(q.account_id.as_deref())?;
+    let acc_filter = q
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut notes = state.storage.list_dialog_notes(acc_filter)?;
     if principal.is_account_scoped() {
         let allowed_ids: std::collections::HashSet<String> = state
             .storage
@@ -2585,9 +2590,13 @@ pub async fn ai_draft_inbox_reply(
         }
     }
 
-    let mut history: Vec<(bool, String)> = req
-        .recent_messages
-        .into_iter()
+    let recent_slice = if req.recent_messages.len() > 200 {
+        &req.recent_messages[req.recent_messages.len() - 200..]
+    } else {
+        &req.recent_messages[..]
+    };
+    let mut history: Vec<(bool, String)> = recent_slice
+        .iter()
         .filter(|m| !m.text.trim().is_empty())
         .map(|m| (m.outgoing, m.text.trim().chars().take(2000).collect()))
         .collect();
@@ -2704,9 +2713,13 @@ pub async fn summarize_inbox_dialog(
         ));
     }
 
-    let mut history: Vec<(bool, String)> = req
-        .recent_messages
-        .into_iter()
+    let recent_slice = if req.recent_messages.len() > 200 {
+        &req.recent_messages[req.recent_messages.len() - 200..]
+    } else {
+        &req.recent_messages[..]
+    };
+    let mut history: Vec<(bool, String)> = recent_slice
+        .iter()
         .filter(|m| !m.text.trim().is_empty())
         .map(|m| (m.outgoing, m.text.trim().chars().take(2000).collect()))
         .collect();

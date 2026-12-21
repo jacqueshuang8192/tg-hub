@@ -359,6 +359,13 @@ async function submitKbEntry() {
     .split(/[\n,，]+/)
     .map((s) => s.trim())
     .filter(Boolean)
+  const rawKbPriority = kbPriority.value as number | string
+  const parsedKbPriority =
+    rawKbPriority === '' || rawKbPriority === null || rawKbPriority === undefined
+      ? 10
+      : Number(rawKbPriority)
+  const effectiveKbPriority =
+    Number.isFinite(parsedKbPriority) && parsedKbPriority >= 0 ? Math.floor(parsedKbPriority) : 10
   kbSaving.value = true
   try {
     await api.saveKb({
@@ -369,7 +376,7 @@ async function submitKbEntry() {
       content: kbContent.value.trim(),
       always_include: kbAlwaysInclude.value,
       enabled: kbEnabled.value,
-      priority: Number(kbPriority.value) || 10,
+      priority: effectiveKbPriority,
     })
     toast(kbEditingId.value ? '知识条目已更新（AI 自动回复与收件箱实时生效）' : '知识条目已添加', 'success')
     resetKbForm()

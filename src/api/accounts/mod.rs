@@ -625,6 +625,11 @@ pub async fn batch_update_tags(
     };
     let clean_tags = normalize_tags(&req.tags);
     let clean_remove_tags = normalize_tags(&req.remove_tags);
+    if (mode == "add" || mode == "remove") && clean_tags.is_empty() {
+        return Err(AppError::bad_request(
+            "请至少填写一个要追加或移除的账号标签（若要清空全部标签，请使用覆盖模式 set）",
+        ));
+    }
     if mode == "replace" && clean_tags.is_empty() && clean_remove_tags.is_empty() {
         return Err(AppError::bad_request("标签流转请至少填写要移除的旧标签或要追加的新标签"));
     }

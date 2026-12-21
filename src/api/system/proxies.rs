@@ -569,15 +569,27 @@ pub async fn test_proxies(
     if req.ids.len() > 2_000 {
         return Err(AppError::bad_request("单次最多批量测速 2000 条代理节点"));
     }
+    let id_filter: HashSet<String> = req
+        .ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !req.ids.is_empty() && id_filter.is_empty() {
+        return Err(AppError::bad_request("请提供有效的代理节点 ID"));
+    }
     let all = state.storage.list_proxy_pool()?;
-    let id_filter: HashSet<String> = req.ids.into_iter().collect();
     let targets: Vec<ProxyPoolEntry> = if id_filter.is_empty() {
         all
     } else {
         all.into_iter().filter(|p| id_filter.contains(&p.id)).collect()
     };
     if targets.is_empty() {
-        return Err(AppError::bad_request("代理池为空，请先导入代理节点"));
+        return Err(AppError::bad_request(if id_filter.is_empty() {
+            "代理池为空，请先导入代理节点"
+        } else {
+            "未找到匹配的代理节点，请刷新后重试"
+        }));
     }
 
     let sem = Arc::new(Semaphore::new(8));
@@ -724,6 +736,9 @@ pub async fn assign_proxies_from_pool(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && seen_pids.insert(s.clone()))
         .collect();
+    if !req.proxy_ids.is_empty() && proxy_ids.is_empty() {
+        return Err(AppError::bad_request("请提供有效的候选代理节点 ID"));
+    }
     if proxy_ids.len() > 2_000 {
         return Err(AppError::bad_request("单次最多指定 2000 条候选代理节点"));
     }
@@ -814,6 +829,11 @@ pub async fn replace_failed_proxies(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<ReplaceFailedProxiesReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if let Some(ref raw_did) = req.dead_proxy_id {
+        if !raw_did.is_empty() && raw_did.trim().is_empty() {
+            return Err(AppError::bad_request("请提供有效的失效代理节点 ID"));
+        }
+    }
     let storage = state.storage.clone();
     let principal_for_blocking = principal.clone();
     let dead_proxy_id = req.dead_proxy_id;

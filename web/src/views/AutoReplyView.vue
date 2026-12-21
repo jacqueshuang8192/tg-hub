@@ -727,13 +727,20 @@ async function submitRule() {
   ) {
     return toast('请填写回复文案、上传配图或附件（或开启 AI 智能回复）', 'error')
   }
+  const rawPriority = rulePriority.value as number | string
+  const parsedPriority =
+    rawPriority === '' || rawPriority === null || rawPriority === undefined
+      ? 10
+      : Number(rawPriority)
+  const effectivePriority =
+    Number.isFinite(parsedPriority) && parsedPriority >= 0 ? Math.floor(parsedPriority) : 10
   savingRule.value = true
   try {
     await api.saveAutoReplyRule({
       id: editingId.value || undefined,
       name: ruleName.value.trim(),
       enabled: ruleEnabled.value,
-      priority: Number(rulePriority.value) || 10,
+      priority: effectivePriority,
       match_mode: ruleMatchMode.value,
       keywords,
       exclude_keywords,
@@ -845,7 +852,7 @@ async function startWatcherTask() {
       account_ids: ids,
       rule_ids: scopedRuleIds,
       poll_interval_secs: Number(pollInterval.value) || 10,
-      reply_delay_secs: Number(replyDelayMin.value) || 2,
+      reply_delay_secs: minDelay,
       reply_delay_max:
         replyDelayMax.value !== '' && Number(replyDelayMax.value) > 0
           ? Number(replyDelayMax.value)
