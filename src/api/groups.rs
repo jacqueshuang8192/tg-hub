@@ -180,6 +180,23 @@ pub async fn sync_from_master(
     })))
 }
 
+/// 解析批量加群的有效随机间隔上限：
+/// - 若请求显式指定 `req_max`，直接使用（由调用方校验 `>= group_interval`）；
+/// - 若请求显式指定了 `req_interval` 且省略 `req_max`，说明调用方期望使用固定间隔，绝不回退套用全局 `settings_max`（避免全局上限小于新间隔而误报 400）；
+/// - 仅当请求同时省略 `req_interval` 与 `req_max` 时，才继承全局设置中的随机上限。
+pub(crate) fn resolve_join_group_interval_max(
+    req_interval: Option<u64>,
+    req_max: Option<u64>,
+    settings_max: Option<u64>,
+    effective_interval: u64,
+) -> Option<u64> {
+    match (req_interval, req_max) {
+        (_, Some(mx)) => Some(mx),
+        (None, None) => settings_max.filter(|&mx| mx >= effective_interval),
+        (Some(_), None) => None,
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct StartJoinReq {
     pub name: Option<String>,
@@ -229,7 +246,12 @@ pub async fn start_join_task(
     if group_interval > 86_400 {
         return Err(AppError::bad_request("单群加群间隔不能超过 86400 秒。"));
     }
-    let group_interval_max = req.group_interval_max.or(settings.group_interval_max);
+    let group_interval_max = resolve_join_group_interval_max(
+        req.group_interval,
+        req.group_interval_max,
+        settings.group_interval_max,
+        group_interval,
+    );
     if let Some(mx) = group_interval_max {
         if mx < group_interval || mx > 86_400 {
             return Err(AppError::bad_request("随机间隔上限必须不小于下限且不超过 86400 秒。"));

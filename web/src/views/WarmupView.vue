@@ -7,10 +7,12 @@
  */
 import { computed, ref, watch } from 'vue'
 import {
+  AlertTriangle,
   CalendarClock,
   Copy,
   Flame,
   Megaphone,
+  Pencil,
   Play,
   Power,
   RotateCcw,
@@ -254,6 +256,75 @@ function toggleScheduleTag(t: string) {
 const warmupTasks = computed(() => store.tasks.filter((t) => t.kind === 'warmup'))
 const warmupSchedules = computed(() => store.schedules.filter((s) => s.job_type === 'warmup'))
 
+const parsedChannelLinksCount = computed(
+  () =>
+    channelsText.value
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean).length,
+)
+
+const selectedWithUsernameCount = computed(() => {
+  let count = 0
+  for (const a of store.accounts) {
+    if (selectedIds.value.has(a.id) && !isAccountUnavailable(a.status) && a.username?.trim()) {
+      count++
+    }
+  }
+  return count
+})
+
+const WEEKDAY_NAMES = ['', '一', '二', '三', '四', '五', '六', '日']
+function formatScheduleWeekdays(wds: unknown): string {
+  if (!Array.isArray(wds) || wds.length === 0 || wds.length >= 7) return '每天'
+  return `周${wds.map((d) => WEEKDAY_NAMES[Number(d)] || '').filter(Boolean).join('·')}`
+}
+
+function loadWarmupFromSchedule(s: ScheduledJob) {
+  const p = (s.payload || {}) as Record<string, any>
+  const validIds = new Set(store.accounts.map((a) => a.id))
+  if (Array.isArray(p.account_ids) && p.account_ids.length > 0) {
+    selectedIds.value = new Set(p.account_ids.filter((id: string) => validIds.has(id)))
+  }
+  if (Array.isArray(p.account_tags)) {
+    scheduleTags.value = new Set(
+      p.account_tags.map((t: unknown) => String(t ?? '').trim().replace(/^#+/, '')).filter(Boolean),
+    )
+  } else {
+    scheduleTags.value = new Set()
+  }
+  if (Array.isArray(p.channel_links)) channelsText.value = p.channel_links.join('\n')
+  if (typeof p.channels_per_run === 'number') channelsPerRun.value = p.channels_per_run
+  if (typeof p.read_messages === 'boolean') readMessages.value = p.read_messages
+  if (typeof p.send_reactions === 'boolean') sendReactions.value = p.send_reactions
+  if (typeof p.reaction_probability === 'number') reactionProbability.value = p.reaction_probability
+  if (Array.isArray(p.reaction_emojis) && p.reaction_emojis.length > 0) {
+    emojisText.value = p.reaction_emojis.join(' ')
+  }
+  if (typeof p.browse_joined_groups === 'boolean') browseJoinedGroups.value = p.browse_joined_groups
+  if (typeof p.save_note_to_self === 'boolean') saveNoteToSelf.value = p.save_note_to_self
+  if (Array.isArray(p.self_messages) && p.self_messages.length > 0) {
+    selfNotesText.value = p.self_messages.join('\n')
+  }
+  if (typeof p.enable_p2p_chat === 'boolean') enableP2pChat.value = p.enable_p2p_chat
+  if (Array.isArray(p.p2p_messages) && p.p2p_messages.length > 0) {
+    p2pMessagesText.value = p.p2p_messages.join('\n')
+  }
+  if (typeof p.concurrency === 'number') concurrency.value = p.concurrency
+  if (typeof p.action_interval_min === 'number') actionMin.value = p.action_interval_min
+  if (typeof p.action_interval_max === 'number') actionMax.value = p.action_interval_max
+  if (typeof p.account_interval === 'number') accountInterval.value = p.account_interval
+  if (typeof p.graduate_after_runs === 'number') graduateAfterRuns.value = p.graduate_after_runs
+  if (typeof p.graduate_remove_tag === 'string') graduateRemoveTag.value = p.graduate_remove_tag
+  if (typeof p.graduate_add_tag === 'string') graduateAddTag.value = p.graduate_add_tag
+  if (s.daily_time) dailyTime.value = s.daily_time
+  if (typeof p.jitter_minutes === 'number') scheduleJitter.value = p.jitter_minutes
+  scheduleWeekdays.value = Array.isArray(p.weekdays) ? [...p.weekdays] : []
+  scheduleName.value = s.name
+  toast(`已将养号计划「${s.name}」的全部参数载入左侧表单`, 'info')
+  window.scrollTo({ top: 0, behavior: 'smooth' })
+}
+
 /** 若有账号被删除，同步清理常规养号与定向帖子氛围组中的已选账号集合。 */
 watch(
   () => store.accounts,
@@ -312,7 +383,9 @@ function buildPayload() {
     concurrency: Math.max(1, Math.min(5, Number(concurrency.value) || 1)),
     action_interval_min: Math.max(1, Number(actionMin.value) || 4),
     action_interval_max: Math.max(Number(actionMin.value) || 4, Number(actionMax.value) || 12),
-    account_interval: Math.max(0, Number(accountInterval.value) || 5),
+    account_interval: Number.isFinite(Number(accountInterval.value))
+      ? Math.max(0, Number(accountInterval.value))
+      : 5,
     graduate_after_runs: Math.max(0, Math.min(365, Number(graduateAfterRuns.value) || 0)),
     graduate_remove_tag: graduateAfterRuns.value > 0 ? graduateRemoveTag.value.trim() : '',
     graduate_add_tag: graduateAfterRuns.value > 0 ? graduateAddTag.value.trim() : '',
@@ -345,13 +418,15 @@ async function startNow() {
   }
   const payload = buildPayload()
   if (payload.account_ids.length === 0) return toast('请至少勾选一个需要养号的账号', 'error')
+  const hasChannelAction =
+    payload.channel_links.length > 0 && (payload.read_messages || payload.send_reactions)
   if (
-    payload.channel_links.length === 0 &&
+    !hasChannelAction &&
     !payload.save_note_to_self &&
     !payload.browse_joined_groups &&
     !payload.enable_p2p_chat
   ) {
-    return toast('请至少启用一项养号动作（公开频道 / 浏览已加群 / 收藏夹备忘 / 池内互聊）', 'error')
+    return toast('请至少启用一项有效的养号动作（公开频道阅读/点赞、浏览已加群、收藏夹备忘或池内互聊）', 'error')
   }
   const gradErr = validateScopedGraduation(payload)
   if (gradErr) return toast(gradErr, 'error')
@@ -377,13 +452,15 @@ async function saveDailySchedule() {
   if (base.account_ids.length === 0 && account_tags.length === 0) {
     return toast('请先勾选定时养号账号，或绑定动态账号分组标签', 'error')
   }
+  const hasChannelAction =
+    base.channel_links.length > 0 && (base.read_messages || base.send_reactions)
   if (
-    base.channel_links.length === 0 &&
+    !hasChannelAction &&
     !base.save_note_to_self &&
     !base.browse_joined_groups &&
     !base.enable_p2p_chat
   ) {
-    return toast('请至少启用一项养号动作', 'error')
+    return toast('请至少启用一项有效的养号动作（公开频道阅读/点赞、浏览已加群、收藏夹备忘或池内互聊）', 'error')
   }
   const gradErr = validateScopedGraduation(base)
   if (gradErr) return toast(gradErr, 'error')
@@ -648,11 +725,14 @@ async function deleteWarmupTask(id: string) {
             <label class="text-xs font-medium text-[var(--ink-secondary)]">
               浏览互动的公开频道 / 群组列表（每行一个，支持 @username 或 https://t.me/xxx，每次随机打乱顺序）
             </label>
-            <label class="btn btn-xs cursor-pointer" title="从本地 TXT 或 CSV 文件载入公开频道链接">
-              <Upload class="h-3 w-3" />
-              载入 TXT/CSV
-              <input type="file" accept=".txt,.csv,text/plain,text/csv" class="hidden" @change="onLoadChannelsFile" />
-            </label>
+            <div class="flex items-center gap-1.5">
+              <span class="badge badge-blue tabular-nums">已配置 {{ parsedChannelLinksCount }} 个</span>
+              <label class="btn btn-xs cursor-pointer" title="从本地 TXT 或 CSV 文件载入公开频道链接">
+                <Upload class="h-3 w-3" />
+                载入 TXT/CSV
+                <input type="file" accept=".txt,.csv,text/plain,text/csv" class="hidden" @change="onLoadChannelsFile" />
+              </label>
+            </div>
           </div>
           <textarea
             v-model="channelsText"
@@ -737,8 +817,17 @@ async function deleteWarmupTask(id: string) {
             <input v-model="emojisText" class="input !bg-[var(--surface)] sm:col-span-9" placeholder="👍 ❤️ 🔥 👏 🎉" />
           </div>
 
-          <div v-if="enableP2pChat">
-            <label class="mb-1 block text-[var(--muted)]">
+          <div v-if="enableP2pChat" class="space-y-1.5">
+            <div
+              v-if="selectedIds.size > 0 && selectedWithUsernameCount < 2"
+              class="flex items-center gap-1.5 rounded bg-amber-50/90 px-2.5 py-1.5 text-[11px] text-amber-800 dark:bg-amber-500/15 dark:text-amber-200"
+            >
+              <AlertTriangle class="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>
+                当前已选账号中仅 {{ selectedWithUsernameCount }} 个健康号设置了公开 @username，P2P 互聊需要至少 2 个具备 @username 的健康号才会自动两两配对。
+              </span>
+            </div>
+            <label class="block text-[var(--muted)]">
               池内互聊日常短句池（每行一条，支持 Spintax；配对账号自动带正在输入态往返互聊）
             </label>
             <textarea v-model="p2pMessagesText" rows="2" class="textarea !bg-[var(--surface)] text-xs"></textarea>
@@ -954,12 +1043,31 @@ async function deleteWarmupTask(id: string) {
           >
             <div class="flex items-center justify-between gap-2">
               <div class="min-w-0">
-                <div class="truncate font-semibold text-[var(--ink)]">{{ s.name }}</div>
-                <div class="mt-0.5 text-[11px] text-[var(--muted)]">
-                  每日 {{ s.daily_time }} · {{ s.last_run_at ? `上次 ${s.last_run_at}` : '尚未触发' }}
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="truncate font-semibold text-[var(--ink)]">{{ s.name }}</span>
+                  <span
+                    v-for="tg in (Array.isArray(s.payload?.account_tags) ? s.payload.account_tags : []).slice(0, 3)"
+                    :key="tg"
+                    class="badge badge-blue !py-0 !text-[10px]"
+                  >
+                    #{{ tg }}
+                  </span>
+                </div>
+                <div class="mt-0.5 tabular-nums text-[11px] text-[var(--muted)]">
+                  {{ formatScheduleWeekdays(s.payload?.weekdays) }} {{ s.daily_time
+                  }}<template v-if="Number(s.payload?.jitter_minutes) > 0"> (±{{ s.payload.jitter_minutes }}分)</template>
+                  · {{ s.next_run_at ? `下次 ${s.next_run_at}` : s.last_run_at ? `上次 ${s.last_run_at}` : '尚未触发' }}
                 </div>
               </div>
               <div class="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  title="将该计划的养号参数载入左侧表单以便复用或查看"
+                  @click="loadWarmupFromSchedule(s)"
+                >
+                  <Pencil class="h-3 w-3" />
+                </button>
                 <button
                   type="button"
                   class="btn btn-xs"

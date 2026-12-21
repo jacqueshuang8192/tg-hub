@@ -248,18 +248,21 @@ async function generateAiAltVariants() {
 const parsedCustomTargets = computed(() => {
   const seen = new Set<string>()
   const out: string[] = []
-  for (const raw of customTargetsText.value.split(/[\n,，;；]+/)) {
+  for (const segment of customTargetsText.value.split(/[\n,，;；]+/)) {
     // 容错清洗常见文档/表格复制自带的前置序号、列表符号与外层标点
-    const cleaned = raw
+    const lineStripped = segment
       .trim()
       .replace(/^(?:[-*•·▪▫►▶]+|\d{1,4}\s*[.、)\]}）])\s*/, '')
-      .replace(/^["'`(<\[【]+|["'`>\]】.!！?？]+$/g, '')
-      .trim()
-    if (!cleaned) continue
-    const key = cleaned.toLowerCase()
-    if (!seen.has(key)) {
-      seen.add(key)
-      out.push(cleaned)
+    for (const raw of lineStripped.split(/\s+/)) {
+      const cleaned = raw
+        .replace(/^["'`(（<\[【]+|["'`)）>\]】.!！?？]+$/g, '')
+        .trim()
+      if (!cleaned) continue
+      const key = cleaned.toLowerCase()
+      if (!seen.has(key)) {
+        seen.add(key)
+        out.push(cleaned)
+      }
     }
   }
   return out

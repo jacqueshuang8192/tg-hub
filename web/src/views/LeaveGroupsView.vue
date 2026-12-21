@@ -35,6 +35,19 @@ watch(
 
 const leaveTasks = computed(() => store.tasks.filter((t) => t.kind === 'leave_groups'))
 
+const leaveEstimateLabel = computed(() => {
+  const n = targets.value.length
+  if (n === 0) return ''
+  const ivMin = Math.max(1, Number(interval.value) || 1)
+  const rawMax =
+    intervalMax.value === '' || intervalMax.value === null ? ivMin : Number(intervalMax.value)
+  const ivAvg = Number.isFinite(rawMax) && rawMax > ivMin ? (ivMin + rawMax) / 2 : ivMin
+  const totalSecs = Math.round(Math.max(0, n - 1) * ivAvg + n * 1.5)
+  if (totalSecs < 60) return `预计约 ${totalSecs} 秒`
+  if (totalSecs < 3600) return `预计约 ${Math.ceil(totalSecs / 60)} 分钟`
+  return `预计约 ${(totalSecs / 3600).toFixed(1)} 小时`
+})
+
 async function startLeave() {
   if (starting.value) return
   if (targets.value.length === 0) return toast('请先选择需要退出的群组 / 频道', 'error')
@@ -210,10 +223,13 @@ async function del(id: string) {
             <span>秒</span>
           </label>
         </div>
-        <button class="btn btn-danger-solid" :disabled="targets.length === 0 || starting" @click="startLeave">
-          <LogOut class="h-3.5 w-3.5" />
-          {{ starting ? '启动中…' : `确认批量退群（${targets.length}）` }}
-        </button>
+        <div class="flex flex-wrap items-center gap-2">
+          <span v-if="leaveEstimateLabel" class="badge badge-gray tabular-nums">{{ leaveEstimateLabel }}</span>
+          <button class="btn btn-danger-solid" :disabled="targets.length === 0 || starting" @click="startLeave">
+            <LogOut class="h-3.5 w-3.5" />
+            {{ starting ? '启动中…' : `确认批量退群（${targets.length}）` }}
+          </button>
+        </div>
       </div>
     </div>
 

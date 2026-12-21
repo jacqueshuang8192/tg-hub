@@ -27825,3 +27825,131 @@ async fn test_r164_apply_profile_rejects_stale_foreign_usernames_before_creating
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_r165_join_group_interval_max_respects_explicit_fixed_interval_over_settings_default() {
+    use crate::api::groups::resolve_join_group_interval_max;
+
+    // 1. 显式传固定间隔 30s 且留空上限时，绝不回退套用全局 settings_max=20（否则 20 < 30 误报 400）
+    assert_eq!(resolve_join_group_interval_max(Some(30), None, Some(20), 30), None);
+    // 2. 显式传随机上限时原样保留供校验
+    assert_eq!(
+        resolve_join_group_interval_max(Some(30), Some(45), Some(20), 30),
+        Some(45)
+    );
+    // 3. 同时省略间隔与上限时，安全继承全局 settings_max（且仅当 >= effective_interval）
+    assert_eq!(
+        resolve_join_group_interval_max(None, None, Some(25), 10),
+        Some(25)
+    );
+    assert_eq!(resolve_join_group_interval_max(None, None, Some(5), 10), None);
+}
+
+#[tokio::test]
+async fn test_r165_warmup_rejects_channels_when_both_read_and_reaction_disabled() {
+    use crate::api::AppState;
+    use crate::api::accounts::security_groups::start_warmup_task;
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord};
+    use crate::tasks::workers::WarmupTaskConfig;
+    use crate::{HistoryClientPool, PhoneLoginManager, TaskManager};
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tg_r165_wu_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_key_r165".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let now = now_str();
+    storage
+        .upsert_account(&AccountRecord {
+            id: "acc-wu-1".into(),
+            session_path: "acc-wu-1.session".into(),
+            json_path: String::new(),
+            phone: "+15550003333".into(),
+            fingerprint: String::new(),
+            name: "W1".into(),
+            username: "w1_user".into(),
+            status: "可用".into(),
+            about: None,
+            restriction_status: String::new(),
+            restriction_checked_at: String::new(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            connection: AccountConnection::default(),
+            remark: String::new(),
+            tags: vec![],
+            is_master: false,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .unwrap();
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage,
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 填了 channel_links 但 read_messages=false 且 send_reactions=false 且无其他动作 → 必须拒绝 400
+    let noop_cfg: WarmupTaskConfig = serde_json::from_value(serde_json::json!({
+        "account_ids": ["acc-wu-1"],
+        "channel_links": ["@telegram"],
+        "read_messages": false,
+        "send_reactions": false,
+        "browse_joined_groups": false,
+        "save_note_to_self": false,
+        "enable_p2p_chat": false
+    }))
+    .unwrap();
+    let err = start_warmup_task(State(state), Extension(admin), Json(noop_cfg))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("有效的养号动作"),
+        "unexpected error: {err}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}

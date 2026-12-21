@@ -669,17 +669,19 @@ pub async fn start_warmup_task(
         .filter(|s| !s.is_empty())
         .take(50)
         .collect();
-    if cfg.channel_links.is_empty()
+    let has_channel_action =
+        !cfg.channel_links.is_empty() && (cfg.read_messages || cfg.send_reactions);
+    if !has_channel_action
         && !cfg.save_note_to_self
         && !cfg.browse_joined_groups
         && !cfg.enable_p2p_chat
     {
         return Err(AppError::bad_request(
-            "请至少启用一项养号动作（公开频道 / 浏览已加群 / 收藏夹备忘 / 池内互聊）",
+            "请至少启用一项有效的养号动作（公开频道阅读/点赞、浏览已加群、收藏夹备忘或池内互聊）",
         ));
     }
     if cfg.enable_p2p_chat
-        && cfg.channel_links.is_empty()
+        && !has_channel_action
         && !cfg.save_note_to_self
         && !cfg.browse_joined_groups
         && cfg.account_ids.len() < 2

@@ -99,13 +99,20 @@ watch(
 const parsedInviteTargets = computed(() => {
   const seen = new Set<string>()
   const out: string[] = []
-  for (const raw of inviteTargetsText.value.split(/[\n,，;；\s]+/)) {
-    const cleaned = raw.trim()
-    if (!cleaned) continue
-    const k = cleaned.toLowerCase()
-    if (!seen.has(k)) {
-      seen.add(k)
-      out.push(cleaned)
+  for (const segment of inviteTargetsText.value.split(/[\n,，;；]+/)) {
+    const lineStripped = segment
+      .trim()
+      .replace(/^(?:[-*•·▪▫►▶]+|\d{1,4}\s*[.、)\]}）])\s*/, '')
+    for (const raw of lineStripped.split(/\s+/)) {
+      const cleaned = raw
+        .replace(/^["'`(（<\[【]+|["'`)）>\]】.!！?？]+$/g, '')
+        .trim()
+      if (!cleaned) continue
+      const k = cleaned.toLowerCase()
+      if (!seen.has(k)) {
+        seen.add(k)
+        out.push(cleaned)
+      }
     }
   }
   return out
@@ -507,9 +514,13 @@ async function saveJoinSchedule() {
         account_ids: tags.length > 0 ? [] : ids,
         account_tags: tags,
         targets: parsed.targets,
-        group_interval: Number(groupInterval.value) || 10,
+        group_interval: Number.isFinite(Number(groupInterval.value))
+          ? Math.max(0, Number(groupInterval.value))
+          : 10,
         group_interval_max: maxVal && maxVal > 0 ? maxVal : null,
-        account_interval: Number(accountInterval.value) || 3,
+        account_interval: Number.isFinite(Number(accountInterval.value))
+          ? Math.max(0, Number(accountInterval.value))
+          : 3,
         concurrency: Number(concurrency.value) || 1,
         daily_limit_per_account: Math.max(0, Number(dailyLimitPerAccount.value) || 0),
         shuffle_targets: shuffleTargets.value,
@@ -761,8 +772,12 @@ async function del(id: string) {
           <div v-if="store.accounts.length === 0" class="py-12 text-center text-xs text-[var(--muted)]">
             请先在「账号管理」导入账号
           </div>
-          <div v-else-if="filteredJoinAccounts.length === 0" class="py-8 text-center text-xs text-[var(--muted)]">
-            未找到匹配「{{ joinAccountSearch }}」的账号
+          <div
+            v-else-if="filteredJoinAccounts.length === 0"
+            class="flex flex-col items-center gap-2 py-8 text-center text-xs text-[var(--muted)]"
+          >
+            <span>未找到匹配「{{ joinAccountSearch }}」的账号</span>
+            <button type="button" class="btn btn-xs" @click="joinAccountSearch = ''">清空搜索</button>
           </div>
           <label
             v-for="a in filteredJoinAccounts"
@@ -1100,8 +1115,12 @@ async function del(id: string) {
             <div v-if="store.accounts.length === 0" class="py-10 text-center text-xs text-[var(--muted)]">
               请先在「账号管理」导入账号
             </div>
-            <div v-else-if="filteredInviteAccounts.length === 0" class="py-8 text-center text-xs text-[var(--muted)]">
-              未找到匹配「{{ inviteAccountSearch }}」的账号
+            <div
+              v-else-if="filteredInviteAccounts.length === 0"
+              class="flex flex-col items-center gap-2 py-8 text-center text-xs text-[var(--muted)]"
+            >
+              <span>未找到匹配「{{ inviteAccountSearch }}」的账号</span>
+              <button type="button" class="btn btn-xs" @click="inviteAccountSearch = ''">清空搜索</button>
             </div>
             <label
               v-for="a in filteredInviteAccounts"
