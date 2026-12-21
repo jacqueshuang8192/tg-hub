@@ -364,6 +364,69 @@ pub fn pending_auto_delete_count(storage: &Storage) -> usize {
         .unwrap_or(0)
 }
 
+/// 原子读取当前持久化待自毁队列全部条目（按计划撤回时间升序排列）。
+pub fn list_pending_auto_deletes(storage: &Storage) -> Vec<PendingAutoDelete> {
+    let lock = pending_auto_delete_lock();
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list: Vec<PendingAutoDelete> = storage
+        .get_meta_value(PENDING_AUTO_DELETES_META_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    list.sort_by_key(|x| x.delete_at_ts);
+    list
+}
+
+/// 原子取消指定 `(account_id, group_id, msg_id)` 条目的定时自毁计划，返回 `(移除条数, 剩余条数)`。
+/// 传入空切片时安全返回 `(0, 当前总数)`，绝不误清空队列。
+pub fn remove_pending_auto_deletes(
+    storage: &Storage,
+    keys: &[(String, i64, i32)],
+) -> (usize, usize) {
+    let lock = pending_auto_delete_lock();
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list: Vec<PendingAutoDelete> = storage
+        .get_meta_value(PENDING_AUTO_DELETES_META_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    if keys.is_empty() || list.is_empty() {
+        return (0, list.len());
+    }
+    let key_set: HashSet<(&str, i64, i32)> = keys
+        .iter()
+        .map(|(aid, gid, mid)| (aid.as_str(), *gid, *mid))
+        .collect();
+    let orig = list.len();
+    list.retain(|x| !key_set.contains(&(x.account_id.as_str(), x.group_id, x.msg_id)));
+    let removed = orig.saturating_sub(list.len());
+    if removed > 0 {
+        if let Ok(raw) = serde_json::to_string(&list) {
+            let _ = storage.set_meta_value(PENDING_AUTO_DELETES_META_KEY, &raw);
+        }
+    }
+    (removed, list.len())
+}
+
+/// 原子清空全部持久化待自毁队列（已发出消息将保留在群内不再自动撤回），返回实际取消条数。
+pub fn clear_pending_auto_deletes(storage: &Storage) -> usize {
+    let lock = pending_auto_delete_lock();
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let list: Vec<PendingAutoDelete> = storage
+        .get_meta_value(PENDING_AUTO_DELETES_META_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let removed = list.len();
+    if removed > 0 {
+        let _ = storage.set_meta_value(PENDING_AUTO_DELETES_META_KEY, "[]");
+    }
+    removed
+}
+
 /// 启动后台常驻调度器协程，每 20 秒巡检一次：
 /// 1. 触发到期的一次性或每日循环计划任务（群发 / 登录检测 / 双向检测）；
 /// 2. 主动回收闲置超过 180 秒的聊天连接池会话与过期手机号登录态；

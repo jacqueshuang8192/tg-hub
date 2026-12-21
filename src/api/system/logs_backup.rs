@@ -778,6 +778,78 @@ pub async fn delete_local_backup(
     Ok(Json(json!({ "ok": true })))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct BatchDeleteLocalBackupsReq {
+    pub filenames: Vec<String>,
+}
+
+/// 批量删除服务端 `DATA_DIR/backups/` 中勾选的多份本地快照 ZIP（原子校验全部文件名合法性并拒绝符号链接）。
+pub async fn batch_delete_local_backups(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<BatchDeleteLocalBackupsReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut safe_names = Vec::new();
+    for raw in &req.filenames {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // 前置原子校验全部文件名合法性，若混入非法/路径穿越名整批返回 400 不做部分删除
+        let valid = validate_backup_filename(trimmed)?;
+        if seen.insert(valid.clone()) {
+            safe_names.push(valid);
+        }
+    }
+    if safe_names.is_empty() {
+        return Err(AppError::bad_request("请先勾选要删除的本地备份快照"));
+    }
+    if safe_names.len() > 50 {
+        return Err(AppError::bad_request("单次最多批量删除 50 份本地快照"));
+    }
+    let dir = state.config.backups_dir();
+    let mut deleted = 0usize;
+    let mut skipped = 0usize;
+    let mut removed_names = Vec::new();
+    for fname in safe_names {
+        let full = dir.join(&fname);
+        if ensure_regular_backup_file(&full).await.is_err() {
+            skipped += 1;
+            continue;
+        }
+        if tokio::fs::remove_file(&full).await.is_ok() {
+            deleted += 1;
+            removed_names.push(fname);
+        } else {
+            skipped += 1;
+        }
+    }
+    if deleted > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "批量删除本地快照备份",
+            "成功",
+            &format!(
+                "已删除 {} 份本地快照（{}）",
+                deleted,
+                removed_names
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ),
+            &principal.username,
+        );
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "deleted": deleted,
+        "skipped": skipped,
+    })))
+}
+
 /// 预检服务端 `DATA_DIR/backups/` 中的指定快照 ZIP 内容（只读解析格式与各模块条数，便于恢复前核对）。
 pub async fn inspect_local_backup(
     State(state): State<AppState>,
@@ -1153,4 +1225,145 @@ pub async fn system_metrics(
             .into_response());
     }
     Ok(Json(snap).into_response())
+}
+
+// ---------- 持久化群发定时自毁队列（查看与取消） ----------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingAutoDeleteView {
+    pub account_id: String,
+    pub account_label: String,
+    pub group_id: i64,
+    pub group_title: String,
+    pub msg_id: i32,
+    pub delay_secs: u64,
+    pub delete_at_ts: i64,
+    pub delete_at: String,
+    pub remaining_secs: i64,
+    pub retries: u8,
+}
+
+/// 列出持久化待自毁队列中的全部待撤回群发消息（附带账号展示名与距离撤回剩余秒数，仅超级管理员）。
+pub async fn list_pending_auto_deletes_handler(
+    State(state): State<AppState>,
+) -> AppResult<Json<Vec<PendingAutoDeleteView>>> {
+    let storage = state.storage.clone();
+    let rows = tokio::task::spawn_blocking(move || -> Vec<PendingAutoDeleteView> {
+        let now_ts = chrono::Utc::now().timestamp();
+        let acc_labels: std::collections::HashMap<String, String> = storage
+            .list_accounts()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| {
+                let lbl = a.display_label();
+                (a.id, lbl)
+            })
+            .collect();
+        crate::scheduler::list_pending_auto_deletes(&storage)
+            .into_iter()
+            .map(|item| {
+                let delete_at = chrono::DateTime::from_timestamp(item.delete_at_ts, 0)
+                    .map(|dt| {
+                        dt.with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M:%S")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| item.delete_at_ts.to_string());
+                let account_label = acc_labels
+                    .get(&item.account_id)
+                    .cloned()
+                    .unwrap_or_else(|| item.account_id.clone());
+                PendingAutoDeleteView {
+                    account_id: item.account_id,
+                    account_label,
+                    group_id: item.group_id,
+                    group_title: item.group_title,
+                    msg_id: item.msg_id,
+                    delay_secs: item.delay_secs,
+                    delete_at_ts: item.delete_at_ts,
+                    delete_at,
+                    remaining_secs: item.delete_at_ts.saturating_sub(now_ts),
+                    retries: item.retries,
+                }
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("读取待自毁队列线程异常: {e}")))?;
+    Ok(Json(rows))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AutoDeleteKeyReq {
+    pub account_id: String,
+    pub group_id: i64,
+    pub msg_id: i32,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CancelAutoDeletesReq {
+    #[serde(default)]
+    pub items: Vec<AutoDeleteKeyReq>,
+    #[serde(default)]
+    pub clear_all: bool,
+}
+
+/// 取消指定条目的群发定时自毁计划（或清空全部待自毁队列），已发出消息将保留在目标群中。
+pub async fn cancel_pending_auto_deletes_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<CancelAutoDeletesReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let storage = state.storage.clone();
+    if req.clear_all {
+        let removed = tokio::task::spawn_blocking(move || {
+            crate::scheduler::clear_pending_auto_deletes(&storage)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("清空待自毁队列线程异常: {e}")))?;
+        if removed > 0 {
+            state.tasks.append_audit_log(
+                "-",
+                "清空定时自毁队列",
+                "成功",
+                &format!("已取消全部 {removed} 条待撤回消息（已发消息将永久保留）"),
+                &principal.username,
+            );
+        }
+        return Ok(Json(json!({
+            "ok": true,
+            "removed": removed,
+            "remaining": 0,
+        })));
+    }
+
+    if req.items.len() > 500 {
+        return Err(AppError::bad_request("单次最多取消 500 条定时自毁记录"));
+    }
+    let keys: Vec<(String, i64, i32)> = req
+        .items
+        .into_iter()
+        .filter(|it| !it.account_id.trim().is_empty() && it.msg_id > 0)
+        .map(|it| (it.account_id.trim().to_string(), it.group_id, it.msg_id))
+        .collect();
+    let (removed, remaining) = tokio::task::spawn_blocking(move || {
+        crate::scheduler::remove_pending_auto_deletes(&storage, &keys)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("取消待自毁记录线程异常: {e}")))?;
+
+    if removed > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "取消定时自毁条目",
+            "成功",
+            &format!("已取消 {removed} 条待撤回消息，队列剩余 {remaining} 条"),
+            &principal.username,
+        );
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "removed": removed,
+        "remaining": remaining,
+    })))
 }

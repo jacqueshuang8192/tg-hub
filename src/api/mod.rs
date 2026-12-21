@@ -146,6 +146,14 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(system::delete_api_key),
         )
         .route("/system/metrics", get(system::system_metrics))
+        .route(
+            "/system/auto-deletes",
+            get(system::list_pending_auto_deletes_handler),
+        )
+        .route(
+            "/system/auto-deletes/cancel",
+            post(system::cancel_pending_auto_deletes_handler),
+        )
         .route("/system/storage", get(system::get_storage_stats))
         .route("/system/storage/clean", post(system::clean_storage))
         .route("/system/storage/compact", post(system::compact_storage_db))
@@ -154,6 +162,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/system/backup/restore", post(system::restore_backup_zip))
         .route("/system/backups", get(system::list_local_backups))
         .route("/system/backups/run", post(system::run_local_backup))
+        .route(
+            "/system/backups/batch-delete",
+            post(system::batch_delete_local_backups),
+        )
         .route(
             "/system/backups/{name}",
             get(system::download_local_backup).delete(system::delete_local_backup),

@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   Copy,
   Globe,
   History,
@@ -29,6 +30,7 @@ import {
   api,
   roleLabel,
   type AppSettings,
+  type PendingAutoDeleteItem,
   type ProxyTestResult,
   type SystemMetricsSnapshot,
   type WebhookDeliveryRecord,
@@ -341,9 +343,144 @@ async function runTranslateTest() {
   }
 }
 
-// 运行时监控遥测与 Prometheus 采集配置（仅 admin 可见）
+// 运行时监控遥测与 Prometheus 采集配置 + 群发待自毁队列治理（仅 admin 可见）
 const systemMetrics = ref<SystemMetricsSnapshot | null>(null)
 const loadingMetrics = ref(false)
+const showAutoDeleteDrawer = ref(false)
+const pendingAutoDeletes = ref<PendingAutoDeleteItem[]>([])
+const loadingAutoDeletes = ref(false)
+const cancellingAutoDeletes = ref(false)
+const selectedAutoDeleteKeys = ref<Set<string>>(new Set())
+
+function autoDeleteKey(it: PendingAutoDeleteItem): string {
+  return `${it.account_id}:${it.group_id}:${it.msg_id}`
+}
+
+const allAutoDeletesSelected = computed(
+  () =>
+    pendingAutoDeletes.value.length > 0 &&
+    pendingAutoDeletes.value.every((it) => selectedAutoDeleteKeys.value.has(autoDeleteKey(it))),
+)
+
+function toggleAutoDeleteSelect(it: PendingAutoDeleteItem) {
+  const k = autoDeleteKey(it)
+  const next = new Set(selectedAutoDeleteKeys.value)
+  if (next.has(k)) next.delete(k)
+  else next.add(k)
+  selectedAutoDeleteKeys.value = next
+}
+
+function toggleSelectAllAutoDeletes() {
+  if (allAutoDeletesSelected.value) {
+    selectedAutoDeleteKeys.value = new Set()
+  } else {
+    selectedAutoDeleteKeys.value = new Set(pendingAutoDeletes.value.map(autoDeleteKey))
+  }
+}
+
+function formatRemainingTime(secs: number): string {
+  if (secs <= 0) return '即将撤回'
+  const h = Math.floor(secs / 3600)
+  const m = Math.floor((secs % 3600) / 60)
+  const s = secs % 60
+  if (h > 0) return `${h}h ${m}m 后`
+  if (m > 0) return `${m}m ${s}s 后`
+  return `${s}s 后`
+}
+
+async function loadPendingAutoDeletes(silent = false) {
+  if (loadingAutoDeletes.value) return
+  loadingAutoDeletes.value = true
+  try {
+    pendingAutoDeletes.value = await api.listPendingAutoDeletes()
+    const valid = new Set(pendingAutoDeletes.value.map(autoDeleteKey))
+    selectedAutoDeleteKeys.value = new Set(
+      Array.from(selectedAutoDeleteKeys.value).filter((k) => valid.has(k)),
+    )
+    if (systemMetrics.value) {
+      systemMetrics.value.pending_auto_deletes = pendingAutoDeletes.value.length
+    }
+  } catch (e: any) {
+    if (!silent) toast(e.message || '加载待自毁队列失败', 'error')
+  } finally {
+    loadingAutoDeletes.value = false
+  }
+}
+
+async function cancelSingleAutoDelete(it: PendingAutoDeleteItem) {
+  if (cancellingAutoDeletes.value) return
+  cancellingAutoDeletes.value = true
+  try {
+    const res = await api.cancelPendingAutoDeletes({
+      items: [{ account_id: it.account_id, group_id: it.group_id, msg_id: it.msg_id }],
+    })
+    toast(
+      res.removed > 0
+        ? `已取消「${it.group_title}」#${it.msg_id} 的定时撤回（消息将永久保留）`
+        : '该条目已执行或不在队列中',
+      'success',
+    )
+    await loadPendingAutoDeletes(true)
+  } catch (e: any) {
+    toast(e.message || '取消定时自毁失败', 'error')
+  } finally {
+    cancellingAutoDeletes.value = false
+  }
+}
+
+async function cancelSelectedAutoDeletes() {
+  if (cancellingAutoDeletes.value || selectedAutoDeleteKeys.value.size === 0) return
+  const targets = pendingAutoDeletes.value.filter((it) =>
+    selectedAutoDeleteKeys.value.has(autoDeleteKey(it)),
+  )
+  if (targets.length === 0) return
+  const ok = await askConfirm({
+    title: `批量取消 ${targets.length} 条定时自毁`,
+    message: `确认取消已勾选的 ${targets.length} 条群发定时自毁计划？取消后这些已发出的群消息将保留在目标群中不被自动撤回。`,
+    confirmText: '确认取消自毁',
+  })
+  if (!ok) return
+  cancellingAutoDeletes.value = true
+  try {
+    const res = await api.cancelPendingAutoDeletes({
+      items: targets.map((it) => ({
+        account_id: it.account_id,
+        group_id: it.group_id,
+        msg_id: it.msg_id,
+      })),
+    })
+    selectedAutoDeleteKeys.value = new Set()
+    toast(`已批量取消 ${res.removed} 条定时自毁计划（剩余 ${res.remaining} 条）`, 'success')
+    await loadPendingAutoDeletes(true)
+  } catch (e: any) {
+    toast(e.message || '批量取消失败', 'error')
+  } finally {
+    cancellingAutoDeletes.value = false
+  }
+}
+
+async function clearAllAutoDeletes() {
+  if (cancellingAutoDeletes.value || pendingAutoDeletes.value.length === 0) return
+  const ok = await askConfirm({
+    title: '清空全部群发待自毁队列',
+    message: `确认清空队列中全部 ${pendingAutoDeletes.value.length} 条待撤回消息？清空后所有已发广告消息将保留在群内不再自动撤回。`,
+    confirmText: '确认清空队列',
+    danger: true,
+  })
+  if (!ok) return
+  cancellingAutoDeletes.value = true
+  try {
+    const res = await api.cancelPendingAutoDeletes({ clear_all: true })
+    selectedAutoDeleteKeys.value = new Set()
+    pendingAutoDeletes.value = []
+    if (systemMetrics.value) systemMetrics.value.pending_auto_deletes = 0
+    toast(`已清空全部 ${res.removed} 条待自毁记录`, 'success')
+  } catch (e: any) {
+    toast(e.message || '清空队列失败', 'error')
+  } finally {
+    cancellingAutoDeletes.value = false
+  }
+}
 
 async function loadSystemMetrics(silent = false) {
   if (loadingMetrics.value) return
@@ -1239,7 +1376,22 @@ async function submitPasswordChange() {
               </p>
             </div>
           </div>
-          <div class="flex shrink-0 items-center gap-1.5">
+          <div class="flex flex-wrap shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              class="btn btn-xs"
+              :class="showAutoDeleteDrawer ? 'btn-primary' : ''"
+              title="查看并按需取消群发定时自毁（自动撤回）队列中的消息"
+              @click="
+                () => {
+                  showAutoDeleteDrawer = !showAutoDeleteDrawer
+                  if (showAutoDeleteDrawer) loadPendingAutoDeletes(false)
+                }
+              "
+            >
+              <Clock class="h-3 w-3" />
+              待自毁队列 ({{ systemMetrics?.pending_auto_deletes ?? pendingAutoDeletes.length }})
+            </button>
             <button
               class="btn btn-xs"
               title="复制 Prometheus scrape_configs 配置片段"
@@ -1343,6 +1495,95 @@ async function submitPasswordChange() {
         </div>
         <div v-else class="rounded-[6px] bg-[var(--surface-alt)] px-3 py-4 text-center text-xs text-[var(--muted)]">
           {{ loadingMetrics ? '正在读取服务端运行指标…' : '暂无遥测数据，点击右上角「刷新遥测」' }}
+        </div>
+
+        <!-- 群发定时自毁队列查看与按需取消面板 -->
+        <div
+          v-if="showAutoDeleteDrawer"
+          class="space-y-2 border-t border-[var(--line-subtle)] pt-3 text-xs"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <label class="flex cursor-pointer items-center gap-1.5 font-semibold text-[var(--ink)]">
+              <input
+                v-if="pendingAutoDeletes.length > 0"
+                type="checkbox"
+                :checked="allAutoDeletesSelected"
+                @change="toggleSelectAllAutoDeletes"
+              />
+              <span>持久化待自毁队列（取消后原消息将保留在群内不再自动撤回）</span>
+            </label>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button
+                v-if="selectedAutoDeleteKeys.size > 0"
+                type="button"
+                class="btn btn-xs !border-[var(--accent-ring)] !text-[var(--accent)]"
+                :disabled="cancellingAutoDeletes"
+                @click="cancelSelectedAutoDeletes"
+              >
+                批量取消自毁 ({{ selectedAutoDeleteKeys.size }})
+              </button>
+              <button
+                type="button"
+                class="btn btn-danger btn-xs"
+                :disabled="cancellingAutoDeletes || pendingAutoDeletes.length === 0"
+                @click="clearAllAutoDeletes"
+              >
+                <Trash2 class="h-3 w-3" />
+                清空队列
+              </button>
+              <button
+                type="button"
+                class="btn btn-xs"
+                :disabled="loadingAutoDeletes"
+                @click="loadPendingAutoDeletes(false)"
+              >
+                <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': loadingAutoDeletes }" />
+                刷新
+              </button>
+            </div>
+          </div>
+          <div
+            v-if="pendingAutoDeletes.length === 0"
+            class="rounded-[6px] bg-[var(--surface-alt)] px-3 py-4 text-center text-[11.5px] text-[var(--muted)]"
+          >
+            当前没有待自动撤回的群发消息（在批量群发开启「发后定时自毁」后，待撤回条目会在此持久化展示）。
+          </div>
+          <div v-else class="max-h-60 space-y-1.5 overflow-y-auto pr-0.5">
+            <div
+              v-for="item in pendingAutoDeletes"
+              :key="autoDeleteKey(item)"
+              class="flex flex-wrap items-center justify-between gap-2 rounded-[6px] bg-[var(--surface-alt)] px-2.5 py-2 text-[11.5px]"
+            >
+              <div class="flex min-w-0 flex-1 items-center gap-2">
+                <input
+                  type="checkbox"
+                  class="shrink-0"
+                  :checked="selectedAutoDeleteKeys.has(autoDeleteKey(item))"
+                  @change="toggleAutoDeleteSelect(item)"
+                />
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="font-medium text-[var(--ink)]">{{ item.group_title || `群 ${item.group_id}` }}</span>
+                    <code class="mono text-[10.5px] text-[var(--muted)]">#{{ item.msg_id }}</code>
+                    <span class="badge badge-blue">{{ formatRemainingTime(item.remaining_secs) }}</span>
+                    <span v-if="item.retries > 0" class="badge badge-amber">重试 {{ item.retries }}/3</span>
+                  </div>
+                  <div class="mt-0.5 flex flex-wrap items-center gap-2 text-[10.5px] text-[var(--muted)]">
+                    <span>账号：{{ item.account_label }}</span>
+                    <span class="tabular-nums">计划撤回：{{ item.delete_at }}（曝光 {{ item.delay_secs }}s）</span>
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                class="btn btn-xs shrink-0"
+                :disabled="cancellingAutoDeletes"
+                @click="cancelSingleAutoDelete(item)"
+              >
+                取消自毁
+              </button>
+            </div>
+          </div>
         </div>
       </div>
     </div>

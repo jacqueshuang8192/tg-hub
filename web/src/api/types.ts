@@ -235,6 +235,19 @@ export interface LocalBackupInfo {
   created_at: string
 }
 
+export interface PendingAutoDeleteItem {
+  account_id: string
+  account_label: string
+  group_id: number
+  group_title: string
+  msg_id: number
+  delay_secs: number
+  delete_at_ts: number
+  delete_at: string
+  remaining_secs: number
+  retries: number
+}
+
 export interface TargetPreset {
   id: string
   name: string

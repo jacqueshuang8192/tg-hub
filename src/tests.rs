@@ -25976,3 +25976,231 @@ async fn test_round153_inbox_crm_inline_clear_and_blacklist_parity() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round154_auto_delete_queue_and_backup_batch_delete() {
+    use crate::api::AppState;
+    use crate::api::system::logs_backup::{
+        AutoDeleteKeyReq, BatchDeleteLocalBackupsReq, CancelAutoDeletesReq,
+        batch_delete_local_backups, cancel_pending_auto_deletes_handler,
+        list_pending_auto_deletes_handler,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter, role_allows_route};
+    use crate::config::AppConfig;
+    use crate::models::SseEvent;
+    use crate::scheduler::{
+        PendingAutoDelete, enqueue_pending_auto_delete, pending_auto_delete_count,
+    };
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::{HistoryClientPool, PhoneLoginManager};
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    // 1. RBAC：待自毁队列与本地快照批量删除严格仅限超级管理员
+    for path in [
+        "/api/system/auto-deletes",
+        "/api/system/auto-deletes/cancel",
+        "/api/system/backups/batch-delete",
+    ] {
+        let method = if path.ends_with("auto-deletes") {
+            "GET"
+        } else {
+            "POST"
+        };
+        assert!(role_allows_route("admin", method, path));
+        assert!(!role_allows_route("operator", method, path));
+        assert!(!role_allows_route("support", method, path));
+    }
+
+    let tmp = std::env::temp_dir().join(format!("tg-r154-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg.clone(),
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 2. 群发待自毁队列查询、精确选择性取消与整队列清空（传空 items 绝不误清）
+    let now_ts = chrono::Utc::now().timestamp();
+    enqueue_pending_auto_delete(
+        &storage,
+        PendingAutoDelete {
+            account_id: "acc-1".into(),
+            group_id: -1001,
+            access_hash: Some(111),
+            group_title: "测试群 A".into(),
+            msg_id: 10,
+            delay_secs: 300,
+            delete_at_ts: now_ts + 300,
+            retries: 0,
+        },
+    );
+    enqueue_pending_auto_delete(
+        &storage,
+        PendingAutoDelete {
+            account_id: "acc-1".into(),
+            group_id: -1002,
+            access_hash: Some(222),
+            group_title: "测试群 B".into(),
+            msg_id: 20,
+            delay_secs: 600,
+            delete_at_ts: now_ts + 600,
+            retries: 1,
+        },
+    );
+    enqueue_pending_auto_delete(
+        &storage,
+        PendingAutoDelete {
+            account_id: "acc-2".into(),
+            group_id: -1003,
+            access_hash: None,
+            group_title: "测试群 C".into(),
+            msg_id: 30,
+            delay_secs: 900,
+            delete_at_ts: now_ts + 900,
+            retries: 0,
+        },
+    );
+
+    let Json(listed) = list_pending_auto_deletes_handler(State(state.clone()))
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 3);
+    assert_eq!(listed[0].msg_id, 10);
+    assert_eq!(listed[1].retries, 1);
+
+    // 传空 items 且 clear_all=false 必须安全无操作
+    let Json(noop) = cancel_pending_auto_deletes_handler(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(CancelAutoDeletesReq {
+            items: vec![],
+            clear_all: false,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(noop["removed"], 0);
+    assert_eq!(noop["remaining"], 3);
+
+    // 精准取消第 1 条，保留其余 2 条
+    let Json(single) = cancel_pending_auto_deletes_handler(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(CancelAutoDeletesReq {
+            items: vec![AutoDeleteKeyReq {
+                account_id: "acc-1".into(),
+                group_id: -1001,
+                msg_id: 10,
+            }],
+            clear_all: false,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(single["removed"], 1);
+    assert_eq!(single["remaining"], 2);
+    assert_eq!(pending_auto_delete_count(&storage), 2);
+
+    // 一键清空全部剩余待自毁记录
+    let Json(clr) = cancel_pending_auto_deletes_handler(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(CancelAutoDeletesReq {
+            items: vec![],
+            clear_all: true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(clr["removed"], 2);
+    assert_eq!(clr["remaining"], 0);
+    assert_eq!(pending_auto_delete_count(&storage), 0);
+
+    // 3. 本地快照批量删除：前置原子文件名校验阻断路径穿越，合法批次安全删除常规文件且保留未勾选文件
+    let bdir = cfg.backups_dir();
+    std::fs::create_dir_all(&bdir).unwrap();
+    std::fs::write(bdir.join("snap-a.zip"), b"PK\x05\x06").unwrap();
+    std::fs::write(bdir.join("snap-b.zip"), b"PK\x05\x06").unwrap();
+    std::fs::write(bdir.join("snap-keep.zip"), b"PK\x05\x06").unwrap();
+
+    // 混入路径穿越名整批拒绝，snap-a.zip 绝不被误删
+    let bad_batch = batch_delete_local_backups(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchDeleteLocalBackupsReq {
+            filenames: vec!["snap-a.zip".into(), "../escape.zip".into()],
+        }),
+    )
+    .await;
+    assert!(bad_batch.is_err());
+    assert!(bdir.join("snap-a.zip").is_file());
+
+    // 合法批量删除（含 1 个不存在文件名自动计入 skipped）
+    let Json(ok_batch) = batch_delete_local_backups(
+        State(state),
+        Extension(admin),
+        Json(BatchDeleteLocalBackupsReq {
+            filenames: vec![
+                "snap-a.zip".into(),
+                "snap-b.zip".into(),
+                "snap-ghost.zip".into(),
+            ],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_batch["deleted"], 2);
+    assert_eq!(ok_batch["skipped"], 1);
+    assert!(!bdir.join("snap-a.zip").exists());
+    assert!(!bdir.join("snap-b.zip").exists());
+    assert!(bdir.join("snap-keep.zip").is_file());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

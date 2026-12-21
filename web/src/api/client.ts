@@ -38,6 +38,7 @@ import type {
   MessagesPage,
   MysqlTestResult,
   PanelUser,
+  PendingAutoDeleteItem,
   ProxyPoolItem,
   ProxyTestResult,
   ProxyType,
@@ -409,6 +410,15 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   getSystemMetrics: () => request<SystemMetricsSnapshot>('/api/system/metrics'),
+  listPendingAutoDeletes: () => request<PendingAutoDeleteItem[]>('/api/system/auto-deletes'),
+  cancelPendingAutoDeletes: (payload: {
+    items?: { account_id: string; group_id: number; msg_id: number }[]
+    clear_all?: boolean
+  }) =>
+    request<{ ok: boolean; removed: number; remaining: number }>('/api/system/auto-deletes/cancel', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   getStorageStats: () => request<StorageUsageStats>('/api/system/storage'),
   cleanStorage: (clear_all_media: boolean, clear_uploads = false) =>
     request<{ removed_files: number; freed_bytes: number; stats: StorageUsageStats }>(
@@ -428,6 +438,11 @@ export const api = {
   deleteLocalBackup: (filename: string) =>
     request<{ ok: boolean }>(`/api/system/backups/${encodeURIComponent(filename)}`, {
       method: 'DELETE',
+    }),
+  batchDeleteLocalBackups: (filenames: string[]) =>
+    request<{ ok: boolean; deleted: number; skipped: number }>('/api/system/backups/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ filenames }),
     }),
   inspectLocalBackup: (filename: string) =>
     request<BackupInspectReport>(`/api/system/backups/${encodeURIComponent(filename)}/inspect`),

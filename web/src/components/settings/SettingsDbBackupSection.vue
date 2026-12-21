@@ -36,6 +36,8 @@ defineProps<{
 
 const storageStats = ref<StorageUsageStats | null>(null)
 const localBackups = ref<LocalBackupInfo[]>([])
+const selectedBackupNames = ref<Set<string>>(new Set())
+const batchDeletingBackups = ref(false)
 const runningLocalBackup = ref(false)
 const busyBackupName = ref('')
 const inspectingBackupName = ref('')
@@ -77,8 +79,66 @@ async function loadStorageStats() {
 async function loadLocalBackups() {
   try {
     localBackups.value = await api.listLocalBackups()
+    const valid = new Set(localBackups.value.map((b) => b.filename))
+    const next = new Set(Array.from(selectedBackupNames.value).filter((n) => valid.has(n)))
+    if (next.size !== selectedBackupNames.value.size) selectedBackupNames.value = next
+    if (inspectedBackup.value && !valid.has(inspectedBackup.value.filename)) {
+      inspectedBackup.value = null
+    }
   } catch {
     // ignore
+  }
+}
+
+const allBackupsSelected = computed(
+  () =>
+    localBackups.value.length > 0 &&
+    localBackups.value.every((b) => selectedBackupNames.value.has(b.filename)),
+)
+
+function toggleBackupSelect(filename: string) {
+  const next = new Set(selectedBackupNames.value)
+  if (next.has(filename)) next.delete(filename)
+  else next.add(filename)
+  selectedBackupNames.value = next
+}
+
+function toggleSelectAllBackups() {
+  if (allBackupsSelected.value) {
+    selectedBackupNames.value = new Set()
+  } else {
+    selectedBackupNames.value = new Set(localBackups.value.map((b) => b.filename))
+  }
+}
+
+async function batchDeleteSelectedBackups() {
+  if (batchDeletingBackups.value || selectedBackupNames.value.size === 0) return
+  const filenames = Array.from(selectedBackupNames.value)
+  const ok = await askConfirm({
+    title: `批量删除 ${filenames.length} 份本地快照`,
+    message: `确定永久删除已勾选的 ${filenames.length} 份服务端本地快照 ZIP？删除后不可恢复。`,
+    confirmText: '确认批量删除',
+    danger: true,
+  })
+  if (!ok) return
+  batchDeletingBackups.value = true
+  try {
+    const res = await api.batchDeleteLocalBackups(filenames)
+    if (inspectedBackup.value && filenames.includes(inspectedBackup.value.filename)) {
+      inspectedBackup.value = null
+    }
+    selectedBackupNames.value = new Set()
+    toast(
+      res.skipped > 0
+        ? `已批量删除 ${res.deleted} 份快照（跳过 ${res.skipped} 份不存在文件）`
+        : `已批量删除 ${res.deleted} 份本地快照`,
+      'success',
+    )
+    await loadLocalBackups()
+  } catch (e: any) {
+    toast(e.message || '批量删除快照失败', 'error')
+  } finally {
+    batchDeletingBackups.value = false
   }
 }
 
@@ -208,6 +268,14 @@ async function deleteLocalBackupFile(filename: string) {
   busyBackupName.value = filename
   try {
     await api.deleteLocalBackup(filename)
+    if (inspectedBackup.value?.filename === filename) {
+      inspectedBackup.value = null
+    }
+    if (selectedBackupNames.value.has(filename)) {
+      const next = new Set(selectedBackupNames.value)
+      next.delete(filename)
+      selectedBackupNames.value = next
+    }
     toast('已删除本地备份快照', 'success')
     await loadLocalBackups()
   } catch (e: any) {
@@ -217,9 +285,17 @@ async function deleteLocalBackupFile(filename: string) {
   }
 }
 
-async function runCleanStorage(clearAllMedia: boolean) {
+async function runCleanStorage(clearAllMedia: boolean, clearUnusedUploads = false) {
   if (cleaningCache.value) return
-  if (clearAllMedia) {
+  if (clearUnusedUploads) {
+    const ok = await askConfirm({
+      title: '清理闲置上传素材',
+      message:
+        '将扫描并清理 data/uploads 中已无任何任务、定时计划或自动回复规则引用的闲置图片/附件；仍在使用的素材会自动受保护不被删除。确认清理？',
+      confirmText: '确认清理闲置素材',
+    })
+    if (!ok) return
+  } else if (clearAllMedia) {
     const ok = await askConfirm({
       title: '清空全部媒体缓存',
       message: '清空 data/media_cache 下的全部历史图片与媒体缓存？下次查看图片时会重新从 Telegram 下载，不会影响账号或聊天记录。',
@@ -229,7 +305,7 @@ async function runCleanStorage(clearAllMedia: boolean) {
   }
   cleaningCache.value = true
   try {
-    const res = await api.cleanStorage(clearAllMedia, false)
+    const res = await api.cleanStorage(clearAllMedia, clearUnusedUploads)
     storageStats.value = res.stats
     toast(`清理完成：释放 ${res.removed_files} 个文件（${formatBytes(res.freed_bytes)}）`, 'success')
   } catch (e: any) {
@@ -625,18 +701,43 @@ async function runSqliteMigration() {
             </div>
           </div>
           <div v-if="localBackups.length > 0" class="mt-2.5 space-y-1.5 border-t border-[var(--line-subtle)] pt-2">
-            <div class="text-[11px] font-medium text-[var(--muted)]">
-              服务端本地快照（DATA_DIR/backups · {{ localBackups.length }} 份）
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <label class="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-[var(--muted)]">
+                <input
+                  type="checkbox"
+                  :checked="allBackupsSelected"
+                  @change="toggleSelectAllBackups"
+                />
+                <span>服务端本地快照（DATA_DIR/backups · {{ localBackups.length }} 份）</span>
+              </label>
+              <button
+                v-if="selectedBackupNames.size > 0"
+                type="button"
+                class="btn btn-danger btn-xs"
+                :disabled="batchDeletingBackups"
+                @click="batchDeleteSelectedBackups"
+              >
+                <Trash2 class="h-3 w-3" />
+                {{ batchDeletingBackups ? '删除中…' : `批量删除 (${selectedBackupNames.size})` }}
+              </button>
             </div>
             <div
               v-for="bak in localBackups"
               :key="bak.filename"
               class="flex flex-wrap items-center justify-between gap-2 rounded bg-[var(--surface)] px-2.5 py-1.5 text-[11.5px]"
             >
-              <div class="min-w-0 flex-1">
-                <div class="mono truncate font-medium text-[var(--ink)]">{{ bak.filename }}</div>
-                <div class="tabular-nums text-[10.5px] text-[var(--muted)]">
-                  {{ bak.created_at }} · {{ formatBytes(bak.size_bytes) }}
+              <div class="flex min-w-0 flex-1 items-center gap-2">
+                <input
+                  type="checkbox"
+                  class="shrink-0"
+                  :checked="selectedBackupNames.has(bak.filename)"
+                  @change="toggleBackupSelect(bak.filename)"
+                />
+                <div class="min-w-0 flex-1">
+                  <div class="mono truncate font-medium text-[var(--ink)]">{{ bak.filename }}</div>
+                  <div class="tabular-nums text-[10.5px] text-[var(--muted)]">
+                    {{ bak.created_at }} · {{ formatBytes(bak.size_bytes) }}
+                  </div>
                 </div>
               </div>
               <div class="flex shrink-0 items-center gap-1">
@@ -713,10 +814,18 @@ async function runSqliteMigration() {
           <Sparkles class="h-3 w-3" :class="{ 'animate-pulse': compactingDb }" />
           {{ compactingDb ? '整理中…' : isMysqlBackend ? '优化索引统计' : '压缩整理数据库' }}
         </button>
-        <button class="btn btn-xs" :disabled="cleaningCache" @click="runCleanStorage(false)">
+        <button class="btn btn-xs" :disabled="cleaningCache" @click="runCleanStorage(false, false)">
           按策略清理过期缓存
         </button>
-        <button class="btn btn-danger btn-xs" :disabled="cleaningCache" @click="runCleanStorage(true)">
+        <button
+          class="btn btn-xs"
+          :disabled="cleaningCache"
+          title="清理 data/uploads 中已无任何任务/定时计划/自动回复规则引用的闲置图片与附件"
+          @click="runCleanStorage(false, true)"
+        >
+          清理闲置上传素材
+        </button>
+        <button class="btn btn-danger btn-xs" :disabled="cleaningCache" @click="runCleanStorage(true, false)">
           <Trash2 class="h-3 w-3" />
           清空全部媒体缓存
         </button>
