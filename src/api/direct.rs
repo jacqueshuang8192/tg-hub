@@ -841,7 +841,9 @@ pub(crate) fn filter_lead_pool_entries(
         std::collections::HashMap::new()
     };
     if let Some(hours) = q.silent_hours.filter(|&h| h > 0) {
-        let cutoff = chrono::Local::now().naive_local() - chrono::Duration::hours(hours as i64);
+        let clamped_hours = hours.min(24 * 365 * 10);
+        let cutoff =
+            chrono::Local::now().naive_local() - chrono::Duration::hours(clamped_hours as i64);
         entries.retain(|e| {
             if e.status != "contacted" {
                 return false;

@@ -256,6 +256,9 @@ pub(crate) fn merge_pending_auto_deletes_list(
             if existing[pos].access_hash.is_none() && item.access_hash.is_some() {
                 existing[pos].access_hash = item.access_hash;
             }
+            if item.retries > existing[pos].retries {
+                existing[pos].retries = item.retries;
+            }
         } else {
             existing.push(item.clone());
         }
@@ -592,6 +595,10 @@ pub fn spawn_scheduler(
                             Ok(pair) => pair,
                             Err(e) => (Err(crate::error::AppError::internal(format!("读取账号线程异常: {e}"))), item_ah),
                         };
+                        if cancel_del.is_cancelled() {
+                            requeue_auto_deletes_async(&st_del, item, iter.collect()).await;
+                            break;
+                        }
                         let acc = match acc_res {
                             Ok(Some(acc)) => acc,
                             Ok(None) => continue,
@@ -1608,7 +1615,8 @@ pub fn select_due_silent_lead_targets(
     } else {
         std::collections::HashMap::new()
     };
-    let cutoff = now_dt - ChronoDuration::hours(silent_hours.max(1) as i64);
+    let clamped_hours = silent_hours.clamp(1, 24 * 365 * 10);
+    let cutoff = now_dt - ChronoDuration::hours(clamped_hours as i64);
     let mut eligible: Vec<(NaiveDateTime, String)> = Vec::new();
     for e in entries {
         if e.status != "contacted" || e.follow_up_count > max_followups {
@@ -1789,6 +1797,10 @@ pub(crate) fn execute_scheduled_job(
                             cfg.rounds = cfg.rounds.min(10_000);
                             cfg.round_interval = cfg.round_interval.min(86_400);
                             cfg.daily_limit_per_account = cfg.daily_limit_per_account.min(100_000);
+                            cfg.auto_delete_after_secs = cfg.auto_delete_after_secs.min(86_400);
+                            for t in &mut cfg.targets {
+                                t.topic_id = t.topic_id.filter(|&id| id > 0);
+                            }
                             let total = if cfg.rounds == 0 {
                                 cfg.targets.len()
                             } else {
@@ -1903,8 +1915,12 @@ pub(crate) fn execute_scheduled_job(
                             .collect();
                     } else {
                         let mut seen = HashSet::new();
-                        cfg.account_ids
-                            .retain(|id| healthy_ids.contains(id) && seen.insert(id.clone()));
+                        cfg.account_ids = cfg
+                            .account_ids
+                            .into_iter()
+                            .map(|id| id.trim().to_string())
+                            .filter(|id| healthy_ids.contains(id) && seen.insert(id.clone()))
+                            .collect();
                     }
                 }
                 if cfg.account_ids.is_empty() {
@@ -1916,6 +1932,8 @@ pub(crate) fn execute_scheduled_job(
                         .action_interval_max
                         .clamp(cfg.action_interval_min, 3600);
                     cfg.account_interval = cfg.account_interval.min(86_400);
+                    cfg.reaction_probability = cfg.reaction_probability.min(100);
+                    cfg.graduate_after_runs = cfg.graduate_after_runs.min(365);
                     let total = cfg.account_ids.len();
                     let name = format!("[定时] {}", job.name);
                     serde_json::to_value(cfg)
@@ -2031,8 +2049,8 @@ pub(crate) fn execute_scheduled_job(
                             .collect();
                         let targets = select_due_silent_lead_targets(
                             storage,
-                            pl.silent_hours,
-                            pl.max_followups,
+                            pl.silent_hours.clamp(1, 24 * 365 * 10),
+                            pl.max_followups.min(100),
                             &clean_tag_filter,
                             pl.max_leads_per_run,
                             Local::now().naive_local(),

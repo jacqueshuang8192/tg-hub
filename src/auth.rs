@@ -516,6 +516,15 @@ fn extract_bearer_value(req: &Request) -> Option<&str> {
     None
 }
 
+/// 判断请求是否显式携带了非空 `X-API-Key` 头（即使格式不合法也绝不回退到 Cookie 鉴权，
+/// 确保与 CSRF 中间件对 `X-API-Key` 的豁免语义严格一致）。
+pub fn has_non_empty_api_key_header(req: &Request) -> bool {
+    req.headers()
+        .get("x-api-key")
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
 /// 从请求头提取长期 API Key（支持 `X-API-Key: tghub_...` 或 `Authorization: Bearer tghub_...`）。
 pub fn extract_api_key_from_request(req: &Request) -> Option<String> {
     if let Some(v) = req.headers().get("x-api-key").and_then(|h| h.to_str().ok()) {
@@ -612,6 +621,7 @@ pub async fn require_auth_middleware(
     next: Next,
 ) -> Response {
     // 0. 优先识别开放 API Key（`X-API-Key: tghub_...` 或 `Authorization: Bearer tghub_...`）
+    let explicit_api_key_hdr = has_non_empty_api_key_header(&req);
     if let Some(raw_key) = extract_api_key_from_request(&req) {
         let key_hash = hash_api_key(&raw_key);
         let st_lookup = state.storage.clone();
@@ -661,6 +671,9 @@ pub async fn require_auth_middleware(
             allowed_tags,
         });
         return next.run(req).await;
+    } else if explicit_api_key_hdr {
+        return AppError::unauthorized("无效的 API Key，请检查密钥是否已吊销或拼写错误")
+            .into_response();
     }
 
     let token = extract_token_from_request(&req);
@@ -769,10 +782,12 @@ pub fn role_allows_route(role: &str, method: &str, raw_path: &str) -> bool {
         || path == "/notifications/event-webhook-test"
         || path.starts_with("/notifications/event-webhook-logs")
         || path == "/settings/translate-test"
-        || (path.starts_with("/accounts/")
-            && (path.ends_with("/2fa")
-                || path.ends_with("/devices")
-                || path.ends_with("/devices/kick")))
+        || path
+            .strip_prefix("/accounts/")
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(id, tail)| {
+                !id.is_empty() && matches!(tail, "2fa" | "devices" | "devices/kick")
+            })
     {
         return false;
     }
@@ -808,11 +823,19 @@ pub fn role_allows_route(role: &str, method: &str, raw_path: &str) -> bool {
     {
         return true;
     }
-    // 放行聊天历史相关全部子路径：/accounts/{id}/dialogs* 与 /accounts/{id}/messages*
-    if path.starts_with("/accounts/")
-        && (path.contains("/dialogs") || path.contains("/messages"))
+    // 放行聊天历史相关全部子路径：/accounts/{id}/dialogs* 与 /accounts/{id}/messages*（按精确路径段校验，防特殊账号 ID 绕过）
+    if let Some((id, tail)) = path
+        .strip_prefix("/accounts/")
+        .and_then(|rest| rest.split_once('/'))
     {
-        return true;
+        if !id.is_empty()
+            && (tail == "dialogs"
+                || tail.starts_with("dialogs/")
+                || tail == "messages"
+                || tail.starts_with("messages/"))
+        {
+            return true;
+        }
     }
     // 放行单条/批量任务的启停/改名/删除路由进入 Handler，由资源级校验限制 support 仅可操作 AutoReply 任务
     if path.starts_with("/tasks/")
@@ -991,6 +1014,7 @@ pub async fn logout_handler(State(state): State<AppState>, jar: CookieJar) -> im
 
 pub async fn me_handler(State(state): State<AppState>, req: Request) -> impl IntoResponse {
     // 优先支持开放 API Key 自检（供 n8n / 外部脚本验证密钥角色与授权标签范围）
+    let explicit_api_key_hdr = has_non_empty_api_key_header(&req);
     if let Some(raw_key) = extract_api_key_from_request(&req) {
         let key_hash = hash_api_key(&raw_key);
         let st_lookup = state.storage.clone();
@@ -1016,6 +1040,14 @@ pub async fn me_handler(State(state): State<AppState>, req: Request) -> impl Int
                 }));
             }
         }
+        return Json(json!({
+            "authenticated": false,
+            "username": null,
+            "role": null,
+            "allowed_tags": Vec::<String>::new(),
+            "is_default_password": false,
+        }));
+    } else if explicit_api_key_hdr {
         return Json(json!({
             "authenticated": false,
             "username": null,

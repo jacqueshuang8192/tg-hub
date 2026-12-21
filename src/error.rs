@@ -108,6 +108,7 @@ pub enum WaitKind {
 
 fn extract_rpc_wait_secs(rpc: &RpcError) -> u64 {
     rpc.value
+        .filter(|&v| v > 0)
         .map(|v| v as u64)
         .or_else(|| {
             rpc.name
@@ -224,11 +225,11 @@ pub fn is_uncertain_network_error(err: &InvocationError) -> bool {
 pub fn safe_rpc_error(rpc: &RpcError) -> String {
     let name = rpc.name.as_str();
     if name.starts_with("FLOOD_WAIT") || name.starts_with("FLOOD_PREMIUM_WAIT") {
-        let s = extract_rpc_wait_secs(rpc);
+        let s = extract_rpc_wait_secs(rpc).max(1);
         return format!("平台限流，请 {s} 秒后再试");
     }
     if name.starts_with("SLOWMODE_WAIT") {
-        let s = extract_rpc_wait_secs(rpc);
+        let s = extract_rpc_wait_secs(rpc).max(1);
         return format!("群组慢速模式，请 {s} 秒后再试");
     }
 

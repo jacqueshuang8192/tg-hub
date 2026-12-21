@@ -89,7 +89,7 @@ impl AppConfig {
         let is_default_password = is_default_placeholder_password(env_password.as_deref());
 
         let jwt_secret = match std::env::var("JWT_SECRET") {
-            Ok(v) if v.trim().len() >= 16 => v.trim().to_string(),
+            Ok(v) if v.trim().chars().count() >= 16 => v.trim().to_string(),
             Ok(v) if !v.trim().is_empty() => {
                 tracing::warn!(
                     "检测到环境变量 JWT_SECRET 长度不足 16 位（当前 {} 位），已忽略并改用持久化随机密钥",
@@ -103,14 +103,14 @@ impl AppConfig {
         // 限制会话有效期与单次请求体上限在安全区间内，避免极端环境变量导致字节乘法或时间戳溢出
         let session_ttl_hours = std::env::var("SESSION_TTL_HOURS")
             .ok()
-            .and_then(|v| v.parse::<i64>().ok())
+            .and_then(|v| v.trim().parse::<i64>().ok())
             .filter(|v| *v > 0)
             .unwrap_or(168)
             .clamp(1, 24 * 365);
 
         let upload_limit_mb = std::env::var("UPLOAD_LIMIT_MB")
             .ok()
-            .and_then(|v| v.parse::<usize>().ok())
+            .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|v| *v > 0)
             .unwrap_or(50)
             .clamp(1, 2048);
@@ -336,7 +336,7 @@ pub(crate) fn resolve_database_url_from_parts(
             let normalized = if lower.starts_with("mariadb://") {
                 format!("mysql://{}", &trimmed["mariadb://".len()..])
             } else if lower.starts_with("mysql://") {
-                trimmed.to_string()
+                format!("mysql://{}", &trimmed["mysql://".len()..])
             } else {
                 anyhow::bail!(
                     "{name} 协议不支持（仅支持 mysql://、mariadb://、sqlite:// 或留空使用内置 SQLite）"

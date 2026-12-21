@@ -37944,3 +37944,230 @@ async fn test_round229_history_and_direct_api_hardening() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round230_auth_scheduler_config_error_hardening() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::body::{Body, to_bytes};
+    use axum::extract::{Query, State};
+    use axum::http::{Request, StatusCode};
+    use grammers_mtsender::RpcError;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+    use tower::ServiceExt;
+
+    use crate::api::direct::{LeadPoolQuery, list_lead_pool};
+    use crate::api::{AppState, build_router};
+    use crate::auth::{
+        AUTH_COOKIE_NAME, LoginRateLimiter, issue_token_with_role, role_allows_route,
+    };
+    use crate::config::{AppConfig, resolve_database_url_from_parts};
+    use crate::error::safe_rpc_error;
+    use crate::models::{LeadPoolEntry, SseEvent};
+    use crate::scheduler::{
+        PendingAutoDelete, merge_pending_auto_deletes_list, select_due_silent_lead_targets,
+    };
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. role_allows_route 严格按路径段放行 support 聊天路由，拦截 /accounts/dialogs/* 等特殊账号 ID 绕过
+    assert!(role_allows_route("support", "GET", "/api/accounts/acc-1/dialogs"));
+    assert!(role_allows_route("support", "POST", "/api/accounts/acc-1/messages/send"));
+    assert!(!role_allows_route("support", "POST", "/api/accounts/dialogs/mute-archive"));
+    assert!(!role_allows_route("support", "PATCH", "/api/accounts/messages/connection"));
+    assert!(!role_allows_route("support", "GET", "/api/accounts//dialogs"));
+    assert!(!role_allows_route("operator", "GET", "/api/accounts/acc-1/2fa"));
+    assert!(!role_allows_route("operator", "POST", "/api/accounts/acc-1/devices/kick"));
+
+    // 2. resolve_database_url_from_parts 规范化大写 MYSQL:// 协议前缀
+    let upper_mysql = resolve_database_url_from_parts(
+        Some("MYSQL://user:pass@127.0.0.1:3306/tg_panel"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(upper_mysql.starts_with("mysql://"));
+
+    // 3. safe_rpc_error 对 FLOOD_WAIT 0 值回退解析名称秒数并保底 >= 1 秒
+    let rpc_zero_val_with_name = RpcError {
+        code: 420,
+        name: "FLOOD_WAIT_42".into(),
+        value: Some(0),
+        caused_by: None,
+    };
+    assert!(safe_rpc_error(&rpc_zero_val_with_name).contains("42 秒"));
+    let rpc_zero_only = RpcError {
+        code: 420,
+        name: "FLOOD_WAIT".into(),
+        value: Some(0),
+        caused_by: None,
+    };
+    assert!(safe_rpc_error(&rpc_zero_only).contains("1 秒"));
+
+    // 4. merge_pending_auto_deletes_list 合并重复条目时保留更高的 retries 计数
+    let existing = vec![PendingAutoDelete {
+        account_id: "a1".into(),
+        group_id: -1001,
+        access_hash: None,
+        group_title: "G".into(),
+        msg_id: 10,
+        delay_secs: 60,
+        delete_at_ts: 2000,
+        retries: 1,
+    }];
+    let incoming = vec![PendingAutoDelete {
+        account_id: "a1".into(),
+        group_id: -1001,
+        access_hash: Some(999),
+        group_title: "G".into(),
+        msg_id: 10,
+        delay_secs: 60,
+        delete_at_ts: 1500,
+        retries: 2,
+    }];
+    let (merged, valid) = merge_pending_auto_deletes_list(existing, &incoming);
+    assert_eq!(valid, 1);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].delete_at_ts, 1500);
+    assert_eq!(merged[0].access_hash, Some(999));
+    assert_eq!(merged[0].retries, 2);
+
+    // 5. 畸形 X-API-Key 绝不静默回退 Cookie 鉴权（彻底消除与 CSRF 豁免规则的错配）；同时验证极端 silent_hours 不触发 chrono Panic
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r230_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_jwt_secret_key_r230".into(),
+        cookie_secure: false,
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _sse_rx) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg.clone(),
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let (valid_jwt, _) = issue_token_with_role(&cfg, "admin", "admin", 1).unwrap();
+    let app = build_router(state.clone());
+
+    let resp_protected = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/templates")
+                .header("cookie", format!("{AUTH_COOKIE_NAME}={valid_jwt}"))
+                .header("x-api-key", "not_a_valid_key")
+                .header("origin", "https://evil.example")
+                .header("host", "127.0.0.1:8080")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_protected.status(), StatusCode::UNAUTHORIZED);
+
+    let resp_me = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/auth/me")
+                .header("cookie", format!("{AUTH_COOKIE_NAME}={valid_jwt}"))
+                .header("x-api-key", "not_a_valid_key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_me.status(), StatusCode::OK);
+    let me_bytes = to_bytes(resp_me.into_body(), 1024 * 64).await.unwrap();
+    let me_json: serde_json::Value = serde_json::from_slice(&me_bytes).unwrap();
+    assert_eq!(me_json["authenticated"], false);
+
+    // 极端 silent_hours（u64::MAX）在调度器与接口层均安全限幅，不触发 chrono::Duration::hours Panic
+    let now_s = now_str();
+    st.upsert_leads(&[LeadPoolEntry {
+        user_id: 991234,
+        username: "silent_u".into(),
+        name: "Silent".into(),
+        phone: String::new(),
+        source_group: "G".into(),
+        source: "member".into(),
+        last_seen_label: "在线".into(),
+        is_premium: false,
+        tag: "vip".into(),
+        status: "contacted".into(),
+        note: String::new(),
+        follow_up_count: 0,
+        last_contacted_at: now_s.clone(),
+        last_variant: String::new(),
+        created_at: now_s.clone(),
+        updated_at: now_s,
+    }])
+    .unwrap();
+    let due_huge = select_due_silent_lead_targets(
+        &st,
+        u64::MAX,
+        5,
+        "vip",
+        10,
+        chrono::Local::now().naive_local(),
+    );
+    assert!(due_huge.is_empty());
+
+    let axum::Json(list_huge) = list_lead_pool(
+        State(state),
+        Query(LeadPoolQuery {
+            tag: Some("vip".into()),
+            status: Some("contacted".into()),
+            q: None,
+            limit: Some(50),
+            silent_hours: Some(u64::MAX),
+            max_followups: None,
+            premium_only: false,
+            require_username: false,
+            exclude_dedup: false,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(list_huge["entries"].as_array().map(|a| a.len()), Some(0));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
