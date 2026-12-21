@@ -192,7 +192,7 @@ pub async fn generate_ai_variants(
 
 // ---------- Target Presets (Reusable Broadcast Target Groups) ----------
 
-fn allowed_account_ids_for_principal(
+pub(super) fn allowed_account_ids_for_principal(
     state: &AppState,
     principal: &AuthPrincipal,
 ) -> AppResult<std::collections::HashSet<String>> {

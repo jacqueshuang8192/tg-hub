@@ -494,9 +494,10 @@ async function runScheduleNow(job: ScheduledJob) {
 async function purgeFinished() {
   if (purgingFinished.value) return
   if (finishedCount.value === 0) return toast('当前没有可清理的已结束任务', 'info')
+  const scopeHint = isAccountScoped.value ? '本组 ' : ''
   const ok = await askConfirm({
     title: '一键清理已结束任务',
-    message: `将永久清理 ${finishedCount.value} 条已结束（含已完成、已停止、完成有失败及异常结束）任务记录及其明细，运行中与待恢复断点任务完全保留。确认继续？`,
+    message: `将永久清理 ${scopeHint}${finishedCount.value} 条已结束（含已完成、已停止、完成有失败及异常结束）任务记录及其明细，运行中与待恢复断点任务完全保留。确认继续？`,
     confirmText: '确认清理',
     danger: true,
   })
@@ -582,9 +583,10 @@ async function del(id: string) {
 async function stopAll() {
   if (stoppingAll.value) return
   if (runningCount.value === 0) return toast('当前没有正在运行的任务', 'info')
+  const scopeHint = isAccountScoped.value ? '本组 ' : ''
   const ok = await askConfirm({
     title: '停止全部运行中任务',
-    message: `将向当前 ${runningCount.value} 个运行中任务发送安全停止信号，完成后可在列表随时断点恢复。`,
+    message: `将向当前 ${scopeHint}${runningCount.value} 个运行中任务发送安全停止信号，完成后可在列表随时断点恢复。`,
     confirmText: '停止全部任务',
     danger: true,
   })
@@ -866,19 +868,24 @@ onBeforeUnmount(() => {
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <button
-            v-if="!isAccountScoped && store.role !== 'support'"
+            v-if="store.role !== 'support'"
             class="btn btn-sm"
             :disabled="finishedCount === 0 || purgingFinished"
-            title="清理已完成或已停止的历史任务，保留运行中与待恢复任务"
+            :title="
+              isAccountScoped
+                ? '清理本授权分组下已完成或已停止的历史任务，保留运行中与待恢复任务'
+                : '清理已完成或已停止的历史任务，保留运行中与待恢复任务'
+            "
             @click="purgeFinished"
           >
             <Trash2 class="h-3.5 w-3.5" />
             清理已结束（<span class="tabular-nums">{{ finishedCount }}</span>）
           </button>
           <button
-            v-if="!isAccountScoped && store.role !== 'support'"
+            v-if="store.role !== 'support'"
             class="btn btn-danger btn-sm"
             :disabled="runningCount === 0 || stoppingAll"
+            :title="isAccountScoped ? '仅停止本授权分组下的运行中任务' : '停止全部运行中任务'"
             @click="stopAll"
           >
             <Square class="h-3 w-3 fill-current" />

@@ -294,7 +294,7 @@ const runningCount = computed(
   () => store.tasks.filter((t) => ['执行中', '正在停止'].includes(t.status)).length,
 )
 const canStopAll = computed(
-  () => store.role === 'admin' || (store.role === 'operator' && store.allowedTags.length === 0),
+  () => store.role === 'admin' || store.role === 'operator',
 )
 const dueFollowUpsCount = computed(() => store.dashboard?.due_follow_ups || 0)
 
@@ -366,9 +366,13 @@ async function handleRefresh() {
 
 async function stopAll() {
   if (stoppingAll.value) return
+  const scopeHint =
+    store.role !== 'admin' && store.allowedTags.length > 0
+      ? '（仅影响当前授权标签分组内的任务）'
+      : ''
   const ok = await askConfirm({
     title: '停止全部运行中任务',
-    message: `确定向当前 ${runningCount.value} 个运行中的任务发送停止信号？系统将等待当前请求结束并安全保存断点。`,
+    message: `确定向当前 ${runningCount.value} 个运行中的任务发送停止信号${scopeHint}？系统将等待当前请求结束并安全保存断点。`,
     confirmText: '确认全部停止',
     danger: true,
   })

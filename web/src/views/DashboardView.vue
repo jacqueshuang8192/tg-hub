@@ -454,6 +454,18 @@ const isSupportRole = computed(() => store.role === 'support')
               >
                 受限 {{ store.dashboard?.accounts_restricted ?? 0 }}
               </span>
+              <template v-if="(store.dashboard?.accounts_invalid ?? 0) > 0">
+                <span class="text-white/30">·</span>
+                <span
+                  class="text-rose-300"
+                  :class="!isSupportRole ? 'underline decoration-rose-300/40 underline-offset-2 hover:text-rose-200' : ''"
+                  :title="!isSupportRole ? '点击直达排查登录失效与疑似冻结账号' : ''"
+                  @click.stop="!isSupportRole && drillAccounts({ status: 'invalid' })"
+                >
+                  异常 {{ store.dashboard?.accounts_invalid
+                  }}<template v-if="(store.dashboard?.accounts_frozen ?? 0) > 0">（冻 {{ store.dashboard?.accounts_frozen }}）</template>
+                </span>
+              </template>
               <template v-if="avgAccountHealth !== null">
                 <span class="text-white/30">·</span>
                 <span

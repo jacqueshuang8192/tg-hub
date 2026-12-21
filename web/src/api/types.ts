@@ -826,6 +826,8 @@ export interface DashboardData {
   accounts_total: number
   accounts_valid: number
   accounts_restricted: number
+  accounts_invalid?: number
+  accounts_frozen?: number
   tasks_total: number
   tasks_running: number
   tasks_recoverable: number

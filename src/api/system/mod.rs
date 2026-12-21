@@ -155,6 +155,14 @@ pub async fn dashboard_handler(
             .iter()
             .filter(|a| a.restriction_status == "双向受限" || a.restriction_status == "永久受限")
             .count();
+        let invalid_accounts = accounts
+            .iter()
+            .filter(|a| a.status == "登录失效" || a.status == "疑似冻结")
+            .count();
+        let frozen_accounts = accounts
+            .iter()
+            .filter(|a| a.status == "疑似冻结")
+            .count();
         let interrupted_tasks = tasks
             .iter()
             .filter(|t| !matches!(t.status.as_str(), "执行中" | "正在停止" | "已完成"))
@@ -274,6 +282,8 @@ pub async fn dashboard_handler(
             "accounts_total": accounts.len(),
             "accounts_valid": valid_accounts,
             "accounts_restricted": restricted_accounts,
+            "accounts_invalid": invalid_accounts,
+            "accounts_frozen": frozen_accounts,
             "tasks_total": tasks.len(),
             "tasks_running": scoped_running_count,
             "tasks_recoverable": interrupted_tasks,
@@ -681,17 +691,33 @@ pub async fn stop_all_tasks(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if principal.is_account_scoped() {
-        return Err(AppError::forbidden(
-            "账号标签隔离模式下的子账号不可执行全局批量停止，请针对有权限的单条任务操作",
-        ));
-    }
-    let count = state.tasks.stop_all();
+    let count = if principal.is_account_scoped() {
+        let allowed_ids = templates_schedules::allowed_account_ids_for_principal(&state, &principal)?;
+        let running = state.tasks.running_ids();
+        let mut stopped = 0usize;
+        for tid in running {
+            if let Ok(Some(task)) = state.storage.get_task(&tid) {
+                if task_allowed_for_principal(&task, &principal, &allowed_ids)
+                    && state.tasks.stop_task(&tid).unwrap_or(false)
+                {
+                    stopped += 1;
+                }
+            }
+        }
+        stopped
+    } else {
+        state.tasks.stop_all()
+    };
+    let scope_prefix = if principal.is_account_scoped() {
+        "本组 "
+    } else {
+        ""
+    };
     state.tasks.append_audit_log(
         "-",
         "一键停止全部任务",
         "成功",
-        &format!("向 {count} 个运行中任务广播安全停止信号"),
+        &format!("向 {scope_prefix}{count} 个运行中任务广播安全停止信号"),
         &principal.username,
     );
     Ok(Json(json!({ "stopping": count })))
@@ -701,18 +727,39 @@ pub async fn purge_finished_tasks(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if principal.is_account_scoped() {
-        return Err(AppError::forbidden(
-            "账号标签隔离模式下的子账号不可执行全局清理，请针对有权限的单条任务操作",
-        ));
-    }
-    let deleted = state.tasks.purge_finished_tasks()?;
+    let deleted = if principal.is_account_scoped() {
+        let allowed_ids = templates_schedules::allowed_account_ids_for_principal(&state, &principal)?;
+        let all_tasks = state.storage.list_tasks(None)?;
+        let mut count = 0usize;
+        for t in all_tasks {
+            if matches!(t.status.as_str(), "执行中" | "正在停止" | "已中断，待继续") {
+                continue;
+            }
+            if state.tasks.is_running(&t.id) {
+                continue;
+            }
+            if !task_allowed_for_principal(&t, &principal, &allowed_ids) {
+                continue;
+            }
+            if state.tasks.delete_task(&t.id).is_ok() {
+                count += 1;
+            }
+        }
+        count
+    } else {
+        state.tasks.purge_finished_tasks()?
+    };
     if deleted > 0 {
+        let scope_prefix = if principal.is_account_scoped() {
+            "本组 "
+        } else {
+            ""
+        };
         state.tasks.append_audit_log(
             "-",
             "清理已结束任务",
             "成功",
-            &format!("已清理 {deleted} 条已结束任务记录及明细"),
+            &format!("已清理 {scope_prefix}{deleted} 条已结束任务记录及明细"),
             &principal.username,
         );
     }

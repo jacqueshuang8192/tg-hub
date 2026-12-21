@@ -19938,3 +19938,167 @@ fn test_round116_pending_auto_deletes_backup_restore_and_snapshot_parity() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round117_scoped_stop_all_purge_finished_and_dashboard_invalid_frozen() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, Query, State};
+
+    use crate::api::AppState;
+    use crate::api::system::{
+        DashboardQuery, dashboard_handler, purge_finished_tasks, stop_all_tasks,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, TaskKind, TaskRecord};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::{HistoryClientPool, PhoneLoginManager};
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r117_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "round117_test_secret_123456789012345".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let now = now_str();
+    for (id, tag, status) in [
+        ("acc_eu_ok", "EU", "可用"),
+        ("acc_eu_inv", "EU", "登录失效"),
+        ("acc_eu_frz", "EU", "疑似冻结"),
+        ("acc_asia_ok", "ASIA", "可用"),
+    ] {
+        st.upsert_account(&AccountRecord {
+            id: id.into(),
+            phone: format!("+861370000{id}"),
+            session_path: format!("{id}.session"),
+            json_path: format!("{id}.json"),
+            fingerprint: id.into(),
+            name: id.into(),
+            username: id.into(),
+            status: status.into(),
+            about: None,
+            restriction_status: "正常".into(),
+            restriction_note: String::new(),
+            restriction_checked_at: now.clone(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            connection: AccountConnection::default(),
+            remark: String::new(),
+            is_master: false,
+            tags: vec![tag.into()],
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    }
+
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+
+    let mk_task = |id: &str, acc_id: &str, status: &str| TaskRecord {
+        id: id.into(),
+        name: format!("task_{id}"),
+        kind: TaskKind::LoginCheck,
+        status: status.into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 1,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::json!({ "account_ids": [acc_id] }),
+        stats: serde_json::json!({}),
+    };
+    st.create_task(&mk_task("t_eu_run", "acc_eu_ok", "执行中"))
+        .unwrap();
+    st.create_task(&mk_task("t_asia_run", "acc_asia_ok", "执行中"))
+        .unwrap();
+    st.create_task(&mk_task("t_eu_done", "acc_eu_ok", "已完成"))
+        .unwrap();
+    st.create_task(&mk_task("t_eu_pause", "acc_eu_ok", "已中断，待继续"))
+        .unwrap();
+    st.create_task(&mk_task("t_asia_done", "acc_asia_ok", "已完成"))
+        .unwrap();
+    tasks.insert_running_for_test("t_eu_run");
+    tasks.insert_running_for_test("t_asia_run");
+
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks: Arc::clone(&tasks),
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let op_eu = AuthPrincipal {
+        username: "op_eu".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        allowed_tags: vec!["EU".into()],
+        api_key_id: None,
+    };
+
+    // 1. 标签隔离运营员执行 stop_all_tasks：仅停止本组 EU 运行中任务，绝不触碰 ASIA 组运行中任务
+    let Json(stop_res) = stop_all_tasks(State(state.clone()), Extension(op_eu.clone()))
+        .await
+        .unwrap();
+    assert_eq!(stop_res["stopping"].as_u64(), Some(1));
+    assert_eq!(st.get_task("t_eu_run").unwrap().unwrap().status, "正在停止");
+    assert_eq!(st.get_task("t_asia_run").unwrap().unwrap().status, "执行中");
+
+    // 2. 标签隔离运营员执行 purge_finished_tasks：仅清理本组已结束任务 (t_eu_done)，保留待恢复 (t_eu_pause) 与他组已完成 (t_asia_done)
+    let Json(purge_res) = purge_finished_tasks(State(state.clone()), Extension(op_eu.clone()))
+        .await
+        .unwrap();
+    assert_eq!(purge_res["deleted"].as_u64(), Some(1));
+    assert!(st.get_task("t_eu_done").unwrap().is_none());
+    assert!(st.get_task("t_eu_pause").unwrap().is_some());
+    assert!(st.get_task("t_asia_done").unwrap().is_some());
+
+    // 3. dashboard_handler 按租户标签透出 accounts_invalid 与 accounts_frozen
+    let Json(dash) = dashboard_handler(
+        State(state),
+        Extension(op_eu),
+        Query(DashboardQuery { days: Some(7) }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dash["accounts_total"].as_u64(), Some(3));
+    assert_eq!(dash["accounts_valid"].as_u64(), Some(1));
+    assert_eq!(dash["accounts_invalid"].as_u64(), Some(2));
+    assert_eq!(dash["accounts_frozen"].as_u64(), Some(1));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
