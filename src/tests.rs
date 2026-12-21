@@ -35983,3 +35983,174 @@ fn test_r211_storage_parity_and_integrity_guards() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round214_webhook_logs_profile_autoclaim_and_autodelete_guards() {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::history::auto_claim_and_advance_crm;
+    use crate::api::profile::sanitize_and_validate_profile_usernames;
+    use crate::api::system::logs_backup::{LogsQuery, validate_log_filter};
+    use crate::api::system::settings_db::apply_optional_notify_secret;
+    use crate::auth::LoginRateLimiter;
+    use crate::config::AppConfig;
+    use crate::models::{LeadPoolEntry, SseEvent};
+    use crate::scheduler::auto_delete_retry_backoff_secs;
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. Masked event_webhook_url must preserve saved secret URL
+    let mut url = "https://hooks.example.com/events/secret-token".to_string();
+    apply_optional_notify_secret(&mut url, Some("********".to_string()));
+    assert_eq!(url, "https://hooks.example.com/events/secret-token");
+    apply_optional_notify_secret(&mut url, Some("https://hooks.example.com/v2".to_string()));
+    assert_eq!(url, "https://hooks.example.com/v2");
+    apply_optional_notify_secret(&mut url, Some(String::new()));
+    assert!(url.is_empty());
+
+    // 2. validate_log_filter rejects malformed YYYY-MM-DD dates and inverted ranges
+    let mk_q = |from: Option<&str>, to: Option<&str>| LogsQuery {
+        phone: None,
+        state: None,
+        operator: None,
+        preset: None,
+        date_from: from.map(String::from),
+        date_to: to.map(String::from),
+        q: None,
+        limit: Some(100),
+    };
+    assert!(validate_log_filter(&mk_q(Some("2026-99-99"), None)).is_err());
+    assert!(validate_log_filter(&mk_q(None, Some("2026-02-30"))).is_err());
+    assert!(validate_log_filter(&mk_q(Some("not-a-date"), None)).is_err());
+    assert!(validate_log_filter(&mk_q(Some("2026-05-10"), Some("2026-05-01"))).is_err());
+    let ok_f = validate_log_filter(&mk_q(Some(" 2026-05-01 "), Some("2026-05-10"))).unwrap();
+    assert_eq!(ok_f.date_from.as_deref(), Some("2026-05-01"));
+    assert_eq!(ok_f.date_to.as_deref(), Some("2026-05-10"));
+
+    // 3. sanitize_and_validate_profile_usernames trims account keys & blocks cross-account duplicate usernames
+    let allowed = HashSet::from(["acc1", "acc2"]);
+    let raw_trimmed = HashMap::from([
+        (" acc1 ".to_string(), " @Alice_Demo ".to_string()),
+        ("acc2".to_string(), "bob_demo".to_string()),
+        ("acc_other".to_string(), "ignored".to_string()),
+    ]);
+    let cleaned = sanitize_and_validate_profile_usernames(&allowed, raw_trimmed).unwrap();
+    assert_eq!(cleaned.get("acc1").map(String::as_str), Some("Alice_Demo"));
+    assert_eq!(cleaned.get("acc2").map(String::as_str), Some("bob_demo"));
+    assert!(!cleaned.contains_key("acc_other"));
+
+    let raw_dup = HashMap::from([
+        ("acc1".to_string(), "@SameName".to_string()),
+        ("acc2".to_string(), "samename".to_string()),
+    ]);
+    assert!(
+        sanitize_and_validate_profile_usernames(&allowed, raw_dup).is_err(),
+        "case-insensitive duplicate usernames across accounts must be rejected"
+    );
+
+    // 4. auto_claim_and_advance_crm skips claiming to Open API Key while still advancing CRM lead status
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r214_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("tg_panel.sqlite3"),
+            tmp.join("detection_sent.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_jwt_secret_key".into(),
+        cookie_secure: false,
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        trust_proxy: false,
+    };
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let now = now_str();
+    st.upsert_leads(&[LeadPoolEntry {
+        user_id: 990011,
+        username: "lead_user".into(),
+        name: "Lead User".into(),
+        phone: String::new(),
+        source_group: "Test Group".into(),
+        source: "member".into(),
+        last_seen_label: String::new(),
+        is_premium: false,
+        tag: String::new(),
+        status: "new".into(),
+        note: String::new(),
+        follow_up_count: 0,
+        last_contacted_at: String::new(),
+        last_variant: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    }])
+    .unwrap();
+
+    // API key caller: must NOT auto-claim to "apikey:crm-bot", MUST advance CRM lead to "replied"
+    let (claimed_api, crm_adv_api) =
+        auto_claim_and_advance_crm(&state, "acc1", 990011, "apikey:crm-bot", false);
+    assert!(claimed_api.is_none());
+    assert!(crm_adv_api);
+    assert!(st.get_dialog_note("acc1", 990011).unwrap().is_none());
+    let leads = st.list_leads(None, None, None, 10).unwrap();
+    assert_eq!(leads[0].status, "replied");
+
+    // Human agent caller: auto-claims unassigned dialog to "alice"
+    let (claimed_human, _) = auto_claim_and_advance_crm(&state, "acc1", 990011, "alice", true);
+    assert_eq!(
+        claimed_human.as_ref().map(|d| d.assignee.as_str()),
+        Some("alice")
+    );
+    assert_eq!(
+        st.get_dialog_note("acc1", 990011)
+            .unwrap()
+            .unwrap()
+            .assignee,
+        "alice"
+    );
+
+    // 5. Transient DB error during auto-delete account lookup gets retry backoff (60 -> 180 -> 300 -> None)
+    assert_eq!(auto_delete_retry_backoff_secs("database is locked", 0), Some(60));
+    assert_eq!(auto_delete_retry_backoff_secs("database is locked", 1), Some(180));
+    assert_eq!(auto_delete_retry_backoff_secs("database is locked", 2), Some(300));
+    assert_eq!(auto_delete_retry_backoff_secs("database is locked", 3), None);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

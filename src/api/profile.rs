@@ -187,6 +187,46 @@ pub struct ApplyProfileReq {
     pub interval: Option<u64>,
 }
 
+/// 裁剪并规范化批量资料修改中的目标用户名映射：
+/// - 对键名（account_id）执行 trim，与 `check_usernames` 保持一致并过滤非勾选账号；
+/// - 去除前导 `@` 与空白，忽略空值；
+/// - 拦截跨账号重复分配同一目标用户名（不区分大小写），提前返回 HTTP 400 避免提交注定冲突的批量任务。
+pub(crate) fn sanitize_and_validate_profile_usernames(
+    allowed_set: &HashSet<&str>,
+    raw: HashMap<String, String>,
+) -> AppResult<HashMap<String, String>> {
+    let mut cleaned: HashMap<String, String> = raw
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let clean_k = k.trim().to_string();
+            if !allowed_set.contains(clean_k.as_str()) {
+                return None;
+            }
+            let clean_v = v.trim().trim_start_matches('@').trim().to_string();
+            if clean_v.is_empty() {
+                None
+            } else {
+                Some((clean_k, clean_v))
+            }
+        })
+        .collect();
+    let mut keys: Vec<String> = cleaned.keys().cloned().collect();
+    keys.sort();
+    let mut seen_usernames: HashSet<String> = HashSet::with_capacity(keys.len());
+    for k in keys {
+        if let Some(v) = cleaned.get(&k) {
+            let lower = v.to_ascii_lowercase();
+            if !seen_usernames.insert(lower) {
+                return Err(AppError::bad_request(format!(
+                    "多个账号分配了相同的目标用户名 @{v}，请修改后再提交。"
+                )));
+            }
+        }
+    }
+    cleaned.shrink_to_fit();
+    Ok(cleaned)
+}
+
 /// 启动批量资料修改任务，并写入带 RBAC 操作人的审计记录。
 pub async fn apply_profile(
     State(state): State<AppState>,
@@ -207,25 +247,11 @@ pub async fn apply_profile(
         return Err(AppError::bad_request("批量轮换头像库单次最多包含 500 张图片。"));
     }
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
-    // 先按已勾选账号集合裁剪并规范化候选用户名（去除前导 @ 与空白），再校验是否至少存在一项有效修改，
-    // 防止因前端遗留其他账号的候选用户名而误创建空跑任务。
+    // 先按已勾选账号集合裁剪并规范化候选用户名（去除前导 @ 与空白），再校验跨号重名及是否至少存在一项有效修改，
+    // 防止因前端遗留其他账号的候选用户名而误创建空跑或注定冲突的任务。
     let allowed_set: HashSet<&str> = account_ids.iter().map(String::as_str).collect();
     let mut plan = req.plan;
-    plan.usernames = plan
-        .usernames
-        .into_iter()
-        .filter_map(|(k, v)| {
-            if !allowed_set.contains(k.as_str()) {
-                return None;
-            }
-            let cleaned = v.trim().trim_start_matches('@').trim().to_string();
-            if cleaned.is_empty() {
-                None
-            } else {
-                Some((k, cleaned))
-            }
-        })
-        .collect();
+    plan.usernames = sanitize_and_validate_profile_usernames(&allowed_set, plan.usernames)?;
     let has_name_pool = plan.first_names.iter().any(|s| !s.trim().is_empty());
     let has_about_pool = plan.abouts.iter().any(|s| !s.trim().is_empty());
     let has_avatar_pool = plan.avatar_paths.iter().any(|s| !s.trim().is_empty());

@@ -141,17 +141,18 @@ pub(crate) fn normalize_follow_up_at(raw: &str) -> AppResult<String> {
 }
 
 /// 客服在收件箱回复消息后自动执行双闭环：
-/// 1. 若该对话尚无人认领，自动认领为当前客服（`status = "following"`），防多客服抢答撞单；
+/// 1. 若允许自动认领（人类操作员而非 Open API Key）且该对话尚无人认领，自动认领为当前客服（`status = "following"`），防多客服抢答撞单；
 /// 2. 若目标为正整数私聊用户且已存在于本地 CRM 线索池，自动推进其状态至 `replied`（不降级已转化/已忽略）。
-fn auto_claim_and_advance_crm(
+pub(crate) fn auto_claim_and_advance_crm(
     state: &AppState,
     account_id: &str,
     dialog_id: i64,
     operator_username: &str,
+    allow_auto_claim: bool,
 ) -> (Option<crate::models::DialogNoteRecord>, bool) {
     let mut auto_claimed = None;
     let op = operator_username.trim();
-    if !op.is_empty() && dialog_id != 0 {
+    if allow_auto_claim && !op.is_empty() && dialog_id != 0 {
         let existing = state
             .storage
             .get_dialog_note(account_id, dialog_id)
@@ -582,8 +583,13 @@ pub async fn send_message(
             return Err(e);
         }
     };
-    let (auto_claimed, crm_advanced) =
-        auto_claim_and_advance_crm(&state, &acc.id, req.dialog_id, &principal.username);
+    let (auto_claimed, crm_advanced) = auto_claim_and_advance_crm(
+        &state,
+        &acc.id,
+        req.dialog_id,
+        &principal.username,
+        principal.api_key_id.is_none(),
+    );
 
     let target_desc = if req.dialog_title.trim().is_empty() {
         format!("对话 {}", req.dialog_id)
@@ -1032,8 +1038,13 @@ pub async fn send_media_message(
             return Err(e);
         }
     };
-    let (auto_claimed, crm_advanced) =
-        auto_claim_and_advance_crm(&state, &acc.id, did, &principal.username);
+    let (auto_claimed, crm_advanced) = auto_claim_and_advance_crm(
+        &state,
+        &acc.id,
+        did,
+        &principal.username,
+        principal.api_key_id.is_none(),
+    );
 
     let target_desc = if dialog_title.trim().is_empty() {
         format!("对话 {did}")

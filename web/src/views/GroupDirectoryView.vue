@@ -203,8 +203,10 @@ function buildAntiCollisionTargets(): {
   const targets: BroadcastTarget[] = []
   const accLoad = new Map<string, number>()
   let skippedNoPost = 0
-  // 优先分配仅 1 个账号覆盖的独占群，再分配多号重合群，使各账号负载尽可能均匀防单号过载触发限流
-  const ordered = [...src].sort((a, b) => a.covered_accounts.length - b.covered_accounts.length)
+  // 优先分配仅 1 个健康可发言账号覆盖的独占群，再分配多号重合群，使各账号负载尽可能均匀防单号过载触发限流
+  const eligibleCount = (e: GroupDirectoryEntry) =>
+    e.covered_accounts.filter((c) => c.can_post && !isAccountUnavailable(c.status)).length
+  const ordered = [...src].sort((a, b) => eligibleCount(a) - eligibleCount(b))
   for (const e of ordered) {
     const best = pickBalancedAccount(e, true, accLoad)
     if (!best) {
@@ -506,7 +508,7 @@ function pickBalancedAccount(
   accLoad: Map<string, number>,
 ): GroupCoverageAccount | null {
   const candidates = requirePost
-    ? entry.covered_accounts.filter((c) => c.can_post)
+    ? entry.covered_accounts.filter((c) => c.can_post && !isAccountUnavailable(c.status))
     : entry.covered_accounts
   if (candidates.length === 0) return null
   const rank = (c: GroupCoverageAccount) =>
@@ -535,7 +537,7 @@ function sendSelectedToBroadcast() {
   store.broadcastDraftTargets = targets
   toast(
     `已按「防撞车 + 均衡分摊」带入 ${targets.length} 个可发目标至批量群发（分摊至 ${accountCount} 个号，单号最多 ${maxPerAccount} 群${
-      skippedNoPost > 0 ? `，跳过只读/禁言群 ${skippedNoPost} 个` : ''
+      skippedNoPost > 0 ? `，跳过只读/禁言/无健康号群 ${skippedNoPost} 个` : ''
     }）`,
     'success',
   )

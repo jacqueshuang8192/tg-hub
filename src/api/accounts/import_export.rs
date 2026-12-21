@@ -161,10 +161,13 @@ pub async fn import_accounts(
             continue;
         }
         if name == "connection" {
-            if let Ok(txt) = field.text().await {
-                if let Ok(parsed) = serde_json::from_str::<AccountConnection>(&txt) {
-                    connection = parsed;
-                }
+            let txt = field
+                .text()
+                .await
+                .map_err(|e| AppError::bad_request(format!("读取账号连接配置失败: {e}")))?;
+            if !txt.trim().is_empty() {
+                connection = serde_json::from_str::<AccountConnection>(&txt)
+                    .map_err(|e| AppError::bad_request(format!("账号连接配置 JSON 格式无效: {e}")))?;
             }
             continue;
         }

@@ -341,9 +341,7 @@ pub async fn test_event_webhook_handler(
     Json(req): Json<TestEventWebhookReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     let mut settings = state.storage.get_settings()?;
-    if let Some(u) = req.event_webhook_url {
-        settings.event_webhook_url = u;
-    }
+    apply_optional_notify_secret(&mut settings.event_webhook_url, req.event_webhook_url);
     apply_optional_notify_secret(&mut settings.event_webhook_secret, req.event_webhook_secret);
     let msg = crate::notify::send_business_event_webhook(
         &settings,

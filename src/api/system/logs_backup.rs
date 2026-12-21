@@ -38,7 +38,7 @@ fn normalize_log_preset(raw: Option<&str>) -> Option<String> {
     }
 }
 
-fn validate_log_filter(q: &LogsQuery) -> AppResult<LogFilter> {
+pub(crate) fn validate_log_filter(q: &LogsQuery) -> AppResult<LogFilter> {
     let date_from = q
         .date_from
         .as_deref()
@@ -51,7 +51,23 @@ fn validate_log_filter(q: &LogsQuery) -> AppResult<LogFilter> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
-    if let (Some(from), Some(to)) = (date_from.as_deref(), date_to.as_deref()) {
+    let parsed_from = match date_from.as_deref() {
+        Some(d) => Some(
+            chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").map_err(|_| {
+                AppError::bad_request("开始日期格式无效，请使用 YYYY-MM-DD（如 2026-05-01）")
+            })?,
+        ),
+        None => None,
+    };
+    let parsed_to = match date_to.as_deref() {
+        Some(d) => Some(
+            chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").map_err(|_| {
+                AppError::bad_request("结束日期格式无效，请使用 YYYY-MM-DD（如 2026-05-01）")
+            })?,
+        ),
+        None => None,
+    };
+    if let (Some(from), Some(to)) = (parsed_from, parsed_to) {
         if from > to {
             return Err(AppError::bad_request("开始日期不能晚于结束日期"));
         }
@@ -61,8 +77,8 @@ fn validate_log_filter(q: &LogsQuery) -> AppResult<LogFilter> {
         state: q.state.clone(),
         operator: q.operator.clone(),
         preset: normalize_log_preset(q.preset.as_deref()),
-        date_from,
-        date_to,
+        date_from: parsed_from.map(|d| d.format("%Y-%m-%d").to_string()),
+        date_to: parsed_to.map(|d| d.format("%Y-%m-%d").to_string()),
         q: q.q.clone(),
     })
 }
@@ -103,7 +119,7 @@ pub async fn list_logs(
     Extension(principal): Extension<AuthPrincipal>,
     Query(q): Query<LogsQuery>,
 ) -> AppResult<Json<Vec<LogEntry>>> {
-    let limit = q.limit.unwrap_or(500).min(5000);
+    let limit = q.limit.unwrap_or(500).clamp(1, 5000);
     let filter = validate_log_filter(&q)?;
     let storage = state.storage.clone();
     let is_scoped = principal.is_account_scoped();

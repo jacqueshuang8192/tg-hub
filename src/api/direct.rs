@@ -542,7 +542,15 @@ pub async fn scrape_leads(
         }
     };
     let client = lease.client().clone();
-    let me = match tokio::time::timeout(std::time::Duration::from_secs(20), client.get_me()).await {
+    let cancel = state.shutdown_cancel.clone();
+    let me_res = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return Err(AppError::bad_request("服务正在关闭或重启，已中止线索采集"));
+        }
+        r = tokio::time::timeout(std::time::Duration::from_secs(20), client.get_me()) => r,
+    };
+    let me = match me_res {
         Ok(Ok(u)) => u,
         Ok(Err(e)) => {
             let msg = crate::error::safe_invocation_error(&e);
@@ -559,7 +567,6 @@ pub async fn scrape_leads(
     let own_id = me.id().bare_id().unwrap_or(0);
 
     let require_members = !req.source.eq_ignore_ascii_case("active_senders");
-    let cancel = state.shutdown_cancel.clone();
 
     let opts = ScrapeOptions {
         source: req.source,

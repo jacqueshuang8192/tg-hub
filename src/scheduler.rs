@@ -542,8 +542,44 @@ pub fn spawn_scheduler(
                             requeue_auto_deletes_on_shutdown(&st_del, item, iter);
                             break;
                         }
-                        let Ok(Some(acc)) = st_del.get_account(&item.account_id) else {
-                            continue;
+                        let acc = match st_del.get_account(&item.account_id) {
+                            Ok(Some(acc)) => acc,
+                            Ok(None) => continue,
+                            Err(e) => {
+                                let err_s = e.to_string();
+                                if let Some(backoff) =
+                                    auto_delete_retry_backoff_secs(&err_s, item.retries)
+                                {
+                                    let mut retry_item = item.clone();
+                                    retry_item.retries = retry_item.retries.saturating_add(1);
+                                    retry_item.delete_at_ts = chrono::Utc::now()
+                                        .timestamp()
+                                        .saturating_add(backoff as i64);
+                                    enqueue_pending_auto_delete(&st_del, retry_item);
+                                    tasks_del.append_log(
+                                        "-",
+                                        &format!("定时自毁 · {}", item.group_title),
+                                        "失败",
+                                        &format!(
+                                            "读取账号临时失败，将于 {} 秒后第 {}/3 次重试撤回消息 #{}：{err_s}",
+                                            backoff,
+                                            item.retries + 1,
+                                            item.msg_id
+                                        ),
+                                    );
+                                } else {
+                                    tasks_del.append_log(
+                                        "-",
+                                        &format!("定时自毁 · {}", item.group_title),
+                                        "失败",
+                                        &format!(
+                                            "读取账号失败，已放弃自动撤回消息 #{}：{err_s}",
+                                            item.msg_id
+                                        ),
+                                    );
+                                }
+                                continue;
+                            }
                         };
                         if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
                             tasks_del.append_log(
@@ -572,6 +608,15 @@ pub fn spawn_scheduler(
                             item.group_id,
                             resolved_ah,
                         ) else {
+                            tasks_del.append_log(
+                                &acc.phone,
+                                &format!("定时自毁 · {}", item.group_title),
+                                "跳过",
+                                &format!(
+                                    "缺少群组 access_hash，无法自动撤回消息 #{}",
+                                    item.msg_id
+                                ),
+                            );
                             continue;
                         };
                         let lease_opt = tokio::select! {
