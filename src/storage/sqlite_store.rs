@@ -2448,7 +2448,22 @@ impl SqliteStore {
                     last_seen_label = CASE WHEN excluded.last_seen_label != '' THEN excluded.last_seen_label ELSE lead_pool.last_seen_label END,
                     is_premium = MAX(lead_pool.is_premium, excluded.is_premium),
                     tag = CASE WHEN excluded.tag != '' THEN excluded.tag ELSE lead_pool.tag END,
-                    status = CASE WHEN excluded.status != '' AND excluded.status != 'new' THEN excluded.status ELSE lead_pool.status END,
+                    status = CASE
+                        WHEN (CASE excluded.status
+                            WHEN 'converted' THEN 4
+                            WHEN 'ignored' THEN 3
+                            WHEN 'replied' THEN 2
+                            WHEN 'contacted' THEN 1
+                            ELSE 0 END)
+                          > (CASE lead_pool.status
+                            WHEN 'converted' THEN 4
+                            WHEN 'ignored' THEN 3
+                            WHEN 'replied' THEN 2
+                            WHEN 'contacted' THEN 1
+                            ELSE 0 END)
+                        THEN excluded.status
+                        ELSE lead_pool.status
+                    END,
                     note = CASE WHEN excluded.note != '' THEN excluded.note ELSE lead_pool.note END,
                     follow_up_count = MAX(COALESCE(lead_pool.follow_up_count, 0), excluded.follow_up_count),
                     last_contacted_at = CASE WHEN excluded.last_contacted_at != '' THEN excluded.last_contacted_at ELSE COALESCE(lead_pool.last_contacted_at, '') END,
@@ -2498,7 +2513,9 @@ impl SqliteStore {
     ) -> AppResult<Vec<LeadPoolEntry>> {
         let conn = self.db_conn();
         let cap = limit.clamp(1, 50_001) as i64;
-        let tag_f = tag.map(str::trim).filter(|s| !s.is_empty());
+        let tag_f = tag
+            .map(|s| s.trim().trim_start_matches('#').trim())
+            .filter(|s| !s.is_empty());
         let status_f = status.map(str::trim).filter(|s| !s.is_empty() && *s != "all");
         let q_f = q.map(str::trim).filter(|s| !s.is_empty());
         let mut sql = String::from(
@@ -2509,7 +2526,7 @@ impl SqliteStore {
         );
         let mut dyn_params: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(t) = tag_f {
-            sql.push_str(" AND tag = ?");
+            sql.push_str(" AND LOWER(TRIM(LTRIM(TRIM(tag), '#'))) = LOWER(?)");
             dyn_params.push(rusqlite::types::Value::Text(t.to_string()));
         }
         if let Some(st) = status_f {
@@ -3456,15 +3473,17 @@ impl SqliteStore {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
-        // 单事务批量清理已结束任务及其明细，确保原子性并显著减少 fsync 次数
+        // 单事务内先按状态条件原子删除任务行，再级联清理 task_items，防止并发恢复为执行中的任务被误删明细
         let tx = conn.unchecked_transaction()?;
         let mut deleted = Vec::new();
         {
+            let mut del_task = tx.prepare_cached(
+                "DELETE FROM tasks WHERE id=?1 AND status NOT IN ('执行中', '正在停止', '已中断，待继续')",
+            )?;
             let mut del_items = tx.prepare_cached("DELETE FROM task_items WHERE task_id=?1")?;
-            let mut del_task = tx.prepare_cached("DELETE FROM tasks WHERE id=?1")?;
             for id in candidates {
-                del_items.execute(params![&id])?;
                 if del_task.execute(params![&id])? > 0 {
+                    del_items.execute(params![&id])?;
                     deleted.push(id);
                 }
             }

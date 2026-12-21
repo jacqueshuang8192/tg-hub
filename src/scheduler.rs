@@ -473,6 +473,25 @@ impl Drop for AtomicFlagGuard {
     }
 }
 
+/// 在阻塞线程池中异步写回单条重试自毁任务，避免在 Tokio 调度线程上阻塞等待数据库锁或 MySQL 网络往返。
+async fn enqueue_auto_delete_async(storage: &Arc<Storage>, entry: PendingAutoDelete) {
+    let st = Arc::clone(storage);
+    let _ = tokio::task::spawn_blocking(move || enqueue_pending_auto_delete(&st, entry)).await;
+}
+
+/// 在阻塞线程池中异步回队停机时未完成的自毁批次，避免在取消路径上阻塞 Tokio 异步线程。
+async fn requeue_auto_deletes_async(
+    storage: &Arc<Storage>,
+    current: PendingAutoDelete,
+    remaining: Vec<PendingAutoDelete>,
+) {
+    let st = Arc::clone(storage);
+    let _ = tokio::task::spawn_blocking(move || {
+        requeue_auto_deletes_on_shutdown(&st, current, remaining);
+    })
+    .await;
+}
+
 /// 启动后台常驻调度器协程，每 20 秒巡检一次：
 /// 1. 触发到期的一次性或每日循环计划任务（群发 / 登录检测 / 双向检测）；
 /// 2. 主动回收闲置超过 180 秒的聊天连接池会话与过期手机号登录态；
@@ -535,14 +554,45 @@ pub fn spawn_scheduler(
                     let del_flag = Arc::clone(&auto_delete_running);
                     tokio::spawn(async move {
                         let _flag_guard = AtomicFlagGuard(del_flag);
-                        let settings = st_del.get_settings().unwrap_or_default();
+                        let st_sets = Arc::clone(&st_del);
+                        let settings = tokio::task::spawn_blocking(move || {
+                            st_sets.get_settings().unwrap_or_default()
+                        })
+                        .await
+                        .unwrap_or_default();
                     let mut iter = due_deletes.into_iter();
                     while let Some(item) = iter.next() {
                         if cancel_del.is_cancelled() {
-                            requeue_auto_deletes_on_shutdown(&st_del, item, iter);
+                            requeue_auto_deletes_async(&st_del, item, iter.collect()).await;
                             break;
                         }
-                        let acc = match st_del.get_account(&item.account_id) {
+                        let st_acc = Arc::clone(&st_del);
+                        let acc_id = item.account_id.clone();
+                        let acc_gid = item.group_id;
+                        let item_ah = item.access_hash;
+                        let acc_fetch = tokio::task::spawn_blocking(move || {
+                            let acc_res = st_acc.get_account(&acc_id);
+                            let cached_ah = if item_ah.is_none() {
+                                st_acc
+                                    .get_joined_groups_cache(&acc_id)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|(_, _, _, gs)| {
+                                        gs.into_iter()
+                                            .find(|g| g.id == acc_gid)
+                                            .and_then(|g| g.access_hash)
+                                    })
+                            } else {
+                                item_ah
+                            };
+                            (acc_res, cached_ah)
+                        })
+                        .await;
+                        let (acc_res, resolved_ah) = match acc_fetch {
+                            Ok(pair) => pair,
+                            Err(e) => (Err(crate::error::AppError::internal(format!("读取账号线程异常: {e}"))), item_ah),
+                        };
+                        let acc = match acc_res {
                             Ok(Some(acc)) => acc,
                             Ok(None) => continue,
                             Err(e) => {
@@ -555,7 +605,7 @@ pub fn spawn_scheduler(
                                     retry_item.delete_at_ts = chrono::Utc::now()
                                         .timestamp()
                                         .saturating_add(backoff as i64);
-                                    enqueue_pending_auto_delete(&st_del, retry_item);
+                                    enqueue_auto_delete_async(&st_del, retry_item).await;
                                     tasks_del.append_log(
                                         "-",
                                         &format!("定时自毁 · {}", item.group_title),
@@ -593,17 +643,6 @@ pub fn spawn_scheduler(
                             );
                             continue;
                         }
-                        let resolved_ah = item.access_hash.or_else(|| {
-                            st_del
-                                .get_joined_groups_cache(&item.account_id)
-                                .ok()
-                                .flatten()
-                                .and_then(|(_, _, _, gs)| {
-                                    gs.into_iter()
-                                        .find(|g| g.id == item.group_id)
-                                        .and_then(|g| g.access_hash)
-                                })
-                        });
                         let Some(peer_ref) = crate::telegram::group_ops::peer_ref_from_parts(
                             item.group_id,
                             resolved_ah,
@@ -622,7 +661,7 @@ pub fn spawn_scheduler(
                         let lease_opt = tokio::select! {
                             biased;
                             _ = cancel_del.cancelled() => {
-                                requeue_auto_deletes_on_shutdown(&st_del, item, iter);
+                                requeue_auto_deletes_async(&st_del, item, iter.collect()).await;
                                 break;
                             }
                             r = tasks_del.acquire_account_session(&acc, &settings) => r,
@@ -633,7 +672,7 @@ pub fn spawn_scheduler(
                                 let del_res = tokio::select! {
                                     biased;
                                     _ = cancel_del.cancelled() => {
-                                        requeue_auto_deletes_on_shutdown(&st_del, item, iter);
+                                        requeue_auto_deletes_async(&st_del, item, iter.collect()).await;
                                         break;
                                     }
                                     r = tokio::time::timeout(
@@ -655,7 +694,7 @@ pub fn spawn_scheduler(
                                     }
                                     Ok(Err(e)) => {
                                         if cancel_del.is_cancelled() {
-                                            requeue_auto_deletes_on_shutdown(&st_del, item, iter);
+                                            requeue_auto_deletes_async(&st_del, item, iter.collect()).await;
                                             break;
                                         }
                                         let err_s = crate::error::safe_invocation_error(&e);
@@ -685,7 +724,7 @@ pub fn spawn_scheduler(
                                             retry_item.retries = retry_item.retries.saturating_add(1);
                                             retry_item.delete_at_ts =
                                                 chrono::Utc::now().timestamp().saturating_add(backoff as i64);
-                                            enqueue_pending_auto_delete(&st_del, retry_item);
+                                            enqueue_auto_delete_async(&st_del, retry_item).await;
                                             tasks_del.append_log(
                                                 &acc.phone,
                                                 &format!("定时自毁 · {}", item.group_title),
@@ -708,7 +747,7 @@ pub fn spawn_scheduler(
                                     }
                                     Err(_) => {
                                         if cancel_del.is_cancelled() {
-                                            requeue_auto_deletes_on_shutdown(&st_del, item, iter);
+                                            requeue_auto_deletes_async(&st_del, item, iter.collect()).await;
                                             break;
                                         }
                                         if let Some(backoff) =
@@ -718,7 +757,7 @@ pub fn spawn_scheduler(
                                             retry_item.retries = retry_item.retries.saturating_add(1);
                                             retry_item.delete_at_ts =
                                                 chrono::Utc::now().timestamp().saturating_add(backoff as i64);
-                                            enqueue_pending_auto_delete(&st_del, retry_item);
+                                            enqueue_auto_delete_async(&st_del, retry_item).await;
                                             tasks_del.append_log(
                                                 &acc.phone,
                                                 &format!("定时自毁 · {}", item.group_title),
@@ -743,7 +782,7 @@ pub fn spawn_scheduler(
                             }
                             Err(e) => {
                                 if cancel_del.is_cancelled() {
-                                    requeue_auto_deletes_on_shutdown(&st_del, item, iter);
+                                    requeue_auto_deletes_async(&st_del, item, iter.collect()).await;
                                     break;
                                 }
                                 let err_s = e.to_string();
@@ -755,7 +794,7 @@ pub fn spawn_scheduler(
                                     retry_item.retries = retry_item.retries.saturating_add(1);
                                     retry_item.delete_at_ts =
                                         chrono::Utc::now().timestamp().saturating_add(backoff as i64);
-                                    enqueue_pending_auto_delete(&st_del, retry_item);
+                                    enqueue_auto_delete_async(&st_del, retry_item).await;
                                     tasks_del.append_log(
                                         &acc.phone,
                                         &format!("定时自毁 · {}", item.group_title),
@@ -928,13 +967,19 @@ pub fn spawn_scheduler(
                 });
             }
 
-            // 4. 每日定时本地滚动自动快照备份（按 settings.auto_backup_enabled / auto_backup_time 每日触发一次）
-            if let Ok(settings) = storage.get_settings() {
+            // 4–5. 每日定时自动备份与运营战报检查（卸载至阻塞线程池读取 settings/meta，避免阻塞 Tokio 调度线程）
+            let st_daily = Arc::clone(&storage);
+            let daily_tick = tokio::task::spawn_blocking(move || {
+                let Ok(settings) = st_daily.get_settings() else {
+                    return None;
+                };
+                let now_dt = Local::now().naive_local();
+                let today_str = now_dt.format("%Y-%m-%d").to_string();
+
+                let mut trigger_backup = false;
                 if settings.auto_backup_enabled {
-                    let now_dt = Local::now().naive_local();
-                    let today_str = now_dt.format("%Y-%m-%d").to_string();
                     let target_hm = settings.auto_backup_time.trim();
-                    let already_ran = storage
+                    let already_ran = st_daily
                         .get_meta_value("last_auto_backup_day")
                         .ok()
                         .flatten()
@@ -946,68 +991,20 @@ pub fn spawn_scheduler(
                             .unwrap_or(false)
                     {
                         // 立即标记当日已执行，避免异常循环重试
-                        let _ = storage.set_meta_value("last_auto_backup_day", &today_str);
-                        let st_bak = Arc::clone(&storage);
-                        let cfg_bak = cfg.clone();
-                        let tasks_bak = Arc::clone(&tasks);
-                        let keep = settings.auto_backup_keep.clamp(1, 30);
-                        tokio::spawn(async move {
-                            let res = tokio::task::spawn_blocking(move || {
-                                crate::api::system::logs_backup::create_and_prune_local_backup(
-                                    &st_bak,
-                                    &cfg_bak,
-                                    "auto-backup",
-                                    keep,
-                                )
-                            })
-                            .await;
-                            match res {
-                                Ok(Ok(info)) => {
-                                    info!(
-                                        "每日自动备份完成：{}（{} 字节，自动清理 {} 份旧备份）",
-                                        info.filename, info.size_bytes, info.pruned_count
-                                    );
-                                    tasks_bak.append_log(
-                                        "-",
-                                        "每日自动备份",
-                                        "成功",
-                                        &format!(
-                                            "生成 {}（{} KB，保留最近 {} 份，清理 {} 份旧快照）",
-                                            info.filename,
-                                            (info.size_bytes / 1024).max(1),
-                                            keep,
-                                            info.pruned_count
-                                        ),
-                                    );
-                                }
-                                Ok(Err(e)) => {
-                                    warn!("每日自动备份失败: {e}");
-                                    tasks_bak.append_log(
-                                        "-",
-                                        "每日自动备份",
-                                        "失败",
-                                        &e.to_string(),
-                                    );
-                                }
-                                Err(e) => {
-                                    warn!("每日自动备份线程异常: {e}");
-                                }
-                            }
-                        });
+                        let _ = st_daily.set_meta_value("last_auto_backup_day", &today_str);
+                        trigger_backup = true;
                     }
                 }
 
-                // 5. 每日定时运营战报推送（按 settings.daily_digest_enabled / daily_digest_time 每日推送一次）
+                let mut trigger_digest = false;
                 if settings.daily_digest_enabled
                     && settings.notify_enabled
                     && (!settings.notify_webhook_url.trim().is_empty()
                         || (!settings.notify_tg_bot_token.trim().is_empty()
                             && !settings.notify_tg_chat_id.trim().is_empty()))
                 {
-                    let now_dt = Local::now().naive_local();
-                    let today_str = now_dt.format("%Y-%m-%d").to_string();
                     let target_hm = settings.daily_digest_time.trim();
-                    let already_sent = storage
+                    let already_sent = st_daily
                         .get_meta_value("last_daily_digest_day")
                         .ok()
                         .flatten()
@@ -1018,45 +1015,106 @@ pub fn spawn_scheduler(
                             .map(|target| now_dt.time() >= target)
                             .unwrap_or(false)
                     {
-                        let _ = storage.set_meta_value("last_daily_digest_day", &today_str);
-                        let st_dig = Arc::clone(&storage);
-                        let tasks_dig = Arc::clone(&tasks);
-                        let sets_dig = settings.clone();
-                        tokio::spawn(async move {
-                            let built = tokio::task::spawn_blocking(move || {
-                                crate::notify::build_daily_digest_report(&st_dig)
-                            })
-                            .await;
-                            match built {
-                                Ok(Ok((title, body))) => {
-                                    match crate::notify::send_notification(
-                                        &sets_dig,
-                                        "daily_digest",
-                                        &title,
-                                        &body,
-                                    )
-                                    .await
-                                    {
-                                        Ok(msg) => {
-                                            info!("每日运营战报推送成功: {msg}");
-                                            tasks_dig.append_log("-", "每日运营战报", "成功", &msg);
-                                        }
-                                        Err(e) => {
-                                            warn!("每日运营战报推送失败: {e}");
-                                            tasks_dig.append_log(
-                                                "-",
-                                                "每日运营战报",
-                                                "失败",
-                                                &e.to_string(),
-                                            );
-                                        }
+                        let _ = st_daily.set_meta_value("last_daily_digest_day", &today_str);
+                        trigger_digest = true;
+                    }
+                }
+
+                Some((settings, trigger_backup, trigger_digest))
+            })
+            .await
+            .ok()
+            .flatten();
+
+            if let Some((settings, trigger_backup, trigger_digest)) = daily_tick {
+                if trigger_backup {
+                    let st_bak = Arc::clone(&storage);
+                    let cfg_bak = cfg.clone();
+                    let tasks_bak = Arc::clone(&tasks);
+                    let keep = settings.auto_backup_keep.clamp(1, 30);
+                    tokio::spawn(async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            crate::api::system::logs_backup::create_and_prune_local_backup(
+                                &st_bak,
+                                &cfg_bak,
+                                "auto-backup",
+                                keep,
+                            )
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(info)) => {
+                                info!(
+                                    "每日自动备份完成：{}（{} 字节，自动清理 {} 份旧备份）",
+                                    info.filename, info.size_bytes, info.pruned_count
+                                );
+                                tasks_bak.append_log(
+                                    "-",
+                                    "每日自动备份",
+                                    "成功",
+                                    &format!(
+                                        "生成 {}（{} KB，保留最近 {} 份，清理 {} 份旧快照）",
+                                        info.filename,
+                                        (info.size_bytes / 1024).max(1),
+                                        keep,
+                                        info.pruned_count
+                                    ),
+                                );
+                            }
+                            Ok(Err(e)) => {
+                                warn!("每日自动备份失败: {e}");
+                                tasks_bak.append_log(
+                                    "-",
+                                    "每日自动备份",
+                                    "失败",
+                                    &e.to_string(),
+                                );
+                            }
+                            Err(e) => {
+                                warn!("每日自动备份线程异常: {e}");
+                            }
+                        }
+                    });
+                }
+
+                if trigger_digest {
+                    let st_dig = Arc::clone(&storage);
+                    let tasks_dig = Arc::clone(&tasks);
+                    let sets_dig = settings.clone();
+                    tokio::spawn(async move {
+                        let built = tokio::task::spawn_blocking(move || {
+                            crate::notify::build_daily_digest_report(&st_dig)
+                        })
+                        .await;
+                        match built {
+                            Ok(Ok((title, body))) => {
+                                match crate::notify::send_notification(
+                                    &sets_dig,
+                                    "daily_digest",
+                                    &title,
+                                    &body,
+                                )
+                                .await
+                                {
+                                    Ok(msg) => {
+                                        info!("每日运营战报推送成功: {msg}");
+                                        tasks_dig.append_log("-", "每日运营战报", "成功", &msg);
+                                    }
+                                    Err(e) => {
+                                        warn!("每日运营战报推送失败: {e}");
+                                        tasks_dig.append_log(
+                                            "-",
+                                            "每日运营战报",
+                                            "失败",
+                                            &e.to_string(),
+                                        );
                                     }
                                 }
-                                Ok(Err(e)) => warn!("生成每日运营战报失败: {e}"),
-                                Err(e) => warn!("生成每日运营战报线程异常: {e}"),
                             }
-                        });
-                    }
+                            Ok(Err(e)) => warn!("生成每日运营战报失败: {e}"),
+                            Err(e) => warn!("生成每日运营战报线程异常: {e}"),
+                        }
+                    });
                 }
 
                 // 6. 每 60 秒巡检到期的客服会话回访提醒（follow_up_at），支持幂等去重、告警推送与出站 JSON 事件
@@ -1820,6 +1878,13 @@ pub(crate) fn execute_scheduled_job(
         }
         "warmup" => match serde_json::from_value::<WarmupTaskConfig>(job.payload.clone()) {
             Ok(mut cfg) => {
+                // 清洗空白或纯 `#` 标签，避免脏配置导致误判非空标签池并筛出 0 个账号
+                cfg.account_tags = cfg
+                    .account_tags
+                    .into_iter()
+                    .map(|t| t.trim().trim_start_matches('#').trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect();
                 let all_accounts = storage.list_accounts().unwrap_or_default();
                 if !cfg.account_tags.is_empty() {
                     cfg.account_ids =

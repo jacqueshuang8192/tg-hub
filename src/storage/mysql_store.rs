@@ -2052,7 +2052,22 @@ impl MysqlStore {
                     last_seen_label = IF(? != '', ?, last_seen_label),
                     is_premium = GREATEST(is_premium, ?),
                     tag = IF(? != '', ?, tag),
-                    status = IF(? != '' AND ? != 'new', ?, status),
+                    status = IF(
+                        (CASE ?
+                            WHEN 'converted' THEN 4
+                            WHEN 'ignored' THEN 3
+                            WHEN 'replied' THEN 2
+                            WHEN 'contacted' THEN 1
+                            ELSE 0 END)
+                        > (CASE status
+                            WHEN 'converted' THEN 4
+                            WHEN 'ignored' THEN 3
+                            WHEN 'replied' THEN 2
+                            WHEN 'contacted' THEN 1
+                            ELSE 0 END),
+                        ?,
+                        status
+                    ),
                     note = IF(? != '', ?, note),
                     follow_up_count = GREATEST(COALESCE(follow_up_count, 0), ?),
                     last_contacted_at = IF(? != '', ?, COALESCE(last_contacted_at, '')),
@@ -2114,7 +2129,6 @@ impl MysqlStore {
                     tag.clone().into(),
                     tag.into(),
                     st.clone().into(),
-                    st.clone().into(),
                     st.into(),
                     note.clone().into(),
                     note.into(),
@@ -2160,8 +2174,11 @@ impl MysqlStore {
              FROM lead_pool WHERE 1=1",
         );
         let mut params: Vec<Value> = Vec::new();
-        if let Some(t) = tag.map(str::trim).filter(|s| !s.is_empty()) {
-            sql.push_str(" AND tag = ?");
+        if let Some(t) = tag
+            .map(|s| s.trim().trim_start_matches('#').trim())
+            .filter(|s| !s.is_empty())
+        {
+            sql.push_str(" AND LOWER(TRIM(TRIM(LEADING '#' FROM TRIM(tag)))) = LOWER(?)");
             params.push(t.to_string().into());
         }
         if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty() && *s != "all") {
@@ -2814,15 +2831,17 @@ impl MysqlStore {
         if targets.is_empty() {
             return Ok(Vec::new());
         }
-        // 单事务 + 预编译语句原子批量删除已结束任务及其明细，避免半删状态并显著减少往返开销
+        // 单事务内先按状态条件原子删除任务行，再级联清理 task_items，防止并发恢复为执行中的任务被误删明细
         let mut tx = conn.start_transaction(TxOpts::default())?;
+        let del_task = tx.prep(
+            "DELETE FROM tasks WHERE id = ? AND status NOT IN ('执行中', '正在停止', '已中断，待继续')",
+        )?;
         let del_items = tx.prep("DELETE FROM task_items WHERE task_id = ?")?;
-        let del_task = tx.prep("DELETE FROM tasks WHERE id = ?")?;
         let mut deleted = Vec::new();
         for id in targets {
-            tx.exec_drop(&del_items, (&id,))?;
             tx.exec_drop(&del_task, (&id,))?;
             if tx.affected_rows() > 0 {
+                tx.exec_drop(&del_items, (&id,))?;
                 deleted.push(id);
             }
         }

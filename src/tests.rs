@@ -36449,3 +36449,139 @@ fn test_round217_worker_empty_relay_warmup_pools_and_spam_appeal_guards() {
         sync_groups_item_outcome(true, false, 42, "读取完成", true);
     assert!(should_save3, "complete fetch should persist updated cache");
 }
+
+#[test]
+fn test_round219_monotonic_lead_upsert_tag_filter_and_atomic_task_purge() {
+    use crate::api::direct::{LeadPoolQuery, filter_lead_pool_entries};
+    use crate::models::{LeadPoolEntry, TaskItemRecord, TaskKind, TaskRecord};
+    use crate::storage::{Storage, now_str};
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r219_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let now = now_str();
+    let mk = |uid: i64, tag: &str, status: &str, ts: &str| LeadPoolEntry {
+        user_id: uid,
+        username: format!("u{uid}"),
+        name: format!("User {uid}"),
+        phone: String::new(),
+        source_group: "G".into(),
+        source: "import".into(),
+        last_seen_label: "在线".into(),
+        is_premium: false,
+        tag: tag.into(),
+        status: status.into(),
+        note: String::new(),
+        follow_up_count: 0,
+        last_contacted_at: ts.into(),
+        last_variant: String::new(),
+        created_at: ts.into(),
+        updated_at: ts.into(),
+    };
+
+    // 1. Monotonic status protection on upsert_leads: never downgrade converted/ignored/replied
+    st.upsert_leads(&[
+        mk(21901, "#VIP", "converted", &now),
+        mk(21902, "vip", "replied", &now),
+        mk(21903, "VIP", "ignored", &now),
+    ])
+    .unwrap();
+    // Attempt downgrades via subsequent CSV/capture upsert
+    st.upsert_leads(&[
+        mk(21901, "", "contacted", &now),
+        mk(21901, "", "replied", &now),
+        mk(21901, "", "ignored", &now),
+        mk(21902, "", "contacted", &now),
+        mk(21902, "", "new", &now),
+        mk(21903, "", "replied", &now),
+    ])
+    .unwrap();
+    assert_eq!(st.get_lead_by_user_id(21901).unwrap().unwrap().status, "converted");
+    assert_eq!(st.get_lead_by_user_id(21902).unwrap().unwrap().status, "replied");
+    assert_eq!(st.get_lead_by_user_id(21903).unwrap().unwrap().status, "ignored");
+    // Upward transitions via upsert still work (replied -> converted, ignored -> converted)
+    st.upsert_leads(&[mk(21902, "", "converted", &now), mk(21903, "", "converted", &now)])
+        .unwrap();
+    assert_eq!(st.get_lead_by_user_id(21902).unwrap().unwrap().status, "converted");
+    assert_eq!(st.get_lead_by_user_id(21903).unwrap().unwrap().status, "converted");
+    // Explicit manual CRM edit still allows intentional reversal
+    assert!(st.update_lead_crm(21901, Some("replied"), None, None).unwrap());
+    assert_eq!(st.get_lead_by_user_id(21901).unwrap().unwrap().status, "replied");
+
+    // 2. list_leads tag filter normalizes '#' and ASCII case consistently with list_lead_tag_counts
+    let tag_counts = st.list_lead_tag_counts().unwrap();
+    assert_eq!(tag_counts.len(), 1);
+    assert_eq!(tag_counts[0].1, 3);
+    assert_eq!(st.list_leads(Some("VIP"), None, None, 50).unwrap().len(), 3);
+    assert_eq!(st.list_leads(Some("#vip"), None, None, 50).unwrap().len(), 3);
+
+    // 3. filter_lead_pool_entries with silent_hours > 0 excludes in-flight 'sending' leads
+    let old_ts = "2020-01-01 00:00:00";
+    st.upsert_leads(&[
+        mk(21910, "promo", "contacted", old_ts),
+        mk(21911, "promo", "contacted", old_ts),
+    ])
+    .unwrap();
+    assert!(st.dedup_reserve(21911, 1).unwrap());
+    let silent_q = LeadPoolQuery {
+        tag: Some("promo".into()),
+        status: None,
+        q: None,
+        limit: Some(50),
+        exclude_dedup: false,
+        silent_hours: Some(24),
+        max_followups: None,
+        premium_only: false,
+        require_username: false,
+    };
+    let silent_hits = filter_lead_pool_entries(&st, &silent_q, 50).unwrap();
+    assert_eq!(silent_hits.len(), 1);
+    assert_eq!(silent_hits[0].user_id, 21910);
+
+    // 4. delete_finished_tasks preserves running/interrupted tasks & their items while purging finished ones
+    let mk_task = |id: &str, status: &str| TaskRecord {
+        id: id.into(),
+        name: format!("task-{id}"),
+        kind: TaskKind::Broadcast,
+        status: status.into(),
+        config: serde_json::json!({}),
+        total: 1,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        summary: String::new(),
+        countdown: String::new(),
+        hold_until: 0.0,
+        stats: serde_json::json!({}),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let mk_item = |tid: &str| TaskItemRecord {
+        task_id: tid.into(),
+        item_key: format!("k-{tid}"),
+        seq: 1,
+        account_label: "+100".into(),
+        target_label: "G".into(),
+        state: "成功".into(),
+        note: String::new(),
+        updated_at: now.clone(),
+    };
+    st.create_task(&mk_task("t_done", "已完成")).unwrap();
+    st.upsert_task_item(&mk_item("t_done")).unwrap();
+    st.create_task(&mk_task("t_run", "执行中")).unwrap();
+    st.upsert_task_item(&mk_item("t_run")).unwrap();
+    let deleted = st.delete_finished_tasks(&[]).unwrap();
+    assert_eq!(deleted, vec!["t_done".to_string()]);
+    assert!(st.get_task("t_done").unwrap().is_none());
+    assert!(st.list_task_items("t_done").unwrap().is_empty());
+    assert!(st.get_task("t_run").unwrap().is_some());
+    assert_eq!(st.list_task_items("t_run").unwrap().len(), 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

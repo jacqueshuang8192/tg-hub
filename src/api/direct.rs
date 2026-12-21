@@ -825,7 +825,10 @@ pub(crate) fn filter_lead_pool_entries(
             if e.status != "contacted" {
                 return false;
             }
-            if dedup_map.get(&e.user_id).map(String::as_str) == Some("blacklist") {
+            if matches!(
+                dedup_map.get(&e.user_id).map(String::as_str),
+                Some("blacklist" | "sending")
+            ) {
                 return false;
             }
             let ts_raw = if !e.last_contacted_at.trim().is_empty() {
