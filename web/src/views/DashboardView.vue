@@ -38,6 +38,7 @@ import {
   toast,
   type AccountsPresetFilter,
   type GroupDirPresetFilter,
+  type LeadsPresetFilter,
   type LogsPresetFilter,
 } from '../stores/app'
 
@@ -82,6 +83,18 @@ function drillGroupDirectory(filter: GroupDirPresetFilter) {
   if (isSupportRole.value) return
   store.groupDirPresetFilter = filter
   emit('navigate', 'group_directory')
+}
+
+function drillLeads(filter: LeadsPresetFilter) {
+  if (isSupportRole.value) return
+  store.leadsPresetFilter = filter
+  emit('navigate', 'leads')
+}
+
+function drillAutoReplyRule(ruleName: string) {
+  store.autoReplyOpenTab = 'rules'
+  store.autoReplyPresetSearch = ruleName
+  emit('navigate', 'auto_reply')
 }
 const todayQuotas = computed(() => store.dashboard?.today_quotas || [])
 const proxyOverloads = computed(() => store.dashboard?.proxy_overloads || [])
@@ -596,7 +609,8 @@ const isSupportRole = computed(() => store.role === 'support')
         v-if="leadFunnel"
         type="button"
         class="card-interactive flex flex-wrap items-center justify-between gap-4 p-5 text-left lg:col-span-7"
-        @click="emit('navigate', 'leads')"
+        title="点击直达本地 CRM 转化线索池"
+        @click="drillLeads({ tab: 'pool' })"
       >
         <div>
           <div class="flex items-center gap-2">
@@ -1129,7 +1143,7 @@ const isSupportRole = computed(() => store.role === 'support')
             <TrendingUp class="h-4 w-4 text-[var(--accent)]" />
             <h3 class="text-[14.5px] font-bold tracking-[-0.02em] text-[var(--ink)]">来源群组转化 ROI 排行</h3>
           </div>
-          <button type="button" class="btn btn-xs" @click="emit('navigate', 'leads')">进入 CRM</button>
+          <button type="button" class="btn btn-xs" @click="drillLeads({ tab: 'pool' })">进入 CRM</button>
         </div>
 
         <div
@@ -1140,10 +1154,13 @@ const isSupportRole = computed(() => store.role === 'support')
           <p class="mt-1 text-[11.5px]">通过多群线索采集或关键词监听沉淀线索后，将自动核算各来源群的回复率与成交率</p>
         </div>
         <div v-else class="space-y-1.5">
-          <div
+          <button
             v-for="row in sourceRoi.slice(0, 6)"
             :key="row.source_group"
-            class="rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3.5 py-2.5 text-xs"
+            type="button"
+            class="block w-full cursor-pointer rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3.5 py-2.5 text-left text-xs transition hover:border-[var(--accent-ring)] hover:bg-[var(--surface-hover)]"
+            :title="`点击在 CRM 线索池筛选来自「${row.source_group}」的全部线索`"
+            @click="drillLeads({ tab: 'pool', search: row.source_group })"
           >
             <div class="flex items-center justify-between gap-2">
               <span class="truncate font-semibold text-[var(--ink)]" :title="row.source_group">
@@ -1166,7 +1183,7 @@ const isSupportRole = computed(() => store.role === 'support')
                 触达 {{ row.contacted }} · 成交 {{ row.converted }}
               </span>
             </div>
-          </div>
+          </button>
         </div>
       </div>
 
@@ -1190,10 +1207,13 @@ const isSupportRole = computed(() => store.role === 'support')
           </p>
         </div>
         <div v-else class="space-y-1.5">
-          <div
+          <button
             v-for="row in variantRoi.slice(0, 6)"
             :key="row.variant"
-            class="rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3.5 py-2.5 text-xs"
+            type="button"
+            class="block w-full cursor-pointer rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3.5 py-2.5 text-left text-xs transition hover:border-violet-400/60 hover:bg-[var(--surface-hover)]"
+            :title="`点击在 CRM 线索池筛选命中话术「${row.variant}」的客户`"
+            @click="drillLeads({ tab: 'pool', search: row.variant })"
           >
             <div class="flex items-center justify-between gap-2">
               <span class="truncate font-semibold text-[var(--ink)]" :title="row.variant">
@@ -1216,7 +1236,7 @@ const isSupportRole = computed(() => store.role === 'support')
                 回复 {{ row.replied }} · 成交 {{ row.converted }}
               </span>
             </div>
-          </div>
+          </button>
         </div>
       </div>
     </section>
@@ -1329,10 +1349,13 @@ const isSupportRole = computed(() => store.role === 'support')
           <p class="mt-1 text-[11px]">启动私聊或群聊自动回复后，各规则累计命中、AI 接管与群聊触发次数将在此排行</p>
         </div>
         <div v-else class="space-y-1.5">
-          <div
+          <button
             v-for="r in topAutoReplyRules"
             :key="r.id"
-            class="rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2 text-xs"
+            type="button"
+            class="block w-full cursor-pointer rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2 text-left text-xs transition hover:border-emerald-400/60 hover:bg-[var(--surface-hover)]"
+            :title="`点击直达自动回复规则库定位「${r.name}」`"
+            @click="drillAutoReplyRule(r.name)"
           >
             <div class="flex items-center justify-between gap-2">
               <div class="flex min-w-0 items-center gap-1.5">
@@ -1356,7 +1379,7 @@ const isSupportRole = computed(() => store.role === 'support')
                 最近 {{ r.last_hit_at.slice(5, 16) }}
               </span>
             </div>
-          </div>
+          </button>
         </div>
       </div>
 

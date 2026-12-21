@@ -105,7 +105,26 @@ const ruleStatusFilter = ref<'all' | 'enabled' | 'disabled' | 'ai'>('all')
 const ruleSearchQuery = ref('')
 const resettingRuleStats = ref(false)
 const importingRules = ref(false)
+const togglingRuleId = ref('')
+const deletingRuleId = ref('')
+const taskActionBusyId = ref('')
 const rulesImportInput = ref<HTMLInputElement | null>(null)
+
+function consumeAutoReplyPresetSearch() {
+  const q = store.autoReplyPresetSearch
+  if (!q) return
+  store.autoReplyPresetSearch = ''
+  activeTab.value = 'rules'
+  ruleSearchQuery.value = q
+  ruleStatusFilter.value = 'all'
+}
+
+watch(
+  () => store.autoReplyPresetSearch,
+  (val) => {
+    if (val) consumeAutoReplyPresetSearch()
+  },
+)
 const totalRuleHits = computed(() =>
   store.autoReplyRules.reduce((sum, r) => sum + (r.hit_count || 0), 0),
 )
@@ -357,6 +376,7 @@ watch(
 )
 
 onMounted(() => {
+  consumeAutoReplyPresetSearch()
   refreshAutoReplyRules()
   api
     .listKb()
@@ -529,16 +549,21 @@ async function submitRule() {
 }
 
 async function toggleRule(r: AutoReplyRule) {
+  if (togglingRuleId.value) return
+  togglingRuleId.value = r.id
   try {
     await api.toggleAutoReplyRule(r.id, !r.enabled)
     await refreshAutoReplyRules()
     toast(`规则「${r.name}」已${!r.enabled ? '启用' : '停用'}`, 'info')
   } catch (e: any) {
     toast(e.message || '切换失败', 'error')
+  } finally {
+    togglingRuleId.value = ''
   }
 }
 
 async function removeRule(r: AutoReplyRule) {
+  if (deletingRuleId.value) return
   const ok = await askConfirm({
     title: `删除规则「${r.name}」`,
     message: '删除后运行中的自动回复任务将不再匹配此规则。确认删除？',
@@ -546,6 +571,7 @@ async function removeRule(r: AutoReplyRule) {
     danger: true,
   })
   if (!ok) return
+  deletingRuleId.value = r.id
   try {
     await api.deleteAutoReplyRule(r.id)
     if (editingId.value === r.id) resetRuleForm()
@@ -553,6 +579,8 @@ async function removeRule(r: AutoReplyRule) {
     toast('规则已删除', 'success')
   } catch (e: any) {
     toast(e.message || '删除失败', 'error')
+  } finally {
+    deletingRuleId.value = ''
   }
 }
 
@@ -635,24 +663,33 @@ async function startWatcherTask() {
 }
 
 async function stopAutoReplyTask(id: string) {
+  if (taskActionBusyId.value) return
+  taskActionBusyId.value = id
   try {
     await api.stopTask(id)
     toast('已发送停止指令', 'info')
   } catch (e: any) {
     toast(e.message || '停止任务失败', 'error')
+  } finally {
+    taskActionBusyId.value = ''
   }
 }
 
 async function resumeAutoReplyTask(id: string) {
+  if (taskActionBusyId.value) return
+  taskActionBusyId.value = id
   try {
     await api.resumeTask(id)
     toast('已恢复自动回复监听任务', 'success')
   } catch (e: any) {
     toast(e.message || '恢复任务失败', 'error')
+  } finally {
+    taskActionBusyId.value = ''
   }
 }
 
 async function deleteAutoReplyTask(id: string) {
+  if (taskActionBusyId.value) return
   const ok = await askConfirm({
     title: '删除自动回复任务记录',
     message: '确定删除此自动回复任务记录？不影响已保存的自动回复规则。',
@@ -660,11 +697,14 @@ async function deleteAutoReplyTask(id: string) {
     danger: true,
   })
   if (!ok) return
+  taskActionBusyId.value = id
   try {
     await api.deleteTask(id)
     toast('任务记录已删除', 'success')
   } catch (e: any) {
     toast(e.message || '删除任务失败', 'error')
+  } finally {
+    taskActionBusyId.value = ''
   }
 }
 
@@ -1205,6 +1245,7 @@ function crmStatusLabel(st?: string): string {
                   <button
                     type="button"
                     class="btn btn-xs"
+                    :disabled="togglingRuleId === r.id"
                     :class="r.enabled ? '!bg-[#dcf2e7] !text-[#0a6b48] dark:!bg-emerald-500/20 dark:!text-emerald-200' : ''"
                     @click="toggleRule(r)"
                   >
@@ -1217,7 +1258,13 @@ function crmStatusLabel(st?: string): string {
                   <button type="button" class="btn btn-xs" title="复制为新规则副本" @click="cloneRule(r)">
                     <Copy class="h-3 w-3" />
                   </button>
-                  <button type="button" class="btn btn-danger btn-xs" title="删除规则" @click="removeRule(r)">
+                  <button
+                    type="button"
+                    class="btn btn-danger btn-xs"
+                    :disabled="deletingRuleId === r.id"
+                    title="删除规则"
+                    @click="removeRule(r)"
+                  >
                     <Trash2 class="h-3 w-3" />
                   </button>
                 </div>
@@ -1516,18 +1563,25 @@ function crmStatusLabel(st?: string): string {
                   <button
                     v-if="['执行中', '正在停止'].includes(t.status)"
                     class="btn btn-danger btn-xs"
+                    :disabled="taskActionBusyId === t.id"
                     @click="stopAutoReplyTask(t.id)"
                   >
                     <Square class="h-3 w-3" />
                     停止
                   </button>
-                  <button v-else class="btn btn-primary btn-xs" @click="resumeAutoReplyTask(t.id)">
+                  <button
+                    v-else
+                    class="btn btn-primary btn-xs"
+                    :disabled="taskActionBusyId === t.id"
+                    @click="resumeAutoReplyTask(t.id)"
+                  >
                     <RotateCcw class="h-3 w-3" />
                     恢复
                   </button>
                   <button
                     v-if="!['执行中', '正在停止'].includes(t.status)"
                     class="btn btn-ghost btn-xs"
+                    :disabled="taskActionBusyId === t.id"
                     @click="deleteAutoReplyTask(t.id)"
                   >
                     删除

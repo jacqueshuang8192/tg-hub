@@ -2,7 +2,7 @@
 /**
  * 任务恢复与定时计划视图：管理断点续跑、克隆、仅重跑失败项、一键清理已结束任务以及定时调度（含立即试跑）。
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { CalendarClock, Copy, Pause, Pencil, Play, Plus, RotateCcw, Search, Square, Trash2 } from 'lucide-vue-next'
 import { api, statusBadgeClass, taskKindName, type ScheduledJob, type TaskKind, type TaskRecord } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
@@ -18,7 +18,10 @@ const schedTypeFilter = ref<'all' | ScheduledJob['job_type']>('all')
 const batchToggleSchedBusy = ref(false)
 const togglingSchedId = ref('')
 const cloningSchedId = ref('')
+const deletingSchedId = ref('')
 const taskActionBusyId = ref('')
+const taskPage = ref(1)
+const taskPageSize = ref(20)
 const stoppingAll = ref(false)
 const purgingFinished = ref(false)
 const runningSchedId = ref('')
@@ -268,6 +271,27 @@ const filtered = computed(() => {
   })
 })
 
+const taskTotalPages = computed(() => Math.max(1, Math.ceil(filtered.value.length / taskPageSize.value)))
+watch([kindFilter, statusFilter, search], () => {
+  taskPage.value = 1
+})
+watch(taskTotalPages, (tp) => {
+  if (taskPage.value > tp) taskPage.value = tp
+})
+const taskPageRows = computed(() => {
+  const start = (taskPage.value - 1) * taskPageSize.value
+  return filtered.value.slice(start, start + taskPageSize.value)
+})
+const hasTaskFilters = computed(
+  () => Boolean(kindFilter.value !== 'all' || statusFilter.value !== 'all' || search.value.trim()),
+)
+function resetTaskFilters() {
+  kindFilter.value = 'all'
+  statusFilter.value = 'all'
+  search.value = ''
+  taskPage.value = 1
+}
+
 function jobTypeLabel(t: ScheduledJob['job_type']) {
   if (t === 'broadcast') return '定时群发'
   if (t === 'login_check') return '登录体检'
@@ -427,6 +451,7 @@ async function cloneSchedule(job: ScheduledJob) {
 }
 
 async function removeSchedule(job: ScheduledJob) {
+  if (deletingSchedId.value) return
   const ok = await askConfirm({
     title: '删除定时计划',
     message: `确定删除定时计划「${job.name}」？`,
@@ -434,12 +459,15 @@ async function removeSchedule(job: ScheduledJob) {
     danger: true,
   })
   if (!ok) return
+  deletingSchedId.value = job.id
   try {
     await api.deleteSchedule(job.id)
     await refreshSchedules()
     toast('定时计划已删除', 'success')
   } catch (e: any) {
     toast(e.message, 'error')
+  } finally {
+    deletingSchedId.value = ''
   }
 }
 
@@ -782,7 +810,7 @@ onBeforeUnmount(() => {
                   <button class="btn btn-xs" :disabled="togglingSchedId === j.id" @click="toggleSchedule(j)">
                     {{ j.enabled ? '暂停' : '启用' }}
                   </button>
-                  <button class="btn btn-ghost btn-xs" @click="removeSchedule(j)">
+                  <button class="btn btn-ghost btn-xs" :disabled="deletingSchedId === j.id" @click="removeSchedule(j)">
                     <Trash2 class="h-3 w-3" />
                   </button>
                 </div>
@@ -790,6 +818,31 @@ onBeforeUnmount(() => {
             </tr>
           </tbody>
         </table>
+      </div>
+      <div
+        v-if="filtered.length > 0"
+        class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] bg-[var(--surface-alt)] px-5 py-3 text-xs text-[var(--muted)]"
+      >
+        <div class="flex items-center gap-2.5">
+          <span class="tabular-nums">第 {{ taskPage }} / {{ taskTotalPages }} 页 · 共 {{ filtered.length }} 项</span>
+          <AppSelect
+            v-model="taskPageSize"
+            :options="[
+              { value: 20, label: '20 条/页' },
+              { value: 50, label: '50 条/页' },
+              { value: 100, label: '100 条/页' },
+            ]"
+            size="xs"
+            fit
+            align="right"
+            tabular
+            @change="taskPage = 1"
+          />
+        </div>
+        <div class="flex gap-2">
+          <button class="btn btn-xs" :disabled="taskPage <= 1" @click="taskPage--">上一页</button>
+          <button class="btn btn-xs" :disabled="taskPage >= taskTotalPages" @click="taskPage++">下一页</button>
+        </div>
       </div>
     </div>
 
@@ -898,6 +951,9 @@ onBeforeUnmount(() => {
             ]"
             class="!w-44"
           />
+          <button v-if="hasTaskFilters" class="btn btn-ghost btn-xs" @click="resetTaskFilters">
+            重置筛选
+          </button>
         </div>
         <span class="tabular-nums text-xs text-[var(--muted)]">共 {{ filtered.length }} 条任务</span>
       </div>
@@ -921,7 +977,7 @@ onBeforeUnmount(() => {
             <tr v-if="filtered.length === 0">
               <td colspan="7" class="py-12 text-center text-xs text-[var(--muted)]">暂无匹配的任务记录</td>
             </tr>
-            <tr v-for="t in filtered" :key="t.id">
+            <tr v-for="t in taskPageRows" :key="t.id">
               <td class="font-medium text-[var(--ink)]">{{ t.name }}</td>
               <td><span class="badge badge-gray">{{ taskKindName(t.kind) }}</span></td>
               <td><span class="badge" :class="statusBadgeClass(t.status)">{{ t.status }}</span></td>
@@ -943,6 +999,7 @@ onBeforeUnmount(() => {
                   <button
                     v-if="canMutateTask(t) && store.role !== 'support'"
                     class="btn btn-xs"
+                    :disabled="taskActionBusyId === t.id"
                     title="一键克隆参数重新执行"
                     @click="cloneTask(t.id)"
                   >
@@ -958,6 +1015,7 @@ onBeforeUnmount(() => {
                       !['auto_reply', 'direct_watch', 'direct_keyword', 'channel_relay'].includes(t.kind)
                     "
                     class="btn btn-xs"
+                    :disabled="taskActionBusyId === t.id"
                     title="仅重跑明确失败的条目"
                     @click="retryFailed(t.id)"
                   >
@@ -967,6 +1025,7 @@ onBeforeUnmount(() => {
                   <button
                     v-if="canMutateTask(t) && ['执行中', '正在停止'].includes(t.status)"
                     class="btn btn-danger btn-xs"
+                    :disabled="taskActionBusyId === t.id"
                     @click="stop(t.id)"
                   >
                     停止
@@ -974,6 +1033,7 @@ onBeforeUnmount(() => {
                   <button
                     v-else-if="canMutateTask(t) && t.status !== '已完成'"
                     class="btn btn-primary btn-xs"
+                    :disabled="taskActionBusyId === t.id"
                     @click="resume(t.id)"
                   >
                     继续
@@ -981,6 +1041,7 @@ onBeforeUnmount(() => {
                   <button
                     v-if="canMutateTask(t) && !['执行中', '正在停止'].includes(t.status)"
                     class="btn btn-ghost btn-xs"
+                    :disabled="taskActionBusyId === t.id"
                     @click="del(t.id)"
                   >
                     删除
@@ -990,6 +1051,31 @@ onBeforeUnmount(() => {
             </tr>
           </tbody>
         </table>
+      </div>
+      <div
+        v-if="filtered.length > 0"
+        class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] bg-[var(--surface-alt)] px-5 py-3 text-xs text-[var(--muted)]"
+      >
+        <div class="flex items-center gap-2.5">
+          <span class="tabular-nums">第 {{ taskPage }} / {{ taskTotalPages }} 页 · 共 {{ filtered.length }} 项</span>
+          <AppSelect
+            v-model="taskPageSize"
+            :options="[
+              { value: 20, label: '20 条/页' },
+              { value: 50, label: '50 条/页' },
+              { value: 100, label: '100 条/页' },
+            ]"
+            size="xs"
+            fit
+            align="right"
+            tabular
+            @change="taskPage = 1"
+          />
+        </div>
+        <div class="flex gap-2">
+          <button class="btn btn-xs" :disabled="taskPage <= 1" @click="taskPage--">上一页</button>
+          <button class="btn btn-xs" :disabled="taskPage >= taskTotalPages" @click="taskPage++">下一页</button>
+        </div>
       </div>
     </div>
 

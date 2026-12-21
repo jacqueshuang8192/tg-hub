@@ -17117,3 +17117,70 @@ fn test_round102_frozen_error_classification_and_resume_skip() {
     assert!(!is_resume_skipped_item_state("失败"));
     assert!(!is_resume_skipped_item_state("连接超时"));
 }
+
+#[test]
+fn test_round103_lead_pool_search_matches_last_variant_and_source_group() {
+    use crate::models::LeadPoolEntry;
+    use crate::storage::{Storage, now_str};
+
+    let tmp = std::env::temp_dir().join(format!("tg_r103_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Storage::open(
+        tmp.join("db.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let now = now_str();
+
+    storage
+        .upsert_leads(&[
+            LeadPoolEntry {
+                user_id: 901031,
+                username: "alice_vip".into(),
+                name: "Alice".into(),
+                phone: String::new(),
+                source_group: "DeFi 鲸鱼群".into(),
+                source: "active_sender".into(),
+                last_seen_label: "近期在线".into(),
+                is_premium: true,
+                tag: "VIP".into(),
+                status: "contacted".into(),
+                note: "已报价".into(),
+                follow_up_count: 1,
+                last_contacted_at: now.clone(),
+                last_variant: "变体 #2: 限时早鸟方案".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+            LeadPoolEntry {
+                user_id: 901032,
+                username: "bob_std".into(),
+                name: "Bob".into(),
+                phone: String::new(),
+                source_group: "跨境出海群".into(),
+                source: "member".into(),
+                last_seen_label: "一周内".into(),
+                is_premium: false,
+                tag: "普通".into(),
+                status: "new".into(),
+                note: String::new(),
+                follow_up_count: 0,
+                last_contacted_at: String::new(),
+                last_variant: "主文案".into(),
+                created_at: now.clone(),
+                updated_at: now,
+            },
+        ])
+        .unwrap();
+
+    let by_variant = storage.list_leads(None, None, Some("早鸟方案"), 50).unwrap();
+    assert_eq!(by_variant.len(), 1);
+    assert_eq!(by_variant[0].user_id, 901031);
+
+    let by_source = storage.list_leads(None, None, Some("跨境出海群"), 50).unwrap();
+    assert_eq!(by_source.len(), 1);
+    assert_eq!(by_source[0].user_id, 901032);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

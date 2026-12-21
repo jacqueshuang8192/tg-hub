@@ -61,6 +61,13 @@ export interface GroupDirPresetFilter {
   tag?: string
 }
 
+export interface LeadsPresetFilter {
+  tab?: 'scrape' | 'pool'
+  status?: 'all' | import('../api/client').LeadCrmStatus
+  search?: string
+  tag?: string
+}
+
 let toastSeq = 0
 let sse: EventSource | null = null
 let sseWasDisconnected = false
@@ -146,6 +153,10 @@ export const store = reactive({
   logsPresetFilter: null as LogsPresetFilter | null,
   /** 由「运营驾驶舱」智能死群诊断钻取到「群组资产库」的一次性预置筛选条件 */
   groupDirPresetFilter: null as GroupDirPresetFilter | null,
+  /** 由「运营驾驶舱」CRM 漏斗 / 来源群 ROI / 话术 A/B 榜钻取到「线索 CRM」的一次性预置筛选条件 */
+  leadsPresetFilter: null as LeadsPresetFilter | null,
+  /** 由「运营驾驶舱」自动回复命中榜钻取到「自动回复规则」的一次性搜索关键词 */
+  autoReplyPresetSearch: '' as string,
   confirmDialog: null as ConfirmOptions | null,
 })
 
@@ -191,6 +202,8 @@ export function clearSessionState() {
   store.accountsPresetFilter = null
   store.logsPresetFilter = null
   store.groupDirPresetFilter = null
+  store.leadsPresetFilter = null
+  store.autoReplyPresetSearch = ''
   if (confirmResolver) {
     confirmResolver(false)
     confirmResolver = null

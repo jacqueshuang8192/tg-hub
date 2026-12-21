@@ -98,6 +98,9 @@ const batchTag = ref('')
 const batchBusy = ref(false)
 const savingNote = ref(false)
 const clearingPool = ref(false)
+const removingLeadId = ref<number | null>(null)
+const poolPage = ref(1)
+const poolPageSize = ref(20)
 const knownPoolTags = ref<{ tag: string; count: number }[]>([])
 const editingNoteLead = ref<LeadPoolEntry | null>(null)
 const editingNoteDraft = ref('')
@@ -167,14 +170,79 @@ const selectedPoolEntries = computed(() =>
   poolEntries.value.filter((e) => selectedPoolIds.value.has(e.user_id)),
 )
 
+const poolTotalPages = computed(() =>
+  Math.max(1, Math.ceil(poolEntries.value.length / poolPageSize.value)),
+)
+watch(poolTotalPages, (tp) => {
+  if (poolPage.value > tp) poolPage.value = tp
+})
+const poolPageRows = computed(() => {
+  const start = (poolPage.value - 1) * poolPageSize.value
+  return poolEntries.value.slice(start, start + poolPageSize.value)
+})
+
+const hasActivePoolFilters = computed(
+  () =>
+    Boolean(
+      poolTagFilter.value.trim() ||
+        poolSearch.value.trim() ||
+        poolStatusFilter.value !== 'all' ||
+        poolSilentHours.value > 0 ||
+        poolMaxFollowups.value >= 0 ||
+        poolExcludeDedup.value ||
+        poolPremiumOnly.value ||
+        poolRequireUsername.value,
+    ),
+)
+
+function resetPoolFilters() {
+  poolTagFilter.value = ''
+  poolSearch.value = ''
+  poolStatusFilter.value = 'all'
+  poolSilentHours.value = 0
+  poolMaxFollowups.value = -1
+  poolExcludeDedup.value = false
+  poolPremiumOnly.value = false
+  poolRequireUsername.value = false
+  poolPage.value = 1
+  loadLeadPool(false)
+}
+
+function consumeLeadsPresetFilter(): boolean {
+  const preset = store.leadsPresetFilter
+  if (!preset) return false
+  store.leadsPresetFilter = null
+  if (preset.tab) activeTab.value = preset.tab
+  poolStatusFilter.value = preset.status ?? 'all'
+  poolSearch.value = preset.search ?? ''
+  poolTagFilter.value = preset.tag ?? ''
+  poolSilentHours.value = 0
+  poolMaxFollowups.value = -1
+  poolExcludeDedup.value = false
+  poolPremiumOnly.value = false
+  poolRequireUsername.value = false
+  poolPage.value = 1
+  loadLeadPool(false)
+  return true
+}
+
 onMounted(() => {
   if (store.leadScrapeDraftGroups.length > 0) {
     pickedGroups.value = [...store.leadScrapeDraftGroups]
     store.leadScrapeDraftGroups = []
     activeTab.value = 'scrape'
   }
-  loadLeadPool(true)
+  if (!consumeLeadsPresetFilter()) {
+    loadLeadPool(true)
+  }
 })
+
+watch(
+  () => store.leadsPresetFilter,
+  (val) => {
+    if (val) consumeLeadsPresetFilter()
+  },
+)
 
 function onPickGroups(list: BroadcastTarget[]) {
   if (list.length === 0) {
@@ -298,6 +366,7 @@ async function loadLeadPool(silent = false) {
     })
     if (reqSeq !== poolLoadSeq) return
     poolEntries.value = res.entries
+    poolPage.value = 1
     poolTotal.value = res.total
     if (res.funnel) funnel.value = res.funnel
     // 当未按标签筛选时更新标签分布统计，避免点击某个标签芯片后其它标签芯片消失
@@ -339,18 +408,31 @@ function togglePoolRow(uid: number) {
   selectedPoolIds.value = next
 }
 
-const allPoolVisibleSelected = computed(
-  () => poolEntries.value.length > 0 && poolEntries.value.every((e) => selectedPoolIds.value.has(e.user_id)),
+const allPoolPageSelected = computed(
+  () => poolPageRows.value.length > 0 && poolPageRows.value.every((e) => selectedPoolIds.value.has(e.user_id)),
 )
 
-function toggleAllPoolRows() {
+function toggleCurrentPoolPage() {
   const next = new Set(selectedPoolIds.value)
-  if (allPoolVisibleSelected.value) {
-    for (const e of poolEntries.value) next.delete(e.user_id)
+  if (allPoolPageSelected.value) {
+    for (const e of poolPageRows.value) next.delete(e.user_id)
   } else {
-    for (const e of poolEntries.value) next.add(e.user_id)
+    for (const e of poolPageRows.value) next.add(e.user_id)
   }
   selectedPoolIds.value = next
+}
+
+function selectAllPoolEntries() {
+  const next = new Set(selectedPoolIds.value)
+  for (const e of poolEntries.value) next.add(e.user_id)
+  selectedPoolIds.value = next
+}
+
+function quickFilterPoolSearch(val: string) {
+  const clean = val.trim()
+  if (!clean) return
+  poolSearch.value = poolSearch.value.trim() === clean ? '' : clean
+  loadLeadPool(false)
 }
 
 async function updateLeadStatus(e: LeadPoolEntry, nextStatus: LeadCrmStatus) {
@@ -488,6 +570,8 @@ function clickPoolTagChip(tag: string) {
 }
 
 async function removePoolLead(uid: number) {
+  if (removingLeadId.value === uid) return
+  removingLeadId.value = uid
   try {
     const res = await api.deleteLeadPool([uid])
     poolEntries.value = poolEntries.value.filter((x) => x.user_id !== uid)
@@ -499,6 +583,8 @@ async function removePoolLead(uid: number) {
     toast(`已从线索池移除 ${uid}`, 'info')
   } catch (e: any) {
     toast(e.message || '移除失败', 'error')
+  } finally {
+    if (removingLeadId.value === uid) removingLeadId.value = null
   }
 }
 
@@ -906,6 +992,31 @@ function activityBadgeClass(label?: string): string {
             </tbody>
           </table>
         </div>
+        <div
+          v-if="poolEntries.length > 0"
+          class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] bg-[var(--surface-alt)] px-5 py-3 text-xs text-[var(--muted)]"
+        >
+          <div class="flex items-center gap-2.5">
+            <span class="tabular-nums">第 {{ poolPage }} / {{ poolTotalPages }} 页 · 当前结果 {{ poolEntries.length }} 条</span>
+            <AppSelect
+              v-model="poolPageSize"
+              :options="[
+                { value: 20, label: '20 条/页' },
+                { value: 50, label: '50 条/页' },
+                { value: 100, label: '100 条/页' },
+              ]"
+              size="xs"
+              fit
+              align="right"
+              tabular
+              @change="poolPage = 1"
+            />
+          </div>
+          <div class="flex gap-2">
+            <button class="btn btn-xs" :disabled="poolPage <= 1" @click="poolPage--">上一页</button>
+            <button class="btn btn-xs" :disabled="poolPage >= poolTotalPages" @click="poolPage++">下一页</button>
+          </div>
+        </div>
       </div>
     </template>
 
@@ -993,8 +1104,8 @@ function activityBadgeClass(label?: string): string {
                 <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
                 <input
                   v-model="poolSearch"
-                  class="input !w-48 !py-1 !pl-8 !text-xs"
-                  placeholder="搜 @用户名 / 昵称 / 备注…"
+                  class="input !w-52 !py-1 !pl-8 !text-xs"
+                  placeholder="搜 @用户名 / 来源群 / 变体 / 备注…"
                   @keyup.enter="loadLeadPool(false)"
                 />
               </div>
@@ -1030,6 +1141,17 @@ function activityBadgeClass(label?: string): string {
               <button class="btn btn-xs" :disabled="poolLoading" @click="loadLeadPool(false)">
                 <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': poolLoading }" />
                 查询
+              </button>
+              <button v-if="hasActivePoolFilters" class="btn btn-ghost btn-xs" @click="resetPoolFilters">
+                重置筛选
+              </button>
+              <button
+                v-if="poolEntries.length > poolPageRows.length && selectedPoolEntries.length < poolEntries.length"
+                type="button"
+                class="cursor-pointer text-xs font-medium text-[var(--accent)] hover:underline"
+                @click="selectAllPoolEntries"
+              >
+                全选结果 ({{ poolEntries.length }})
               </button>
               <span class="text-xs text-[var(--muted)] tabular-nums">
                 展示 {{ poolEntries.length }} / 总计 {{ poolTotal }} 条
@@ -1186,8 +1308,9 @@ function activityBadgeClass(label?: string): string {
                 <th class="w-9">
                   <input
                     type="checkbox"
-                    :checked="allPoolVisibleSelected"
-                    @change="toggleAllPoolRows"
+                    :checked="allPoolPageSelected"
+                    title="全选/取消当前页"
+                    @change="toggleCurrentPoolPage"
                   />
                 </th>
                 <th>客户（@用户名 / 昵称）</th>
@@ -1204,7 +1327,7 @@ function activityBadgeClass(label?: string): string {
                   当前筛选条件下暂无线索记录。
                 </td>
               </tr>
-              <tr v-for="e in poolEntries" :key="e.user_id">
+              <tr v-for="e in poolPageRows" :key="e.user_id">
                 <td>
                   <input
                     type="checkbox"
@@ -1247,16 +1370,31 @@ function activityBadgeClass(label?: string): string {
                   </div>
                 </td>
                 <td>
-                  <div class="max-w-[160px] truncate text-xs text-[var(--ink-secondary)]">
-                    {{ e.source_group || '—' }}
-                  </div>
+                  <button
+                    v-if="e.source_group"
+                    type="button"
+                    class="block max-w-[160px] cursor-pointer truncate text-left text-xs text-[var(--ink-secondary)] transition hover:text-[var(--accent)] hover:underline"
+                    :title="`点击筛选来源群「${e.source_group}」`"
+                    @click="quickFilterPoolSearch(e.source_group)"
+                  >
+                    {{ e.source_group }}
+                  </button>
+                  <div v-else class="text-xs text-[var(--muted)]">—</div>
                   <span class="badge mt-0.5" :class="activityBadgeClass(e.last_seen_label)">
                     {{ e.last_seen_label || '未知' }}
                   </span>
                 </td>
                 <td class="max-w-[220px]">
                   <div class="flex flex-wrap items-center gap-1">
-                    <span v-if="e.tag" class="badge badge-amber">#{{ e.tag }}</span>
+                    <button
+                      v-if="e.tag"
+                      type="button"
+                      class="badge badge-amber cursor-pointer transition hover:opacity-80"
+                      :title="`点击筛选标签 #${e.tag}`"
+                      @click="clickPoolTagChip(e.tag)"
+                    >
+                      #{{ e.tag }}
+                    </button>
                     <span v-if="e.note" class="truncate text-xs text-[var(--ink-secondary)]" :title="e.note">
                       {{ e.note }}
                     </span>
@@ -1282,12 +1420,43 @@ function activityBadgeClass(label?: string): string {
                     <button class="btn btn-xs" title="编辑标签与跟进备注" @click="openNoteEditor(e)">
                       <Pencil class="h-3 w-3" />
                     </button>
-                    <button class="btn btn-ghost btn-xs" @click="removePoolLead(e.user_id)">移除</button>
+                    <button
+                      class="btn btn-ghost btn-xs"
+                      :disabled="removingLeadId === e.user_id"
+                      @click="removePoolLead(e.user_id)"
+                    >
+                      移除
+                    </button>
                   </div>
                 </td>
               </tr>
             </tbody>
           </table>
+        </div>
+        <div
+          v-if="poolEntries.length > 0"
+          class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] bg-[var(--surface-alt)] px-5 py-3 text-xs text-[var(--muted)]"
+        >
+          <div class="flex items-center gap-2.5">
+            <span class="tabular-nums">第 {{ poolPage }} / {{ poolTotalPages }} 页 · 当前结果 {{ poolEntries.length }} 条</span>
+            <AppSelect
+              v-model="poolPageSize"
+              :options="[
+                { value: 20, label: '20 条/页' },
+                { value: 50, label: '50 条/页' },
+                { value: 100, label: '100 条/页' },
+              ]"
+              size="xs"
+              fit
+              align="right"
+              tabular
+              @change="poolPage = 1"
+            />
+          </div>
+          <div class="flex gap-2">
+            <button class="btn btn-xs" :disabled="poolPage <= 1" @click="poolPage--">上一页</button>
+            <button class="btn btn-xs" :disabled="poolPage >= poolTotalPages" @click="poolPage++">下一页</button>
+          </div>
         </div>
       </div>
     </template>
@@ -1333,7 +1502,9 @@ function activityBadgeClass(label?: string): string {
         </div>
         <div class="flex justify-end gap-2 pt-1">
           <button class="btn" @click="editingNoteLead = null">取消</button>
-          <button class="btn btn-primary" @click="saveNoteEditor">保存</button>
+          <button class="btn btn-primary" :disabled="savingNote" @click="saveNoteEditor">
+            {{ savingNote ? '保存中…' : '保存' }}
+          </button>
         </div>
       </div>
     </div>

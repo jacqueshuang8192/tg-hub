@@ -326,10 +326,11 @@ location ^~ / {
 ### 2. 日常提交代码后的一键升级流程
 
 1. 本地改完代码推送到 GitHub `main`（或打 `v*` Tag），等待 GitHub Actions 自动推送新镜像到 `ghcr.io/jacqueshuang8192/tg-hub:latest`。
-2. 在 1Panel **「容器 → 编排」** 找到 `tg-hub`：
+2. （可选，大版本维护推荐）先在 Web **「定时与恢复 → 定时计划任务」** 点击 **「全部暂停」**（或调用 `POST /api/schedules/batch-toggle` 传 `{"enabled":false}`）进入维护窗口，避免升级重启前后瞬间触发大规模定时任务。
+3. 在 1Panel **「容器 → 编排」** 找到 `tg-hub`：
    - 点击 **「拉取镜像」**（或在编排编辑页勾选重新拉取镜像并点击 **「确认 / 更新」**）；
    - 容器会自动优雅停机（服务端会立即断开在线 SSE、保存任务断点并完成 SQLite WAL 刷盘）后以新镜像启动。
-3. 查看容器日志与 `/api/health` 确认升级完成。
+4. 查看容器日志与 `/api/health` 确认升级完成，若此前暂停了定时计划再一键 **「全部启用」** 恢复即可。
 
 ### 3. 监控采集与 Open API / Webhook 对接
 

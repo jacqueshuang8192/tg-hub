@@ -2381,9 +2381,9 @@ impl SqliteStore {
         if let Some(kw) = q_f {
             let pat = escape_like_pattern(kw);
             sql.push_str(
-                " AND (CAST(user_id AS TEXT) LIKE ? ESCAPE '!' OR username LIKE ? ESCAPE '!' OR name LIKE ? ESCAPE '!' OR source_group LIKE ? ESCAPE '!' OR tag LIKE ? ESCAPE '!' OR note LIKE ? ESCAPE '!')",
+                " AND (CAST(user_id AS TEXT) LIKE ? ESCAPE '!' OR username LIKE ? ESCAPE '!' OR name LIKE ? ESCAPE '!' OR source_group LIKE ? ESCAPE '!' OR tag LIKE ? ESCAPE '!' OR note LIKE ? ESCAPE '!' OR last_variant LIKE ? ESCAPE '!')",
             );
-            for _ in 0..6 {
+            for _ in 0..7 {
                 dyn_params.push(rusqlite::types::Value::Text(pat.clone()));
             }
         }
