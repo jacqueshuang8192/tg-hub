@@ -31189,3 +31189,357 @@ async fn test_r185_kick_device_hash_validation_and_http_guard() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r186_history_api_prevalidation_blank_guards_and_filename_sanitize() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, Query, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+
+    use crate::api::AppState;
+    use crate::api::history::{
+        AutoAssignInboxReq, AutoAssignItem, DeleteInboxNoteQuery, DeleteMsgQuery, EditMsgReq,
+        ExportMessagesQuery, HandoverInboxReq, ListMessagesQuery, MarkReadReq, MediaQuery,
+        ResolveDialogReq, SendReplyReq, TranslateInboxReq, UnifiedInboxQuery,
+        auto_assign_inbox_dialogs, delete_inbox_note, delete_message, edit_message,
+        export_messages, get_message_media, handover_inbox_dialogs, list_messages, mark_read,
+        resolve_dialog, send_message, translate_inbox_text, unified_inbox,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::{HistoryClientPool, sanitize_upload_filename};
+
+    // 1. sanitize_upload_filename 清洗路径穿越、控制字符与纯点号
+    assert_eq!(
+        sanitize_upload_filename("../../etc/evil\r\n.png", "fallback.bin"),
+        "evil.png"
+    );
+    assert_eq!(
+        sanitize_upload_filename("C:\\Users\\demo\\发票 2026.pdf", "fallback.bin"),
+        "发票 2026.pdf"
+    );
+    assert_eq!(
+        sanitize_upload_filename("   ...  ", "attachment.bin"),
+        "attachment.bin"
+    );
+    assert_eq!(
+        sanitize_upload_filename("\n\t", "image.jpg"),
+        "image.jpg"
+    );
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r186_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18186,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "r186-jwt-secret-0123456789abcdef".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 25,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    assert!(history_pool.evict("nonexistent").await);
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 2. 前置参数校验：全部在查账号 / 建连前直接返回 400（而非 404）
+    assert_eq!(
+        list_messages(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Path("missing".into()),
+            Query(ListMessagesQuery {
+                dialog_id: 0,
+                access_hash: None,
+                limit: Some(20),
+                offset_id: 0,
+                min_id: 0,
+                q: None,
+                date_from: None,
+                date_to: None,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        list_messages(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Path("missing".into()),
+            Query(ListMessagesQuery {
+                dialog_id: 1001,
+                access_hash: None,
+                limit: Some(20),
+                offset_id: 0,
+                min_id: 0,
+                q: None,
+                date_from: Some(2000),
+                date_to: Some(1000),
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        export_messages(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Path("missing".into()),
+            Query(ExportMessagesQuery {
+                dialog_id: 1001,
+                access_hash: None,
+                format: "txt".into(),
+                limit: Some(100),
+                q: None,
+                date_from: Some(5000),
+                date_to: Some(1000),
+                title: None,
+            }),
+        )
+        .await
+        .err()
+        .unwrap()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        mark_read(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Path("missing".into()),
+            Json(MarkReadReq {
+                dialog_id: 0,
+                access_hash: None,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        resolve_dialog(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Path("missing".into()),
+            Json(ResolveDialogReq {
+                username: " @ab ".into(),
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        delete_message(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Path(("missing".into(), 0)),
+            Query(DeleteMsgQuery {
+                dialog_id: 1001,
+                access_hash: None,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        edit_message(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Path(("missing".into(), -5)),
+            Json(EditMsgReq {
+                dialog_id: 1001,
+                access_hash: None,
+                text: "hello".into(),
+                dialog_title: String::new(),
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        send_message(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Path("missing".into()),
+            Json(SendReplyReq {
+                dialog_id: 0,
+                access_hash: None,
+                text: "hello".into(),
+                reply_to_id: None,
+                dialog_title: String::new(),
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        get_message_media(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Path(("missing".into(), 0)),
+            Query(MediaQuery {
+                dialog_id: 1001,
+                access_hash: None,
+                download: false,
+            }),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        delete_inbox_note(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Query(DeleteInboxNoteQuery {
+                account_id: "   ".into(),
+                dialog_id: 1001,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 3. 空白筛选防越界扩散 & 空有效项防护
+    assert_eq!(
+        unified_inbox(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Query(UnifiedInboxQuery {
+                unread_only: false,
+                private_only: true,
+                account_ids: Some(" ,  , ".into()),
+                tag: None,
+                limit_per_account: None,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        auto_assign_inbox_dialogs(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(AutoAssignInboxReq {
+                items: vec![AutoAssignItem {
+                    account_id: "   ".into(),
+                    dialog_id: 0,
+                }],
+                agent_usernames: vec![],
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        handover_inbox_dialogs(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(HandoverInboxReq {
+                from_assignee: "admin".into(),
+                mode: "resolve".into(),
+                to_assignee: String::new(),
+                include_resolved: false,
+                account_ids: vec!["   ".into(), "".into()],
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 4. translate_inbox_text 保持 8192 外层上限（与 R120 契约兼容），且 send_message 在查账号前拦截超长 UTF-16
+    assert_eq!(
+        translate_inbox_text(
+            State(state.clone()),
+            Json(TranslateInboxReq {
+                text: "a".repeat(8193),
+                target_lang: "en".into(),
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

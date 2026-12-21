@@ -51,15 +51,24 @@ const leaveEstimateLabel = computed(() => {
 async function startLeave() {
   if (starting.value) return
   if (targets.value.length === 0) return toast('请先选择需要退出的群组 / 频道', 'error')
+  const iv = Number(interval.value)
+  if (!Number.isFinite(iv) || iv < 1 || iv > 86400) {
+    return toast('基础退群间隔需在 1–86400 秒之间', 'error')
+  }
   const maxVal =
     intervalMax.value === '' || intervalMax.value === null ? null : Number(intervalMax.value)
-  if (maxVal !== null && Number.isFinite(maxVal) && maxVal > 0 && maxVal < Number(interval.value)) {
-    return toast('退群间隔随机上限不能小于基础退群间隔', 'error')
+  if (maxVal !== null) {
+    if (!Number.isFinite(maxVal) || maxVal < 0 || maxVal > 86400) {
+      return toast('退群间隔随机上限需在 1–86400 秒之间', 'error')
+    }
+    if (maxVal > 0 && maxVal < iv) {
+      return toast('退群间隔随机上限不能小于基础退群间隔', 'error')
+    }
   }
   const ivText =
-    maxVal && maxVal > Number(interval.value)
-      ? `${interval.value} ~ ${maxVal} 秒随机`
-      : `${interval.value} 秒`
+    maxVal && maxVal > iv
+      ? `${iv} ~ ${maxVal} 秒随机`
+      : `${iv} 秒`
   const ok = await askConfirm({
     title: '确认执行批量退群',
     message: `将退出 ${targets.value.length} 个目标，每次退群后间隔 ${ivText}。\n退出后重新加入可能需要邀请或审核；当前账号为群主的群会自动跳过。`,
@@ -72,7 +81,7 @@ async function startLeave() {
     const task = await api.startLeaveTask({
       name: taskName.value.trim() || undefined,
       targets: targets.value,
-      interval: Number(interval.value),
+      interval: iv,
       interval_max: maxVal && maxVal > 0 ? maxVal : null,
     })
     targets.value = []

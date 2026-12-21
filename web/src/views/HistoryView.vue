@@ -704,6 +704,11 @@ async function openDialog(d: DialogSummary) {
 
 async function loadMessages(reset = true) {
   if (!selectedAccountId.value || !activeDialog.value) return
+  const { date_from, date_to } = resolveTimeBounds()
+  if (date_from !== null && date_to !== null && date_from > date_to) {
+    toast('开始时间不能晚于结束时间', 'error')
+    return
+  }
   if (reset) {
     loadingMessages.value = true
     messageError.value = ''
@@ -719,7 +724,6 @@ async function loadMessages(reset = true) {
   const reqAccountId = selectedAccountId.value
   const reqDialogId = activeDialog.value.dialog_id
   const prevHeight = scrollBox.value?.scrollHeight ?? 0
-  const { date_from, date_to } = resolveTimeBounds()
 
   try {
     const page = await api.listAccountMessages(reqAccountId, {
@@ -781,6 +785,9 @@ const exportingMessages = ref(false)
 async function exportCurrent(format: 'txt' | 'json') {
   if (exportingMessages.value || !selectedAccountId.value || !activeDialog.value) return
   const { date_from, date_to } = resolveTimeBounds()
+  if (date_from !== null && date_to !== null && date_from > date_to) {
+    return toast('开始时间不能晚于结束时间', 'error')
+  }
   const url = api.buildExportMessagesUrl(selectedAccountId.value, {
     dialog_id: activeDialog.value.dialog_id,
     access_hash: activeDialog.value.access_hash,

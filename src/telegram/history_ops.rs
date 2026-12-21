@@ -397,21 +397,29 @@ impl HistoryClientPool {
         build_peer_ref(dialog_id, access_hash)
     }
 
-    /// 安全逐出空闲连接（若该账号当前有活跃后台任务租约则保留，防止误拆正在运行的共享连接）。
-    pub async fn evict(&self, account_id: &str) {
-        let mut map = self.inner.lock().await;
-        if let Some(entry) = map.get(account_id) {
-            if !Self::is_entry_busy(entry) {
-                map.remove(account_id);
+    /// 安全逐出空闲或已断线的连接（若该账号当前有活跃且存活的后台任务租约则保留，防止误拆正在运行的共享连接并触发 `AUTH_KEY_DUPLICATED`）。
+    /// 返回 `true` 表示连接已逐出或本就不在池中；返回 `false` 表示该账号正由存活后台任务持有而被保护保留。
+    pub async fn evict(&self, account_id: &str) -> bool {
+        let mut evicted = true;
+        {
+            let mut map = self.inner.lock().await;
+            if let Some(entry) = map.get(account_id) {
+                if !Self::is_entry_busy(entry) || !entry.managed.is_alive() {
+                    map.remove(account_id);
+                } else {
+                    evicted = false;
+                }
             }
         }
-        drop(map);
-        let mut locks = self.connect_locks.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(l) = locks.get(account_id) {
-            if Arc::strong_count(l) == 1 {
-                locks.remove(account_id);
+        if evicted {
+            let mut locks = self.connect_locks.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(l) = locks.get(account_id) {
+                if Arc::strong_count(l) == 1 {
+                    locks.remove(account_id);
+                }
             }
         }
+        evicted
     }
 
     /// 强制驱逐指定账号连接（用于手动重连、删除账号、代理变更或检测到登录失效/连接损坏）。
@@ -1091,6 +1099,11 @@ pub async fn fetch_dialog_messages(
     peer_ref: PeerRef,
     q: &HistoryQuery,
 ) -> AppResult<MessagesPage> {
+    if let (Some(from), Some(to)) = (q.date_from, q.date_to) {
+        if from > to {
+            return Err(AppError::bad_request("开始时间不能晚于结束时间"));
+        }
+    }
     let limit = q.limit.clamp(1, 2000);
     let want_more_check = limit + 1;
 
@@ -1271,6 +1284,22 @@ pub(crate) fn is_telegram_sendable_photo(bytes: &[u8]) -> bool {
     big <= small.saturating_mul(20)
 }
 
+/// 清洗客户端上传附件的原始文件名：剥离目录路径与控制字符并截断长度，防止路径伪造或审计日志换行注入。
+pub(crate) fn sanitize_upload_filename(raw: &str, fallback: &str) -> String {
+    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let cleaned: String = leaf
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | '\0'))
+        .take(120)
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.');
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
 /// Send a photo OR generic document/file (with optional caption and quote-reply) inside a dialog.
 pub async fn send_dialog_media(
     client: &Client,
@@ -1294,15 +1323,14 @@ pub async fn send_dialog_media(
         return Err(AppError::bad_request("附件配文不能超过 1024 字符单位"));
     }
 
-    let upload_name = if filename.trim().is_empty() {
+    let upload_name = sanitize_upload_filename(
+        filename,
         if is_image {
-            "image.jpg".to_string()
+            "image.jpg"
         } else {
-            "attachment.bin".to_string()
-        }
-    } else {
-        filename.trim().to_string()
-    };
+            "attachment.bin"
+        },
+    );
     let mut cursor = Cursor::new(bytes);
     let uploaded = tokio::time::timeout(
         Duration::from_secs(45),

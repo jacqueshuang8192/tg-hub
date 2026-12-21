@@ -141,7 +141,7 @@ pub async fn save_settings(
         if let Ok(accounts) = state.storage.list_accounts() {
             for acc in accounts {
                 if acc.connection.mode == ConnectionMode::Global {
-                    state.history_pool.force_evict(&acc.id).await;
+                    let _ = state.history_pool.evict(&acc.id).await;
                 }
             }
         }

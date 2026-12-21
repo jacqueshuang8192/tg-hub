@@ -291,7 +291,7 @@ pub async fn import_proxies(
 
     let synced_count = synced_accounts.len();
     for acc in &synced_accounts {
-        state.history_pool.force_evict(&acc.id).await;
+        let _ = state.history_pool.evict(&acc.id).await;
         state.tasks.emit_account(acc);
     }
 
@@ -798,7 +798,7 @@ pub async fn assign_proxies_from_pool(
 
     let updated = updated_accounts.len();
     for acc in &updated_accounts {
-        state.history_pool.force_evict(&acc.id).await;
+        let _ = state.history_pool.evict(&acc.id).await;
         state.tasks.emit_account(acc);
     }
 
@@ -932,7 +932,7 @@ pub async fn replace_failed_proxies(
 
     let replaced = migrated_accounts.len();
     for acc in &migrated_accounts {
-        state.history_pool.force_evict(&acc.id).await;
+        let _ = state.history_pool.evict(&acc.id).await;
         state.tasks.emit_account(acc);
     }
 
@@ -1137,7 +1137,7 @@ pub async fn rebalance_overloaded_proxies(
 
     let rebalanced = migrated_accounts.len();
     for acc in &migrated_accounts {
-        state.history_pool.force_evict(&acc.id).await;
+        let _ = state.history_pool.evict(&acc.id).await;
         state.tasks.emit_account(acc);
     }
 

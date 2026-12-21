@@ -243,7 +243,7 @@ pub async fn update_connection(
     acc.connection = conn;
     acc.updated_at = now_str();
     state.storage.upsert_account(&acc)?;
-    state.history_pool.force_evict(&acc.id).await;
+    let _ = state.history_pool.evict(&acc.id).await;
     state.tasks.emit_account(&acc);
     state.tasks.append_audit_log(
         &acc.phone,
@@ -366,9 +366,9 @@ pub async fn batch_update_connection(
         _ => return Err(AppError::bad_request("不支持的批量分配模式")),
     };
 
-    // 立即逐出历史聊天连接池中的旧连接并广播 SSE，确保新代理配置马上生效
+    // 立即安全逐出历史聊天连接池中的空闲旧连接并广播 SSE（运行中后台任务持有的活跃连接保持受保护，防止并发双连）
     for acc in &updated_accounts {
-        state.history_pool.force_evict(&acc.id).await;
+        let _ = state.history_pool.evict(&acc.id).await;
         state.tasks.emit_account(acc);
     }
 

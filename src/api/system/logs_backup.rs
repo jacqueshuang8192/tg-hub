@@ -508,12 +508,12 @@ pub async fn restore_backup_zip(
     .await
     .map_err(|e| AppError::internal(format!("后台恢复备份线程异常: {e}")))??;
 
-    // 若备份中包含全局设置，可能变更了全局代理配置，立即逐出跟随全局代理的聊天连接池会话
+    // 若备份中包含全局设置，可能变更了全局代理配置，安全逐出空闲的跟随全局代理聊天会话（不破坏运行中后台任务租约）
     if report.settings > 0 {
         if let Ok(accounts) = state.storage.list_accounts() {
             for acc in accounts {
                 if acc.connection.mode == ConnectionMode::Global {
-                    state.history_pool.force_evict(&acc.id).await;
+                    let _ = state.history_pool.evict(&acc.id).await;
                 }
             }
         }
@@ -923,7 +923,7 @@ pub async fn restore_local_backup(
         if let Ok(accounts) = state.storage.list_accounts() {
             for acc in accounts {
                 if acc.connection.mode == ConnectionMode::Global {
-                    state.history_pool.force_evict(&acc.id).await;
+                    let _ = state.history_pool.evict(&acc.id).await;
                 }
             }
         }

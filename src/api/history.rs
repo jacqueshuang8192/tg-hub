@@ -15,9 +15,21 @@ use crate::error::{AppError, AppResult};
 use crate::telegram::history_ops::{
     HistoryQuery, delete_dialog_message, edit_dialog_message, fetch_all_dialogs,
     fetch_dialog_messages, fetch_message_media, format_messages_as_txt, lookup_cached_media_file,
-    mark_dialog_read, parse_access_hash_str, pin_dialog_message, react_dialog_message,
-    read_file_byte_range, resolve_peer_to_dialog, send_dialog_media, send_dialog_reply,
+    mark_dialog_read, normalize_telegram_username_input, parse_access_hash_str,
+    pin_dialog_message, react_dialog_message, read_file_byte_range, resolve_peer_to_dialog,
+    sanitize_upload_filename, send_dialog_media, send_dialog_reply,
 };
+
+/// 持有并行后台子任务句柄并在 HTTP 请求取消或函数提前返回时自动中止全部未完成句柄，防止僵尸扫描堆积。
+struct AbortHandlesOnDrop<T>(Vec<tokio::task::JoinHandle<T>>);
+
+impl<T> Drop for AbortHandlesOnDrop<T> {
+    fn drop(&mut self) {
+        for h in &self.0 {
+            h.abort();
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct ListDialogsQuery {
@@ -216,7 +228,8 @@ pub async fn list_dialogs(
     let settings = state.storage.get_settings()?;
 
     if q.reconnect {
-        state.history_pool.force_evict(&account_id).await;
+        // 仅在空闲或已断线时逐出重连；若后台任务正持有存活长连接则安全复用，防止并发双连引发 AUTH_KEY_DUPLICATED
+        let _ = state.history_pool.evict(&account_id).await;
     }
     let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
         Ok(m) => m,
@@ -286,6 +299,14 @@ pub async fn list_messages(
     Path(account_id): Path<String>,
     Query(q): Query<ListMessagesQuery>,
 ) -> AppResult<Json<crate::telegram::history_ops::MessagesPage>> {
+    if q.dialog_id == 0 {
+        return Err(AppError::bad_request("缺少有效的对话 ID"));
+    }
+    if let (Some(from), Some(to)) = (q.date_from, q.date_to) {
+        if from > to {
+            return Err(AppError::bad_request("开始时间不能晚于结束时间"));
+        }
+    }
     let acc = state
         .storage
         .get_account(&account_id)?
@@ -336,6 +357,9 @@ pub async fn mark_read(
     Path(account_id): Path<String>,
     Json(req): Json<MarkReadReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.dialog_id == 0 {
+        return Err(AppError::bad_request("缺少有效的对话 ID"));
+    }
     let acc = state
         .storage
         .get_account(&account_id)?
@@ -372,6 +396,9 @@ pub async fn resolve_dialog(
     Path(account_id): Path<String>,
     Json(req): Json<ResolveDialogReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if normalize_telegram_username_input(&req.username).len() < 3 {
+        return Err(AppError::bad_request("请输入有效的 @用户名（至少 3 个字符）"));
+    }
     let acc = state
         .storage
         .get_account(&account_id)?
@@ -411,6 +438,9 @@ pub async fn delete_message(
     Path((account_id, msg_id)): Path<(String, i32)>,
     Query(q): Query<DeleteMsgQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if q.dialog_id == 0 || msg_id <= 0 {
+        return Err(AppError::bad_request("缺少有效的对话 ID 或消息 ID"));
+    }
     let acc = state
         .storage
         .get_account(&account_id)?
@@ -462,6 +492,9 @@ pub async fn edit_message(
     Path((account_id, msg_id)): Path<(String, i32)>,
     Json(req): Json<EditMsgReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.dialog_id == 0 || msg_id <= 0 {
+        return Err(AppError::bad_request("缺少有效的对话 ID 或消息 ID"));
+    }
     validate_telegram_utf16_text(&req.text, 4096, true, "编辑后的消息内容")?;
     let acc = state
         .storage
@@ -518,6 +551,9 @@ pub async fn send_message(
     Path(account_id): Path<String>,
     Json(req): Json<SendReplyReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.dialog_id == 0 {
+        return Err(AppError::bad_request("缺少有效的对话 ID"));
+    }
     validate_telegram_utf16_text(&req.text, 4096, true, "消息内容")?;
     let acc = state
         .storage
@@ -733,6 +769,9 @@ pub async fn get_message_media(
     Query(q): Query<MediaQuery>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
+    if q.dialog_id == 0 || msg_id <= 0 {
+        return Err(AppError::bad_request("缺少有效的对话 ID 或消息 ID"));
+    }
     let acc = state
         .storage
         .get_account(&account_id)?
@@ -942,7 +981,7 @@ pub async fn send_media_message(
             }
             "file" => {
                 if let Some(fnm) = field.file_name() {
-                    file_name = fnm.to_string();
+                    file_name = sanitize_upload_filename(fnm, "attachment.bin");
                 }
                 file_bytes = field
                     .bytes()
@@ -954,7 +993,9 @@ pub async fn send_media_message(
         }
     }
 
-    let did = dialog_id.ok_or_else(|| AppError::bad_request("缺少目标对话 ID"))?;
+    let did = dialog_id
+        .filter(|&v| v != 0)
+        .ok_or_else(|| AppError::bad_request("缺少有效的目标对话 ID"))?;
     validate_telegram_utf16_text(&text, 1024, false, "附件配文")?;
     if file_bytes.is_empty() {
         return Err(AppError::bad_request("请选择要发送的图片或文件附件"));
@@ -1296,6 +1337,14 @@ pub async fn export_messages(
     Path(account_id): Path<String>,
     Query(q): Query<ExportMessagesQuery>,
 ) -> AppResult<impl IntoResponse> {
+    if q.dialog_id == 0 {
+        return Err(AppError::bad_request("缺少有效的对话 ID"));
+    }
+    if let (Some(from), Some(to)) = (q.date_from, q.date_to) {
+        if from > to {
+            return Err(AppError::bad_request("开始时间不能晚于结束时间"));
+        }
+    }
     let acc = state
         .storage
         .get_account(&account_id)?
@@ -1464,16 +1513,21 @@ pub async fn unified_inbox(
         .into_iter()
         .filter(|a| principal.allows_account(a))
         .collect();
-    let selected_filter: Option<std::collections::HashSet<String>> = q
-        .account_ids
-        .as_deref()
-        .map(|s| {
-            s.split(',')
+    let selected_filter: Option<std::collections::HashSet<String>> = match q.account_ids.as_deref()
+    {
+        None | Some("") => None,
+        Some(raw) => {
+            let set: std::collections::HashSet<String> = raw
+                .split(',')
                 .map(|x| x.trim().to_string())
                 .filter(|x| !x.is_empty())
-                .collect()
-        })
-        .filter(|set: &std::collections::HashSet<String>| !set.is_empty());
+                .collect();
+            if set.is_empty() {
+                return Err(AppError::bad_request("账号筛选参数不能为空白"));
+            }
+            Some(set)
+        }
+    };
 
     let tag_filter = q
         .tag
@@ -1508,7 +1562,7 @@ pub async fn unified_inbox(
 
     let per_limit = q.limit_per_account.unwrap_or(50).clamp(10, 100);
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
-    let mut handles = Vec::new();
+    let mut handles = AbortHandlesOnDrop(Vec::with_capacity(targets.len()));
 
     for acc in targets {
         let st = state.clone();
@@ -1516,16 +1570,23 @@ pub async fn unified_inbox(
         let sem_c = std::sync::Arc::clone(&sem);
         let unread_only = q.unread_only;
         let private_only = q.private_only;
-        handles.push(tokio::spawn(async move {
-            let _permit = sem_c.acquire().await.ok()?;
-            let res = tokio::time::timeout(std::time::Duration::from_secs(18), async {
-                let managed = st.history_pool.get_or_connect(&acc, &sets).await?;
-                let (dialogs, peer_refs, _complete) =
-                    fetch_all_dialogs(&managed.client, per_limit).await?;
-                st.history_pool.save_peer_refs(&acc.id, peer_refs).await;
-                Ok::<_, AppError>(dialogs)
-            })
-            .await;
+        handles.0.push(tokio::spawn(async move {
+            let _permit = tokio::select! {
+                biased;
+                _ = st.shutdown_cancel.cancelled() => return None,
+                p = sem_c.acquire() => p.ok()?,
+            };
+            let res = tokio::select! {
+                biased;
+                _ = st.shutdown_cancel.cancelled() => return None,
+                r = tokio::time::timeout(std::time::Duration::from_secs(18), async {
+                    let managed = st.history_pool.get_or_connect(&acc, &sets).await?;
+                    let (dialogs, peer_refs, _complete) =
+                        fetch_all_dialogs(&managed.client, per_limit).await?;
+                    st.history_pool.save_peer_refs(&acc.id, peer_refs).await;
+                    Ok::<_, AppError>(dialogs)
+                }) => r,
+            };
 
             match res {
                 Ok(Ok(dialogs)) => {
@@ -1584,7 +1645,7 @@ pub async fn unified_inbox(
     let mut failed_accounts = Vec::new();
     let mut scanned_accounts = 0usize;
 
-    for h in handles {
+    for h in handles.0.drain(..) {
         if let Ok(Some(res)) = h.await {
             match res {
                 Ok(list) => {
@@ -1853,6 +1914,9 @@ pub async fn auto_assign_inbox_dialogs(
         principal.ensure_account_access(&acc)?;
         deduped_items.push((acc, item.dialog_id));
     }
+    if deduped_items.is_empty() {
+        return Err(AppError::bad_request("请至少传入一条有效的待派单对话"));
+    }
 
     let eligible_agents_for_account = |acc: &crate::models::AccountRecord| -> Vec<String> {
         if !explicit_agents.is_empty() {
@@ -2052,6 +2116,9 @@ pub async fn handover_inbox_dialogs(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    if !req.account_ids.is_empty() && filter_accounts.is_empty() {
+        return Err(AppError::bad_request("账号筛选参数不能为空白"));
+    }
     if !filter_accounts.is_empty() {
         let explicit_ids: Vec<String> = filter_accounts.iter().cloned().collect();
         principal.ensure_account_ids_access(&state.storage, &explicit_ids)?;
@@ -2175,6 +2242,9 @@ pub async fn delete_inbox_note(
     Query(q): Query<DeleteInboxNoteQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
     let aid = q.account_id.trim();
+    if aid.is_empty() || q.dialog_id == 0 {
+        return Err(AppError::bad_request("缺少有效的账号 ID 或对话 ID"));
+    }
     let acc = state
         .storage
         .get_account(aid)?
