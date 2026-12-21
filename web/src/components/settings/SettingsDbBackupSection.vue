@@ -384,11 +384,16 @@ async function onRestoreFileSelected(e: Event) {
   }
 }
 
+function isInvalidMysqlHost(host: string): boolean {
+  return /[\s@/?#]/.test(host)
+}
+
 function buildMysqlEnvString(): string {
   if (mysqlInputMode.value === 'dsn') {
     return mysqlDsn.value.trim()
   }
   const host = mysqlHost.value.trim() || '127.0.0.1'
+  if (isInvalidMysqlHost(host)) return ''
   const port = Number(mysqlPort.value) || 3306
   const user = encodeURIComponent(mysqlUser.value.trim() || 'root')
   const pass = mysqlPass.value ? `:${encodeURIComponent(mysqlPass.value)}` : ''
@@ -404,6 +409,9 @@ async function runMysqlTest() {
   }
   if (mysqlInputMode.value === 'fields' && !mysqlHost.value.trim()) {
     return toast('请先填写 MySQL 主机地址', 'error')
+  }
+  if (mysqlInputMode.value === 'fields' && isInvalidMysqlHost(mysqlHost.value.trim())) {
+    return toast('MySQL 主机地址不能包含空白或 @/?# 特殊字符', 'error')
   }
   testingMysql.value = true
   mysqlTestResult.value = null
@@ -432,6 +440,9 @@ async function runMysqlTest() {
 }
 
 async function copyMysqlEnv() {
+  if (mysqlInputMode.value === 'fields' && isInvalidMysqlHost(mysqlHost.value.trim())) {
+    return toast('MySQL 主机地址不能包含空白或 @/?# 特殊字符', 'error')
+  }
   const url = buildMysqlEnvString()
   if (!url) return toast('请先填写 MySQL 连接信息', 'error')
   try {

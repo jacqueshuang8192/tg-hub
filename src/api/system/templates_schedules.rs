@@ -389,13 +389,24 @@ pub async fn save_preset(
         })
         .filter(|t| {
             !t.account_id.is_empty()
+                && t.group_id != 0
                 && seen_targets.insert((t.account_id.clone(), t.group_id, t.topic_id))
         })
         .collect();
     if targets.is_empty() {
-        return Err(AppError::bad_request("请至少选择一个目标群组/频道"));
+        return Err(AppError::bad_request("请至少选择一个有效的目标群组/频道"));
     }
-    let target_acc_ids: Vec<String> = targets.iter().map(|t| t.account_id.clone()).collect();
+    let mut seen_acc_ids = std::collections::HashSet::new();
+    let target_acc_ids: Vec<String> = targets
+        .iter()
+        .filter_map(|t| {
+            if seen_acc_ids.insert(t.account_id.as_str()) {
+                Some(t.account_id.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
     principal.ensure_account_ids_access(&state.storage, &target_acc_ids)?;
 
     let now = now_str();
@@ -565,24 +576,25 @@ pub async fn clean_dead_groups_from_presets(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<CleanDeadGroupsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.group_ids.is_empty() && req.group_titles.is_empty() {
-        return Err(AppError::bad_request("请指定要清理的死群 ID 或名称"));
-    }
     if req.group_ids.len().saturating_add(req.group_titles.len()) > 2_000 {
         return Err(AppError::bad_request("单次最多清理 2000 个死群条件"));
     }
-    let allowed_ids = if principal.is_account_scoped() {
-        Some(allowed_account_ids_for_principal(&state, &principal)?)
-    } else {
-        None
-    };
-    let group_id_set: std::collections::HashSet<i64> = req.group_ids.into_iter().collect();
+    let group_id_set: std::collections::HashSet<i64> =
+        req.group_ids.into_iter().filter(|id| *id != 0).collect();
     let title_set: std::collections::HashSet<String> = req
         .group_titles
         .into_iter()
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
+    if group_id_set.is_empty() && title_set.is_empty() {
+        return Err(AppError::bad_request("请指定至少一个有效的死群 ID 或名称"));
+    }
+    let allowed_ids = if principal.is_account_scoped() {
+        Some(allowed_account_ids_for_principal(&state, &principal)?)
+    } else {
+        None
+    };
     let storage = state.storage.clone();
     let principal_for_scope = principal.clone();
     let (updated_presets, deleted_presets, removed_targets) =
@@ -663,9 +675,6 @@ pub async fn leave_dead_groups(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<LeaveDeadGroupsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.group_ids.is_empty() && req.group_titles.is_empty() {
-        return Err(AppError::bad_request("请指定要退出的死群 ID 或名称"));
-    }
     if req.group_ids.len().saturating_add(req.group_titles.len()) > 2_000 {
         return Err(AppError::bad_request("单次最多指定 2000 个死群条件"));
     }
@@ -675,7 +684,15 @@ pub async fn leave_dead_groups(
         .map(|t| t.trim().to_ascii_lowercase())
         .filter(|t| !t.is_empty())
         .collect();
-    let id_set: std::collections::HashSet<i64> = req.group_ids.iter().copied().collect();
+    let id_set: std::collections::HashSet<i64> = req
+        .group_ids
+        .iter()
+        .copied()
+        .filter(|id| *id != 0)
+        .collect();
+    if id_set.is_empty() && norm_titles.is_empty() {
+        return Err(AppError::bad_request("请指定至少一个有效的死群 ID 或名称"));
+    }
 
     let accounts: Vec<crate::models::AccountRecord> = state
         .storage
@@ -888,6 +905,15 @@ pub(crate) fn validate_schedule_payload(
             if cfg.targets.len() > 10_000 {
                 return Err(AppError::bad_request("定时群发计划单次最多包含 10000 个发送目标"));
             }
+            if !cfg
+                .targets
+                .iter()
+                .any(|t| !t.account_id.trim().is_empty() && t.group_id != 0)
+            {
+                return Err(AppError::bad_request(
+                    "定时群发计划至少需要包含一个有效的发送目标（非空账号且有效群组 ID）",
+                ));
+            }
             if cfg.alt_texts.len() > 50 {
                 return Err(AppError::bad_request("定时群发轮播候选文案最多支持 50 条"));
             }
@@ -941,17 +967,28 @@ pub(crate) fn validate_schedule_payload(
                 return Err(AppError::bad_request("定时养号公开频道列表最多支持 500 条"));
             }
             let has_channels = cfg.channel_links.iter().any(|s| !s.trim().is_empty());
-            if !has_channels
+            let effective_reaction = cfg.send_reactions && cfg.reaction_probability > 0;
+            let has_channel_action = has_channels && (cfg.read_messages || effective_reaction);
+            if !has_channel_action
                 && !cfg.save_note_to_self
                 && !cfg.browse_joined_groups
                 && !cfg.enable_p2p_chat
             {
+                if has_channels
+                    && !cfg.read_messages
+                    && cfg.send_reactions
+                    && cfg.reaction_probability == 0
+                {
+                    return Err(AppError::bad_request(
+                        "定时养号仅启用频道表情点赞时，点赞概率需大于 0%（否则全部频道均会跳过）",
+                    ));
+                }
                 return Err(AppError::bad_request(
-                    "定时养号计划请至少启用一项养号动作（公开频道 / 浏览已加群 / 收藏夹备忘 / 池内互聊）",
+                    "定时养号计划请至少启用一项有效的养号动作（公开频道阅读/点赞、浏览已加群、收藏夹备忘或池内互聊）",
                 ));
             }
             if cfg.enable_p2p_chat
-                && !has_channels
+                && !has_channel_action
                 && !cfg.save_note_to_self
                 && !cfg.browse_joined_groups
                 && cfg.account_tags.is_empty()

@@ -38,16 +38,33 @@ fn normalize_log_preset(raw: Option<&str>) -> Option<String> {
     }
 }
 
-fn to_log_filter(q: &LogsQuery) -> LogFilter {
-    LogFilter {
+fn validate_log_filter(q: &LogsQuery) -> AppResult<LogFilter> {
+    let date_from = q
+        .date_from
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let date_to = q
+        .date_to
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if let (Some(from), Some(to)) = (date_from.as_deref(), date_to.as_deref()) {
+        if from > to {
+            return Err(AppError::bad_request("开始日期不能晚于结束日期"));
+        }
+    }
+    Ok(LogFilter {
         phone: q.phone.clone(),
         state: q.state.clone(),
         operator: q.operator.clone(),
         preset: normalize_log_preset(q.preset.as_deref()),
-        date_from: q.date_from.clone(),
-        date_to: q.date_to.clone(),
+        date_from,
+        date_to,
         q: q.q.clone(),
-    }
+    })
 }
 
 /// 按账号标签隔离策略过滤操作日志：仅保留属于受权账号手机号或当前操作人自身产生的日志条目。
@@ -87,7 +104,7 @@ pub async fn list_logs(
     Query(q): Query<LogsQuery>,
 ) -> AppResult<Json<Vec<LogEntry>>> {
     let limit = q.limit.unwrap_or(500).min(5000);
-    let filter = to_log_filter(&q);
+    let filter = validate_log_filter(&q)?;
     let storage = state.storage.clone();
     let is_scoped = principal.is_account_scoped();
     let fetch_limit = if is_scoped {
@@ -127,7 +144,7 @@ pub async fn export_logs(
     Extension(principal): Extension<AuthPrincipal>,
     Query(q): Query<LogsQuery>,
 ) -> AppResult<impl IntoResponse> {
-    let filter = to_log_filter(&q);
+    let filter = validate_log_filter(&q)?;
     let preset_slug = filter.preset.clone();
     let storage = state.storage.clone();
     let principal_for_query = principal.clone();
@@ -194,7 +211,7 @@ pub async fn export_logs_csv(
     Extension(principal): Extension<AuthPrincipal>,
     Query(q): Query<LogsQuery>,
 ) -> AppResult<impl IntoResponse> {
-    let filter = to_log_filter(&q);
+    let filter = validate_log_filter(&q)?;
     let preset_slug = filter.preset.clone();
     let storage = state.storage.clone();
     let principal_for_query = principal.clone();

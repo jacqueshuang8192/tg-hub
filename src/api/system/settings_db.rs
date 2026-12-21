@@ -62,6 +62,20 @@ pub async fn save_settings(
     preserve_masked_secret_on_save(&mut settings.translate_api_key, &prev.translate_api_key);
     preserve_masked_secret_on_save(&mut settings.event_webhook_secret, &prev.event_webhook_secret);
 
+    settings.proxy_mode = match settings.proxy_mode.trim().to_ascii_lowercase().as_str() {
+        "" | "direct" => "direct".to_string(),
+        "proxy" => "proxy".to_string(),
+        _ => return Err(AppError::bad_request("全局代理模式仅支持 direct 或 proxy")),
+    };
+    settings.proxy_host = settings.proxy_host.trim().to_string();
+    settings.proxy_user = settings.proxy_user.trim().to_string();
+    settings.notify_webhook_url = settings.notify_webhook_url.trim().to_string();
+    settings.notify_tg_bot_token = settings.notify_tg_bot_token.trim().to_string();
+    settings.notify_tg_chat_id = settings.notify_tg_chat_id.trim().to_string();
+    settings.translate_provider = settings.translate_provider.trim().to_string();
+    settings.translate_api_url = settings.translate_api_url.trim().to_string();
+    settings.translate_model = settings.translate_model.trim().to_string();
+    settings.event_webhook_url = settings.event_webhook_url.trim().to_string();
     settings.auto_backup_time = settings.auto_backup_time.trim().to_string();
     settings.daily_digest_time = settings.daily_digest_time.trim().to_string();
     if settings.archive_exclusions.len() > 2_000 {
@@ -426,12 +440,30 @@ pub async fn replay_failed_event_webhook_logs(
     let mut failed = 0usize;
     let mut consecutive_failures = 0usize;
     let mut aborted = false;
+    let mut shutdown_aborted = false;
     let mut remaining = 0usize;
     let mut first_error: Option<String> = None;
 
     for (idx, rec) in candidates.into_iter().enumerate() {
+        if state.shutdown_cancel.is_cancelled() {
+            aborted = true;
+            shutdown_aborted = true;
+            remaining = total.saturating_sub(idx);
+            break;
+        }
         attempted += 1;
-        match crate::notify::send_business_event_webhook(&settings, &rec.event, rec.data).await {
+        let send_res = tokio::select! {
+            biased;
+            _ = state.shutdown_cancel.cancelled() => {
+                aborted = true;
+                shutdown_aborted = true;
+                remaining = total.saturating_sub(idx);
+                attempted = attempted.saturating_sub(1);
+                break;
+            }
+            res = crate::notify::send_business_event_webhook(&settings, &rec.event, rec.data) => res,
+        };
+        match send_res {
             Ok(_) => {
                 crate::notify::mark_webhook_delivery_replayed(&rec.id);
                 succeeded += 1;
@@ -452,7 +484,11 @@ pub async fn replay_failed_event_webhook_logs(
         }
     }
 
-    let message = if aborted {
+    let message = if shutdown_aborted {
+        format!(
+            "服务正在关闭，已中止剩余 Webhook 重放（已补发 {succeeded} 条，失败 {failed} 条，未重放 {remaining} 条）"
+        )
+    } else if aborted {
         format!(
             "已补发 {succeeded} 条，连续失败 {consecutive_failures} 次触发熔断止损（失败 {failed} 条，未重放 {remaining} 条）：{}",
             first_error.as_deref().unwrap_or("接收端不可达")
@@ -571,13 +607,21 @@ fn default_mysql_port() -> u16 {
     3306
 }
 
-fn build_dsn_from_test_req(req: &TestMysqlReq) -> AppResult<String> {
+pub(crate) fn build_dsn_from_test_req(req: &TestMysqlReq) -> AppResult<String> {
     if !req.dsn.trim().is_empty() {
         return normalize_mysql_dsn(&req.dsn);
     }
     let host = req.host.trim();
     if host.is_empty() {
         return Err(AppError::bad_request("请填写 MySQL 主机地址或完整连接串"));
+    }
+    if host
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '@' | '/' | '?' | '#'))
+    {
+        return Err(AppError::bad_request(
+            "MySQL 主机地址不能包含空白或 @/?# 特殊字符",
+        ));
     }
     let port = if req.port == 0 { 3306 } else { req.port };
     let user = if req.user.trim().is_empty() {

@@ -626,6 +626,11 @@ pub async fn import_string_sessions(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<ImportStringSessionReq>,
 ) -> AppResult<Json<ImportSummary>> {
+    if req.sessions_text.len() > 2 * 1024 * 1024 {
+        return Err(AppError::bad_request(
+            "单次粘贴的 StringSession 文本不能超过 2 MB",
+        ));
+    }
     let lines = parse_string_session_lines(&req.sessions_text);
     if lines.is_empty() {
         return Err(AppError::bad_request(

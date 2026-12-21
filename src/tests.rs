@@ -32304,3 +32304,339 @@ async fn test_r188_direct_blank_widening_positive_uid_and_dos_guards() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r189_schedule_logs_settings_and_import_guards() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, Query, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    use crate::api::AppState;
+    use crate::api::accounts::import_export::{ImportStringSessionReq, import_string_sessions};
+    use crate::api::system::logs_backup::{LogsQuery, export_logs, export_logs_csv, list_logs};
+    use crate::api::system::settings_db::{TestMysqlReq, build_dsn_from_test_req, save_settings};
+    use crate::api::system::templates_schedules::{
+        CleanDeadGroupsReq, LeaveDeadGroupsReq, SavePresetReq, clean_dead_groups_from_presets,
+        leave_dead_groups, save_preset, validate_schedule_payload,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, AppSettings, BroadcastTarget};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r189_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18189,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "r189-jwt-secret-0123456789abcdef".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 25,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let now = now_str();
+    storage
+        .upsert_account(&AccountRecord {
+            id: "acc-r189".into(),
+            phone: "+8613900001890".into(),
+            name: "R189 Acc".into(),
+            username: "r189_user".into(),
+            about: None,
+            remark: String::new(),
+            session_path: tmp.join("r189.session").to_string_lossy().to_string(),
+            json_path: String::new(),
+            status: "可用".into(),
+            restriction_status: "正常".into(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            restriction_checked_at: String::new(),
+            is_master: false,
+            connection: AccountConnection::default(),
+            fingerprint: String::new(),
+            tags: vec![],
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .unwrap();
+
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg.clone(),
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 1. save_preset 过滤 group_id == 0；全零目标直接 400
+    let zero_target = BroadcastTarget {
+        account_id: "acc-r189".into(),
+        account_label: "R189".into(),
+        group_id: 0,
+        group_title: "Invalid".into(),
+        group_type: "群组".into(),
+        access_hash: None,
+        peer_kind: "chat".into(),
+        topic_id: None,
+    };
+    assert_eq!(
+        save_preset(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(SavePresetReq {
+                id: None,
+                name: "ZeroTargetPreset".into(),
+                targets: vec![zero_target],
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 2. clean_dead_groups_from_presets 与 leave_dead_groups 拒绝过滤后全空条件（如 [0] + ["  "]）
+    assert_eq!(
+        clean_dead_groups_from_presets(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(CleanDeadGroupsReq {
+                group_ids: vec![0],
+                group_titles: vec!["   ".into()],
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        leave_dead_groups(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(LeaveDeadGroupsReq {
+                group_ids: vec![0],
+                group_titles: vec!["   ".into()],
+                interval: None,
+                interval_max: None,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 3. validate_schedule_payload 拦截仅含 group_id=0 的定时群发与 0% 概率无实际动作的定时养号
+    let uploads_dir = cfg.uploads_dir();
+    let bad_bc_zero = serde_json::json!({
+        "targets": [{ "account_id": "acc-r189", "group_id": 0, "group_title": "Bad" }],
+        "content": { "kind": "text", "text": "hello" },
+        "interval": 10
+    });
+    assert!(validate_schedule_payload(&uploads_dir, "broadcast", &bad_bc_zero).is_err());
+
+    let bad_wu_zero_prob = serde_json::json!({
+        "account_ids": ["acc-r189"],
+        "channel_links": ["@telegram"],
+        "read_messages": false,
+        "send_reactions": true,
+        "reaction_probability": 0,
+        "save_note_to_self": false,
+        "browse_joined_groups": false,
+        "enable_p2p_chat": false
+    });
+    assert!(validate_schedule_payload(&uploads_dir, "warmup", &bad_wu_zero_prob).is_err());
+
+    let bad_wu_no_action = serde_json::json!({
+        "account_ids": ["acc-r189"],
+        "channel_links": ["@telegram"],
+        "read_messages": false,
+        "send_reactions": false,
+        "save_note_to_self": false,
+        "browse_joined_groups": false,
+        "enable_p2p_chat": false
+    });
+    assert!(validate_schedule_payload(&uploads_dir, "warmup", &bad_wu_no_action).is_err());
+
+    // 4. list_logs / export_logs / export_logs_csv 拒绝开始日期晚于结束日期
+    let bad_date_q = LogsQuery {
+        limit: Some(10),
+        phone: None,
+        state: None,
+        operator: None,
+        preset: None,
+        date_from: Some("2026-12-31".into()),
+        date_to: Some("2026-01-01".into()),
+        q: None,
+    };
+    assert_eq!(
+        list_logs(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Query(LogsQuery {
+                limit: bad_date_q.limit,
+                phone: None,
+                state: None,
+                operator: None,
+                preset: None,
+                date_from: bad_date_q.date_from.clone(),
+                date_to: bad_date_q.date_to.clone(),
+                q: None,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        export_logs(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Query(LogsQuery {
+                limit: None,
+                phone: None,
+                state: None,
+                operator: None,
+                preset: None,
+                date_from: bad_date_q.date_from.clone(),
+                date_to: bad_date_q.date_to.clone(),
+                q: None,
+            }),
+        )
+        .await
+        .err()
+        .unwrap()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        export_logs_csv(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Query(bad_date_q),
+        )
+        .await
+        .err()
+        .unwrap()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 5. save_settings 校验非法 proxy_mode 并规范化去首尾空格
+    let mut bad_s = AppSettings::default();
+    bad_s.proxy_mode = "socks5".into();
+    assert_eq!(
+        save_settings(State(state.clone()), Extension(admin.clone()), Json(bad_s))
+            .await
+            .unwrap_err()
+            .into_response()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let mut norm_s = AppSettings::default();
+    norm_s.proxy_mode = "  DIRECT  ".into();
+    norm_s.proxy_host = "  127.0.0.1  ".into();
+    norm_s.translate_provider = "  openai  ".into();
+    let saved_s = save_settings(State(state.clone()), Extension(admin.clone()), Json(norm_s))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(saved_s.proxy_mode, "direct");
+    assert_eq!(saved_s.proxy_host, "127.0.0.1");
+    assert_eq!(saved_s.translate_provider, "openai");
+
+    // 6. build_dsn_from_test_req 拦截含注入特殊字符的 host，正常放行主机名与 IPv6
+    for bad_host in ["evil@127.0.0.1", "127.0.0.1/otherdb", "127.0.0.1?ssl=0", "127.0.0.1 #x"] {
+        assert!(
+            build_dsn_from_test_req(&TestMysqlReq {
+                dsn: String::new(),
+                host: bad_host.into(),
+                port: 3306,
+                user: "root".into(),
+                password: String::new(),
+                database: "tg_panel".into(),
+            })
+            .is_err(),
+            "host {bad_host:?} should be rejected"
+        );
+    }
+    let ok_dsn = build_dsn_from_test_req(&TestMysqlReq {
+        dsn: String::new(),
+        host: "::1".into(),
+        port: 3306,
+        user: "tgpanel".into(),
+        password: String::new(),
+        database: "tg_panel".into(),
+    })
+    .unwrap();
+    assert!(ok_dsn.contains("[::1]:3306/tg_panel"));
+
+    // 7. import_string_sessions 拒绝超过 2 MB 的超长原始文本
+    assert_eq!(
+        import_string_sessions(
+            State(state.clone()),
+            Extension(admin),
+            Json(ImportStringSessionReq {
+                sessions_text: "A".repeat(2 * 1024 * 1024 + 1),
+                api_id: None,
+                api_hash: None,
+                remark: String::new(),
+                tags: vec![],
+                connection: None,
+                auto_assign_proxy: false,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
