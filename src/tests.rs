@@ -33013,3 +33013,180 @@ async fn test_r190_auth_sse_rotation_config_and_system_guards() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r191_telegram_proxy_session_parser_and_twofa_guards() {
+    use std::sync::Arc;
+
+    use base64::Engine;
+    use rusqlite::Connection;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    use crate::models::{AccountConnection, AccountRecord, AppSettings, ProxyConfig, ProxyType};
+    use crate::telegram::account_ops::update_twofa_password;
+    use crate::telegram::history_ops::HistoryClientPool;
+    use crate::telegram::parser::{parse_group_targets, parse_message_link};
+    use crate::telegram::proxy::{parse_proxy_lines, prepare_proxy_url, validate_proxy};
+    use crate::telegram::session::{parse_telethon_string_session, read_telethon_session};
+
+    // 1. parse_proxy_lines 无协议格式支持末尾 #remark（含 @）同时保留 host:port:user:pass 密码中的 # 与 :
+    let parsed = parse_proxy_lines(
+        "\
+user:pass@1.2.3.4:1080#US@Node1
+user:p@ss#1@2.3.4.5:1081#remark
+3.4.5.6:8080#HK@Node
+[::1]:1080#IPv6Node
+4.5.6.7:9090:myuser:my#pass:123
+",
+        ProxyType::Socks5,
+    )
+    .expect("should parse scheme-less proxies with remarks and special passwords");
+    assert_eq!(parsed.len(), 5);
+    assert_eq!(parsed[0].addr, "1.2.3.4");
+    assert_eq!(parsed[0].port, 1080);
+    assert_eq!(parsed[0].username, "user");
+    assert_eq!(parsed[0].password, "pass");
+    assert_eq!(parsed[1].addr, "2.3.4.5");
+    assert_eq!(parsed[1].password, "p@ss#1");
+    assert_eq!(parsed[2].addr, "3.4.5.6");
+    assert_eq!(parsed[2].port, 8080);
+    assert!(parsed[2].username.is_empty());
+    assert_eq!(parsed[3].addr, "::1");
+    assert_eq!(parsed[3].port, 1080);
+    assert_eq!(parsed[4].addr, "4.5.6.7");
+    assert_eq!(parsed[4].port, 9090);
+    assert_eq!(parsed[4].username, "myuser");
+    assert_eq!(parsed[4].password, "my#pass:123");
+
+    // 2. validate_proxy 拒绝超长 HTTP 代理凭据（>512 字节）
+    assert!(
+        validate_proxy(&ProxyConfig {
+            proxy_type: ProxyType::Http,
+            addr: "1.2.3.4".into(),
+            port: 8080,
+            username: "u".into(),
+            password: "p".repeat(513),
+        })
+        .is_err()
+    );
+
+    // 3. 本地 HTTP 代理桥接器遵循 RFC 1928：拒绝不支持的认证方式（回复 0x05 0xFF）及 target_port == 0
+    let guard = prepare_proxy_url(&ProxyConfig {
+        proxy_type: ProxyType::Http,
+        addr: "127.0.0.1".into(),
+        port: 1,
+        username: String::new(),
+        password: String::new(),
+    })
+    .await
+    .unwrap();
+    let bridge_addr = guard.socks5_url.trim_start_matches("socks5://");
+    {
+        let mut s = TcpStream::connect(bridge_addr).await.unwrap();
+        // 客户端仅提供 0x02 (Username/Password)，不提供 0x00 (No Auth)
+        s.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+        let mut resp = [0u8; 2];
+        s.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp, [0x05, 0xFF]);
+    }
+    {
+        let mut s = TcpStream::connect(bridge_addr).await.unwrap();
+        s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut greeting = [0u8; 2];
+        s.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [0x05, 0x00]);
+        // CONNECT 127.0.0.1:0 -> 必须返回失败 (rep != 0x00)
+        s.write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+            .await
+            .unwrap();
+        let mut reply = [0u8; 10];
+        s.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[0], 0x05);
+        assert_ne!(reply[1], 0x00);
+    }
+    drop(guard);
+
+    // 4. read_telethon_session & parse_telethon_string_session 严格限制 dc_id ∈ 1..=5 与超长输入
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r191_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let bad_sess_path = tmp.join("bad_dc.session");
+    {
+        let conn = Connection::open(&bad_sess_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (dc_id integer, server_address text, port integer, auth_key blob);",
+        )
+        .unwrap();
+        let fake_key = vec![0xABu8; 256];
+        conn.execute(
+            "INSERT INTO sessions VALUES (9, '149.154.167.51', 443, ?1)",
+            rusqlite::params![fake_key],
+        )
+        .unwrap();
+    }
+    assert!(read_telethon_session(&bad_sess_path).is_err());
+
+    let mut raw_dc9 = Vec::with_capacity(263);
+    raw_dc9.push(9u8);
+    raw_dc9.extend_from_slice(&[149, 154, 167, 51]);
+    raw_dc9.extend_from_slice(&443u16.to_be_bytes());
+    raw_dc9.extend_from_slice(&[0x42u8; 256]);
+    let encoded_dc9 = format!("1{}", base64::engine::general_purpose::URL_SAFE.encode(&raw_dc9));
+    assert!(parse_telethon_string_session(&encoded_dc9).is_err());
+    assert!(parse_telethon_string_session(&"1".repeat(5000)).is_err());
+
+    // 5. parse_group_targets / parse_message_link 防御性体积上限
+    assert!(parse_group_targets(&"@a".repeat(1_050_000)).is_err());
+    assert!(parse_message_link(&format!("https://t.me/{}/1", "a".repeat(2050))).is_err());
+
+    // 6. update_twofa_password 拒绝 >256 字节超长密码（免触发建连与 PBKDF2 DoS）
+    let pool = Arc::new(HistoryClientPool::new());
+    let dummy_acc = AccountRecord {
+        id: "acc-r191".into(),
+        phone: "+8613900001910".into(),
+        name: "R191".into(),
+        username: "r191".into(),
+        about: None,
+        remark: String::new(),
+        session_path: tmp.join("missing.session").to_string_lossy().to_string(),
+        json_path: String::new(),
+        status: "可用".into(),
+        restriction_status: "正常".into(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        restriction_checked_at: String::new(),
+        is_master: false,
+        connection: AccountConnection::default(),
+        fingerprint: String::new(),
+        tags: vec![],
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    assert!(
+        update_twofa_password(
+            &dummy_acc,
+            &AppSettings::default(),
+            &pool,
+            &"x".repeat(300),
+            "newpass",
+            "",
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        update_twofa_password(
+            &dummy_acc,
+            &AppSettings::default(),
+            &pool,
+            "",
+            &"y".repeat(300),
+            "",
+        )
+        .await
+        .is_err()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -21,6 +21,9 @@ use crate::models::{BroadcastContent, GroupTarget, GroupTargetKind};
 /// - `https://t.me/addlist/folderSlug`
 /// - `tg://join?invite=...`, `tg://addlist?slug=...`, `tg://resolve?domain=...`
 pub fn parse_group_targets(text: &str) -> AppResult<Vec<GroupTarget>> {
+    if text.len() > 2 * 1024 * 1024 {
+        return Err(AppError::bad_request("单次解析链接文本不能超过 2 MB，请分批提交。"));
+    }
     // 预编译并缓存高频链接解析正则，避免每次请求重复编译 DFA
     static SPLIT_RE: OnceLock<Regex> = OnceLock::new();
     static LINE_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
@@ -285,6 +288,9 @@ pub enum MessageSource {
 /// - `tg://privatepost?channel=1234567890&post=123`
 /// - `tg://resolve?domain=channelname&post=123`
 pub fn parse_message_link(link: &str) -> AppResult<MessageSource> {
+    if link.len() > 2048 {
+        return Err(AppError::bad_request("消息链接长度超出限制"));
+    }
     let cleaned = link.replace(['\u{feff}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}'], "");
     let raw = cleaned.trim();
     if raw.is_empty() {

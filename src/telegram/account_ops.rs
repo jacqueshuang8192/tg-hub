@@ -156,6 +156,23 @@ pub async fn check_account_login(
             let tl::enums::UserFull::Full(uf) = full.full_user;
             Some(uf.about.unwrap_or_default())
         }
+        Ok(Err(e)) if is_auth_invalid_error(&e) || is_account_frozen_error(&e) => {
+            lease.invalidate().await;
+            let st = if is_auth_invalid_error(&e) {
+                "登录失效"
+            } else {
+                "疑似冻结"
+            };
+            return AccountCheckResult {
+                valid: false,
+                status: st.into(),
+                name: me.full_name(),
+                username: me.username().unwrap_or_default().to_string(),
+                phone: account.phone.clone(),
+                about: account.about.clone(),
+                note: safe_invocation_error(&e),
+            };
+        }
         _ => account.about.clone(),
     };
 
@@ -1713,7 +1730,17 @@ impl PhoneLoginManager {
 
         let mut guard = entry.lock().await;
         ensure_pending_login_owner(&guard.owner, actor, is_admin)?;
+        if guard.created_at.elapsed() > Duration::from_secs(600) {
+            drop(guard);
+            self.sessions.lock().await.remove(login_id);
+            return Err(AppError::bad_request(
+                "登录会话已过期（超过 10 分钟），请重新开始登录",
+            ));
+        }
 
+        if secret.len() > 256 {
+            return Err(AppError::bad_request("输入的验证码或两步验证密码长度超出限制"));
+        }
         let in_password_stage = guard.password_token.is_some() || guard.awaiting_password;
         if in_password_stage {
             // Telegram 2FA 云密码允许首尾空格，不得 trim 篡改原始密码
@@ -1787,6 +1814,8 @@ impl PhoneLoginManager {
                     return Err(AppError::bad_request("验证码不正确，请重新输入。"));
                 }
                 Ok(Err(SignInError::SignUpRequired)) => {
+                    drop(guard);
+                    self.sessions.lock().await.remove(login_id);
                     return Err(AppError::bad_request(
                         "该手机号未注册；此入口只支持登录已有账号。",
                     ));
@@ -1955,6 +1984,13 @@ impl PhoneLoginManager {
 
         let mut guard = entry.lock().await;
         ensure_pending_login_owner(&guard.owner, actor, is_admin)?;
+        if guard.created_at.elapsed() > Duration::from_secs(600) {
+            drop(guard);
+            self.sessions.lock().await.remove(login_id);
+            return Err(AppError::bad_request(
+                "扫码登录会话已过期（超过 10 分钟），请重新生成二维码",
+            ));
+        }
         if guard.password_token.is_some() || guard.awaiting_password {
             return Ok(QrLoginStepResult {
                 login_id: login_id.to_string(),
@@ -2028,6 +2064,8 @@ impl PhoneLoginManager {
                     succ.authorization,
                     tl::enums::auth::Authorization::SignUpRequired(_)
                 ) {
+                    drop(guard);
+                    self.sessions.lock().await.remove(login_id);
                     return Err(AppError::bad_request("该账号尚未完成注册，无法导入。"));
                 }
                 let user = tokio::time::timeout(
@@ -2358,6 +2396,9 @@ pub async fn update_twofa_password(
     new_password: &str,
     hint: &str,
 ) -> AppResult<()> {
+    if current_password.len() > 256 || new_password.len() > 256 {
+        return Err(AppError::bad_request("两步验证密码长度不能超过 256 字节"));
+    }
     let lease = history_pool.acquire_task_session(account, settings).await?;
     let res = match tokio::time::timeout(
         Duration::from_secs(20),
@@ -2537,14 +2578,23 @@ pub async fn apply_account_privacy(
             Err(_) => return Err(AppError::bad_request("设置隐藏手机号超时")),
         }
 
-        let _ = tokio::time::timeout(
+        if let Ok(Err(e)) = tokio::time::timeout(
             Duration::from_secs(15),
             lease.client().invoke(&tl::functions::account::SetPrivacy {
                 key: tl::enums::InputPrivacyKey::AddedByPhone,
                 rules: vec![tl::enums::InputPrivacyRule::InputPrivacyValueAllowContacts],
             }),
         )
-        .await;
+        .await
+        {
+            if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                lease.invalidate().await;
+                return Err(AppError::bad_request(format!(
+                    "设置手机号查找权限失败: {}",
+                    safe_invocation_error(&e)
+                )));
+            }
+        }
         applied.push("隐藏手机号".to_string());
     }
 

@@ -55,6 +55,11 @@ pub fn validate_proxy(cfg: &ProxyConfig) -> AppResult<()> {
             "SOCKS5 代理用户名或密码长度不能超过 255 字节",
         ));
     }
+    if cfg.username.len() > 512 || cfg.password.len() > 512 {
+        return Err(AppError::bad_request(
+            "代理用户名或密码长度不能超过 512 字节",
+        ));
+    }
     Ok(())
 }
 
@@ -232,8 +237,22 @@ async fn handle_socks5_to_http(
                 "not socks5",
             ));
         }
+        if hdr[1] == 0 {
+            let _ = client.write_all(&[0x05, 0xFF]).await;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "socks5 empty auth methods",
+            ));
+        }
         let mut methods = vec![0u8; hdr[1] as usize];
         client.read_exact(&mut methods).await?;
+        if !methods.contains(&0x00) {
+            let _ = client.write_all(&[0x05, 0xFF]).await;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "socks5 no acceptable auth method",
+            ));
+        }
         client.write_all(&[0x05, 0x00]).await?;
 
         let mut req = [0u8; 4];
@@ -291,6 +310,15 @@ async fn handle_socks5_to_http(
         let mut port_buf = [0u8; 2];
         client.read_exact(&mut port_buf).await?;
         let target_port = u16::from_be_bytes(port_buf);
+        if target_port == 0 {
+            let _ = client
+                .write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid socks5 target port 0",
+            ));
+        }
         Ok((target_host, target_port))
     })
     .await
@@ -790,25 +818,35 @@ fn parse_single_proxy_line(line: &str, default_type: ProxyType) -> Result<ProxyC
         return Err("缺少端口号或 URL 格式无效".to_string());
     }
 
-    if let Some((auth_part, host_part)) = line.rsplit_once('@') {
-        let (username, password) = auth_part
-            .split_once(':')
-            .map(|(u, p)| (u.to_string(), p.to_string()))
-            .unwrap_or_else(|| (auth_part.to_string(), String::new()));
-        let (addr, port) = split_host_port(host_part)?;
-        return Ok(ProxyConfig {
-            proxy_type: default_type,
-            addr,
-            port,
-            username,
-            password,
-        });
+    // 兼容无协议前缀的 `user:pass@host:port[#remark]`（含密码或备注中自带 `@` / `#` 的场景）
+    for (at_idx, _) in line.rmatch_indices('@') {
+        let auth_part = &line[..at_idx];
+        let host_part = &line[at_idx + 1..];
+        let host_clean = host_part
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or(host_part);
+        if let Ok((addr, port)) = split_host_port(host_clean) {
+            if !addr.is_empty() && port > 0 {
+                let (username, password) = auth_part
+                    .split_once(':')
+                    .map(|(u, p)| (u.to_string(), p.to_string()))
+                    .unwrap_or_else(|| (auth_part.to_string(), String::new()));
+                return Ok(ProxyConfig {
+                    proxy_type: default_type,
+                    addr,
+                    port,
+                    username,
+                    password,
+                });
+            }
+        }
     }
 
-    // host:port:user:pass (住宅代理常用简写格式，使用 splitn(4) 兼容密码中自带冒号的情况)
+    // host:port:user:pass (住宅代理常用简写格式，使用 splitn(4) 兼容密码中自带冒号或 `#` 的情况)
     if !line.starts_with('[') {
         let parts: Vec<&str> = line.splitn(4, ':').collect();
-        if parts.len() == 4 {
+        if parts.len() == 4 && !parts[0].contains('#') {
             if let Ok(port) = parts[1].parse::<u16>() {
                 return Ok(ProxyConfig {
                     proxy_type: default_type,
@@ -821,7 +859,8 @@ fn parse_single_proxy_line(line: &str, default_type: ProxyType) -> Result<ProxyC
         }
     }
 
-    let (addr, port) = split_host_port(line)?;
+    let host_clean = line.split(['/', '?', '#']).next().unwrap_or(line);
+    let (addr, port) = split_host_port(host_clean)?;
     Ok(ProxyConfig {
         proxy_type: default_type,
         addr,

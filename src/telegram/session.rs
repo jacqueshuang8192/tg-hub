@@ -88,6 +88,11 @@ pub fn read_telethon_session(session_path: &Path) -> AppResult<TelethonSessionDa
         }
     };
 
+    if !(1..=5).contains(&dc_id) {
+        return Err(AppError::bad_request(format!(
+            "session 包含无效的 DC 编号（{dc_id}，仅支持 1–5）"
+        )));
+    }
     if key_bytes.len() != 256 {
         return Err(AppError::bad_request("session 缺少有效 256 字节登录密钥"));
     }
@@ -148,6 +153,9 @@ fn try_parse_pyrogram_string_session(raw: &str) -> Option<TelethonSessionData> {
 
 /// Parse a Telethon v1 OR Pyrogram v1/v2 StringSession (tolerating BOM, zero-width chars, and pasted line wraps).
 pub fn parse_telethon_string_session(raw: &str) -> AppResult<TelethonSessionData> {
+    if raw.len() > 4096 {
+        return Err(AppError::bad_request("StringSession 长度超出有效范围"));
+    }
     let cleaned: String = raw
         .chars()
         .filter(|c| {
@@ -166,9 +174,9 @@ pub fn parse_telethon_string_session(raw: &str) -> AppResult<TelethonSessionData
             // Valid Telethon v1 lengths: 1 + 4 + 2 + 256 = 263 (IPv4) OR 1 + 16 + 2 + 256 = 275 (IPv6)
             if decoded.len() == 263 || decoded.len() == 275 {
                 let dc_id = decoded[0] as i32;
-                if dc_id <= 0 {
+                if !(1..=5).contains(&dc_id) {
                     return Err(AppError::bad_request(format!(
-                        "StringSession 包含无效的 DC 编号（{dc_id}）"
+                        "StringSession 包含无效的 DC 编号（{dc_id}，仅支持 1–5）"
                     )));
                 }
                 let (server_address, port_offset) = if decoded.len() == 263 {
@@ -415,10 +423,15 @@ fn parse_tdata_mtp_block(data: &[u8]) -> Option<TelethonSessionData> {
         keys.insert(dc, ak);
     }
 
-    let (chosen_dc, chosen_key) = if let Some(&k) = keys.get(&main_dc_id) {
-        (main_dc_id, k)
+    let (chosen_dc, chosen_key) = if (1..=5).contains(&main_dc_id) {
+        if let Some(&k) = keys.get(&main_dc_id) {
+            (main_dc_id, k)
+        } else {
+            let (&dc, &k) = keys.iter().find(|&(&dc, _)| (1..=5).contains(&dc))?;
+            (dc, k)
+        }
     } else {
-        let (&dc, &k) = keys.iter().next()?;
+        let (&dc, &k) = keys.iter().find(|&(&dc, _)| (1..=5).contains(&dc))?;
         (dc, k)
     };
 
