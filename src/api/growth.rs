@@ -70,6 +70,35 @@ pub struct SaveRelayPresetReq {
     pub skip_media_only: bool,
 }
 
+fn clean_bounded_keywords(raw: Vec<String>, max_items: usize, max_chars: usize) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for s in raw {
+        let clean: String = s.trim().chars().take(max_chars).collect();
+        if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
+            out.push(clean);
+            if out.len() >= max_items {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn clean_bounded_replacements(
+    raw: Vec<TextReplacementRule>,
+    max_items: usize,
+) -> Vec<TextReplacementRule> {
+    raw.into_iter()
+        .filter(|r| !r.find.trim().is_empty())
+        .take(max_items)
+        .map(|r| TextReplacementRule {
+            find: r.find.chars().take(200).collect(),
+            replace: r.replace.chars().take(200).collect(),
+        })
+        .collect()
+}
+
 fn dedup_growth_account_ids(ids: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(ids.len());
@@ -275,26 +304,9 @@ pub async fn save_relay_preset(
         send_interval_max: req
             .send_interval_max
             .map(|m| m.clamp(req.send_interval.min(3600), 3600)),
-        include_keywords: req
-            .include_keywords
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .take(50)
-            .collect(),
-        exclude_keywords: req
-            .exclude_keywords
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .take(50)
-            .collect(),
-        replacements: req
-            .replacements
-            .into_iter()
-            .filter(|r| !r.find.trim().is_empty())
-            .take(40)
-            .collect(),
+        include_keywords: clean_bounded_keywords(req.include_keywords, 50, 120),
+        exclude_keywords: clean_bounded_keywords(req.exclude_keywords, 50, 120),
+        replacements: clean_bounded_replacements(req.replacements, 40),
         strip_links: req.strip_links,
         append_footer: req.append_footer.trim().chars().take(1000).collect(),
         drop_author: req.drop_author,
@@ -514,26 +526,9 @@ pub async fn create_relay_task(
         poll_interval_secs,
         send_interval,
         send_interval_max,
-        include_keywords: req
-            .include_keywords
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .take(50)
-            .collect(),
-        exclude_keywords: req
-            .exclude_keywords
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .take(50)
-            .collect(),
-        replacements: req
-            .replacements
-            .into_iter()
-            .filter(|r| !r.find.trim().is_empty())
-            .take(40)
-            .collect(),
+        include_keywords: clean_bounded_keywords(req.include_keywords, 50, 120),
+        exclude_keywords: clean_bounded_keywords(req.exclude_keywords, 50, 120),
+        replacements: clean_bounded_replacements(req.replacements, 40),
         strip_links: req.strip_links,
         append_footer: req.append_footer.trim().chars().take(1000).collect(),
         drop_author: req.drop_author,
@@ -558,7 +553,8 @@ pub async fn create_relay_task(
     let task = state.tasks.start_task(
         name.clone(),
         TaskKind::ChannelRelay,
-        serde_json::to_value(cfg).unwrap_or_default(),
+        serde_json::to_value(cfg)
+            .map_err(|e| AppError::internal(format!("序列化任务配置失败: {e}")))?,
         0,
     )?;
     state.tasks.append_audit_log(
@@ -609,6 +605,14 @@ pub async fn preview_relay_pipeline(
     if sample.is_empty() && !req.sample_has_media {
         return Err(AppError::bad_request("请先粘贴一条源频道示例文案（或勾选「含媒体附件」）再测试"));
     }
+    if sample.chars().count() > 32_768 {
+        return Err(AppError::bad_request("测试示例文案不能超过 32768 字符"));
+    }
+    let clean_include = clean_bounded_keywords(req.include_keywords, 50, 120);
+    let clean_exclude = clean_bounded_keywords(req.exclude_keywords, 50, 120);
+    let clean_replacements = clean_bounded_replacements(req.replacements, 40);
+    let clean_footer: String = req.append_footer.trim().chars().take(1000).collect();
+    let clean_ai_prompt: String = req.ai_prompt.trim().chars().take(1200).collect();
     if let Some(skip_reason) = should_skip_relay_content(
         sample,
         req.sample_has_media,
@@ -632,11 +636,11 @@ pub async fn preview_relay_pipeline(
     };
     let Some((mut output_text, mut modified)) = apply_relay_text_pipeline(
         sample,
-        &req.include_keywords,
-        &req.exclude_keywords,
-        &req.replacements,
+        &clean_include,
+        &clean_exclude,
+        &clean_replacements,
         req.strip_links,
-        &req.append_footer,
+        &clean_footer,
         src_title,
     ) else {
         return Ok(Json(serde_json::json!({
@@ -653,7 +657,7 @@ pub async fn preview_relay_pipeline(
     let mut ai_error: Option<String> = None;
     if req.ai_rewrite && !output_text.trim().is_empty() {
         let settings = state.storage.get_settings().unwrap_or_default();
-        match crate::notify::rewrite_relay_text_with_ai(&settings, &output_text, &req.ai_prompt).await
+        match crate::notify::rewrite_relay_text_with_ai(&settings, &output_text, &clean_ai_prompt).await
         {
             Ok(rewritten) if !rewritten.trim().is_empty() => {
                 output_text = rewritten;
@@ -719,6 +723,9 @@ pub async fn start_invite_task(
     if group_link.is_empty() {
         return Err(AppError::bad_request("请填写目标群组的 @用户名、链接或数字群 ID"));
     }
+    if group_link.chars().count() > 256 {
+        return Err(AppError::bad_request("目标群组链接或标识长度不能超过 256 字符"));
+    }
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
 
     let mut seen = HashSet::new();
@@ -757,7 +764,8 @@ pub async fn start_invite_task(
     let task = state.tasks.start_task(
         name.clone(),
         TaskKind::InviteGroup,
-        serde_json::to_value(cfg).unwrap_or_default(),
+        serde_json::to_value(cfg)
+            .map_err(|e| AppError::internal(format!("序列化任务配置失败: {e}")))?,
         total,
     )?;
     state.tasks.append_audit_log(
@@ -837,7 +845,7 @@ pub async fn start_engage_task(
     } else {
         req.reaction_emojis
             .into_iter()
-            .map(|s| s.trim().to_string())
+            .map(|s| s.trim().chars().take(16).collect::<String>())
             .filter(|s| !s.is_empty())
             .take(20)
             .collect()
@@ -845,7 +853,7 @@ pub async fn start_engage_task(
     let comments: Vec<String> = req
         .comment_texts
         .into_iter()
-        .map(|s| s.trim().to_string())
+        .map(|s| s.trim().chars().take(1000).collect::<String>())
         .filter(|s| !s.is_empty())
         .take(100)
         .collect();
@@ -879,7 +887,8 @@ pub async fn start_engage_task(
     let task = state.tasks.start_task(
         name.clone(),
         TaskKind::PostEngage,
-        serde_json::to_value(cfg).unwrap_or_default(),
+        serde_json::to_value(cfg)
+            .map_err(|e| AppError::internal(format!("序列化任务配置失败: {e}")))?,
         total,
     )?;
     state.tasks.append_audit_log(
@@ -923,7 +932,8 @@ pub async fn start_spam_appeal_task(
     let task = state.tasks.start_task(
         name.clone(),
         TaskKind::SpamAppeal,
-        serde_json::to_value(cfg).unwrap_or_default(),
+        serde_json::to_value(cfg)
+            .map_err(|e| AppError::internal(format!("序列化任务配置失败: {e}")))?,
         total,
     )?;
     state.tasks.append_audit_log(
@@ -982,7 +992,8 @@ pub async fn start_clean_dialogs_task(
     let task = state.tasks.start_task(
         name.clone(),
         TaskKind::CleanDialogs,
-        serde_json::to_value(cfg).unwrap_or_default(),
+        serde_json::to_value(cfg)
+            .map_err(|e| AppError::internal(format!("序列化任务配置失败: {e}")))?,
         total,
     )?;
     state.tasks.append_audit_log(

@@ -327,6 +327,7 @@ export interface SystemMetricsSnapshot {
   accounts_total: number
   accounts_valid: number
   accounts_restricted: number
+  accounts_frozen?: number
   accounts_invalid: number
   tasks_running: number
   tasks_total: number

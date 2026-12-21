@@ -30,7 +30,27 @@ const loading = ref(false)
 const query = ref('')
 const stateFilter = ref('全部')
 const page = ref(1)
-const pageSize = 15
+const pageSize = ref(15)
+const pageSizeOptions = [
+  { value: 15, label: '15 条/页' },
+  { value: 50, label: '50 条/页' },
+  { value: 100, label: '100 条/页' },
+]
+
+const hasActiveItemFilter = computed(() => Boolean(query.value.trim()) || stateFilter.value !== '全部')
+
+function resetItemFilters() {
+  query.value = ''
+  stateFilter.value = '全部'
+  page.value = 1
+}
+
+function quickFilterAccount(label: string) {
+  const clean = (label || '').trim()
+  if (!clean || clean === '-') return
+  query.value = query.value === clean ? '' : clean
+  page.value = 1
+}
 
 // Inline task rename & config inspector state
 const editingName = ref(false)
@@ -352,13 +372,13 @@ const filtered = computed(() => {
   })
 })
 
-const totalPages = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize)))
-watch(totalPages, (tp) => {
+const totalPages = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize.value)))
+watch([totalPages, pageSize], ([tp]) => {
   if (page.value > tp) page.value = tp
 })
 const pageItems = computed(() => {
-  const start = (page.value - 1) * pageSize
-  return filtered.value.slice(start, start + pageSize)
+  const start = (page.value - 1) * pageSize.value
+  return filtered.value.slice(start, start + pageSize.value)
 })
 
 const distinctStates = computed(() => {
@@ -702,6 +722,15 @@ async function retryFailedCurrent() {
             @change="page = 1"
           />
           <button
+            v-if="hasActiveItemFilter"
+            type="button"
+            class="btn btn-xs"
+            title="重置搜索词与状态筛选"
+            @click="resetItemFilters"
+          >
+            重置筛选
+          </button>
+          <button
             class="btn btn-xs"
             :disabled="filtered.length === 0"
             title="按当前筛选条件导出 Excel 可直接打开的 CSV 明细"
@@ -743,7 +772,18 @@ async function retryFailedCurrent() {
           <tbody>
             <tr v-for="it in pageItems" :key="it.item_key">
               <td class="tabular-nums text-[var(--muted)]">{{ it.seq }}</td>
-              <td class="font-medium text-[var(--ink)]">{{ it.account_label }}</td>
+              <td class="font-medium text-[var(--ink)]">
+                <button
+                  v-if="it.account_label && it.account_label !== '-'"
+                  type="button"
+                  class="cursor-pointer text-left hover:text-[var(--accent)] hover:underline"
+                  title="点击按此账号过滤任务明细"
+                  @click="quickFilterAccount(it.account_label)"
+                >
+                  {{ it.account_label }}
+                </button>
+                <span v-else>{{ it.account_label }}</span>
+              </td>
               <td class="text-[var(--ink-secondary)]">{{ it.target_label }}</td>
               <td>
                 <span class="badge" :class="statusBadgeClass(it.state)">{{ it.state }}</span>
@@ -755,8 +795,17 @@ async function retryFailedCurrent() {
         </table>
       </div>
 
-      <div class="flex items-center justify-between border-t border-[var(--line-subtle)] bg-[var(--surface-alt)] px-6 py-3 text-xs text-[var(--muted)]">
-        <span class="tabular-nums">第 {{ page }} / {{ totalPages }} 页 · 每页 {{ pageSize }} 条</span>
+      <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] bg-[var(--surface-alt)] px-6 py-3 text-xs text-[var(--muted)]">
+        <div class="flex items-center gap-2">
+          <span class="tabular-nums">第 {{ page }} / {{ totalPages }} 页 · 共 {{ filtered.length }} 条</span>
+          <AppSelect
+            v-model="pageSize"
+            :options="pageSizeOptions"
+            size="sm"
+            class="!w-28"
+            @change="page = 1"
+          />
+        </div>
         <div class="flex gap-1.5">
           <button class="btn btn-xs" :disabled="page <= 1" @click="page--">上一页</button>
           <button class="btn btn-xs" :disabled="page >= totalPages" @click="page++">下一页</button>

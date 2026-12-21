@@ -743,6 +743,7 @@ pub struct SystemMetricsSnapshot {
     pub accounts_total: usize,
     pub accounts_valid: usize,
     pub accounts_restricted: usize,
+    pub accounts_frozen: usize,
     pub accounts_invalid: usize,
     pub tasks_running: usize,
     pub tasks_total: usize,
@@ -783,15 +784,22 @@ pub(crate) fn format_prometheus_metrics(m: &SystemMetricsSnapshot) -> String {
          tghub_accounts_total{{state=\"all\"}} {}\n\
          tghub_accounts_total{{state=\"valid\"}} {}\n\
          tghub_accounts_total{{state=\"restricted\"}} {}\n\
+         tghub_accounts_total{{state=\"frozen\"}} {}\n\
          tghub_accounts_total{{state=\"invalid\"}} {}\n\
          # HELP tghub_tasks_running Currently active background tasks.\n\
          # TYPE tghub_tasks_running gauge\n\
          tghub_tasks_running {}\n\
+         # HELP tghub_tasks_total Total persisted background task records.\n\
+         # TYPE tghub_tasks_total gauge\n\
          tghub_tasks_total {}\n\
+         # HELP tghub_schedules_enabled Currently enabled recurring scheduled jobs.\n\
+         # TYPE tghub_schedules_enabled gauge\n\
          tghub_schedules_enabled {}\n\
-         # HELP tghub_mtproto_pool_connections Cached MTProto sessions and active task leases.\n\
+         # HELP tghub_mtproto_pool_connections Cached MTProto client connections in pool.\n\
          # TYPE tghub_mtproto_pool_connections gauge\n\
          tghub_mtproto_pool_connections {}\n\
+         # HELP tghub_mtproto_pool_active_leases Active task leases checked out from MTProto pool.\n\
+         # TYPE tghub_mtproto_pool_active_leases gauge\n\
          tghub_mtproto_pool_active_leases {}\n\
          # HELP tghub_proxies_total Proxy pool nodes by health status.\n\
          # TYPE tghub_proxies_total gauge\n\
@@ -838,6 +846,7 @@ pub(crate) fn format_prometheus_metrics(m: &SystemMetricsSnapshot) -> String {
         m.accounts_total,
         m.accounts_valid,
         m.accounts_restricted,
+        m.accounts_frozen,
         m.accounts_invalid,
         m.tasks_running,
         m.tasks_total,
@@ -889,6 +898,10 @@ pub async fn system_metrics(
         let accounts_restricted = accounts
             .iter()
             .filter(|a| a.restriction_status == "双向受限" || a.restriction_status == "永久受限")
+            .count();
+        let accounts_frozen = accounts
+            .iter()
+            .filter(|a| a.status == "疑似冻结")
             .count();
         let accounts_invalid = accounts
             .iter()
@@ -963,6 +976,7 @@ pub async fn system_metrics(
             accounts_total: accounts.len(),
             accounts_valid,
             accounts_restricted,
+            accounts_frozen,
             accounts_invalid,
             tasks_running,
             tasks_total,

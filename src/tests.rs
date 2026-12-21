@@ -5518,6 +5518,7 @@ fn test_round23_scoped_rbac_next_run_and_metrics() {
         accounts_total: 12,
         accounts_valid: 10,
         accounts_restricted: 1,
+        accounts_frozen: 1,
         accounts_invalid: 1,
         tasks_running: 2,
         tasks_total: 25,
@@ -17877,6 +17878,241 @@ async fn test_round107_spintax_bounds_and_batch_refresh_skips_unavailable() {
         err.to_string().contains("自动跳过登录失效与疑似冻结账号"),
         "unexpected error: {err}"
     );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round108_prometheus_openmetrics_headers_group_tags_and_growth_bounds() {
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use crate::api::AppState;
+    use crate::api::groups::{BatchGroupTagsReq, batch_update_group_tags};
+    use crate::api::growth::{PreviewRelayReq, StartInviteReq, preview_relay_pipeline, start_invite_task};
+    use crate::api::system::logs_backup::{SystemMetricsSnapshot, format_prometheus_metrics};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::{HistoryClientPool, PhoneLoginManager};
+
+    // 1. OpenMetrics 规范校验：每条暴露出的指标族都必须同时存在 # HELP 和 # TYPE 声明，且冻结号独立暴露
+    let snap = SystemMetricsSnapshot {
+        version: "0.5.0".into(),
+        uptime_seconds: 120,
+        db_backend: "sqlite".into(),
+        accounts_total: 10,
+        accounts_valid: 7,
+        accounts_restricted: 1,
+        accounts_frozen: 1,
+        accounts_invalid: 2,
+        tasks_running: 1,
+        tasks_total: 12,
+        schedules_enabled: 2,
+        pool_connections: 3,
+        pool_active_leases: 1,
+        proxies_total: 4,
+        proxies_ok: 3,
+        proxies_failed: 1,
+        leads_total: 20,
+        leads_replied: 5,
+        leads_converted: 2,
+        dedup_sent: 10,
+        dedup_pending: 1,
+        webhook_recent_ok: 4,
+        webhook_recent_failed: 0,
+        due_follow_ups: 1,
+        pending_auto_deletes: 0,
+        auto_reply_rules_enabled: 2,
+        kb_entries_enabled: 3,
+        relay_presets_total: 1,
+        group_annotations_total: 5,
+        auto_reply_hits_total: 8,
+        auto_reply_ai_hits_total: 3,
+        auto_reply_group_hits_total: 2,
+        warmup_warmed_accounts: 4,
+        warmup_runs_total: 11,
+    };
+    let prom = format_prometheus_metrics(&snap);
+    assert!(prom.contains("tghub_accounts_total{state=\"frozen\"} 1"));
+    let mut help_names = HashSet::new();
+    let mut type_names = HashSet::new();
+    let mut sample_names = HashSet::new();
+    for line in prom.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("# HELP ") {
+            if let Some(name) = rest.split_whitespace().next() {
+                help_names.insert(name.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("# TYPE ") {
+            if let Some(name) = rest.split_whitespace().next() {
+                type_names.insert(name.to_string());
+            }
+        } else if !trimmed.starts_with('#') {
+            let metric = trimmed
+                .split(['{', ' '])
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            sample_names.insert(metric);
+        }
+    }
+    for metric in &sample_names {
+        assert!(
+            help_names.contains(metric),
+            "Prometheus metric {metric} missing # HELP header"
+        );
+        assert!(
+            type_names.contains(metric),
+            "Prometheus metric {metric} missing # TYPE header"
+        );
+    }
+
+    // 2. batch_update_group_tags 参数边界与 mode 严格校验 + growth 输入上限校验
+    let tmp = std::env::temp_dir().join(format!("tg_panel_round108_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("logs.jsonl"),
+        )
+        .unwrap(),
+    );
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "round108_test_secret_123456789012345".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        allowed_tags: vec![],
+        api_key_id: None,
+    };
+
+    // 2a. 非法 mode 应被拒绝
+    let bad_mode = batch_update_group_tags(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchGroupTagsReq {
+            group_ids: vec![1001],
+            mode: "invalid_mode".into(),
+            tags: vec!["VIP".into()],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(bad_mode.to_string().contains("add / set / remove"));
+
+    // 2b. 超过 5000 个去重群 ID 应被拒绝
+    let too_many = batch_update_group_tags(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchGroupTagsReq {
+            group_ids: (1..=5_001).collect(),
+            mode: "add".into(),
+            tags: vec!["VIP".into()],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(too_many.to_string().contains("5000"));
+
+    // 2c. 合法批量打标（通过 spawn_blocking 执行）成功落库
+    let ok_res = batch_update_group_tags(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchGroupTagsReq {
+            group_ids: vec![1001, 1002, 1001],
+            mode: "set".into(),
+            tags: vec!["#核心群".into(), "高转化".into()],
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(ok_res["updated"], 2);
+
+    // 3. preview_relay_pipeline 拒绝超长示例文本 (> 32768)
+    let long_sample = "a".repeat(32_769);
+    let relay_err = preview_relay_pipeline(
+        State(state.clone()),
+        Json(PreviewRelayReq {
+            sample_text: long_sample,
+            source_title: String::new(),
+            include_keywords: vec![],
+            exclude_keywords: vec![],
+            replacements: vec![],
+            strip_links: false,
+            append_footer: String::new(),
+            ai_rewrite: false,
+            ai_prompt: String::new(),
+            skip_forwarded: false,
+            skip_media_only: false,
+            sample_is_forwarded: false,
+            sample_has_media: false,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(relay_err.to_string().contains("32768"));
+
+    // 4. start_invite_task 拒绝超长群链接 (> 256)
+    let inv_err = start_invite_task(
+        State(state),
+        Extension(admin),
+        Json(StartInviteReq {
+            name: None,
+            account_ids: vec!["acc1".into()],
+            group_link: format!("https://t.me/{}", "x".repeat(260)),
+            targets: vec!["@alice".into()],
+            interval: 20,
+            interval_max: None,
+            daily_limit_per_account: 20,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(inv_err.to_string().contains("256"));
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

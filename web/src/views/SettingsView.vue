@@ -1082,6 +1082,12 @@ async function submitPasswordChange() {
             </div>
             <div class="mt-0.5 tabular-nums text-[11px] text-[var(--muted)]">
               受限 {{ systemMetrics.accounts_restricted }} · 异常 {{ systemMetrics.accounts_invalid }}
+              <span
+                v-if="(systemMetrics.accounts_frozen ?? 0) > 0"
+                class="font-medium text-rose-600 dark:text-rose-400"
+              >
+                （冻结 {{ systemMetrics.accounts_frozen }}）
+              </span>
             </div>
           </div>
           <div class="rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2.5">

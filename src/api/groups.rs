@@ -595,7 +595,7 @@ fn default_batch_add() -> String {
     "add".to_string()
 }
 
-/// 批量为多个群组追加、覆盖或移除资产标签。
+/// 批量为多个群组追加、覆盖或移除资产标签（单次上限 5000 个群组，异步卸载至阻塞线程池避免锁表阻塞 Tokio）。
 pub async fn batch_update_group_tags(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -610,45 +610,71 @@ pub async fn batch_update_group_tags(
     if group_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选需要打标的群组"));
     }
-    ensure_scoped_group_ids_access(&state.storage, &principal, &group_ids)?;
-    let clean_tags = normalize_group_tags(&req.tags);
-    let existing_map: std::collections::HashMap<i64, crate::models::GroupAnnotation> = state
-        .storage
-        .list_group_annotations()?
-        .into_iter()
-        .map(|a| (a.group_id, a))
-        .collect();
-    let now = crate::storage::now_str();
-    let mut updated = 0usize;
-    for gid in group_ids {
-        let prev = existing_map.get(&gid);
-        let mut next_tags = prev.map(|a| a.tags.clone()).unwrap_or_default();
-        match req.mode.as_str() {
-            "set" => next_tags = clean_tags.clone(),
-            "remove" => {
-                let rm: HashSet<String> = clean_tags.iter().map(|t| t.to_ascii_lowercase()).collect();
-                next_tags.retain(|t| !rm.contains(&t.to_ascii_lowercase()));
-            }
-            _ => {
-                for t in &clean_tags {
-                    if !next_tags.iter().any(|x| x.eq_ignore_ascii_case(t)) {
-                        next_tags.push(t.clone());
-                    }
-                }
-                next_tags.truncate(10);
-            }
-        }
-        let ann = crate::models::GroupAnnotation {
-            group_id: gid,
-            tags: next_tags,
-            note: prev.map(|a| a.note.clone()).unwrap_or_default(),
-            updated_at: now.clone(),
-        };
-        state.storage.upsert_group_annotation(&ann)?;
-        updated += 1;
+    if group_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次批量打标最多支持 5000 个群组"));
     }
+    let mode = match req.mode.trim().to_ascii_lowercase().as_str() {
+        "" | "add" => "add".to_string(),
+        "set" => "set".to_string(),
+        "remove" => "remove".to_string(),
+        _ => {
+            return Err(AppError::bad_request(
+                "不支持的批量打标模式，请使用 add / set / remove",
+            ));
+        }
+    };
+    let clean_tags = normalize_group_tags(&req.tags);
+    let storage = state.storage.clone();
+    let principal_for_blocking = principal.clone();
+    let mode_for_blocking = mode.clone();
+    let clean_tags_for_blocking = clean_tags.clone();
+
+    let updated = tokio::task::spawn_blocking(move || -> AppResult<usize> {
+        ensure_scoped_group_ids_access(&storage, &principal_for_blocking, &group_ids)?;
+        let existing_map: std::collections::HashMap<i64, crate::models::GroupAnnotation> = storage
+            .list_group_annotations()?
+            .into_iter()
+            .map(|a| (a.group_id, a))
+            .collect();
+        let now = crate::storage::now_str();
+        let mut updated = 0usize;
+        for gid in group_ids {
+            let prev = existing_map.get(&gid);
+            let mut next_tags = prev.map(|a| a.tags.clone()).unwrap_or_default();
+            match mode_for_blocking.as_str() {
+                "set" => next_tags = clean_tags_for_blocking.clone(),
+                "remove" => {
+                    let rm: HashSet<String> = clean_tags_for_blocking
+                        .iter()
+                        .map(|t| t.to_ascii_lowercase())
+                        .collect();
+                    next_tags.retain(|t| !rm.contains(&t.to_ascii_lowercase()));
+                }
+                _ => {
+                    for t in &clean_tags_for_blocking {
+                        if !next_tags.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                            next_tags.push(t.clone());
+                        }
+                    }
+                    next_tags.truncate(10);
+                }
+            }
+            let ann = crate::models::GroupAnnotation {
+                group_id: gid,
+                tags: next_tags,
+                note: prev.map(|a| a.note.clone()).unwrap_or_default(),
+                updated_at: now.clone(),
+            };
+            storage.upsert_group_annotation(&ann)?;
+            updated += 1;
+        }
+        Ok(updated)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("批量更新群组标签线程异常: {e}")))??;
+
     if updated > 0 {
-        let mode_label = match req.mode.as_str() {
+        let mode_label = match mode.as_str() {
             "set" => "覆写",
             "remove" => "移除",
             _ => "追加",
