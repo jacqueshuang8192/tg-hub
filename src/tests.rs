@@ -34715,3 +34715,154 @@ async fn test_r199_security_headers_ssrf_6to4_proxy_fail_closed_and_empty_proxy_
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r201_private_atomic_writes_and_api_hardening() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::direct::{
+        SaveAutoReplyRuleReq, TestAutoReplyRulesReq, save_auto_reply_rule, test_auto_reply_rules,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::{AppConfig, write_private_file, write_private_file_atomic};
+    use crate::models::SseEvent;
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r201_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. write_private_file creates 0600 file and refuses overwriting existing file (create_new)
+    let priv_path = tmp.join("secret.session");
+    write_private_file(&priv_path, b"AUTH_KEY_BYTES").unwrap();
+    assert_eq!(std::fs::read(&priv_path).unwrap(), b"AUTH_KEY_BYTES");
+    assert!(write_private_file(&priv_path, b"OVERWRITE").is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&priv_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "private file must be 0600");
+    }
+
+    // 2. write_private_file_atomic atomically writes/replaces with 0600 mode and leaves zero .tmp files
+    let asset_path = tmp.join("upload_asset.bin");
+    write_private_file_atomic(&asset_path, b"payload-v1").unwrap();
+    write_private_file_atomic(&asset_path, b"payload-v2-longer").unwrap();
+    assert_eq!(std::fs::read(&asset_path).unwrap(), b"payload-v2-longer");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&asset_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "atomic upload asset must be 0600");
+    }
+    let leftover_tmps: Vec<_> = std::fs::read_dir(&tmp)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftover_tmps.is_empty(), "must leave no .tmp leftovers");
+
+    // 3. save_auto_reply_rule caps rule_id to 128 chars; test_auto_reply_rules rejects > 500 rule_ids
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_jwt_secret_key_r201".into(),
+        cookie_secure: false,
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(16);
+    let pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool: pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    let long_id = "r".repeat(300);
+    let Json(saved_rule) = save_auto_reply_rule(
+        State(state.clone()),
+        Extension(admin),
+        Json(SaveAutoReplyRuleReq {
+            id: Some(long_id),
+            name: "测试截断ID规则".into(),
+            enabled: true,
+            priority: 10,
+            match_mode: "contains".into(),
+            keywords: vec!["报价".into()],
+            exclude_keywords: vec![],
+            reply_text: "您好，这是报价".into(),
+            parse_mode: "plain".into(),
+            image_path: None,
+            file_path: None,
+            no_webpage: false,
+            notify_on_hit: false,
+            cooldown_minutes: 60,
+            ai_enabled: false,
+            ai_prompt: String::new(),
+            auto_lead_tag: String::new(),
+            auto_lead_status: String::new(),
+            auto_assign_to: String::new(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved_rule.id.chars().count(), 128);
+
+    let too_many_ids: Vec<String> = (0..501).map(|i| format!("id_{i}")).collect();
+    let err = test_auto_reply_rules(
+        State(state),
+        Json(TestAutoReplyRulesReq {
+            text: "报价".into(),
+            scene: "dm".into(),
+            sender_name: String::new(),
+            group_title: String::new(),
+            rule_ids: too_many_ids,
+        }),
+    )
+    .await
+    .expect_err("over 500 rule_ids must be rejected");
+    assert!(err.to_string().contains("500"), "got: {err}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

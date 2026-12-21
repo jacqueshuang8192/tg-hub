@@ -338,7 +338,7 @@ pub async fn import_accounts(
             let tmp_sess = sessions_dir.join(format!("tmp_{uid_short}_{safe_stem}.session"));
             let tmp_json = sessions_dir.join(format!("tmp_{uid_short}_{safe_stem}.json"));
 
-            if let Err(e) = std::fs::write(&tmp_sess, &sess_bytes) {
+            if let Err(e) = crate::config::write_private_file(&tmp_sess, &sess_bytes) {
                 errors.push(format!("{sess_name}: 写入临时文件失败 ({e})"));
                 continue;
             }
@@ -377,10 +377,17 @@ pub async fn import_accounts(
                         "",
                         &profile,
                     );
-                    serde_json::to_vec_pretty(&val).unwrap_or_default()
+                    match serde_json::to_vec_pretty(&val) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&tmp_sess);
+                            errors.push(format!("{sess_name}: 生成账号元数据失败 ({e})"));
+                            continue;
+                        }
+                    }
                 }
             };
-            if let Err(e) = std::fs::write(&tmp_json, &json_bytes_final) {
+            if let Err(e) = crate::config::write_private_file(&tmp_json, &json_bytes_final) {
                 let _ = std::fs::remove_file(&tmp_sess);
                 errors.push(format!("{sess_name}: 写入 JSON 临时文件失败 ({e})"));
                 continue;

@@ -45,7 +45,7 @@ pub async fn upload_avatar(
             let _ = std::fs::create_dir_all(&uploads_dir);
             let fname = format!("avatar_{}.jpg", uuid::Uuid::new_v4());
             let dest = uploads_dir.join(&fname);
-            std::fs::write(&dest, &jpeg)?;
+            crate::config::write_private_file_atomic(&dest, &jpeg)?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
             Ok::<_, AppError>((
                 dest.to_string_lossy().to_string(),

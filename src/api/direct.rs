@@ -724,7 +724,13 @@ pub async fn scrape_leads(
                 updated_at: now.clone(),
             })
             .collect();
-        saved_to_pool = state.storage.upsert_leads(&entries).unwrap_or(0);
+        match state.storage.upsert_leads(&entries) {
+            Ok(n) => saved_to_pool = n,
+            Err(e) => {
+                tracing::warn!("群线索采集自动入池失败: {e}");
+                group_errors.push(format!("保存到线索池失败: {e}"));
+            }
+        }
         if saved_to_pool > 0 {
             crate::notify::emit_business_event_async(
                 state.storage.clone(),
@@ -2286,12 +2292,12 @@ pub async fn save_auto_reply_rule(
     }
 
     let now = now_str();
-    let rule_id = req
+    let rule_id: String = req
         .id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(String::from)
+        .map(|s| s.chars().take(128).collect())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     // 编辑既有自动回复规则时保留原创建时间与既有派单目标
     let existing_rule = state
@@ -2665,6 +2671,9 @@ pub async fn test_auto_reply_rules(
     }
     let is_group = req.scene.trim().eq_ignore_ascii_case("group");
     let raw_rule_ids_non_empty = !req.rule_ids.is_empty();
+    if req.rule_ids.len() > 500 {
+        return Err(AppError::bad_request("单次试测自动回复规则上限为 500 条"));
+    }
     let rule_filter: HashSet<String> = req
         .rule_ids
         .into_iter()

@@ -273,6 +273,17 @@ pub async fn start_mute_archive(
 
 // ---------- Batch Proxy Speed Test, Batch Group Refresh, Active Devices & 2FA ----------
 
+/// 持有并发批处理子任务句柄并在 HTTP 请求断开或提前返回时自动中止全部剩余句柄，杜绝孤儿探测堆积。
+struct BatchHandlesOnDrop<T>(Vec<tokio::task::JoinHandle<T>>);
+
+impl<T> Drop for BatchHandlesOnDrop<T> {
+    fn drop(&mut self) {
+        for h in &self.0 {
+            h.abort();
+        }
+    }
+}
+
 pub async fn batch_test_proxy(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -308,16 +319,29 @@ pub async fn batch_test_proxy(
     }
 
     let sem = Arc::new(Semaphore::new(6));
-    let mut handles = Vec::with_capacity(target_accounts.len());
+    let mut handles = BatchHandlesOnDrop(Vec::with_capacity(target_accounts.len()));
     for acc in target_accounts {
         let sem = Arc::clone(&sem);
         let settings_clone = settings.clone();
-        handles.push(tokio::spawn(async move {
-            let _permit = sem.acquire_owned().await;
+        let cancel = state.shutdown_cancel.clone();
+        handles.0.push(tokio::spawn(async move {
+            let _permit = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                p = sem.acquire_owned() => p.ok()?,
+            };
             let conn_label = acc.connection.label();
             let res = match resolve_account_proxy(&acc.connection, &settings_clone) {
-                Ok(Some(cfg)) => test_proxy_connectivity(&cfg).await,
-                Ok(None) => test_direct_connectivity().await,
+                Ok(Some(cfg)) => tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return None,
+                    r = test_proxy_connectivity(&cfg) => r,
+                },
+                Ok(None) => tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return None,
+                    r = test_direct_connectivity() => r,
+                },
                 Err(e) => crate::telegram::proxy::ProxyTestResult {
                     ok: false,
                     latency_ms: 0,
@@ -325,7 +349,7 @@ pub async fn batch_test_proxy(
                     message: e.to_string(),
                 },
             };
-            json!({
+            Some(json!({
                 "account_id": acc.id,
                 "phone": acc.phone,
                 "label": acc.display_label(),
@@ -333,13 +357,13 @@ pub async fn batch_test_proxy(
                 "ok": res.ok,
                 "latency_ms": res.latency_ms,
                 "message": res.message,
-            })
+            }))
         }));
     }
 
     let mut results = Vec::new();
-    for h in handles {
-        if let Ok(item) = h.await {
+    for h in handles.0.drain(..) {
+        if let Ok(Some(item)) = h.await {
             results.push(item);
         }
     }
@@ -410,7 +434,7 @@ pub async fn batch_refresh_groups(
     }
 
     let sem = Arc::new(Semaphore::new(3));
-    let mut handles = Vec::with_capacity(target_accounts.len());
+    let mut handles = BatchHandlesOnDrop(Vec::with_capacity(target_accounts.len()));
     for acc in target_accounts {
         let sem = Arc::clone(&sem);
         let settings_clone = settings.clone();
@@ -418,13 +442,20 @@ pub async fn batch_refresh_groups(
         let history_pool = Arc::clone(&state.history_pool);
         let tasks = Arc::clone(&state.tasks);
         let cancel = state.shutdown_cancel.clone();
-        handles.push(tokio::spawn(async move {
-            let _permit = sem.acquire_owned().await;
+        handles.0.push(tokio::spawn(async move {
+            let _permit = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                p = sem.acquire_owned() => p.ok()?,
+            };
+            if cancel.is_cancelled() {
+                return None;
+            }
             match fetch_joined_groups(&acc, &settings_clone, &history_pool, &cancel).await {
                 Ok((complete, note, groups)) => {
                     let count = groups.len();
                     let _ = storage.save_joined_groups(&acc.id, complete, &note, &groups);
-                    json!({
+                    Some(json!({
                         "account_id": acc.id,
                         "ok": true,
                         "count": count,
@@ -432,26 +463,26 @@ pub async fn batch_refresh_groups(
                         "complete": complete,
                         "note": note,
                         "groups": groups,
-                    })
+                    }))
                 }
                 Err(e) => {
                     let msg = e.to_string();
                     tasks.record_account_runtime_issue_from_note(&acc.id, &msg);
-                    json!({
+                    Some(json!({
                         "account_id": acc.id,
                         "ok": false,
                         "count": 0,
                         "note": msg,
                         "groups": [],
-                    })
+                    }))
                 }
             }
         }));
     }
 
     let mut results = Vec::new();
-    for h in handles {
-        if let Ok(item) = h.await {
+    for h in handles.0.drain(..) {
+        if let Ok(Some(item)) = h.await {
             results.push(item);
         }
     }

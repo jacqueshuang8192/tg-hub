@@ -215,6 +215,46 @@ fn restrict_secret_file_permissions(path: &Path) {
 #[cfg(not(unix))]
 fn restrict_secret_file_permissions(_path: &Path) {}
 
+/// 以 `0600`（仅属主可读写，Unix）权限新建并写入单个敏感文件，避免文件在落盘瞬间以默认 `0644` 权限暴露给同宿主机其他用户。
+pub(crate) fn write_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(data)?;
+    f.flush()?;
+    restrict_secret_file_permissions(path);
+    Ok(())
+}
+
+/// 通过同目录临时文件 + 原子重命名安全落盘敏感文件或用户上传素材（Unix 下从创建伊始即为 `0600`，杜绝半写脏读与越权权限窗口）。
+pub(crate) fn write_private_file_atomic(dest: &Path, data: &[u8]) -> std::io::Result<()> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let base_name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("asset");
+    let tmp = parent.join(format!(
+        ".{}.{}.tmp",
+        base_name.trim_start_matches('.'),
+        uuid::Uuid::new_v4().simple()
+    ));
+    if let Err(e) = write_private_file(&tmp, data) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// 读取或原子生成 64 位十六进制持久化 JWT 签名密钥（Unix 下从创建伊始即以 `0600` 权限写入，零明文暴露窗口）。
 pub(crate) fn load_or_create_secret(path: &Path) -> anyhow::Result<String> {
     if path.is_file() {

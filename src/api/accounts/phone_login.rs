@@ -153,10 +153,18 @@ pub(crate) async fn persist_logged_in_account(
     tags: &[String],
     action_label: &str,
 ) -> AppResult<crate::models::AccountRecord> {
-    if let Ok(Some(mut existing)) = state
+    let existing_opt = match state
         .storage
         .find_account_by_phone_or_path(&new_acc.phone, &new_acc.session_path)
     {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = tokio::fs::remove_file(PathBuf::from(&new_acc.session_path)).await;
+            let _ = tokio::fs::remove_file(PathBuf::from(&new_acc.json_path)).await;
+            return Err(err);
+        }
+    };
+    if let Some(mut existing) = existing_opt {
         if let Err(err) = principal.ensure_account_access(&existing) {
             if new_acc.session_path != existing.session_path {
                 let _ = tokio::fs::remove_file(PathBuf::from(&new_acc.session_path)).await;

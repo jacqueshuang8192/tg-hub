@@ -58,7 +58,7 @@ pub async fn upload_image(
             let fname = format!("broadcast_{}.{ext}", uuid::Uuid::new_v4());
             let _ = std::fs::create_dir_all(&uploads_dir);
             let dest = uploads_dir.join(&fname);
-            std::fs::write(&dest, &raw)?;
+            crate::config::write_private_file_atomic(&dest, &raw)?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
             Ok::<_, AppError>((
                 dest.to_string_lossy().to_string(),
@@ -126,7 +126,7 @@ pub async fn upload_media(
         let dest = uploads_dir.join(&stored_fname);
         tokio::task::spawn_blocking(move || {
             let _ = std::fs::create_dir_all(&uploads_dir);
-            std::fs::write(&dest, &raw)?;
+            crate::config::write_private_file_atomic(&dest, &raw)?;
             Ok::<_, AppError>(dest.to_string_lossy().to_string())
         })
         .await
@@ -427,7 +427,13 @@ pub async fn test_send_to_saved_messages(
     };
     let client = lease.client();
 
-    let me = match tokio::time::timeout(std::time::Duration::from_secs(15), client.get_me()).await {
+    let cancel = state.shutdown_cancel.clone();
+    let me_step = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中止试投预览")),
+        r = tokio::time::timeout(std::time::Duration::from_secs(15), client.get_me()) => r,
+    };
+    let me = match me_step {
         Ok(Ok(u)) => u,
         Ok(Err(e)) => {
             let msg = crate::error::safe_invocation_error(&e);
@@ -441,8 +447,12 @@ pub async fn test_send_to_saved_messages(
         }
         Err(_) => return Err(AppError::bad_request("读取账号自身会话超时")),
     };
-    let me_peer = tokio::time::timeout(std::time::Duration::from_secs(10), me.to_ref())
-        .await
+    let me_peer_step = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中止试投预览")),
+        r = tokio::time::timeout(std::time::Duration::from_secs(10), me.to_ref()) => r,
+    };
+    let me_peer = me_peer_step
         .map_err(|_| AppError::bad_request("定位收藏夹 (Saved Messages) 超时"))?
         .ok()
         .flatten()
@@ -479,90 +489,110 @@ pub async fn test_send_to_saved_messages(
     let send_res: AppResult<()> = async {
         match req.content.kind.as_str() {
             "text" => {
+                if rendered.trim().is_empty() {
+                    return Err(AppError::bad_request(
+                        "渲染后的试投消息正文为空，请检查文案模板或 Spintax 语法",
+                    ));
+                }
                 let input = apply_message_options(
                     build_formatted_message(&rendered, parse_mode),
                     req.content.no_webpage,
                     req.content.silent,
                 );
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(20),
-                    client.send_message(me_peer, input),
-                )
-                .await
-                .map_err(|_| AppError::bad_request("试投预览发送超时"))?
-                .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
+                let step = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中止试投预览")),
+                    r = tokio::time::timeout(
+                        std::time::Duration::from_secs(20),
+                        client.send_message(me_peer, input),
+                    ) => r,
+                };
+                step.map_err(|_| AppError::bad_request("试投预览发送超时"))?
+                    .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
             }
             "photo" => {
                 let (fname, bytes) = preloaded
                     .first()
                     .ok_or_else(|| AppError::bad_request("请先上传至少一张配图"))?;
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(45),
-                    send_photo_with_cache(
-                        client,
-                        me_peer,
-                        &rendered,
-                        parse_mode,
-                        fname,
-                        bytes,
-                        None,
-                        None,
-                        req.content.no_webpage,
-                        req.content.silent,
-                    ),
-                )
-                .await
-                .map_err(|_| AppError::bad_request("试投配图上传超时"))?
-                .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
+                let step = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中止试投预览")),
+                    r = tokio::time::timeout(
+                        std::time::Duration::from_secs(45),
+                        send_photo_with_cache(
+                            client,
+                            me_peer,
+                            &rendered,
+                            parse_mode,
+                            fname,
+                            bytes,
+                            None,
+                            None,
+                            req.content.no_webpage,
+                            req.content.silent,
+                        ),
+                    ) => r,
+                };
+                step.map_err(|_| AppError::bad_request("试投配图上传超时"))?
+                    .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
             }
             "document" => {
                 let (fname, bytes) = preloaded
                     .first()
                     .ok_or_else(|| AppError::bad_request("请先上传视频或文档附件"))?;
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(60),
-                    send_document_with_cache(
-                        client,
-                        me_peer,
-                        &rendered,
-                        parse_mode,
-                        fname,
-                        bytes,
-                        None,
-                        None,
-                        req.content.no_webpage,
-                        req.content.silent,
-                    ),
-                )
-                .await
-                .map_err(|_| AppError::bad_request("试投附件上传超时"))?
-                .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
+                let step = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中止试投预览")),
+                    r = tokio::time::timeout(
+                        std::time::Duration::from_secs(60),
+                        send_document_with_cache(
+                            client,
+                            me_peer,
+                            &rendered,
+                            parse_mode,
+                            fname,
+                            bytes,
+                            None,
+                            None,
+                            req.content.no_webpage,
+                            req.content.silent,
+                        ),
+                    ) => r,
+                };
+                step.map_err(|_| AppError::bad_request("试投附件上传超时"))?
+                    .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
             }
             "forward" => {
                 // 仅私有频道 `/c/<id>/<msg>` 链接需要加载全量对话表；公开用户名频道直接 resolve_username，免去无谓拉取数百对话的开销与限频
+                // 显式透传加载失败（如登录失效/冻结/限流/停机），避免静默返回空表造成误报且漏刷新账号状态
                 let dialogs = match parse_message_link(&req.content.link) {
                     Ok(MessageSource::ChannelId { .. }) => {
-                        load_dialog_map(client, &state.shutdown_cancel)
-                            .await
-                            .unwrap_or_default()
+                        load_dialog_map(client, &cancel).await?
                     }
                     _ => std::collections::HashMap::new(),
                 };
-                let src = resolve_forward_source(client, &req.content.link, &dialogs).await?;
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(25),
-                    forward_message_with_options(
-                        client,
-                        me_peer,
-                        &src,
-                        req.content.drop_author,
-                        None,
-                        req.content.silent,
-                    ),
-                )
-                .await
-                .map_err(|_| AppError::bad_request("试投转发超时"))?
-                .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
+                let src = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中止试投预览")),
+                    r = resolve_forward_source(client, &req.content.link, &dialogs) => r?,
+                };
+                let step = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中止试投预览")),
+                    r = tokio::time::timeout(
+                        std::time::Duration::from_secs(25),
+                        forward_message_with_options(
+                            client,
+                            me_peer,
+                            &src,
+                            req.content.drop_author,
+                            None,
+                            req.content.silent,
+                        ),
+                    ) => r,
+                };
+                step.map_err(|_| AppError::bad_request("试投转发超时"))?
+                    .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
             }
             _ => return Err(AppError::bad_request("不支持的消息内容类型")),
         }

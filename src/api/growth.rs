@@ -553,8 +553,12 @@ pub async fn create_relay_task(
         )));
     }
 
-    let mut all_acc_ids: Vec<String> = sources.iter().map(|s| s.account_id.clone()).collect();
-    all_acc_ids.extend(targets.iter().map(|t| t.account_id.clone()));
+    let raw_acc_ids: Vec<String> = sources
+        .iter()
+        .chain(targets.iter())
+        .map(|x| x.account_id.clone())
+        .collect();
+    let all_acc_ids = dedup_growth_account_ids(&raw_acc_ids);
     principal.ensure_account_ids_access(&state.storage, &all_acc_ids)?;
 
     let poll_interval_secs = req.poll_interval_secs.clamp(5, 3600);
@@ -722,7 +726,7 @@ pub async fn preview_relay_pipeline(
     let mut ai_used = false;
     let mut ai_error: Option<String> = None;
     if req.ai_rewrite && !body_text.trim().is_empty() {
-        let settings = state.storage.get_settings().unwrap_or_default();
+        let settings = state.storage.get_settings()?;
         match crate::notify::rewrite_relay_text_with_ai(&settings, &body_text, &clean_ai_prompt).await
         {
             Ok(rewritten) if !rewritten.trim().is_empty() => {
