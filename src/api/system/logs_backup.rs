@@ -1372,6 +1372,7 @@ pub async fn cancel_pending_auto_deletes_handler(
         })));
     }
 
+    let raw_non_empty = !req.items.is_empty();
     if req.items.len() > 500 {
         return Err(AppError::bad_request("单次最多取消 500 条定时自毁记录"));
     }
@@ -1381,6 +1382,9 @@ pub async fn cancel_pending_auto_deletes_handler(
         .filter(|it| !it.account_id.trim().is_empty() && it.msg_id > 0)
         .map(|it| (it.account_id.trim().to_string(), it.group_id, it.msg_id))
         .collect();
+    if raw_non_empty && keys.is_empty() {
+        return Err(AppError::bad_request("请提供有效的待取消定时自毁记录"));
+    }
     let (removed, remaining) = tokio::task::spawn_blocking(move || {
         crate::scheduler::remove_pending_auto_deletes(&storage, &keys)
     })

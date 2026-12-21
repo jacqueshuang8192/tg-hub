@@ -184,7 +184,7 @@ if (store.joinGroupsDraftLinks) {
 const groupInterval = ref<number>(
   typeof initDraft.groupInterval === 'number'
     ? initDraft.groupInterval
-    : store.settings?.group_interval || 10,
+    : (store.settings?.group_interval ?? 10),
 )
 const groupIntervalMax = ref<number | string>(
   initDraft.groupIntervalMax !== undefined
@@ -194,7 +194,7 @@ const groupIntervalMax = ref<number | string>(
 const accountInterval = ref<number>(
   typeof initDraft.accountInterval === 'number'
     ? initDraft.accountInterval
-    : store.settings?.account_interval || 3,
+    : (store.settings?.account_interval ?? 3),
 )
 const concurrency = ref<number>(
   typeof initDraft.concurrency === 'number' ? initDraft.concurrency : 1,
@@ -448,7 +448,20 @@ function precheckStatusText(status: string): string {
 
 function openScheduleModal() {
   if (!linksText.value.trim()) return toast('请先填写目标群组/频道链接', 'error')
+  const baseIv = Number(groupInterval.value) || 0
+  const maxValCheck =
+    groupIntervalMax.value === '' || groupIntervalMax.value === null
+      ? null
+      : Number(groupIntervalMax.value)
+  if (maxValCheck !== null && Number.isFinite(maxValCheck) && maxValCheck > 0 && maxValCheck < baseIv) {
+    return toast('加群随机上限不能小于基础加群间隔', 'error')
+  }
   if (taskName.value.trim()) schedName.value = taskName.value.trim()
+  if (!schedRunAt.value) {
+    const next = new Date(Date.now() + 30 * 60000)
+    const pad = (n: number) => String(n).padStart(2, '0')
+    schedRunAt.value = `${next.getFullYear()}-${pad(next.getMonth() + 1)}-${pad(next.getDate())}T${pad(next.getHours())}:${pad(next.getMinutes())}`
+  }
   showSchedModal.value = true
 }
 
@@ -483,6 +496,9 @@ async function saveJoinSchedule() {
   if (tags.length === 0 && ids.length === 0) {
     return toast('请勾选加群账号，或在下方填写动态分组标签', 'error')
   }
+  if (schedKind.value === 'once' && !schedRunAt.value.trim()) {
+    return toast('请选择单次定时执行的具体日期和时间', 'error')
+  }
   const baseIv = Number(groupInterval.value) || 0
   const maxValCheck =
     groupIntervalMax.value === '' || groupIntervalMax.value === null
@@ -508,7 +524,7 @@ async function saveJoinSchedule() {
       job_type: 'join_groups',
       schedule_kind: schedKind.value,
       daily_time: schedKind.value === 'daily' ? schedDailyTime.value : '',
-      run_at: schedKind.value === 'once' ? schedRunAt.value : '',
+      run_at: schedKind.value === 'once' ? schedRunAt.value.replace('T', ' ') : '',
       enabled: true,
       payload: {
         account_ids: tags.length > 0 ? [] : ids,
@@ -1275,7 +1291,7 @@ async function del(id: string) {
     </template>
 
     <!-- Schedule Join Groups Modal -->
-    <div v-if="showSchedModal" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="showSchedModal = false">
+    <div v-if="showSchedModal" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!savingSched && (showSchedModal = false)">
       <div class="modal-panel w-full max-w-lg p-6">
         <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">保存为定时加群计划</h3>
         <p class="mt-1 text-xs text-[var(--muted)]">
@@ -1370,7 +1386,7 @@ async function del(id: string) {
     </div>
 
     <!-- Sync Master Modal -->
-    <div v-if="showSyncModal" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="showSyncModal = false">
+    <div v-if="showSyncModal" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!syncLoading && (showSyncModal = false)">
       <div class="modal-panel w-full max-w-md p-6">
         <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">从主号同步群组</h3>
         <p class="mt-1 text-xs text-[var(--muted)]">

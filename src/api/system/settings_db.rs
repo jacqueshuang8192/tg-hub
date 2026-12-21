@@ -383,7 +383,19 @@ pub async fn replay_failed_event_webhook_logs(
     Extension(principal): Extension<AuthPrincipal>,
     req: Option<Json<ReplayFailedWebhookLogsReq>>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let filter_ids = req.map(|Json(body)| body.ids).unwrap_or_default();
+    let raw_ids = req.map(|Json(body)| body.ids).unwrap_or_default();
+    let raw_non_empty = !raw_ids.is_empty();
+    if raw_ids.len() > 200 {
+        return Err(AppError::bad_request("单次最多指定 200 条 Webhook 记录执行批量重放"));
+    }
+    let filter_ids: Vec<String> = raw_ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if raw_non_empty && filter_ids.is_empty() {
+        return Err(AppError::bad_request("请提供有效的待补发 Webhook 记录 ID"));
+    }
     let settings = state.storage.get_settings()?;
     let url = settings.event_webhook_url.trim();
     if url.is_empty() {

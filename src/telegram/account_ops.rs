@@ -210,7 +210,20 @@ pub async fn check_account_restriction(
         };
     }
 
-    let lease = match history_pool.acquire_task_session(account, settings).await {
+    let lease_res = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return RestrictionCheckResult {
+                status: "已停止".into(),
+                note: "未执行检测。".into(),
+                raw: String::new(),
+                until: String::new(),
+                checked_at,
+            };
+        }
+        r = history_pool.acquire_task_session(account, settings) => r,
+    };
+    let lease = match lease_res {
         Ok(l) => l,
         Err(e) => {
             let msg = e.to_string();
@@ -236,11 +249,23 @@ pub async fn check_account_restriction(
     };
     let client = lease.client().clone();
 
-    let bot_peer = match tokio::time::timeout(
-        Duration::from_secs(20),
-        client.resolve_username("SpamBot"),
-    )
-    .await
+    let bot_resolve = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return RestrictionCheckResult {
+                status: "已停止".into(),
+                note: "未发送查询。".into(),
+                raw: String::new(),
+                until: String::new(),
+                checked_at,
+            };
+        }
+        r = tokio::time::timeout(
+            Duration::from_secs(20),
+            client.resolve_username("SpamBot"),
+        ) => r,
+    };
+    let bot_peer = match bot_resolve
     {
         Ok(Ok(Some(Peer::User(u))))
             if u.is_bot()
@@ -248,7 +273,20 @@ pub async fn check_account_restriction(
                     .map(|s| s.eq_ignore_ascii_case("spambot"))
                     .unwrap_or(false) =>
         {
-            match tokio::time::timeout(Duration::from_secs(10), u.to_ref()).await {
+            let ref_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return RestrictionCheckResult {
+                        status: "已停止".into(),
+                        note: "未发送查询。".into(),
+                        raw: String::new(),
+                        until: String::new(),
+                        checked_at,
+                    };
+                }
+                r = tokio::time::timeout(Duration::from_secs(10), u.to_ref()) => r,
+            };
+            match ref_res {
                 Ok(Ok(Some(r))) => r,
                 _ => {
                     return RestrictionCheckResult {
@@ -309,11 +347,23 @@ pub async fn check_account_restriction(
         };
     }
 
-    let sent = match tokio::time::timeout(
-        Duration::from_secs(20),
-        client.send_message(bot_peer, InputMessage::new().text("/start")),
-    )
-    .await
+    let sent_res = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return RestrictionCheckResult {
+                status: "已停止".into(),
+                note: "未发送查询。".into(),
+                raw: String::new(),
+                until: String::new(),
+                checked_at,
+            };
+        }
+        r = tokio::time::timeout(
+            Duration::from_secs(20),
+            client.send_message(bot_peer, InputMessage::new().text("/start")),
+        ) => r,
+    };
+    let sent = match sent_res
     {
         Ok(Ok(m)) => m,
         Ok(Err(e)) => {
@@ -385,7 +435,20 @@ pub async fn check_account_restriction(
         let mut iter = client.iter_messages(bot_peer).limit(8);
         let mut found_new = false;
         loop {
-            match tokio::time::timeout(Duration::from_secs(10), iter.next()).await {
+            let next_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return RestrictionCheckResult {
+                        status: "已停止".into(),
+                        note: "查询可能已发出，未完成读取回复。".into(),
+                        raw: String::new(),
+                        until: String::new(),
+                        checked_at,
+                    };
+                }
+                r = tokio::time::timeout(Duration::from_secs(10), iter.next()) => r,
+            };
+            match next_res {
                 Ok(Ok(Some(msg))) => {
                     if msg.id() <= sent_id {
                         break;
@@ -845,7 +908,12 @@ pub async fn check_username_for_account(
     limiter: &BroadcastLimiter,
     cancel: &CancellationToken,
 ) -> (bool, String, String) {
-    let lease = match history_pool.acquire_task_session(account, settings).await {
+    let lease_res = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return (false, initial_candidate.to_string(), "已停止".into()),
+        r = history_pool.acquire_task_session(account, settings) => r,
+    };
+    let lease = match lease_res {
         Ok(l) => l,
         Err(e) => {
             let msg = e.to_string();
@@ -946,7 +1014,15 @@ pub async fn apply_profile_plan<F>(
 where
     F: FnMut(&str, &str, &str),
 {
-    let lease = match history_pool.acquire_task_session(account, settings).await {
+    let lease_res = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            emit("连接", "已停止", "已停止");
+            return (None, false);
+        }
+        r = history_pool.acquire_task_session(account, settings) => r,
+    };
+    let lease = match lease_res {
         Ok(l) => l,
         Err(e) => {
             let msg = e.to_string();
@@ -1346,19 +1422,31 @@ where
         }
     }
 
-    // Read updated profile back
-    let updated = if let Ok(Ok(me)) =
-        tokio::time::timeout(Duration::from_secs(15), client.get_me()).await
-    {
-        let about = match tokio::time::timeout(
-            Duration::from_secs(10),
-            client.invoke(&tl::functions::users::GetFullUser {
-                id: tl::enums::InputUser::UserSelf,
-            }),
-        )
-        .await
-        {
-            Ok(Ok(tl::enums::users::UserFull::Full(full))) => {
+    // Read updated profile back (cancel-aware so stopping exits immediately)
+    let me_res = if cancel.is_cancelled() {
+        None
+    } else {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            r = tokio::time::timeout(Duration::from_secs(15), client.get_me()) => r.ok().and_then(|v| v.ok()),
+        }
+    };
+    let updated = if let Some(me) = me_res {
+        let full_req = tl::functions::users::GetFullUser {
+            id: tl::enums::InputUser::UserSelf,
+        };
+        let full_res = if cancel.is_cancelled() {
+            None
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                r = tokio::time::timeout(Duration::from_secs(10), client.invoke(&full_req)) => Some(r),
+            }
+        };
+        let about = match full_res {
+            Some(Ok(Ok(tl::enums::users::UserFull::Full(full)))) => {
                 let tl::enums::UserFull::Full(uf) = full.full_user;
                 Some(uf.about.unwrap_or_default())
             }

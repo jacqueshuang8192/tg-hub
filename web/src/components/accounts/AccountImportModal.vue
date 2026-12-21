@@ -184,7 +184,7 @@ async function doImport() {
 </script>
 
 <template>
-  <div v-if="open" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="emit('close')">
+  <div v-if="open" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!importing && emit('close')">
     <div class="modal-panel w-full max-w-lg p-6">
       <h3 class="text-[16px] font-semibold text-[var(--ink)]">导入账号（协议号 / tdata / StringSession）</h3>
       <div class="segmented mt-3 w-full">
@@ -326,7 +326,7 @@ async function doImport() {
       </div>
 
       <div class="mt-6 flex justify-end gap-2">
-        <button class="btn" @click="emit('close')">关闭</button>
+        <button class="btn" :disabled="importing" @click="emit('close')">关闭</button>
         <button
           class="btn btn-primary"
           :disabled="importing || (importTab === 'files' ? importFiles.length === 0 : !importStringText.trim())"
