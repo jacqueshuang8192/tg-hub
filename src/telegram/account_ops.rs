@@ -1228,13 +1228,19 @@ where
         }
         emit("头像", "执行中", "正在上传头像");
         let mut cursor = Cursor::new(jpeg);
-        match tokio::time::timeout(
-            Duration::from_secs(30),
-            client.upload_stream(&mut cursor, jpeg.len(), "avatar.jpg".to_string()),
-        )
-        .await
-        {
-            Ok(Ok(uploaded)) => {
+        let upload_outcome = tokio::select! {
+            _ = cancel.cancelled() => None,
+            res = tokio::time::timeout(
+                Duration::from_secs(30),
+                client.upload_stream(&mut cursor, jpeg.len(), "avatar.jpg".to_string()),
+            ) => Some(res),
+        };
+        match upload_outcome {
+            None => {
+                emit("头像", "已停止", "已停止；已完成的修改仍然生效");
+                return (None, any_failed);
+            }
+            Some(Ok(Ok(uploaded))) => {
                 let raw_file = uploaded.raw;
                 let wres = request_with_wait(
                     limiter,
@@ -1275,11 +1281,16 @@ where
                     }
                 }
             }
-            Ok(Err(e)) => {
+            Some(Ok(Err(e))) => {
                 any_failed = true;
-                emit("头像", "失败", &format!("头像上传失败: {e}"));
+                let err_s = e.to_string();
+                emit("头像", "失败", &format!("头像上传失败: {err_s}"));
+                if matches!(classify_auth_check_error(&err_s), "登录失效" | "疑似冻结") {
+                    lease.invalidate().await;
+                    return (None, true);
+                }
             }
-            Err(_) => {
+            Some(Err(_)) => {
                 any_failed = true;
                 emit("头像", "失败", "头像上传超时");
             }

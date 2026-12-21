@@ -310,8 +310,9 @@ impl HistoryClientPool {
         let mut map = self.inner.lock().await;
         let now_ms = self.now_ms();
         map.retain(|_, v| {
-            Self::is_entry_busy(v)
-                || now_ms.saturating_sub(v.last_used_ms.load(Ordering::Acquire)) < IDLE_TTL_MS
+            v.managed.is_alive()
+                && (Self::is_entry_busy(v)
+                    || now_ms.saturating_sub(v.last_used_ms.load(Ordering::Acquire)) < IDLE_TTL_MS)
         });
         // 仅淘汰空闲（无活跃租约）的最久未使用连接，绝不驱逐正在运行后台任务的账号连接
         if !map.contains_key(&account.id) {

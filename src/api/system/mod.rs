@@ -444,28 +444,20 @@ pub(crate) fn task_allowed_for_principal(
     if !principal.is_account_scoped() {
         return true;
     }
-    let tag_allowed = |raw: &str| {
-        let t = raw.trim().trim_start_matches('#').trim();
-        !t.is_empty()
-            && principal.allowed_tags.iter().any(|a| {
-                let al = a.trim().trim_start_matches('#').trim();
-                !al.is_empty() && al.eq_ignore_ascii_case(t)
-            })
-    };
 
-    // 1. 动态标签池（养号 / 定时加群）与热备替补池标签必须在当前主体授权范围内
+    // 1. 动态标签池（养号 / 定时加群）与热备替补池标签必须在当前主体授权范围内（统一剥离前导 `#` 后判定）
     let account_tags: Vec<&str> = task
         .config
         .get("account_tags")
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|v| v.as_str().map(str::trim))
+                .filter_map(|v| v.as_str().map(|s| s.trim().trim_start_matches('#').trim()))
                 .filter(|s| !s.is_empty())
                 .collect()
         })
         .unwrap_or_default();
-    if account_tags.iter().any(|t| !tag_allowed(t)) {
+    if account_tags.iter().any(|t| !principal.allows_tag(t)) {
         return false;
     }
     if let Some(standby) = task
@@ -475,7 +467,7 @@ pub(crate) fn task_allowed_for_principal(
         .map(|s| s.trim().trim_start_matches('#').trim())
         .filter(|s| !s.is_empty())
     {
-        if !tag_allowed(standby) {
+        if !principal.allows_tag(standby) {
             return false;
         }
     }
@@ -491,15 +483,15 @@ pub(crate) fn task_allowed_for_principal(
             .config
             .get("graduate_add_tag")
             .and_then(|v| v.as_str())
-            .map(str::trim)
+            .map(|s| s.trim().trim_start_matches('#').trim())
             .unwrap_or("");
         let rem_tag = task
             .config
             .get("graduate_remove_tag")
             .and_then(|v| v.as_str())
-            .map(str::trim)
+            .map(|s| s.trim().trim_start_matches('#').trim())
             .unwrap_or("");
-        if !add_tag.is_empty() && !tag_allowed(add_tag) {
+        if !add_tag.is_empty() && !principal.allows_tag(add_tag) {
             return false;
         }
         if !rem_tag.is_empty() && add_tag.is_empty() {

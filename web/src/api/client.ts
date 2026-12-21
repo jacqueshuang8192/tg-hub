@@ -652,6 +652,26 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ account_ids, mode, tags, remove_tags: remove_tags || [] }),
     }),
+  manageAccountTag: (payload: {
+    action: 'rename' | 'delete'
+    from_tag: string
+    to_tag?: string
+    sync_references?: boolean
+  }) =>
+    request<{
+      action: string
+      from_tag: string
+      to_tag: string
+      updated_accounts: number
+      updated_schedules: number
+      updated_users: number
+      updated_api_keys: number
+      remaining_schedule_refs: number
+      remaining_user_refs: number
+    }>('/api/accounts/tags/manage', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   startWarmup: (payload: {
     account_ids: string[]
     account_tags?: string[]

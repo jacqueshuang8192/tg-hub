@@ -1,12 +1,15 @@
 <script setup lang="ts">
 /**
- * 账号分组标签单号编辑与批量流转弹窗组件。
+ * 账号分组标签单号编辑、批量流转与全库标签治理弹窗组件。
  *
- * 支持单号覆写，以及多选账号的「追加」「覆盖」「移除」与「标签流转（移除旧标签 + 追加新标签原子切换）」。
+ * - 单号模式：覆写指定账号标签；
+ * - 批量模式：对已勾选账号执行「追加」「覆盖」「移除」与「标签流转（原子切换）」；
+ * - 全库治理模式：跨页一键重命名/合并相似标签（可选同步更新定时计划、子账号与 API Key 权限白名单）或全库移除失效标签。
  */
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { ArrowRightLeft, Pencil, Tag, Trash2 } from 'lucide-vue-next'
 import { api, type AccountRecord } from '../../api/client'
-import { toast } from '../../stores/app'
+import { askConfirm, store, toast } from '../../stores/app'
 import { useEscapeKey } from '../../composables/useEscapeKey'
 
 const props = defineProps<{
@@ -14,28 +17,52 @@ const props = defineProps<{
   targetAccount: AccountRecord | null
   selectedAccountIds: string[]
   allTagsWithCounts: { tag: string; count: number }[]
+  initialTab?: 'batch' | 'manage'
 }>()
 
-const emit = defineEmits<{ (e: 'close'): void }>()
+const emit = defineEmits<{
+  (e: 'close'): void
+  (e: 'tag-changed', payload: { action: 'rename' | 'delete'; fromTag: string; toTag: string }): void
+}>()
 useEscapeKey(
   () => props.open,
   () => emit('close'),
 )
 
+const activePanel = ref<'batch' | 'manage'>('batch')
 const tagBatchMode = ref<'add' | 'set' | 'remove' | 'replace'>('add')
 const tagDraftText = ref('')
 const tagRemoveDraftText = ref('')
 const tagBusy = ref(false)
 
+// 全库标签治理状态
+const manageFromTag = ref('')
+const manageToTag = ref('')
+const syncReferences = ref(true)
+const manageBusy = ref(false)
+
+const isAdmin = computed(() => store.role === 'admin')
+const otherMergeTargets = computed(() =>
+  props.allTagsWithCounts.filter(
+    (item) => item.tag.toLowerCase() !== manageFromTag.value.trim().toLowerCase(),
+  ),
+)
+
 watch(
-  () => [props.open, props.targetAccount?.id],
+  () => [props.open, props.targetAccount?.id, props.initialTab],
   ([isOpen]) => {
     if (!isOpen) return
+    manageFromTag.value = ''
+    manageToTag.value = ''
+    syncReferences.value = true
     if (props.targetAccount) {
+      activePanel.value = 'batch'
       tagBatchMode.value = 'set'
       tagDraftText.value = (props.targetAccount.tags || []).join(', ')
       tagRemoveDraftText.value = ''
     } else {
+      activePanel.value =
+        props.initialTab === 'manage' || props.selectedAccountIds.length === 0 ? 'manage' : 'batch'
       tagBatchMode.value = 'add'
       tagDraftText.value = ''
       tagRemoveDraftText.value = ''
@@ -57,6 +84,11 @@ function appendTagChipToDraft(tag: string, target: 'main' | 'remove' = 'main') {
     cur.push(tag)
   }
   refTarget.value = cur.join(', ')
+}
+
+function startRenameTag(tag: string) {
+  manageFromTag.value = tag
+  manageToTag.value = ''
 }
 
 async function submitTagsModal() {
@@ -95,144 +127,375 @@ async function submitTagsModal() {
     tagBusy.value = false
   }
 }
+
+async function submitRenameTag() {
+  const from = manageFromTag.value.trim().replace(/^#+/, '').trim()
+  const to = manageToTag.value.trim().replace(/^#+/, '').trim()
+  if (!from) return toast('请先选择需要改名或合并的原标签', 'error')
+  if (!to) return toast('请输入改名或合并后的目标标签名称', 'error')
+  if (from === to) return toast('目标标签与原标签相同，无需修改', 'error')
+  manageBusy.value = true
+  try {
+    const res = await api.manageAccountTag({
+      action: 'rename',
+      from_tag: from,
+      to_tag: to,
+      sync_references: syncReferences.value,
+    })
+    const extras: string[] = []
+    if (res.updated_schedules > 0) extras.push(`${res.updated_schedules} 条定时计划`)
+    if (res.updated_users > 0) extras.push(`${res.updated_users} 个子账号权限`)
+    if (res.updated_api_keys > 0) extras.push(`${res.updated_api_keys} 个 API Key`)
+    const extraText = extras.length > 0 ? `，同步更新 ${extras.join('、')}` : ''
+    toast(
+      `已将 #${res.from_tag} 改名/合并为 #${res.to_tag}（更新 ${res.updated_accounts} 个账号${extraText}）`,
+      'success',
+    )
+    emit('tag-changed', { action: 'rename', fromTag: res.from_tag, toTag: res.to_tag })
+    manageFromTag.value = ''
+    manageToTag.value = ''
+  } catch (e: any) {
+    toast(e.message || '标签改名/合并失败', 'error')
+  } finally {
+    manageBusy.value = false
+  }
+}
+
+async function submitDeleteTag(tag: string, count: number) {
+  if (manageBusy.value) return
+  const ok = await askConfirm({
+    title: `全库移除标签 #${tag}`,
+    message: `将从当前可见的 ${count} 个账号上移除分组标签 #${tag}（账号本身及其余标签不受影响）。\n为防权限意外扩大，本操作不会自动清空定时计划或子账号权限白名单。确认继续？`,
+    confirmText: '确认全库移除',
+    danger: true,
+  })
+  if (!ok) return
+  manageBusy.value = true
+  try {
+    const res = await api.manageAccountTag({
+      action: 'delete',
+      from_tag: tag,
+      sync_references: false,
+    })
+    const warns: string[] = []
+    if (res.remaining_schedule_refs > 0) warns.push(`${res.remaining_schedule_refs} 条定时计划`)
+    if (res.remaining_user_refs > 0) warns.push(`${res.remaining_user_refs} 个子账号权限`)
+    const warnText = warns.length > 0 ? `（另有 ${warns.join('、')} 仍引用此标签，请按需核查）` : ''
+    toast(`已从 ${res.updated_accounts} 个账号移除标签 #${res.from_tag}${warnText}`, 'success')
+    emit('tag-changed', { action: 'delete', fromTag: res.from_tag, toTag: '' })
+    if (manageFromTag.value.toLowerCase() === tag.toLowerCase()) {
+      manageFromTag.value = ''
+      manageToTag.value = ''
+    }
+  } catch (e: any) {
+    toast(e.message || '移除标签失败', 'error')
+  } finally {
+    manageBusy.value = false
+  }
+}
 </script>
 
 <template>
   <div v-if="open" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="emit('close')">
-    <div class="modal-panel w-full max-w-md space-y-4 p-6">
+    <div class="modal-panel w-full max-w-lg space-y-4 p-6">
       <div>
         <h3 class="text-[16px] font-semibold text-[var(--ink)]">
-          {{ targetAccount ? `编辑账号标签 · ${targetAccount.phone}` : `批量设置账号标签（已选 ${selectedAccountIds.length} 个）` }}
+          {{
+            targetAccount
+              ? `编辑账号标签 · ${targetAccount.phone}`
+              : activePanel === 'manage'
+                ? '全库账号标签治理（改名 / 合并 / 移除）'
+                : `批量设置账号标签（已选 ${selectedAccountIds.length} 个）`
+          }}
         </h3>
         <p class="mt-1 text-xs text-[var(--muted)]">
-          使用逗号或换行分隔多个标签（例如：美国号, 养号池, 群发主力）。单号最多 12 个标签。
+          {{
+            !targetAccount && activePanel === 'manage'
+              ? '跨页一键重命名、合并重复标签或移除过期活动标签，避免逐页勾选；改名时支持同步更新定时计划与权限引用。'
+              : '使用逗号或换行分隔多个标签（例如：美国号, 养号池, 群发主力）。单号最多 12 个标签。'
+          }}
         </p>
       </div>
 
-      <div v-if="!targetAccount" class="segmented w-full">
+      <!-- 顶部主视图切换：勾选账号时允许在「批量打标」与「全库标签治理」间自由切换 -->
+      <div v-if="!targetAccount && selectedAccountIds.length > 0" class="segmented w-full">
         <button
           type="button"
           class="segmented-btn flex-1"
-          :class="{ 'segmented-btn-active': tagBatchMode === 'add' }"
-          @click="tagBatchMode = 'add'"
+          :class="{ 'segmented-btn-active': activePanel === 'batch' }"
+          @click="activePanel = 'batch'"
         >
-          追加标签
+          已选账号批量 ({{ selectedAccountIds.length }})
         </button>
         <button
           type="button"
           class="segmented-btn flex-1"
-          :class="{ 'segmented-btn-active': tagBatchMode === 'set' }"
-          @click="tagBatchMode = 'set'"
+          :class="{ 'segmented-btn-active': activePanel === 'manage' }"
+          @click="activePanel = 'manage'"
         >
-          覆盖为指定
-        </button>
-        <button
-          type="button"
-          class="segmented-btn flex-1"
-          :class="{ 'segmented-btn-active': tagBatchMode === 'remove' }"
-          @click="tagBatchMode = 'remove'"
-        >
-          移除指定
-        </button>
-        <button
-          type="button"
-          class="segmented-btn flex-1"
-          :class="{ 'segmented-btn-active': tagBatchMode === 'replace' }"
-          @click="tagBatchMode = 'replace'"
-        >
-          标签流转
+          全库标签治理 ({{ allTagsWithCounts.length }})
         </button>
       </div>
 
-      <div v-if="!targetAccount && tagBatchMode === 'replace'" class="space-y-3">
-        <div>
-          <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">
-            第一步：移除旧标签（逗号分隔，如：新号, 养号期）
-          </label>
-          <input
-            v-model="tagRemoveDraftText"
-            class="input"
-            placeholder="例如：新号, 待养号"
-            @keyup.enter="submitTagsModal"
-          />
+      <!-- 全库标签治理面板 -->
+      <div v-if="!targetAccount && activePanel === 'manage'" class="space-y-3.5">
+        <div
+          v-if="allTagsWithCounts.length === 0"
+          class="rounded-[6px] border border-dashed border-[var(--line-subtle)] bg-[var(--surface-alt)] px-4 py-8 text-center"
+        >
+          <Tag class="mx-auto h-6 w-6 text-[var(--muted)]" />
+          <p class="mt-2 text-xs font-medium text-[var(--ink-secondary)]">暂无可治理的账号分组标签</p>
+          <p class="mt-1 text-[11px] text-[var(--muted)]">
+            为账号添加标签（如：北美号、养号池、群发主力）后，即可在此一键全库改名、合并或移除。
+          </p>
         </div>
-        <div>
-          <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">
-            第二步：追加新标签（逗号分隔，如：群发主力, 客服专号）
-          </label>
+
+        <template v-else>
+          <div class="max-h-60 divide-y divide-[var(--line-subtle)] overflow-y-auto rounded-[6px] border border-[var(--line-subtle)]">
+            <div
+              v-for="item in allTagsWithCounts"
+              :key="item.tag"
+              class="flex items-center justify-between gap-2 px-3 py-2 text-xs transition-colors"
+              :class="
+                manageFromTag === item.tag
+                  ? 'bg-[var(--accent-soft)]'
+                  : 'hover:bg-[var(--surface-hover)]'
+              "
+            >
+              <div class="flex min-w-0 items-center gap-2">
+                <span class="truncate font-medium text-[var(--ink)]">#{{ item.tag }}</span>
+                <span class="badge badge-gray tabular-nums shrink-0">{{ item.count }} 号</span>
+              </div>
+              <div class="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  :disabled="manageBusy"
+                  @click="startRenameTag(item.tag)"
+                >
+                  <Pencil class="h-3 w-3" />
+                  改名 / 合并
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs text-rose-700 hover:bg-rose-500/10 dark:text-rose-300"
+                  :disabled="manageBusy"
+                  title="从当前可见全部账号中移除此标签"
+                  @click="submitDeleteTag(item.tag, item.count)"
+                >
+                  <Trash2 class="h-3 w-3" />
+                  移除
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div
+            v-if="manageFromTag"
+            class="space-y-3 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3.5"
+          >
+            <div class="flex items-center justify-between gap-2 text-xs">
+              <span class="inline-flex items-center gap-1.5 font-semibold text-[var(--ink)]">
+                <ArrowRightLeft class="h-3.5 w-3.5 text-[var(--accent)]" />
+                重命名或合并标签：<code>#{{ manageFromTag }}</code>
+              </span>
+              <button
+                type="button"
+                class="text-[11px] text-[var(--muted)] hover:text-[var(--ink)]"
+                @click="manageFromTag = ''; manageToTag = ''"
+              >
+                取消选中
+              </button>
+            </div>
+            <div>
+              <label class="mb-1 block text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                新标签名称（输入其他已有标签名将自动合并去重）
+              </label>
+              <input
+                v-model="manageToTag"
+                class="input"
+                maxlength="24"
+                placeholder="例如：北美主力"
+                @keyup.enter="submitRenameTag"
+              />
+            </div>
+            <div v-if="otherMergeTargets.length > 0" class="space-y-1">
+              <div class="text-[11px] text-[var(--muted)]">快速合并到已有标签：</div>
+              <div class="flex flex-wrap gap-1.5">
+                <button
+                  v-for="item in otherMergeTargets.slice(0, 12)"
+                  :key="`merge-${item.tag}`"
+                  type="button"
+                  class="cursor-pointer rounded-[4px] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                  @click="manageToTag = item.tag"
+                >
+                  → #{{ item.tag }}
+                </button>
+              </div>
+            </div>
+            <label class="flex cursor-pointer items-center gap-2 text-[11.5px] text-[var(--ink-secondary)]">
+              <input v-model="syncReferences" type="checkbox" />
+              <span>
+                {{
+                  isAdmin
+                    ? '同步更新定时计划、子账号与 API Key 中的旧标签引用'
+                    : '同步更新本组定时计划中的旧标签引用'
+                }}
+              </span>
+            </label>
+            <div class="flex justify-end gap-2">
+              <button
+                type="button"
+                class="btn btn-sm"
+                :disabled="manageBusy"
+                @click="manageFromTag = ''; manageToTag = ''"
+              >
+                重置
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                :disabled="manageBusy || !manageToTag.trim()"
+                @click="submitRenameTag"
+              >
+                {{ manageBusy ? '处理中…' : '确认改名 / 合并' }}
+              </button>
+            </div>
+          </div>
+        </template>
+
+        <div class="flex justify-end pt-1">
+          <button type="button" class="btn" @click="emit('close')">关闭</button>
+        </div>
+      </div>
+
+      <!-- 单号编辑 / 勾选账号批量操作面板 -->
+      <template v-else>
+        <div v-if="!targetAccount" class="segmented w-full">
+          <button
+            type="button"
+            class="segmented-btn flex-1"
+            :class="{ 'segmented-btn-active': tagBatchMode === 'add' }"
+            @click="tagBatchMode = 'add'"
+          >
+            追加标签
+          </button>
+          <button
+            type="button"
+            class="segmented-btn flex-1"
+            :class="{ 'segmented-btn-active': tagBatchMode === 'set' }"
+            @click="tagBatchMode = 'set'"
+          >
+            覆盖为指定
+          </button>
+          <button
+            type="button"
+            class="segmented-btn flex-1"
+            :class="{ 'segmented-btn-active': tagBatchMode === 'remove' }"
+            @click="tagBatchMode = 'remove'"
+          >
+            移除指定
+          </button>
+          <button
+            type="button"
+            class="segmented-btn flex-1"
+            :class="{ 'segmented-btn-active': tagBatchMode === 'replace' }"
+            @click="tagBatchMode = 'replace'"
+          >
+            标签流转
+          </button>
+        </div>
+
+        <div v-if="!targetAccount && tagBatchMode === 'replace'" class="space-y-3">
+          <div>
+            <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">
+              第一步：移除旧标签（逗号分隔，如：新号, 养号期）
+            </label>
+            <input
+              v-model="tagRemoveDraftText"
+              class="input"
+              placeholder="例如：新号, 待养号"
+              @keyup.enter="submitTagsModal"
+            />
+          </div>
+          <div>
+            <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">
+              第二步：追加新标签（逗号分隔，如：群发主力, 客服专号）
+            </label>
+            <input
+              v-model="tagDraftText"
+              class="input"
+              placeholder="例如：群发主力"
+              @keyup.enter="submitTagsModal"
+            />
+          </div>
+          <p class="text-[11px] text-[var(--muted)]">
+            一步完成号池生命周期流转（如「新号毕业 → 主力」），账号的其他既有标签保持不变。
+          </p>
+        </div>
+
+        <div v-else>
+          <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">标签列表</label>
           <input
             v-model="tagDraftText"
             class="input"
-            placeholder="例如：群发主力"
+            placeholder="例如：北美号, 老号, 客服专号"
             @keyup.enter="submitTagsModal"
           />
         </div>
-        <p class="text-[11px] text-[var(--muted)]">
-          一步完成号池生命周期流转（如「新号毕业 → 主力」），账号的其他既有标签保持不变。
-        </p>
-      </div>
 
-      <div v-else>
-        <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">标签列表</label>
-        <input
-          v-model="tagDraftText"
-          class="input"
-          placeholder="例如：北美号, 老号, 客服专号"
-          @keyup.enter="submitTagsModal"
-        />
-      </div>
-
-      <div v-if="allTagsWithCounts.length > 0" class="space-y-1.5">
-        <div class="text-[11px] font-medium text-[var(--muted)]">
-          {{
-            !targetAccount && tagBatchMode === 'replace'
-              ? '点击「- 标签」填入移除框，「+ 标签」填入追加新标签框：'
-              : '点击已有标签快速填入：'
-          }}
+        <div v-if="allTagsWithCounts.length > 0" class="space-y-1.5">
+          <div class="text-[11px] font-medium text-[var(--muted)]">
+            {{
+              !targetAccount && tagBatchMode === 'replace'
+                ? '点击「- 标签」填入移除框，「+ 标签」填入追加新标签框：'
+                : '点击已有标签快速填入：'
+            }}
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            <template v-if="!targetAccount && tagBatchMode === 'replace'">
+              <button
+                v-for="item in allTagsWithCounts"
+                :key="`rm-${item.tag}`"
+                type="button"
+                class="cursor-pointer rounded-[4px] bg-rose-500/10 px-2 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-500/20 dark:text-rose-300"
+                title="填入要移除的旧标签"
+                @click="appendTagChipToDraft(item.tag, 'remove')"
+              >
+                - {{ item.tag }}
+              </button>
+              <button
+                v-for="item in allTagsWithCounts"
+                :key="`add-${item.tag}`"
+                type="button"
+                class="cursor-pointer rounded-[4px] bg-[var(--surface-alt)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                title="填入要追加的新标签"
+                @click="appendTagChipToDraft(item.tag, 'main')"
+              >
+                + {{ item.tag }}
+              </button>
+            </template>
+            <template v-else>
+              <button
+                v-for="item in allTagsWithCounts"
+                :key="item.tag"
+                type="button"
+                class="cursor-pointer rounded-[4px] bg-[var(--surface-alt)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                @click="appendTagChipToDraft(item.tag, 'main')"
+              >
+                + {{ item.tag }}
+              </button>
+            </template>
+          </div>
         </div>
-        <div class="flex flex-wrap gap-1.5">
-          <template v-if="!targetAccount && tagBatchMode === 'replace'">
-            <button
-              v-for="item in allTagsWithCounts"
-              :key="`rm-${item.tag}`"
-              type="button"
-              class="cursor-pointer rounded-[4px] bg-rose-500/10 px-2 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-500/20 dark:text-rose-300"
-              title="填入要移除的旧标签"
-              @click="appendTagChipToDraft(item.tag, 'remove')"
-            >
-              - {{ item.tag }}
-            </button>
-            <button
-              v-for="item in allTagsWithCounts"
-              :key="`add-${item.tag}`"
-              type="button"
-              class="cursor-pointer rounded-[4px] bg-[var(--surface-alt)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
-              title="填入要追加的新标签"
-              @click="appendTagChipToDraft(item.tag, 'main')"
-            >
-              + {{ item.tag }}
-            </button>
-          </template>
-          <template v-else>
-            <button
-              v-for="item in allTagsWithCounts"
-              :key="item.tag"
-              type="button"
-              class="cursor-pointer rounded-[4px] bg-[var(--surface-alt)] px-2 py-0.5 text-[11px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
-              @click="appendTagChipToDraft(item.tag, 'main')"
-            >
-              + {{ item.tag }}
-            </button>
-          </template>
-        </div>
-      </div>
 
-      <div class="flex justify-end gap-2 pt-1">
-        <button class="btn" @click="emit('close')">取消</button>
-        <button class="btn btn-primary" :disabled="tagBusy" @click="submitTagsModal">
-          {{ tagBusy ? '保存中…' : '确认保存' }}
-        </button>
-      </div>
+        <div class="flex justify-end gap-2 pt-1">
+          <button class="btn" @click="emit('close')">取消</button>
+          <button class="btn btn-primary" :disabled="tagBusy" @click="submitTagsModal">
+            {{ tagBusy ? '保存中…' : '确认保存' }}
+          </button>
+        </div>
+      </template>
     </div>
   </div>
 </template>

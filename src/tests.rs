@@ -23682,3 +23682,123 @@ fn test_round142_proxy_sync_from_accounts_and_masked_secret_guard() {
     apply_optional_notify_secret(&mut secret, Some(String::new()));
     assert_eq!(secret, "");
 }
+
+#[test]
+fn test_round143_fleet_tag_governance_and_scoped_hash_normalization() {
+    use crate::api::accounts::{
+        rewrite_schedule_payload_tag, rewrite_tag_list, schedule_payload_references_tag,
+    };
+    use crate::api::system::task_allowed_for_principal;
+    use crate::api::system::templates_schedules::schedule_allowed_for_principal;
+    use crate::auth::AuthPrincipal;
+    use crate::models::{TaskKind, TaskRecord};
+
+    // 1. rewrite_tag_list：改名保留顺序、合并自动去重、支持纯大小写规范化、移除与无匹配返回 None
+    assert_eq!(
+        rewrite_tag_list(&["#us".into(), "主力".into()], "us", Some("北美"), 12),
+        Some(vec!["北美".to_string(), "主力".to_string()])
+    );
+    // 合并至账号已拥有的目标标签时自动去重
+    assert_eq!(
+        rewrite_tag_list(&["旧组".into(), "主力".into()], "旧组", Some("主力"), 12),
+        Some(vec!["主力".to_string()])
+    );
+    // 纯大小写改名（vip -> VIP）触发变更，完全相同则无变化返回 None
+    assert_eq!(
+        rewrite_tag_list(&["vip".into(), "北美".into()], "vip", Some("VIP"), 12),
+        Some(vec!["VIP".to_string(), "北美".to_string()])
+    );
+    assert_eq!(
+        rewrite_tag_list(&["VIP".into()], "vip", Some("VIP"), 12),
+        None
+    );
+    // 删除标签
+    assert_eq!(
+        rewrite_tag_list(&["活动A".into(), "长期".into()], "活动A", None, 12),
+        Some(vec!["长期".to_string()])
+    );
+    assert_eq!(
+        rewrite_tag_list(&["长期".into()], "不存在", None, 12),
+        None
+    );
+
+    // 2. 定时计划载荷联动改写：同时覆盖 account_tags / standby_tag / graduate_* 字段
+    let payload = serde_json::json!({
+        "account_tags": ["#old_pool", "shared"],
+        "standby_tag": "#OLD_POOL",
+        "graduate_remove_tag": "old_pool",
+        "graduate_add_tag": "main_pool",
+        "interval": 10
+    });
+    assert!(schedule_payload_references_tag(&payload, "old_pool"));
+    assert!(!schedule_payload_references_tag(&payload, "other_pool"));
+    let rewritten = rewrite_schedule_payload_tag(&payload, "old_pool", "new_pool").unwrap();
+    assert_eq!(
+        rewritten["account_tags"],
+        serde_json::json!(["new_pool", "shared"])
+    );
+    assert_eq!(rewritten["standby_tag"], "new_pool");
+    assert_eq!(rewritten["graduate_remove_tag"], "new_pool");
+    assert_eq!(rewritten["graduate_add_tag"], "main_pool");
+    assert_eq!(rewritten["interval"], 10);
+    assert!(rewrite_schedule_payload_tag(&rewritten, "old_pool", "new_pool").is_none());
+
+    // 3. task_allowed_for_principal 与 schedule_allowed_for_principal 对 `#` 前缀与纯 `#` 的一致处理
+    let scoped = AuthPrincipal {
+        username: "op1".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["#北美".into()],
+    };
+    let allowed_ids = std::collections::HashSet::new();
+    let hash_only_grad_payload = serde_json::json!({
+        "account_tags": ["#北美"],
+        "graduate_after_runs": 3,
+        "graduate_remove_tag": "#",
+        "graduate_add_tag": ""
+    });
+    assert!(schedule_allowed_for_principal(
+        "warmup",
+        &hash_only_grad_payload,
+        &scoped,
+        &allowed_ids
+    ));
+    let task_ok = TaskRecord {
+        id: "t1".into(),
+        name: "养号".into(),
+        kind: TaskKind::Warmup,
+        status: "执行中".into(),
+        created_at: String::new(),
+        updated_at: String::new(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 1,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: hash_only_grad_payload,
+        stats: serde_json::Value::Null,
+    };
+    assert!(task_allowed_for_principal(&task_ok, &scoped, &allowed_ids));
+
+    // 未授权热备池在两侧均应被拦截
+    let bad_standby = serde_json::json!({
+        "account_tags": ["#北美"],
+        "standby_tag": "#欧洲"
+    });
+    assert!(!schedule_allowed_for_principal(
+        "warmup",
+        &bad_standby,
+        &scoped,
+        &allowed_ids
+    ));
+    let task_bad = TaskRecord {
+        config: bad_standby,
+        ..task_ok
+    };
+    assert!(!task_allowed_for_principal(&task_bad, &scoped, &allowed_ids));
+}

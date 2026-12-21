@@ -277,9 +277,10 @@ const showBatchRemark = ref(false)
 const batchRemarkDraft = ref('')
 const batchRemarkBusy = ref(false)
 
-// 分组标签编辑弹窗（支持单号编辑与批量追加/覆盖/移除/流转）
+// 分组标签编辑弹窗（支持单号编辑、批量追加/覆盖/移除/流转及全库标签治理）
 const showTagModal = ref(false)
 const tagTargetAccount = ref<AccountRecord | null>(null)
+const tagModalInitialTab = ref<'batch' | 'manage'>('batch')
 
 const allTagsWithCounts = computed(() => {
   const counts = new Map<string, number>()
@@ -295,13 +296,27 @@ const allTagsWithCounts = computed(() => {
 
 function openSingleTags(a: AccountRecord) {
   tagTargetAccount.value = a
+  tagModalInitialTab.value = 'batch'
   showTagModal.value = true
 }
 
 function openBatchTags() {
-  if (selectedIds.value.size === 0) return toast('请先勾选需要设置标签的账号', 'error')
   tagTargetAccount.value = null
+  tagModalInitialTab.value = selectedIds.value.size > 0 ? 'batch' : 'manage'
   showTagModal.value = true
+}
+
+function openManageTags() {
+  tagTargetAccount.value = null
+  tagModalInitialTab.value = 'manage'
+  showTagModal.value = true
+}
+
+function handleTagManaged(payload: { action: 'rename' | 'delete'; fromTag: string; toTag: string }) {
+  if (tagFilter.value && tagFilter.value.toLowerCase() === payload.fromTag.toLowerCase()) {
+    tagFilter.value = payload.action === 'rename' ? payload.toTag : ''
+    page.value = 1
+  }
 }
 
 // 批量代理弹窗与持久化代理资产池开关
@@ -895,9 +910,17 @@ function openJoinedGroups(a: AccountRecord) {
             <Pencil class="h-3.5 w-3.5" />
             批量备注
           </button>
-          <button class="btn" :disabled="selectedIds.size === 0" @click="openBatchTags">
+          <button
+            class="btn"
+            :title="
+              selectedIds.size > 0
+                ? '为已勾选账号批量追加、覆盖、移除或流转标签'
+                : '打开全库分组标签治理（改名 / 合并 / 移除）'
+            "
+            @click="openBatchTags"
+          >
             <Tag class="h-3.5 w-3.5" />
-            批量标签
+            {{ selectedIds.size > 0 ? '批量标签' : '标签管理' }}
           </button>
           <button
             v-if="store.role === 'admin'"
@@ -1099,6 +1122,15 @@ function openJoinedGroups(a: AccountRecord) {
           "
         >
           未分组
+        </button>
+        <button
+          type="button"
+          class="btn btn-ghost btn-xs ml-auto"
+          title="全库重命名、合并或移除账号分组标签"
+          @click="openManageTags"
+        >
+          <Pencil class="h-3 w-3" />
+          管理标签
         </button>
       </div>
     </div>
@@ -1522,13 +1554,15 @@ function openJoinedGroups(a: AccountRecord) {
       </div>
     </div>
 
-    <!-- 分组标签单号 / 批量设置与流转弹窗 -->
+    <!-- 分组标签单号 / 批量设置与全库治理弹窗 -->
     <AccountTagsModal
       :open="showTagModal"
       :target-account="tagTargetAccount"
       :selected-account-ids="Array.from(selectedIds)"
       :all-tags-with-counts="allTagsWithCounts"
+      :initial-tab="tagModalInitialTab"
       @close="showTagModal = false"
+      @tag-changed="handleTagManaged"
     />
 
     <!-- 账号安全管理弹窗（活跃设备与 2FA） -->

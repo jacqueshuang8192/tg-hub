@@ -698,3 +698,393 @@ pub async fn batch_update_tags(
     Ok(Json(json!({ "updated": updated })))
 }
 
+fn default_true_tag_sync() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ManageAccountTagReq {
+    /// `"rename"`（全库改名 / 合并到已有标签）| `"delete"`（从授权范围内全部账号移除该标签）
+    pub action: String,
+    pub from_tag: String,
+    #[serde(default)]
+    pub to_tag: String,
+    /// 仅在 `action == "rename"` 时生效：同步更新定时计划与子账号/API Key 权限中的旧标签引用（默认 true）
+    #[serde(default = "default_true_tag_sync")]
+    pub sync_references: bool,
+}
+
+fn normalize_single_tag(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .take(24)
+        .collect()
+}
+
+/// 纯函数：将标签数组中的 `from_norm`（已剥离 `#`）替换为 `Some(to_tag)`（改名/合并）或 `None`（移除），
+/// 保持顺序并忽略大小写去重；仅当结果与原数组存在实质变化（含纯大小写改名）时返回 `Some(next)`。
+pub(crate) fn rewrite_tag_list(
+    tags: &[String],
+    from_norm: &str,
+    to_tag: Option<&str>,
+    max_len: usize,
+) -> Option<Vec<String>> {
+    if from_norm.is_empty() {
+        return None;
+    }
+    let mut matched = false;
+    let mut rebuilt: Vec<String> = Vec::with_capacity(tags.len());
+    for raw in tags {
+        let cleaned = normalize_single_tag(raw);
+        if cleaned.is_empty() {
+            continue;
+        }
+        if cleaned.eq_ignore_ascii_case(from_norm) {
+            matched = true;
+            if let Some(target) = to_tag {
+                if !rebuilt.iter().any(|x| x.eq_ignore_ascii_case(target)) && rebuilt.len() < max_len
+                {
+                    rebuilt.push(target.to_string());
+                }
+            }
+        } else if !rebuilt.iter().any(|x| x.eq_ignore_ascii_case(&cleaned))
+            && rebuilt.len() < max_len
+        {
+            rebuilt.push(cleaned);
+        }
+    }
+    if !matched {
+        return None;
+    }
+    if rebuilt == tags {
+        return None;
+    }
+    Some(rebuilt)
+}
+
+/// 判断定时任务 `payload` 是否引用了指定标签（覆盖 `account_tags` / `standby_tag` / `graduate_remove_tag` / `graduate_add_tag`）。
+pub(crate) fn schedule_payload_references_tag(
+    payload: &serde_json::Value,
+    from_norm: &str,
+) -> bool {
+    let Some(obj) = payload.as_object() else {
+        return false;
+    };
+    if let Some(arr) = obj.get("account_tags").and_then(|v| v.as_array()) {
+        if arr.iter().any(|v| {
+            v.as_str()
+                .map(|s| normalize_single_tag(s).eq_ignore_ascii_case(from_norm))
+                .unwrap_or(false)
+        }) {
+            return true;
+        }
+    }
+    for key in ["standby_tag", "graduate_remove_tag", "graduate_add_tag"] {
+        if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+            if normalize_single_tag(s).eq_ignore_ascii_case(from_norm) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 纯函数：将定时任务 `payload` 中引用 `from_norm` 的字段同步改写为 `to_tag`（仅当至少一处实际变更时返回 `Some(new_payload)`）。
+pub(crate) fn rewrite_schedule_payload_tag(
+    payload: &serde_json::Value,
+    from_norm: &str,
+    to_tag: &str,
+) -> Option<serde_json::Value> {
+    let Some(orig_obj) = payload.as_object() else {
+        return None;
+    };
+    let mut obj = orig_obj.clone();
+    let mut changed = false;
+
+    if let Some(arr) = obj.get("account_tags").and_then(|v| v.as_array()) {
+        let cur: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        if let Some(next_tags) = rewrite_tag_list(&cur, from_norm, Some(to_tag), 32) {
+            obj.insert(
+                "account_tags".to_string(),
+                serde_json::Value::Array(
+                    next_tags
+                        .into_iter()
+                        .map(serde_json::Value::String)
+                        .collect(),
+                ),
+            );
+            changed = true;
+        }
+    }
+
+    for key in ["standby_tag", "graduate_remove_tag", "graduate_add_tag"] {
+        if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+            let norm = normalize_single_tag(s);
+            if norm.eq_ignore_ascii_case(from_norm) && s.trim() != to_tag {
+                obj.insert(
+                    key.to_string(),
+                    serde_json::Value::String(to_tag.to_string()),
+                );
+                changed = true;
+            }
+        }
+    }
+
+    if changed {
+        Some(serde_json::Value::Object(obj))
+    } else {
+        None
+    }
+}
+
+/// 全库账号标签治理：一键跨页改名/合并或全库移除指定分组标签。
+///
+/// - 改名/合并（`action = "rename"`）：同步重写全部授权账号上的旧标签（遇重自动合并去重），并可选同步更新定时计划、子账号与 API Key 白名单引用；
+/// - 全库移除（`action = "delete"`）：原子校验标签隔离主体保留权后移除账号标签，绝不自动清空定时计划/子账号白名单（防止空数组意外放大为全局通配），而是回传仍引用该标签的计划/子账号数供管理员知情核对。
+pub async fn manage_account_tag(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<ManageAccountTagReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let action = match req.action.trim().to_ascii_lowercase().as_str() {
+        "rename" | "merge" => "rename".to_string(),
+        "delete" | "remove" => "delete".to_string(),
+        _ => {
+            return Err(AppError::bad_request(
+                "不支持的标签治理操作，请使用 rename 或 delete",
+            ));
+        }
+    };
+    let from_clean = normalize_single_tag(&req.from_tag);
+    if from_clean.is_empty() {
+        return Err(AppError::bad_request("请指定要操作的原标签名称"));
+    }
+    let to_clean = if action == "rename" {
+        let t = normalize_single_tag(&req.to_tag);
+        if t.is_empty() {
+            return Err(AppError::bad_request("请输入改名或合并后的目标标签名称"));
+        }
+        if t == from_clean {
+            return Err(AppError::bad_request("目标标签与原标签完全相同，无需修改"));
+        }
+        t
+    } else {
+        String::new()
+    };
+
+    let sync_refs = action == "rename" && req.sync_references;
+    let storage = state.storage.clone();
+    let principal_for_blocking = principal.clone();
+    let action_b = action.clone();
+    let from_b = from_clean.clone();
+    let to_b = to_clean.clone();
+
+    let (
+        updated_accounts,
+        updated_schedules,
+        updated_users,
+        updated_api_keys,
+        remaining_schedule_refs,
+        remaining_user_refs,
+    ) = tokio::task::spawn_blocking(
+        move || -> AppResult<(Vec<AccountRecord>, usize, usize, usize, usize, usize)> {
+            let all_accounts = storage.list_accounts()?;
+            let visible_accounts: Vec<AccountRecord> = all_accounts
+                .into_iter()
+                .filter(|a| principal_for_blocking.allows_account(a))
+                .collect();
+            let allowed_ids: std::collections::HashSet<String> =
+                visible_accounts.iter().map(|a| a.id.clone()).collect();
+
+            let to_opt = if action_b == "rename" {
+                Some(to_b.as_str())
+            } else {
+                None
+            };
+            // 第一阶段：原子预校验所有受影响账号均满足标签隔离保留规则
+            let mut planned_accounts: Vec<(AccountRecord, Vec<String>)> = Vec::new();
+            for acc in visible_accounts {
+                if let Some(next_tags) = rewrite_tag_list(&acc.tags, &from_b, to_opt, 12) {
+                    ensure_scoped_tags_retained(&principal_for_blocking, &next_tags)?;
+                    planned_accounts.push((acc, next_tags));
+                }
+            }
+
+            let now = now_str();
+            let mut persisted_accounts = Vec::with_capacity(planned_accounts.len());
+            for (mut acc, next_tags) in planned_accounts {
+                acc.tags = next_tags;
+                acc.updated_at = now.clone();
+                storage.upsert_account(&acc)?;
+                persisted_accounts.push(acc);
+            }
+
+            let mut updated_schedules = 0usize;
+            let mut updated_users = 0usize;
+            let mut updated_api_keys = 0usize;
+            let mut remaining_schedule_refs = 0usize;
+            let mut remaining_user_refs = 0usize;
+
+            if sync_refs {
+                // 同步更新当前主体权限范围内的定时计划引用（仅允许目标标签合法时同步）
+                let can_sync_schedule_target = principal_for_blocking.allows_tag(&to_b);
+                if can_sync_schedule_target {
+                    if let Ok(jobs) = storage.list_scheduled_jobs() {
+                        for mut job in jobs {
+                            if principal_for_blocking.is_account_scoped()
+                                && !crate::api::system::templates_schedules::schedule_allowed_for_principal(
+                                    &job.job_type,
+                                    &job.payload,
+                                    &principal_for_blocking,
+                                    &allowed_ids,
+                                )
+                            {
+                                continue;
+                            }
+                            if let Some(next_payload) =
+                                rewrite_schedule_payload_tag(&job.payload, &from_b, &to_b)
+                            {
+                                job.payload = next_payload;
+                                job.updated_at = now.clone();
+                                if storage.upsert_scheduled_job(&job).is_ok() {
+                                    updated_schedules += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                // 仅超级管理员可同步改写子账号与 API Key 的标签白名单
+                if principal_for_blocking.role == "admin" {
+                    if let Ok(users) = storage.list_panel_users() {
+                        for mut u in users {
+                            if let Some(next_allowed) =
+                                rewrite_tag_list(&u.allowed_tags, &from_b, Some(&to_b), 32)
+                            {
+                                u.allowed_tags = next_allowed;
+                                u.updated_at = now.clone();
+                                if storage.upsert_panel_user(&u).is_ok() {
+                                    updated_users += 1;
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(keys) = storage.list_api_keys() {
+                        for mut k in keys {
+                            if let Some(next_allowed) =
+                                rewrite_tag_list(&k.allowed_tags, &from_b, Some(&to_b), 32)
+                            {
+                                k.allowed_tags = next_allowed;
+                                if storage.upsert_api_key(&k).is_ok() {
+                                    updated_api_keys += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // 未同步改写（或执行移除）时统计仍在引用旧标签的定时计划与子账号数，提示管理员核查
+                if let Ok(jobs) = storage.list_scheduled_jobs() {
+                    for job in jobs {
+                        if principal_for_blocking.is_account_scoped()
+                            && !crate::api::system::templates_schedules::schedule_allowed_for_principal(
+                                &job.job_type,
+                                &job.payload,
+                                &principal_for_blocking,
+                                &allowed_ids,
+                            )
+                        {
+                            continue;
+                        }
+                        if schedule_payload_references_tag(&job.payload, &from_b) {
+                            remaining_schedule_refs += 1;
+                        }
+                    }
+                }
+                if principal_for_blocking.role == "admin" {
+                    if let Ok(users) = storage.list_panel_users() {
+                        for u in users {
+                            if u.allowed_tags
+                                .iter()
+                                .any(|t| normalize_single_tag(t).eq_ignore_ascii_case(&from_b))
+                            {
+                                remaining_user_refs += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            Ok((
+                persisted_accounts,
+                updated_schedules,
+                updated_users,
+                updated_api_keys,
+                remaining_schedule_refs,
+                remaining_user_refs,
+            ))
+        },
+    )
+    .await
+    .map_err(|e| AppError::internal(format!("全局标签治理线程异常: {e}")))??;
+
+    let updated_count = updated_accounts.len();
+    for acc in &updated_accounts {
+        state.tasks.emit_account(acc);
+    }
+
+    if updated_count > 0 || updated_schedules > 0 || updated_users > 0 || updated_api_keys > 0 {
+        let (op_label, detail) = if action == "rename" {
+            let mut extras = Vec::new();
+            if updated_schedules > 0 {
+                extras.push(format!("{updated_schedules} 条定时计划"));
+            }
+            if updated_users > 0 {
+                extras.push(format!("{updated_users} 个子账号权限"));
+            }
+            if updated_api_keys > 0 {
+                extras.push(format!("{updated_api_keys} 个 API Key"));
+            }
+            let extra_str = if extras.is_empty() {
+                String::new()
+            } else {
+                format!("（同步更新 {}）", extras.join("、"))
+            };
+            (
+                "全局标签改名/合并",
+                format!(
+                    "#{from_clean} → #{to_clean}，影响 {updated_count} 个账号{extra_str}"
+                ),
+            )
+        } else {
+            (
+                "全局移除账号标签",
+                format!("已从 {updated_count} 个账号移除标签 #{from_clean}"),
+            )
+        };
+        state.tasks.append_audit_log(
+            "-",
+            op_label,
+            "成功",
+            &detail,
+            &principal.username,
+        );
+    }
+
+    Ok(Json(json!({
+        "action": action,
+        "from_tag": from_clean,
+        "to_tag": to_clean,
+        "updated_accounts": updated_count,
+        "updated_schedules": updated_schedules,
+        "updated_users": updated_users,
+        "updated_api_keys": updated_api_keys,
+        "remaining_schedule_refs": remaining_schedule_refs,
+        "remaining_user_refs": remaining_user_refs,
+    })))
+}
+

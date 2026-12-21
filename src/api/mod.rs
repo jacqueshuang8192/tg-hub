@@ -190,6 +190,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/accounts/batch-connection", post(accounts::batch_update_connection))
         .route("/accounts/batch-remark", post(accounts::batch_update_remark))
         .route("/accounts/batch-tags", post(accounts::batch_update_tags))
+        .route("/accounts/tags/manage", post(accounts::manage_account_tag))
         .route("/accounts/batch-test-proxy", post(accounts::batch_test_proxy))
         .route("/accounts/batch-refresh-groups", post(accounts::batch_refresh_groups))
         .route("/accounts/warmup", post(accounts::start_warmup_task))
