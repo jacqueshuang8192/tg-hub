@@ -37548,3 +37548,399 @@ async fn test_round228_accounts_profile_groups_growth_hardening() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round229_history_and_direct_api_hardening() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, Query, State};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::direct::{
+        BatchDedupRemoveReq, BatchDeleteAutoReplyRulesReq, BatchToggleAutoReplyRulesReq,
+        SaveAutoReplyRuleReq, SaveLeadPoolReq, ScrapeLeadsReq, StartAutoReplyTaskReq,
+        batch_delete_auto_reply_rules, batch_toggle_auto_reply_rules, csv_escape_cell,
+        dedup_batch_remove, save_auto_reply_rule, save_lead_pool, scrape_leads,
+        start_auto_reply_task,
+    };
+    use crate::api::history::{
+        AutoAssignInboxReq, AutoAssignItem, HandoverInboxReq, TranslateInboxReq, UnifiedInboxQuery,
+        auto_assign_inbox_dialogs, handover_inbox_dialogs, translate_inbox_text, unified_inbox,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, DialogNoteRecord, PanelUser, ScrapedLead, SseEvent,
+    };
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. csv_escape_cell 防御 NBSP 等 Unicode 空白前置的公式注入（并兼容 ASCII 空白与 Tab）
+    assert_eq!(csv_escape_cell("\u{00a0}=CMD()"), "'\u{00a0}=CMD()");
+    assert_eq!(csv_escape_cell("\u{00a0}\t+1+1"), "'\u{00a0}\t+1+1");
+    assert_eq!(csv_escape_cell("  =CMD()"), "'  =CMD()");
+    assert_eq!(csv_escape_cell("\tfoo"), "'\tfoo");
+    assert_eq!(csv_escape_cell("hello, world"), "\"hello, world\"");
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r229_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_jwt_secret_key_r229".into(),
+        cookie_secure: false,
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _sse_rx) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let shutdown = CancellationToken::new();
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: shutdown.clone(),
+        started_at: Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    let now = now_str();
+    let acc = AccountRecord {
+        id: "acc-r229".into(),
+        phone: "+15550002290".into(),
+        session_path: "r229.session".into(),
+        json_path: "r229.json".into(),
+        fingerprint: "fp-r229".into(),
+        name: "R229".into(),
+        username: "r229_acc".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_note: String::new(),
+        restriction_checked_at: now.clone(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        is_master: false,
+        tags: vec!["vip".into()],
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    st.upsert_account(&acc).unwrap();
+    st.upsert_panel_user(&PanelUser {
+        id: "u-a".into(),
+        username: "agent_a".into(),
+        password_hash: "x".into(),
+        role: "support".into(),
+        enabled: true,
+        remark: String::new(),
+        token_version: 1,
+        allowed_tags: vec![],
+        created_at: now_str(),
+        updated_at: now_str(),
+    })
+    .unwrap();
+    st.upsert_panel_user(&PanelUser {
+        id: "u-b".into(),
+        username: "agent_b".into(),
+        password_hash: "x".into(),
+        role: "support".into(),
+        enabled: true,
+        remark: String::new(),
+        token_version: 1,
+        allowed_tags: vec![],
+        created_at: now_str(),
+        updated_at: now_str(),
+    })
+    .unwrap();
+    st.upsert_dialog_note(&DialogNoteRecord {
+        account_id: acc.id.clone(),
+        dialog_id: 90001,
+        assignee: "agent_a".into(),
+        note: "VIP 客户".into(),
+        status: "following".into(),
+        follow_up_at: String::new(),
+        updated_at: now_str(),
+    })
+    .unwrap();
+
+    // 2. handover_inbox_dialogs 统一清洗 from_assignee 的前导 `@`：自转交被拦截、跨坐席交接成功命中
+    assert!(
+        handover_inbox_dialogs(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(HandoverInboxReq {
+                from_assignee: "@agent_a".into(),
+                mode: "transfer".into(),
+                to_assignee: "agent_a".into(),
+                include_resolved: false,
+                account_ids: vec![],
+            }),
+        )
+        .await
+        .is_err()
+    );
+    let Json(ho_ok) = handover_inbox_dialogs(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(HandoverInboxReq {
+            from_assignee: "@agent_a".into(),
+            mode: "transfer".into(),
+            to_assignee: "@agent_b".into(),
+            include_resolved: false,
+            account_ids: vec![],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ho_ok["count"], 1);
+    assert_eq!(ho_ok["from_assignee"], "agent_a");
+    assert_eq!(ho_ok["to_assignee"], "agent_b");
+    assert_eq!(
+        st.get_dialog_note(&acc.id, 90001).unwrap().unwrap().assignee,
+        "agent_b"
+    );
+
+    // 3. history 接口入参边界：handover account_ids > 5000、auto_assign agent_usernames > 200、translate target_lang > 32
+    assert!(
+        handover_inbox_dialogs(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(HandoverInboxReq {
+                from_assignee: "agent_b".into(),
+                mode: "resolve".into(),
+                to_assignee: String::new(),
+                include_resolved: false,
+                account_ids: vec![acc.id.clone(); 5001],
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        auto_assign_inbox_dialogs(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(AutoAssignInboxReq {
+                items: vec![AutoAssignItem {
+                    account_id: acc.id.clone(),
+                    dialog_id: 90002,
+                }],
+                agent_usernames: vec!["agent_a".into(); 201],
+            }),
+        )
+        .await
+        .is_err()
+    );
+    let mut sets = st.get_settings().unwrap();
+    sets.translate_enabled = true;
+    st.save_settings(&sets).unwrap();
+    assert!(
+        translate_inbox_text(
+            State(state.clone()),
+            Json(TranslateInboxReq {
+                text: "hello".into(),
+                target_lang: "x".repeat(33),
+            }),
+        )
+        .await
+        .is_err()
+    );
+
+    // 4. direct 接口入参边界与清洗：save_lead_pool 清洗超长字段、去重前上限校验、空变更批启停不写审计日志
+    let Json(saved_leads) = save_lead_pool(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(SaveLeadPoolReq {
+            leads: vec![ScrapedLead {
+                user_id: 777001,
+                access_hash: None,
+                username: format!("@{}", "u".repeat(90)),
+                name: "N".repeat(200),
+                phone: "1".repeat(80),
+                is_admin: false,
+                source: "member".into(),
+                last_seen_label: "在线".into(),
+                is_premium: false,
+                source_group: "G".repeat(200),
+            }],
+            tag: "#vip".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved_leads["saved"], 1);
+    let stored_lead = st.get_lead_by_user_id(777001).unwrap().unwrap();
+    assert!(!stored_lead.username.starts_with('@'));
+    assert_eq!(stored_lead.username.chars().count(), 64);
+    assert_eq!(stored_lead.name.chars().count(), 120);
+    assert_eq!(stored_lead.phone.chars().count(), 40);
+    assert_eq!(stored_lead.source_group.chars().count(), 120);
+
+    assert!(
+        batch_delete_auto_reply_rules(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(BatchDeleteAutoReplyRulesReq {
+                ids: vec!["dup-id".into(); 501],
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        dedup_batch_remove(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(BatchDedupRemoveReq {
+                user_ids: vec![1001; 20_001],
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        save_auto_reply_rule(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(SaveAutoReplyRuleReq {
+                id: None,
+                name: "HugeKw".into(),
+                enabled: true,
+                priority: 10,
+                match_mode: "contains".into(),
+                keywords: vec!["hi".into(); 2001],
+                exclude_keywords: vec![],
+                reply_text: "hello".into(),
+                parse_mode: "plain".into(),
+                image_path: None,
+                file_path: None,
+                no_webpage: false,
+                notify_on_hit: false,
+                cooldown_minutes: 10,
+                ai_enabled: false,
+                ai_prompt: String::new(),
+                auto_lead_tag: String::new(),
+                auto_lead_status: String::new(),
+                auto_assign_to: String::new(),
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        scrape_leads(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(ScrapeLeadsReq {
+                account_id: acc.id.clone(),
+                group_id: None,
+                group_ids: vec![-1001; 501],
+                source: "members".into(),
+                limit: 50,
+                require_username: false,
+                exclude_bots: true,
+                exclude_admins: false,
+                exclude_dedup: true,
+                activity_filter: "all".into(),
+                premium_only: false,
+                save_to_pool: false,
+                pool_tag: String::new(),
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        start_auto_reply_task(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(StartAutoReplyTaskReq {
+                name: "HugeAR".into(),
+                account_ids: vec![acc.id.clone(); 5001],
+                rule_ids: vec![],
+                poll_interval_secs: 10,
+                reply_delay_secs: 2,
+                reply_delay_max: None,
+                skip_bots: true,
+                auto_save_lead: false,
+                lead_tag: String::new(),
+                active_start: None,
+                active_end: None,
+                simulate_typing: true,
+                standby_tag: String::new(),
+                group_targets: vec![],
+            }),
+        )
+        .await
+        .is_err()
+    );
+
+    let logs_before_noop = st.read_logs(100).unwrap().len();
+    let Json(toggle_noop) = batch_toggle_auto_reply_rules(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchToggleAutoReplyRulesReq {
+            enabled: false,
+            ids: vec!["nonexistent-rule".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(toggle_noop["updated"], 0);
+    assert_eq!(st.read_logs(100).unwrap().len(), logs_before_noop);
+
+    // 5. unified_inbox 在 shutdown_cancel 已触发时立刻安全退出，不阻塞、不泄漏子任务
+    shutdown.cancel();
+    let Json(inbox_cancelled) = unified_inbox(
+        State(state),
+        Extension(admin),
+        Query(UnifiedInboxQuery {
+            unread_only: false,
+            private_only: true,
+            account_ids: None,
+            tag: None,
+            limit_per_account: Some(20),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(inbox_cancelled["scanned_accounts"], 0);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

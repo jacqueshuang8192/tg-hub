@@ -141,6 +141,24 @@ pub async fn create_task(
         }
     }
     // 保序去重发送账号池 ID，防止同一账号被重复加入发送池触发同 auth_key 并发双连（AUTH_KEY_DUPLICATED）
+    if req.sender_account_ids.len() > 5_000 {
+        return Err(AppError::bad_request("发送账号池参数数量超出上限（最多 5000 项，去重后最多 500 个账号）。"));
+    }
+    if req.exclude_keywords.len() > 2_000 {
+        return Err(AppError::bad_request("排除关键词参数数量超出上限（最多 2000 项，有效项最多 200 条）。"));
+    }
+    if req.keywords.len() > 2_000 {
+        return Err(AppError::bad_request("触发关键词参数数量超出上限（最多 2000 项，有效项最多 200 条）。"));
+    }
+    if req.extra_groups.len() > 2_000 {
+        return Err(AppError::bad_request("附加监听群组列表参数过多（最多 2000 项，实际最多监听 50 个附加群）。"));
+    }
+    if req.custom_targets.len() > 50_000 {
+        return Err(AppError::bad_request("指定名单参数数量超出上限（最多传入 50000 项，去重后最多 10000 人）。"));
+    }
+    if req.alt_texts.len() > 200 {
+        return Err(AppError::bad_request("私信轮播候选文案参数过多（最多传入 200 条，实际最多保留 50 条）。"));
+    }
     let mut seen_senders = HashSet::new();
     let mut sender_ids: Vec<String> = req
         .sender_account_ids
@@ -397,7 +415,7 @@ pub async fn create_task(
         group_title: if req.group_title.trim().is_empty() && kind == TaskKind::DirectList {
             format!("指定名单 ({total_est} 人)")
         } else {
-            req.group_title
+            req.group_title.trim().chars().take(120).collect()
         },
         extra_groups,
         custom_targets,
@@ -496,6 +514,9 @@ pub async fn scrape_leads(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<ScrapeLeadsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.group_ids.len() > 500 {
+        return Err(AppError::bad_request("单次采集群组列表参数过多（最多传入 500 项，实际最多采集前 20 个群组）"));
+    }
     let mut target_gids: Vec<i64> = Vec::new();
     let mut seen_gid = HashSet::new();
     if let Some(gid) = req.group_id {
@@ -914,12 +935,18 @@ pub async fn save_lead_pool(
         .filter(|l| l.user_id > 0)
         .map(|l| LeadPoolEntry {
             user_id: l.user_id,
-            username: l.username,
-            name: l.name,
-            phone: l.phone,
-            source_group: l.source_group,
-            source: l.source,
-            last_seen_label: l.last_seen_label,
+            username: l
+                .username
+                .trim()
+                .trim_start_matches('@')
+                .chars()
+                .take(64)
+                .collect(),
+            name: l.name.trim().chars().take(120).collect(),
+            phone: l.phone.trim().chars().take(40).collect(),
+            source_group: l.source_group.trim().chars().take(120).collect(),
+            source: l.source.trim().chars().take(40).collect(),
+            last_seen_label: l.last_seen_label.trim().chars().take(40).collect(),
             is_premium: l.is_premium,
             tag: tag_clean.clone(),
             status: "new".to_string(),
@@ -2051,7 +2078,9 @@ pub async fn manage_lead_pool_tag(
 pub(crate) fn csv_escape_cell(raw: &str) -> String {
     let mut s = raw.replace(['\r', '\n'], " ");
     if matches!(
-        s.trim_start_matches(' ').as_bytes().first(),
+        s.trim_start_matches(|c: char| c.is_whitespace() && c != '\t')
+            .as_bytes()
+            .first(),
         Some(b'=' | b'+' | b'-' | b'@' | b'\t')
     ) {
         s.insert(0, '\'');
@@ -2259,6 +2288,12 @@ pub async fn save_auto_reply_rule(
         "any" => "any".to_string(),
         _ => "contains".to_string(),
     };
+    if req.keywords.len() > 2_000 {
+        return Err(AppError::bad_request("触发关键词参数数量超出上限（最多 2000 项，去重后最多保留 100 条）"));
+    }
+    if req.exclude_keywords.len() > 2_000 {
+        return Err(AppError::bad_request("排除关键词参数数量超出上限（最多 2000 项，去重后最多保留 100 条）"));
+    }
     let mut seen_kw = HashSet::new();
     let keywords: Vec<String> = req
         .keywords
@@ -2512,16 +2547,18 @@ pub async fn batch_toggle_auto_reply_rules(
     } else {
         "批量停用自动回复规则"
     };
-    state.tasks.append_audit_log(
-        "-",
-        action,
-        "成功",
-        &format!(
-            "已{} {updated} 条规则（无需变更 {skipped} 条）",
-            if req.enabled { "启用" } else { "停用" }
-        ),
-        &principal.username,
-    );
+    if updated > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            action,
+            "成功",
+            &format!(
+                "已{} {updated} 条规则（无需变更 {skipped} 条）",
+                if req.enabled { "启用" } else { "停用" }
+            ),
+            &principal.username,
+        );
+    }
     Ok(Json(json!({
         "ok": true,
         "enabled": req.enabled,
@@ -2567,6 +2604,9 @@ pub async fn batch_delete_auto_reply_rules(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchDeleteAutoReplyRulesReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.ids.len() > 500 {
+        return Err(AppError::bad_request("单次批量删除最多支持 500 条自动回复规则"));
+    }
     let mut seen = HashSet::new();
     let ids: Vec<String> = req
         .ids
@@ -2576,9 +2616,6 @@ pub async fn batch_delete_auto_reply_rules(
         .collect();
     if ids.is_empty() {
         return Err(AppError::bad_request("请先勾选要删除的自动回复规则"));
-    }
-    if ids.len() > 500 {
-        return Err(AppError::bad_request("单次批量删除最多支持 500 条自动回复规则"));
     }
     let storage = state.storage.clone();
     let deleted = tokio::task::spawn_blocking(move || -> AppResult<usize> {
@@ -2738,16 +2775,18 @@ pub async fn test_auto_reply_rules(
         })));
     };
 
-    let sender_name = if req.sender_name.trim().is_empty() {
+    let sender_name_owned: String = req.sender_name.trim().chars().take(120).collect();
+    let sender_name = if sender_name_owned.is_empty() {
         "测试客户"
     } else {
-        req.sender_name.trim()
+        sender_name_owned.as_str()
     };
+    let group_title_owned: String = req.group_title.trim().chars().take(120).collect();
     let group_title = if is_group {
-        if req.group_title.trim().is_empty() {
+        if group_title_owned.is_empty() {
             "交流答疑群"
         } else {
-            req.group_title.trim()
+            group_title_owned.as_str()
         }
     } else {
         ""
@@ -2842,10 +2881,21 @@ pub async fn start_auto_reply_task(
     Json(req): Json<StartAutoReplyTaskReq>,
 ) -> AppResult<Json<crate::models::TaskRecord>> {
     // 保序去重群聊答疑目标，并将其所属账号自动并入监听账号集合（支持纯私聊、纯群聊或私聊+群聊混合值守）
+    if req.group_targets.len() > 2_000 {
+        return Err(AppError::bad_request("群聊答疑目标参数过多（最多传入 2000 项，去重后最多 100 群）"));
+    }
+    if req.account_ids.len() > 5_000 {
+        return Err(AppError::bad_request("监听账号列表参数过多（最多传入 5000 项，去重后最多 500 个账号）"));
+    }
+    if req.rule_ids.len() > 5_000 {
+        return Err(AppError::bad_request("绑定规则列表参数过多（最多传入 5000 项，去重后最多 500 条）"));
+    }
     let mut seen_grp = HashSet::new();
     let mut group_targets: Vec<crate::models::BroadcastTarget> = Vec::new();
     for mut g in req.group_targets {
         g.account_id = g.account_id.trim().to_string();
+        g.group_title = g.group_title.trim().chars().take(120).collect();
+        g.topic_id = g.topic_id.filter(|&id| id > 0);
         if g.account_id.is_empty() || g.group_id == 0 {
             continue;
         }
@@ -3451,6 +3501,9 @@ pub async fn dedup_batch_remove(
             "账号标签隔离模式下的子账号不可批量删除全局私信防重与黑名单记录",
         ));
     }
+    if req.user_ids.len() > 20_000 {
+        return Err(AppError::bad_request("单次最多批量移出 20000 条防重记录"));
+    }
     let mut seen = HashSet::new();
     let ids: Vec<i64> = req
         .user_ids
@@ -3459,9 +3512,6 @@ pub async fn dedup_batch_remove(
         .collect();
     if ids.is_empty() {
         return Err(AppError::bad_request("请先勾选要移出的防重记录"));
-    }
-    if ids.len() > 20_000 {
-        return Err(AppError::bad_request("单次最多批量移出 20000 条防重记录"));
     }
     let storage = state.storage.clone();
     let removed = tokio::task::spawn_blocking(move || storage.dedup_remove_batch(&ids))

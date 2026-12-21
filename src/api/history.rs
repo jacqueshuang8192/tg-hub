@@ -522,7 +522,7 @@ pub async fn edit_message(
     let target_desc = if req.dialog_title.trim().is_empty() {
         format!("对话 {}", req.dialog_id)
     } else {
-        req.dialog_title.trim().to_string()
+        req.dialog_title.trim().chars().take(80).collect()
     };
     let preview: String = req.text.trim().chars().take(60).collect();
     state.tasks.append_audit_log(
@@ -594,7 +594,7 @@ pub async fn send_message(
     let target_desc = if req.dialog_title.trim().is_empty() {
         format!("对话 {}", req.dialog_id)
     } else {
-        req.dialog_title.trim().to_string()
+        req.dialog_title.trim().chars().take(80).collect()
     };
     let preview: String = req.text.trim().chars().take(60).collect();
     state.tasks.append_audit_log(
@@ -1049,7 +1049,7 @@ pub async fn send_media_message(
     let target_desc = if dialog_title.trim().is_empty() {
         format!("对话 {did}")
     } else {
-        dialog_title.trim().to_string()
+        dialog_title.trim().chars().take(80).collect()
     };
     let tag = if as_file { "[文件]" } else { "[附件]" };
     let note = if text.trim().is_empty() {
@@ -1150,7 +1150,7 @@ pub async fn forward_message(
     let to_desc = if req.to_title.trim().is_empty() {
         format!("对话 {}", req.to_dialog_id)
     } else {
-        req.to_title.trim().to_string()
+        req.to_title.trim().chars().take(80).collect()
     };
     state.tasks.append_audit_log(
         &acc.phone,
@@ -1223,7 +1223,7 @@ pub async fn react_message(
     let target_desc = if req.dialog_title.trim().is_empty() {
         format!("对话 {}", req.dialog_id)
     } else {
-        req.dialog_title.trim().to_string()
+        req.dialog_title.trim().chars().take(80).collect()
     };
     state.tasks.append_audit_log(
         &acc.phone,
@@ -1306,7 +1306,7 @@ pub async fn pin_message(
     let target_desc = if req.dialog_title.trim().is_empty() {
         format!("对话 {}", req.dialog_id)
     } else {
-        req.dialog_title.trim().to_string()
+        req.dialog_title.trim().chars().take(80).collect()
     };
     state.tasks.append_audit_log(
         &acc.phone,
@@ -1391,12 +1391,14 @@ pub async fn export_messages(
             return Err(e);
         }
     };
-    let title = q
+    let raw_title = q
         .title
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("chat-history");
+    let title: String = raw_title.chars().take(120).collect();
+    let title = title.as_str();
     // 保留中文与合法字符用于下载原名，同时过滤路径分隔符与控制字符
     let clean_title: String = title
         .chars()
@@ -1656,8 +1658,13 @@ pub async fn unified_inbox(
     let mut failed_accounts = Vec::new();
     let mut scanned_accounts = 0usize;
 
-    for h in handles.0.drain(..) {
-        if let Ok(Some(res)) = h.await {
+    while let Some(h) = handles.0.pop() {
+        let joined = tokio::select! {
+            biased;
+            _ = state.shutdown_cancel.cancelled() => break,
+            r = h => r,
+        };
+        if let Ok(Some(res)) = joined {
             match res {
                 Ok(list) => {
                     scanned_accounts += 1;
@@ -1669,6 +1676,7 @@ pub async fn unified_inbox(
             }
         }
     }
+    drop(handles);
 
     items.sort_by(|a, b| b.last_message_ts.cmp(&a.last_message_ts));
     let total_unread: i64 = items.iter().map(|i| i.unread_count.max(0) as i64).sum();
@@ -1871,6 +1879,9 @@ pub async fn auto_assign_inbox_dialogs(
     if req.items.len() > 200 {
         return Err(AppError::bad_request("单次最多批量派单 200 条对话"));
     }
+    if req.agent_usernames.len() > 200 {
+        return Err(AppError::bad_request("单次指定参与派单的坐席上限为 200 位"));
+    }
 
     let raw_explicit: Vec<String> = req
         .agent_usernames
@@ -2072,7 +2083,7 @@ pub async fn handover_inbox_dialogs(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<HandoverInboxReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let from_agent = req.from_assignee.trim();
+    let from_agent = req.from_assignee.trim().trim_start_matches('@').trim();
     if from_agent.is_empty() {
         return Err(AppError::bad_request("请选择要交出会话的源坐席"));
     }
@@ -2121,6 +2132,9 @@ pub async fn handover_inbox_dialogs(
         }
     }
 
+    if req.account_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次交接筛选账号列表上限为 5000 个"));
+    }
     let filter_accounts: std::collections::HashSet<String> = req
         .account_ids
         .iter()
@@ -2585,6 +2599,9 @@ pub async fn translate_inbox_text(
             "尚未开启翻译引擎，请管理员前往「系统设置」配置并启用翻译接口",
         ));
     }
+    if req.target_lang.trim().chars().count() > 32 {
+        return Err(AppError::bad_request("目标语言标识长度不能超过 32 字符"));
+    }
     let target = if req.target_lang.trim().is_empty() {
         settings.translate_default_target.clone()
     } else {
@@ -2732,10 +2749,11 @@ pub async fn ai_draft_inbox_reply(
         .map(|(_, t)| t.clone())
         .or_else(|| history.last().map(|(_, t)| t.clone()))
         .unwrap_or_else(|| "你好，请问有什么可以帮您？".to_string());
-    let sender_name = if req.sender_name.trim().is_empty() {
+    let sender_name_owned: String = req.sender_name.trim().chars().take(120).collect();
+    let sender_name = if sender_name_owned.is_empty() {
         "客户"
     } else {
-        req.sender_name.trim()
+        sender_name_owned.as_str()
     };
 
     let kb_all = state.storage.list_kb_entries().unwrap_or_default();
@@ -2847,10 +2865,11 @@ pub async fn summarize_inbox_dialog(
         }
     }
 
-    let customer_name = if req.sender_name.trim().is_empty() {
+    let customer_name_owned: String = req.sender_name.trim().chars().take(120).collect();
+    let customer_name = if customer_name_owned.is_empty() {
         "客户"
     } else {
-        req.sender_name.trim()
+        customer_name_owned.as_str()
     };
     let result =
         crate::notify::summarize_inbox_conversation(&settings, customer_name, &history).await?;
