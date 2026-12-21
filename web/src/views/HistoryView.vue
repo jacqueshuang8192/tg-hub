@@ -36,6 +36,7 @@ import {
   X,
   ZoomIn,
 } from 'lucide-vue-next'
+import { downloadAuthenticatedFile } from '../api/http'
 import {
   accountLabel,
   api,
@@ -775,8 +776,10 @@ function resetMessageFilters() {
   loadMessages(true)
 }
 
-function exportCurrent(format: 'txt' | 'json') {
-  if (!selectedAccountId.value || !activeDialog.value) return
+const exportingMessages = ref(false)
+
+async function exportCurrent(format: 'txt' | 'json') {
+  if (exportingMessages.value || !selectedAccountId.value || !activeDialog.value) return
   const { date_from, date_to } = resolveTimeBounds()
   const url = api.buildExportMessagesUrl(selectedAccountId.value, {
     dialog_id: activeDialog.value.dialog_id,
@@ -788,7 +791,18 @@ function exportCurrent(format: 'txt' | 'json') {
     date_to,
     title: activeDialog.value.title,
   })
-  window.open(url, '_blank', 'noopener,noreferrer')
+  exportingMessages.value = true
+  try {
+    const safeTitle = (activeDialog.value.title || `dialog-${activeDialog.value.dialog_id}`)
+      .replace(/[\\/:*?"<>|]/g, '_')
+      .slice(0, 40)
+    const res = await downloadAuthenticatedFile(url, `${safeTitle}.${format}`)
+    toast(`已导出聊天记录 ${res.filename}`, 'success')
+  } catch (e: any) {
+    toast(e.message || '导出聊天记录失败', 'error')
+  } finally {
+    exportingMessages.value = false
+  }
 }
 
 /** 处理底部回复输入栏发送成功事件：追加消息气泡、更新对话预览并滚动到底部。 */
@@ -1314,11 +1328,11 @@ onBeforeUnmount(() => {
               <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': loadingMessages }" />
               刷新
             </button>
-            <button class="btn btn-xs" title="导出 TXT 聊天记录" @click="exportCurrent('txt')">
+            <button class="btn btn-xs" :disabled="exportingMessages" title="导出 TXT 聊天记录" @click="exportCurrent('txt')">
               <Download class="h-3 w-3" />
               TXT
             </button>
-            <button class="btn btn-xs" title="导出 JSON 聊天记录" @click="exportCurrent('json')">
+            <button class="btn btn-xs" :disabled="exportingMessages" title="导出 JSON 聊天记录" @click="exportCurrent('json')">
               <Download class="h-3 w-3" />
               JSON
             </button>

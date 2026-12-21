@@ -29587,3 +29587,180 @@ async fn test_r176_silent_lead_dedup_skip_and_growth_guards() {
     let _ = now_str();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r177_account_security_blank_ids_and_warmup_zero_prob_guard() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::accounts::security_groups::{
+        AccountIdsReq, MuteArchiveReq, batch_refresh_groups, batch_test_proxy, start_mute_archive,
+        start_warmup_task,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::WarmupTaskConfig;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r177_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let now = now_str();
+    let acc = AccountRecord {
+        id: "acc-r177".into(),
+        phone: "+15550001777".into(),
+        name: "R177".into(),
+        username: "r177user".into(),
+        about: None,
+        status: "可用".into(),
+        remark: String::new(),
+        tags: vec![],
+        session_path: String::new(),
+        json_path: String::new(),
+        is_master: false,
+        connection: AccountConnection::default(),
+        fingerprint: Default::default(),
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    storage.upsert_account(&acc).unwrap();
+
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 1. batch_test_proxy 与 batch_refresh_groups 拒绝非空纯空白 account_ids（不误回退为全量账号）
+    assert!(
+        batch_test_proxy(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(AccountIdsReq {
+                account_ids: vec!["  ".into(), "\n".into()],
+                interval: None,
+                concurrency: None,
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        batch_refresh_groups(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(AccountIdsReq {
+                account_ids: vec!["\t".into()],
+                interval: None,
+                concurrency: None,
+            }),
+        )
+        .await
+        .is_err()
+    );
+
+    // 2. start_warmup_task 拦截「仅开点赞但概率为 0%」的无动作空跑任务
+    let mut wu_cfg: WarmupTaskConfig = serde_json::from_value(serde_json::json!({
+        "account_ids": ["acc-r177"],
+        "channel_links": ["@telegram"],
+        "read_messages": false,
+        "send_reactions": true,
+        "reaction_probability": 0,
+        "browse_joined_groups": false,
+        "save_note_to_self": false,
+        "enable_p2p_chat": false
+    }))
+    .unwrap();
+    let err = start_warmup_task(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(wu_cfg.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("大于 0%"));
+
+    // 3. start_mute_archive 白名单去重并限制上限 500 条 × 100 字
+    let huge_exclusions: Vec<String> = (0..650)
+        .map(|i| format!("  Group-{i}-{}  ", "x".repeat(120)))
+        .collect();
+    let _mute_task = start_mute_archive(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path("acc-r177".into()),
+        Json(MuteArchiveReq {
+            exclusions: Some(huge_exclusions),
+            save_exclusions: true,
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    let saved_settings = storage.get_settings().unwrap();
+    assert_eq!(saved_settings.archive_exclusions.len(), 500);
+    assert!(
+        saved_settings
+            .archive_exclusions
+            .iter()
+            .all(|s| s.chars().count() <= 100)
+    );
+
+    // 避免未使用变量警告
+    wu_cfg.reaction_probability = 50;
+    assert_eq!(wu_cfg.reaction_probability, 50);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

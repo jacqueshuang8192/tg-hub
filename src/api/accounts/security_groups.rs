@@ -219,9 +219,23 @@ pub async fn start_mute_archive(
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
     let mut settings = state.storage.get_settings()?;
-    let exclusions = req
-        .exclusions
-        .unwrap_or_else(|| settings.archive_exclusions.clone());
+    let exclusions: Vec<String> = match req.exclusions {
+        Some(raw) => {
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for item in raw {
+                let clean: String = item.trim().chars().take(100).collect();
+                if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
+                    out.push(clean);
+                    if out.len() >= 500 {
+                        break;
+                    }
+                }
+            }
+            out
+        }
+        None => settings.archive_exclusions.clone(),
+    };
     if req.save_exclusions {
         if principal.role != "admin" {
             return Err(AppError::forbidden(
@@ -267,6 +281,9 @@ pub async fn batch_test_proxy(
 ) -> AppResult<Json<serde_json::Value>> {
     let settings = state.storage.get_settings()?;
     let deduped_ids = dedup_account_ids(&req.account_ids);
+    if !req.account_ids.is_empty() && deduped_ids.is_empty() {
+        return Err(AppError::bad_request("请提供有效的账号 ID"));
+    }
     if deduped_ids.len() > 5_000 {
         return Err(AppError::bad_request("单次批量测速最多支持 5000 个账号"));
     }
@@ -355,6 +372,9 @@ pub async fn batch_refresh_groups(
 ) -> AppResult<Json<serde_json::Value>> {
     let settings = state.storage.get_settings()?;
     let deduped_ids = dedup_account_ids(&req.account_ids);
+    if !req.account_ids.is_empty() && deduped_ids.is_empty() {
+        return Err(AppError::bad_request("请提供有效的账号 ID"));
+    }
     if deduped_ids.len() > 5_000 {
         return Err(AppError::bad_request("单次批量同步群组最多支持 5000 个账号"));
     }
@@ -669,13 +689,23 @@ pub async fn start_warmup_task(
         .filter(|s| !s.is_empty())
         .take(50)
         .collect();
+    let effective_reaction = cfg.send_reactions && cfg.reaction_probability > 0;
     let has_channel_action =
-        !cfg.channel_links.is_empty() && (cfg.read_messages || cfg.send_reactions);
+        !cfg.channel_links.is_empty() && (cfg.read_messages || effective_reaction);
     if !has_channel_action
         && !cfg.save_note_to_self
         && !cfg.browse_joined_groups
         && !cfg.enable_p2p_chat
     {
+        if !cfg.channel_links.is_empty()
+            && !cfg.read_messages
+            && cfg.send_reactions
+            && cfg.reaction_probability == 0
+        {
+            return Err(AppError::bad_request(
+                "仅启用频道表情点赞时，点赞概率需大于 0%（否则全部频道均会跳过）",
+            ));
+        }
         return Err(AppError::bad_request(
             "请至少启用一项有效的养号动作（公开频道阅读/点赞、浏览已加群、收藏夹备忘或池内互聊）",
         ));

@@ -156,10 +156,21 @@ function validateRelayTiming(): string | null {
   return null
 }
 
+function resolveRelaySendInterval(): number {
+  const raw = sendInterval.value as number | string
+  if (raw === '' || raw === null || raw === undefined) return 3
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 0 ? Math.min(3600, Math.floor(n)) : 3
+}
+
 async function saveCurrentAsPreset(asCopy = false) {
   if (savingPreset.value) return
   const baseName = presetNameDraft.value.trim() || taskName.value.trim()
   if (!baseName) return toast('请先填写预设名称（或任务名称）', 'error')
+  if (selfRelayOverlaps.value.length > 0) {
+    const names = selfRelayOverlaps.value.slice(0, 3).map((x) => `「${x.group_title}」`).join('、')
+    return toast(`监听源与发布目标存在相同频道/群组（${names}），请先移除冲突目标再保存预设`, 'error')
+  }
   const name =
     asCopy && selectedPresetId.value && baseName === presets.value.find((p) => p.id === selectedPresetId.value)?.name
       ? `${baseName} (副本)`
@@ -174,7 +185,7 @@ async function saveCurrentAsPreset(asCopy = false) {
       sources: sources.value,
       targets: targets.value,
       poll_interval_secs: Math.max(5, Number(pollIntervalSecs.value) || 15),
-      send_interval: Math.max(0, Number(sendInterval.value) || 3),
+      send_interval: resolveRelaySendInterval(),
       send_interval_max:
         sendIntervalMax.value !== '' && Number(sendIntervalMax.value) > 0
           ? Number(sendIntervalMax.value)
@@ -509,7 +520,7 @@ async function startRelay() {
       sources: sources.value,
       targets: targets.value,
       poll_interval_secs: Math.max(5, Number(pollIntervalSecs.value) || 15),
-      send_interval: Math.max(0, Number(sendInterval.value) || 3),
+      send_interval: resolveRelaySendInterval(),
       send_interval_max:
         sendIntervalMax.value !== '' && Number(sendIntervalMax.value) > 0
           ? Number(sendIntervalMax.value)

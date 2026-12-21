@@ -28,6 +28,7 @@ import {
   type MysqlTestResult,
   type StorageUsageStats,
 } from '../../api/client'
+import { downloadAuthenticatedFile } from '../../api/http'
 import { askConfirm, refreshAll, store, toast } from '../../stores/app'
 
 defineProps<{
@@ -44,6 +45,8 @@ const inspectingBackupName = ref('')
 const inspectedBackup = ref<{ filename: string; report: BackupInspectReport } | null>(null)
 const cleaningCache = ref(false)
 const compactingDb = ref(false)
+const downloadingBackup = ref(false)
+const downloadingLocalName = ref('')
 const restoringBackup = ref(false)
 const restoreInputRef = ref<HTMLInputElement | null>(null)
 
@@ -166,8 +169,20 @@ async function createLocalBackupNow() {
   }
 }
 
-function downloadLocalBackupFile(filename: string) {
-  window.open(`/api/system/backups/${encodeURIComponent(filename)}`, '_blank', 'noopener,noreferrer')
+async function downloadLocalBackupFile(filename: string) {
+  if (downloadingLocalName.value) return
+  downloadingLocalName.value = filename
+  try {
+    const res = await downloadAuthenticatedFile(
+      `/api/system/backups/${encodeURIComponent(filename)}`,
+      filename,
+    )
+    toast(`已下载本地快照 ${res.filename}`, 'success')
+  } catch (e: any) {
+    toast(e.message || '下载本地快照失败', 'error')
+  } finally {
+    downloadingLocalName.value = ''
+  }
 }
 
 function formatInspectSummary(r: BackupInspectReport): string {
@@ -315,8 +330,20 @@ async function runCleanStorage(clearAllMedia: boolean, clearUnusedUploads = fals
   }
 }
 
-function downloadBackup() {
-  window.open('/api/system/backup', '_blank', 'noopener,noreferrer')
+async function downloadBackup() {
+  if (downloadingBackup.value) return
+  downloadingBackup.value = true
+  try {
+    const res = await downloadAuthenticatedFile(
+      '/api/system/backup',
+      `tg-panel-backup-${Date.now()}.zip`,
+    )
+    toast(`已导出整库备份 ${res.filename}`, 'success')
+  } catch (e: any) {
+    toast(e.message || '下载整库备份失败', 'error')
+  } finally {
+    downloadingBackup.value = false
+  }
 }
 
 function triggerRestoreUpload() {
@@ -612,9 +639,9 @@ async function runSqliteMigration() {
             <Upload class="h-3 w-3" />
             {{ restoringBackup ? '恢复中…' : '上传恢复' }}
           </button>
-          <button class="btn btn-primary btn-xs" @click="downloadBackup">
+          <button class="btn btn-primary btn-xs" :disabled="downloadingBackup" @click="downloadBackup">
             <Download class="h-3 w-3" />
-            下载备份
+            {{ downloadingBackup ? '打包中…' : '下载备份' }}
           </button>
         </div>
       </div>
@@ -749,7 +776,14 @@ async function runSqliteMigration() {
                   <Eye class="h-3 w-3" />
                   {{ inspectingBackupName === bak.filename ? '检中…' : inspectedBackup?.filename === bak.filename ? '收起' : '预检' }}
                 </button>
-                <button type="button" class="btn btn-xs" @click="downloadLocalBackupFile(bak.filename)">下载</button>
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  :disabled="downloadingLocalName === bak.filename"
+                  @click="downloadLocalBackupFile(bak.filename)"
+                >
+                  {{ downloadingLocalName === bak.filename ? '下载中…' : '下载' }}
+                </button>
                 <button
                   type="button"
                   class="btn btn-xs"
