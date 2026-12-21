@@ -1063,6 +1063,16 @@ function onInboxKeydown(e: KeyboardEvent) {
   }
 }
 
+async function copyHeaderMeta(value: string, label: string) {
+  if (!value) return
+  try {
+    await navigator.clipboard.writeText(value)
+    toast(`已复制${label}：${value}`, 'success')
+  } catch {
+    toast(`复制${label}失败，请手动选中复制`, 'error')
+  }
+}
+
 onMounted(() => {
   window.addEventListener('keydown', onInboxKeydown)
   pollTimer = setInterval(pollNewMessages, 6000)
@@ -1158,9 +1168,35 @@ onBeforeUnmount(() => {
                 </span>
               </div>
               <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--muted)]">
-                <span v-if="activeDialog.username" class="mono">@{{ activeDialog.username }} ·</span>
-                <span class="mono">ID {{ activeDialog.dialog_id }}</span>
-                <span v-if="activeDialog.phone" class="mono">· {{ activeDialog.phone }}</span>
+                <button
+                  v-if="activeDialog.username"
+                  type="button"
+                  class="mono cursor-pointer rounded px-1 py-0 transition hover:bg-[var(--surface-hover)] hover:text-[var(--accent)]"
+                  title="点击复制 @用户名"
+                  @click="copyHeaderMeta(`@${activeDialog.username}`, '用户名')"
+                >
+                  @{{ activeDialog.username }}
+                </button>
+                <span v-if="activeDialog.username">·</span>
+                <button
+                  type="button"
+                  class="mono cursor-pointer rounded px-1 py-0 transition hover:bg-[var(--surface-hover)] hover:text-[var(--accent)]"
+                  title="点击复制数字 ID"
+                  @click="copyHeaderMeta(String(activeDialog.dialog_id), '对话 ID')"
+                >
+                  ID {{ activeDialog.dialog_id }}
+                </button>
+                <template v-if="activeDialog.phone">
+                  <span>·</span>
+                  <button
+                    type="button"
+                    class="mono cursor-pointer rounded px-1 py-0 transition hover:bg-[var(--surface-hover)] hover:text-[var(--accent)]"
+                    title="点击复制手机号"
+                    @click="copyHeaderMeta(activeDialog.phone, '手机号')"
+                  >
+                    {{ activeDialog.phone }}
+                  </button>
+                </template>
                 <span class="tabular-nums">· {{ messages.length }} 条消息</span>
                 <span
                   v-if="activeDialogNote?.follow_up_at"

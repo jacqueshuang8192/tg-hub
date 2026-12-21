@@ -1622,7 +1622,53 @@ pub async fn save_inbox_note(
     let assignee: String = if req.assignee.trim() == "__self__" {
         principal.username.clone()
     } else {
-        req.assignee.trim().chars().take(60).collect()
+        let raw_target: String = req
+            .assignee
+            .trim()
+            .trim_start_matches('@')
+            .trim()
+            .chars()
+            .take(60)
+            .collect();
+        if raw_target.is_empty()
+            || raw_target.eq_ignore_ascii_case(&principal.username)
+            || raw_target.eq_ignore_ascii_case(&prev_assignee)
+        {
+            if raw_target.eq_ignore_ascii_case(&principal.username) {
+                principal.username.clone()
+            } else {
+                raw_target
+            }
+        } else if raw_target.eq_ignore_ascii_case(&state.config.admin_username) {
+            state.config.admin_username.clone()
+        } else {
+            let users = state.storage.list_panel_users()?;
+            match users
+                .iter()
+                .find(|u| u.username.eq_ignore_ascii_case(&raw_target))
+            {
+                Some(u) if !u.enabled => {
+                    return Err(AppError::bad_request(format!(
+                        "目标坐席「{}」已被停用，无法指派对话",
+                        u.username
+                    )));
+                }
+                Some(u) => {
+                    if !agent_visible_to_principal(&principal, u) {
+                        return Err(AppError::forbidden(format!(
+                            "无权将对话指派给其他分组坐席「{}」",
+                            u.username
+                        )));
+                    }
+                    u.username.clone()
+                }
+                None => {
+                    return Err(AppError::bad_request(format!(
+                        "目标坐席「{raw_target}」不存在"
+                    )));
+                }
+            }
+        }
     };
     let status = match req.status.trim().to_ascii_lowercase().as_str() {
         "following" => "following",
@@ -1980,6 +2026,15 @@ pub async fn delete_inbox_note(
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
     let removed = state.storage.delete_dialog_note(aid, q.dialog_id)?;
+    if removed {
+        state.tasks.append_audit_log(
+            &acc.phone,
+            "清空收件箱备注",
+            "成功",
+            &format!("已清空对话 {} 的协同备注、认领与回访提醒", q.dialog_id),
+            &principal.username,
+        );
+    }
     Ok(Json(json!({ "removed": removed })))
 }
 
@@ -2065,7 +2120,13 @@ pub async fn quick_save_inbox_lead(
         .take(40)
         .collect();
     let clean_note: String = req.note.trim().chars().take(400).collect();
-    let clean_username = req.username.trim().trim_start_matches('@').to_string();
+    let clean_username: String = req
+        .username
+        .trim()
+        .trim_start_matches('@')
+        .chars()
+        .take(64)
+        .collect();
     let clean_name: String = req.name.trim().chars().take(120).collect();
     let entry = crate::models::LeadPoolEntry {
         user_id: req.user_id,
@@ -2126,7 +2187,7 @@ pub async fn quick_save_inbox_lead(
         "-",
         "收件箱快捷线索建档",
         "成功",
-        &format!("用户 {} ({}) · 状态={status}", req.name.trim(), req.user_id),
+        &format!("用户 {} ({}) · 状态={status}", clean_name, req.user_id),
         &principal.username,
     );
     Ok(Json(json!({ "ok": true, "status": status, "lead": saved_lead })))
@@ -2152,11 +2213,12 @@ pub async fn quick_blacklist_inbox_user(
     let _ = state
         .storage
         .update_lead_crm(req.user_id, Some("ignored"), None, None);
+    let clean_title: String = req.title.trim().chars().take(120).collect();
     state.tasks.append_audit_log(
         "-",
         "收件箱快捷拉黑",
         "成功",
-        &format!("已拉黑用户 {} ({})", req.title.trim(), req.user_id),
+        &format!("已拉黑用户 {} ({})", clean_title, req.user_id),
         &principal.username,
     );
     Ok(Json(json!({ "ok": true })))

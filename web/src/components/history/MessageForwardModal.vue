@@ -33,21 +33,30 @@ const silent = ref(false)
 const loadingDialogs = ref(false)
 const forwardingId = ref<number | null>(null)
 const localDialogs = ref<DialogSummary[]>([])
+let loadDialogSeq = 0
 
 async function ensureDialogsLoaded() {
-  if (!props.accountId) return
-  if (props.cachedDialogs.length > 0) {
-    localDialogs.value = props.cachedDialogs
+  const seq = ++loadDialogSeq
+  const reqAccId = props.accountId
+  if (!reqAccId) {
+    localDialogs.value = []
     return
   }
+  if (props.cachedDialogs.length > 0) {
+    localDialogs.value = props.cachedDialogs
+    loadingDialogs.value = false
+    return
+  }
+  localDialogs.value = []
   loadingDialogs.value = true
   try {
-    const res = await api.listAccountDialogs(props.accountId, { limit: 150 })
+    const res = await api.listAccountDialogs(reqAccId, { limit: 150 })
+    if (seq !== loadDialogSeq || props.accountId !== reqAccId) return
     localDialogs.value = res.dialogs || []
   } catch (e: any) {
-    toast(e.message || '加载目标对话列表失败', 'error')
+    if (seq === loadDialogSeq) toast(e.message || '加载目标对话列表失败', 'error')
   } finally {
-    loadingDialogs.value = false
+    if (seq === loadDialogSeq) loadingDialogs.value = false
   }
 }
 

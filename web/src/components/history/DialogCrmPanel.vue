@@ -148,6 +148,13 @@ async function clearDialogCrmNote() {
   const reqAccountId = props.accountId
   const reqDialogId = props.dialog.dialog_id
   const reqKey = `${reqAccountId}:${reqDialogId}`
+  const ok = await askConfirm({
+    title: '清空会话协同备注与认领',
+    message: `确定清空与「${props.dialog.title}」的客服协同备注、认领人与定时回访提醒？清空后不可恢复。`,
+    confirmText: '确认清空',
+    danger: true,
+  })
+  if (!ok) return
   crmSaving.value = true
   try {
     await api.deleteInboxNote(reqAccountId, reqDialogId)
@@ -216,7 +223,10 @@ async function quickBlacklistCustomer() {
   blacklisting.value = true
   try {
     await api.quickBlacklistInboxUser(reqDialogId, reqTitle)
-    toast('已加入全局私信黑名单', 'success')
+    if (props.dialog.dialog_id === reqDialogId) {
+      emit('reload-lead', reqDialogId)
+    }
+    toast('已加入全局私信黑名单并同步标记 CRM 为「已忽略」', 'success')
   } catch (e: any) {
     toast(e.message || '拉黑失败', 'error')
   } finally {

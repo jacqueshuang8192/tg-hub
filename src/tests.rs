@@ -17534,3 +17534,213 @@ async fn test_round105_batch_toggle_kb_rbac_and_idempotency() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round106_save_inbox_note_assignee_rbac_and_delete_audit() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, Query, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    use crate::api::AppState;
+    use crate::api::history::{
+        DeleteInboxNoteQuery, SaveInboxNoteReq, delete_inbox_note, save_inbox_note,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, PanelUser};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r106_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("tg_panel.sqlite3"),
+            tmp.join("detection_sent.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18106,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "round106_test_secret_123456789012345".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+
+    let now = now_str();
+    let acc_a = AccountRecord {
+        id: "acc_r106_a".into(),
+        session_path: tmp.join("a.session").to_string_lossy().into(),
+        json_path: tmp.join("a.json").to_string_lossy().into(),
+        phone: "+8613800106001".into(),
+        fingerprint: "fp_r106_a".into(),
+        name: "A".into(),
+        username: String::new(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec!["team_a".into()],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_account(&acc_a).unwrap();
+
+    for (uname, enabled, tags) in [
+        ("agent_a2", true, vec!["team_a".to_string()]),
+        ("agent_b", true, vec!["team_b".to_string()]),
+        ("agent_off", false, vec!["team_a".to_string()]),
+    ] {
+        st.upsert_panel_user(&PanelUser {
+            id: format!("u_{uname}"),
+            username: uname.into(),
+            password_hash: "dummy".into(),
+            role: "support".into(),
+            enabled,
+            remark: String::new(),
+            token_version: 1,
+            allowed_tags: tags,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    }
+
+    let scoped_a = AuthPrincipal {
+        username: "agent_a1".into(),
+        role: "support".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        allowed_tags: vec!["team_a".into()],
+        api_key_id: None,
+    };
+
+    // 1. 跨分组指派给 team_b 的坐席 -> 403 Forbidden
+    let err_cross = save_inbox_note(
+        State(state.clone()),
+        Extension(scoped_a.clone()),
+        Json(SaveInboxNoteReq {
+            account_id: acc_a.id.clone(),
+            dialog_id: 7001,
+            assignee: "agent_b".into(),
+            note: "尝试越权转派".into(),
+            status: "following".into(),
+            follow_up_at: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_cross.into_response().status(), StatusCode::FORBIDDEN);
+
+    // 2. 指派给已停用或不存在的坐席 -> 400 Bad Request
+    let err_disabled = save_inbox_note(
+        State(state.clone()),
+        Extension(scoped_a.clone()),
+        Json(SaveInboxNoteReq {
+            account_id: acc_a.id.clone(),
+            dialog_id: 7001,
+            assignee: "agent_off".into(),
+            note: "停用坐席".into(),
+            status: "following".into(),
+            follow_up_at: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_disabled.into_response().status(), StatusCode::BAD_REQUEST);
+
+    let err_ghost = save_inbox_note(
+        State(state.clone()),
+        Extension(scoped_a.clone()),
+        Json(SaveInboxNoteReq {
+            account_id: acc_a.id.clone(),
+            dialog_id: 7001,
+            assignee: "no_such_user".into(),
+            note: "幽灵坐席".into(),
+            status: "following".into(),
+            follow_up_at: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_ghost.into_response().status(), StatusCode::BAD_REQUEST);
+
+    // 3. 指派给同组活跃坐席（支持大小写与 @ 前缀规范化）-> 成功
+    let Json(saved) = save_inbox_note(
+        State(state.clone()),
+        Extension(scoped_a.clone()),
+        Json(SaveInboxNoteReq {
+            account_id: acc_a.id.clone(),
+            dialog_id: 7001,
+            assignee: "@AGENT_A2".into(),
+            note: "同组交接".into(),
+            status: "following".into(),
+            follow_up_at: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved.assignee, "agent_a2");
+
+    // 4. 清空备注必须写入操作人审计日志
+    let Json(del_res) = delete_inbox_note(
+        State(state.clone()),
+        Extension(scoped_a),
+        Query(DeleteInboxNoteQuery {
+            account_id: acc_a.id.clone(),
+            dialog_id: 7001,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(del_res["removed"].as_bool(), Some(true));
+    let logs = st.read_logs(20).unwrap();
+    assert!(
+        logs.iter()
+            .any(|l| l.op == "清空收件箱备注" && l.operator == "agent_a1" && l.phone == acc_a.phone),
+        "expected delete_inbox_note audit log, got: {logs:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
