@@ -97,6 +97,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/proxies/assign", post(system::assign_proxies_from_pool))
         .route("/proxies/replace-failed", post(system::replace_failed_proxies))
         .route("/proxies/rebalance", post(system::rebalance_overloaded_proxies))
+        .route(
+            "/proxies/sync-from-accounts",
+            post(system::sync_proxies_from_accounts),
+        )
         .route("/proxies/prune-failed", post(system::prune_failed_proxies))
         .route(
             "/proxies/{id}",

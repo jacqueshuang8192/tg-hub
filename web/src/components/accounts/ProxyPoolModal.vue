@@ -39,6 +39,7 @@ useEscapeKey(
 const loading = ref(false)
 const testing = ref(false)
 const importing = ref(false)
+const syncingFromAccounts = ref(false)
 const replacing = ref(false)
 const rebalancing = ref(false)
 const pruning = ref(false)
@@ -48,7 +49,13 @@ const showImport = ref(false)
 let loadProxySeq = 0
 
 const proxies = ref<ProxyPoolItem[]>([])
-const summary = ref({ total: 0, ok: 0, failed: 0, untested: 0 })
+const summary = ref<{
+  total: number
+  ok: number
+  failed: number
+  untested: number
+  untracked_account_proxies?: number
+}>({ total: 0, ok: 0, failed: 0, untested: 0, untracked_account_proxies: 0 })
 const importLines = ref('')
 const importType = ref<ProxyType>('socks5')
 const importNote = ref('')
@@ -230,6 +237,25 @@ async function doImport() {
     toast(e.message || '导入失败', 'error')
   } finally {
     importing.value = false
+  }
+}
+
+async function syncFromAccounts() {
+  if (syncingFromAccounts.value) return
+  syncingFromAccounts.value = true
+  try {
+    const res = await api.syncProxiesFromAccounts()
+    if (res.added === 0 && res.updated === 0) {
+      toast('所有账号绑定的独立代理均已纳入代理资产池', 'info')
+    } else {
+      const updText = res.updated > 0 ? `，同步刷新密码 ${res.updated} 条` : ''
+      toast(`已从账号反向纳管 ${res.added} 条代理入池${updText}（当前共 ${res.total} 条）`, 'success')
+      await loadProxies()
+    }
+  } catch (e: any) {
+    toast(e.message || '从账号反向纳管代理失败', 'error')
+  } finally {
+    syncingFromAccounts.value = false
   }
 }
 
@@ -440,6 +466,23 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
           >
             <Plus class="h-3.5 w-3.5" />
             {{ showImport ? '收起导入框' : '批量导入代理' }}
+          </button>
+          <button
+            v-if="!isAccountScoped"
+            class="btn btn-xs"
+            :class="(summary.untracked_account_proxies || 0) > 0 ? 'text-[var(--accent)]' : ''"
+            :disabled="syncingFromAccounts"
+            title="自动扫描已绑定独立代理的账号，将尚未入池的代理一键纳管进代理资产池，便于统一测速与故障切换"
+            @click="syncFromAccounts"
+          >
+            <Upload class="h-3.5 w-3.5" />
+            {{
+              syncingFromAccounts
+                ? '纳管中…'
+                : (summary.untracked_account_proxies || 0) > 0
+                  ? `从账号纳管 (+${summary.untracked_account_proxies})`
+                  : '从账号纳管'
+            }}
           </button>
           <button class="btn btn-xs" :disabled="testing || summary.total === 0" @click="testAll()">
             <Activity class="h-3.5 w-3.5" :class="{ 'animate-pulse': testing }" />

@@ -17,7 +17,7 @@ use crate::models::{
     format_proxy_endpoint_key,
 };
 use crate::storage::now_str;
-use crate::telegram::proxy::{parse_proxy_lines, test_proxy_connectivity};
+use crate::telegram::proxy::{parse_proxy_lines, test_proxy_connectivity, validate_proxy};
 
 pub(crate) fn account_proxy_endpoint_key(conn: &AccountConnection) -> Option<String> {
     if conn.mode == ConnectionMode::Proxy && !conn.addr.trim().is_empty() && conn.port > 0 {
@@ -118,6 +118,7 @@ pub async fn list_proxies(
     let mut ok_count = 0usize;
     let mut failed_count = 0usize;
     let mut untested_count = 0usize;
+    let mut tracked_eps: HashSet<String> = HashSet::with_capacity(proxies.len());
     let rows: Vec<serde_json::Value> = proxies
         .iter()
         .map(|p| {
@@ -127,6 +128,7 @@ pub async fn list_proxies(
                 _ => untested_count += 1,
             }
             let ep = p.endpoint_key();
+            tracked_eps.insert(ep.clone());
             let bound = bound_counts.get(&ep).copied().unwrap_or(0);
             json!({
                 "id": p.id,
@@ -148,6 +150,10 @@ pub async fn list_proxies(
             })
         })
         .collect();
+    let untracked_account_proxies = bound_counts
+        .keys()
+        .filter(|ep| !tracked_eps.contains(*ep))
+        .count();
 
     Ok(Json(json!({
         "proxies": rows,
@@ -156,6 +162,7 @@ pub async fn list_proxies(
             "ok": ok_count,
             "failed": failed_count,
             "untested": untested_count,
+            "untracked_account_proxies": untracked_account_proxies,
         }
     })))
 }
@@ -899,5 +906,145 @@ pub async fn rebalance_overloaded_proxies(
         "remaining_overloaded": remaining_overloaded,
         "max_per_proxy": max_per_proxy,
         "details": details,
+    })))
+}
+
+/// 纯函数规划器：从已绑定独立代理的账号配置反向提取未入池的代理节点（按 `endpoint_key` 去重；
+/// 若账号端已更新密码且非空则同步原位刷新池内密码并重置测速态，自动跳过直连/全局/非法代理）。
+///
+/// 返回 `(待入库或更新条目, 新增条数, 刷新密码条数, 已存在跳过条数)`。
+pub(crate) fn plan_proxy_sync_from_accounts(
+    accounts: &[crate::models::AccountRecord],
+    existing_pool: &[ProxyPoolEntry],
+) -> (Vec<ProxyPoolEntry>, usize, usize, usize) {
+    let mut existing_by_key: HashMap<String, ProxyPoolEntry> = existing_pool
+        .iter()
+        .map(|p| (p.endpoint_key(), p.clone()))
+        .collect();
+
+    // 按 endpoint_key 归并所有账号上的合法独立代理（同 endpoint 多号时优先保留非空密码）
+    let mut candidate_order: Vec<String> = Vec::new();
+    let mut candidates: HashMap<String, ProxyConfig> = HashMap::new();
+    for acc in accounts {
+        if acc.connection.mode != ConnectionMode::Proxy {
+            continue;
+        }
+        let cfg = ProxyConfig {
+            proxy_type: acc.connection.proxy_type,
+            addr: acc.connection.addr.trim().to_string(),
+            port: acc.connection.port,
+            username: acc.connection.username.trim().to_string(),
+            password: acc.connection.password.clone(),
+        };
+        if validate_proxy(&cfg).is_err() {
+            continue;
+        }
+        let ep = format_proxy_endpoint_key(cfg.proxy_type, &cfg.addr, cfg.port, &cfg.username);
+        match candidates.get_mut(&ep) {
+            Some(prev) => {
+                if prev.password.is_empty() && !cfg.password.is_empty() {
+                    prev.password = cfg.password;
+                }
+            }
+            None => {
+                candidate_order.push(ep.clone());
+                candidates.insert(ep, cfg);
+            }
+        }
+    }
+
+    let now = now_str();
+    let mut to_upsert: Vec<ProxyPoolEntry> = Vec::new();
+    let mut added = 0usize;
+    let mut updated = 0usize;
+    let mut skipped = 0usize;
+
+    for ep in candidate_order {
+        let Some(cfg) = candidates.remove(&ep) else {
+            continue;
+        };
+        if let Some(mut old) = existing_by_key.remove(&ep) {
+            if !cfg.password.is_empty() && old.password != cfg.password {
+                old.password = cfg.password;
+                old.status = "untested".to_string();
+                old.latency_ms = 0;
+                old.last_error.clear();
+                old.updated_at = now.clone();
+                to_upsert.push(old);
+                updated += 1;
+            } else {
+                skipped += 1;
+            }
+        } else {
+            to_upsert.push(ProxyPoolEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: format!("{}:{}", cfg.addr, cfg.port),
+                proxy_type: cfg.proxy_type,
+                addr: cfg.addr,
+                port: cfg.port,
+                username: cfg.username,
+                password: cfg.password,
+                status: "untested".to_string(),
+                latency_ms: 0,
+                last_checked_at: String::new(),
+                last_error: String::new(),
+                note: "从账号反向纳管".to_string(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            });
+            added += 1;
+        }
+    }
+
+    (to_upsert, added, updated, skipped)
+}
+
+/// 从已绑定独立代理的账号配置一键反向纳管入持久化代理资产池（便于后续全池测速、定时巡检、坏代理自动迁移与过载均衡分流）。
+pub async fn sync_proxies_from_accounts(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "账号标签隔离模式下无权向全局共享代理池同步代理节点",
+        ));
+    }
+    let storage = state.storage.clone();
+    let (added, updated, skipped, total) =
+        tokio::task::spawn_blocking(move || -> AppResult<(usize, usize, usize, usize)> {
+            let accounts = storage.list_accounts()?;
+            let existing = storage.list_proxy_pool()?;
+            let (to_upsert, added, updated, skipped) =
+                plan_proxy_sync_from_accounts(&accounts, &existing);
+            if !to_upsert.is_empty() {
+                storage.upsert_proxy_pool_entries(&to_upsert)?;
+            }
+            Ok((added, updated, skipped, existing.len() + added))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("反向纳管账号代理线程异常: {e}")))??;
+
+    if added > 0 || updated > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "从账号反向纳管代理",
+            "成功",
+            &format!(
+                "新增入池 {added} 条{}，已存在跳过 {skipped} 条（当前总计 {total} 条）",
+                if updated > 0 {
+                    format!("，更新密码 {updated} 条")
+                } else {
+                    String::new()
+                }
+            ),
+            &principal.username,
+        );
+    }
+
+    Ok(Json(json!({
+        "added": added,
+        "updated": updated,
+        "skipped": skipped,
+        "total": total,
     })))
 }

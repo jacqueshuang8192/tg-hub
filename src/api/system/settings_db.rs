@@ -194,17 +194,23 @@ pub struct TestNotifyReq {
     pub notify_tg_chat_id: Option<String>,
 }
 
+/// 将请求中的可选通知凭据应用到草稿设置：若传入脱敏占位符（纯 `*`），保留数据库已保存的真实密钥避免被覆盖。
+pub(crate) fn apply_optional_notify_secret(target: &mut String, incoming: Option<String>) {
+    if let Some(v) = incoming {
+        let trimmed = v.trim();
+        if trimmed.is_empty() || !trimmed.chars().all(|c| c == '*') {
+            *target = v;
+        }
+    }
+}
+
 pub async fn test_notification(
     State(state): State<AppState>,
     Json(req): Json<TestNotifyReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     let mut settings = state.storage.get_settings()?;
-    if let Some(w) = req.notify_webhook_url {
-        settings.notify_webhook_url = w;
-    }
-    if let Some(t) = req.notify_tg_bot_token {
-        settings.notify_tg_bot_token = t;
-    }
+    apply_optional_notify_secret(&mut settings.notify_webhook_url, req.notify_webhook_url);
+    apply_optional_notify_secret(&mut settings.notify_tg_bot_token, req.notify_tg_bot_token);
     if let Some(c) = req.notify_tg_chat_id {
         settings.notify_tg_chat_id = c;
     }
@@ -225,12 +231,8 @@ pub async fn send_daily_digest_handler(
     Json(req): Json<TestNotifyReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     let mut settings = state.storage.get_settings()?;
-    if let Some(w) = req.notify_webhook_url {
-        settings.notify_webhook_url = w;
-    }
-    if let Some(t) = req.notify_tg_bot_token {
-        settings.notify_tg_bot_token = t;
-    }
+    apply_optional_notify_secret(&mut settings.notify_webhook_url, req.notify_webhook_url);
+    apply_optional_notify_secret(&mut settings.notify_tg_bot_token, req.notify_tg_bot_token);
     if let Some(c) = req.notify_tg_chat_id {
         settings.notify_tg_chat_id = c;
     }

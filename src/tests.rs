@@ -23582,3 +23582,103 @@ fn test_round141_webhook_proxy_routing_and_group_tag_normalization() {
     assert!(is_resume_skipped_item_state("成功"));
     assert!(is_resume_skipped_item_state("结果未知"));
 }
+
+#[test]
+fn test_round142_proxy_sync_from_accounts_and_masked_secret_guard() {
+    use crate::api::system::proxies::plan_proxy_sync_from_accounts;
+    use crate::api::system::settings_db::apply_optional_notify_secret;
+    use crate::models::{AccountConnection, AccountRecord, ConnectionMode, ProxyPoolEntry, ProxyType};
+
+    let mk_acc = |id: &str, mode: ConnectionMode, host: &str, port: u16, user: &str, pass: &str| AccountRecord {
+        id: id.into(),
+        phone: format!("+100000{id}"),
+        name: id.into(),
+        username: String::new(),
+        about: None,
+        status: "可用".into(),
+        restriction_status: "正常".into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        session_path: String::new(),
+        json_path: String::new(),
+        fingerprint: String::new(),
+        connection: AccountConnection {
+            mode,
+            proxy_type: ProxyType::Socks5,
+            addr: host.into(),
+            port,
+            username: user.into(),
+            password: pass.into(),
+            password_required: false,
+        },
+        remark: String::new(),
+        tags: Vec::new(),
+        is_master: false,
+        created_at: "2026-01-01 00:00:00".into(),
+        updated_at: "2026-01-01 00:00:00".into(),
+    };
+
+    let existing_pool = vec![ProxyPoolEntry {
+        id: "p_exist".into(),
+        name: "10.0.0.1:1080".into(),
+        proxy_type: ProxyType::Socks5,
+        addr: "10.0.0.1".into(),
+        port: 1080,
+        username: "u1".into(),
+        password: "old_password".into(),
+        status: "ok".into(),
+        latency_ms: 42,
+        last_checked_at: "2026-01-01 00:00:00".into(),
+        last_error: String::new(),
+        note: "原有节点".into(),
+        created_at: "2026-01-01 00:00:00".into(),
+        updated_at: "2026-01-01 00:00:00".into(),
+    }];
+
+    let accounts = vec![
+        // 全局与直连、以及无效端口账号必须跳过
+        mk_acc("g1", ConnectionMode::Global, "10.0.0.9", 1080, "", ""),
+        mk_acc("d1", ConnectionMode::Direct, "", 0, "", ""),
+        mk_acc("bad", ConnectionMode::Proxy, "", 0, "", ""),
+        // 已入池节点在账号侧密码轮换：原位刷新密码并重置测速状态
+        mk_acc("a1", ConnectionMode::Proxy, "10.0.0.1", 1080, "u1", "new_password"),
+        // 两个账号共用同一个未入池代理（前者无密码、后者有密码）：去重入池并保留非空密码
+        mk_acc("a2", ConnectionMode::Proxy, "10.0.0.2", 1080, "u2", ""),
+        mk_acc("a3", ConnectionMode::Proxy, "10.0.0.2", 1080, "u2", "pw2"),
+    ];
+
+    let (to_upsert, added, updated, skipped) =
+        plan_proxy_sync_from_accounts(&accounts, &existing_pool);
+    assert_eq!(added, 1);
+    assert_eq!(updated, 1);
+    assert_eq!(skipped, 0);
+    assert_eq!(to_upsert.len(), 2);
+
+    let rotated = to_upsert.iter().find(|p| p.id == "p_exist").unwrap();
+    assert_eq!(rotated.password, "new_password");
+    assert_eq!(rotated.status, "untested");
+    assert_eq!(rotated.latency_ms, 0);
+
+    let newly_added = to_upsert.iter().find(|p| p.addr == "10.0.0.2").unwrap();
+    assert_eq!(newly_added.password, "pw2");
+    assert_eq!(newly_added.note, "从账号反向纳管");
+
+    // 再次同步幂等跳过（不再重复写入）
+    let (to_upsert_2, added_2, updated_2, skipped_2) =
+        plan_proxy_sync_from_accounts(&accounts, &to_upsert);
+    assert!(to_upsert_2.is_empty());
+    assert_eq!(added_2, 0);
+    assert_eq!(updated_2, 0);
+    assert_eq!(skipped_2, 2);
+
+    // 脱敏星号占位符不会覆盖已保存的通知密钥；显式新值或清空才会更新
+    let mut secret = "123456:REAL_BOT_TOKEN".to_string();
+    apply_optional_notify_secret(&mut secret, Some("******".into()));
+    assert_eq!(secret, "123456:REAL_BOT_TOKEN");
+    apply_optional_notify_secret(&mut secret, Some("123456:NEW_TOKEN".into()));
+    assert_eq!(secret, "123456:NEW_TOKEN");
+    apply_optional_notify_secret(&mut secret, Some(String::new()));
+    assert_eq!(secret, "");
+}

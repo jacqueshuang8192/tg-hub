@@ -130,7 +130,13 @@ export const api = {
   listProxies: () =>
     request<{
       proxies: ProxyPoolItem[]
-      summary: { total: number; ok: number; failed: number; untested: number }
+      summary: {
+        total: number
+        ok: number
+        failed: number
+        untested: number
+        untracked_account_proxies?: number
+      }
     }>('/api/proxies'),
   importProxies: (payload: {
     proxy_lines: string
@@ -184,6 +190,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ max_per_proxy }),
     }),
+  syncProxiesFromAccounts: () =>
+    request<{ added: number; updated: number; skipped: number; total: number }>(
+      '/api/proxies/sync-from-accounts',
+      { method: 'POST' },
+    ),
   pruneFailedProxies: () =>
     request<{ removed: number; skipped_bound: number }>('/api/proxies/prune-failed', {
       method: 'POST',
