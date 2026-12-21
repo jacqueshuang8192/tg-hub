@@ -118,7 +118,7 @@ useEscapeKey(
     class="modal-backdrop"
     role="dialog"
     aria-modal="true"
-    @click.self="emit('close')"
+    @click.self="!submitting && emit('close')"
   >
     <div class="modal-panel flex max-h-[90dvh] w-full max-w-xl flex-col overflow-hidden">
       <div class="flex items-start justify-between gap-2 border-b border-[var(--line-subtle)] px-6 py-4">
@@ -135,7 +135,7 @@ useEscapeKey(
             </p>
           </div>
         </div>
-        <button class="btn btn-xs" @click="emit('close')">关闭</button>
+        <button class="btn btn-xs" :disabled="submitting" @click="emit('close')">关闭</button>
       </div>
 
       <div class="flex-1 space-y-4 overflow-y-auto px-6 py-4 text-xs">
@@ -264,7 +264,7 @@ useEscapeKey(
           仅超级管理员可执行批量安全加固
         </span>
         <div class="flex items-center gap-2">
-          <button class="btn" @click="emit('close')">取消</button>
+          <button class="btn" :disabled="submitting" @click="emit('close')">取消</button>
           <button class="btn btn-primary" :disabled="submitting" @click="submitHarden">
             {{ submitting ? '提交中…' : '立即开始加固' }}
           </button>

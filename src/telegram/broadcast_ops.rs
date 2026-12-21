@@ -499,7 +499,11 @@ where
             };
         }
         if auto_leave && !info.is_creator {
-            let (leave_state, leave_note) = leave_one_group(client, info, target_peer).await;
+            let (leave_state, leave_note) = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return SendOutcome::Stopped,
+                res = leave_one_group(client, info, target_peer) => res,
+            };
             let suffix = match leave_state.as_str() {
                 "成功" => "；Telegram 已确认自动退出禁言/只读群聊".to_string(),
                 "跳过" => format!("；{leave_note}"),
@@ -665,8 +669,11 @@ where
                             auto_left: false,
                         };
                     }
-                    let (leave_state, leave_note) =
-                        leave_one_group(client, info, target_peer).await;
+                    let (leave_state, leave_note) = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return SendOutcome::Stopped,
+                        res = leave_one_group(client, info, target_peer) => res,
+                    };
                     let suffix = match leave_state.as_str() {
                         "成功" => "；Telegram 已确认自动退出群聊".to_string(),
                         "结果未知" => "；退群结果未知，请核实，未重试".to_string(),

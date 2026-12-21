@@ -23,8 +23,15 @@ const showManageModal = ref(false)
 useEscapeKey(
   () => showSaveModal.value || showManageModal.value,
   () => {
-    if (showSaveModal.value) showSaveModal.value = false
-    else if (showManageModal.value) showManageModal.value = false
+    if (showSaveModal.value && !saving.value) showSaveModal.value = false
+    else if (
+      showManageModal.value &&
+      !importingTemplates.value &&
+      !batchDeletingTemplates.value &&
+      !deletingTemplateId.value
+    ) {
+      showManageModal.value = false
+    }
   },
 )
 const editingTemplateId = ref<string | null>(null)
@@ -383,7 +390,7 @@ function insertExample() {
       class="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      @click.self="showSaveModal = false"
+      @click.self="!saving && (showSaveModal = false)"
     >
       <div class="modal-panel w-full max-w-md p-6">
         <h3 class="text-[15px] font-semibold text-[var(--ink)]">
@@ -439,7 +446,7 @@ function insertExample() {
           </div>
         </div>
         <div class="mt-5 flex justify-end gap-2">
-          <button type="button" class="btn btn-sm" @click="showSaveModal = false">取消</button>
+          <button type="button" class="btn btn-sm" :disabled="saving" @click="showSaveModal = false">取消</button>
           <button type="button" class="btn btn-primary btn-sm" :disabled="saving" @click="submitSave">
             {{ saving ? '保存中…' : editingTemplateId ? '保存修改' : '保存模板' }}
           </button>
@@ -453,7 +460,7 @@ function insertExample() {
       class="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      @click.self="showManageModal = false"
+      @click.self="!importingTemplates && !batchDeletingTemplates && !deletingTemplateId && (showManageModal = false)"
     >
       <div class="modal-panel flex max-h-[80dvh] w-full max-w-lg flex-col overflow-hidden">
         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-5 py-4">
@@ -486,7 +493,14 @@ function insertExample() {
               <Download class="h-3 w-3" />
               导出 JSON
             </button>
-            <button type="button" class="btn btn-xs" @click="showManageModal = false">关闭</button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="importingTemplates || batchDeletingTemplates || Boolean(deletingTemplateId)"
+              @click="showManageModal = false"
+            >
+              关闭
+            </button>
           </div>
         </div>
         <div

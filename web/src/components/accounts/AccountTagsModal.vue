@@ -24,10 +24,6 @@ const emit = defineEmits<{
   (e: 'close'): void
   (e: 'tag-changed', payload: { action: 'rename' | 'delete'; fromTag: string; toTag: string }): void
 }>()
-useEscapeKey(
-  () => props.open,
-  () => emit('close'),
-)
 
 const activePanel = ref<'batch' | 'manage'>('batch')
 const tagBatchMode = ref<'add' | 'set' | 'remove' | 'replace'>('add')
@@ -40,6 +36,11 @@ const manageFromTag = ref('')
 const manageToTag = ref('')
 const syncReferences = ref(true)
 const manageBusy = ref(false)
+
+useEscapeKey(
+  () => props.open && !tagBusy.value && !manageBusy.value,
+  () => emit('close'),
+)
 
 const isAdmin = computed(() => store.role === 'admin')
 const otherMergeTargets = computed(() =>
@@ -92,6 +93,7 @@ function startRenameTag(tag: string) {
 }
 
 async function submitTagsModal() {
+  if (tagBusy.value) return
   const tags = parseTagInput(tagDraftText.value)
   const removeTags = parseTagInput(tagRemoveDraftText.value)
   if (!props.targetAccount && tagBatchMode.value === 'replace') {
@@ -129,6 +131,7 @@ async function submitTagsModal() {
 }
 
 async function submitRenameTag() {
+  if (manageBusy.value) return
   const from = manageFromTag.value.trim().replace(/^#+/, '').trim()
   const to = manageToTag.value.trim().replace(/^#+/, '').trim()
   if (!from) return toast('请先选择需要改名或合并的原标签', 'error')
@@ -199,7 +202,7 @@ async function submitDeleteTag(tag: string, count: number) {
 </script>
 
 <template>
-  <div v-if="open" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="emit('close')">
+  <div v-if="open" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!tagBusy && !manageBusy && emit('close')">
     <div class="modal-panel w-full max-w-lg space-y-4 p-6">
       <div>
         <h3 class="text-[16px] font-semibold text-[var(--ink)]">
@@ -493,7 +496,7 @@ async function submitDeleteTag(tag: string, count: number) {
         </div>
 
         <div class="flex justify-end gap-2 pt-1">
-          <button class="btn" @click="emit('close')">取消</button>
+          <button class="btn" :disabled="tagBusy" @click="emit('close')">取消</button>
           <button class="btn btn-primary" :disabled="tagBusy" @click="submitTagsModal">
             {{ tagBusy ? '保存中…' : '确认保存' }}
           </button>

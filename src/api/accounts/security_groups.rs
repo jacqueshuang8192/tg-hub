@@ -8,7 +8,6 @@ use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Semaphore;
-use tokio_util::sync::CancellationToken;
 
 use crate::api::AppState;
 use crate::auth::AuthPrincipal;
@@ -178,7 +177,7 @@ pub async fn refresh_joined_groups(
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
-    let cancel = CancellationToken::new();
+    let cancel = state.shutdown_cancel.clone();
     let (complete, note, groups) =
         match fetch_joined_groups(&acc, &settings, &state.history_pool, &cancel).await {
             Ok(v) => v,
@@ -418,9 +417,9 @@ pub async fn batch_refresh_groups(
         let storage = Arc::clone(&state.storage);
         let history_pool = Arc::clone(&state.history_pool);
         let tasks = Arc::clone(&state.tasks);
+        let cancel = state.shutdown_cancel.clone();
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await;
-            let cancel = CancellationToken::new();
             match fetch_joined_groups(&acc, &settings_clone, &history_pool, &cancel).await {
                 Ok((complete, note, groups)) => {
                     let count = groups.len();
@@ -510,27 +509,52 @@ pub struct KickDeviceReq {
     pub hash: Option<String>,
 }
 
+/// 校验并解析待踢出设备的 Telegram Authorization Hash：
+/// - `None` 或 `Some("")` 表示踢出全部其他设备（返回 `Ok(None)`）；
+/// - 仅含空白字符、非合法 `i64` 或为 `0`（当前会话标识）时直接返回 HTTP 400，避免误触发全设备强制下线。
+pub(crate) fn parse_kick_device_hash(raw: Option<&str>) -> AppResult<Option<i64>> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::bad_request("无效的设备 Hash（不能为空白字符）"));
+    }
+    let parsed: i64 = trimmed
+        .parse()
+        .map_err(|_| AppError::bad_request("无效的设备 Hash"))?;
+    if parsed == 0 {
+        return Err(AppError::bad_request("不能踢出当前会话设备（Hash 不能为 0）"));
+    }
+    Ok(Some(parsed))
+}
+
 pub async fn kick_devices(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
     Json(req): Json<KickDeviceReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    let parsed_hash = parse_kick_device_hash(req.hash.as_deref())?;
     let acc = state
         .storage
         .get_account(&id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
+    let normalized_hash = parsed_hash.map(|h| h.to_string());
     if let Err(e) =
-        kick_account_devices(&acc, &settings, &state.history_pool, req.hash.as_deref()).await
+        kick_account_devices(&acc, &settings, &state.history_pool, normalized_hash.as_deref()).await
     {
         state
             .tasks
             .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
         return Err(e);
     }
-    let note = if req.hash.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() {
+    let note = if parsed_hash.is_some() {
         "已踢出指定登录设备"
     } else {
         "已踢出全部其他登录设备"

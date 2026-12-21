@@ -22,10 +22,6 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{ (e: 'close'): void }>()
-useEscapeKey(
-  () => props.open && Boolean(props.message),
-  () => emit('close'),
-)
 
 const search = ref('')
 const dropAuthor = ref(false)
@@ -34,6 +30,11 @@ const loadingDialogs = ref(false)
 const forwardingId = ref<number | null>(null)
 const localDialogs = ref<DialogSummary[]>([])
 let loadDialogSeq = 0
+
+useEscapeKey(
+  () => props.open && Boolean(props.message) && forwardingId.value === null,
+  () => emit('close'),
+)
 
 async function ensureDialogsLoaded() {
   const seq = ++loadDialogSeq
@@ -119,7 +120,7 @@ async function forwardTo(target: DialogSummary) {
 </script>
 
 <template>
-  <div v-if="open && message" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="emit('close')">
+  <div v-if="open && message" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="forwardingId === null && emit('close')">
     <div class="modal-panel flex max-h-[84vh] w-full max-w-lg flex-col overflow-hidden p-5">
       <div class="flex items-start justify-between gap-3">
         <div class="min-w-0">
@@ -131,7 +132,7 @@ async function forwardTo(target: DialogSummary) {
             账号 {{ accountLabel }} · 来源：{{ fromDialog?.title || '-' }} (#{{ message.id }})
           </p>
         </div>
-        <button type="button" class="btn btn-ghost btn-xs !px-1.5" @click="emit('close')">
+        <button type="button" class="btn btn-ghost btn-xs !px-1.5" :disabled="forwardingId !== null" @click="emit('close')">
           <X class="h-4 w-4" />
         </button>
       </div>

@@ -18,10 +18,6 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'close'): void
 }>()
-useEscapeKey(
-  () => props.open,
-  () => emit('close'),
-)
 
 const mode = ref<'pool' | 'single'>('pool')
 const proxyLines = ref('')
@@ -38,6 +34,11 @@ const singleConn = ref<AccountConnection>({
 })
 const busy = ref(false)
 
+useEscapeKey(
+  () => props.open && !busy.value,
+  () => emit('close'),
+)
+
 watch(
   () => props.open,
   (val) => {
@@ -50,7 +51,19 @@ watch(
 
 /** 提交批量代理配置更新。 */
 async function submit() {
-  if (props.accountIds.length === 0) return
+  if (busy.value || props.accountIds.length === 0) return
+  if (mode.value === 'pool' && !proxyLines.value.trim()) {
+    return toast('请先粘贴至少一条代理配置行', 'error')
+  }
+  if (mode.value === 'single' && singleConn.value.mode === 'proxy') {
+    if (!singleConn.value.addr.trim()) {
+      return toast('请填写代理服务器 IP 或域名', 'error')
+    }
+    const port = Number(singleConn.value.port)
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return toast('代理端口需为 1–65535 之间的整数', 'error')
+    }
+  }
   busy.value = true
   try {
     const res = await api.batchUpdateConnection(
@@ -79,7 +92,7 @@ async function submit() {
 </script>
 
 <template>
-  <div v-if="open" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="emit('close')">
+  <div v-if="open" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!busy && emit('close')">
     <div class="modal-panel w-full max-w-lg p-6">
       <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">
         批量配置代理（已选 {{ accountIds.length }} 个账号）
@@ -162,7 +175,7 @@ async function submit() {
         </template>
       </div>
       <div class="mt-6 flex justify-end gap-2">
-        <button class="btn" @click="emit('close')">取消</button>
+        <button class="btn" :disabled="busy" @click="emit('close')">取消</button>
         <button class="btn btn-primary" :disabled="busy" @click="submit">
           {{ busy ? '应用中…' : '确认批量应用' }}
         </button>

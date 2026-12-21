@@ -21,10 +21,6 @@ const emit = defineEmits<{
   (e: 'close'): void
   (e: 'notes-updated', notes: DialogNoteRecord[]): void
 }>()
-useEscapeKey(
-  () => props.open,
-  () => emit('close'),
-)
 
 const agents = ref<InboxAgentInfo[]>([])
 const loadingAgents = ref(false)
@@ -33,6 +29,11 @@ const mode = ref<'transfer' | 'resolve'>('transfer')
 const fromAssignee = ref('')
 const toAssignee = ref('')
 const includeResolved = ref(false)
+
+useEscapeKey(
+  () => props.open && !submitting.value,
+  () => emit('close'),
+)
 
 const isSupportOnly = computed(() => store.role === 'support')
 
@@ -157,7 +158,7 @@ async function submitHandover() {
 </script>
 
 <template>
-  <div v-if="open" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="emit('close')">
+  <div v-if="open" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!submitting && emit('close')">
     <div class="modal-panel w-full max-w-md space-y-4 p-5">
       <div class="flex items-start justify-between gap-3">
         <div>
@@ -169,7 +170,7 @@ async function submitHandover() {
             两班倒交接或坐席请假时，批量转移其名下跟进中会话（或一键结单）。
           </p>
         </div>
-        <button type="button" class="btn btn-ghost btn-xs !px-1.5" @click="emit('close')">
+        <button type="button" class="btn btn-ghost btn-xs !px-1.5" :disabled="submitting" @click="emit('close')">
           <X class="h-4 w-4" />
         </button>
       </div>

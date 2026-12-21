@@ -29,14 +29,14 @@ useEscapeKey(
       return
     }
     if (editingNoteId.value) {
-      editingNoteId.value = null
+      if (!savingNote.value) editingNoteId.value = null
       return
     }
     if (showImport.value) {
-      showImport.value = false
+      if (!importing.value) showImport.value = false
       return
     }
-    emit('close')
+    if (!isProxyModalBusy.value) emit('close')
   },
 )
 
@@ -86,6 +86,20 @@ const editingNoteId = ref<string | null>(null)
 const editingNoteDraft = ref('')
 const savingNote = ref(false)
 const proxyFileInput = ref<HTMLInputElement | null>(null)
+const isProxyModalBusy = computed(
+  () =>
+    testing.value ||
+    importing.value ||
+    syncingFromAccounts.value ||
+    replacing.value ||
+    rebalancing.value ||
+    pruning.value ||
+    assigning.value ||
+    batchNoteBusy.value ||
+    batchDeleteBusy.value ||
+    savingNote.value ||
+    Boolean(deletingProxyId.value),
+)
 
 const isAccountScoped = computed(
   () => store.role !== 'admin' && store.allowedTags.length > 0,
@@ -591,7 +605,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
 </script>
 
 <template>
-  <div v-if="open" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="emit('close')">
+  <div v-if="open" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!isProxyModalBusy && emit('close')">
     <div class="modal-panel flex max-h-[90dvh] w-full max-w-4xl flex-col overflow-hidden">
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-6 py-4">
         <div class="flex items-center gap-2.5">
@@ -605,7 +619,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
             </p>
           </div>
         </div>
-        <button class="btn btn-ghost btn-sm" @click="emit('close')">
+        <button class="btn btn-ghost btn-sm" :disabled="isProxyModalBusy" @click="emit('close')">
           <X class="h-4 w-4" />
         </button>
       </div>

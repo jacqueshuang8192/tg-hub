@@ -70,7 +70,7 @@ async function loadDevices() {
 
 /** 踢出单个设备或一键强制下线除当前会话外的全部其他设备。 */
 async function kickDevice(hash?: string | null) {
-  if (!props.account) return
+  if (!props.account || kickingDevice.value) return
   const ok = await askConfirm({
     title: hash ? '踢出该登录设备' : '踢出全部其他设备',
     message: hash
@@ -115,7 +115,7 @@ async function loadTwoFa() {
 
 /** 设置、修改或清除账号两步验证云密码。 */
 async function submitTwoFaUpdate(disable = false) {
-  if (!props.account) return
+  if (!props.account || twoFaBusy.value) return
   if (twoFaStatus.value?.has_password && !twoFaCurPass.value) {
     return toast('该账号已开启 2FA，请先输入当前两步验证密码', 'error')
   }
@@ -151,7 +151,7 @@ async function submitTwoFaUpdate(disable = false) {
 
 /** 支持按 Escape 快捷键关闭账号安全弹窗（当上层确认框打开时由确认框优先消费 Escape）。 */
 useEscapeKey(
-  () => Boolean(props.account),
+  () => Boolean(props.account) && !kickingDevice.value && !twoFaBusy.value,
   () => emit('close'),
 )
 </script>
@@ -162,7 +162,7 @@ useEscapeKey(
     class="modal-backdrop"
     role="dialog"
     aria-modal="true"
-    @click.self="emit('close')"
+    @click.self="!kickingDevice && !twoFaBusy && emit('close')"
   >
     <div class="modal-panel flex max-h-[88dvh] w-full max-w-3xl flex-col overflow-hidden">
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-6 py-4">
@@ -172,7 +172,7 @@ useEscapeKey(
           </h3>
           <p class="mt-0.5 text-xs text-[var(--muted)]">管理当前 Telegram 账号的活跃登录设备与两步验证（2FA）云密码</p>
         </div>
-        <button class="btn btn-xs" @click="emit('close')">关闭</button>
+        <button class="btn btn-xs" :disabled="kickingDevice || twoFaBusy" @click="emit('close')">关闭</button>
       </div>
 
       <div class="flex items-center justify-between gap-2 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-6 py-2.5">

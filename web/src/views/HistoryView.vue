@@ -845,7 +845,7 @@ useEscapeKey(
     ),
   () => {
     if (editingMsg.value) {
-      editingMsg.value = null
+      if (!editingMsgBusy.value) editingMsg.value = null
     } else if (reactPickerMsgId.value !== null) {
       reactPickerMsgId.value = null
     } else if (replyTarget.value) {
@@ -2012,7 +2012,7 @@ onBeforeUnmount(() => {
       class="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      @click.self="editingMsg = null"
+      @click.self="!editingMsgBusy && (editingMsg = null)"
     >
       <div class="modal-panel w-full max-w-md space-y-3.5 p-6">
         <h3 class="text-[15px] font-semibold text-[var(--ink)]">编辑已发送消息 (#{{ editingMsg.id }})</h3>
@@ -2037,7 +2037,7 @@ onBeforeUnmount(() => {
           </span>
         </div>
         <div class="flex justify-end gap-2">
-          <button class="btn" @click="editingMsg = null">取消</button>
+          <button class="btn" :disabled="editingMsgBusy" @click="editingMsg = null">取消</button>
           <button
             class="btn btn-primary"
             :disabled="editingMsgBusy || !editingMsgText.trim() || editingMsgText.trim().length > 4096"

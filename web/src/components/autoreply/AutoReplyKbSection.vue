@@ -65,8 +65,8 @@ const kbImportFileInput = ref<HTMLInputElement | null>(null)
 useEscapeKey(
   () => showKbImportModal.value || showKbCatModal.value,
   () => {
-    if (showKbCatModal.value) showKbCatModal.value = false
-    else showKbImportModal.value = false
+    if (showKbCatModal.value && !kbCatBusy.value) showKbCatModal.value = false
+    else if (showKbImportModal.value && !kbImporting.value) showKbImportModal.value = false
   },
 )
 
@@ -921,7 +921,7 @@ async function runKbTest() {
       class="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      @click.self="showKbCatModal = false"
+      @click.self="!kbCatBusy && (showKbCatModal = false)"
     >
       <div class="modal-panel w-full max-w-lg space-y-4 p-6">
         <div class="flex items-start justify-between gap-2">
@@ -931,7 +931,7 @@ async function runKbTest() {
               批量重命名、合并重复分类或清空过期分类（不删除条目正文与关键词）。
             </p>
           </div>
-          <button type="button" class="btn btn-ghost btn-xs" @click="showKbCatModal = false">
+          <button type="button" class="btn btn-ghost btn-xs" :disabled="kbCatBusy" @click="showKbCatModal = false">
             <X class="h-3.5 w-3.5" />
           </button>
         </div>
@@ -1015,7 +1015,7 @@ async function runKbTest() {
         </div>
 
         <div class="flex justify-end gap-2">
-          <button type="button" class="btn" @click="showKbCatModal = false">取消</button>
+          <button type="button" class="btn" :disabled="kbCatBusy" @click="showKbCatModal = false">取消</button>
           <button
             type="button"
             class="btn"
@@ -1035,7 +1035,7 @@ async function runKbTest() {
       class="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      @click.self="showKbImportModal = false"
+      @click.self="!kbImporting && (showKbImportModal = false)"
     >
       <div class="modal-panel w-full max-w-xl space-y-4 p-6">
         <div>
@@ -1071,7 +1071,7 @@ async function runKbTest() {
           ></textarea>
         </div>
         <div class="flex justify-end gap-2">
-          <button type="button" class="btn" @click="showKbImportModal = false">取消</button>
+          <button type="button" class="btn" :disabled="kbImporting" @click="showKbImportModal = false">取消</button>
           <button
             type="button"
             class="btn btn-primary"

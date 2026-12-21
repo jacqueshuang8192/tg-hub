@@ -31049,3 +31049,143 @@ fn test_r184_scheduler_auto_delete_requeue_and_lead_followup_zero_max_interval()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r185_kick_device_hash_validation_and_http_guard() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    use crate::api::AppState;
+    use crate::api::accounts::security_groups::{
+        KickDeviceReq, kick_devices, parse_kick_device_hash,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. parse_kick_device_hash 边界语义验证
+    assert_eq!(parse_kick_device_hash(None).unwrap(), None);
+    assert_eq!(parse_kick_device_hash(Some("")).unwrap(), None);
+    assert_eq!(parse_kick_device_hash(Some("1234567890")).unwrap(), Some(1234567890));
+    assert_eq!(
+        parse_kick_device_hash(Some("  -987654321  ")).unwrap(),
+        Some(-987654321)
+    );
+    assert_eq!(
+        parse_kick_device_hash(Some("   "))
+            .unwrap_err()
+            .into_response()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        parse_kick_device_hash(Some("0"))
+            .unwrap_err()
+            .into_response()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        parse_kick_device_hash(Some("abc"))
+            .unwrap_err()
+            .into_response()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 2. kick_devices HTTP 处理函数前置校验：恶意/误传 hash 必须在查账号或连接 Telegram 前返回 400
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r185_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18185,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "r185-jwt-secret-0123456789abcdef".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 25,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    for bad_hash in ["   ", "0", "not-a-number"] {
+        let err = kick_devices(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Path("nonexistent-acc".into()),
+            Json(KickDeviceReq {
+                hash: Some(bad_hash.into()),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.into_response().status(),
+            StatusCode::BAD_REQUEST,
+            "bad hash {bad_hash:?} must fail with 400 before account lookup"
+        );
+    }
+
+    // 合法 hash（含 None / "" / 合法 i64）应穿过前置校验进入账号存在性检查（返回 404）
+    for ok_hash in [None, Some(""), Some("9988776655")] {
+        let err = kick_devices(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Path("nonexistent-acc".into()),
+            Json(KickDeviceReq {
+                hash: ok_hash.map(|s| s.to_string()),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.into_response().status(),
+            StatusCode::NOT_FOUND,
+            "valid hash {ok_hash:?} should reach account lookup and return 404"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
