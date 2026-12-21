@@ -97,8 +97,10 @@ watch(checkResults, (res) => {
 
 function selectAllFilteredHealthy() {
   const healthy = filteredAccounts.value.filter((a) => !isAccountUnavailable(a.status))
-  const list = healthy.length > 0 ? healthy : filteredAccounts.value
-  selectedIds.value = new Set(list.map((a) => a.id))
+  if (healthy.length === 0) {
+    return toast('当前筛选结果中没有健康可用账号（已自动跳过登录失效与疑似冻结账号）', 'info')
+  }
+  selectedIds.value = new Set(healthy.map((a) => a.id))
 }
 
 function toggle(id: string) {
@@ -327,11 +329,13 @@ const profileTasks = computed(() =>
           v-for="a in filteredAccounts"
           :key="a.id"
           class="flex cursor-pointer items-center justify-between rounded-[6px] px-3 py-2.5 text-xs transition-colors"
-          :class="
+          :class="[
             selectedIds.has(a.id)
               ? 'bg-[var(--accent-soft)]'
-              : 'bg-[var(--surface-alt)] hover:bg-[var(--surface-hover)]'
-          "
+              : 'bg-[var(--surface-alt)] hover:bg-[var(--surface-hover)]',
+            isAccountUnavailable(a.status) && !selectedIds.has(a.id) ? 'opacity-55' : '',
+          ]"
+          :title="isAccountUnavailable(a.status) ? `${a.status}账号建议先修复或体检后再修改资料` : undefined"
         >
           <div class="flex min-w-0 items-center gap-2.5">
             <input type="checkbox" :checked="selectedIds.has(a.id)" @change="toggle(a.id)" />

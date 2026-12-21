@@ -433,7 +433,12 @@ pub(crate) fn pick_standby_account(
             !exclude_ids.contains(&acc.id)
                 && acc.status == "可用"
                 && !matches!(acc.restriction_status.as_str(), "双向受限" | "永久受限")
-                && acc.tags.iter().any(|t| t.trim().eq_ignore_ascii_case(want))
+                && acc.tags.iter().any(|t| {
+                    t.trim()
+                        .trim_start_matches('#')
+                        .trim()
+                        .eq_ignore_ascii_case(want)
+                })
         })
         .collect();
     candidates.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));

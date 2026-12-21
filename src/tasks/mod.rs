@@ -556,6 +556,30 @@ impl TaskManager {
         ))
     }
 
+    /// 校验任务依赖的一次性内存凭据是否仍有效（例如批量安全加固 2FA 密码仅驻留内存，结束或重启后即销毁）。
+    fn ensure_ephemeral_secrets_available(&self, task: &TaskRecord) -> AppResult<()> {
+        if task.kind == TaskKind::SecurityHarden
+            && task
+                .config
+                .get("set_twofa")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        {
+            let has_secret = task
+                .config
+                .get("twofa_secret_id")
+                .and_then(|v| v.as_str())
+                .and_then(|tok| self.get_ephemeral_twofa_secret(tok))
+                .is_some();
+            if !has_secret {
+                return Err(AppError::bad_request(
+                    "该安全加固任务包含一次性 2FA 密码（任务结束后已在内存中销毁，不落盘保存），请前往「账号管理 → 批量安全加固」重新输入密码发起",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn resume_task(self: &Arc<Self>, task_id: &str) -> AppResult<TaskRecord> {
         // 先原子占位，后续任意校验失败由 RunningTaskGuard 自动回滚释放槽位
         let (cancel, guard) = self.try_reserve_running(task_id)?;
@@ -563,6 +587,7 @@ impl TaskManager {
             .storage
             .get_task(task_id)?
             .ok_or_else(|| AppError::not_found("任务不存在"))?;
+        self.ensure_ephemeral_secrets_available(&task)?;
 
         let now_ts = Utc::now().timestamp() as f64;
         if task.hold_until > now_ts {
@@ -604,6 +629,7 @@ impl TaskManager {
             .storage
             .get_task(task_id)?
             .ok_or_else(|| AppError::not_found("原任务不存在"))?;
+        self.ensure_ephemeral_secrets_available(&orig)?;
         if let Some(obj) = orig.config.as_object_mut() {
             obj.remove("_scheduled_job_id");
         }
@@ -628,8 +654,9 @@ impl TaskManager {
             .storage
             .get_task(task_id)?
             .ok_or_else(|| AppError::not_found("任务不存在"))?;
+        self.ensure_ephemeral_secrets_available(&task)?;
 
-        // 常驻流式监听类任务并非固定有限队列，不支持「仅重跑失败项」，引导用户使用「恢复」
+        // 常驻流式监听类任务与全量扫描型任务并非固定分项队列，不支持「仅重跑失败项」
         if matches!(
             task.kind,
             TaskKind::AutoReply
@@ -639,6 +666,11 @@ impl TaskManager {
         ) {
             return Err(AppError::bad_request(
                 "实时监听类任务请直接使用「恢复」继续监听，无需「仅重跑失败项」",
+            ));
+        }
+        if matches!(task.kind, TaskKind::MuteArchive | TaskKind::ProxyCheck) {
+            return Err(AppError::bad_request(
+                "该类型任务为全量扫描执行，不支持按单条失败项局部重试，请点击「克隆」重新执行",
             ));
         }
 
@@ -654,6 +686,10 @@ impl TaskManager {
         let mut skip_keys = HashSet::new();
         let mut failed_count = 0usize;
         for it in &items {
+            // 资料修改任务同时记录字段明细（field:*）与账号汇总（acc:*），仅按账号汇总项判定失败与跳过
+            if task.kind == TaskKind::ProfileEdit && !it.item_key.starts_with("acc:") {
+                continue;
+            }
             let is_retryable_fail = matches!(
                 it.state.as_str(),
                 "失败" | "未完成" | "未通过" | "检测失败" | "连接失败" | "连接超时"

@@ -20903,3 +20903,394 @@ async fn test_round120_growth_broadcast_history_bounds_and_clean_scope_validatio
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round121_schedule_reschedule_bounds_task_2fa_guard_and_retry_failed_parity() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::system::templates_schedules::{
+        SavePresetReq, SaveScheduleReq, save_preset, save_schedule, validate_schedule_payload,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, BroadcastTarget, ScheduledJob, SseEvent, TaskItemRecord,
+        TaskKind, TaskRecord,
+    };
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::pick_standby_account;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r121_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg.clone(),
+        storage: Arc::clone(&storage),
+        tasks: Arc::clone(&tasks),
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 1. 重排已执行过的单次定时计划（修改 run_at 或切换 once <-> daily）自动重置 last_run_at 并恢复 next_run_at
+    let executed_once = ScheduledJob {
+        id: "sched-r121-once".into(),
+        name: "旧单次体检".into(),
+        job_type: "login_check".into(),
+        schedule_kind: "once".into(),
+        run_at: "2026-12-20 10:00".into(),
+        daily_time: String::new(),
+        enabled: false,
+        payload: serde_json::json!({ "account_ids": [], "interval": 3, "concurrency": 1 }),
+        last_run_at: "2026-12-20 10:00:12".into(),
+        last_status: "已启动体检任务".into(),
+        created_at: now_str(),
+        updated_at: now_str(),
+    };
+    storage.upsert_scheduled_job(&executed_once).unwrap();
+
+    let rescheduled = save_schedule(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(SaveScheduleReq {
+            id: Some(executed_once.id.clone()),
+            name: "改期单次体检".into(),
+            job_type: "login_check".into(),
+            schedule_kind: "once".into(),
+            run_at: "2026-12-25 14:30".into(),
+            daily_time: String::new(),
+            enabled: true,
+            payload: executed_once.payload.clone(),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert!(
+        rescheduled.job.last_run_at.is_empty(),
+        "changing run_at on an executed once schedule must clear last_run_at"
+    );
+    assert_eq!(
+        rescheduled.next_run_at.as_deref(),
+        Some("2026-12-25 14:30")
+    );
+
+    // 每日计划仅修改名称时保留 last_run_at，避免当日重复触发
+    let executed_daily = ScheduledJob {
+        id: "sched-r121-daily".into(),
+        name: "每日体检".into(),
+        job_type: "login_check".into(),
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "08:30".into(),
+        enabled: true,
+        payload: serde_json::json!({ "account_ids": [], "interval": 3, "concurrency": 1 }),
+        last_run_at: "2026-12-21 08:30:10".into(),
+        last_status: "已启动体检任务".into(),
+        created_at: now_str(),
+        updated_at: now_str(),
+    };
+    storage.upsert_scheduled_job(&executed_daily).unwrap();
+    let renamed_daily = save_schedule(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(SaveScheduleReq {
+            id: Some(executed_daily.id.clone()),
+            name: "每日体检（改名）".into(),
+            job_type: "login_check".into(),
+            schedule_kind: "daily".into(),
+            run_at: String::new(),
+            daily_time: "08:30".into(),
+            enabled: true,
+            payload: executed_daily.payload.clone(),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(renamed_daily.job.last_run_at, "2026-12-21 08:30:10");
+
+    // 2. save_preset 显式拒绝 >10000 目标，validate_schedule_payload 覆盖各定时计划上限
+    let over_presets: Vec<BroadcastTarget> = (0..10_001)
+        .map(|i| BroadcastTarget {
+            account_id: "acc_1".into(),
+            account_label: "a1".into(),
+            group_id: -100_000 - i as i64,
+            group_title: format!("g{i}"),
+            group_type: "supergroup".into(),
+            access_hash: None,
+            peer_kind: "channel".into(),
+            topic_id: None,
+        })
+        .collect();
+    assert!(
+        save_preset(
+            State(state.clone()),
+            Extension(admin),
+            Json(SavePresetReq {
+                id: None,
+                name: "超大目标组".into(),
+                targets: over_presets,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("10000")
+    );
+    let over_alt: Vec<String> = (0..51).map(|i| format!("var {i}")).collect();
+    assert!(
+        validate_schedule_payload(
+            &cfg.uploads_dir(),
+            "broadcast",
+            &serde_json::json!({
+                "targets": [{ "account_id": "a1", "account_label": "a1", "group_id": -1001, "group_title": "g1", "group_type": "supergroup", "peer_kind": "channel" }],
+                "content": { "kind": "text", "text": "hello" },
+                "alt_texts": over_alt,
+                "interval": 10
+            }),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("50")
+    );
+    let over_channels: Vec<String> = (0..501).map(|i| format!("https://t.me/chan{i}")).collect();
+    assert!(
+        validate_schedule_payload(
+            &cfg.uploads_dir(),
+            "warmup",
+            &serde_json::json!({
+                "account_ids": ["a1"],
+                "channel_links": over_channels
+            }),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("500")
+    );
+    let over_5k_ids: Vec<String> = (0..5001).map(|i| format!("a{i}")).collect();
+    assert!(
+        validate_schedule_payload(
+            &cfg.uploads_dir(),
+            "login_check",
+            &serde_json::json!({ "account_ids": over_5k_ids }),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("5000")
+    );
+    let over_senders: Vec<String> = (0..501).map(|i| format!("s{i}")).collect();
+    assert!(
+        validate_schedule_payload(
+            &cfg.uploads_dir(),
+            "lead_followup",
+            &serde_json::json!({
+                "sender_account_ids": over_senders,
+                "content": { "kind": "text", "text": "hi" }
+            }),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("500")
+    );
+
+    // 3. pick_standby_account 兼容账号标签自带前导 '#'
+    let hash_acc = AccountRecord {
+        id: "acc-r121-hash".into(),
+        session_path: "/tmp/r121_hash.session".into(),
+        json_path: "/tmp/r121_hash.json".into(),
+        phone: "+8613800001211".into(),
+        fingerprint: "fp-r121".into(),
+        name: "HashStandby".into(),
+        username: "hashstandby".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec!["#热备二组".into()],
+        is_master: false,
+        created_at: now_str(),
+        updated_at: now_str(),
+    };
+    storage.upsert_account(&hash_acc).unwrap();
+    let picked = pick_standby_account(&storage, "热备二组", &HashSet::new());
+    assert_eq!(picked.as_ref().map(|a| a.id.as_str()), Some("acc-r121-hash"));
+
+    // 4. SecurityHarden 含已销毁一次性 2FA 内存密码时，clone / resume / retry_failed 全部同步拒绝
+    let sec_task = TaskRecord {
+        id: "task-r121-2fa".into(),
+        name: "安全加固 2FA".into(),
+        kind: TaskKind::SecurityHarden,
+        status: "完成（有失败）".into(),
+        created_at: now_str(),
+        updated_at: now_str(),
+        hold_until: 0.0,
+        summary: "部分失败".into(),
+        countdown: String::new(),
+        total: 1,
+        processed: 1,
+        succeeded: 0,
+        failed: 1,
+        skipped: 0,
+        config: serde_json::json!({
+            "account_ids": ["acc-r121-hash"],
+            "set_twofa": true,
+            "twofa_secret_id": "expired-token-id"
+        }),
+        stats: serde_json::json!({}),
+    };
+    storage.create_task(&sec_task).unwrap();
+    storage
+        .upsert_task_item(&TaskItemRecord {
+            task_id: sec_task.id.clone(),
+            item_key: "sec:acc-r121-hash".into(),
+            seq: 1,
+            account_label: "HashStandby".into(),
+            target_label: "安全加固".into(),
+            state: "失败".into(),
+            note: "网络超时".into(),
+            updated_at: now_str(),
+        })
+        .unwrap();
+    for err in [
+        tasks.clone_task(&sec_task.id).unwrap_err(),
+        tasks.resume_task(&sec_task.id).unwrap_err(),
+        tasks.retry_failed_task(&sec_task.id).unwrap_err(),
+    ] {
+        assert!(err.to_string().contains("2FA"));
+    }
+
+    // 5. MuteArchive / ProxyCheck 禁止局部 retry_failed_task；ProfileEdit retry_failed 仅按 acc:* 计数
+    let proxy_task = TaskRecord {
+        id: "task-r121-proxy".into(),
+        name: "代理巡检".into(),
+        kind: TaskKind::ProxyCheck,
+        status: "完成（有失败）".into(),
+        created_at: now_str(),
+        updated_at: now_str(),
+        hold_until: 0.0,
+        summary: "1 失败".into(),
+        countdown: String::new(),
+        total: 1,
+        processed: 1,
+        succeeded: 0,
+        failed: 1,
+        skipped: 0,
+        config: serde_json::json!({ "auto_replace": false, "notify": false }),
+        stats: serde_json::json!({}),
+    };
+    storage.create_task(&proxy_task).unwrap();
+    assert!(
+        tasks
+            .retry_failed_task(&proxy_task.id)
+            .unwrap_err()
+            .to_string()
+            .contains("全量扫描")
+    );
+
+    let profile_task = TaskRecord {
+        id: "task-r121-profile".into(),
+        name: "批量资料".into(),
+        kind: TaskKind::ProfileEdit,
+        status: "已完成".into(),
+        created_at: now_str(),
+        updated_at: now_str(),
+        hold_until: 0.0,
+        summary: "完成".into(),
+        countdown: String::new(),
+        total: 1,
+        processed: 1,
+        succeeded: 1,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::json!({ "account_ids": ["acc-r121-hash"], "plan": {} }),
+        stats: serde_json::json!({}),
+    };
+    storage.create_task(&profile_task).unwrap();
+    // field:* 曾失败但 acc:* 已成功：ProfileEdit 仅看 acc:*，因此无失败账号可重试
+    storage
+        .upsert_task_item(&TaskItemRecord {
+            task_id: profile_task.id.clone(),
+            item_key: "field:acc-r121-hash:avatar".into(),
+            seq: 1,
+            account_label: "HashStandby".into(),
+            target_label: "头像".into(),
+            state: "失败".into(),
+            note: "旧错误".into(),
+            updated_at: now_str(),
+        })
+        .unwrap();
+    storage
+        .upsert_task_item(&TaskItemRecord {
+            task_id: profile_task.id.clone(),
+            item_key: "acc:acc-r121-hash".into(),
+            seq: 2,
+            account_label: "HashStandby".into(),
+            target_label: "资料汇总".into(),
+            state: "成功".into(),
+            note: "全部成功".into(),
+            updated_at: now_str(),
+        })
+        .unwrap();
+    assert!(
+        tasks
+            .retry_failed_task(&profile_task.id)
+            .unwrap_err()
+            .to_string()
+            .contains("没有可重试的明确失败项")
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

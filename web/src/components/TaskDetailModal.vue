@@ -448,7 +448,7 @@ const canRetryFailed = computed(
     !isRunning.value &&
     Boolean(task.value) &&
     (task.value?.failed ?? 0) > 0 &&
-    !['auto_reply', 'direct_watch', 'direct_keyword', 'channel_relay'].includes(task.value!.kind),
+    !['auto_reply', 'direct_watch', 'direct_keyword', 'channel_relay', 'mute_archive', 'proxy_check'].includes(task.value!.kind),
 )
 
 async function stop() {

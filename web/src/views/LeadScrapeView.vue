@@ -1104,12 +1104,23 @@ function activityBadgeClass(label?: string): string {
         <div class="space-y-2.5 border-b border-[var(--line-subtle)] px-5 py-3.5">
           <div class="flex flex-wrap items-center justify-between gap-2.5">
             <div class="flex flex-wrap items-center gap-2">
-              <input
-                v-model="poolTagFilter"
-                class="input !w-32 !py-1 !text-xs"
-                placeholder="标签筛选…"
-                @keyup.enter="loadLeadPool(false)"
-              />
+              <div class="relative">
+                <input
+                  v-model="poolTagFilter"
+                  class="input !w-36 !py-1 !pr-7 !text-xs"
+                  placeholder="标签筛选…"
+                  @keyup.enter="loadLeadPool(false)"
+                />
+                <button
+                  v-if="poolTagFilter"
+                  type="button"
+                  class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
+                  title="清除标签筛选"
+                  @click="poolTagFilter = ''; loadLeadPool(false)"
+                >
+                  <X class="h-3.5 w-3.5" />
+                </button>
+              </div>
               <div class="relative">
                 <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
                 <input

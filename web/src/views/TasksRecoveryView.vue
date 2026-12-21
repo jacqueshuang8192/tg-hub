@@ -57,6 +57,7 @@ const editSchedWeekdays = ref<number[]>([])
 const editSchedTags = ref<Set<string>>(new Set())
 const editSchedActiveStart = ref('')
 const editSchedActiveEnd = ref('')
+const editSchedEnabled = ref(true)
 const savingEditSched = ref(false)
 
 function supportsActiveWindow(jobType: ScheduledJob['job_type']) {
@@ -78,7 +79,21 @@ function openEditSchedule(job: ScheduledJob) {
   )
   editSchedActiveStart.value = typeof job.payload?.active_start === 'string' ? job.payload.active_start.trim() : ''
   editSchedActiveEnd.value = typeof job.payload?.active_end === 'string' ? job.payload.active_end.trim() : ''
+  editSchedEnabled.value = Boolean(job.enabled)
 }
+
+watch([editSchedKind, editSchedRunAt], () => {
+  const job = editingSched.value
+  if (!job || editSchedEnabled.value) return
+  const prevNormRunAt = job.run_at ? job.run_at.replace(' ', 'T').slice(0, 16) : ''
+  if (
+    job.schedule_kind === 'once' &&
+    Boolean(job.last_run_at) &&
+    (editSchedKind.value !== job.schedule_kind || editSchedRunAt.value !== prevNormRunAt)
+  ) {
+    editSchedEnabled.value = true
+  }
+})
 
 function toggleEditSchedWeekday(d: number) {
   const idx = editSchedWeekdays.value.indexOf(d)
@@ -148,19 +163,29 @@ async function saveEditedSchedule() {
       nextPayload.active_start = aStart || null
       nextPayload.active_end = aEnd || null
     }
+    const nextRunAt = editSchedKind.value === 'once' ? editSchedRunAt.value.replace('T', ' ') : ''
+    const scheduleRescheduled =
+      job.schedule_kind !== editSchedKind.value ||
+      (editSchedKind.value === 'once' &&
+        (job.run_at || '').trim().replace('T', ' ') !== nextRunAt.trim())
     await api.saveSchedule({
       id: job.id,
       name: editSchedName.value.trim(),
       job_type: job.job_type,
       schedule_kind: editSchedKind.value,
       daily_time: editSchedKind.value === 'daily' ? editSchedDailyTime.value : '',
-      run_at: editSchedKind.value === 'once' ? editSchedRunAt.value.replace('T', ' ') : '',
-      enabled: job.enabled,
+      run_at: nextRunAt,
+      enabled: editSchedEnabled.value,
       payload: nextPayload,
     })
     await refreshSchedules()
     editingSched.value = null
-    toast('定时计划已更新（原执行记录已保留）', 'success')
+    toast(
+      scheduleRescheduled
+        ? '定时计划已更新（已按新排期重置下次触发）'
+        : '定时计划已更新（原执行记录已保留）',
+      'success',
+    )
   } catch (e: any) {
     toast(e.message || '保存定时计划失败', 'error')
   } finally {
@@ -830,31 +855,6 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
       </div>
-      <div
-        v-if="filtered.length > 0"
-        class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] bg-[var(--surface-alt)] px-5 py-3 text-xs text-[var(--muted)]"
-      >
-        <div class="flex items-center gap-2.5">
-          <span class="tabular-nums">第 {{ taskPage }} / {{ taskTotalPages }} 页 · 共 {{ filtered.length }} 项</span>
-          <AppSelect
-            v-model="taskPageSize"
-            :options="[
-              { value: 20, label: '20 条/页' },
-              { value: 50, label: '50 条/页' },
-              { value: 100, label: '100 条/页' },
-            ]"
-            size="xs"
-            fit
-            align="right"
-            tabular
-            @change="taskPage = 1"
-          />
-        </div>
-        <div class="flex gap-2">
-          <button class="btn btn-xs" :disabled="taskPage <= 1" @click="taskPage--">上一页</button>
-          <button class="btn btn-xs" :disabled="taskPage >= taskTotalPages" @click="taskPage++">下一页</button>
-        </div>
-      </div>
     </div>
 
     <!-- Task Recovery Toolbar -->
@@ -1037,7 +1037,7 @@ onBeforeUnmount(() => {
                       store.role !== 'support' &&
                       !['执行中', '正在停止'].includes(t.status) &&
                       t.failed > 0 &&
-                      !['auto_reply', 'direct_watch', 'direct_keyword', 'channel_relay'].includes(t.kind)
+                      !['auto_reply', 'direct_watch', 'direct_keyword', 'channel_relay', 'mute_archive', 'proxy_check'].includes(t.kind)
                     "
                     class="btn btn-xs"
                     :disabled="taskActionBusyId === t.id"
@@ -1302,6 +1302,10 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </div>
+        <label class="flex cursor-pointer items-center gap-2 rounded-[6px] bg-[var(--surface-alt)] px-3 py-2 text-xs text-[var(--ink-secondary)]">
+          <input v-model="editSchedEnabled" type="checkbox" class="rounded" />
+          <span>保存后保持启用状态（修改单次计划执行时间或切换调度方式时自动重置触发排期）</span>
+        </label>
         <div class="flex justify-end gap-2 pt-2">
           <button class="btn" @click="editingSched = null">取消</button>
           <button class="btn btn-primary" :disabled="savingEditSched" @click="saveEditedSchedule">

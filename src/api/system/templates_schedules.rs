@@ -334,6 +334,9 @@ pub async fn save_preset(
     if name.is_empty() {
         return Err(AppError::bad_request("请填写目标组方案名称"));
     }
+    if req.targets.len() > 10_000 {
+        return Err(AppError::bad_request("单个目标组方案最多保存 10000 个目标"));
+    }
     let mut seen_targets = std::collections::HashSet::new();
     let targets: Vec<BroadcastTarget> = req
         .targets
@@ -349,7 +352,6 @@ pub async fn save_preset(
             !t.account_id.is_empty()
                 && seen_targets.insert((t.account_id.clone(), t.group_id, t.topic_id))
         })
-        .take(10_000)
         .collect();
     if targets.is_empty() {
         return Err(AppError::bad_request("请至少选择一个目标群组/频道"));
@@ -767,6 +769,12 @@ pub(crate) fn validate_schedule_payload(
             if cfg.targets.is_empty() {
                 return Err(AppError::bad_request("定时群发计划至少需要选择一个目标群组/频道"));
             }
+            if cfg.targets.len() > 10_000 {
+                return Err(AppError::bad_request("定时群发计划单次最多包含 10000 个发送目标"));
+            }
+            if cfg.alt_texts.len() > 50 {
+                return Err(AppError::bad_request("定时群发轮播候选文案最多支持 50 条"));
+            }
             crate::telegram::parser::validate_broadcast_content(&cfg.content, true)?;
             crate::config::validate_content_upload_paths(uploads_dir, &cfg.content)?;
             let max_alt_units = if cfg.content.kind == "photo" || cfg.content.kind == "document" {
@@ -774,7 +782,7 @@ pub(crate) fn validate_schedule_payload(
             } else {
                 4096
             };
-            for (idx, txt) in cfg.alt_texts.iter().take(20).enumerate() {
+            for (idx, txt) in cfg.alt_texts.iter().enumerate() {
                 if txt.trim().encode_utf16().count() > max_alt_units {
                     return Err(AppError::bad_request(format!(
                         "定时群发第 {} 条轮播候选文案超过 {max_alt_units} 字符单位上限",
@@ -810,6 +818,12 @@ pub(crate) fn validate_schedule_payload(
         "warmup" => {
             let cfg: WarmupTaskConfig = serde_json::from_value(payload.clone())
                 .map_err(|e| AppError::bad_request(format!("定时养号配置格式无效: {e}")))?;
+            if cfg.account_ids.len() > 5_000 {
+                return Err(AppError::bad_request("定时养号计划单次最多指定 5000 个账号"));
+            }
+            if cfg.channel_links.len() > 500 {
+                return Err(AppError::bad_request("定时养号公开频道列表最多支持 500 条"));
+            }
             let has_channels = cfg.channel_links.iter().any(|s| !s.trim().is_empty());
             if !has_channels
                 && !cfg.save_note_to_self
@@ -842,6 +856,11 @@ pub(crate) fn validate_schedule_payload(
             }
         }
         "login_check" | "restriction_check" | "sync_groups" => {
+            if let Some(arr) = payload.get("account_ids").and_then(|v| v.as_array()) {
+                if arr.len() > 5_000 {
+                    return Err(AppError::bad_request("定时巡检计划单次最多指定 5000 个账号"));
+                }
+            }
             if let Some(iv) = payload.get("interval").and_then(|v| v.as_u64()) {
                 if iv > 86_400 {
                     return Err(AppError::bad_request("定时巡检间隔不能超过 86400 秒"));
@@ -851,13 +870,22 @@ pub(crate) fn validate_schedule_payload(
         "join_groups" => {
             let mut cfg: JoinGroupsTaskConfig = serde_json::from_value(payload.clone())
                 .map_err(|e| AppError::bad_request(format!("定时加群配置格式无效: {e}")))?;
+            if cfg.account_ids.len() > 5_000 {
+                return Err(AppError::bad_request("定时加群计划单次最多指定 5000 个账号"));
+            }
             if cfg.targets.is_empty() {
                 if let Some(raw_text) = payload.get("text").and_then(|v| v.as_str()) {
+                    if raw_text.len() > 2 * 1024 * 1024 {
+                        return Err(AppError::bad_request("定时加群链接文本不能超过 2 MB"));
+                    }
                     cfg.targets = crate::telegram::parser::parse_group_targets(raw_text)?;
                 }
             }
             if cfg.targets.is_empty() {
                 return Err(AppError::bad_request("定时加群计划至少需要一个目标群组/频道链接"));
+            }
+            if cfg.targets.len() > 5_000 {
+                return Err(AppError::bad_request("定时加群计划单次最多包含 5000 个目标链接"));
             }
             if cfg.group_interval > 86_400 {
                 return Err(AppError::bad_request("定时加群单群间隔不能超过 86400 秒"));
@@ -881,6 +909,12 @@ pub(crate) fn validate_schedule_payload(
             let pl: crate::scheduler::LeadFollowupSchedulePayload =
                 serde_json::from_value(payload.clone())
                     .map_err(|e| AppError::bad_request(format!("定时沉默追单配置无效: {e}")))?;
+            if pl.sender_account_ids.len() > 500 {
+                return Err(AppError::bad_request("定时追单发送账号池最多指定 500 个账号"));
+            }
+            if pl.alt_texts.len() > 50 {
+                return Err(AppError::bad_request("定时追单候选变体文案最多支持 50 条"));
+            }
             if pl.silent_hours == 0 || pl.silent_hours > 24 * 90 {
                 return Err(AppError::bad_request("沉默时长阈值需在 1–2160 小时之间"));
             }
@@ -897,7 +931,7 @@ pub(crate) fn validate_schedule_payload(
             } else {
                 4096
             };
-            for (idx, txt) in pl.alt_texts.iter().take(20).enumerate() {
+            for (idx, txt) in pl.alt_texts.iter().enumerate() {
                 if txt.trim().encode_utf16().count() > max_alt_units {
                     return Err(AppError::bad_request(format!(
                         "定时追单第 {} 条候选变体文案超过 {max_alt_units} 字符单位上限",
@@ -1001,26 +1035,39 @@ pub async fn save_schedule(
             }
         }
     }
+    let is_daily = req.schedule_kind == "daily";
+    let norm_run_at = if is_daily {
+        String::new()
+    } else {
+        req.run_at.trim().replace('T', " ")
+    };
+    let norm_daily_time = if is_daily {
+        req.daily_time.trim().to_string()
+    } else {
+        String::new()
+    };
+    // 保留每日计划原 last_run_at 以防当日重命名/改抖动后重复触发；
+    // 但当切换调度类型（once <-> daily）或修改单次计划执行时刻 run_at 时，必须重置 last_run_at 使新排期重新生效。
     let (created_at, last_run_at, last_status) = match existing {
-        Some(prev) => (prev.created_at, prev.last_run_at, prev.last_status),
+        Some(prev) => {
+            let should_reset_run = prev.schedule_kind != req.schedule_kind
+                || (!is_daily && prev.run_at.trim().replace('T', " ") != norm_run_at);
+            let next_last_run = if should_reset_run {
+                String::new()
+            } else {
+                prev.last_run_at
+            };
+            (prev.created_at, next_last_run, prev.last_status)
+        }
         None => (now.clone(), String::new(), String::new()),
     };
-    let is_daily = req.schedule_kind == "daily";
     let job = ScheduledJob {
         id: job_id,
         name: name.chars().take(80).collect(),
         job_type: req.job_type,
         schedule_kind: req.schedule_kind,
-        run_at: if is_daily {
-            String::new()
-        } else {
-            req.run_at.trim().replace('T', " ")
-        },
-        daily_time: if is_daily {
-            req.daily_time.trim().to_string()
-        } else {
-            String::new()
-        },
+        run_at: norm_run_at,
+        daily_time: norm_daily_time,
         enabled: req.enabled,
         payload: req.payload,
         last_run_at,

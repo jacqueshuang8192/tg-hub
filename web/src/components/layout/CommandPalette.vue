@@ -6,7 +6,7 @@
  * 以及一键切入「全号聚合收件箱」、切换主题和数据刷新等快捷命令。
  */
 import { computed, nextTick, ref, watch } from 'vue'
-import { Search } from 'lucide-vue-next'
+import { Search, X } from 'lucide-vue-next'
 import { taskKindName } from '../../api/client'
 import { store, toggleTheme } from '../../stores/app'
 
@@ -292,6 +292,15 @@ function onKeydown(e: KeyboardEvent) {
             @input="activeIdx = 0"
             @keydown="onKeydown"
           />
+          <button
+            v-if="query"
+            type="button"
+            class="shrink-0 rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
+            title="清除搜索词"
+            @click="query = ''; activeIdx = 0; inputRef?.focus()"
+          >
+            <X class="h-3.5 w-3.5" />
+          </button>
           <kbd class="mono shrink-0 rounded-full border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-2 py-0.5 text-[10px] font-semibold text-[var(--muted)]">
             ESC
           </kbd>
