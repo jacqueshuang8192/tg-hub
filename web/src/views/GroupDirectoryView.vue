@@ -65,7 +65,9 @@ const summary = ref({
 })
 
 const search = ref('')
-const scopeFilter = ref<'all' | 'postable' | 'overlap' | 'groups' | 'channels' | 'low_health'>('all')
+const scopeFilter = ref<
+  'all' | 'postable' | 'overlap' | 'groups' | 'channels' | 'low_health' | 'tagged' | 'untagged'
+>('all')
 const sortBy = ref<'coverage' | 'members' | 'sent' | 'rate'>('coverage')
 const tagFilter = ref('')
 const page = ref(1)
@@ -93,6 +95,8 @@ const presetNameDraft = ref('')
 const savingPreset = ref(false)
 const presetPreviewTargets = ref<BroadcastTarget[]>([])
 const presetSkippedNoPost = ref(0)
+const presetAccountCount = ref(0)
+const presetMaxPerAccount = ref(0)
 
 // 全库群组标签治理弹窗（改名 / 合并 / 移除）
 const showTagManageModal = ref(false)
@@ -170,16 +174,25 @@ async function submitDeleteGroupTag(tag: string, count: number) {
   }
 }
 
-function buildAntiCollisionTargets(): { targets: BroadcastTarget[]; skippedNoPost: number } {
+function buildAntiCollisionTargets(): {
+  targets: BroadcastTarget[]
+  skippedNoPost: number
+  accountCount: number
+  maxPerAccount: number
+} {
   const src = selectedEntries.value.length > 0 ? selectedEntries.value : filtered.value
   const targets: BroadcastTarget[] = []
+  const accLoad = new Map<string, number>()
   let skippedNoPost = 0
-  for (const e of src) {
-    const best = pickBestAccount(e, true)
+  // 优先分配仅 1 个账号覆盖的独占群，再分配多号重合群，使各账号负载尽可能均匀防单号过载触发限流
+  const ordered = [...src].sort((a, b) => a.covered_accounts.length - b.covered_accounts.length)
+  for (const e of ordered) {
+    const best = pickBalancedAccount(e, true, accLoad)
     if (!best) {
       skippedNoPost += 1
       continue
     }
+    accLoad.set(best.account_id, (accLoad.get(best.account_id) || 0) + 1)
     targets.push({
       account_id: best.account_id,
       account_label: best.account_label,
@@ -190,16 +203,24 @@ function buildAntiCollisionTargets(): { targets: BroadcastTarget[]; skippedNoPos
       peer_kind: e.peer_kind,
     })
   }
-  return { targets, skippedNoPost }
+  const loads = Array.from(accLoad.values())
+  return {
+    targets,
+    skippedNoPost,
+    accountCount: loads.length,
+    maxPerAccount: loads.length > 0 ? Math.max(...loads) : 0,
+  }
 }
 
 function openSavePresetModal() {
-  const { targets, skippedNoPost } = buildAntiCollisionTargets()
+  const { targets, skippedNoPost, accountCount, maxPerAccount } = buildAntiCollisionTargets()
   if (targets.length === 0) {
     return toast('所选群组均无具备发言权限的健康账号，无法保存为群发预设', 'info')
   }
   presetPreviewTargets.value = targets
   presetSkippedNoPost.value = skippedNoPost
+  presetAccountCount.value = accountCount
+  presetMaxPerAccount.value = maxPerAccount
   presetNameDraft.value = tagFilter.value
     ? `#${tagFilter.value} 防撞车群发组 (${targets.length} 群)`
     : `群资产防撞车预设 (${targets.length} 群)`
@@ -322,6 +343,8 @@ const filtered = computed(() => {
     ) {
       return false
     }
+    if (scopeFilter.value === 'tagged' && (e.tags || []).length === 0) return false
+    if (scopeFilter.value === 'untagged' && (e.tags || []).length > 0) return false
     if (tagFilter.value && !(e.tags || []).includes(tagFilter.value)) return false
     if (!q) return true
     return (
@@ -456,47 +479,44 @@ async function applyBatchTags() {
   }
 }
 
-/** 挑选覆盖某群的最健康账号（优先「可用」且可发言），保证跨号同群零撞车。 */
-function pickBestAccount(entry: GroupDirectoryEntry, requirePost: boolean): GroupCoverageAccount | null {
+/** 挑选覆盖某群的最健康且当前已分配群数最少的账号（优先「可用」+ 可发言），防跨号撞车与单号过载。 */
+function pickBalancedAccount(
+  entry: GroupDirectoryEntry,
+  requirePost: boolean,
+  accLoad: Map<string, number>,
+): GroupCoverageAccount | null {
   const candidates = requirePost
     ? entry.covered_accounts.filter((c) => c.can_post)
     : entry.covered_accounts
   if (candidates.length === 0) return null
-  return (
-    candidates.find((c) => c.status === '可用') ||
-    candidates.find((c) => !isAccountUnavailable(c.status)) ||
-    candidates[0]
-  )
+  const rank = (c: GroupCoverageAccount) =>
+    c.status === '可用' ? 0 : !isAccountUnavailable(c.status) ? 1 : 2
+  let best = candidates[0]
+  let bestRank = rank(best)
+  let bestLoad = accLoad.get(best.account_id) || 0
+  for (let i = 1; i < candidates.length; i++) {
+    const cur = candidates[i]
+    const r = rank(cur)
+    const l = accLoad.get(cur.account_id) || 0
+    if (r < bestRank || (r === bestRank && l < bestLoad)) {
+      best = cur
+      bestRank = r
+      bestLoad = l
+    }
+  }
+  return best
 }
 
 function sendSelectedToBroadcast() {
-  const src = selectedEntries.value.length > 0 ? selectedEntries.value : filtered.value
-  const targets: BroadcastTarget[] = []
-  let skippedNoPost = 0
-  for (const e of src) {
-    const best = pickBestAccount(e, true)
-    if (!best) {
-      skippedNoPost += 1
-      continue
-    }
-    targets.push({
-      account_id: best.account_id,
-      account_label: best.account_label,
-      group_id: e.group_id,
-      group_title: e.title,
-      group_type: e.group_type,
-      access_hash: best.access_hash,
-      peer_kind: e.peer_kind,
-    })
-  }
+  const { targets, skippedNoPost, accountCount, maxPerAccount } = buildAntiCollisionTargets()
   if (targets.length === 0) {
     return toast('所选群组均无具备发言权限的健康账号', 'info')
   }
   store.broadcastDraftTargets = targets
   toast(
-    `已按「每群 1 健康号防撞车」带入 ${targets.length} 个可发目标至批量群发${
-      skippedNoPost > 0 ? `（跳过禁言/只读群 ${skippedNoPost} 个）` : ''
-    }`,
+    `已按「防撞车 + 均衡分摊」带入 ${targets.length} 个可发目标至批量群发（分摊至 ${accountCount} 个号，单号最多 ${maxPerAccount} 群${
+      skippedNoPost > 0 ? `，跳过只读/禁言群 ${skippedNoPost} 个` : ''
+    }）`,
     'success',
   )
   emit('navigate', 'broadcast')
@@ -613,18 +633,47 @@ function rateBadgeClass(e: GroupDirectoryEntry): string {
   return 'badge-red'
 }
 
-/** 选择重合群精简时的最佳保留账号（优先群主 > 可用且可发言 > 可用 > 可发言 > 非失效）。 */
-function pickKeeperAccount(entry: GroupDirectoryEntry): GroupCoverageAccount | null {
+async function copySingleGroupLink(username: string) {
+  const clean = username.trim().replace(/^@/, '')
+  if (!clean) return
+  const link = `https://t.me/${clean}`
+  try {
+    await navigator.clipboard.writeText(link)
+    toast(`已复制公开群链接 ${link}`, 'success')
+  } catch {
+    toast('复制失败，请检查浏览器剪贴板权限', 'error')
+  }
+}
+
+/** 选择重合群精简时的最佳保留账号（优先群主保护，其次按健康度 + 当前保留群数最少均衡保留，防单号垄断）。 */
+function pickKeeperAccount(
+  entry: GroupDirectoryEntry,
+  keeperLoad: Map<string, number>,
+): GroupCoverageAccount | null {
   const list = entry.covered_accounts
   if (list.length === 0) return null
-  return (
-    list.find((c) => c.is_creator) ||
-    list.find((c) => c.can_post && c.status === '可用') ||
-    list.find((c) => c.status === '可用') ||
-    list.find((c) => c.can_post && !isAccountUnavailable(c.status)) ||
-    list.find((c) => !isAccountUnavailable(c.status)) ||
-    list[0]
-  )
+  const tier = (c: GroupCoverageAccount) => {
+    if (c.is_creator) return 0
+    if (c.can_post && c.status === '可用') return 1
+    if (c.status === '可用') return 2
+    if (c.can_post && !isAccountUnavailable(c.status)) return 3
+    if (!isAccountUnavailable(c.status)) return 4
+    return 5
+  }
+  let best = list[0]
+  let bestTier = tier(best)
+  let bestLoad = keeperLoad.get(best.account_id) || 0
+  for (let i = 1; i < list.length; i++) {
+    const cur = list[i]
+    const t = tier(cur)
+    const l = keeperLoad.get(cur.account_id) || 0
+    if (t < bestTier || (t === bestTier && l < bestLoad)) {
+      best = cur
+      bestTier = t
+      bestLoad = l
+    }
+  }
+  return best
 }
 
 function toLeaveTarget(entry: GroupDirectoryEntry, cov: GroupCoverageAccount): BroadcastTarget {
@@ -706,9 +755,11 @@ async function dedupOverlappingGroups() {
   let skippedCreators = 0
   let skippedInvalid = 0
   let affectedGroups = 0
+  const keeperLoad = new Map<string, number>()
   for (const e of overlaps) {
-    const keeper = pickKeeperAccount(e)
+    const keeper = pickKeeperAccount(e, keeperLoad)
     if (!keeper) continue
+    keeperLoad.set(keeper.account_id, (keeperLoad.get(keeper.account_id) || 0) + 1)
     keptCount += 1
     let groupAdded = 0
     for (const c of e.covered_accounts) {
@@ -859,10 +910,15 @@ function exportDirectoryCsv() {
           {{ summary.low_health_groups }}
         </div>
       </button>
-      <div class="card p-3.5">
+      <button
+        type="button"
+        class="card cursor-pointer p-3.5 text-left transition hover:border-[var(--accent)]"
+        :class="scopeFilter === 'tagged' ? 'ring-1 ring-[var(--accent)]' : ''"
+        @click="scopeFilter = scopeFilter === 'tagged' ? 'all' : 'tagged'"
+      >
         <div class="text-[11.5px] text-[var(--muted)]">已打业务标签</div>
         <div class="mt-1 tabular-nums text-xl font-bold text-[var(--ink)]">{{ summary.tagged_groups }}</div>
-      </div>
+      </button>
     </div>
 
     <!-- 主工具栏 + 表格 -->
@@ -985,6 +1041,8 @@ function exportDirectoryCsv() {
                 { value: 'groups', label: '仅群聊' },
                 { value: 'channels', label: '仅频道' },
                 { value: 'low_health', label: '低成功率 (<60%)' },
+                { value: 'tagged', label: '已打业务标签' },
+                { value: 'untagged', label: '尚未打标' },
               ]"
               size="xs"
               fit
@@ -1151,9 +1209,20 @@ function exportDirectoryCsv() {
                   <span class="text-xs font-semibold text-[var(--ink)]">{{ e.title }}</span>
                   <span class="badge badge-gray !text-[10.5px]">{{ e.group_type }}</span>
                 </div>
-                <div class="mono mt-0.5 text-[11px] text-[var(--muted)]">
-                  <span v-if="e.username" class="text-[var(--accent)]">@{{ e.username }} · </span>
-                  ID {{ e.group_id }}
+                <div class="mono mt-0.5 flex flex-wrap items-center gap-1 text-[11px] text-[var(--muted)]">
+                  <template v-if="e.username">
+                    <span class="text-[var(--accent)]">@{{ e.username }}</span>
+                    <button
+                      type="button"
+                      class="inline-flex h-4 w-4 items-center justify-center rounded text-[var(--muted)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--accent)]"
+                      :title="`复制公开链接 https://t.me/${e.username}`"
+                      @click="copySingleGroupLink(e.username)"
+                    >
+                      <Copy class="h-2.5 w-2.5" />
+                    </button>
+                    <span>·</span>
+                  </template>
+                  <span>ID {{ e.group_id }}</span>
                 </div>
               </td>
               <td>
@@ -1194,9 +1263,16 @@ function exportDirectoryCsv() {
               </td>
               <td class="max-w-[240px]">
                 <div class="flex flex-wrap items-center gap-1">
-                  <span v-for="tg in e.tags" :key="tg" class="badge badge-amber !text-[10.5px]">
+                  <button
+                    v-for="tg in e.tags"
+                    :key="tg"
+                    type="button"
+                    class="badge badge-amber cursor-pointer !text-[10.5px] transition hover:opacity-80"
+                    :title="`点击按群标签 #${tg} 筛选`"
+                    @click="tagFilter = tagFilter === tg ? '' : tg"
+                  >
                     #{{ tg }}
-                  </span>
+                  </button>
                   <span v-if="e.note" class="truncate text-xs text-[var(--ink-secondary)]" :title="e.note">
                     {{ e.note }}
                   </span>
@@ -1350,9 +1426,12 @@ function exportDirectoryCsv() {
         <div>
           <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">保存为可复用群发目标预设</h3>
           <p class="mt-1 text-xs text-[var(--muted)]">
-            已按「每群分配 1 个最健康可发账号防撞车」生成 <strong class="tabular-nums text-[var(--ink)]">{{ presetPreviewTargets.length }}</strong> 个目标{{
-              presetSkippedNoPost > 0 ? `（自动跳过只读/禁言群 ${presetSkippedNoPost} 个）` : ''
-            }}，保存后可在「批量群发 → 目标预设」随时一键载入。
+            已按「每群分配 1 个最健康可发账号 + 均衡分摊防过载」生成
+            <strong class="tabular-nums text-[var(--ink)]">{{ presetPreviewTargets.length }}</strong> 个目标（分摊给
+            <strong class="tabular-nums text-[var(--ink)]">{{ presetAccountCount }}</strong> 个号，单号最多
+            <strong class="tabular-nums text-[var(--ink)]">{{ presetMaxPerAccount }}</strong> 群{{
+              presetSkippedNoPost > 0 ? `，自动跳过只读/禁言群 ${presetSkippedNoPost} 个` : ''
+            }}），保存后可在「批量群发 → 目标预设」随时一键载入。
           </p>
         </div>
         <div>

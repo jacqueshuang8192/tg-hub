@@ -185,10 +185,18 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ ids }),
     }),
-  assignProxiesFromPool: (account_ids: string[], prefer_healthy = true) =>
+  assignProxiesFromPool: (
+    account_ids: string[],
+    prefer_healthy = true,
+    proxy_ids?: string[],
+  ) =>
     request<{ updated: number }>('/api/proxies/assign', {
       method: 'POST',
-      body: JSON.stringify({ account_ids, prefer_healthy }),
+      body: JSON.stringify({
+        account_ids,
+        prefer_healthy,
+        ...(proxy_ids && proxy_ids.length > 0 ? { proxy_ids } : {}),
+      }),
     }),
   replaceFailedProxies: (dead_proxy_id?: string) =>
     request<{

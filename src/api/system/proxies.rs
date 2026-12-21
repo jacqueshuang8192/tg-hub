@@ -650,11 +650,50 @@ pub(crate) fn pick_least_loaded_proxy<'a>(
     })
 }
 
+/// 纯函数：从代理池中筛选可分配的候选节点（支持按可选 `proxy_ids` 仅从选定地区/供应商子集分配，自动剔除失效节点）。
+pub(crate) fn select_assignable_proxies(
+    pool: &[ProxyPoolEntry],
+    proxy_ids: &[String],
+    prefer_healthy: bool,
+) -> Vec<ProxyPoolEntry> {
+    let scoped: Vec<ProxyPoolEntry> = if proxy_ids.is_empty() {
+        pool.to_vec()
+    } else {
+        let id_set: HashSet<&str> = proxy_ids
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        pool.iter()
+            .filter(|p| id_set.contains(p.id.as_str()))
+            .cloned()
+            .collect()
+    };
+    if prefer_healthy {
+        let ok_only: Vec<ProxyPoolEntry> = scoped
+            .iter()
+            .filter(|p| p.status == "ok")
+            .cloned()
+            .collect();
+        if !ok_only.is_empty() {
+            return ok_only;
+        }
+    }
+    scoped
+        .into_iter()
+        .filter(|p| p.status != "failed")
+        .collect()
+}
+
 #[derive(Debug, Deserialize)]
 pub struct AssignFromPoolReq {
     pub account_ids: Vec<String>,
     #[serde(default = "default_true_px")]
     pub prefer_healthy: bool,
+    /// 可选限定仅从指定代理节点 ID 子集（如特定地区/供应商）中均衡分配；留空表示从全池分配
+    #[serde(default)]
+    pub proxy_ids: Vec<String>,
 }
 
 fn default_true_px() -> bool {
@@ -680,6 +719,17 @@ pub async fn assign_proxies_from_pool(
     if account_ids.len() > 5_000 {
         return Err(AppError::bad_request("单次最多为 5000 个账号批量分配代理"));
     }
+    let mut seen_pids = HashSet::new();
+    let proxy_ids: Vec<String> = req
+        .proxy_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen_pids.insert(s.clone()))
+        .collect();
+    if proxy_ids.len() > 2_000 {
+        return Err(AppError::bad_request("单次最多指定 2000 条候选代理节点"));
+    }
+    let scoped_proxy_count = proxy_ids.len();
     let storage = state.storage.clone();
     let principal_for_blocking = principal.clone();
     let prefer_healthy = req.prefer_healthy;
@@ -688,27 +738,13 @@ pub async fn assign_proxies_from_pool(
         tokio::task::spawn_blocking(move || -> AppResult<Vec<crate::models::AccountRecord>> {
             principal_for_blocking.ensure_account_ids_access(&storage, &account_ids)?;
             let pool = storage.list_proxy_pool()?;
-            let healthy: Vec<ProxyPoolEntry> = if prefer_healthy {
-                let ok_only: Vec<ProxyPoolEntry> = pool
-                    .iter()
-                    .filter(|p| p.status == "ok")
-                    .cloned()
-                    .collect();
-                if ok_only.is_empty() {
-                    pool.iter()
-                        .filter(|p| p.status != "failed")
-                        .cloned()
-                        .collect()
-                } else {
-                    ok_only
-                }
-            } else {
-                pool.into_iter().filter(|p| p.status != "failed").collect()
-            };
+            let healthy = select_assignable_proxies(&pool, &proxy_ids, prefer_healthy);
             if healthy.is_empty() {
-                return Err(AppError::bad_request(
-                    "代理资产池中没有可用代理（请先导入并执行测速）",
-                ));
+                return Err(AppError::bad_request(if !proxy_ids.is_empty() {
+                    "勾选的代理节点中无可用代理（已自动排除已失效节点或已删除节点）"
+                } else {
+                    "代理资产池中没有可用代理（请先导入并执行测速）"
+                }));
             }
 
             let all_accounts = storage.list_accounts()?;
@@ -757,7 +793,11 @@ pub async fn assign_proxies_from_pool(
         "-",
         "代理池均衡分配",
         "成功",
-        &format!("已为 {updated} 个账号从代理池均衡分配健康节点"),
+        &if scoped_proxy_count > 0 {
+            format!("已从指定 {scoped_proxy_count} 条代理节点中为 {updated} 个账号均衡分配健康节点")
+        } else {
+            format!("已为 {updated} 个账号从代理池均衡分配健康节点")
+        },
         &principal.username,
     );
     Ok(Json(json!({ "updated": updated })))

@@ -204,6 +204,20 @@ pub fn auto_delete_retry_backoff_secs(err_msg: &str, current_retries: u8) -> Opt
     Some(BACKOFFS[current_retries as usize])
 }
 
+/// 计算群发定时自毁重试等待秒数：若命中服务端 `FLOOD_WAIT` / `SLOWMODE_WAIT`，
+/// 保证下次重试时间严格不早于平台要求秒数 + 5s 缓冲（上限 3600s），避免在冷却期内过早重试白白耗尽重试配额。
+pub(crate) fn compute_auto_delete_retry_secs(
+    err_msg: &str,
+    flood_wait_secs: Option<u64>,
+    current_retries: u8,
+) -> Option<u64> {
+    let base = auto_delete_retry_backoff_secs(err_msg, current_retries)?;
+    match flood_wait_secs {
+        Some(fw) if fw > 0 => Some(base.max(fw.saturating_add(5)).min(3600)),
+        _ => Some(base),
+    }
+}
+
 static PENDING_AUTO_DELETE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 pub(crate) const PENDING_AUTO_DELETES_META_KEY: &str = "pending_auto_deletes_json";
 
@@ -487,6 +501,18 @@ pub fn spawn_scheduler(
                         let Ok(Some(acc)) = st_del.get_account(&item.account_id) else {
                             continue;
                         };
+                        if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+                            tasks_del.append_log(
+                                &acc.phone,
+                                &format!("定时自毁 · {}", item.group_title),
+                                "跳过",
+                                &format!(
+                                    "账号当前状态为「{}」，已取消自动撤回消息 #{}",
+                                    acc.status, item.msg_id
+                                ),
+                            );
+                            continue;
+                        }
                         let resolved_ah = item.access_hash.or_else(|| {
                             st_del
                                 .get_joined_groups_cache(&item.account_id)
@@ -530,11 +556,23 @@ pub fn spawn_scheduler(
                                         {
                                             lease.invalidate().await;
                                         }
+                                        let flood_wait_secs =
+                                            if let Some(wk) = crate::error::extract_wait_error(&e) {
+                                                tasks_del.limiter.defer(&acc.id, "auto_delete", wk);
+                                                Some(match wk {
+                                                    crate::error::WaitKind::FloodWait(s)
+                                                    | crate::error::WaitKind::SlowModeWait(s) => s,
+                                                })
+                                            } else {
+                                                None
+                                            };
                                         tasks_del
                                             .record_account_runtime_issue_from_note(&acc.id, &err_s);
-                                        if let Some(backoff) =
-                                            auto_delete_retry_backoff_secs(&err_s, item.retries)
-                                        {
+                                        if let Some(backoff) = compute_auto_delete_retry_secs(
+                                            &err_s,
+                                            flood_wait_secs,
+                                            item.retries,
+                                        ) {
                                             let mut retry_item = item.clone();
                                             retry_item.retries = retry_item.retries.saturating_add(1);
                                             retry_item.delete_at_ts =

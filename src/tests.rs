@@ -14456,6 +14456,7 @@ async fn test_round79_direct_crm_autoreply_validation_and_tag_trimming() {
         Json(AssignFromPoolReq {
             account_ids: vec![acc.id.clone(), acc.id.clone()],
             prefer_healthy: true,
+            proxy_ids: Vec::new(),
         }),
     )
     .await
@@ -18735,6 +18736,7 @@ async fn test_round111_autoreply_tenant_aware_assignment_and_proxy_bounds() {
         Json(AssignFromPoolReq {
             account_ids: (0..5_001).map(|i| format!("a_{i}")).collect(),
             prefer_healthy: true,
+            proxy_ids: Vec::new(),
         }),
     )
     .await
@@ -21450,6 +21452,7 @@ async fn test_round122_residential_sticky_proxy_balancing_failover_prune_and_ove
         Json(AssignFromPoolReq {
             account_ids: acc_ids.clone(),
             prefer_healthy: true,
+            proxy_ids: Vec::new(),
         }),
     )
     .await
@@ -26717,4 +26720,212 @@ fn test_r157_apply_profile_req_deserializes_optional_name_and_interval() {
     .unwrap();
     assert_eq!(named.name.as_deref(), Some("  东南亚矩阵换装批1  "));
     assert_eq!(named.interval, Some(12));
+}
+
+#[test]
+fn test_r158_auto_delete_flood_wait_backoff_respects_server_wait_and_cap() {
+    use crate::scheduler::compute_auto_delete_retry_secs;
+
+    // 1. 普通瞬态错误（无 FloodWait）：沿用 60 -> 180 -> 300 退避并在第 3 次后停止
+    assert_eq!(compute_auto_delete_retry_secs("timeout", None, 0), Some(60));
+    assert_eq!(compute_auto_delete_retry_secs("timeout", None, 1), Some(180));
+    assert_eq!(compute_auto_delete_retry_secs("timeout", None, 2), Some(300));
+    assert_eq!(compute_auto_delete_retry_secs("timeout", None, 3), None);
+
+    // 2. 服务端要求 FLOOD_WAIT 240s：必须延后至 >= 245s，绝不可在 60s 时过早撞墙
+    assert_eq!(
+        compute_auto_delete_retry_secs("请求过于频繁，请等待 240 秒", Some(240), 0),
+        Some(245)
+    );
+    // 3. 较短 FloodWait（15s）仍保留至少 60s 退避底线
+    assert_eq!(
+        compute_auto_delete_retry_secs("FLOOD_WAIT_15", Some(15), 0),
+        Some(60)
+    );
+    // 4. 超长 FloodWait 封顶 3600s
+    assert_eq!(
+        compute_auto_delete_retry_secs("FLOOD_WAIT_99999", Some(99_999), 0),
+        Some(3600)
+    );
+    // 5. 永久性错误无论是否传 wait_secs 均不重试
+    assert_eq!(
+        compute_auto_delete_retry_secs("MESSAGE_DELETE_FORBIDDEN", Some(120), 0),
+        None
+    );
+    assert_eq!(
+        compute_auto_delete_retry_secs("AUTH_KEY_UNREGISTERED", None, 0),
+        None
+    );
+}
+
+#[tokio::test]
+async fn test_r158_scoped_proxy_subset_assignment_filters_and_balances() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use tokio_util::sync::CancellationToken;
+    use crate::api::AppState;
+    use crate::api::system::proxies::{
+        AssignFromPoolReq, assign_proxies_from_pool, select_assignable_proxies,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, ProxyPoolEntry, ProxyType};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let now = now_str();
+    let make_px = |id: &str, addr: &str, status: &str, latency_ms: u64, note: &str| ProxyPoolEntry {
+        id: id.into(),
+        name: format!("{addr}:1080"),
+        proxy_type: ProxyType::Socks5,
+        addr: addr.into(),
+        port: 1080,
+        username: String::new(),
+        password: String::new(),
+        status: status.into(),
+        latency_ms,
+        last_checked_at: now.clone(),
+        last_error: String::new(),
+        note: note.into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let pool = vec![
+        make_px("px-us-1", "10.0.1.1", "ok", 90, "US"),
+        make_px("px-us-2", "10.0.1.2", "ok", 110, "US"),
+        make_px("px-us-dead", "10.0.1.3", "failed", 0, "US"),
+        make_px("px-jp-1", "10.0.2.1", "ok", 40, "JP"),
+    ];
+
+    // 1. 纯函数子集筛选：仅返回 US 健康节点，自动排除 failed 与 JP 节点
+    let us_only = select_assignable_proxies(
+        &pool,
+        &["px-us-1".into(), "px-us-2".into(), "px-us-dead".into()],
+        true,
+    );
+    assert_eq!(us_only.len(), 2);
+    assert!(us_only.iter().all(|p| p.note == "US" && p.status == "ok"));
+
+    // 全选失效子集时返回空
+    assert!(select_assignable_proxies(&pool, &["px-us-dead".into()], true).is_empty());
+
+    // 2. 端到端 HTTP 接口：将 2 个账号严格限定分配至 US 子集（不落入延迟更低的 JP 节点）
+    let tmp = std::env::temp_dir().join(format!("tg_r158_px_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_key_r158".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    storage.upsert_proxy_pool_entries(&pool).unwrap();
+    for (id, phone) in [("acc-us-a", "+12025550001"), ("acc-us-b", "+12025550002")] {
+        storage
+            .upsert_account(&AccountRecord {
+                id: id.into(),
+                session_path: tmp.join(format!("{id}.session")).to_string_lossy().into(),
+                json_path: tmp.join(format!("{id}.json")).to_string_lossy().into(),
+                phone: phone.into(),
+                fingerprint: format!("fp-{id}"),
+                name: id.into(),
+                username: String::new(),
+                status: "可用".into(),
+                about: None,
+                restriction_status: String::new(),
+                restriction_checked_at: String::new(),
+                restriction_note: String::new(),
+                restriction_raw: String::new(),
+                restriction_until: String::new(),
+                connection: AccountConnection::default(),
+                remark: String::new(),
+                tags: vec!["US".into()],
+                is_master: false,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+    }
+
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 仅选失效节点时返回 400 明确提示
+    let dead_err = assign_proxies_from_pool(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(AssignFromPoolReq {
+            account_ids: vec!["acc-us-a".into()],
+            prefer_healthy: true,
+            proxy_ids: vec!["px-us-dead".into()],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(dead_err.to_string().contains("勾选的代理节点中无可用代理"));
+
+    // 勾选 US 子集后，2 个账号均衡落到 px-us-1 与 px-us-2（绝不落到延迟最低的 JP 节点）
+    let Json(ok) = assign_proxies_from_pool(
+        State(state),
+        Extension(admin),
+        Json(AssignFromPoolReq {
+            account_ids: vec!["acc-us-a".into(), "acc-us-b".into()],
+            prefer_healthy: true,
+            proxy_ids: vec!["px-us-1".into(), "px-us-2".into(), "px-us-dead".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok["updated"], 2);
+    let addrs: HashSet<String> = ["acc-us-a", "acc-us-b"]
+        .into_iter()
+        .map(|id| storage.get_account(id).unwrap().unwrap().connection.addr)
+        .collect();
+    assert_eq!(
+        addrs,
+        HashSet::from(["10.0.1.1".to_string(), "10.0.1.2".to_string()])
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

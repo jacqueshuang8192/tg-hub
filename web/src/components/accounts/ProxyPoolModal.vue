@@ -6,7 +6,7 @@
  * 按「最少绑号 + 最低延迟」均衡分配给已勾选账号，以及坏代理一键平滑故障迁移。
  */
 import { computed, ref, watch } from 'vue'
-import { Activity, ArrowRightLeft, Check, Download, FileSpreadsheet, Globe, Pencil, Plus, RefreshCw, Search, Trash2, Upload, X } from 'lucide-vue-next'
+import { Activity, ArrowRightLeft, Check, Copy, Download, FileSpreadsheet, Globe, Pencil, Plus, RefreshCw, Search, Trash2, Upload, X } from 'lucide-vue-next'
 import { api, type ProxyPoolItem, type ProxyType } from '../../api/client'
 import { askConfirm, store, toast } from '../../stores/app'
 import { useEscapeKey } from '../../composables/useEscapeKey'
@@ -64,6 +64,7 @@ const importLines = ref('')
 const importType = ref<ProxyType>('socks5')
 const importNote = ref('')
 const statusFilter = ref<'all' | 'ok' | 'failed' | 'untested' | 'unbound' | 'overloaded'>('all')
+const sortBy = ref<'default' | 'latency_asc' | 'bound_desc' | 'bound_asc' | 'failed_first'>('default')
 const searchQuery = ref('')
 const editingNoteId = ref<string | null>(null)
 const editingNoteDraft = ref('')
@@ -77,17 +78,18 @@ const unboundCount = computed(() => proxies.value.filter((p) => p.bound_accounts
 const overloadedCount = computed(() => proxies.value.filter((p) => p.bound_accounts >= 5).length)
 
 const hasProxyFilters = computed(
-  () => Boolean(searchQuery.value.trim() || statusFilter.value !== 'all'),
+  () => Boolean(searchQuery.value.trim() || statusFilter.value !== 'all' || sortBy.value !== 'default'),
 )
 
 function resetProxyFilters() {
   searchQuery.value = ''
   statusFilter.value = 'all'
+  sortBy.value = 'default'
 }
 
 const filteredProxies = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
-  return proxies.value.filter((p) => {
+  const list = proxies.value.filter((p) => {
     if (statusFilter.value === 'unbound') {
       if (p.bound_accounts !== 0) return false
     } else if (statusFilter.value === 'overloaded') {
@@ -102,6 +104,27 @@ const filteredProxies = computed(() => {
       (p.username || '').toLowerCase().includes(q) ||
       (p.last_error || '').toLowerCase().includes(q)
     )
+  })
+  if (sortBy.value === 'default') return list
+  const statusRank = (st: ProxyPoolItem['status']) =>
+    st === 'ok' ? 0 : st === 'untested' ? 1 : 2
+  const failedRank = (st: ProxyPoolItem['status']) =>
+    st === 'failed' ? 0 : st === 'untested' ? 1 : 2
+  return [...list].sort((a, b) => {
+    if (sortBy.value === 'latency_asc') {
+      const sr = statusRank(a.status) - statusRank(b.status)
+      if (sr !== 0) return sr
+      const la = a.latency_ms > 0 ? a.latency_ms : Number.MAX_SAFE_INTEGER
+      const lb = b.latency_ms > 0 ? b.latency_ms : Number.MAX_SAFE_INTEGER
+      return la - lb || a.bound_accounts - b.bound_accounts
+    }
+    if (sortBy.value === 'bound_desc') {
+      return b.bound_accounts - a.bound_accounts || a.endpoint.localeCompare(b.endpoint)
+    }
+    if (sortBy.value === 'bound_asc') {
+      return a.bound_accounts - b.bound_accounts || statusRank(a.status) - statusRank(b.status)
+    }
+    return failedRank(a.status) - failedRank(b.status) || b.bound_accounts - a.bound_accounts
   })
 })
 
@@ -249,8 +272,8 @@ function safeCsvCell(raw: string | number | null | undefined): string {
   return `"${neutralized.replace(/"/g, '""')}"`
 }
 
-function exportProxiesCsv() {
-  const list = filteredProxies.value
+function exportProxiesCsv(customList?: ProxyPoolItem[]) {
+  const list = customList && customList.length > 0 ? customList : filteredProxies.value
   if (list.length === 0) return toast('当前筛选范围内没有代理可导出', 'info')
   const header = ['节点地址', '协议', '认证用户', '状态', '延迟(ms)', '已绑账号数', '备注', '最近检测', '最近错误']
   const rows = list.map((p) => [
@@ -369,15 +392,33 @@ async function testAll(ids: string[] = []) {
   }
 }
 
-async function assignSelectedAccounts() {
+async function copyProxyEndpoint(endpoint: string) {
+  try {
+    await navigator.clipboard.writeText(endpoint)
+    toast(`已复制代理节点地址 ${endpoint}`, 'success')
+  } catch {
+    toast('复制失败，请检查浏览器剪贴板权限', 'error')
+  }
+}
+
+async function assignSelectedAccounts(scopedProxyIds?: string[]) {
   if (assigning.value) return
   if (props.selectedAccountIds.length === 0) {
     return toast('请先在账号列表中勾选要分配代理的账号', 'error')
   }
   assigning.value = true
   try {
-    const res = await api.assignProxiesFromPool(props.selectedAccountIds, true)
-    toast(`已按最少绑号 + 低延迟策略为 ${res.updated} 个账号分配健康代理`, 'success')
+    const res = await api.assignProxiesFromPool(
+      props.selectedAccountIds,
+      true,
+      scopedProxyIds && scopedProxyIds.length > 0 ? scopedProxyIds : undefined,
+    )
+    toast(
+      scopedProxyIds && scopedProxyIds.length > 0
+        ? `已从所选 ${scopedProxyIds.length} 条代理节点中按最低负载均衡分配给 ${res.updated} 个账号`
+        : `已按最少绑号 + 低延迟策略为 ${res.updated} 个账号分配健康代理`,
+      'success',
+    )
     await loadProxies()
   } catch (e: any) {
     toast(e.message || '分配失败', 'error')
@@ -598,7 +639,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
             class="btn btn-xs"
             :disabled="assigning || selectedAccountIds.length === 0 || summary.total === 0"
             title="按最少绑号 + 最低延迟均衡分配健康代理给当前列表已勾选的账号"
-            @click="assignSelectedAccounts"
+            @click="assignSelectedAccounts()"
           >
             {{ assigning ? '分配中…' : `均衡分配给已选账号 (${selectedAccountIds.length})` }}
           </button>
@@ -644,7 +685,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
             v-if="summary.total > 0"
             class="btn btn-xs"
             title="导出当前筛选范围内的代理资产台账 CSV（含备注、延迟与绑号数，密码脱敏）"
-            @click="exportProxiesCsv"
+            @click="exportProxiesCsv()"
           >
             <FileSpreadsheet class="h-3.5 w-3.5" />
             导出 CSV ({{ filteredProxies.length }})
@@ -684,8 +725,20 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
             {{ tab.l }}
           </button>
         </div>
-        <div class="flex items-center gap-1.5">
-          <div class="relative w-60 max-w-full">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <AppSelect
+            v-model="sortBy"
+            :options="[
+              { value: 'default', label: '默认排序' },
+              { value: 'latency_asc', label: '延迟最低优先' },
+              { value: 'bound_desc', label: '绑号最多优先' },
+              { value: 'bound_asc', label: '绑号最少优先' },
+              { value: 'failed_first', label: '异常失效优先' },
+            ]"
+            size="xs"
+            fit
+          />
+          <div class="relative w-56 max-w-full">
             <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
             <input
               v-model="searchQuery"
@@ -772,12 +825,35 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
           </span>
           <button
             type="button"
+            class="btn btn-primary btn-xs"
+            :disabled="assigning || selectedAccountIds.length === 0"
+            title="仅从当前勾选的代理节点（如某地区/某供应商子集）中按最少绑号均衡分配给账号列表已选账号"
+            @click="assignSelectedAccounts(visibleSelectedProxies.map((p) => p.id))"
+          >
+            <ArrowRightLeft class="h-3 w-3" />
+            {{
+              assigning
+                ? '分配中…'
+                : `仅分此 ${visibleSelectedProxies.length} 节点 → ${selectedAccountIds.length} 号`
+            }}
+          </button>
+          <button
+            type="button"
             class="btn btn-xs"
             :disabled="testing"
             @click="testAll(visibleSelectedProxies.map((p) => p.id))"
           >
             <Activity class="h-3 w-3" />
             批量测速 ({{ visibleSelectedProxies.length }})
+          </button>
+          <button
+            type="button"
+            class="btn btn-xs"
+            title="仅导出当前勾选的代理节点 CSV 台账"
+            @click="exportProxiesCsv(visibleSelectedProxies)"
+          >
+            <FileSpreadsheet class="h-3 w-3" />
+            导出选中
           </button>
           <template v-if="!isAccountScoped">
             <div class="flex items-center gap-1">
@@ -857,7 +933,17 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
                 />
               </td>
               <td>
-                <div class="mono text-xs font-semibold text-[var(--ink)]">{{ p.endpoint }}</div>
+                <div class="group/ep flex items-center gap-1.5">
+                  <span class="mono text-xs font-semibold text-[var(--ink)]">{{ p.endpoint }}</span>
+                  <button
+                    type="button"
+                    class="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--muted)] opacity-55 transition hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] group-hover/ep:opacity-100"
+                    title="复制节点地址（密码已脱敏）"
+                    @click="copyProxyEndpoint(p.endpoint)"
+                  >
+                    <Copy class="h-3 w-3" />
+                  </button>
+                </div>
                 <div class="mt-0.5 text-[11px] text-[var(--muted)]">
                   {{ p.has_auth ? `认证用户: ${p.username || '已设账密'}` : '无账密认证' }}
                 </div>
