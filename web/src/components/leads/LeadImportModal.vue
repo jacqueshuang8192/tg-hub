@@ -100,7 +100,7 @@ async function submitImportLeads() {
     class="modal-backdrop"
     role="dialog"
     aria-modal="true"
-    @click.self="emit('close')"
+    @click.self="!importingLeads && emit('close')"
   >
     <div class="modal-panel w-full max-w-lg space-y-3.5 p-6">
       <div class="flex items-center justify-between gap-2">
@@ -148,7 +148,7 @@ async function submitImportLeads() {
         <div v-for="f in importFailedList" :key="f" class="mono">{{ f }}</div>
       </div>
       <div class="flex justify-end gap-2 pt-1">
-        <button class="btn" @click="emit('close')">关闭</button>
+        <button class="btn" :disabled="importingLeads" @click="emit('close')">关闭</button>
         <button class="btn btn-primary" :disabled="importingLeads" @click="submitImportLeads">
           <Upload class="h-3.5 w-3.5" />
           {{ importingLeads ? '解析导入中…' : '确认解析并入池' }}

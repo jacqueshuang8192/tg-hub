@@ -34,7 +34,7 @@ pub use auto_reply_tasks::{
 pub(crate) use auto_reply_tasks::{
     apply_rule_crm_and_assign_actions, compute_poll_flood_backoff_secs, is_fatal_auto_reply_error,
     is_permanent_group_loss_note, is_pre_startup_dm_message, prune_cooldown_cache,
-    record_auto_reply_rule_hit, should_skip_auto_reply_user,
+    record_auto_reply_rule_hit, run_auto_reply, should_skip_auto_reply_user,
 };
 #[cfg(test)]
 pub(crate) use broadcast_tasks::{
@@ -72,7 +72,7 @@ pub(crate) use relay_tasks::{
 pub use warmup_tasks::{WarmupTaskConfig, prune_warmup_runs_for_accounts};
 #[cfg(test)]
 pub(crate) use warmup_tasks::{
-    clean_channel_username, record_warmup_success_and_maybe_graduate,
+    clean_channel_username, record_warmup_success_and_maybe_graduate, run_warmup,
     should_count_warmup_account_success,
 };
 pub(crate) use warmup_tasks::resolve_warmup_account_ids;

@@ -487,10 +487,14 @@ async fn open_auto_reply_session(
     if cancel.is_cancelled() {
         return Err("任务已取消".into());
     }
-    let lease = mgr
-        .acquire_account_session(acc, settings)
-        .await
-        .map_err(|e| e.to_string())?;
+    let lease = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err("任务已取消".into()),
+        res = mgr.acquire_account_session(acc, settings) => res.map_err(|e| e.to_string())?,
+    };
+    if cancel.is_cancelled() {
+        return Err("任务已取消".into());
+    }
     let mut last_seen = HashMap::new();
     let mut last_seen_groups = HashMap::new();
     let mut dialog_peers: HashMap<i64, PeerRef> = HashMap::new();
@@ -510,7 +514,12 @@ async fn open_auto_reply_session(
         if cancel.is_cancelled() {
             return Err("任务已取消".into());
         }
-        match tokio::time::timeout(Duration::from_secs(15), iter.next()).await {
+        let next_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err("任务已取消".into()),
+            res = tokio::time::timeout(Duration::from_secs(15), iter.next()) => res,
+        };
+        match next_res {
             Ok(Ok(Some(d))) => {
                 scanned += 1;
                 match d.peer() {
@@ -562,7 +571,12 @@ async fn open_auto_reply_session(
         };
         if !last_seen_groups.contains_key(&gt.group_id) {
             let mut m_iter = lease.client().iter_messages(pref).limit(1);
-            match tokio::time::timeout(Duration::from_secs(10), m_iter.next()).await {
+            let gm_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err("任务已取消".into()),
+                res = tokio::time::timeout(Duration::from_secs(10), m_iter.next()) => res,
+            };
+            match gm_res {
                 Ok(Ok(Some(m))) => {
                     last_seen_groups.insert(gt.group_id, m.id());
                 }
@@ -605,7 +619,7 @@ async fn open_auto_reply_session(
 }
 
 /// 运行多账号私聊关键词自动回复后台监听循环。
-pub(super) async fn run_auto_reply(
+pub(crate) async fn run_auto_reply(
     mgr: &Arc<TaskManager>,
     task: &mut TaskRecord,
     cancel: &CancellationToken,
@@ -826,7 +840,12 @@ pub(super) async fn run_auto_reply(
                 if cancel.is_cancelled() {
                     break;
                 }
-                match tokio::time::timeout(Duration::from_secs(15), iter.next()).await {
+                let next_d = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    res = tokio::time::timeout(Duration::from_secs(15), iter.next()) => res,
+                };
+                match next_d {
                     Ok(Ok(Some(dialog))) => {
                         checked += 1;
                         let Peer::User(u) = dialog.peer() else {
@@ -858,9 +877,12 @@ pub(super) async fn run_auto_reply(
                         if mgr.storage.dedup_is_blacklisted(uid).unwrap_or(false) {
                             continue;
                         }
-                        let Ok(Ok(Some(pref))) =
-                            tokio::time::timeout(Duration::from_secs(10), u.to_ref()).await
-                        else {
+                        let pref_res = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break,
+                            res = tokio::time::timeout(Duration::from_secs(10), u.to_ref()) => res,
+                        };
+                        let Ok(Ok(Some(pref))) = pref_res else {
                             continue;
                         };
                         let uname = u.username().unwrap_or_default().to_string();
@@ -892,9 +914,15 @@ pub(super) async fn run_auto_reply(
                                 .max(Utc::now().timestamp() - 300);
                             let mut parts: Vec<(i32, String)> = Vec::new();
                             let mut miter = sess_client.iter_messages(pref).limit(6);
-                            while let Ok(Ok(Some(m))) =
-                                tokio::time::timeout(Duration::from_secs(10), miter.next()).await
-                            {
+                            loop {
+                                let m_next = tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => break,
+                                    res = tokio::time::timeout(Duration::from_secs(10), miter.next()) => res,
+                                };
+                                let Ok(Ok(Some(m))) = m_next else {
+                                    break;
+                                };
                                 if prev > 0 && m.id() <= prev {
                                     break;
                                 }
@@ -909,6 +937,9 @@ pub(super) async fn run_auto_reply(
                                         parts.push((m.id(), t));
                                     }
                                 }
+                            }
+                            if cancel.is_cancelled() {
+                                break;
                             }
                             if parts.is_empty() {
                                 (msg_id, direct_text)
@@ -1141,15 +1172,19 @@ pub(super) async fn run_auto_reply(
 
                 // 模拟真人阅读与打字延迟（可选发送正在输入状态）
                 if cfg.simulate_typing {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        sess_client.invoke(&tl::functions::messages::SetTyping {
-                            peer: peer_ref.into(),
-                            top_msg_id: None,
-                            action: tl::enums::SendMessageAction::SendMessageTypingAction,
-                        }),
-                    )
-                    .await;
+                    let typing_req = tl::functions::messages::SetTyping {
+                        peer: peer_ref.into(),
+                        top_msg_id: None,
+                        action: tl::enums::SendMessageAction::SendMessageTypingAction,
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            sess_client.invoke(&typing_req),
+                        ) => {}
+                    }
                 }
                 let delay = pick_interval(cfg.reply_delay_secs, cfg.reply_delay_max);
                 if delay > 0 {
@@ -1496,7 +1531,11 @@ pub(super) async fn run_auto_reply(
                             &rule.id,
                             now_ts,
                         );
-                        let _ = mark_dialog_read(&sess_client, peer_ref).await;
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {}
+                            _ = mark_dialog_read(&sess_client, peer_ref) => {}
+                        }
                         let prev_lead_opt = mgr
                             .storage
                             .get_lead_by_user_id(uid)
@@ -1660,9 +1699,12 @@ pub(super) async fn run_auto_reply(
                         Some(w) => w,
                         None => {
                             let mut init_iter = sess_client.iter_messages(g_peer).limit(1);
-                            match tokio::time::timeout(Duration::from_secs(10), init_iter.next())
-                                .await
-                            {
+                            let init_res = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => break 'group_loop,
+                                res = tokio::time::timeout(Duration::from_secs(10), init_iter.next()) => res,
+                            };
+                            match init_res {
                                 Ok(Ok(Some(m))) => {
                                     sess.last_seen_groups.insert(gt.group_id, m.id());
                                     continue;
@@ -1745,7 +1787,12 @@ pub(super) async fn run_auto_reply(
                     let mut group_perm_lost: Option<String> = None;
                     let mut group_poll_flood_secs: Option<u64> = None;
                     loop {
-                        match tokio::time::timeout(Duration::from_secs(12), g_iter.next()).await {
+                        let g_next = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break 'group_loop,
+                            res = tokio::time::timeout(Duration::from_secs(12), g_iter.next()) => res,
+                        };
+                        match g_next {
                             Ok(Ok(Some(m))) => {
                                 let mid = m.id();
                                 if mid > max_mid {
@@ -2526,6 +2573,9 @@ pub(super) async fn run_auto_reply(
                             break;
                         }
                         Err(err_str) => {
+                            if cancel.is_cancelled() {
+                                break;
+                            }
                             mgr.record_account_runtime_issue_from_note(&standby_acc.id, &err_str);
                             mgr.append_log(
                                 &standby_acc.phone,

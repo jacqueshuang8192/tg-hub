@@ -21,10 +21,6 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{ (e: 'close'): void }>()
-useEscapeKey(
-  () => props.open,
-  () => emit('close'),
-)
 
 const fuName = ref('每日沉默线索自动追单')
 const fuKind = ref<'daily' | 'once'>('daily')
@@ -47,6 +43,19 @@ const fuText = ref('')
 const fuSimulateTyping = ref(true)
 const fuStandbyTag = ref('')
 const fuSaving = ref(false)
+
+useEscapeKey(
+  () => props.open && !fuSaving.value,
+  () => emit('close'),
+)
+
+watch(fuKind, (kind) => {
+  if (kind === 'once' && !fuRunAt.value.trim()) {
+    const next = new Date(Date.now() + 30 * 60000)
+    const pad = (n: number) => String(n).padStart(2, '0')
+    fuRunAt.value = `${next.getFullYear()}-${pad(next.getMonth() + 1)}-${pad(next.getDate())}T${pad(next.getHours())}:${pad(next.getMinutes())}`
+  }
+})
 
 const WEEKDAY_LABELS: Record<number, string> = { 1: '一', 2: '二', 3: '三', 4: '四', 5: '五', 6: '六', 7: '日' }
 const isAccountScoped = computed(
@@ -106,7 +115,14 @@ function toggleFuAccountTag(tag: string) {
 }
 
 async function submitFollowupSchedule() {
+  if (fuSaving.value) return
   if (!fuName.value.trim()) return toast('请填写追单计划名称', 'error')
+  if (fuKind.value === 'once' && !fuRunAt.value.trim()) {
+    return toast('请选择单次执行时间', 'error')
+  }
+  if (fuKind.value === 'daily' && !fuDailyTime.value.trim()) {
+    return toast('请选择每日执行时刻', 'error')
+  }
   if (!fuText.value.trim()) return toast('请填写沉默追单唤醒话术', 'error')
   if (isAccountScoped.value && fuAccountTags.value.size === 0) {
     return toast('标签隔离模式下请至少选择 1 个授权发送号标签', 'error')
@@ -177,7 +193,7 @@ async function submitFollowupSchedule() {
     class="modal-backdrop"
     role="dialog"
     aria-modal="true"
-    @click.self="emit('close')"
+    @click.self="!fuSaving && emit('close')"
   >
     <div class="modal-panel max-h-[90dvh] w-full max-w-xl space-y-3.5 overflow-y-auto p-6">
       <div>
@@ -367,7 +383,7 @@ async function submitFollowupSchedule() {
       </div>
 
       <div class="flex justify-end gap-2 pt-1">
-        <button class="btn" @click="emit('close')">取消</button>
+        <button class="btn" :disabled="fuSaving" @click="emit('close')">取消</button>
         <button class="btn btn-primary" :disabled="fuSaving" @click="submitFollowupSchedule">
           <CalendarClock class="h-3.5 w-3.5" />
           {{ fuSaving ? '保存中…' : '创建定时追单计划' }}

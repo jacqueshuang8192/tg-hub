@@ -319,7 +319,7 @@ pub fn should_count_warmup_account_success(
 }
 
 /// 执行批量自动化养号任务（支持多号并发、随机频道抽样、概率点赞、浏览已加群、P2P 互聊、断点续跑与每日定时调度）。
-pub(super) async fn run_warmup(
+pub(crate) async fn run_warmup(
     mgr: &Arc<TaskManager>,
     task: &mut TaskRecord,
     skip_keys: &HashSet<String>,
@@ -416,7 +416,12 @@ pub(super) async fn run_warmup(
         let cancel = cancel.clone();
 
         handles.push(tokio::spawn(async move {
-            let Ok(_permit) = sem.acquire_owned().await else {
+            let permit_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                res = sem.acquire_owned() => res,
+            };
+            let Ok(_permit) = permit_res else {
                 return;
             };
             if cancel.is_cancelled() {

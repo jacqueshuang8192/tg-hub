@@ -30735,3 +30735,153 @@ async fn test_r182_growth_ops_and_relay_cancel_fast_exit() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r183_auto_reply_and_warmup_cancel_fast_exit() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::models::{AccountConnection, AccountRecord, TaskKind, TaskRecord};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::{
+        AutoReplyTaskConfig, WarmupTaskConfig, run_auto_reply, run_warmup,
+    };
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_r183_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = now_str();
+    storage
+        .upsert_account(&AccountRecord {
+            id: "acc-r183".into(),
+            phone: "+1555000183".into(),
+            name: "R183".into(),
+            username: "r183_user".into(),
+            about: None,
+            status: "可用".into(),
+            remark: String::new(),
+            tags: vec![],
+            session_path: tmp.join("missing.session").to_string_lossy().into_owned(),
+            json_path: tmp.join("missing.json").to_string_lossy().into_owned(),
+            is_master: false,
+            connection: AccountConnection::default(),
+            fingerprint: Default::default(),
+            restriction_status: String::new(),
+            restriction_checked_at: String::new(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let mgr = Arc::new(TaskManager::new(
+        Arc::clone(&storage),
+        tmp.join("uploads"),
+        history_pool,
+        sse_tx,
+    ));
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    // 1. run_auto_reply 预取消立即返回「已停止」且不误标账号异常
+    let ar_cfg = AutoReplyTaskConfig {
+        account_ids: vec!["acc-r183".into()],
+        rule_ids: vec![],
+        poll_interval_secs: 10,
+        reply_delay_secs: 2,
+        reply_delay_max: None,
+        skip_bots: true,
+        auto_save_lead: false,
+        lead_tag: String::new(),
+        active_start: None,
+        active_end: None,
+        simulate_typing: false,
+        standby_tag: String::new(),
+        group_targets: vec![],
+    };
+    let mut ar_task = TaskRecord {
+        id: "task-r183-ar".into(),
+        name: "R183自动回复".into(),
+        kind: TaskKind::AutoReply,
+        status: "执行中".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 0,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::to_value(&ar_cfg).unwrap(),
+        stats: serde_json::json!({}),
+    };
+    storage.create_task(&ar_task).unwrap();
+    run_auto_reply(&mgr, &mut ar_task, &cancel).await;
+    assert_eq!(ar_task.status, "已停止");
+
+    // 2. run_warmup 预取消立即返回「已停止」且不误标账号异常
+    let wu_cfg = WarmupTaskConfig {
+        account_ids: vec!["acc-r183".into()],
+        account_tags: vec![],
+        channel_links: vec!["@telegram".into()],
+        channels_per_run: 1,
+        read_messages: true,
+        send_reactions: false,
+        reaction_probability: 0,
+        reaction_emojis: vec![],
+        browse_joined_groups: false,
+        save_note_to_self: false,
+        self_messages: vec![],
+        enable_p2p_chat: false,
+        p2p_messages: vec![],
+        concurrency: 1,
+        action_interval_min: 4,
+        action_interval_max: 10,
+        account_interval: 5,
+        graduate_after_runs: 0,
+        graduate_remove_tag: String::new(),
+        graduate_add_tag: String::new(),
+    };
+    let mut wu_task = TaskRecord {
+        id: "task-r183-wu".into(),
+        name: "R183养号".into(),
+        kind: TaskKind::Warmup,
+        status: "执行中".into(),
+        created_at: now.clone(),
+        updated_at: now,
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 1,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::to_value(&wu_cfg).unwrap(),
+        stats: serde_json::json!({}),
+    };
+    storage.create_task(&wu_task).unwrap();
+    run_warmup(&mgr, &mut wu_task, &HashSet::new(), &cancel).await;
+    assert_eq!(wu_task.status, "已停止");
+
+    let acc_after = storage.get_account("acc-r183").unwrap().unwrap();
+    assert_eq!(acc_after.status, "可用");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

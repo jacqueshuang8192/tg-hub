@@ -137,8 +137,8 @@ useEscapeKey(
   () => Boolean(showLeadTagModal.value || editingNoteLead.value || poolActionsMenuOpen.value),
   () => {
     if (poolActionsMenuOpen.value) poolActionsMenuOpen.value = false
-    else if (showLeadTagModal.value) showLeadTagModal.value = false
-    else editingNoteLead.value = null
+    else if (showLeadTagModal.value && !manageLeadTagBusy.value) showLeadTagModal.value = false
+    else if (editingNoteLead.value && !savingNote.value) editingNoteLead.value = null
   },
 )
 
@@ -1802,7 +1802,7 @@ function activityBadgeClass(label?: string): string {
       class="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      @click.self="editingNoteLead = null"
+      @click.self="!savingNote && (editingNoteLead = null)"
     >
       <div class="modal-panel w-full max-w-md space-y-3.5 p-6">
         <h3 class="text-[15px] font-semibold text-[var(--ink)]">
@@ -1822,7 +1822,7 @@ function activityBadgeClass(label?: string): string {
           ></textarea>
         </div>
         <div class="flex justify-end gap-2 pt-1">
-          <button class="btn" @click="editingNoteLead = null">取消</button>
+          <button class="btn" :disabled="savingNote" @click="editingNoteLead = null">取消</button>
           <button class="btn btn-primary" :disabled="savingNote" @click="saveNoteEditor">
             {{ savingNote ? '保存中…' : '保存' }}
           </button>
@@ -1836,7 +1836,7 @@ function activityBadgeClass(label?: string): string {
       class="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      @click.self="showLeadTagModal = false"
+      @click.self="!manageLeadTagBusy && (showLeadTagModal = false)"
     >
       <div class="modal-panel w-full max-w-lg space-y-4 p-6">
         <div class="flex items-start justify-between gap-2">
@@ -1846,7 +1846,7 @@ function activityBadgeClass(label?: string): string {
               跨全库（不限当前页 500 条）一键重命名、合并重复线索标签或清空过期活动标签；改名时支持同步更新自动回复入池标签与定时追单筛选。
             </p>
           </div>
-          <button type="button" class="btn btn-ghost btn-xs" @click="showLeadTagModal = false">
+          <button type="button" class="btn btn-ghost btn-xs" :disabled="manageLeadTagBusy" @click="showLeadTagModal = false">
             <X class="h-4 w-4" />
           </button>
         </div>
@@ -1967,7 +1967,7 @@ function activityBadgeClass(label?: string): string {
         </template>
 
         <div class="flex justify-end">
-          <button type="button" class="btn btn-sm" @click="showLeadTagModal = false">关闭</button>
+          <button type="button" class="btn btn-sm" :disabled="manageLeadTagBusy" @click="showLeadTagModal = false">关闭</button>
         </div>
       </div>
     </div>
