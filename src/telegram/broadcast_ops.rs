@@ -459,6 +459,13 @@ pub async fn send_document_with_cache(
     Ok((sent.id(), sent.media()))
 }
 
+/// 构造 Telegram 慢速模式（`SLOWMODE_WAIT`）限流桶键：
+/// Telegram 对论坛超级群的慢速冷却按整个群组 `group_id` 统一计数而非分话题独立计数，
+/// 因此同群不同话题必须共享同一慢速桶，避免连续向同群多话题发信直接撞上 `SLOWMODE_WAIT`。
+pub(crate) fn broadcast_slowmode_target_key(group_id: i64) -> String {
+    group_id.to_string()
+}
+
 /// Send one broadcast message to `target_peer`, honoring server waits, rich text formatting,
 /// multi-text & multi-image/document pool rotation with `copy_media` reuse, forum topics (`topic_id`),
 /// drop-author forwarding, and optional auto-leaving.
@@ -510,10 +517,7 @@ where
         };
     }
 
-    let tkey = match topic_id {
-        Some(tid) => format!("{}:{tid}", info.id),
-        None => info.id.to_string(),
-    };
+    let tkey = broadcast_slowmode_target_key(info.id);
 
     let chosen_photo: Option<(usize, &str, &[u8])> =
         if content.kind == "photo" || content.kind == "document" {

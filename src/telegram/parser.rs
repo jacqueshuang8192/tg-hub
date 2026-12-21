@@ -43,7 +43,7 @@ pub fn parse_group_targets(text: &str) -> AppResult<Vec<GroupTarget>> {
 
     for (idx, raw) in split_re
         .split(&cleaned)
-        .map(str::trim)
+        .map(|s| s.trim().trim_matches('"').trim_matches('\'').trim())
         .filter(|s| !s.is_empty())
         .enumerate()
     {
@@ -95,17 +95,26 @@ fn parse_single_target(
         };
         match host.as_str() {
             "join" => {
-                if let Some(inv) = qp("invite").filter(|s| token_re.is_match(s)) {
+                if let Some(inv) = qp("invite")
+                    .map(|s| s.trim().trim_start_matches('+').to_string())
+                    .filter(|s| token_re.is_match(s))
+                {
                     return Ok(make_target(GroupTargetKind::Invite, &inv));
                 }
             }
             "addlist" => {
-                if let Some(slug) = qp("slug").filter(|s| token_re.is_match(s)) {
+                if let Some(slug) = qp("slug")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| token_re.is_match(s))
+                {
                     return Ok(make_target(GroupTargetKind::Folder, &slug));
                 }
             }
             "resolve" => {
-                if let Some(dom) = qp("domain").filter(|s| username_re.is_match(s)) {
+                if let Some(dom) = qp("domain")
+                    .map(|s| s.trim().trim_start_matches('@').to_string())
+                    .filter(|s| username_re.is_match(s))
+                {
                     return Ok(make_target(GroupTargetKind::Public, &dom));
                 }
             }
@@ -163,8 +172,14 @@ fn parse_single_target(
                     return Ok(make_target(GroupTargetKind::Public, first));
                 }
             }
-            ["joinchat", hash] if token_re.is_match(hash) => {
-                return Ok(make_target(GroupTargetKind::Invite, hash));
+            ["joinchat", hash] => {
+                let clean_hash = hash.trim_start_matches('+');
+                if token_re.is_match(clean_hash) {
+                    return Ok(make_target(GroupTargetKind::Invite, clean_hash));
+                }
+                return Err(AppError::bad_request(format!(
+                    "第 {line_no} 行请填写有效的群组邀请链接。"
+                )));
             }
             ["addlist", slug] if token_re.is_match(slug) => {
                 return Ok(make_target(GroupTargetKind::Folder, slug));

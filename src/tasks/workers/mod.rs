@@ -20,6 +20,8 @@ mod warmup_tasks;
 #[cfg(test)]
 pub(crate) use account_tasks::{restriction_check_final_status, seed_username_check_state};
 #[cfg(test)]
+pub(crate) use group_tasks::sync_groups_item_outcome;
+#[cfg(test)]
 pub(crate) use profile_tasks::profile_edit_summary_state;
 
 pub use auto_reply_tasks::{

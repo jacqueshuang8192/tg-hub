@@ -23095,3 +23095,82 @@ fn test_round135_schedule_rbac_account_merge_disable_release_and_relay_preview()
     assert!(fitted.encode_utf16().count() <= 1024);
     assert!(fitted.ends_with(footer));
 }
+
+#[test]
+fn test_round136_sync_groups_slowmode_bucket_deeplink_and_lead_phone_search() {
+    use crate::models::{GroupTargetKind, LeadPoolEntry};
+    use crate::storage::Storage;
+    use crate::tasks::workers::sync_groups_item_outcome;
+    use crate::telegram::broadcast_ops::broadcast_slowmode_target_key;
+    use crate::telegram::parser::parse_group_targets;
+
+    // 1. sync_groups_item_outcome：取消不覆盖旧缓存且记为未完成；中途超时保留已有完整缓存并记为失败以支持重跑
+    let (st_cancel, _, save_cancel) = sync_groups_item_outcome(false, true, 5, "读取已停止", true);
+    assert_eq!(st_cancel, "未完成");
+    assert!(!save_cancel);
+
+    let (st_part_keep, note_keep, save_keep) =
+        sync_groups_item_outcome(false, false, 3, "读取群组列表超时", true);
+    assert_eq!(st_part_keep, "失败");
+    assert!(!save_keep);
+    assert!(note_keep.contains("保留原有完整缓存"));
+
+    let (st_part_fresh, _, save_fresh) =
+        sync_groups_item_outcome(false, false, 3, "读取群组列表超时", false);
+    assert_eq!(st_part_fresh, "失败");
+    assert!(save_fresh);
+
+    let (st_ok, _, save_ok) = sync_groups_item_outcome(true, false, 28, "读取完成", true);
+    assert_eq!(st_ok, "成功");
+    assert!(save_ok);
+
+    // 2. 论坛超级群慢速模式桶统一按群组 group_id 聚合（不按子话题拆分绕过）
+    assert_eq!(broadcast_slowmode_target_key(-1001234567890), "-1001234567890");
+
+    // 3. parse_group_targets 兼容带 + 前缀的 tg://join / joinchat、带 @ 的 tg://resolve 及 CSV 引号包裹
+    let targets = parse_group_targets(
+        "\"tg://join?invite=+AbCdEf123\"\n'tg://resolve?domain=@demo_group'\nhttps://t.me/joinchat/+XyZ987\n",
+    )
+    .unwrap();
+    assert_eq!(targets.len(), 3);
+    assert_eq!(targets[0].kind, GroupTargetKind::Invite);
+    assert_eq!(targets[0].value, "AbCdEf123");
+    assert_eq!(targets[1].kind, GroupTargetKind::Public);
+    assert_eq!(targets[1].value, "demo_group");
+    assert_eq!(targets[2].kind, GroupTargetKind::Invite);
+    assert_eq!(targets[2].value, "XyZ987");
+
+    // 4. 线索池 list_leads 搜索支持按 phone 手机号精确/模糊检索
+    let dir = std::env::temp_dir().join(format!("tg_r136_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&dir);
+    let storage = Storage::open(
+        dir.join("panel.sqlite3"),
+        dir.join("dedup.sqlite3"),
+        dir.join("logs.jsonl"),
+    )
+    .unwrap();
+    storage
+        .upsert_leads(&[LeadPoolEntry {
+            user_id: 900136,
+            username: "lead_alpha".into(),
+            name: "Alpha".into(),
+            phone: "+447700900136".into(),
+            source_group: "UK Group".into(),
+            source: "scrape".into(),
+            last_seen_label: "近期在线".into(),
+            is_premium: false,
+            tag: "UK".into(),
+            status: "new".into(),
+            note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: String::new(),
+            last_variant: String::new(),
+            created_at: "2026-01-01 00:00:00".into(),
+            updated_at: "2026-01-01 00:00:00".into(),
+        }])
+        .unwrap();
+    let found = storage.list_leads(None, None, Some("7700900136"), 50).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].user_id, 900136);
+    let _ = std::fs::remove_dir_all(&dir);
+}

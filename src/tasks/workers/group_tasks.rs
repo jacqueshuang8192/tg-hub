@@ -270,6 +270,19 @@ pub(super) async fn run_join_groups(
                 .await;
 
                 if state == "已停止" {
+                    mgr.record_item(
+                        &task_id,
+                        &key,
+                        seq,
+                        &label,
+                        &target.label,
+                        "未完成",
+                        "加群任务已手动停止，点击「继续」可续跑",
+                    );
+                    let mut t = lock_or_recover(&task_lock);
+                    t.hold_until = 0.0;
+                    mgr.recount_task_from_items(&mut t);
+                    mgr.save_task_snapshot(&mut t);
                     break;
                 }
 
@@ -624,6 +637,16 @@ pub(super) async fn run_leave_groups(
             .await;
             task.countdown.clear();
             if state == "已停止" {
+                mgr.record_item(
+                    &task.id,
+                    &key,
+                    idx as i64,
+                    &t.account_label,
+                    &t.group_title,
+                    "未完成",
+                    "退群任务已手动停止，点击「继续」可续跑",
+                );
+                mgr.recount_task_from_items(task);
                 if !left_group_ids.is_empty() {
                     prune_left_groups_cache(mgr, &aid, &left_group_ids);
                 }
@@ -789,6 +812,43 @@ pub(super) async fn run_mute_archive(mgr: &TaskManager, task: &mut TaskRecord, c
 
 // ---------- 8. Batch Sync Joined Groups Cache ----------
 
+/// 计算批量同步已加群缓存单账号落库与明细判定策略：
+/// - 任务被手动停止时不覆盖旧缓存并标记「未完成」，以便断点续跑补齐该号；
+/// - 完整读取（`complete == true`）直接覆盖本地缓存并标记「成功」；
+/// - 读取中途因超时/网络中断不完整（`complete == false`）时标记「失败」（支持一键重跑失败），
+///   且若该号原本已有一份完整缓存，则保留旧完整缓存避免被少量残缺列表覆盖。
+pub(crate) fn sync_groups_item_outcome(
+    complete: bool,
+    cancelled: bool,
+    count: usize,
+    note: &str,
+    had_complete_cache: bool,
+) -> (&'static str, String, bool) {
+    if cancelled || (!complete && note == "读取已停止") {
+        return (
+            "未完成",
+            "同步已手动停止，保留原有已加群缓存（点击「继续」可续跑）".to_string(),
+            false,
+        );
+    }
+    if complete {
+        return ("成功", format!("已缓存 {count} 个群组/频道（{note}）"), true);
+    }
+    if had_complete_cache {
+        (
+            "失败",
+            format!("同步未完成（{note}，本次仅读到 {count} 个），已保留原有完整缓存防数据残缺"),
+            false,
+        )
+    } else {
+        (
+            "失败",
+            format!("同步未完成（{note}，已暂存部分缓存 {count} 个，建议重跑失败补齐）"),
+            count > 0,
+        )
+    }
+}
+
 /// 批量并发同步指定账号的已加群/频道列表至本地缓存（常用于夜间定时刷新跨账号群组资产库）。
 pub(super) async fn run_sync_groups(
     mgr: &Arc<TaskManager>,
@@ -900,12 +960,37 @@ pub(super) async fn run_sync_groups(
             match res {
                 Ok((complete, note, groups)) => {
                     let count = groups.len();
-                    let _ = mgr
+                    let had_complete_cache = mgr
                         .storage
-                        .save_joined_groups(&acc.id, complete, &note, &groups);
-                    let detail = format!("已缓存 {count} 个群组/频道（{note}）");
-                    mgr.record_item(&task_id, &item_key, seq, &label, "已加群缓存", "成功", &detail);
-                    mgr.append_log(&acc.phone, "同步已加群缓存", "成功", &detail);
+                        .get_joined_groups_cache(&acc.id)
+                        .ok()
+                        .flatten()
+                        .map(|(_, prev_complete, _, prev_groups)| {
+                            prev_complete && !prev_groups.is_empty()
+                        })
+                        .unwrap_or(false);
+                    let (item_state, detail, should_save) = sync_groups_item_outcome(
+                        complete,
+                        cancel.is_cancelled(),
+                        count,
+                        &note,
+                        had_complete_cache,
+                    );
+                    if should_save {
+                        let _ = mgr
+                            .storage
+                            .save_joined_groups(&acc.id, complete, &note, &groups);
+                    }
+                    mgr.record_item(
+                        &task_id,
+                        &item_key,
+                        seq,
+                        &label,
+                        "已加群缓存",
+                        item_state,
+                        &detail,
+                    );
+                    mgr.append_log(&acc.phone, "同步已加群缓存", item_state, &detail);
                 }
                 Err(err_msg) => {
                     mgr.record_account_runtime_issue_from_note(&acc.id, &err_msg);

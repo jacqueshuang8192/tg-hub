@@ -131,7 +131,8 @@ async function saveEditedSchedule() {
     return toast('请选择每日触发时间', 'error')
   }
   const hasExplicitAccountIds =
-    Array.isArray(job.payload?.account_ids) && job.payload.account_ids.length > 0
+    (Array.isArray(job.payload?.account_ids) && job.payload.account_ids.length > 0) ||
+    (Array.isArray(job.payload?.sender_account_ids) && job.payload.sender_account_ids.length > 0)
   if (
     isAccountScoped.value &&
     supportsDynamicTags(job.job_type) &&

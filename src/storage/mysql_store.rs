@@ -2102,9 +2102,9 @@ impl MysqlStore {
         if let Some(kw) = q.map(str::trim).filter(|s| !s.is_empty()) {
             let pat = escape_like_pattern(kw);
             sql.push_str(
-                " AND (CAST(user_id AS CHAR) LIKE ? ESCAPE '!' OR username LIKE ? ESCAPE '!' OR name LIKE ? ESCAPE '!' OR source_group LIKE ? ESCAPE '!' OR tag LIKE ? ESCAPE '!' OR note LIKE ? ESCAPE '!' OR last_variant LIKE ? ESCAPE '!')",
+                " AND (CAST(user_id AS CHAR) LIKE ? ESCAPE '!' OR username LIKE ? ESCAPE '!' OR name LIKE ? ESCAPE '!' OR phone LIKE ? ESCAPE '!' OR source_group LIKE ? ESCAPE '!' OR tag LIKE ? ESCAPE '!' OR note LIKE ? ESCAPE '!' OR last_variant LIKE ? ESCAPE '!')",
             );
-            for _ in 0..7 {
+            for _ in 0..8 {
                 params.push(pat.clone().into());
             }
         }

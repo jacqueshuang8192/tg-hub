@@ -15,8 +15,8 @@ use crate::models::{BroadcastTarget, DailyQuotaKind, TaskRecord};
 use crate::scheduler::{is_within_active_window, seconds_until_window_start};
 use crate::tasks::TaskManager;
 use crate::telegram::broadcast_ops::{
-    ResolvedForward, SendOutcome, preload_content_images, resolve_forward_source,
-    send_broadcast_item,
+    ResolvedForward, SendOutcome, broadcast_slowmode_target_key, preload_content_images,
+    resolve_forward_source, send_broadcast_item,
 };
 use crate::telegram::group_ops::load_dialog_map;
 use crate::telegram::history_ops::AccountSessionLease;
@@ -1235,10 +1235,7 @@ pub(super) async fn run_broadcast(
                         mgr.save_task_snapshot(&mut t);
                         continue;
                     }
-                    let slow_tkey = match target.topic_id {
-                        Some(tid) => format!("{}:{tid}", target.group_id),
-                        None => target.group_id.to_string(),
-                    };
+                    let slow_tkey = broadcast_slowmode_target_key(target.group_id);
                     let rem = mgr.limiter.slowmode_remaining_secs(&aid, &slow_tkey);
                     let still_too_long = max_inline_slowmode.is_some_and(|cap| rem > cap);
                     if still_too_long {
