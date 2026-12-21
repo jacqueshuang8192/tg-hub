@@ -35445,3 +35445,122 @@ fn test_r206_auth_fail_closed_webhook_bounds_and_autodelete_zero_gid() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r207_csrf_xfh_rightmost_trust_and_scheduled_job_runtime_clamps() {
+    use std::sync::Arc;
+
+    use axum::http::{HeaderMap, HeaderValue, Method, header};
+
+    use crate::api::is_csrf_request_allowed;
+    use crate::models::{AccountConnection, AccountRecord, ScheduledJob, SseEvent};
+    use crate::scheduler::execute_scheduled_job;
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. CSRF X-Forwarded-Host trusts rightmost proxy-appended host, rejecting spoofed leftmost host
+    let mut spoofed = HeaderMap::new();
+    spoofed.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+    spoofed.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example.com"));
+    spoofed.insert(
+        "x-forwarded-host",
+        HeaderValue::from_static("evil.example.com, real-panel.example.com"),
+    );
+    assert!(
+        !is_csrf_request_allowed(&Method::POST, &spoofed, true),
+        "leftmost client-spoofed X-Forwarded-Host must not satisfy CSRF check"
+    );
+
+    let mut legit = HeaderMap::new();
+    legit.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+    legit.insert(header::ORIGIN, HeaderValue::from_static("https://real-panel.example.com"));
+    legit.insert(
+        "x-forwarded-host",
+        HeaderValue::from_static("spoof.example.com, real-panel.example.com"),
+    );
+    assert!(
+        is_csrf_request_allowed(&Method::POST, &legit, true),
+        "rightmost proxy-appended X-Forwarded-Host must satisfy CSRF check"
+    );
+
+    // 2. Scheduled warmup job clamps extreme concurrency & interval bounds at dispatch time
+    let tmp = std::env::temp_dir().join(format!(
+        "tg-hub-r207-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = crate::storage::now_str();
+    let acc = AccountRecord {
+        id: "acc-r207".into(),
+        session_path: tmp.join("acc.session").to_string_lossy().to_string(),
+        json_path: tmp.join("acc.json").to_string_lossy().to_string(),
+        phone: "+8613800000207".into(),
+        fingerprint: "fp207".into(),
+        name: "R207".into(),
+        username: String::new(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec![],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_account(&acc).unwrap();
+
+    let (sse_tx, _) = tokio::sync::broadcast::channel::<SseEvent>(16);
+    let pool = Arc::new(HistoryClientPool::new());
+    let mgr = TaskManager::new(Arc::clone(&st), tmp.join("uploads"), pool, sse_tx);
+
+    let extreme_job = ScheduledJob {
+        id: "job-r207-warmup".into(),
+        name: "极端参数养号".into(),
+        job_type: "warmup".into(),
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "09:00".into(),
+        enabled: true,
+        payload: serde_json::json!({
+            "account_ids": ["acc-r207"],
+            "channel_links": ["@telegram"],
+            "read_messages": true,
+            "concurrency": 999,
+            "action_interval_min": 999_999,
+            "action_interval_max": 1,
+            "account_interval": 999_999
+        }),
+        last_run_at: String::new(),
+        last_status: String::new(),
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    st.upsert_scheduled_job(&extreme_job).unwrap();
+    let msg = execute_scheduled_job(&extreme_job, &st, &mgr, true).unwrap();
+    assert!(msg.contains("已启动养号任务"));
+    mgr.stop_all();
+    let _ = mgr.wait_all_stopped(std::time::Duration::from_secs(3)).await;
+
+    let tasks = st.list_tasks(None).unwrap();
+    let created = tasks.first().unwrap();
+    assert_eq!(created.config["concurrency"], 5);
+    assert_eq!(created.config["action_interval_min"], 3600);
+    assert_eq!(created.config["action_interval_max"], 3600);
+    assert_eq!(created.config["account_interval"], 86_400);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

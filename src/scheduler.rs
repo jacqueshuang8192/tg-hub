@@ -519,7 +519,13 @@ pub fn spawn_scheduler(
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                let due_deletes = pop_due_auto_deletes(&storage, chrono::Utc::now().timestamp(), 24);
+                let st_pop = Arc::clone(&storage);
+                let now_ts = chrono::Utc::now().timestamp();
+                let due_deletes = tokio::task::spawn_blocking(move || {
+                    pop_due_auto_deletes(&st_pop, now_ts, 24)
+                })
+                .await
+                .unwrap_or_default();
                 if due_deletes.is_empty() {
                     auto_delete_running.store(false, Ordering::Release);
                 } else {
@@ -730,19 +736,26 @@ pub fn spawn_scheduler(
                 }
             }
 
-            // 2. Check due scheduled jobs
-            if let Ok(jobs) = storage.list_scheduled_jobs() {
-                let now_dt = Local::now().naive_local();
-                let today_str = now_dt.format("%Y-%m-%d").to_string();
-                let now_hm = now_dt.format("%H:%M").to_string();
-                for job in jobs {
-                    if !job.enabled {
-                        continue;
+            // 2. Check due scheduled jobs (offloaded to blocking pool so MySQL/SQLite scans never stall Tokio)
+            {
+                let st_jobs = Arc::clone(&storage);
+                let tasks_jobs = Arc::clone(&tasks);
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(jobs) = st_jobs.list_scheduled_jobs() {
+                        let now_dt = Local::now().naive_local();
+                        let today_str = now_dt.format("%Y-%m-%d").to_string();
+                        let now_hm = now_dt.format("%H:%M").to_string();
+                        for job in jobs {
+                            if !job.enabled {
+                                continue;
+                            }
+                            if is_job_due(&job, now_dt, &today_str, &now_hm) {
+                                let _ = execute_scheduled_job(&job, &st_jobs, &tasks_jobs, false);
+                            }
+                        }
                     }
-                    if is_job_due(&job, now_dt, &today_str, &now_hm) {
-                        let _ = execute_scheduled_job(&job, &storage, &tasks, false);
-                    }
-                }
+                })
+                .await;
             }
 
             // 2.5 每 5 分钟巡检临时双向受限已到期的账号，自动拉起 @SpamBot 复检恢复健康态
@@ -754,44 +767,59 @@ pub fn spawn_scheduler(
                 let now_inst = Instant::now();
                 expiry_recheck_cooldown
                     .retain(|_, ts| now_inst.duration_since(*ts) < Duration::from_secs(7200));
-                if let Ok(accounts) = storage.list_accounts() {
+                let cooled_ids: HashSet<String> = expiry_recheck_cooldown.keys().cloned().collect();
+                let st_exp = Arc::clone(&storage);
+                let tasks_exp = Arc::clone(&tasks);
+                let triggered_ids = tokio::task::spawn_blocking(move || -> Vec<String> {
+                    let Ok(accounts) = st_exp.list_accounts() else {
+                        return Vec::new();
+                    };
                     let now_dt = Local::now().naive_local();
                     let due_ids: Vec<String> = find_expired_restricted_accounts(&accounts, now_dt)
                         .into_iter()
-                        .filter(|id| !expiry_recheck_cooldown.contains_key(id))
+                        .filter(|id| !cooled_ids.contains(id))
                         .collect();
-                    if !due_ids.is_empty() {
-                        // 若当前已有双向体检任务在运行则等下一周期，避免重入撞号
-                        let has_running_check = tasks.running_ids().into_iter().any(|rid| {
-                            storage
-                                .get_task(&rid)
-                                .ok()
-                                .flatten()
-                                .map(|t| t.kind == TaskKind::RestrictionCheck)
-                                .unwrap_or(false)
-                        });
-                        if !has_running_check {
-                            let total = due_ids.len();
-                            let cfg = AccountIdsTaskConfig {
-                                account_ids: due_ids.clone(),
-                                interval: 5,
-                                concurrency: 2,
-                            };
-                            if let Ok(cfg_val) = serde_json::to_value(cfg) {
-                                if let Ok(t) = tasks.start_task(
-                                    format!("[自动复检] 临时限制到期核验 ({total} 号)"),
-                                    TaskKind::RestrictionCheck,
-                                    cfg_val,
-                                    total,
-                                ) {
-                                    for id in due_ids {
-                                        expiry_recheck_cooldown.insert(id, now_inst);
-                                    }
-                                    info!("auto-triggered restriction expiry recheck task {} for {} account(s)", t.id, total);
-                                }
-                            }
+                    if due_ids.is_empty() {
+                        return Vec::new();
+                    }
+                    // 若当前已有双向体检任务在运行则等下一周期，避免重入撞号
+                    let has_running_check = tasks_exp.running_ids().into_iter().any(|rid| {
+                        st_exp
+                            .get_task(&rid)
+                            .ok()
+                            .flatten()
+                            .map(|t| t.kind == TaskKind::RestrictionCheck)
+                            .unwrap_or(false)
+                    });
+                    if has_running_check {
+                        return Vec::new();
+                    }
+                    let total = due_ids.len();
+                    let cfg = AccountIdsTaskConfig {
+                        account_ids: due_ids.clone(),
+                        interval: 5,
+                        concurrency: 2,
+                    };
+                    if let Ok(cfg_val) = serde_json::to_value(cfg) {
+                        if let Ok(t) = tasks_exp.start_task(
+                            format!("[自动复检] 临时限制到期核验 ({total} 号)"),
+                            TaskKind::RestrictionCheck,
+                            cfg_val,
+                            total,
+                        ) {
+                            info!(
+                                "auto-triggered restriction expiry recheck task {} for {} account(s)",
+                                t.id, total
+                            );
+                            return due_ids;
                         }
                     }
+                    Vec::new()
+                })
+                .await
+                .unwrap_or_default();
+                for id in triggered_ids {
+                    expiry_recheck_cooldown.insert(id, now_inst);
                 }
             }
 
@@ -992,132 +1020,137 @@ pub fn spawn_scheduler(
                     .unwrap_or(true)
                 {
                     last_followup_check = Some(Instant::now());
-                    if let Ok(notes) = storage.list_dialog_notes(None) {
-                        let now_dt = Local::now().naive_local();
-                        let mut notified: HashSet<String> = storage
-                            .get_meta_value("notified_follow_ups_json")
-                            .ok()
-                            .flatten()
-                            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
-                            .map(|v| v.into_iter().collect())
-                            .unwrap_or_default();
-                        let active_keys: HashSet<String> = notes
-                            .iter()
-                            .filter(|n| {
-                                n.status != "resolved" && !n.follow_up_at.trim().is_empty()
-                            })
-                            .map(follow_up_dedup_key)
-                            .collect();
-                        let orig_len = notified.len();
-                        notified.retain(|k| active_keys.contains(k));
-                        let pruned = notified.len() != orig_len;
-
-                        let due = find_due_dialog_follow_ups(&notes, now_dt, &notified);
-                        if !due.is_empty() {
-                            for n in &due {
-                                notified.insert(follow_up_dedup_key(n));
-                            }
-                            if let Ok(raw) = serde_json::to_string(
-                                &notified.iter().cloned().collect::<Vec<String>>(),
-                            ) {
-                                let _ = storage.set_meta_value("notified_follow_ups_json", &raw);
-                            }
-
-                            let acc_labels: HashMap<String, String> = storage
-                                .list_accounts()
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(|a| (a.id.clone(), a.display_label()))
+                    let st_fu = Arc::clone(&storage);
+                    let tasks_fu = Arc::clone(&tasks);
+                    let sets_fu = settings.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Ok(notes) = st_fu.list_dialog_notes(None) {
+                            let now_dt = Local::now().naive_local();
+                            let mut notified: HashSet<String> = st_fu
+                                .get_meta_value("notified_follow_ups_json")
+                                .ok()
+                                .flatten()
+                                .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                                .map(|v| v.into_iter().collect())
+                                .unwrap_or_default();
+                            let active_keys: HashSet<String> = notes
+                                .iter()
+                                .filter(|n| {
+                                    n.status != "resolved" && !n.follow_up_at.trim().is_empty()
+                                })
+                                .map(follow_up_dedup_key)
                                 .collect();
+                            let orig_len = notified.len();
+                            notified.retain(|k| active_keys.contains(k));
+                            let pruned = notified.len() != orig_len;
 
-                            let mut summary_lines = Vec::new();
-                            let total_due = due.len();
-                            for (idx, n) in due.iter().enumerate() {
-                                let label = acc_labels
-                                    .get(&n.account_id)
-                                    .cloned()
-                                    .unwrap_or_else(|| n.account_id.clone());
-                                let who = if n.assignee.trim().is_empty() {
-                                    "未认领"
-                                } else {
-                                    n.assignee.trim()
-                                };
-                                let memo: String = n.note.trim().chars().take(60).collect();
-                                if idx < 20 {
+                            let due = find_due_dialog_follow_ups(&notes, now_dt, &notified);
+                            if !due.is_empty() {
+                                for n in &due {
+                                    notified.insert(follow_up_dedup_key(n));
+                                }
+                                if let Ok(raw) = serde_json::to_string(
+                                    &notified.iter().cloned().collect::<Vec<String>>(),
+                                ) {
+                                    let _ = st_fu.set_meta_value("notified_follow_ups_json", &raw);
+                                }
+
+                                let acc_labels: HashMap<String, String> = st_fu
+                                    .list_accounts()
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|a| (a.id.clone(), a.display_label()))
+                                    .collect();
+
+                                let mut summary_lines = Vec::new();
+                                let total_due = due.len();
+                                for (idx, n) in due.iter().enumerate() {
+                                    let label = acc_labels
+                                        .get(&n.account_id)
+                                        .cloned()
+                                        .unwrap_or_else(|| n.account_id.clone());
+                                    let who = if n.assignee.trim().is_empty() {
+                                        "未认领"
+                                    } else {
+                                        n.assignee.trim()
+                                    };
+                                    let memo: String = n.note.trim().chars().take(60).collect();
+                                    if idx < 20 {
+                                        summary_lines.push(format!(
+                                            "- 账号 {} · 对话 {} · 负责人 {} · 预约 {}{}",
+                                            label,
+                                            n.dialog_id,
+                                            who,
+                                            n.follow_up_at.trim(),
+                                            if memo.is_empty() {
+                                                String::new()
+                                            } else {
+                                                format!(" · 备注：{memo}")
+                                            }
+                                        ));
+                                    }
+                                    crate::notify::emit_business_event_async(
+                                        Arc::clone(&st_fu),
+                                        "follow_up_due",
+                                        json!({
+                                            "account_id": n.account_id,
+                                            "account_label": label,
+                                            "dialog_id": n.dialog_id,
+                                            "assignee": n.assignee,
+                                            "status": n.status,
+                                            "follow_up_at": n.follow_up_at,
+                                            "note": n.note,
+                                        }),
+                                    );
+                                }
+                                if total_due > 20 {
                                     summary_lines.push(format!(
-                                        "- 账号 {} · 对话 {} · 负责人 {} · 预约 {}{}",
-                                        label,
-                                        n.dialog_id,
-                                        who,
-                                        n.follow_up_at.trim(),
-                                        if memo.is_empty() {
-                                            String::new()
-                                        } else {
-                                            format!(" · 备注：{memo}")
-                                        }
+                                        "- … 其余 {} 条请前往「聚合收件箱 → 待回访」查看",
+                                        total_due - 20
                                     ));
                                 }
-                                crate::notify::emit_business_event_async(
-                                    Arc::clone(&storage),
-                                    "follow_up_due",
-                                    json!({
-                                        "account_id": n.account_id,
-                                        "account_label": label,
-                                        "dialog_id": n.dialog_id,
-                                        "assignee": n.assignee,
-                                        "status": n.status,
-                                        "follow_up_at": n.follow_up_at,
-                                        "note": n.note,
-                                    }),
-                                );
-                            }
-                            if total_due > 20 {
-                                summary_lines.push(format!(
-                                    "- … 其余 {} 条请前往「聚合收件箱 → 待回访」查看",
-                                    total_due - 20
-                                ));
-                            }
 
-                            let brief = format!("{} 条客户回访已到期", due.len());
-                            tasks.append_log(
-                                "-",
-                                "客服回访提醒到期",
-                                "成功",
-                                &format!("{brief}：{}", summary_lines.join("；")),
-                            );
-
-                            if settings.notify_enabled
-                                && (!settings.notify_webhook_url.trim().is_empty()
-                                    || (!settings.notify_tg_bot_token.trim().is_empty()
-                                        && !settings.notify_tg_chat_id.trim().is_empty()))
-                            {
-                                let sets_fu = settings.clone();
-                                let title = format!("客户回访提醒到期（{} 条）", due.len());
-                                let body = format!(
-                                    "以下客服会话已到达预约回访时间，请前往「聚合收件箱 → 待回访」跟进：\n{}",
-                                    summary_lines.join("\n")
+                                let brief = format!("{} 条客户回访已到期", due.len());
+                                tasks_fu.append_log(
+                                    "-",
+                                    "客服回访提醒到期",
+                                    "成功",
+                                    &format!("{brief}：{}", summary_lines.join("；")),
                                 );
-                                tokio::spawn(async move {
-                                    if let Err(e) = crate::notify::send_notification(
-                                        &sets_fu,
-                                        "follow_up_due",
-                                        &title,
-                                        &body,
-                                    )
-                                    .await
-                                    {
-                                        warn!("回访提醒推送失败: {e}");
-                                    }
-                                });
-                            }
-                        } else if pruned {
-                            if let Ok(raw) = serde_json::to_string(
-                                &notified.iter().cloned().collect::<Vec<String>>(),
-                            ) {
-                                let _ = storage.set_meta_value("notified_follow_ups_json", &raw);
+
+                                if sets_fu.notify_enabled
+                                    && (!sets_fu.notify_webhook_url.trim().is_empty()
+                                        || (!sets_fu.notify_tg_bot_token.trim().is_empty()
+                                            && !sets_fu.notify_tg_chat_id.trim().is_empty()))
+                                {
+                                    let title = format!("客户回访提醒到期（{} 条）", due.len());
+                                    let body = format!(
+                                        "以下客服会话已到达预约回访时间，请前往「聚合收件箱 → 待回访」跟进：\n{}",
+                                        summary_lines.join("\n")
+                                    );
+                                    tokio::spawn(async move {
+                                        if let Err(e) = crate::notify::send_notification(
+                                            &sets_fu,
+                                            "follow_up_due",
+                                            &title,
+                                            &body,
+                                        )
+                                        .await
+                                        {
+                                            warn!("回访提醒推送失败: {e}");
+                                        }
+                                    });
+                                }
+                            } else if pruned {
+                                if let Ok(raw) = serde_json::to_string(
+                                    &notified.iter().cloned().collect::<Vec<String>>(),
+                                ) {
+                                    let _ = st_fu.set_meta_value("notified_follow_ups_json", &raw);
+                                }
                             }
                         }
-                    }
+                    })
+                    .await;
                 }
             }
         }
@@ -1644,6 +1677,15 @@ pub(crate) fn execute_scheduled_job(
                                 "定时群发目标对应的健康账号均已不可用（已自动跳过登录失效与疑似冻结账号）",
                             ))
                         } else {
+                            cfg.concurrency = cfg.concurrency.clamp(1, 5);
+                            cfg.interval = cfg.interval.clamp(1, 86_400);
+                            cfg.interval_max = cfg
+                                .interval_max
+                                .filter(|&m| m > 0)
+                                .map(|m| m.clamp(cfg.interval, 86_400));
+                            cfg.rounds = cfg.rounds.min(10_000);
+                            cfg.round_interval = cfg.round_interval.min(86_400);
+                            cfg.daily_limit_per_account = cfg.daily_limit_per_account.min(100_000);
                             let total = if cfg.rounds == 0 {
                                 cfg.targets.len()
                             } else {
@@ -1699,7 +1741,8 @@ pub(crate) fn execute_scheduled_job(
                     .payload
                     .get("interval")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(3);
+                    .unwrap_or(3)
+                    .min(86_400);
                 let concurrency = job
                     .payload
                     .get("concurrency")
@@ -1757,6 +1800,12 @@ pub(crate) fn execute_scheduled_job(
                 if cfg.account_ids.is_empty() {
                     Err(crate::error::AppError::bad_request("当前无可养号的健康账号（已自动跳过登录失效与疑似冻结账号）"))
                 } else {
+                    cfg.concurrency = cfg.concurrency.clamp(1, 5);
+                    cfg.action_interval_min = cfg.action_interval_min.min(3600);
+                    cfg.action_interval_max = cfg
+                        .action_interval_max
+                        .clamp(cfg.action_interval_min, 3600);
+                    cfg.account_interval = cfg.account_interval.min(86_400);
                     let total = cfg.account_ids.len();
                     let name = format!("[定时] {}", job.name);
                     serde_json::to_value(cfg)
@@ -1800,6 +1849,12 @@ pub(crate) fn execute_scheduled_job(
                 } else {
                     cfg.concurrency = cfg.concurrency.clamp(1, 5);
                     cfg.daily_limit_per_account = cfg.daily_limit_per_account.min(1000);
+                    cfg.group_interval = cfg.group_interval.min(86_400);
+                    cfg.group_interval_max = cfg
+                        .group_interval_max
+                        .filter(|&m| m > 0)
+                        .map(|m| m.clamp(cfg.group_interval, 86_400));
+                    cfg.account_interval = cfg.account_interval.min(86_400);
                     let total = cfg.account_ids.len().saturating_mul(cfg.targets.len());
                     let name = format!("[定时] {}", job.name);
                     serde_json::to_value(cfg)

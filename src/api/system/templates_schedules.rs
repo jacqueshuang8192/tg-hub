@@ -1610,7 +1610,15 @@ pub async fn run_schedule_now(
             return Err(AppError::forbidden("无权手动试跑其他分组的定时计划"));
         }
     }
-    match execute_scheduled_job(&job, &state.storage, &state.tasks, true) {
+    let storage_for_run = state.storage.clone();
+    let tasks_for_run = state.tasks.clone();
+    let job_for_run = job.clone();
+    let run_res = tokio::task::spawn_blocking(move || {
+        execute_scheduled_job(&job_for_run, &storage_for_run, &tasks_for_run, true)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("手动试跑定时计划线程异常: {e}")))?;
+    match run_res {
         Ok(msg) => {
             state.tasks.append_audit_log(
                 "-",
