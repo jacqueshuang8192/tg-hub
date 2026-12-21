@@ -36,8 +36,37 @@ use crate::telegram::history_ops::{AccountSessionLease, mark_dialog_read};
 use crate::telegram::limiter::{WaitOutcome, pick_interval, request_with_wait, sleep_with_countdown};
 use crate::telegram::parser::{TemplateContext, render_message_template};
 
+use super::relay_tasks::fit_relay_text_to_telegram_limit;
+
 /// 单账号 `last_seen` 缓存上限，避免 7×24 长期挂机导致内存缓增。
 const MAX_LAST_SEEN_USERS: usize = 20_000;
+
+/// 判断某私聊消息是否为会话建立前的历史消息：
+/// 当某对话在启动水位扫描中未被覆盖（`prev_seen_id == 0`，例如超过前 150 个会话或启动扫描中途超时）
+/// 且消息发送时间早于本监听会话启动时间（留 60 秒时钟宽限）时，仅记录高水位而不误回复历史旧消息。
+pub(crate) fn is_pre_startup_dm_message(
+    prev_seen_id: i32,
+    msg_ts: i64,
+    session_started_at: i64,
+) -> bool {
+    prev_seen_id == 0 && msg_ts < session_started_at.saturating_sub(60)
+}
+
+/// 判断是否应跳过该发送者的自动回复触发（始终保护 Telegram 官方通知 777000、官方支持 42777 与 @SpamBot，按配置跳过机器人）。
+pub(crate) fn should_skip_auto_reply_user(
+    uid: i64,
+    username: Option<&str>,
+    is_bot: bool,
+    skip_bots: bool,
+) -> bool {
+    if matches!(uid, 777_000 | 42_777) {
+        return true;
+    }
+    if username.is_some_and(|n| n.trim().trim_start_matches('@').eq_ignore_ascii_case("spambot")) {
+        return true;
+    }
+    skip_bots && is_bot
+}
 
 /// 若 `last_seen` 超过上限，仅保留最新活跃的一半记录（按消息 ID 降序裁剪）。
 fn prune_last_seen_if_needed(map: &mut HashMap<i64, i32>) {
@@ -408,6 +437,8 @@ struct AutoReplySession {
     /// 各监听群聊的已读高水位消息 ID（防回放启动前的历史群消息）
     last_seen_groups: HashMap<i64, i32>,
     photo_cache: HashMap<String, Media>,
+    /// 本监听会话启动的 UTC 时间戳（用于防止超过启动扫描上限或扫描超时后的历史会话被误当成新消息回复）
+    started_at: i64,
     consecutive_errors: u32,
     /// 若触发 PEER_FLOOD / 封号 / 掉线则记录熔断原因并自动隔离该号
     retired_reason: Option<String>,
@@ -460,9 +491,11 @@ async fn open_auto_reply_session(
         .collect();
     let wanted_gids: HashSet<i64> = wanted_groups.iter().map(|g| g.group_id).collect();
 
+    let started_at = Utc::now().timestamp();
     let mut iter = lease.client().iter_dialogs();
     let mut scanned = 0usize;
-    while scanned < 150 {
+    let scan_limit = if wanted_gids.is_empty() { 150 } else { 300 };
+    while scanned < scan_limit {
         if cancel.is_cancelled() {
             return Err("任务已取消".into());
         }
@@ -553,6 +586,7 @@ async fn open_auto_reply_session(
         group_peers,
         last_seen_groups,
         photo_cache: HashMap::new(),
+        started_at,
         consecutive_errors: 0,
         retired_reason: None,
     })
@@ -694,13 +728,11 @@ pub(super) async fn run_auto_reply(
                         if u.is_self() || u.deleted() {
                             continue;
                         }
-                        if cfg.skip_bots && u.is_bot() {
-                            continue;
-                        }
                         let Some(uid) = u.id().bare_id() else {
                             continue;
                         };
-                        if uid == 777000 {
+                        if should_skip_auto_reply_user(uid, u.username(), u.is_bot(), cfg.skip_bots)
+                        {
                             continue;
                         }
                         let Some(msg) = dialog.last_message.as_ref() else {
@@ -712,7 +744,16 @@ pub(super) async fn run_auto_reply(
                             continue;
                         }
                         sess.last_seen.insert(uid, msg_id);
-                        let Ok(Some(pref)) = u.to_ref().await else {
+                        if is_pre_startup_dm_message(prev, msg.date().as_second(), sess.started_at)
+                        {
+                            continue;
+                        }
+                        if mgr.storage.dedup_is_blacklisted(uid).unwrap_or(false) {
+                            continue;
+                        }
+                        let Ok(Ok(Some(pref))) =
+                            tokio::time::timeout(Duration::from_secs(10), u.to_ref()).await
+                        else {
                             continue;
                         };
                         let uname = u.username().unwrap_or_default().to_string();
@@ -738,7 +779,10 @@ pub(super) async fn run_auto_reply(
                             && (msg_id > prev + 1 || (!msg.outgoing() && direct_text.is_empty())))
                             || (prev == 0 && !msg.outgoing() && direct_text.is_empty());
                         let (eff_msg_id, eff_text) = if need_backfill {
-                            let recent_cutoff = Utc::now().timestamp() - 300;
+                            let recent_cutoff = sess
+                                .started_at
+                                .saturating_sub(60)
+                                .max(Utc::now().timestamp() - 300);
                             let mut parts: Vec<(i32, String)> = Vec::new();
                             let mut miter = sess_client.iter_messages(pref).limit(6);
                             while let Ok(Ok(Some(m))) =
@@ -1052,6 +1096,26 @@ pub(super) async fn run_auto_reply(
                     "plain"
                 } else {
                     rule.parse_mode.as_str()
+                };
+                let has_attachment = rule
+                    .image_path
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+                    || rule
+                        .file_path
+                        .as_deref()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false);
+                // 纯文本/AI 自动回复按 Telegram UTF-16 上限（配文 1024 / 文本 4096）安全裁剪，避免超长导致回复失败
+                let rendered = if parse_mode.eq_ignore_ascii_case("plain") {
+                    fit_relay_text_to_telegram_limit(
+                        &rendered,
+                        "",
+                        if has_attachment { 1024 } else { 4096 },
+                    )
+                } else {
+                    rendered
                 };
                 let target_key = format!("dm:{uid}");
                 let mut hit_fatal_reason: Option<String> = None;
@@ -1539,7 +1603,19 @@ pub(super) async fn run_auto_reply(
                                     }
                                     _ => (0, "群成员".to_string(), String::new(), false),
                                 };
-                                if cfg.skip_bots && is_bot {
+                                if should_skip_auto_reply_user(
+                                    s_uid,
+                                    if s_uname.is_empty() {
+                                        None
+                                    } else {
+                                        Some(s_uname.as_str())
+                                    },
+                                    is_bot,
+                                    cfg.skip_bots,
+                                ) {
+                                    continue;
+                                }
+                                if s_uid > 0 && mgr.storage.dedup_is_blacklisted(s_uid).unwrap_or(false) {
                                     continue;
                                 }
                                 new_group_msgs.push((mid, s_uid, s_name, s_uname, txt));
@@ -1747,6 +1823,25 @@ pub(super) async fn run_auto_reply(
                             "plain"
                         } else {
                             rule.parse_mode.as_str()
+                        };
+                        let has_attachment = rule
+                            .image_path
+                            .as_deref()
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false)
+                            || rule
+                                .file_path
+                                .as_deref()
+                                .map(|s| !s.trim().is_empty())
+                                .unwrap_or(false);
+                        let rendered = if parse_mode.eq_ignore_ascii_case("plain") {
+                            fit_relay_text_to_telegram_limit(
+                                &rendered,
+                                "",
+                                if has_attachment { 1024 } else { 4096 },
+                            )
+                        } else {
+                            rendered
                         };
                         let target_key = format!("grp:{}", gt.group_id);
                         let mut hit_fatal_reason: Option<String> = None;

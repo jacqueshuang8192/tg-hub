@@ -679,6 +679,83 @@ pub(crate) fn resolve_discussion_target(
     Some((peer_ref, reply_id))
 }
 
+/// 归类定向帖子互动的单号执行结果（避免开启互动概率时自然跳过被误判为「失败」且说明为空）。
+pub(crate) fn classify_post_engage_result(
+    actions_done: &[String],
+    errors: &[String],
+    skipped_by_prob: bool,
+) -> (&'static str, String) {
+    if !actions_done.is_empty() {
+        let note = if errors.is_empty() {
+            actions_done.join(" · ")
+        } else {
+            format!("{}（部分异常：{}）", actions_done.join(" · "), errors.join("；"))
+        };
+        return ("成功", note);
+    }
+    if !errors.is_empty() {
+        return ("失败", errors.join("；"));
+    }
+    if skipped_by_prob {
+        ("跳过", "按互动概率自然跳过本次反应".to_string())
+    } else {
+        ("跳过", "未启用可执行互动项，已跳过".to_string())
+    }
+}
+
+/// 归类 `@SpamBot` 自动申诉的最终子项结果（绝不吞掉手动停止、RPC 异常或明确拒申诉/重复申诉回复）。
+pub(crate) fn classify_spam_appeal_outcome(
+    cancelled: bool,
+    submit_err: Option<&str>,
+    reply_text: &str,
+) -> (&'static str, String) {
+    if cancelled {
+        return ("未完成", "申诉在提交中途被手动停止（可点击继续续跑）".to_string());
+    }
+    if let Some(err) = submit_err {
+        return ("失败", format!("提交申诉失败：{err}"));
+    }
+    let snippet: String = reply_text
+        .replace('\n', " ")
+        .trim()
+        .chars()
+        .take(180)
+        .collect();
+    if snippet.is_empty() {
+        return ("失败", "提交申诉后未收到 @SpamBot 确认回复，请稍后复检".to_string());
+    }
+    let lower = snippet.to_ascii_lowercase();
+    if lower.contains("already submitted")
+        || lower.contains("already sent")
+        || lower.contains("already reviewing")
+        || lower.contains("already under review")
+    {
+        return ("跳过", format!("该账号已有审核中的申诉 · SpamBot 回复：{snippet}"));
+    }
+    if lower.contains("can't appeal")
+        || lower.contains("cannot appeal")
+        || lower.contains("can not appeal")
+        || lower.contains("unable to lift")
+        || lower.contains("blocked permanently")
+        || lower.contains("violated our terms")
+    {
+        return ("失败", format!("SpamBot 拒绝/不支持申诉 · 回复：{snippet}"));
+    }
+    ("成功", format!("申诉已提交 · SpamBot 回复：{snippet}"))
+}
+
+/// 判断对话清理任务中必须无条件受保护的官方/自身对话（777000 官方通知、42777 官方支持、收藏夹 self、@SpamBot）。
+pub(crate) fn is_protected_clean_dialog_user(
+    uid: Option<i64>,
+    is_self: bool,
+    username: Option<&str>,
+) -> bool {
+    is_self
+        || matches!(uid, Some(777_000) | Some(42_777))
+        || username
+            .is_some_and(|n| n.trim().trim_start_matches('@').eq_ignore_ascii_case("spambot"))
+}
+
 pub(super) async fn run_post_engage(
     mgr: &Arc<TaskManager>,
     task: &mut TaskRecord,
@@ -829,6 +906,7 @@ pub(super) async fn run_post_engage(
         let mut actions_done: Vec<String> = Vec::new();
         let mut errors: Vec<String> = Vec::new();
         let mut account_fatal = false;
+        let mut skipped_by_prob = false;
 
         // 1. 刷阅读量
         if cfg.increment_view {
@@ -873,54 +951,79 @@ pub(super) async fn run_post_engage(
                     }
                     Err(_) => errors.push("反应超时".into()),
                 }
+            } else {
+                skipped_by_prob = true;
             }
         }
 
         // 3. 投票参与
         if !account_fatal {
             if let Some(opt_idx) = cfg.vote_option_index {
-                if let Ok(Ok(msgs)) = tokio::time::timeout(
+                match tokio::time::timeout(
                     Duration::from_secs(12),
                     client.get_messages_by_id(peer_ref, &[msg_id]),
                 )
                 .await
                 {
-                    if let Some(Some(m)) = msgs.into_iter().next() {
-                        let poll_opt_bytes = match &m.raw {
-                            tl::enums::Message::Message(mm) => match &mm.media {
-                                Some(tl::enums::MessageMedia::Poll(mp)) => match &mp.poll {
-                                    tl::enums::Poll::Poll(p) => p.answers.get(opt_idx).and_then(|ans| {
-                                        match ans {
-                                            tl::enums::PollAnswer::Answer(a) => Some(a.option.clone()),
-                                            _ => None,
+                    Ok(Ok(msgs)) => {
+                        if let Some(Some(m)) = msgs.into_iter().next() {
+                            let poll_opt_bytes = match &m.raw {
+                                tl::enums::Message::Message(mm) => match &mm.media {
+                                    Some(tl::enums::MessageMedia::Poll(mp)) => match &mp.poll {
+                                        tl::enums::Poll::Poll(p) => {
+                                            p.answers.get(opt_idx).and_then(|ans| match ans {
+                                                tl::enums::PollAnswer::Answer(a) => {
+                                                    Some(a.option.clone())
+                                                }
+                                                _ => None,
+                                            })
                                         }
-                                    }),
+                                    },
+                                    _ => None,
                                 },
                                 _ => None,
-                            },
-                            _ => None,
-                        };
-                        if let Some(opt_bytes) = poll_opt_bytes {
-                            let req = tl::functions::messages::SendVote {
-                                peer: peer_ref.into(),
-                                msg_id,
-                                options: vec![opt_bytes],
                             };
-                            match tokio::time::timeout(Duration::from_secs(12), client.invoke(&req)).await
-                            {
-                                Ok(Ok(_)) => actions_done.push(format!("投票 #{}", opt_idx + 1)),
-                                Ok(Err(e)) => {
-                                    if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
-                                        account_fatal = true;
+                            if let Some(opt_bytes) = poll_opt_bytes {
+                                let req = tl::functions::messages::SendVote {
+                                    peer: peer_ref.into(),
+                                    msg_id,
+                                    options: vec![opt_bytes],
+                                };
+                                match tokio::time::timeout(
+                                    Duration::from_secs(12),
+                                    client.invoke(&req),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(_)) => {
+                                        actions_done.push(format!("投票 #{}", opt_idx + 1))
                                     }
-                                    errors.push(format!("投票失败:{}", safe_invocation_error(&e)));
+                                    Ok(Err(e)) => {
+                                        if is_auth_invalid_error(&e) || is_account_frozen_error(&e)
+                                        {
+                                            account_fatal = true;
+                                        }
+                                        errors.push(format!(
+                                            "投票失败:{}",
+                                            safe_invocation_error(&e)
+                                        ));
+                                    }
+                                    Err(_) => errors.push("投票超时".into()),
                                 }
-                                Err(_) => errors.push("投票超时".into()),
+                            } else {
+                                errors.push("该帖不是投票或选项索引越界".into());
                             }
                         } else {
-                            errors.push("该帖不是投票或选项索引越界".into());
+                            errors.push("未找到对应帖子或帖子已被删除".into());
                         }
                     }
+                    Ok(Err(e)) => {
+                        if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                            account_fatal = true;
+                        }
+                        errors.push(format!("获取投票帖失败:{}", safe_invocation_error(&e)));
+                    }
+                    Err(_) => errors.push("获取投票帖超时".into()),
                 }
             }
         }
@@ -948,6 +1051,9 @@ pub(super) async fn run_post_engage(
                             {
                                 Ok(Ok(_)) => actions_done.push("评论成功".into()),
                                 Ok(Err(e)) => {
+                                    if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                                        account_fatal = true;
+                                    }
                                     errors.push(format!("评论失败:{}", safe_invocation_error(&e)))
                                 }
                                 Err(_) => errors.push("评论超时".into()),
@@ -956,7 +1062,12 @@ pub(super) async fn run_post_engage(
                             errors.push("该频道未开启关联讨论区".into());
                         }
                     }
-                    Ok(Err(e)) => errors.push(format!("获取评论区失败:{}", safe_invocation_error(&e))),
+                    Ok(Err(e)) => {
+                        if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                            account_fatal = true;
+                        }
+                        errors.push(format!("获取评论区失败:{}", safe_invocation_error(&e)))
+                    }
                     Err(_) => errors.push("获取评论区超时".into()),
                 }
             }
@@ -964,18 +1075,12 @@ pub(super) async fn run_post_engage(
 
         seq += 1;
         task.processed += 1;
-        let note = if errors.is_empty() {
-            actions_done.join(" · ")
-        } else if !actions_done.is_empty() {
-            format!("{}（部分异常：{}）", actions_done.join(" · "), errors.join("；"))
-        } else {
-            errors.join("；")
-        };
-        let ok = !actions_done.is_empty();
-        if ok {
-            task.succeeded += 1;
-        } else {
-            task.failed += 1;
+        let (item_state, note) =
+            classify_post_engage_result(&actions_done, &errors, skipped_by_prob);
+        match item_state {
+            "成功" => task.succeeded += 1,
+            "跳过" => task.skipped += 1,
+            _ => task.failed += 1,
         }
         let mut any_invalidate = account_fatal;
         for err in &errors {
@@ -999,13 +1104,13 @@ pub(super) async fn run_post_engage(
             seq,
             &label,
             &cfg.post_link,
-            if ok { "成功" } else { "失败" },
+            item_state,
             &note,
         );
         mgr.append_log(
             &acc.phone,
             "定向帖子互动",
-            if ok { "成功" } else { "失败" },
+            item_state,
             &format!("{} · {note}", cfg.post_link),
         );
         task.summary = format!(
@@ -1201,74 +1306,123 @@ pub(super) async fn run_spam_appeal(
             }
         };
         let (r_status, r_note, r_until) = classify_spambot_reply_detailed(&first_reply);
-        seq += 1;
-        task.processed += 1;
-
-        if r_status == "正常" {
+        if !first_reply.trim().is_empty()
+            && matches!(r_status.as_str(), "正常" | "双向受限" | "永久受限")
+        {
             if let Ok(Some(mut fresh_acc)) = mgr.storage.get_account(&acc.id) {
-                fresh_acc.restriction_status = r_status;
+                fresh_acc.restriction_status = r_status.clone();
                 fresh_acc.restriction_note = r_note.clone();
-                fresh_acc.restriction_until = r_until;
+                fresh_acc.restriction_until = r_until.clone();
                 fresh_acc.restriction_checked_at = now_str();
                 fresh_acc.updated_at = now_str();
                 let _ = mgr.storage.upsert_account(&fresh_acc);
                 mgr.emit(crate::models::SseEvent::AccountUpdated(Box::new(fresh_acc)));
             }
+        }
+        seq += 1;
+        task.processed += 1;
+
+        if r_status == "正常" {
             task.skipped += 1;
             mgr.record_item(&task.id, &item_key, seq, &label, "@SpamBot", "跳过", "账号当前无任何限制，无需申诉");
         } else if first_reply.trim().is_empty() {
-            task.failed += 1;
-            mgr.record_item(&task.id, &item_key, seq, &label, "@SpamBot", "失败", "未收到 @SpamBot 回复");
+            let (st, note) = classify_spam_appeal_outcome(
+                cancel.is_cancelled(),
+                if cancel.is_cancelled() {
+                    None
+                } else {
+                    Some("未收到 @SpamBot 初始回复")
+                },
+                "",
+            );
+            if st == "失败" {
+                task.failed += 1;
+            }
+            mgr.record_item(&task.id, &item_key, seq, &label, "@SpamBot", st, &note);
         } else {
-            // 依次走标准申诉问答分支
-            let step1 = send_and_wait("This is a mistake".to_string())
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            let step2 = if step1.to_ascii_lowercase().contains("yes")
-                || step1.to_ascii_lowercase().contains("sure")
-                || step1.to_ascii_lowercase().contains("complaint")
-            {
-                send_and_wait("Yes".to_string())
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default()
-            } else {
-                step1.clone()
+            // 依次走标准申诉问答分支，严禁吞掉取消或 RPC 异常误报成功
+            let mut submit_err: Option<String> = None;
+            let mut latest_reply = String::new();
+
+            let apply_step = |res: Result<Option<String>, grammers_mtsender::InvocationError>,
+                              submit_err: &mut Option<String>|
+             -> Option<String> {
+                match res {
+                    Ok(opt) => opt,
+                    Err(e) => {
+                        let err_str = safe_invocation_error(&e);
+                        mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
+                        *submit_err = Some(err_str);
+                        None
+                    }
+                }
             };
-            let step3 = if step2.to_ascii_lowercase().contains("never")
-                || step2.to_ascii_lowercase().contains("mistake")
-                || step2.to_ascii_lowercase().contains("why")
-            {
-                send_and_wait("No! Never did any of this!".to_string())
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default()
-            } else {
-                step2.clone()
-            };
-            let final_reply = send_and_wait(appeal_body.clone())
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or(step3);
-            let snippet: String = final_reply
-                .replace('\n', " ")
-                .trim()
-                .chars()
-                .take(180)
-                .collect();
-            let note = if snippet.is_empty() {
-                "已提交申诉文案至 @SpamBot，请稍后复检".to_string()
-            } else {
-                format!("申诉已提交 · SpamBot 回复：{snippet}")
-            };
-            task.succeeded += 1;
-            mgr.record_item(&task.id, &item_key, seq, &label, "@SpamBot", "成功", &note);
-            mgr.append_log(&acc.phone, "SpamBot 申诉解封", "成功", &note);
+
+            let step1_res = send_and_wait("This is a mistake".to_string()).await;
+            if let Err(ref e) = step1_res {
+                if is_auth_invalid_error(e) || is_account_frozen_error(e) {
+                    lease.invalidate().await;
+                }
+            }
+            if let Some(r1) = apply_step(step1_res, &mut submit_err) {
+                latest_reply = r1;
+            }
+
+            if submit_err.is_none() && !cancel.is_cancelled() {
+                let low1 = latest_reply.to_ascii_lowercase();
+                if low1.contains("yes") || low1.contains("sure") || low1.contains("complaint") {
+                    let step2_res = send_and_wait("Yes".to_string()).await;
+                    if let Err(ref e) = step2_res {
+                        if is_auth_invalid_error(e) || is_account_frozen_error(e) {
+                            lease.invalidate().await;
+                        }
+                    }
+                    if let Some(r2) = apply_step(step2_res, &mut submit_err) {
+                        latest_reply = r2;
+                    }
+                }
+            }
+
+            if submit_err.is_none() && !cancel.is_cancelled() {
+                let low2 = latest_reply.to_ascii_lowercase();
+                if low2.contains("never") || low2.contains("mistake") || low2.contains("why") {
+                    let step3_res = send_and_wait("No! Never did any of this!".to_string()).await;
+                    if let Err(ref e) = step3_res {
+                        if is_auth_invalid_error(e) || is_account_frozen_error(e) {
+                            lease.invalidate().await;
+                        }
+                    }
+                    if let Some(r3) = apply_step(step3_res, &mut submit_err) {
+                        latest_reply = r3;
+                    }
+                }
+            }
+
+            if submit_err.is_none() && !cancel.is_cancelled() {
+                let final_res = send_and_wait(appeal_body.clone()).await;
+                if let Err(ref e) = final_res {
+                    if is_auth_invalid_error(e) || is_account_frozen_error(e) {
+                        lease.invalidate().await;
+                    }
+                }
+                if let Some(r4) = apply_step(final_res, &mut submit_err) {
+                    latest_reply = r4;
+                }
+            }
+
+            let (item_state, note) = classify_spam_appeal_outcome(
+                cancel.is_cancelled(),
+                submit_err.as_deref(),
+                &latest_reply,
+            );
+            match item_state {
+                "成功" => task.succeeded += 1,
+                "跳过" => task.skipped += 1,
+                "失败" => task.failed += 1,
+                _ => {}
+            }
+            mgr.record_item(&task.id, &item_key, seq, &label, "@SpamBot", item_state, &note);
+            mgr.append_log(&acc.phone, "SpamBot 申诉解封", item_state, &note);
         }
 
         mgr.save_task_snapshot(task);
@@ -1392,11 +1546,8 @@ pub(super) async fn run_clean_dialogs(
                         continue;
                     };
                     let uid = u.id().bare_id();
-                    // 始终保护 Telegram 官方通知 777000、收藏夹（self）与 SpamBot
-                    if uid == Some(777_000)
-                        || u.is_self()
-                        || u.username().is_some_and(|n| n.eq_ignore_ascii_case("spambot"))
-                    {
+                    // 始终保护 Telegram 官方通知 777000、官方支持 42777、收藏夹（self）与 @SpamBot
+                    if is_protected_clean_dialog_user(uid, u.is_self(), u.username()) {
                         continue;
                     }
                     let matched = match cfg.scope.as_str() {
@@ -1436,31 +1587,66 @@ pub(super) async fn run_clean_dialogs(
         let mut cleaned = 0usize;
         let mut clean_errs = 0usize;
         if fatal_clean_err.is_none() {
-            for pref in to_clean {
+            let tkey = format!("clean:{}", acc.id);
+            'clean_dialogs: for pref in to_clean {
                 if cancel.is_cancelled() {
                     break;
                 }
-                let req = tl::functions::messages::DeleteHistory {
-                    just_clear: false,
-                    revoke: cfg.revoke,
-                    peer: pref.into(),
-                    max_id: 0,
-                    min_date: None,
-                    max_date: None,
-                };
-                match tokio::time::timeout(Duration::from_secs(12), client.invoke(&req)).await {
-                    Ok(Ok(_)) => cleaned += 1,
-                    Ok(Err(e)) => {
-                        clean_errs += 1;
-                        let err_str = safe_invocation_error(&e);
-                        mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
-                        if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
-                            lease.invalidate().await;
-                            fatal_clean_err = Some(err_str);
+                // Telegram `messages.DeleteHistory` 对超长私聊按块删除（`offset != 0` 表示仍有剩余历史块，需继续调用直至清零或达安全上限）
+                let mut dialog_ok = false;
+                for _chunk in 0..25 {
+                    if cancel.is_cancelled() {
+                        break 'clean_dialogs;
+                    }
+                    let del_res = request_with_wait(
+                        &mgr.limiter,
+                        &acc.id,
+                        &tkey,
+                        cancel,
+                        |wlabel, rem| {
+                            if rem > 0 {
+                                task.countdown = format!("{wlabel} {rem}s");
+                                mgr.emit_task_countdown(task);
+                            }
+                        },
+                        || {
+                            let req = tl::functions::messages::DeleteHistory {
+                                just_clear: false,
+                                revoke: cfg.revoke,
+                                peer: pref.into(),
+                                max_id: 0,
+                                min_date: None,
+                                max_date: None,
+                            };
+                            async move { client.invoke(&req).await }
+                        },
+                    )
+                    .await;
+                    task.countdown.clear();
+                    match del_res {
+                        Ok(tl::enums::messages::AffectedHistory::History(h)) => {
+                            dialog_ok = true;
+                            if h.offset == 0 {
+                                break;
+                            }
+                        }
+                        Err(WaitOutcome::Stopped) => break 'clean_dialogs,
+                        Err(WaitOutcome::Error(e)) => {
+                            clean_errs += 1;
+                            let err_str = safe_invocation_error(&e);
+                            mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
+                            if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                                lease.invalidate().await;
+                                fatal_clean_err = Some(err_str);
+                                break 'clean_dialogs;
+                            }
+                            dialog_ok = false;
                             break;
                         }
                     }
-                    Err(_) => clean_errs += 1,
+                }
+                if dialog_ok {
+                    cleaned += 1;
                 }
                 tokio::select! {
                     _ = cancel.cancelled() => break,

@@ -22095,3 +22095,75 @@ fn test_round126_quota_pause_resume_broadcast_collision_and_relay_footer_limit()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round127_autoreply_prestartup_blacklist_and_growth_ops_guards() {
+    use crate::tasks::workers::{
+        classify_post_engage_result, classify_spam_appeal_outcome, is_pre_startup_dm_message,
+        is_protected_clean_dialog_user, should_skip_auto_reply_user,
+    };
+
+    // 1. 自动回复历史消息防误回：prev_seen_id == 0 且消息早于监听启动前 60 秒宽限窗时视为历史旧消息
+    let started = 1_700_000_000i64;
+    assert!(is_pre_startup_dm_message(0, started - 3600, started));
+    assert!(is_pre_startup_dm_message(0, started - 61, started));
+    assert!(!is_pre_startup_dm_message(0, started - 30, started)); // 宽限窗内新来信正常触发
+    assert!(!is_pre_startup_dm_message(0, started + 5, started));
+    assert!(!is_pre_startup_dm_message(100, started - 3600, started)); // 已有水位推进时不误拦
+
+    // 2. 自动回复官方服务号保护：777000、42777、@SpamBot 始终跳过（即使 skip_bots == false）
+    assert!(should_skip_auto_reply_user(777_000, None, false, false));
+    assert!(should_skip_auto_reply_user(42_777, None, false, false));
+    assert!(should_skip_auto_reply_user(178220800, Some("SpamBot"), true, false));
+    assert!(should_skip_auto_reply_user(178220800, Some("@spambot"), false, false));
+    assert!(should_skip_auto_reply_user(999_001, Some("my_bot"), true, true));
+    assert!(!should_skip_auto_reply_user(999_001, Some("my_bot"), true, false));
+    assert!(!should_skip_auto_reply_user(999_002, Some("alice"), false, true));
+
+    // 3. 定向帖子互动：按互动概率自然跳过时标记「跳过」，绝不误报「失败」且留空说明
+    let (st_skip, note_skip) = classify_post_engage_result(&[], &[], true);
+    assert_eq!(st_skip, "跳过");
+    assert!(note_skip.contains("概率"));
+    let (st_ok, note_ok) = classify_post_engage_result(&["浏览+1".into()], &["评论超时".into()], false);
+    assert_eq!(st_ok, "成功");
+    assert!(note_ok.contains("浏览+1"));
+    assert!(note_ok.contains("评论超时"));
+    let (st_fail, note_fail) = classify_post_engage_result(&[], &["获取投票帖超时".into()], false);
+    assert_eq!(st_fail, "失败");
+    assert_eq!(note_fail, "获取投票帖超时");
+
+    // 4. @SpamBot 自动申诉结果归类：严禁把手动停止、RPC 异常、无回复或明确拒绝/已提交误报为「成功」
+    let (s_cancel, _) = classify_spam_appeal_outcome(true, None, "anything");
+    assert_eq!(s_cancel, "未完成");
+    let (s_err, n_err) = classify_spam_appeal_outcome(false, Some("登录已失效"), "");
+    assert_eq!(s_err, "失败");
+    assert!(n_err.contains("登录已失效"));
+    let (s_empty, _) = classify_spam_appeal_outcome(false, None, "   ");
+    assert_eq!(s_empty, "失败");
+    let (s_dup, _) = classify_spam_appeal_outcome(
+        false,
+        None,
+        "Your complaint has already been submitted and is already under review.",
+    );
+    assert_eq!(s_dup, "跳过");
+    let (s_rej, _) = classify_spam_appeal_outcome(
+        false,
+        None,
+        "Unfortunately, you cannot appeal this permanent restriction.",
+    );
+    assert_eq!(s_rej, "失败");
+    let (s_ok, n_ok) = classify_spam_appeal_outcome(
+        false,
+        None,
+        "Thank you! Your complaint has been successfully submitted.",
+    );
+    assert_eq!(s_ok, "成功");
+    assert!(n_ok.contains("Thank you"));
+
+    // 5. 回收号会话清理受保护官方/自身对话判定
+    assert!(is_protected_clean_dialog_user(Some(777_000), false, None));
+    assert!(is_protected_clean_dialog_user(Some(42_777), false, None));
+    assert!(is_protected_clean_dialog_user(Some(12345), true, None));
+    assert!(is_protected_clean_dialog_user(Some(178220800), false, Some("SpamBot")));
+    assert!(!is_protected_clean_dialog_user(Some(88888), false, Some("deleted_user")));
+}

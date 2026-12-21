@@ -24,7 +24,8 @@ pub use auto_reply_tasks::{
 #[cfg(test)]
 pub(crate) use auto_reply_tasks::{
     apply_rule_crm_and_assign_actions, is_fatal_auto_reply_error, is_permanent_group_loss_note,
-    prune_cooldown_cache, record_auto_reply_rule_hit,
+    is_pre_startup_dm_message, prune_cooldown_cache, record_auto_reply_rule_hit,
+    should_skip_auto_reply_user,
 };
 #[cfg(test)]
 pub(crate) use broadcast_tasks::{
@@ -41,7 +42,10 @@ pub use growth_ops_tasks::{
 };
 pub(crate) use growth_ops_tasks::extract_clean_username;
 #[cfg(test)]
-pub(crate) use growth_ops_tasks::resolve_discussion_target;
+pub(crate) use growth_ops_tasks::{
+    classify_post_engage_result, classify_spam_appeal_outcome, is_protected_clean_dialog_user,
+    resolve_discussion_target,
+};
 pub use relay_tasks::{
     ChannelRelayTaskConfig, TextReplacementRule, append_rendered_relay_footer,
     apply_relay_body_pipeline, render_relay_footer, should_skip_relay_content,
