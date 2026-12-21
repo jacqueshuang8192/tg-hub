@@ -4,7 +4,17 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { CalendarClock, Copy, Pause, Pencil, Play, Plus, RotateCcw, Search, Square, Trash2, X } from 'lucide-vue-next'
-import { api, statusBadgeClass, taskKindName, type ScheduledJob, type TaskKind, type TaskRecord } from '../api/client'
+import {
+  api,
+  canResumeTask,
+  canRetryFailedTask,
+  isTaskRunning,
+  statusBadgeClass,
+  taskKindName,
+  type ScheduledJob,
+  type TaskKind,
+  type TaskRecord,
+} from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, refreshSchedules, store, toast } from '../stores/app'
@@ -1377,13 +1387,7 @@ onBeforeUnmount(() => {
                     克隆
                   </button>
                   <button
-                    v-if="
-                      canMutateTask(t) &&
-                      store.role !== 'support' &&
-                      !['执行中', '正在停止'].includes(t.status) &&
-                      t.failed > 0 &&
-                      !['auto_reply', 'direct_watch', 'direct_keyword', 'channel_relay', 'mute_archive', 'proxy_check'].includes(t.kind)
-                    "
+                    v-if="canMutateTask(t) && store.role !== 'support' && canRetryFailedTask(t)"
                     class="btn btn-xs"
                     :disabled="taskActionBusyId === t.id"
                     title="仅重跑明确失败的条目"
@@ -1393,7 +1397,7 @@ onBeforeUnmount(() => {
                     重跑失败
                   </button>
                   <button
-                    v-if="canMutateTask(t) && ['执行中', '正在停止'].includes(t.status)"
+                    v-if="canMutateTask(t) && isTaskRunning(t.status)"
                     class="btn btn-danger btn-xs"
                     :disabled="taskActionBusyId === t.id"
                     @click="stop(t.id)"
@@ -1401,7 +1405,7 @@ onBeforeUnmount(() => {
                     停止
                   </button>
                   <button
-                    v-else-if="canMutateTask(t) && t.status !== '已完成'"
+                    v-else-if="canMutateTask(t) && canResumeTask(t)"
                     class="btn btn-primary btn-xs"
                     :disabled="taskActionBusyId === t.id"
                     @click="resume(t.id)"
@@ -1409,7 +1413,7 @@ onBeforeUnmount(() => {
                     继续
                   </button>
                   <button
-                    v-if="canMutateTask(t) && !['执行中', '正在停止'].includes(t.status)"
+                    v-if="canMutateTask(t) && !isTaskRunning(t.status)"
                     class="btn btn-ghost btn-xs"
                     :disabled="taskActionBusyId === t.id"
                     @click="del(t.id)"

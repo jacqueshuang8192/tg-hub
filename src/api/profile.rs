@@ -164,6 +164,8 @@ pub async fn check_usernames(
 
 #[derive(Debug, Deserialize)]
 pub struct ApplyProfileReq {
+    #[serde(default)]
+    pub name: Option<String>,
     pub account_ids: Vec<String>,
     pub plan: ProfilePlan,
     pub interval: Option<u64>,
@@ -255,7 +257,13 @@ pub async fn apply_profile(
         plan,
         interval,
     };
-    let name = format!("批量修改资料 {}", chrono::Local::now().format("%H:%M:%S"));
+    let name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(80).collect::<String>())
+        .unwrap_or_else(|| format!("批量修改资料 {}", chrono::Local::now().format("%H:%M:%S")));
     let task = state.tasks.start_task(
         name.clone(),
         TaskKind::ProfileEdit,

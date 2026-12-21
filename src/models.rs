@@ -233,6 +233,7 @@ pub struct UsernameRule {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfilePlan {
     pub first_name: Option<String>,
+    #[serde(default)]
     pub last_name: String,
     pub about: Option<String>,
     /// Optional uploaded avatar file path under DATA_DIR/uploads

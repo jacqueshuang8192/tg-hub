@@ -3,11 +3,14 @@
  * 批量加群视图：支持公开链接、私有邀请码、共享文件夹与主号群组同步，自动暂存草稿至 sessionStorage。
  */
 import { computed, onMounted, ref, watch } from 'vue'
-import { CalendarClock, FolderSync, SearchCheck, Sparkles, Trash2, Upload, UserPlus, Users } from 'lucide-vue-next'
+import { CalendarClock, Copy, FolderSync, RotateCcw, SearchCheck, Sparkles, Trash2, Upload, UserPlus, Users } from 'lucide-vue-next'
 import {
   accountLabel,
   api,
+  canResumeTask,
+  canRetryFailedTask,
   isAccountUnavailable,
+  isTaskRunning,
   matchesAccountQuery,
   statusBadgeClass,
   type LinkPrecheckResponse,
@@ -640,6 +643,33 @@ async function resume(id: string) {
   taskActionBusy.value = true
   try {
     await api.resumeTask(id)
+    toast('任务已恢复执行（已处理项自动跳过）', 'success')
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    taskActionBusy.value = false
+  }
+}
+async function cloneTask(id: string) {
+  if (taskActionBusy.value) return
+  taskActionBusy.value = true
+  try {
+    const t = await api.cloneTask(id)
+    toast('已复用该任务参数并启动新任务', 'success')
+    store.detailTaskId = t.id
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    taskActionBusy.value = false
+  }
+}
+async function retryFailed(id: string) {
+  if (taskActionBusy.value) return
+  taskActionBusy.value = true
+  try {
+    const t = await api.retryFailedTask(id)
+    toast('已启动仅重跑失败项任务', 'success')
+    store.detailTaskId = t.id
   } catch (e: any) {
     toast(e.message, 'error')
   } finally {
@@ -1014,11 +1044,25 @@ async function del(id: string) {
               </td>
               <td class="tabular-nums text-xs text-[var(--muted)]">{{ t.created_at }}</td>
               <td class="text-right">
-                <div class="inline-flex gap-1.5">
+                <div class="inline-flex flex-wrap justify-end gap-1.5">
                   <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
-                  <button v-if="['执行中', '正在停止'].includes(t.status)" class="btn btn-danger btn-xs" :disabled="taskActionBusy" @click="stop(t.id)">停止</button>
-                  <button v-else class="btn btn-primary btn-xs" :disabled="taskActionBusy" @click="resume(t.id)">恢复</button>
-                  <button v-if="!['执行中', '正在停止'].includes(t.status)" class="btn btn-ghost btn-xs" :disabled="taskActionBusy" @click="del(t.id)">删除</button>
+                  <button class="btn btn-xs" :disabled="taskActionBusy" title="一键复用参数重新加群" @click="cloneTask(t.id)">
+                    <Copy class="h-3 w-3" />
+                    克隆
+                  </button>
+                  <button
+                    v-if="canRetryFailedTask(t)"
+                    class="btn btn-xs"
+                    :disabled="taskActionBusy"
+                    title="仅重跑明确失败的加群目标"
+                    @click="retryFailed(t.id)"
+                  >
+                    <RotateCcw class="h-3 w-3" />
+                    重跑失败
+                  </button>
+                  <button v-if="isTaskRunning(t.status)" class="btn btn-danger btn-xs" :disabled="taskActionBusy" @click="stop(t.id)">停止</button>
+                  <button v-else-if="canResumeTask(t)" class="btn btn-primary btn-xs" :disabled="taskActionBusy" @click="resume(t.id)">恢复</button>
+                  <button v-if="!isTaskRunning(t.status)" class="btn btn-ghost btn-xs" :disabled="taskActionBusy" @click="del(t.id)">删除</button>
                 </div>
               </td>
             </tr>
@@ -1183,11 +1227,25 @@ async function del(id: string) {
                 </td>
                 <td class="tabular-nums text-xs text-[var(--muted)]">{{ t.created_at }}</td>
                 <td class="text-right">
-                  <div class="inline-flex gap-1.5">
+                  <div class="inline-flex flex-wrap justify-end gap-1.5">
                     <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
-                    <button v-if="['执行中', '正在停止'].includes(t.status)" class="btn btn-danger btn-xs" :disabled="taskActionBusy" @click="stop(t.id)">停止</button>
-                    <button v-else class="btn btn-primary btn-xs" :disabled="taskActionBusy" @click="resume(t.id)">恢复</button>
-                    <button v-if="!['执行中', '正在停止'].includes(t.status)" class="btn btn-ghost btn-xs" :disabled="taskActionBusy" @click="del(t.id)">删除</button>
+                    <button class="btn btn-xs" :disabled="taskActionBusy" title="一键复用参数重新拉人" @click="cloneTask(t.id)">
+                      <Copy class="h-3 w-3" />
+                      克隆
+                    </button>
+                    <button
+                      v-if="canRetryFailedTask(t)"
+                      class="btn btn-xs"
+                      :disabled="taskActionBusy"
+                      title="仅重跑明确失败的拉人目标"
+                      @click="retryFailed(t.id)"
+                    >
+                      <RotateCcw class="h-3 w-3" />
+                      重跑失败
+                    </button>
+                    <button v-if="isTaskRunning(t.status)" class="btn btn-danger btn-xs" :disabled="taskActionBusy" @click="stop(t.id)">停止</button>
+                    <button v-else-if="canResumeTask(t)" class="btn btn-primary btn-xs" :disabled="taskActionBusy" @click="resume(t.id)">恢复</button>
+                    <button v-if="!isTaskRunning(t.status)" class="btn btn-ghost btn-xs" :disabled="taskActionBusy" @click="del(t.id)">删除</button>
                   </div>
                 </td>
               </tr>

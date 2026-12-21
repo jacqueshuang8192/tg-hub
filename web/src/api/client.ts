@@ -1225,10 +1225,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ account_ids, candidates, rule }),
     }),
-  applyProfile: (account_ids: string[], plan: Record<string, any>, interval?: number) =>
+  applyProfile: (account_ids: string[], plan: Record<string, any>, interval?: number, name?: string) =>
     request<TaskRecord>('/api/profile/apply', {
       method: 'POST',
-      body: JSON.stringify({ account_ids, plan, interval }),
+      body: JSON.stringify({ account_ids, plan, interval, name }),
     }),
 
   // Groups

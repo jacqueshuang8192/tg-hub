@@ -23,7 +23,10 @@ import {
   accountLabel,
   api,
   buildStandbyTagOptions,
+  canResumeTask,
+  canRetryFailedTask,
   isAccountUnavailable,
+  isTaskRunning,
   matchesAccountQuery,
   statusBadgeClass,
   type BroadcastTarget,
@@ -1422,7 +1425,7 @@ async function del(id: string) {
                     克隆
                   </button>
                   <button
-                    v-if="!['执行中', '正在停止'].includes(t.status) && t.failed > 0 && mode !== 'watch' && mode !== 'keyword'"
+                    v-if="canRetryFailedTask(t)"
                     class="btn btn-xs"
                     :disabled="taskActionBusy"
                     @click="retryFailed(t.id)"
@@ -1430,9 +1433,9 @@ async function del(id: string) {
                     <RotateCcw class="h-3 w-3" />
                     重跑失败
                   </button>
-                  <button v-if="['执行中', '正在停止'].includes(t.status)" class="btn btn-danger btn-xs" :disabled="taskActionBusy" @click="stop(t.id)">停止</button>
-                  <button v-else class="btn btn-primary btn-xs" :disabled="taskActionBusy" @click="resume(t.id)">恢复</button>
-                  <button v-if="!['执行中', '正在停止'].includes(t.status)" class="btn btn-ghost btn-xs" :disabled="taskActionBusy" @click="del(t.id)">删除</button>
+                  <button v-if="isTaskRunning(t.status)" class="btn btn-danger btn-xs" :disabled="taskActionBusy" @click="stop(t.id)">停止</button>
+                  <button v-else-if="canResumeTask(t)" class="btn btn-primary btn-xs" :disabled="taskActionBusy" @click="resume(t.id)">恢复</button>
+                  <button v-if="!isTaskRunning(t.status)" class="btn btn-ghost btn-xs" :disabled="taskActionBusy" @click="del(t.id)">删除</button>
                 </div>
               </td>
             </tr>

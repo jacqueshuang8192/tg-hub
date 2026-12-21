@@ -3,13 +3,21 @@
  * 批量退群视图：按自定义随机间隔跨账号批量退出已加群组/频道，后端自动跳过群主保护。
  */
 import { computed, ref, watch } from 'vue'
-import { FolderOpen, LogOut, X } from 'lucide-vue-next'
-import { api, statusBadgeClass, type BroadcastTarget } from '../api/client'
+import { FolderOpen, LogOut, RotateCcw, X } from 'lucide-vue-next'
+import {
+  api,
+  canResumeTask,
+  canRetryFailedTask,
+  isTaskRunning,
+  statusBadgeClass,
+  type BroadcastTarget,
+} from '../api/client'
 import TargetPickerModal from '../components/TargetPickerModal.vue'
 import { askConfirm, store, toast } from '../stores/app'
 
 const pickerOpen = ref(false)
 const targets = ref<BroadcastTarget[]>([])
+const taskName = ref('')
 const interval = ref(5)
 const intervalMax = ref<number | string>('')
 const starting = ref(false)
@@ -49,11 +57,13 @@ async function startLeave() {
   starting.value = true
   try {
     const task = await api.startLeaveTask({
+      name: taskName.value.trim() || undefined,
       targets: targets.value,
       interval: Number(interval.value),
       interval_max: maxVal && maxVal > 0 ? maxVal : null,
     })
     targets.value = []
+    taskName.value = ''
     toast('批量退群任务已启动', 'success')
     store.detailTaskId = task.id
   } catch (e: any) {
@@ -80,6 +90,20 @@ async function resume(id: string) {
   taskActionBusy.value = true
   try {
     await api.resumeTask(id)
+    toast('退群任务已恢复执行（已退群与结果未知项自动跳过）', 'success')
+  } catch (e: any) {
+    toast(e.message, 'error')
+  } finally {
+    taskActionBusy.value = false
+  }
+}
+async function retryFailed(id: string) {
+  if (taskActionBusy.value) return
+  taskActionBusy.value = true
+  try {
+    const t = await api.retryFailedTask(id)
+    toast('已启动仅重跑退群失败目标', 'success')
+    store.detailTaskId = t.id
   } catch (e: any) {
     toast(e.message, 'error')
   } finally {
@@ -154,27 +178,38 @@ async function del(id: string) {
       </div>
 
       <div class="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line-subtle)] pt-3">
-        <label class="flex items-center gap-2 text-xs text-[var(--ink-secondary)]">
-          <span>每次退群后间隔</span>
-          <input
-            v-model.number="interval"
-            type="number"
-            min="1"
-            max="86400"
-            class="input tabular-nums !w-20"
-          />
-          <span>~</span>
-          <input
-            v-model="intervalMax"
-            type="number"
-            min="1"
-            max="86400"
-            class="input tabular-nums !w-22"
-            placeholder="随机上限"
-            title="留空则为固定间隔"
-          />
-          <span>秒</span>
-        </label>
+        <div class="flex flex-wrap items-center gap-3">
+          <label class="flex items-center gap-1.5 text-xs text-[var(--ink-secondary)]">
+            <span class="shrink-0">任务名称</span>
+            <input
+              v-model="taskName"
+              class="input !w-44"
+              maxlength="80"
+              placeholder="选填，如：清理禁言废群"
+            />
+          </label>
+          <label class="flex items-center gap-2 text-xs text-[var(--ink-secondary)]">
+            <span>每次退群后间隔</span>
+            <input
+              v-model.number="interval"
+              type="number"
+              min="1"
+              max="86400"
+              class="input tabular-nums !w-20"
+            />
+            <span>~</span>
+            <input
+              v-model="intervalMax"
+              type="number"
+              min="1"
+              max="86400"
+              class="input tabular-nums !w-22"
+              placeholder="随机上限"
+              title="留空则为固定间隔"
+            />
+            <span>秒</span>
+          </label>
+        </div>
         <button class="btn btn-danger-solid" :disabled="targets.length === 0 || starting" @click="startLeave">
           <LogOut class="h-3.5 w-3.5" />
           {{ starting ? '启动中…' : `确认批量退群（${targets.length}）` }}
@@ -221,20 +256,37 @@ async function del(id: string) {
               </td>
               <td class="tabular-nums text-xs text-[var(--muted)]">{{ t.created_at }}</td>
               <td>
-                <div class="flex justify-end gap-1.5">
+                <div class="flex flex-wrap justify-end gap-1.5">
                   <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
                   <button
-                    v-if="['执行中', '正在停止'].includes(t.status)"
+                    v-if="canRetryFailedTask(t)"
+                    class="btn btn-xs"
+                    :disabled="taskActionBusy"
+                    title="仅重跑明确失败的退群目标"
+                    @click="retryFailed(t.id)"
+                  >
+                    <RotateCcw class="h-3 w-3" />
+                    重跑失败
+                  </button>
+                  <button
+                    v-if="isTaskRunning(t.status)"
                     class="btn btn-danger btn-xs"
                     :disabled="taskActionBusy"
                     @click="stop(t.id)"
                   >
                     停止
                   </button>
-                  <button v-else class="btn btn-primary btn-xs" :disabled="taskActionBusy" @click="resume(t.id)">恢复</button>
                   <button
-                    v-if="!['执行中', '正在停止'].includes(t.status)"
-                    class="btn btn-xs"
+                    v-else-if="canResumeTask(t)"
+                    class="btn btn-primary btn-xs"
+                    :disabled="taskActionBusy"
+                    @click="resume(t.id)"
+                  >
+                    恢复
+                  </button>
+                  <button
+                    v-if="!isTaskRunning(t.status)"
+                    class="btn btn-ghost btn-xs"
                     :disabled="taskActionBusy"
                     @click="del(t.id)"
                   >

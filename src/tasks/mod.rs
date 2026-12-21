@@ -74,6 +74,11 @@ pub fn classify_runtime_issue_from_note(note: &str) -> Option<AccountRuntimeIssu
     None
 }
 
+/// 判断任务当前状态是否允许执行「继续 / 恢复」（已完成与运行中任务不允许盲目恢复，避免重跑空壳或破坏终态记录）。
+pub(crate) fn can_resume_task_status(status: &str) -> bool {
+    !matches!(status, "已完成" | "执行中" | "正在停止")
+}
+
 /// 判断一条任务明细状态在断点恢复（`resume_task`）时是否应自动跳过（涵盖全部终态与结果未知保护态，避免对已体检的双向账号重复请求 `@SpamBot`）。
 pub(crate) fn is_resume_skipped_item_state(state: &str) -> bool {
     matches!(
@@ -589,6 +594,11 @@ impl TaskManager {
             .get_task(task_id)?
             .ok_or_else(|| AppError::not_found("任务不存在"))?;
         self.ensure_ephemeral_secrets_available(&task)?;
+        if !can_resume_task_status(&task.status) {
+            return Err(AppError::bad_request(
+                "该任务已全部完成，无需恢复；如需复用参数再次执行请点击「克隆」",
+            ));
+        }
 
         let now_ts = Utc::now().timestamp() as f64;
         if task.hold_until > now_ts {

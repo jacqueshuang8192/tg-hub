@@ -8,6 +8,7 @@
 import { computed, ref, watch } from 'vue'
 import {
   CalendarClock,
+  Copy,
   Flame,
   Megaphone,
   Play,
@@ -20,7 +21,10 @@ import {
 import {
   accountLabel,
   api,
+  canResumeTask,
+  canRetryFailedTask,
   isAccountUnavailable,
+  isTaskRunning,
   matchesAccountQuery,
   statusBadgeClass,
   type ScheduledJob,
@@ -478,8 +482,37 @@ async function resumeWarmupTask(id: string) {
   taskActionBusyId.value = id
   try {
     await api.resumeTask(id)
+    toast('任务已恢复执行（已处理项自动跳过）', 'success')
   } catch (e: any) {
     toast(e.message || '恢复养号任务失败', 'error')
+  } finally {
+    taskActionBusyId.value = ''
+  }
+}
+
+async function cloneWarmupTask(id: string) {
+  if (taskActionBusyId.value) return
+  taskActionBusyId.value = id
+  try {
+    const t = await api.cloneTask(id)
+    toast('已复用该任务参数并启动新任务', 'success')
+    store.detailTaskId = t.id
+  } catch (e: any) {
+    toast(e.message || '克隆任务失败', 'error')
+  } finally {
+    taskActionBusyId.value = ''
+  }
+}
+
+async function retryFailedWarmupTask(id: string) {
+  if (taskActionBusyId.value) return
+  taskActionBusyId.value = id
+  try {
+    const t = await api.retryFailedTask(id)
+    toast('已启动仅重跑失败项任务', 'success')
+    store.detailTaskId = t.id
+  } catch (e: any) {
+    toast(e.message || '重跑失败项失败', 'error')
   } finally {
     taskActionBusyId.value = ''
   }
@@ -984,10 +1017,29 @@ async function deleteWarmupTask(id: string) {
                 <span v-if="t.countdown" class="ml-1 font-medium text-[var(--accent)]">· {{ t.countdown }}</span>
               </td>
               <td class="text-right">
-                <div class="inline-flex items-center gap-1.5">
+                <div class="inline-flex flex-wrap items-center justify-end gap-1.5">
                   <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
                   <button
-                    v-if="['执行中', '正在停止'].includes(t.status)"
+                    class="btn btn-xs"
+                    :disabled="taskActionBusyId === t.id"
+                    title="复用该养号参数再跑一轮"
+                    @click="cloneWarmupTask(t.id)"
+                  >
+                    <Copy class="h-3 w-3" />
+                    克隆
+                  </button>
+                  <button
+                    v-if="canRetryFailedTask(t)"
+                    class="btn btn-xs"
+                    :disabled="taskActionBusyId === t.id"
+                    title="仅重跑明确失败的账号"
+                    @click="retryFailedWarmupTask(t.id)"
+                  >
+                    <RotateCcw class="h-3 w-3" />
+                    重跑失败
+                  </button>
+                  <button
+                    v-if="isTaskRunning(t.status)"
                     class="btn btn-danger btn-xs"
                     :disabled="taskActionBusyId === t.id"
                     @click="stopWarmupTask(t.id)"
@@ -995,12 +1047,17 @@ async function deleteWarmupTask(id: string) {
                     <Square class="h-3 w-3" />
                     停止
                   </button>
-                  <button v-else class="btn btn-primary btn-xs" :disabled="taskActionBusyId === t.id" @click="resumeWarmupTask(t.id)">
+                  <button
+                    v-else-if="canResumeTask(t)"
+                    class="btn btn-primary btn-xs"
+                    :disabled="taskActionBusyId === t.id"
+                    @click="resumeWarmupTask(t.id)"
+                  >
                     <RotateCcw class="h-3 w-3" />
                     恢复
                   </button>
                   <button
-                    v-if="!['执行中', '正在停止'].includes(t.status)"
+                    v-if="!isTaskRunning(t.status)"
                     class="btn btn-ghost btn-xs"
                     :disabled="taskActionBusyId === t.id"
                     @click="deleteWarmupTask(t.id)"
@@ -1209,11 +1266,30 @@ async function deleteWarmupTask(id: string) {
                   <span v-if="t.countdown" class="ml-1 font-medium text-[var(--accent)]">· {{ t.countdown }}</span>
                 </td>
                 <td class="text-right">
-                  <div class="inline-flex items-center gap-1.5">
+                  <div class="inline-flex flex-wrap items-center justify-end gap-1.5">
                     <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
-                    <button v-if="['执行中', '正在停止'].includes(t.status)" class="btn btn-danger btn-xs" :disabled="taskActionBusyId === t.id" @click="stopWarmupTask(t.id)">停止</button>
-                    <button v-else class="btn btn-primary btn-xs" :disabled="taskActionBusyId === t.id" @click="resumeWarmupTask(t.id)">恢复</button>
-                    <button v-if="!['执行中', '正在停止'].includes(t.status)" class="btn btn-ghost btn-xs" :disabled="taskActionBusyId === t.id" @click="deleteWarmupTask(t.id)">删除</button>
+                    <button
+                      class="btn btn-xs"
+                      :disabled="taskActionBusyId === t.id"
+                      title="复用该帖子互动配置再跑一次"
+                      @click="cloneWarmupTask(t.id)"
+                    >
+                      <Copy class="h-3 w-3" />
+                      克隆
+                    </button>
+                    <button
+                      v-if="canRetryFailedTask(t)"
+                      class="btn btn-xs"
+                      :disabled="taskActionBusyId === t.id"
+                      title="仅重跑明确失败的互动账号"
+                      @click="retryFailedWarmupTask(t.id)"
+                    >
+                      <RotateCcw class="h-3 w-3" />
+                      重跑失败
+                    </button>
+                    <button v-if="isTaskRunning(t.status)" class="btn btn-danger btn-xs" :disabled="taskActionBusyId === t.id" @click="stopWarmupTask(t.id)">停止</button>
+                    <button v-else-if="canResumeTask(t)" class="btn btn-primary btn-xs" :disabled="taskActionBusyId === t.id" @click="resumeWarmupTask(t.id)">恢复</button>
+                    <button v-if="!isTaskRunning(t.status)" class="btn btn-ghost btn-xs" :disabled="taskActionBusyId === t.id" @click="deleteWarmupTask(t.id)">删除</button>
                   </div>
                 </td>
               </tr>

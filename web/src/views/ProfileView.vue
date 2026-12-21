@@ -3,8 +3,16 @@
  * 批量资料修改视图：支持多行姓名池、简介池（Spintax）、多头像池随机/轮询分配，以及随机用户名生成与预检。
  */
 import { computed, ref, watch } from 'vue'
-import { ImagePlus, Search, Shuffle, Sparkles, Upload, X } from 'lucide-vue-next'
-import { accountLabel, api, isAccountUnavailable, statusBadgeClass } from '../api/client'
+import { Copy, ImagePlus, Play, RotateCcw, Search, Shuffle, Sparkles, Square, Trash2, Upload, X } from 'lucide-vue-next'
+import {
+  accountLabel,
+  api,
+  canResumeTask,
+  canRetryFailedTask,
+  isAccountUnavailable,
+  isTaskRunning,
+  statusBadgeClass,
+} from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
 import { askConfirm, store, toast } from '../stores/app'
@@ -37,6 +45,10 @@ const candidates = ref<Record<string, string>>({})
 const checkTaskId = ref<string | null>(null)
 const generating = ref(false)
 const applying = ref(false)
+const taskName = ref('')
+const intervalSecs = ref<number>(store.settings?.account_interval ?? 5)
+const intervalTouched = ref(false)
+const taskActionBusyId = ref('')
 
 /** 当账号列表更新（如 SSE 推送删号）时，自动裁剪已失效的勾选 ID 与候选用户名。 */
 watch(
@@ -63,6 +75,9 @@ watch(
       prefix.value = s.username_prefix || 'tg'
       length.value = s.username_length || 10
       suffixMode.value = s.username_suffix || 'digits'
+    }
+    if (s && !intervalTouched.value && typeof s.account_interval === 'number') {
+      intervalSecs.value = s.account_interval
     }
   },
   { immediate: true },
@@ -115,6 +130,14 @@ const namePoolCount = computed(
 )
 const aboutPoolCount = computed(
   () => aboutPoolText.value.split('\n').map((s) => s.trim()).filter(Boolean).length,
+)
+const aboutCharCount = computed(() => Array.from(about.value).length)
+const aboutPoolOver70Count = computed(
+  () =>
+    aboutPoolText.value
+      .split('\n')
+      .map((s) => s.trim())
+      .filter((s) => Array.from(s).length > 70).length,
 )
 
 function onLoadPoolFile(kind: 'name' | 'about', e: Event) {
@@ -263,15 +286,18 @@ async function startApply() {
     enableAvatar.value && clearOldAvatars.value
       ? '\n• 已开启「清理历史旧头像」：将先删除账号相册内所有旧头像后再上传新头像（若未传新图则仅清空头像）'
       : ''
+  const iv = Math.max(0, Math.min(86400, Math.round(Number(intervalSecs.value) || 0)))
+  const customName = taskName.value.trim()
   const ok = await askConfirm({
     title: '确认批量修改资料',
-    message: `即将修改所选的 ${ids.length} 个 Telegram 账号资料。\n\n已启用的多行资料库/多头像池将按「${randomizeOrder.value ? '随机抽样' : '顺序轮换'}」分配给各账号防同质化，未勾选项目保持原样。${clearHint}`,
+    message: `即将修改所选的 ${ids.length} 个 Telegram 账号资料（账号间隔 ${iv} 秒）。\n\n已启用的多行资料库/多头像池将按「${randomizeOrder.value ? '随机抽样' : '顺序轮换'}」分配给各账号防同质化，未勾选项目保持原样。${clearHint}`,
     confirmText: '确认执行修改',
   })
   if (!ok) return
   applying.value = true
   try {
-    const task = await api.applyProfile(ids, plan)
+    const task = await api.applyProfile(ids, plan, iv, customName || undefined)
+    taskName.value = ''
     toast('已启动批量修改资料任务', 'success')
     store.detailTaskId = task.id
   } catch (e: any) {
@@ -282,8 +308,81 @@ async function startApply() {
 }
 
 const profileTasks = computed(() =>
-  store.tasks.filter((t) => t.kind === 'profile_edit' || t.kind === 'username_check').slice(0, 8),
+  store.tasks.filter((t) => t.kind === 'profile_edit' || t.kind === 'username_check').slice(0, 12),
 )
+
+async function stopProfileTask(id: string) {
+  if (taskActionBusyId.value) return
+  taskActionBusyId.value = id
+  try {
+    await api.stopTask(id)
+    toast('已发送停止信号', 'info')
+  } catch (e: any) {
+    toast(e.message || '停止任务失败', 'error')
+  } finally {
+    taskActionBusyId.value = ''
+  }
+}
+
+async function resumeProfileTask(id: string) {
+  if (taskActionBusyId.value) return
+  taskActionBusyId.value = id
+  try {
+    await api.resumeTask(id)
+    toast('任务已恢复执行（已处理项自动跳过）', 'success')
+  } catch (e: any) {
+    toast(e.message || '恢复任务失败', 'error')
+  } finally {
+    taskActionBusyId.value = ''
+  }
+}
+
+async function retryFailedProfileTask(id: string) {
+  if (taskActionBusyId.value) return
+  taskActionBusyId.value = id
+  try {
+    const t = await api.retryFailedTask(id)
+    toast('已启动仅重跑失败账号', 'success')
+    store.detailTaskId = t.id
+  } catch (e: any) {
+    toast(e.message || '重跑失败项失败', 'error')
+  } finally {
+    taskActionBusyId.value = ''
+  }
+}
+
+async function cloneProfileTask(id: string) {
+  if (taskActionBusyId.value) return
+  taskActionBusyId.value = id
+  try {
+    const t = await api.cloneTask(id)
+    toast('已复刻该资料任务并启动新批次', 'success')
+    store.detailTaskId = t.id
+  } catch (e: any) {
+    toast(e.message || '克隆任务失败', 'error')
+  } finally {
+    taskActionBusyId.value = ''
+  }
+}
+
+async function deleteProfileTask(id: string) {
+  if (taskActionBusyId.value) return
+  const ok = await askConfirm({
+    title: '删除任务记录',
+    message: '确定删除此资料修改/用户名检测任务记录？已修改的账号资料不受影响。',
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
+  taskActionBusyId.value = id
+  try {
+    await api.deleteTask(id)
+  } catch (e: any) {
+    toast(e.message || '删除任务失败', 'error')
+  } finally {
+    taskActionBusyId.value = ''
+  }
+}
 </script>
 
 <template>
@@ -459,17 +558,39 @@ const profileTasks = computed(() =>
               </button>
             </div>
           </div>
-          <div v-if="enableAbout && !aboutPoolMode" class="mt-3">
+          <div v-if="enableAbout && !aboutPoolMode" class="mt-3 space-y-1">
             <textarea
               v-model="about"
               rows="2"
               class="textarea"
               placeholder="输入统一简介（支持 {词A|词B} 随机）；留空表示清空简介（普通号限 70 字）"
             ></textarea>
+            <div class="flex items-center justify-between text-[11px] tabular-nums">
+              <span class="text-[var(--muted)]">含 Spintax 模板时按展开后实际字数计算</span>
+              <span
+                :class="
+                  aboutCharCount > 140
+                    ? 'font-semibold text-rose-600 dark:text-rose-400'
+                    : aboutCharCount > 70
+                      ? 'font-medium text-amber-600 dark:text-amber-400'
+                      : 'text-[var(--muted)]'
+                "
+              >
+                {{ aboutCharCount }} / 70 字（大会员 140 字）
+              </span>
+            </div>
           </div>
           <div v-else-if="enableAbout" class="mt-3 space-y-1.5">
             <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--muted)]">
-              <span>已录入 <strong class="tabular-nums text-[var(--ink)]">{{ aboutPoolCount }}</strong> 条简介素材（普通号每条建议 ≤ 70 字）</span>
+              <span>
+                已录入 <strong class="tabular-nums text-[var(--ink)]">{{ aboutPoolCount }}</strong> 条简介素材（普通号每条建议 ≤ 70 字）
+                <span
+                  v-if="aboutPoolOver70Count > 0"
+                  class="ml-1 font-medium text-amber-600 dark:text-amber-400"
+                >
+                  · 其中 {{ aboutPoolOver70Count }} 条超过 70 字
+                </span>
+              </span>
               <div class="flex items-center gap-1.5">
                 <label class="btn btn-xs cursor-pointer">
                   <Upload class="h-3 w-3" />
@@ -580,7 +701,30 @@ const profileTasks = computed(() =>
           </div>
         </div>
 
-        <div class="flex justify-end pt-1">
+        <div class="flex flex-wrap items-end justify-between gap-3 border-t border-[var(--line-subtle)] pt-3">
+          <div class="flex flex-wrap items-center gap-3">
+            <label class="flex items-center gap-1.5 text-xs text-[var(--ink-secondary)]">
+              <span class="shrink-0">任务名称</span>
+              <input
+                v-model="taskName"
+                class="input !w-44"
+                maxlength="80"
+                placeholder="选填，如：新号换装批1"
+              />
+            </label>
+            <label class="flex items-center gap-1.5 text-xs text-[var(--ink-secondary)]">
+              <span class="shrink-0">账号间隔</span>
+              <input
+                v-model.number="intervalSecs"
+                type="number"
+                min="0"
+                max="86400"
+                class="input tabular-nums !w-20"
+                @input="intervalTouched = true"
+              />
+              <span>秒</span>
+            </label>
+          </div>
           <button class="btn btn-primary" :disabled="selectedIds.size === 0 || applying" @click="startApply">
             {{ applying ? '提交中…' : `开始批量修改资料（${selectedIds.size} 个账号）` }}
           </button>
@@ -589,23 +733,81 @@ const profileTasks = computed(() =>
 
       <!-- Recent Profile Tasks -->
       <div class="card overflow-hidden">
-        <div class="border-b border-[var(--line-subtle)] px-5 py-3">
-          <h4 class="text-[13.5px] font-semibold text-[var(--ink)]">近期资料与用户名检测任务</h4>
+        <div class="flex items-center justify-between border-b border-[var(--line-subtle)] px-5 py-3">
+          <h4 class="text-[13.5px] font-semibold text-[var(--ink)]">
+            近期资料与用户名检测任务
+            <span class="ml-1 text-xs font-normal text-[var(--muted)] tabular-nums">({{ profileTasks.length }})</span>
+          </h4>
         </div>
         <div class="divide-y divide-[var(--line-subtle)] text-xs">
           <div v-if="profileTasks.length === 0" class="py-8 text-center text-[var(--muted)]">暂无记录</div>
           <div
             v-for="t in profileTasks"
             :key="t.id"
-            class="flex items-center justify-between gap-3 px-5 py-2.5 hover:bg-[var(--surface-alt)]"
+            class="flex flex-wrap items-center justify-between gap-3 px-5 py-2.5 hover:bg-[var(--surface-alt)]"
           >
-            <div class="min-w-0">
-              <div class="truncate font-medium text-[var(--ink)]">{{ t.name }}</div>
-              <div class="text-[var(--muted)]">{{ t.summary }}</div>
+            <div class="min-w-0 flex-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="truncate font-medium text-[var(--ink)]">{{ t.name }}</span>
+                <span class="badge" :class="statusBadgeClass(t.status)">{{ t.status }}</span>
+                <span class="tabular-nums text-[11px] text-[var(--muted)]">
+                  成功 <strong class="text-emerald-600 dark:text-emerald-400">{{ t.succeeded }}</strong> / 失败
+                  <strong class="text-rose-600 dark:text-rose-400">{{ t.failed }}</strong> / 共 {{ t.total }}
+                </span>
+              </div>
+              <div class="mt-0.5 truncate text-[var(--muted)]">
+                {{ t.summary }}
+                <span v-if="t.countdown" class="tabular-nums ml-1 font-medium text-[var(--accent)]">· {{ t.countdown }}</span>
+              </div>
             </div>
-            <div class="flex shrink-0 items-center gap-2">
-              <span class="badge" :class="statusBadgeClass(t.status)">{{ t.status }}</span>
+            <div class="flex shrink-0 flex-wrap items-center gap-1.5">
               <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
+              <button
+                class="btn btn-xs"
+                :disabled="taskActionBusyId === t.id"
+                title="复用该任务全部配置发起新批次"
+                @click="cloneProfileTask(t.id)"
+              >
+                <Copy class="h-3 w-3" />
+                克隆
+              </button>
+              <button
+                v-if="canRetryFailedTask(t)"
+                class="btn btn-xs"
+                :disabled="taskActionBusyId === t.id"
+                title="仅重跑明确失败的账号"
+                @click="retryFailedProfileTask(t.id)"
+              >
+                <RotateCcw class="h-3 w-3" />
+                重跑失败
+              </button>
+              <button
+                v-if="isTaskRunning(t.status)"
+                class="btn btn-danger btn-xs"
+                :disabled="taskActionBusyId === t.id"
+                @click="stopProfileTask(t.id)"
+              >
+                <Square class="h-3 w-3" />
+                停止
+              </button>
+              <button
+                v-else-if="canResumeTask(t)"
+                class="btn btn-primary btn-xs"
+                :disabled="taskActionBusyId === t.id"
+                @click="resumeProfileTask(t.id)"
+              >
+                <Play class="h-3 w-3" />
+                恢复
+              </button>
+              <button
+                v-if="!isTaskRunning(t.status)"
+                class="btn btn-ghost btn-xs"
+                :disabled="taskActionBusyId === t.id"
+                title="删除任务记录"
+                @click="deleteProfileTask(t.id)"
+              >
+                <Trash2 class="h-3 w-3" />
+              </button>
             </div>
           </div>
         </div>

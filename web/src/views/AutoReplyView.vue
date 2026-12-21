@@ -34,7 +34,9 @@ import {
   accountLabel,
   api,
   buildStandbyTagOptions,
+  canResumeTask,
   isAccountUnavailable,
+  isTaskRunning,
   matchesAccountQuery,
   statusBadgeClass,
   type AutoReplyRule,
@@ -1818,7 +1820,7 @@ function crmStatusLabel(st?: string): string {
                 <div class="inline-flex items-center gap-1.5">
                   <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
                   <button
-                    v-if="['执行中', '正在停止'].includes(t.status)"
+                    v-if="isTaskRunning(t.status)"
                     class="btn btn-danger btn-xs"
                     :disabled="taskActionBusyId === t.id"
                     @click="stopAutoReplyTask(t.id)"
@@ -1827,7 +1829,7 @@ function crmStatusLabel(st?: string): string {
                     停止
                   </button>
                   <button
-                    v-else
+                    v-else-if="canResumeTask(t)"
                     class="btn btn-primary btn-xs"
                     :disabled="taskActionBusyId === t.id"
                     @click="resumeAutoReplyTask(t.id)"
@@ -1836,7 +1838,7 @@ function crmStatusLabel(st?: string): string {
                     恢复
                   </button>
                   <button
-                    v-if="!['执行中', '正在停止'].includes(t.status)"
+                    v-if="!isTaskRunning(t.status)"
                     class="btn btn-ghost btn-xs"
                     :disabled="taskActionBusyId === t.id"
                     @click="deleteAutoReplyTask(t.id)"

@@ -20234,6 +20234,7 @@ async fn test_round118_profile_and_security_groups_task_bounds() {
         State(state.clone()),
         Extension(admin.clone()),
         Json(ApplyProfileReq {
+            name: None,
             account_ids: over_2k,
             plan: ProfilePlan {
                 first_name: Some("Alex".into()),
@@ -20258,6 +20259,7 @@ async fn test_round118_profile_and_security_groups_task_bounds() {
         State(state.clone()),
         Extension(admin.clone()),
         Json(ApplyProfileReq {
+            name: None,
             account_ids: vec!["acc_1".into()],
             plan: ProfilePlan {
                 first_name: None,
@@ -26602,4 +26604,117 @@ async fn test_round156_batch_delete_presets_rbac_and_bounds() {
     assert!(storage.list_target_presets().unwrap().is_empty());
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_r157_resume_task_rejects_completed_and_allows_recoverable_statuses() {
+    use std::sync::Arc;
+    use crate::models::{TaskKind, TaskRecord};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::{TaskManager, can_resume_task_status};
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. 纯函数状态矩阵验证
+    assert!(!can_resume_task_status("已完成"));
+    assert!(!can_resume_task_status("执行中"));
+    assert!(!can_resume_task_status("正在停止"));
+    for resumable in [
+        "已停止",
+        "异常结束",
+        "完成（有失败）",
+        "已中断，待继续",
+        "账号异常停止",
+        "连接异常停止",
+        "限流停止",
+        "配额暂停",
+    ] {
+        assert!(
+            can_resume_task_status(resumable),
+            "expected status `{resumable}` to be resumable"
+        );
+    }
+
+    // 2. TaskManager::resume_task 拒绝已全部完成任务，并自动回滚释放 running 占位槽位
+    let tmp = std::env::temp_dir().join(format!("tg_r157_resume_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("state.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("logs.jsonl"),
+        )
+        .unwrap(),
+    );
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(32);
+    let mgr = TaskManager::new(
+        Arc::clone(&storage),
+        tmp.join("uploads"),
+        Arc::new(HistoryClientPool::new()),
+        sse_tx,
+    );
+
+    let now = now_str();
+    let done_task = TaskRecord {
+        id: "r157-done-task".into(),
+        name: "已完成退群批次".into(),
+        kind: TaskKind::LeaveGroups,
+        status: "已完成".into(),
+        total: 3,
+        processed: 3,
+        succeeded: 3,
+        failed: 0,
+        skipped: 0,
+        summary: "全部退群完成".into(),
+        countdown: String::new(),
+        hold_until: 0.0,
+        config: serde_json::json!({ "targets": [], "interval": 5 }),
+        stats: serde_json::json!({}),
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    storage.create_task(&done_task).unwrap();
+
+    let err = mgr.resume_task(&done_task.id).unwrap_err();
+    assert!(
+        err.to_string().contains("已全部完成"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !mgr.is_running(&done_task.id),
+        "running reservation guard must be released after rejection"
+    );
+    let persisted = storage.get_task(&done_task.id).unwrap().unwrap();
+    assert_eq!(persisted.status, "已完成");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_r157_apply_profile_req_deserializes_optional_name_and_interval() {
+    use crate::api::profile::ApplyProfileReq;
+
+    // 向后兼容：旧客户端不传 name / interval 仍可正常反序列化
+    let legacy: ApplyProfileReq = serde_json::from_value(serde_json::json!({
+        "account_ids": ["a1"],
+        "plan": {
+            "first_name": "Alice",
+            "last_name": ""
+        }
+    }))
+    .unwrap();
+    assert!(legacy.name.is_none());
+    assert!(legacy.interval.is_none());
+
+    // 新客户端携带自定义任务名与账号间隔
+    let named: ApplyProfileReq = serde_json::from_value(serde_json::json!({
+        "name": "  东南亚矩阵换装批1  ",
+        "account_ids": ["a1", "a2"],
+        "interval": 12,
+        "plan": {
+            "about": "Web3 researcher"
+        }
+    }))
+    .unwrap();
+    assert_eq!(named.name.as_deref(), Some("  东南亚矩阵换装批1  "));
+    assert_eq!(named.interval, Some(12));
 }

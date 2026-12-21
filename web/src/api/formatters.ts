@@ -7,6 +7,7 @@ import type {
   AccountDailyQuotaSummary,
   AccountRecord,
   TaskKind,
+  TaskRecord,
   UserRole,
 } from './types'
 
@@ -89,6 +90,51 @@ export function matchesAccountQuery(a: AccountRecord, rawQuery: string): boolean
     a.username.toLowerCase().includes(q) ||
     a.remark.toLowerCase().includes(q) ||
     (a.tags || []).some((t) => t.toLowerCase().includes(tagQ || q))
+  )
+}
+
+/** 判断任务当前是否处于运行或停止过渡态。 */
+export function isTaskRunning(status?: string | null): boolean {
+  return status === '执行中' || status === '正在停止'
+}
+
+/** 判断任务当前状态是否允许点击「继续 / 恢复」（已完成与运行中任务隐藏恢复按钮，避免误触）。 */
+export function canResumeTask(task: Pick<TaskRecord, 'status'>): boolean {
+  return !isTaskRunning(task.status) && task.status !== '已完成'
+}
+
+const NON_RETRYABLE_TASK_KINDS = new Set<TaskKind>([
+  'auto_reply',
+  'direct_watch',
+  'direct_keyword',
+  'channel_relay',
+  'mute_archive',
+  'proxy_check',
+])
+
+const RETRYABLE_TASK_ITEM_STATES = new Set([
+  '失败',
+  '未完成',
+  '未通过',
+  '检测失败',
+  '连接失败',
+  '连接超时',
+])
+
+/** 判断单条任务子项状态是否属于后端 `retry_failed_task` 允许重跑的明确失败态（结果未知与终态受限结论永不误重跑）。 */
+export function isRetryableTaskItemState(state?: string | null): boolean {
+  return Boolean(state && RETRYABLE_TASK_ITEM_STATES.has(state))
+}
+
+/** 判断任务是否具备「仅重跑失败项」条件（需已停止/有失败、非已完成且任务类型支持分项重试）。 */
+export function canRetryFailedTask(
+  task: Pick<TaskRecord, 'kind' | 'status' | 'failed'>,
+): boolean {
+  return (
+    !isTaskRunning(task.status) &&
+    task.status !== '已完成' &&
+    (task.failed ?? 0) > 0 &&
+    !NON_RETRYABLE_TASK_KINDS.has(task.kind)
   )
 }
 

@@ -10,6 +10,8 @@ import { Bookmark, CopyPlus, Download, FlaskConical, FolderOpen, Pencil, Play, R
 import {
   api,
   buildStandbyTagOptions,
+  canResumeTask,
+  isTaskRunning,
   statusBadgeClass,
   type BroadcastTarget,
   type RelayPreset,
@@ -968,7 +970,7 @@ async function del(id: string) {
                   </button>
                   <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
                   <button
-                    v-if="['执行中', '正在停止'].includes(t.status)"
+                    v-if="isTaskRunning(t.status)"
                     class="btn btn-danger btn-xs"
                     :disabled="taskActionBusy"
                     @click="stop(t.id)"
@@ -976,9 +978,9 @@ async function del(id: string) {
                     <Square class="h-3 w-3" />
                     停止
                   </button>
-                  <button v-else class="btn btn-primary btn-xs" :disabled="taskActionBusy" @click="resume(t.id)">恢复</button>
+                  <button v-else-if="canResumeTask(t)" class="btn btn-primary btn-xs" :disabled="taskActionBusy" @click="resume(t.id)">恢复</button>
                   <button
-                    v-if="!['执行中', '正在停止'].includes(t.status)"
+                    v-if="!isTaskRunning(t.status)"
                     class="btn btn-ghost btn-xs"
                     :disabled="taskActionBusy"
                     @click="del(t.id)"

@@ -20,7 +20,16 @@ import {
   Square,
   X,
 } from 'lucide-vue-next'
-import { api, statusBadgeClass, taskKindName, type TaskItemRecord } from '../api/client'
+import {
+  api,
+  canResumeTask,
+  canRetryFailedTask,
+  isRetryableTaskItemState,
+  isTaskRunning,
+  statusBadgeClass,
+  taskKindName,
+  type TaskItemRecord,
+} from '../api/client'
 import { useEscapeKey } from '../composables/useEscapeKey'
 import { onTaskItemEvent, store, toast } from '../stores/app'
 import AppSelect from './AppSelect.vue'
@@ -441,14 +450,20 @@ async function copyFailedTargets() {
   }
 }
 
-const isRunning = computed(() => task.value && ['执行中', '正在停止'].includes(task.value.status))
+const isRunning = computed(() => Boolean(task.value && isTaskRunning(task.value.status)))
+const hasRetryableLoadedItem = computed(() => {
+  if (!task.value || items.value.length === 0) return true
+  return items.value.some((it) => {
+    if (task.value?.kind === 'profile_edit' && !it.item_key.startsWith('acc:')) return false
+    return isRetryableTaskItemState(it.state)
+  })
+})
 const canRetryFailed = computed(
   () =>
     canMutateTask.value &&
-    !isRunning.value &&
     Boolean(task.value) &&
-    (task.value?.failed ?? 0) > 0 &&
-    !['auto_reply', 'direct_watch', 'direct_keyword', 'channel_relay', 'mute_archive', 'proxy_check'].includes(task.value!.kind),
+    canRetryFailedTask(task.value!) &&
+    hasRetryableLoadedItem.value,
 )
 
 async function stop() {
@@ -589,7 +604,7 @@ async function retryFailedCurrent() {
             <Square class="h-3 w-3 fill-current" />
             停止任务
           </button>
-          <button v-else-if="canMutateTask && task.status !== '已完成'" class="btn btn-primary btn-sm" :disabled="actionBusy" @click="resume">
+          <button v-else-if="canMutateTask && canResumeTask(task)" class="btn btn-primary btn-sm" :disabled="actionBusy" @click="resume">
             <Play class="h-3 w-3 fill-current" />
             继续 / 恢复
           </button>
