@@ -1015,6 +1015,10 @@ pub fn build_daily_digest_report(storage: &Storage) -> AppResult<(String, String
         .iter()
         .filter(|a| a.status == "登录失效" || a.status == "疑似冻结")
         .count();
+    let frozen_acc = accounts
+        .iter()
+        .filter(|a| a.status == "疑似冻结")
+        .count();
 
     let (day_total, day_ok, day_fail) = analytics
         .daily_stats
@@ -1055,9 +1059,15 @@ pub fn build_daily_digest_report(storage: &Storage) -> AppResult<(String, String
         "   - 回复率 {:.1}% · 转化率 {:.1}%",
         funnel.reply_rate_pct, funnel.conversion_rate_pct
     ));
-    lines.push(format!(
-        "3. 号池健康：共 {total_acc} 号（可用 {valid_acc} / 受限 {restricted_acc} / 失效 {invalid_acc}）"
-    ));
+    if frozen_acc > 0 {
+        lines.push(format!(
+            "3. 号池健康：共 {total_acc} 号（可用 {valid_acc} / 受限 {restricted_acc} / 失效 {invalid_acc}，含疑似冻结 {frozen_acc}）"
+        ));
+    } else {
+        lines.push(format!(
+            "3. 号池健康：共 {total_acc} 号（可用 {valid_acc} / 受限 {restricted_acc} / 失效 {invalid_acc}）"
+        ));
+    }
     let abnormal: Vec<String> = accounts
         .iter()
         .filter(|a| {

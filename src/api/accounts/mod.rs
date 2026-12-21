@@ -375,20 +375,36 @@ pub async fn batch_update_remark(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选需要修改备注的账号"));
     }
-    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
-    let trimmed = req.remark.trim();
+    if account_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次批量修改备注最多支持 5000 个账号"));
+    }
+    let trimmed = req.remark.trim().to_string();
     if trimmed.chars().count() > 100 {
         return Err(AppError::bad_request("备注最多 100 字。"));
     }
-    let mut updated = 0usize;
-    for id in &account_ids {
-        if let Some(mut acc) = state.storage.get_account(id)? {
-            acc.remark = trimmed.to_string();
-            acc.updated_at = now_str();
-            state.storage.upsert_account(&acc)?;
-            state.tasks.emit_account(&acc);
-            updated += 1;
+    let storage = state.storage.clone();
+    let principal_for_blocking = principal.clone();
+    let remark_for_blocking = trimmed.clone();
+    let updated_accounts = tokio::task::spawn_blocking(move || -> AppResult<Vec<AccountRecord>> {
+        principal_for_blocking.ensure_account_ids_access(&storage, &account_ids)?;
+        let now = now_str();
+        let mut updated_accounts = Vec::with_capacity(account_ids.len());
+        for id in &account_ids {
+            if let Some(mut acc) = storage.get_account(id)? {
+                acc.remark = remark_for_blocking.clone();
+                acc.updated_at = now.clone();
+                storage.upsert_account(&acc)?;
+                updated_accounts.push(acc);
+            }
         }
+        Ok(updated_accounts)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("批量修改备注线程异常: {e}")))??;
+
+    let updated = updated_accounts.len();
+    for acc in &updated_accounts {
+        state.tasks.emit_account(acc);
     }
     if updated > 0 {
         let preview: String = trimmed.chars().take(40).collect();
@@ -561,45 +577,73 @@ pub async fn batch_update_tags(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个账号"));
     }
-    if req.mode == "replace"
-        && normalize_tags(&req.tags).is_empty()
-        && normalize_tags(&req.remove_tags).is_empty()
-    {
+    if account_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次批量更新标签最多支持 5000 个账号"));
+    }
+    let mode = match req.mode.trim().to_ascii_lowercase().as_str() {
+        "" | "add" => "add".to_string(),
+        "set" => "set".to_string(),
+        "remove" => "remove".to_string(),
+        "replace" => "replace".to_string(),
+        _ => {
+            return Err(AppError::bad_request(
+                "不支持的批量标签模式，请使用 add / set / remove / replace",
+            ));
+        }
+    };
+    let clean_tags = normalize_tags(&req.tags);
+    let clean_remove_tags = normalize_tags(&req.remove_tags);
+    if mode == "replace" && clean_tags.is_empty() && clean_remove_tags.is_empty() {
         return Err(AppError::bad_request("标签流转请至少填写要移除的旧标签或要追加的新标签"));
     }
-    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
-    // 先预计算全部账号的新标签并做标签隔离保留校验，保证批量修改原子通过或原子拒绝
-    let mut planned: Vec<(AccountRecord, Vec<String>)> = Vec::with_capacity(account_ids.len());
-    for id in &account_ids {
-        if let Some(acc) = state.storage.get_account(id)? {
-            let next_tags = apply_account_tag_mutation(
-                acc.tags.clone(),
-                &req.mode,
-                &req.tags,
-                &req.remove_tags,
-            );
-            ensure_scoped_tags_retained(&principal, &next_tags)?;
-            planned.push((acc, next_tags));
+    let storage = state.storage.clone();
+    let principal_for_blocking = principal.clone();
+    let mode_for_blocking = mode.clone();
+    let tags_for_blocking = clean_tags.clone();
+    let remove_for_blocking = clean_remove_tags.clone();
+    // 先预计算全部账号的新标签并做标签隔离保留校验，保证批量修改原子通过或原子拒绝（卸载至阻塞线程池防锁表阻塞 Tokio）
+    let updated_accounts = tokio::task::spawn_blocking(move || -> AppResult<Vec<AccountRecord>> {
+        principal_for_blocking.ensure_account_ids_access(&storage, &account_ids)?;
+        let mut planned: Vec<(AccountRecord, Vec<String>)> = Vec::with_capacity(account_ids.len());
+        for id in &account_ids {
+            if let Some(acc) = storage.get_account(id)? {
+                let next_tags = apply_account_tag_mutation(
+                    acc.tags.clone(),
+                    &mode_for_blocking,
+                    &tags_for_blocking,
+                    &remove_for_blocking,
+                );
+                ensure_scoped_tags_retained(&principal_for_blocking, &next_tags)?;
+                planned.push((acc, next_tags));
+            }
         }
-    }
-    let mut updated = 0usize;
-    for (mut acc, next_tags) in planned {
-        acc.tags = next_tags;
-        acc.updated_at = now_str();
-        state.storage.upsert_account(&acc)?;
-        state.tasks.emit_account(&acc);
-        updated += 1;
+        let now = now_str();
+        let mut out = Vec::with_capacity(planned.len());
+        for (mut acc, next_tags) in planned {
+            acc.tags = next_tags;
+            acc.updated_at = now.clone();
+            storage.upsert_account(&acc)?;
+            out.push(acc);
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("批量更新账号标签线程异常: {e}")))??;
+
+    let updated = updated_accounts.len();
+    for acc in &updated_accounts {
+        state.tasks.emit_account(acc);
     }
     if updated > 0 {
-        let mode_cn = match req.mode.as_str() {
+        let mode_cn = match mode.as_str() {
             "set" => "覆盖",
             "remove" => "移除",
             "replace" => "流转",
             _ => "追加",
         };
-        let add_str = normalize_tags(&req.tags).join(", ");
-        let rm_str = normalize_tags(&req.remove_tags).join(", ");
-        let detail = if req.mode == "replace" {
+        let add_str = clean_tags.join(", ");
+        let rm_str = clean_remove_tags.join(", ");
+        let detail = if mode == "replace" {
             format!(
                 "批量{mode_cn} {updated} 个账号标签（移除 [{}] -> 追加 [{}]）",
                 if rm_str.is_empty() { "-" } else { &rm_str },

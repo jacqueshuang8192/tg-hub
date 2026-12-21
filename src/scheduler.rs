@@ -532,16 +532,18 @@ pub fn spawn_scheduler(
                                 interval: 5,
                                 concurrency: 2,
                             };
-                            if let Ok(t) = tasks.start_task(
-                                format!("[自动复检] 临时限制到期核验 ({total} 号)"),
-                                TaskKind::RestrictionCheck,
-                                serde_json::to_value(cfg).unwrap_or_default(),
-                                total,
-                            ) {
-                                for id in due_ids {
-                                    expiry_recheck_cooldown.insert(id, now_inst);
+                            if let Ok(cfg_val) = serde_json::to_value(cfg) {
+                                if let Ok(t) = tasks.start_task(
+                                    format!("[自动复检] 临时限制到期核验 ({total} 号)"),
+                                    TaskKind::RestrictionCheck,
+                                    cfg_val,
+                                    total,
+                                ) {
+                                    for id in due_ids {
+                                        expiry_recheck_cooldown.insert(id, now_inst);
+                                    }
+                                    info!("auto-triggered restriction expiry recheck task {} for {} account(s)", t.id, total);
                                 }
-                                info!("auto-triggered restriction expiry recheck task {} for {} account(s)", t.id, total);
                             }
                         }
                     }
@@ -1213,13 +1215,6 @@ pub(crate) fn execute_scheduled_job(
         "broadcast" => {
             match serde_json::from_value::<BroadcastTaskConfig>(job.payload.clone()) {
                 Ok(mut cfg) => {
-                    let existing_ids: HashSet<String> = storage
-                        .list_accounts()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|a| a.id)
-                        .collect();
-                    cfg.targets.retain(|t| existing_ids.contains(&t.account_id));
                     cfg.standby_tag = cfg
                         .standby_tag
                         .trim()
@@ -1228,24 +1223,48 @@ pub(crate) fn execute_scheduled_job(
                         .chars()
                         .take(40)
                         .collect();
+                    let all_accounts = storage.list_accounts().unwrap_or_default();
+                    let existing_ids: HashSet<&str> =
+                        all_accounts.iter().map(|a| a.id.as_str()).collect();
+                    cfg.targets.retain(|t| existing_ids.contains(t.account_id.as_str()));
                     if cfg.targets.is_empty() {
                         Err(crate::error::AppError::bad_request(
                             "定时群发目标对应的账号均已不存在",
                         ))
                     } else {
-                        let total = if cfg.rounds == 0 {
-                            cfg.targets.len()
+                        let skip_unavailable = cfg.standby_tag.is_empty() || cfg.rounds == 1;
+                        if skip_unavailable {
+                            let healthy_ids: HashSet<&str> = all_accounts
+                                .iter()
+                                .filter(|a| a.status != "登录失效" && a.status != "疑似冻结")
+                                .map(|a| a.id.as_str())
+                                .collect();
+                            cfg.targets.retain(|t| healthy_ids.contains(t.account_id.as_str()));
+                        }
+                        if cfg.targets.is_empty() {
+                            Err(crate::error::AppError::bad_request(
+                                "定时群发目标对应的健康账号均已不可用（已自动跳过登录失效与疑似冻结账号）",
+                            ))
                         } else {
-                            cfg.targets.len().saturating_mul(cfg.rounds as usize)
-                        };
-                        let name = format!("[定时] {}", job.name);
-                        let tagged = tag_scheduled_payload(
-                            serde_json::to_value(cfg).unwrap_or_default(),
-                            &job.id,
-                        );
-                        tasks
-                            .start_task(name, TaskKind::Broadcast, tagged, total)
-                            .map(|t| format!("已启动群发任务 ({})", &t.id[..8]))
+                            let total = if cfg.rounds == 0 {
+                                cfg.targets.len()
+                            } else {
+                                cfg.targets.len().saturating_mul(cfg.rounds as usize)
+                            };
+                            let name = format!("[定时] {}", job.name);
+                            serde_json::to_value(cfg)
+                                .map_err(|e| {
+                                    crate::error::AppError::internal(format!(
+                                        "序列化定时群发配置失败: {e}"
+                                    ))
+                                })
+                                .and_then(|val| {
+                                    let tagged = tag_scheduled_payload(val, &job.id);
+                                    tasks
+                                        .start_task(name, TaskKind::Broadcast, tagged, total)
+                                        .map(|t| format!("已启动群发任务 ({})", &t.id[..8]))
+                                })
+                        }
                     }
                 }
                 Err(e) => Err(crate::error::AppError::bad_request(format!(
@@ -1320,11 +1339,16 @@ pub(crate) fn execute_scheduled_job(
                     _ => (TaskKind::RestrictionCheck, "已启动体检任务"),
                 };
                 let name = format!("[定时] {}", job.name);
-                let tagged =
-                    tag_scheduled_payload(serde_json::to_value(cfg).unwrap_or_default(), &job.id);
-                tasks
-                    .start_task(name, kind, tagged, total)
-                    .map(|t| format!("{ok_prefix} ({})", &t.id[..8]))
+                serde_json::to_value(cfg)
+                    .map_err(|e| {
+                        crate::error::AppError::internal(format!("序列化定时体检配置失败: {e}"))
+                    })
+                    .and_then(|val| {
+                        let tagged = tag_scheduled_payload(val, &job.id);
+                        tasks
+                            .start_task(name, kind, tagged, total)
+                            .map(|t| format!("{ok_prefix} ({})", &t.id[..8]))
+                    })
             }
         }
         "warmup" => match serde_json::from_value::<WarmupTaskConfig>(job.payload.clone()) {
@@ -1356,13 +1380,16 @@ pub(crate) fn execute_scheduled_job(
                 } else {
                     let total = cfg.account_ids.len();
                     let name = format!("[定时] {}", job.name);
-                    let tagged = tag_scheduled_payload(
-                        serde_json::to_value(cfg).unwrap_or_default(),
-                        &job.id,
-                    );
-                    tasks
-                        .start_task(name, TaskKind::Warmup, tagged, total)
-                        .map(|t| format!("已启动养号任务 ({})", &t.id[..8]))
+                    serde_json::to_value(cfg)
+                        .map_err(|e| {
+                            crate::error::AppError::internal(format!("序列化定时养号配置失败: {e}"))
+                        })
+                        .and_then(|val| {
+                            let tagged = tag_scheduled_payload(val, &job.id);
+                            tasks
+                                .start_task(name, TaskKind::Warmup, tagged, total)
+                                .map(|t| format!("已启动养号任务 ({})", &t.id[..8]))
+                        })
                 }
             }
             Err(e) => Err(crate::error::AppError::bad_request(format!(
@@ -1410,13 +1437,16 @@ pub(crate) fn execute_scheduled_job(
                     cfg.daily_limit_per_account = cfg.daily_limit_per_account.min(1000);
                     let total = cfg.account_ids.len().saturating_mul(cfg.targets.len());
                     let name = format!("[定时] {}", job.name);
-                    let tagged = tag_scheduled_payload(
-                        serde_json::to_value(cfg).unwrap_or_default(),
-                        &job.id,
-                    );
-                    tasks
-                        .start_task(name, TaskKind::JoinGroups, tagged, total)
-                        .map(|t| format!("已启动加群任务 ({})", &t.id[..8]))
+                    serde_json::to_value(cfg)
+                        .map_err(|e| {
+                            crate::error::AppError::internal(format!("序列化定时加群配置失败: {e}"))
+                        })
+                        .and_then(|val| {
+                            let tagged = tag_scheduled_payload(val, &job.id);
+                            tasks
+                                .start_task(name, TaskKind::JoinGroups, tagged, total)
+                                .map(|t| format!("已启动加群任务 ({})", &t.id[..8]))
+                        })
                 }
             }
             Err(e) => Err(crate::error::AppError::bad_request(format!(
@@ -1431,13 +1461,16 @@ pub(crate) fn execute_scheduled_job(
                 });
             let total = storage.list_proxy_pool().map(|v| v.len()).unwrap_or(0);
             let name = format!("[定时] {}", job.name);
-            let tagged = tag_scheduled_payload(
-                serde_json::to_value(cfg).unwrap_or_default(),
-                &job.id,
-            );
-            tasks
-                .start_task(name, TaskKind::ProxyCheck, tagged, total)
-                .map(|t| format!("已启动代理池巡检任务 ({})", &t.id[..8]))
+            serde_json::to_value(cfg)
+                .map_err(|e| {
+                    crate::error::AppError::internal(format!("序列化代理巡检配置失败: {e}"))
+                })
+                .and_then(|val| {
+                    let tagged = tag_scheduled_payload(val, &job.id);
+                    tasks
+                        .start_task(name, TaskKind::ProxyCheck, tagged, total)
+                        .map(|t| format!("已启动代理池巡检任务 ({})", &t.id[..8]))
+                })
         }
         "lead_followup" => {
             match serde_json::from_value::<LeadFollowupSchedulePayload>(job.payload.clone()) {
@@ -1524,13 +1557,18 @@ pub(crate) fn execute_scheduled_job(
                                     .collect(),
                             };
                             let name = format!("[定时追单] {} ({total}人)", job.name);
-                            let tagged = tag_scheduled_payload(
-                                serde_json::to_value(dcfg).unwrap_or_default(),
-                                &job.id,
-                            );
-                            tasks
-                                .start_task(name, TaskKind::DirectList, tagged, total)
-                                .map(|t| format!("已启动沉默追单 {total} 人 ({})", &t.id[..8]))
+                            serde_json::to_value(dcfg)
+                                .map_err(|e| {
+                                    crate::error::AppError::internal(format!(
+                                        "序列化定时追单配置失败: {e}"
+                                    ))
+                                })
+                                .and_then(|val| {
+                                    let tagged = tag_scheduled_payload(val, &job.id);
+                                    tasks
+                                        .start_task(name, TaskKind::DirectList, tagged, total)
+                                        .map(|t| format!("已启动沉默追单 {total} 人 ({})", &t.id[..8]))
+                                })
                         }
                     }
                 }

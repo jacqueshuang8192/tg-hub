@@ -628,7 +628,8 @@ pub async fn leave_dead_groups(
     let task = state.tasks.start_task(
         task_name.clone(),
         crate::models::TaskKind::LeaveGroups,
-        serde_json::to_value(cfg).unwrap_or_default(),
+        serde_json::to_value(cfg)
+            .map_err(|e| AppError::internal(format!("序列化退群任务配置失败: {e}")))?,
         target_count,
     )?;
     state.tasks.append_audit_log(
@@ -1041,53 +1042,77 @@ pub async fn batch_toggle_schedules(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchToggleSchedulesReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let allowed_ids = if principal.is_account_scoped() {
-        Some(allowed_account_ids_for_principal(&state, &principal)?)
-    } else {
-        None
-    };
     let explicit_ids: std::collections::HashSet<String> = req
         .ids
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    if explicit_ids.len() > 500 {
+        return Err(AppError::bad_request("单次最多批量切换 500 条定时计划"));
+    }
 
-    let all_jobs = state.storage.list_scheduled_jobs()?;
-    let mut targets: Vec<ScheduledJob> = Vec::new();
-    for job in all_jobs {
-        if !explicit_ids.is_empty() && !explicit_ids.contains(&job.id) {
-            continue;
-        }
-        if let Some(ref allow) = allowed_ids {
-            if !schedule_allowed_for_principal(&job.job_type, &job.payload, &principal, allow) {
-                if !explicit_ids.is_empty() {
-                    return Err(AppError::forbidden("无权批量启停其他分组的定时计划"));
+    let storage = state.storage.clone();
+    let principal_for_blocking = principal.clone();
+    let enabled = req.enabled;
+    let (updated, skipped_unchanged) =
+        tokio::task::spawn_blocking(move || -> AppResult<(usize, usize)> {
+            let allowed_ids = if principal_for_blocking.is_account_scoped() {
+                Some(
+                    storage
+                        .list_accounts()?
+                        .into_iter()
+                        .filter(|a| principal_for_blocking.allows_account(a))
+                        .map(|a| a.id)
+                        .collect::<std::collections::HashSet<String>>(),
+                )
+            } else {
+                None
+            };
+            let all_jobs = storage.list_scheduled_jobs()?;
+            let mut targets: Vec<ScheduledJob> = Vec::new();
+            for job in all_jobs {
+                if !explicit_ids.is_empty() && !explicit_ids.contains(&job.id) {
+                    continue;
                 }
-                continue;
+                if let Some(ref allow) = allowed_ids {
+                    if !schedule_allowed_for_principal(
+                        &job.job_type,
+                        &job.payload,
+                        &principal_for_blocking,
+                        allow,
+                    ) {
+                        if !explicit_ids.is_empty() {
+                            return Err(AppError::forbidden("无权批量启停其他分组的定时计划"));
+                        }
+                        continue;
+                    }
+                }
+                targets.push(job);
             }
-        }
-        targets.push(job);
-    }
 
-    let now = now_str();
-    let mut updated = 0usize;
-    let mut skipped_unchanged = 0usize;
-    for mut job in targets {
-        if job.enabled == req.enabled {
-            skipped_unchanged += 1;
-            continue;
-        }
-        job.enabled = req.enabled;
-        job.updated_at = now.clone();
-        state.storage.upsert_scheduled_job(&job)?;
-        updated += 1;
-    }
+            let now = now_str();
+            let mut updated = 0usize;
+            let mut skipped_unchanged = 0usize;
+            for mut job in targets {
+                if job.enabled == enabled {
+                    skipped_unchanged += 1;
+                    continue;
+                }
+                job.enabled = enabled;
+                job.updated_at = now.clone();
+                storage.upsert_scheduled_job(&job)?;
+                updated += 1;
+            }
+            Ok((updated, skipped_unchanged))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("批量启停定时计划线程异常: {e}")))??;
 
     if updated > 0 {
         state.tasks.append_audit_log(
             "-",
-            if req.enabled {
+            if enabled {
                 "批量启用定时计划"
             } else {
                 "批量暂停定时计划"
@@ -1095,7 +1120,7 @@ pub async fn batch_toggle_schedules(
             "成功",
             &format!(
                 "已{} {} 条定时计划（无需变更 {} 条）",
-                if req.enabled { "启用" } else { "暂停" },
+                if enabled { "启用" } else { "暂停" },
                 updated,
                 skipped_unchanged
             ),
@@ -1106,7 +1131,7 @@ pub async fn batch_toggle_schedules(
     Ok(Json(json!({
         "updated": updated,
         "skipped_unchanged": skipped_unchanged,
-        "enabled": req.enabled,
+        "enabled": enabled,
     })))
 }
 

@@ -6,7 +6,7 @@
  * 顺序文本替换（如替换 @handle）、自动剥离外链水印、无痕复制转发、追加自有尾部文案以及 AI 自动洗稿。
  */
 import { computed, onMounted, ref, watch } from 'vue'
-import { Bookmark, FlaskConical, FolderOpen, Pencil, Play, Repeat, Save, Sparkles, Square, Trash2 } from 'lucide-vue-next'
+import { Bookmark, CopyPlus, FlaskConical, FolderOpen, Pencil, Play, Repeat, Save, Sparkles, Square, Trash2 } from 'lucide-vue-next'
 import {
   api,
   buildStandbyTagOptions,
@@ -152,16 +152,20 @@ function validateRelayTiming(): string | null {
   return null
 }
 
-async function saveCurrentAsPreset() {
+async function saveCurrentAsPreset(asCopy = false) {
   if (savingPreset.value) return
-  const name = presetNameDraft.value.trim() || taskName.value.trim()
-  if (!name) return toast('请先填写预设名称（或任务名称）', 'error')
+  const baseName = presetNameDraft.value.trim() || taskName.value.trim()
+  if (!baseName) return toast('请先填写预设名称（或任务名称）', 'error')
+  const name =
+    asCopy && selectedPresetId.value && baseName === presets.value.find((p) => p.id === selectedPresetId.value)?.name
+      ? `${baseName} (副本)`
+      : baseName
   const timingErr = validateRelayTiming()
   if (timingErr) return toast(timingErr, 'error')
   savingPreset.value = true
   try {
     const saved = await api.saveRelayPreset({
-      id: selectedPresetId.value || undefined,
+      id: asCopy ? undefined : selectedPresetId.value || undefined,
       name,
       sources: sources.value,
       targets: targets.value,
@@ -485,10 +489,21 @@ async function del(id: string) {
             type="button"
             class="btn btn-xs"
             :disabled="savingPreset"
-            @click="saveCurrentAsPreset"
+            @click="saveCurrentAsPreset(false)"
           >
             <Save class="h-3 w-3" />
             {{ savingPreset ? '保存中…' : selectedPresetId ? '更新预设' : '存为预设' }}
+          </button>
+          <button
+            v-if="selectedPresetId"
+            type="button"
+            class="btn btn-xs"
+            :disabled="savingPreset"
+            title="保留原预设，将当前配置另存为一份独立的新预设方案"
+            @click="saveCurrentAsPreset(true)"
+          >
+            <CopyPlus class="h-3 w-3" />
+            另存为
           </button>
         </div>
       </div>

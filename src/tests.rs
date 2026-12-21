@@ -18116,3 +18116,253 @@ async fn test_round108_prometheus_openmetrics_headers_group_tags_and_growth_boun
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round109_scheduled_broadcast_skips_dead_daily_digest_frozen_and_batch_account_bounds()
+{
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use crate::api::AppState;
+    use crate::api::accounts::{BatchRemarkReq, BatchTagsReq, batch_update_remark, batch_update_tags};
+    use crate::api::system::templates_schedules::{
+        BatchToggleSchedulesReq, batch_toggle_schedules,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, BroadcastContent, BroadcastTarget, ScheduledJob,
+    };
+    use crate::notify::build_daily_digest_report;
+    use crate::scheduler::execute_scheduled_job;
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::BroadcastTaskConfig;
+    use crate::{HistoryClientPool, PhoneLoginManager};
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_round109_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("logs.jsonl"),
+        )
+        .unwrap(),
+    );
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "round109_test_secret_123456789012345".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks: Arc::clone(&tasks),
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let now = now_str();
+    let make_acc = |id: &str, status: &str, tags: Vec<String>| AccountRecord {
+        id: id.into(),
+        session_path: tmp.join(format!("{id}.session")).to_string_lossy().into(),
+        json_path: tmp.join(format!("{id}.json")).to_string_lossy().into(),
+        phone: format!("+861380010900{id}"),
+        fingerprint: format!("fp_{id}"),
+        name: id.into(),
+        username: String::new(),
+        status: status.into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags,
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_account(&make_acc("ok1", "可用", vec!["新号".into()]))
+        .unwrap();
+    st.upsert_account(&make_acc("dead1", "登录失效", vec![]))
+        .unwrap();
+    st.upsert_account(&make_acc("frz1", "疑似冻结", vec![]))
+        .unwrap();
+
+    // 1. 每日战报独立展示「疑似冻结」数量
+    let (_title, digest_body) = build_daily_digest_report(&st).unwrap();
+    assert!(
+        digest_body.contains("失效 2，含疑似冻结 1"),
+        "expected frozen breakdown in digest, got:\n{digest_body}"
+    );
+
+    // 2. 定时群发在无热备池时自动过滤掉「登录失效」与「疑似冻结」账号
+    let bc_cfg = BroadcastTaskConfig {
+        targets: vec![
+            BroadcastTarget {
+                account_id: "dead1".into(),
+                account_label: "dead1".into(),
+                group_id: 1001,
+                group_title: "测试群A".into(),
+                group_type: "超级群组".into(),
+                access_hash: Some(123),
+                peer_kind: "channel".into(),
+                topic_id: None,
+            },
+            BroadcastTarget {
+                account_id: "frz1".into(),
+                account_label: "frz1".into(),
+                group_id: 1002,
+                group_title: "测试群B".into(),
+                group_type: "超级群组".into(),
+                access_hash: Some(456),
+                peer_kind: "channel".into(),
+                topic_id: None,
+            },
+        ],
+        content: BroadcastContent {
+            kind: "text".into(),
+            text: "hello".into(),
+            image_path: None,
+            image_paths: vec![],
+            file_path: None,
+            file_name: String::new(),
+            link: String::new(),
+            drop_author: false,
+            parse_mode: "plain".into(),
+            no_webpage: false,
+            silent: false,
+        },
+        interval: 5,
+        interval_max: None,
+        rounds: 1,
+        round_interval: 60,
+        auto_leave: false,
+        concurrency: 1,
+        active_start: None,
+        active_end: None,
+        slowmode_skip_secs: 60,
+        shuffle_targets: false,
+        alt_texts: vec![],
+        delete_previous: false,
+        dedup_group_across_accounts: false,
+        auto_delete_after_secs: 0,
+        daily_limit_per_account: 0,
+        standby_tag: String::new(),
+        pin_after_send: false,
+        pin_silent: true,
+    };
+    let job = ScheduledJob {
+        id: "sched_bc_dead_only".into(),
+        name: "每日群发测试".into(),
+        job_type: "broadcast".into(),
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "09:00".into(),
+        enabled: true,
+        payload: serde_json::to_value(bc_cfg).unwrap(),
+        last_run_at: String::new(),
+        last_status: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_scheduled_job(&job).unwrap();
+    let bc_err = execute_scheduled_job(&job, &st, &tasks, true).unwrap_err();
+    assert!(
+        bc_err.contains("已自动跳过登录失效与疑似冻结账号"),
+        "unexpected broadcast schedule err: {bc_err}"
+    );
+
+    // 3. batch_update_tags 拒绝非法 mode 与超限数量，且合法流转在 spawn_blocking 中生效
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        allowed_tags: vec![],
+        api_key_id: None,
+    };
+    let bad_mode = batch_update_tags(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchTagsReq {
+            account_ids: vec!["ok1".into()],
+            mode: "bogus".into(),
+            tags: vec!["主力".into()],
+            remove_tags: vec![],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(bad_mode.to_string().contains("add / set / remove / replace"));
+
+    let ok_tag = batch_update_tags(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchTagsReq {
+            account_ids: vec!["ok1".into()],
+            mode: "replace".into(),
+            tags: vec!["主力".into()],
+            remove_tags: vec!["新号".into()],
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(ok_tag["updated"], 1);
+    assert_eq!(st.get_account("ok1").unwrap().unwrap().tags, vec!["主力"]);
+
+    // 4. batch_update_remark 与 batch_toggle_schedules 拒绝超限 ID 数量
+    let too_many_remarks = batch_update_remark(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchRemarkReq {
+            account_ids: (0..5_001).map(|i| format!("acc_{i}")).collect(),
+            remark: "测试".into(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(too_many_remarks.to_string().contains("5000"));
+
+    let too_many_scheds = batch_toggle_schedules(
+        State(state),
+        Extension(admin),
+        Json(BatchToggleSchedulesReq {
+            enabled: false,
+            ids: (0..501).map(|i| format!("s_{i}")).collect(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(too_many_scheds.to_string().contains("500"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
