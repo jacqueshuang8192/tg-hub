@@ -56,6 +56,9 @@ pub async fn start_login_check(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选账号。"));
     }
+    if account_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次登录检测最多支持 5000 个账号。"));
+    }
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     let settings = state.storage.get_settings()?;
     let interval = req.interval.unwrap_or(settings.account_interval);
@@ -97,6 +100,9 @@ pub async fn start_restriction_check(
     let account_ids = dedup_account_ids(&req.account_ids);
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选账号。"));
+    }
+    if account_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次双向检测最多支持 5000 个账号。"));
     }
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     let settings = state.storage.get_settings()?;
@@ -261,6 +267,9 @@ pub async fn batch_test_proxy(
 ) -> AppResult<Json<serde_json::Value>> {
     let settings = state.storage.get_settings()?;
     let deduped_ids = dedup_account_ids(&req.account_ids);
+    if deduped_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次批量测速最多支持 5000 个账号"));
+    }
     let target_accounts: Vec<AccountRecord> = if deduped_ids.is_empty() {
         state
             .storage
@@ -346,6 +355,9 @@ pub async fn batch_refresh_groups(
 ) -> AppResult<Json<serde_json::Value>> {
     let settings = state.storage.get_settings()?;
     let deduped_ids = dedup_account_ids(&req.account_ids);
+    if deduped_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次批量同步群组最多支持 5000 个账号"));
+    }
     let mut skipped_unavailable = 0usize;
     let target_accounts: Vec<AccountRecord> = if deduped_ids.is_empty() {
         let mut out = Vec::new();
@@ -602,6 +614,9 @@ pub async fn start_warmup_task(
             "请至少勾选一个需要养号的账号，或选择包含健康账号的分组标签",
         ));
     }
+    if cfg.account_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次养号任务最多支持 5000 个账号"));
+    }
     principal.ensure_account_ids_access(&state.storage, &cfg.account_ids)?;
     cfg.channel_links = cfg
         .channel_links
@@ -758,6 +773,9 @@ pub async fn start_batch_security_harden(
     let account_ids = dedup_account_ids(&req.account_ids);
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少勾选一个要执行安全加固的账号"));
+    }
+    if account_ids.len() > 5_000 {
+        return Err(AppError::bad_request("单次批量安全加固最多支持 5000 个账号"));
     }
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     if !req.hide_phone

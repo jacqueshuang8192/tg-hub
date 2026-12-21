@@ -4,7 +4,14 @@
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import { CalendarClock, FolderSync, SearchCheck, Sparkles, Trash2, Upload, UserPlus, Users } from 'lucide-vue-next'
-import { accountLabel, api, isAccountUnavailable, statusBadgeClass, type LinkPrecheckResponse } from '../api/client'
+import {
+  accountLabel,
+  api,
+  isAccountUnavailable,
+  matchesAccountQuery,
+  statusBadgeClass,
+  type LinkPrecheckResponse,
+} from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
 import {
@@ -28,6 +35,14 @@ const activeTab = ref<'join' | 'invite'>(initialJoinTab)
 // 批量拉人进群表单状态
 const inviteTaskName = ref('')
 const inviteSelectedIds = ref<Set<string>>(new Set())
+const joinAccountSearch = ref('')
+const inviteAccountSearch = ref('')
+const filteredJoinAccounts = computed(() =>
+  store.accounts.filter((a) => matchesAccountQuery(a, joinAccountSearch.value)),
+)
+const filteredInviteAccounts = computed(() =>
+  store.accounts.filter((a) => matchesAccountQuery(a, inviteAccountSearch.value)),
+)
 const inviteGroupLink = ref('')
 const inviteTargetsText = ref(store.inviteGroupDraftTargets || '')
 const inviteInterval = ref(20)
@@ -699,6 +714,8 @@ async function del(id: string) {
         </div>
         <div class="mt-2">
           <AccountTagQuickSelect
+            v-model:search="joinAccountSearch"
+            show-search
             :exclude-id="syncExcludeMasterId"
             @select-ids="(ids) => (selectedIds = new Set(ids))"
           />
@@ -714,8 +731,11 @@ async function del(id: string) {
           <div v-if="store.accounts.length === 0" class="py-12 text-center text-xs text-[var(--muted)]">
             请先在「账号管理」导入账号
           </div>
+          <div v-else-if="filteredJoinAccounts.length === 0" class="py-8 text-center text-xs text-[var(--muted)]">
+            未找到匹配「{{ joinAccountSearch }}」的账号
+          </div>
           <label
-            v-for="a in store.accounts"
+            v-for="a in filteredJoinAccounts"
             :key="a.id"
             class="flex cursor-pointer items-center justify-between rounded-[6px] px-3 py-2 text-xs transition-colors"
             :class="[
@@ -1026,14 +1046,21 @@ async function del(id: string) {
             勾选的账号需已加入目标群组且群开启「允许成员拉人」或具备管理员权限；单号触发限流/日上限自动切换下一号。
           </p>
           <div class="mt-2">
-            <AccountTagQuickSelect @select-ids="(ids) => (inviteSelectedIds = new Set(ids))" />
+            <AccountTagQuickSelect
+              v-model:search="inviteAccountSearch"
+              show-search
+              @select-ids="(ids) => (inviteSelectedIds = new Set(ids))"
+            />
           </div>
           <div class="mt-3 max-h-80 space-y-1.5 overflow-y-auto pr-1">
             <div v-if="store.accounts.length === 0" class="py-10 text-center text-xs text-[var(--muted)]">
               请先在「账号管理」导入账号
             </div>
+            <div v-else-if="filteredInviteAccounts.length === 0" class="py-8 text-center text-xs text-[var(--muted)]">
+              未找到匹配「{{ inviteAccountSearch }}」的账号
+            </div>
             <label
-              v-for="a in store.accounts"
+              v-for="a in filteredInviteAccounts"
               :key="a.id"
               class="flex cursor-pointer items-center justify-between rounded-[6px] px-3 py-2 text-xs transition-colors"
               :class="

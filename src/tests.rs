@@ -20102,3 +20102,267 @@ async fn test_round117_scoped_stop_all_purge_finished_and_dashboard_invalid_froz
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round118_profile_and_security_groups_task_bounds() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+
+    use crate::api::AppState;
+    use crate::api::accounts::security_groups::{
+        AccountIdsReq, BatchSecurityHardenReq, batch_refresh_groups, batch_test_proxy,
+        start_batch_security_harden, start_login_check, start_restriction_check,
+        start_warmup_task,
+    };
+    use crate::api::profile::{ApplyProfileReq, CheckUsernamesReq, apply_profile, check_usernames};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, ProfilePlan};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::WarmupTaskConfig;
+    use crate::{HistoryClientPool, PhoneLoginManager};
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r118_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "round118_test_secret_123456789012345".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let now = now_str();
+    st.upsert_account(&AccountRecord {
+        id: "acc_1".into(),
+        phone: "+8613800001181".into(),
+        session_path: "a1.session".into(),
+        json_path: "a1.json".into(),
+        fingerprint: "a1".into(),
+        name: "A1".into(),
+        username: "a1".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_note: String::new(),
+        restriction_checked_at: now.clone(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        is_master: false,
+        tags: vec![],
+        created_at: now.clone(),
+        updated_at: now,
+    })
+    .unwrap();
+
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        allowed_tags: vec![],
+        api_key_id: None,
+    };
+
+    let over_2k: Vec<String> = (0..2_001).map(|i| format!("a_{i}")).collect();
+    let over_5k: Vec<String> = (0..5_001).map(|i| format!("a_{i}")).collect();
+
+    // 1. profile 接口 2000 账号及素材池上限
+    let chk_err = check_usernames(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(CheckUsernamesReq {
+            account_ids: over_2k.clone(),
+            candidates: HashMap::new(),
+            rule: None,
+            interval: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(chk_err.to_string().contains("2000"));
+
+    let prof_err = apply_profile(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(ApplyProfileReq {
+            account_ids: over_2k,
+            plan: ProfilePlan {
+                first_name: Some("Alex".into()),
+                last_name: String::new(),
+                about: None,
+                avatar_path: None,
+                clear_old_avatars: false,
+                usernames: HashMap::new(),
+                first_names: vec![],
+                abouts: vec![],
+                avatar_paths: vec![],
+                randomize_order: false,
+            },
+            interval: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(prof_err.to_string().contains("2000"));
+
+    let pool_err = apply_profile(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(ApplyProfileReq {
+            account_ids: vec!["acc_1".into()],
+            plan: ProfilePlan {
+                first_name: None,
+                last_name: String::new(),
+                about: None,
+                avatar_path: None,
+                clear_old_avatars: false,
+                usernames: HashMap::new(),
+                first_names: (0..2_001).map(|i| format!("Name{i}")).collect(),
+                abouts: vec![],
+                avatar_paths: vec![],
+                randomize_order: false,
+            },
+            interval: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(pool_err.to_string().contains("2000"));
+
+    // 2. security_groups 6 项批量接口 5000 账号上限
+    for err in [
+        start_login_check(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(AccountIdsReq {
+                account_ids: over_5k.clone(),
+                interval: None,
+                concurrency: None,
+            }),
+        )
+        .await
+        .unwrap_err(),
+        start_restriction_check(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(AccountIdsReq {
+                account_ids: over_5k.clone(),
+                interval: None,
+                concurrency: None,
+            }),
+        )
+        .await
+        .unwrap_err(),
+        batch_test_proxy(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(AccountIdsReq {
+                account_ids: over_5k.clone(),
+                interval: None,
+                concurrency: None,
+            }),
+        )
+        .await
+        .unwrap_err(),
+        batch_refresh_groups(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(AccountIdsReq {
+                account_ids: over_5k.clone(),
+                interval: None,
+                concurrency: None,
+            }),
+        )
+        .await
+        .unwrap_err(),
+        start_warmup_task(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(WarmupTaskConfig {
+                account_ids: over_5k.clone(),
+                account_tags: vec![],
+                channel_links: vec!["@telegram".into()],
+                channels_per_run: 1,
+                read_messages: true,
+                send_reactions: false,
+                reaction_probability: 0,
+                reaction_emojis: vec![],
+                browse_joined_groups: false,
+                save_note_to_self: false,
+                self_messages: vec![],
+                enable_p2p_chat: false,
+                p2p_messages: vec![],
+                action_interval_min: 1,
+                action_interval_max: 2,
+                account_interval: 1,
+                concurrency: 1,
+                graduate_after_runs: 0,
+                graduate_remove_tag: String::new(),
+                graduate_add_tag: String::new(),
+            }),
+        )
+        .await
+        .unwrap_err(),
+        start_batch_security_harden(
+            State(state),
+            Extension(admin),
+            Json(BatchSecurityHardenReq {
+                account_ids: over_5k,
+                hide_phone: true,
+                restrict_group_invite: false,
+                hide_last_seen: false,
+                hide_forwards: false,
+                kick_other_devices: false,
+                set_twofa: false,
+                current_twofa_password: String::new(),
+                new_twofa_password: String::new(),
+                twofa_hint: String::new(),
+                interval: None,
+                concurrency: None,
+            }),
+        )
+        .await
+        .unwrap_err(),
+    ] {
+        assert!(err.to_string().contains("5000"), "expected 5000 cap, got: {err}");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -35,6 +35,7 @@ import {
   api,
   buildStandbyTagOptions,
   isAccountUnavailable,
+  matchesAccountQuery,
   statusBadgeClass,
   type AutoReplyRule,
   type BroadcastTarget,
@@ -103,6 +104,10 @@ const enabledKbCount = ref(0)
 const ruleSortMode = ref<'priority' | 'hits'>('priority')
 const ruleStatusFilter = ref<'all' | 'enabled' | 'disabled' | 'ai'>('all')
 const ruleSearchQuery = ref('')
+const listenAccountSearch = ref('')
+const filteredListenAccounts = computed(() =>
+  store.accounts.filter((a) => matchesAccountQuery(a, listenAccountSearch.value)),
+)
 const resettingRuleStats = ref(false)
 const importingRules = ref(false)
 const batchTogglingRules = ref(false)
@@ -1409,21 +1414,30 @@ function crmStatusLabel(st?: string): string {
               </button>
             </div>
           </div>
-          <AccountTagQuickSelect @select-ids="(ids) => (selectedAccountIds = new Set(ids))" />
+          <AccountTagQuickSelect
+            v-model:search="listenAccountSearch"
+            show-search
+            @select-ids="(ids) => (selectedAccountIds = new Set(ids))"
+          />
           <div class="flex max-h-44 flex-wrap gap-1.5 overflow-y-auto rounded-[6px] bg-[var(--surface-alt)] p-2.5">
             <span v-if="store.accounts.length === 0" class="text-xs text-[var(--muted)]">
               暂无可用账号，请先前往「账号管理」导入协议号
             </span>
+            <span v-else-if="filteredListenAccounts.length === 0" class="text-xs text-[var(--muted)]">
+              未找到匹配「{{ listenAccountSearch }}」的账号
+            </span>
             <button
-              v-for="a in store.accounts"
+              v-for="a in filteredListenAccounts"
               :key="a.id"
               type="button"
               class="btn btn-xs"
-              :class="
+              :class="[
                 selectedAccountIds.has(a.id)
                   ? '!bg-[var(--ink-field)] !text-[var(--ink-field-text)]'
-                  : '!bg-[var(--surface)]'
-              "
+                  : '!bg-[var(--surface)]',
+                isAccountUnavailable(a.status) ? 'opacity-50' : '',
+              ]"
+              :title="isAccountUnavailable(a.status) ? `状态：${a.status}` : undefined"
               @click="toggleAccount(a.id)"
             >
               {{ accountLabel(a) }}

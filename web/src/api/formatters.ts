@@ -64,6 +64,20 @@ export function isAccountUnavailable(status?: string | null): boolean {
   return status === '登录失效' || status === '疑似冻结'
 }
 
+/** 统一前端账号关键词匹配（覆盖手机号、姓名、@用户名、备注与分组标签，兼容 `#标签` 前缀）。 */
+export function matchesAccountQuery(a: AccountRecord, rawQuery: string): boolean {
+  const q = rawQuery.trim().toLowerCase()
+  if (!q) return true
+  const tagQ = q.replace(/^#/, '')
+  return (
+    a.phone.toLowerCase().includes(q) ||
+    a.name.toLowerCase().includes(q) ||
+    a.username.toLowerCase().includes(q) ||
+    a.remark.toLowerCase().includes(q) ||
+    (a.tags || []).some((t) => t.toLowerCase().includes(tagQ || q))
+  )
+}
+
 /** 根据任务或账号中文状态文本返回对应的语义徽章样式类。 */
 export function statusBadgeClass(status: string): string {
   if (['可用', '正常', '成功', '已完成', '已静音并归档'].includes(status)) return 'badge-green'

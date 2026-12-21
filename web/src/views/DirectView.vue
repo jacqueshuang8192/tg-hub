@@ -24,6 +24,7 @@ import {
   api,
   buildStandbyTagOptions,
   isAccountUnavailable,
+  matchesAccountQuery,
   statusBadgeClass,
   type BroadcastTarget,
   type TaskKind,
@@ -61,6 +62,10 @@ const pickedGroups = ref<BroadcastTarget[]>(
 )
 const senderPoolIds = ref<string[]>(
   Array.isArray(initDraft.senderPoolIds) ? initDraft.senderPoolIds : [],
+)
+const senderPoolSearch = ref('')
+const filteredSenderPoolAccounts = computed(() =>
+  store.accounts.filter((a) => matchesAccountQuery(a, senderPoolSearch.value)),
 )
 const dailyLimitPerAccount = ref<number>(
   typeof initDraft.dailyLimitPerAccount === 'number' ? initDraft.dailyLimitPerAccount : 0,
@@ -877,18 +882,27 @@ async function del(id: string) {
             重置为同读取号
           </button>
         </div>
-        <AccountTagQuickSelect @select-ids="(ids) => (senderPoolIds = ids)" />
-        <div class="flex flex-wrap gap-1.5">
+        <AccountTagQuickSelect
+          v-model:search="senderPoolSearch"
+          show-search
+          @select-ids="(ids) => (senderPoolIds = ids)"
+        />
+        <div class="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto">
+          <span v-if="filteredSenderPoolAccounts.length === 0 && store.accounts.length > 0" class="text-xs text-[var(--muted)]">
+            未找到匹配「{{ senderPoolSearch }}」的账号
+          </span>
           <button
-            v-for="a in store.accounts"
+            v-for="a in filteredSenderPoolAccounts"
             :key="a.id"
             type="button"
             class="btn btn-xs"
-            :class="
+            :class="[
               senderPoolIds.includes(a.id)
                 ? '!bg-[var(--ink-field)] !text-[var(--ink-field-text)]'
-                : '!bg-[var(--surface)]'
-            "
+                : '!bg-[var(--surface)]',
+              isAccountUnavailable(a.status) ? 'opacity-50' : '',
+            ]"
+            :title="isAccountUnavailable(a.status) ? `状态：${a.status}` : undefined"
             @click="toggleSenderPool(a.id)"
           >
             {{ accountLabel(a) }}

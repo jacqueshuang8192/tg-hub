@@ -17,7 +17,14 @@ import {
   Trash2,
   Upload,
 } from 'lucide-vue-next'
-import { accountLabel, api, isAccountUnavailable, statusBadgeClass, type ScheduledJob } from '../api/client'
+import {
+  accountLabel,
+  api,
+  isAccountUnavailable,
+  matchesAccountQuery,
+  statusBadgeClass,
+  type ScheduledJob,
+} from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
 import { askConfirm, refreshSchedules, store, toast } from '../stores/app'
@@ -38,6 +45,10 @@ watch(
 // 定向帖子氛围组状态 (PostEngage)
 const engageTaskName = ref('')
 const engageSelectedIds = ref<Set<string>>(new Set())
+const engageAccountSearch = ref('')
+const filteredEngageAccounts = computed(() =>
+  store.accounts.filter((a) => matchesAccountQuery(a, engageAccountSearch.value)),
+)
 const engagePostLink = ref('')
 const engageIncrementView = ref(true)
 const engageSendReaction = ref(true)
@@ -124,6 +135,10 @@ async function startEngageNow() {
 }
 
 const selectedIds = ref<Set<string>>(new Set())
+const warmupAccountSearch = ref('')
+const filteredWarmupAccounts = computed(() =>
+  store.accounts.filter((a) => matchesAccountQuery(a, warmupAccountSearch.value)),
+)
 const channelsText = ref('@telegram\n@durov\n@tginfoen')
 const channelsPerRun = ref(0)
 const readMessages = ref(true)
@@ -564,21 +579,30 @@ async function deleteWarmupTask(id: string) {
               </button>
             </div>
           </div>
-          <AccountTagQuickSelect @select-ids="(ids) => (selectedIds = new Set(ids))" />
+          <AccountTagQuickSelect
+            v-model:search="warmupAccountSearch"
+            show-search
+            @select-ids="(ids) => (selectedIds = new Set(ids))"
+          />
           <div class="flex max-h-36 flex-wrap gap-1.5 overflow-y-auto rounded-[6px] bg-[var(--surface-alt)] p-2.5">
             <span v-if="store.accounts.length === 0" class="text-xs text-[var(--muted)]">
               暂无可用账号，请先前往「账号管理」导入协议号
             </span>
+            <span v-else-if="filteredWarmupAccounts.length === 0" class="text-xs text-[var(--muted)]">
+              未找到匹配「{{ warmupAccountSearch }}」的账号
+            </span>
             <button
-              v-for="a in store.accounts"
+              v-for="a in filteredWarmupAccounts"
               :key="a.id"
               type="button"
               class="btn btn-xs"
-              :class="
+              :class="[
                 selectedIds.has(a.id)
                   ? '!bg-[var(--ink-field)] !text-[var(--ink-field-text)]'
-                  : '!bg-[var(--surface)]'
-              "
+                  : '!bg-[var(--surface)]',
+                isAccountUnavailable(a.status) ? 'opacity-50' : '',
+              ]"
+              :title="isAccountUnavailable(a.status) ? `状态：${a.status}` : undefined"
               @click="toggleAccount(a.id)"
             >
               {{ accountLabel(a) }}
@@ -1017,21 +1041,30 @@ async function deleteWarmupTask(id: string) {
               </button>
             </div>
           </div>
-          <AccountTagQuickSelect @select-ids="(ids) => (engageSelectedIds = new Set(ids))" />
+          <AccountTagQuickSelect
+            v-model:search="engageAccountSearch"
+            show-search
+            @select-ids="(ids) => (engageSelectedIds = new Set(ids))"
+          />
           <div class="flex max-h-72 flex-wrap gap-1.5 overflow-y-auto rounded-[6px] bg-[var(--surface-alt)] p-2.5">
             <span v-if="store.accounts.length === 0" class="text-xs text-[var(--muted)]">
               暂无可用账号，请先前往「账号管理」导入协议号
             </span>
+            <span v-else-if="filteredEngageAccounts.length === 0" class="text-xs text-[var(--muted)]">
+              未找到匹配「{{ engageAccountSearch }}」的账号
+            </span>
             <button
-              v-for="a in store.accounts"
+              v-for="a in filteredEngageAccounts"
               :key="a.id"
               type="button"
               class="btn btn-xs"
-              :class="
+              :class="[
                 engageSelectedIds.has(a.id)
                   ? '!bg-[var(--ink-field)] !text-[var(--ink-field-text)]'
-                  : '!bg-[var(--surface)]'
-              "
+                  : '!bg-[var(--surface)]',
+                isAccountUnavailable(a.status) ? 'opacity-50' : '',
+              ]"
+              :title="isAccountUnavailable(a.status) ? `状态：${a.status}` : undefined"
               @click="toggleEngageAccount(a.id)"
             >
               {{ accountLabel(a) }}

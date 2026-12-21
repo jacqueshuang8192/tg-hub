@@ -120,6 +120,9 @@ pub async fn check_usernames(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选账号。"));
     }
+    if account_ids.len() > 2_000 {
+        return Err(AppError::bad_request("单次最多检测 2000 个账号的用户名。"));
+    }
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     let interval = req.interval.unwrap_or(2);
     if interval > 86_400 {
@@ -175,6 +178,15 @@ pub async fn apply_profile(
     let account_ids = dedup_account_ids(&req.account_ids);
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先导入并勾选账号。"));
+    }
+    if account_ids.len() > 2_000 {
+        return Err(AppError::bad_request("单次批量改资料最多支持 2000 个账号。"));
+    }
+    if req.plan.first_names.len() > 2_000 || req.plan.abouts.len() > 2_000 {
+        return Err(AppError::bad_request("多行姓名库与简介库单次最多包含 2000 条。"));
+    }
+    if req.plan.avatar_paths.len() > 500 {
+        return Err(AppError::bad_request("批量轮换头像库单次最多包含 500 张图片。"));
     }
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     let has_name_pool = req.plan.first_names.iter().any(|s| !s.trim().is_empty());
