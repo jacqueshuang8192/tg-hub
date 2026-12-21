@@ -214,9 +214,11 @@ async function replayWebhookLog(id: string) {
     const res = await api.replayEventWebhookLog(id)
     toast(res.message || '已重新投递该事件', 'success')
     await loadWebhookLogs(true)
+    if (isAdmin.value) loadSystemMetrics(true)
   } catch (e: any) {
     toast(e.message || '重试投递失败', 'error')
     await loadWebhookLogs(true)
+    if (isAdmin.value) loadSystemMetrics(true)
   } finally {
     replayingWebhookId.value = ''
   }
@@ -245,9 +247,11 @@ async function replayAllFailedWebhooks() {
     const res = await api.replayFailedEventWebhookLogs(targetIds)
     toast(res.message || `已尝试补发 ${res.attempted} 条`, res.ok ? 'success' : 'error')
     await loadWebhookLogs(true)
+    if (isAdmin.value) loadSystemMetrics(true)
   } catch (e: any) {
     toast(e.message || '批量重放失败', 'error')
     await loadWebhookLogs(true)
+    if (isAdmin.value) loadSystemMetrics(true)
   } finally {
     replayingFailedWebhooks.value = false
   }
@@ -267,6 +271,8 @@ async function clearAllWebhookLogs() {
     const res = await api.clearEventWebhookLogs()
     webhookLogs.value = []
     expandedWebhookId.value = ''
+    webhookStatusFilter.value = 'all'
+    webhookEventFilter.value = ''
     toast(`已清空 ${res.cleared} 条 Webhook 投递流水`, 'success')
     if (isAdmin.value) loadSystemMetrics(true)
   } catch (e: any) {
@@ -587,12 +593,21 @@ const changingPass = ref(false)
 
 let settingsSyncedOnce = false
 
+function cloneSettings(s: AppSettings): AppSettings {
+  return {
+    ...s,
+    archive_exclusions: [...(s.archive_exclusions || [])],
+    notify_events: [...(s.notify_events || [])],
+    event_webhook_events: [...(s.event_webhook_events || [])],
+  }
+}
+
 watch(
   () => store.settings,
   (s) => {
     if (!s) return
     if (settingsSyncedOnce && hasUnsavedChanges.value) return
-    draft.value = { ...s }
+    draft.value = cloneSettings(s)
     exclText.value = (s.archive_exclusions || []).join('\n')
     settingsSyncedOnce = true
   },
@@ -631,48 +646,56 @@ const hasUnsavedChanges = computed(() => {
 
 function discardChanges() {
   if (!store.settings) return
-  draft.value = { ...store.settings }
+  draft.value = cloneSettings(store.settings)
   exclText.value = (store.settings.archive_exclusions || []).join('\n')
   testResult.value = null
   toast('已还原为上次保存的配置', 'info')
 }
 
+function safeNonNegInt(v: unknown, fallback = 0, max = 100000): number {
+  const n = Number(v)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(0, Math.floor(n)))
+}
+
 async function save() {
   if (saving.value) return
+  const rawPort = Number(draft.value.proxy_port)
   if (draft.value.proxy_mode === 'proxy') {
     if (!String(draft.value.proxy_host || '').trim()) {
       return toast('已启用代理模式，请填写代理主机地址', 'error')
     }
-    const port = Number(draft.value.proxy_port)
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    if (!Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535) {
       return toast('代理端口需为 1–65535 之间的整数', 'error')
     }
   }
-  const sendInterval = Number(draft.value.send_interval)
+  const safePort = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 1080
+  const sendInterval = Math.floor(Number(draft.value.send_interval))
   if (!Number.isFinite(sendInterval) || sendInterval < 1) {
     return toast('群发单条间隔不能小于 1 秒', 'error')
   }
+  const groupInterval = safeNonNegInt(draft.value.group_interval, 10, 86400)
   const groupMax = parseOptionalNum(draft.value.group_interval_max)
   const sendMax = parseOptionalNum(draft.value.send_interval_max)
-  if (groupMax !== null && groupMax < Number(draft.value.group_interval || 0)) {
+  if (groupMax !== null && groupMax < groupInterval) {
     return toast('加群随机上限不能小于加群间隔', 'error')
   }
   if (sendMax !== null && sendMax < sendInterval) {
     return toast('群发随机上限不能小于群发单条间隔', 'error')
   }
-  const quotaPct = Number(draft.value.new_account_quota_percent)
+  const quotaPct = Math.floor(Number(draft.value.new_account_quota_percent))
   if (!Number.isFinite(quotaPct) || quotaPct < 10 || quotaPct > 100) {
     return toast('新号保护配额折算比例需在 10%–100% 之间', 'error')
   }
-  const keepBackups = Number(draft.value.auto_backup_keep)
+  const keepBackups = Math.floor(Number(draft.value.auto_backup_keep))
   if (!Number.isFinite(keepBackups) || keepBackups < 1 || keepBackups > 30) {
     return toast('本地滚动备份保留份数需在 1–30 份之间', 'error')
   }
-  const cacheMb = Number(draft.value.media_cache_max_mb)
+  const cacheMb = Math.floor(Number(draft.value.media_cache_max_mb))
   if (!Number.isFinite(cacheMb) || cacheMb < 20 || cacheMb > 51200) {
     return toast('媒体缓存上限需在 20–51200 MB 之间', 'error')
   }
-  const cacheDays = Number(draft.value.media_cache_max_days)
+  const cacheDays = Math.floor(Number(draft.value.media_cache_max_days))
   if (!Number.isFinite(cacheDays) || cacheDays < 1 || cacheDays > 365) {
     return toast('媒体缓存保留天数需在 1–365 天之间', 'error')
   }
@@ -681,8 +704,25 @@ async function save() {
     const payload: AppSettings = {
       ...draft.value,
       proxy_host: String(draft.value.proxy_host || '').trim(),
+      proxy_port: safePort,
+      account_interval: safeNonNegInt(draft.value.account_interval, 3, 86400),
+      group_interval: groupInterval,
       group_interval_max: groupMax,
+      send_interval: sendInterval,
       send_interval_max: sendMax,
+      send_rounds: safeNonNegInt(draft.value.send_rounds, 1, 10000),
+      round_interval: safeNonNegInt(draft.value.round_interval, 60, 86400),
+      media_cache_max_mb: cacheMb,
+      media_cache_max_days: cacheDays,
+      auto_backup_keep: keepBackups,
+      global_daily_direct_limit: safeNonNegInt(draft.value.global_daily_direct_limit, 0, 100000),
+      global_daily_broadcast_limit: safeNonNegInt(draft.value.global_daily_broadcast_limit, 0, 100000),
+      global_daily_join_limit: safeNonNegInt(draft.value.global_daily_join_limit, 0, 10000),
+      global_daily_invite_limit: safeNonNegInt(draft.value.global_daily_invite_limit, 0, 10000),
+      new_account_protect_days: safeNonNegInt(draft.value.new_account_protect_days, 0, 365),
+      new_account_quota_percent: quotaPct,
+      notify_events: [...(draft.value.notify_events || [])],
+      event_webhook_events: [...(draft.value.event_webhook_events || [])],
       archive_exclusions: exclText.value
         .split('\n')
         .map((x) => x.trim())
@@ -690,7 +730,7 @@ async function save() {
     }
     const saved = await api.saveSettings(payload)
     store.settings = saved
-    draft.value = { ...saved }
+    draft.value = cloneSettings(saved)
     exclText.value = (saved.archive_exclusions || []).join('\n')
     settingsSyncedOnce = true
     toast('全局设置已保存，对下一次启动的任务生效', 'success')
@@ -703,13 +743,22 @@ async function save() {
 
 async function runProxyTest() {
   if (testingProxy.value) return
+  if (draft.value.proxy_mode === 'proxy') {
+    if (!String(draft.value.proxy_host || '').trim()) {
+      return toast('请先填写代理主机地址再测试连通性', 'error')
+    }
+    const port = Number(draft.value.proxy_port)
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return toast('代理端口需为 1–65535 之间的整数', 'error')
+    }
+  }
   testingProxy.value = true
   testResult.value = null
   try {
     testResult.value = await api.testProxy({
       mode: draft.value.proxy_mode === 'proxy' ? 'proxy' : 'direct',
       proxy_type: draft.value.proxy_type,
-      addr: draft.value.proxy_host,
+      addr: String(draft.value.proxy_host || '').trim(),
       port: Number(draft.value.proxy_port),
       username: draft.value.proxy_user,
       password: draft.value.proxy_pass,

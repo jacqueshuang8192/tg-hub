@@ -80,6 +80,7 @@ let loadedDialogsAccountId = ''
 
 const sidebarRef = ref<{ stepDialog: (delta: -1 | 1) => boolean } | null>(null)
 const deletingMsgId = ref<number | null>(null)
+const downloadingMsgId = ref<number | null>(null)
 const selectedAccountId = ref('')
 const dialogs = ref<DialogSummary[]>([])
 const dialogCounts = ref({ all: 0, private: 0, group: 0, channel: 0, bot: 0 })
@@ -361,17 +362,24 @@ async function submitEditOwnMessage() {
   if (trimmed.length > 4096) {
     return toast(`编辑后的消息长度 (${trimmed.length}) 超过 Telegram 上限 (4096 UTF-16 字符单位)`, 'error')
   }
+  const reqAccId = selectedAccountId.value
+  const reqDialogId = activeDialog.value.dialog_id
+  const reqHash = activeDialog.value.access_hash
+  const reqTitle = activeDialog.value.title
+  const targetMsg = editingMsg.value
   editingMsgBusy.value = true
   try {
-    await api.editAccountMessage(selectedAccountId.value, editingMsg.value.id, {
-      dialog_id: activeDialog.value.dialog_id,
-      access_hash: activeDialog.value.access_hash,
+    await api.editAccountMessage(reqAccId, targetMsg.id, {
+      dialog_id: reqDialogId,
+      access_hash: reqHash,
       text: trimmed,
-      dialog_title: activeDialog.value.title,
+      dialog_title: reqTitle,
     })
-    editingMsg.value.text = trimmed
-    editingMsg.value.edited = true
-    editingMsg.value = null
+    targetMsg.text = trimmed
+    targetMsg.edited = true
+    if (editingMsg.value?.id === targetMsg.id) {
+      editingMsg.value = null
+    }
     toast('消息已修改', 'success')
   } catch (e: any) {
     toast(e.message || '编辑消息失败', 'error')
@@ -419,6 +427,9 @@ async function onDialogResolved(found: DialogSummary) {
 
 async function deleteOwnMessage(m: ChatMessageItem) {
   if (!selectedAccountId.value || !activeDialog.value || deletingMsgId.value !== null) return
+  const reqAccId = selectedAccountId.value
+  const reqDialogId = activeDialog.value.dialog_id
+  const reqHash = activeDialog.value.access_hash
   const ok = await askConfirm({
     title: '撤回 / 删除此消息',
     message: `确定从 Telegram 删除消息 #${m.id}？删除后无法恢复。`,
@@ -426,15 +437,13 @@ async function deleteOwnMessage(m: ChatMessageItem) {
     danger: true,
   })
   if (!ok) return
+  if (selectedAccountId.value !== reqAccId || activeDialog.value?.dialog_id !== reqDialogId) return
   deletingMsgId.value = m.id
   try {
-    await api.deleteAccountMessage(
-      selectedAccountId.value,
-      m.id,
-      activeDialog.value.dialog_id,
-      activeDialog.value.access_hash,
-    )
-    messages.value = messages.value.filter((x) => x.id !== m.id)
+    await api.deleteAccountMessage(reqAccId, m.id, reqDialogId, reqHash)
+    if (selectedAccountId.value === reqAccId && activeDialog.value?.dialog_id === reqDialogId) {
+      messages.value = messages.value.filter((x) => x.id !== m.id)
+    }
     toast('消息已删除', 'success')
   } catch (e: any) {
     toast(e.message || '删除消息失败', 'error')
@@ -450,6 +459,10 @@ const pinningMsgId = ref<number | null>(null)
 
 async function reactToMessage(m: ChatMessageItem, emoji: string) {
   if (!selectedAccountId.value || !activeDialog.value || reactingMsgId.value === m.id) return
+  const reqAccId = selectedAccountId.value
+  const reqDialogId = activeDialog.value.dialog_id
+  const reqHash = activeDialog.value.access_hash
+  const reqTitle = activeDialog.value.title
   const prev = (m.reactions || []).map((r) => ({ ...r }))
   const alreadyChosen = prev.find((r) => r.chosen && r.emoji === emoji)
   const targetEmoji = alreadyChosen ? '' : emoji
@@ -472,12 +485,12 @@ async function reactToMessage(m: ChatMessageItem, emoji: string) {
   m.reactions = next
 
   try {
-    await api.reactChatMessage(selectedAccountId.value, {
-      dialog_id: activeDialog.value.dialog_id,
-      access_hash: activeDialog.value.access_hash,
+    await api.reactChatMessage(reqAccId, {
+      dialog_id: reqDialogId,
+      access_hash: reqHash,
       msg_id: m.id,
       emoji: targetEmoji,
-      dialog_title: activeDialog.value.title,
+      dialog_title: reqTitle,
     })
   } catch (e: any) {
     m.reactions = prev
@@ -489,16 +502,20 @@ async function reactToMessage(m: ChatMessageItem, emoji: string) {
 
 async function togglePinMessage(m: ChatMessageItem) {
   if (!selectedAccountId.value || !activeDialog.value || pinningMsgId.value === m.id) return
+  const reqAccId = selectedAccountId.value
+  const reqDialogId = activeDialog.value.dialog_id
+  const reqHash = activeDialog.value.access_hash
+  const reqTitle = activeDialog.value.title
   const wantUnpin = Boolean(m.pinned)
   pinningMsgId.value = m.id
   try {
-    await api.pinChatMessage(selectedAccountId.value, {
-      dialog_id: activeDialog.value.dialog_id,
-      access_hash: activeDialog.value.access_hash,
+    await api.pinChatMessage(reqAccId, {
+      dialog_id: reqDialogId,
+      access_hash: reqHash,
       msg_id: m.id,
       unpin: wantUnpin,
       silent: true,
-      dialog_title: activeDialog.value.title,
+      dialog_title: reqTitle,
     })
     m.pinned = !wantUnpin
     toast(wantUnpin ? '已取消置顶该条消息' : '已静默置顶该条消息', 'success')
@@ -653,6 +670,22 @@ function retryImage(msgId: number) {
   imageRetry.value[msgId] = (imageRetry.value[msgId] || 0) + 1
 }
 
+async function downloadAttachment(m: ChatMessageItem) {
+  if (downloadingMsgId.value !== null) return
+  const url = mediaUrl(m, true)
+  if (!url) return
+  downloadingMsgId.value = m.id
+  try {
+    const fallbackName = (m.media_filename || `attachment_${m.id}.bin`).replace(/[\\/:*?"<>|]/g, '_')
+    const res = await downloadAuthenticatedFile(url, fallbackName)
+    toast(`已下载附件 ${res.filename}`, 'success')
+  } catch (e: any) {
+    toast(e?.message || '下载附件失败', 'error')
+  } finally {
+    if (downloadingMsgId.value === m.id) downloadingMsgId.value = null
+  }
+}
+
 async function copyText(text: string) {
   if (!text) return
   try {
@@ -708,8 +741,13 @@ async function openDialog(d: DialogSummary) {
   const targetAccountId = selectedAccountId.value
   activeDialog.value = d
   replyTarget.value = null
+  editingMsg.value = null
+  reactPickerMsgId.value = null
+  forwardingMsg.value = null
+  highlightedMsgId.value = null
   imageLoaded.value = {}
   imageError.value = {}
+  imageRetry.value = {}
   await loadMessages(true)
   // 若加载期间用户已快速切换其他对话或账号，不再误将前一个会话标记为已读
   if (
@@ -1080,9 +1118,11 @@ async function consumeResolveUsername() {
   }
   try {
     const res = await api.resolveAccountDialog(accId, uname)
+    if (selectedAccountId.value !== accId) return
     await onDialogResolved(res.dialog)
     toast(`已打开与 ${res.dialog.title} 的私聊对话`, 'success')
   } catch (e: any) {
+    if (selectedAccountId.value !== accId) return
     toast(e.message || `解析 @${uname} 发起对话失败`, 'error')
   }
 }
@@ -1783,23 +1823,25 @@ onBeforeUnmount(() => {
                     v-else-if="entry.msg.has_downloadable_media && entry.msg.media_label"
                     class="px-3 pt-2.5"
                   >
-                    <a
-                      :href="mediaUrl(entry.msg, true)"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      class="flex items-center justify-between gap-3 rounded-[4px] px-2.5 py-2 text-xs transition"
+                    <button
+                      type="button"
+                      :disabled="downloadingMsgId === entry.msg.id"
+                      class="flex w-full cursor-pointer items-center justify-between gap-3 rounded-[4px] px-2.5 py-2 text-left text-xs transition disabled:cursor-wait disabled:opacity-60"
                       :class="
                         entry.msg.outgoing
                           ? 'bg-white/15 text-white hover:bg-white/25'
                           : 'bg-[var(--surface-alt)] text-[var(--ink)] hover:bg-[var(--surface-hover)]'
                       "
+                      @click="downloadAttachment(entry.msg)"
                     >
                       <span class="flex min-w-0 items-center gap-2">
                         <FileText class="h-4 w-4 shrink-0 opacity-75" />
-                        <span class="truncate font-medium">{{ entry.msg.media_label }}</span>
+                        <span class="truncate font-medium">
+                          {{ downloadingMsgId === entry.msg.id ? '下载中…' : entry.msg.media_label }}
+                        </span>
                       </span>
                       <Download class="h-3.5 w-3.5 shrink-0 opacity-80" />
-                    </a>
+                    </button>
                   </div>
 
                   <!-- Other non-downloadable media tags (poll / contact / geo / webpage) -->

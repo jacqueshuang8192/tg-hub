@@ -403,10 +403,14 @@ async function onImportRulesJson(e: Event) {
         strippedForeignAssign++
       }
       try {
+        const rawPri = Number(row?.priority)
+        const clampedPri = Number.isFinite(rawPri) ? Math.min(999, Math.max(1, Math.floor(rawPri))) : 10
+        const rawCool = Number(row?.cooldown_minutes)
+        const clampedCool = Number.isFinite(rawCool) ? Math.min(10080, Math.max(0, Math.floor(rawCool))) : 60
         await api.saveAutoReplyRule({
           name,
           enabled: row?.enabled !== false,
-          priority: Number.isFinite(Number(row?.priority)) ? Number(row.priority) : 10,
+          priority: clampedPri,
           match_mode,
           keywords,
           exclude_keywords,
@@ -414,7 +418,7 @@ async function onImportRulesJson(e: Event) {
           parse_mode,
           no_webpage: Boolean(row?.no_webpage),
           notify_on_hit: Boolean(row?.notify_on_hit),
-          cooldown_minutes: Number.isFinite(Number(row?.cooldown_minutes)) ? Number(row.cooldown_minutes) : 60,
+          cooldown_minutes: clampedCool,
           ai_enabled,
           ai_prompt: String(row?.ai_prompt ?? '').trim(),
           auto_lead_tag: String(row?.auto_lead_tag ?? '').trim(),
@@ -539,6 +543,12 @@ function onConfirmGroupTargets(targets: BroadcastTarget[]) {
 const standbyTagOptions = computed(() =>
   buildStandbyTagOptions(store.accounts, store.role, store.allowedTags, '不启用热备接管'),
 )
+
+watch(standbyTagOptions, (opts) => {
+  if (standbyTag.value && !opts.some((o) => o.value === standbyTag.value)) {
+    standbyTag.value = ''
+  }
+})
 
 const autoReplyTasks = computed(() => store.tasks.filter((t) => t.kind === 'auto_reply'))
 const enabledRuleCount = computed(() => store.autoReplyRules.filter((r) => r.enabled).length)
@@ -674,7 +684,7 @@ function cloneRule(r: AutoReplyRule) {
 async function onUploadRuleMedia(e: Event) {
   const input = e.target as HTMLInputElement
   const f = input.files?.[0]
-  if (!f || uploadingMedia.value) {
+  if (!f || uploadingMedia.value || uploadingImg.value) {
     input.value = ''
     return
   }
@@ -705,7 +715,7 @@ async function onUploadRuleMedia(e: Event) {
 async function onUploadRuleImage(e: Event) {
   const input = e.target as HTMLInputElement
   const f = input.files?.[0]
-  if (!f || uploadingImg.value) {
+  if (!f || uploadingImg.value || uploadingMedia.value) {
     input.value = ''
     return
   }
@@ -734,7 +744,7 @@ async function onUploadRuleImage(e: Event) {
 }
 
 async function submitRule() {
-  if (savingRule.value) return
+  if (savingRule.value || uploadingImg.value || uploadingMedia.value) return
   if (!ruleName.value.trim()) return toast('请填写规则名称', 'error')
   const keywords = ruleKeywordsText.value
     .split('\n')
@@ -767,7 +777,12 @@ async function submitRule() {
       ? 10
       : Number(rawPriority)
   const effectivePriority =
-    Number.isFinite(parsedPriority) && parsedPriority >= 0 ? Math.floor(parsedPriority) : 10
+    Number.isFinite(parsedPriority)
+      ? Math.min(999, Math.max(1, Math.floor(parsedPriority)))
+      : 10
+  const effectiveCooldown = Number.isFinite(Number(ruleCooldown.value))
+    ? Math.min(10080, Math.max(0, Math.floor(Number(ruleCooldown.value))))
+    : 60
   savingRule.value = true
   try {
     await api.saveAutoReplyRule({
@@ -784,7 +799,7 @@ async function submitRule() {
       file_path: ruleFilePath.value,
       no_webpage: ruleNoWebpage.value,
       notify_on_hit: ruleNotifyOnHit.value,
-      cooldown_minutes: Math.max(0, Number(ruleCooldown.value) || 0),
+      cooldown_minutes: effectiveCooldown,
       ai_enabled: ruleAiEnabled.value,
       ai_prompt: ruleAiPrompt.value.trim(),
       auto_lead_tag: ruleAutoLeadTag.value.trim(),
@@ -828,6 +843,12 @@ async function removeRule(r: AutoReplyRule) {
   try {
     await api.deleteAutoReplyRule(r.id)
     if (editingId.value === r.id) resetRuleForm()
+    checkedRuleIds.value = checkedRuleIds.value.filter((id) => id !== r.id)
+    if (selectedRuleIds.value.has(r.id)) {
+      const next = new Set(selectedRuleIds.value)
+      next.delete(r.id)
+      selectedRuleIds.value = next
+    }
     await refreshAutoReplyRules()
     toast('规则已删除', 'success')
   } catch (e: any) {
@@ -863,7 +884,11 @@ async function startWatcherTask() {
   if (Boolean(dutyStart.value.trim()) !== Boolean(dutyEnd.value.trim())) {
     return toast('请同时填写值守时段的开始与结束时间，或两者都留空表示 7×24 全天值守', 'error')
   }
-  const minDelay = Math.max(0, Number(replyDelayMin.value) || 0)
+  const pollSecs = Math.floor(Number(pollInterval.value) || 0)
+  if (!Number.isFinite(pollSecs) || pollSecs < 5 || pollSecs > 300) {
+    return toast('轮询周期需在 5–300 秒之间', 'error')
+  }
+  const minDelay = Math.max(0, Math.min(60, Math.floor(Number(replyDelayMin.value) || 0)))
   const maxDelayRaw = replyDelayMax.value !== '' ? Number(replyDelayMax.value) : null
   if (maxDelayRaw !== null && Number.isFinite(maxDelayRaw) && maxDelayRaw > 0 && maxDelayRaw < minDelay) {
     return toast('回复延迟上限不能小于延迟下限', 'error')
@@ -885,11 +910,11 @@ async function startWatcherTask() {
       name: taskName.value.trim() || undefined,
       account_ids: ids,
       rule_ids: scopedRuleIds,
-      poll_interval_secs: Number(pollInterval.value) || 10,
+      poll_interval_secs: pollSecs,
       reply_delay_secs: minDelay,
       reply_delay_max:
-        replyDelayMax.value !== '' && Number(replyDelayMax.value) > 0
-          ? Number(replyDelayMax.value)
+        maxDelayRaw !== null && Number.isFinite(maxDelayRaw) && maxDelayRaw > 0
+          ? Math.min(120, Math.floor(maxDelayRaw))
           : null,
       skip_bots: skipBots.value,
       auto_save_lead: autoSaveLead.value,
@@ -1203,10 +1228,10 @@ function crmStatusLabel(st?: string): string {
                 <X class="h-3.5 w-3.5" />
               </button>
             </div>
-            <label class="btn btn-xs cursor-pointer">
+            <label class="btn btn-xs cursor-pointer" :class="{ 'pointer-events-none opacity-50': uploadingImg || uploadingMedia }">
               <ImagePlus class="h-3.5 w-3.5" />
               {{ uploadingImg ? '上传中…' : ruleImagePath ? '更换配图' : '附加配图' }}
-              <input type="file" accept="image/*" class="hidden" @change="onUploadRuleImage" />
+              <input type="file" accept="image/*" class="hidden" :disabled="uploadingImg || uploadingMedia" @change="onUploadRuleImage" />
             </label>
 
             <div v-if="ruleFilePath" class="flex items-center gap-1.5 rounded-[6px] bg-[var(--surface-alt)] px-2.5 py-1.5 text-xs">
@@ -1225,13 +1250,18 @@ function crmStatusLabel(st?: string): string {
                 <X class="h-3.5 w-3.5" />
               </button>
             </div>
-            <label class="btn btn-xs cursor-pointer" title="附加视频（内联播放）或 PDF/报价单等文档，上限 25MB">
+            <label
+              class="btn btn-xs cursor-pointer"
+              :class="{ 'pointer-events-none opacity-50': uploadingImg || uploadingMedia }"
+              title="附加视频（内联播放）或 PDF/报价单等文档，上限 25MB"
+            >
               <FileUp class="h-3.5 w-3.5" />
               {{ uploadingMedia ? '上传中…' : ruleFilePath ? '更换视频/PDF' : '附加视频/PDF' }}
               <input
                 type="file"
                 accept="video/*,audio/*,.pdf,.zip,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt"
                 class="hidden"
+                :disabled="uploadingImg || uploadingMedia"
                 @change="onUploadRuleMedia"
               />
             </label>
@@ -1262,7 +1292,7 @@ function crmStatusLabel(st?: string): string {
             <button
               type="button"
               class="btn btn-primary btn-sm ml-auto"
-              :disabled="savingRule"
+              :disabled="savingRule || uploadingImg || uploadingMedia"
               @click="submitRule"
             >
               <Plus class="h-3.5 w-3.5" />
@@ -1642,23 +1672,23 @@ function crmStatusLabel(st?: string): string {
                   <button
                     type="button"
                     class="btn btn-xs"
-                    :disabled="togglingRuleId === r.id"
+                    :disabled="togglingRuleId === r.id || batchTogglingRules || batchDeletingRules"
                     :class="r.enabled ? '!bg-[#dcf2e7] !text-[#0a6b48] dark:!bg-emerald-500/20 dark:!text-emerald-200' : ''"
                     @click="toggleRule(r)"
                   >
                     <Power class="h-3 w-3" />
                     {{ r.enabled ? '已启用' : '已停用' }}
                   </button>
-                  <button type="button" class="btn btn-xs" title="编辑规则" @click="loadRuleForEdit(r)">
+                  <button type="button" class="btn btn-xs" :disabled="batchDeletingRules" title="编辑规则" @click="loadRuleForEdit(r)">
                     <Pencil class="h-3 w-3" />
                   </button>
-                  <button type="button" class="btn btn-xs" title="复制为新规则副本" @click="cloneRule(r)">
+                  <button type="button" class="btn btn-xs" :disabled="batchDeletingRules" title="复制为新规则副本" @click="cloneRule(r)">
                     <Copy class="h-3 w-3" />
                   </button>
                   <button
                     type="button"
                     class="btn btn-danger btn-xs"
-                    :disabled="deletingRuleId === r.id"
+                    :disabled="deletingRuleId === r.id || batchTogglingRules || batchDeletingRules"
                     title="删除规则"
                     @click="removeRule(r)"
                   >
