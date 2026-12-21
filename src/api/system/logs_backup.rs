@@ -637,16 +637,25 @@ pub fn create_and_prune_local_backup(
             }
         }
     }
-    // 原子落盘：先写同目录隐藏临时文件并收紧权限至 0600 再 rename，避免并发下载、中途宕机或同机其他用户读取备份内凭据
+    // 原子落盘：创建时即设 0600 权限（消除写后 chmod 的 TOCTOU 暴露窗口），刷盘后再 rename
     let tmp_path = dir.join(format!(".{filename}.{}.tmp", uuid::Uuid::new_v4().simple()));
-    if let Err(e) = std::fs::write(&tmp_path, &bytes) {
+    let write_res: std::io::Result<()> = (|| {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e.into());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
     }
     if let Err(e) = std::fs::rename(&tmp_path, &dest) {
         let _ = std::fs::remove_file(&tmp_path);
@@ -841,6 +850,9 @@ pub async fn batch_delete_local_backups(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchDeleteLocalBackupsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.filenames.len() > 50 {
+        return Err(AppError::bad_request("单次最多批量删除 50 份本地快照"));
+    }
     let mut seen = std::collections::HashSet::new();
     let mut safe_names = Vec::new();
     for raw in &req.filenames {
@@ -856,9 +868,6 @@ pub async fn batch_delete_local_backups(
     }
     if safe_names.is_empty() {
         return Err(AppError::bad_request("请先勾选要删除的本地备份快照"));
-    }
-    if safe_names.len() > 50 {
-        return Err(AppError::bad_request("单次最多批量删除 50 份本地快照"));
     }
     let dir = state.config.backups_dir();
     let mut deleted = 0usize;

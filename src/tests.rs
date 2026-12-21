@@ -33337,3 +33337,481 @@ fn test_r192_ssrf_nat64_error_classification_and_autodelete_permanent() {
     assert_eq!(pending_auto_delete_count(&st), 0);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r193_storage_analytics_dead_groups_and_backup_restore_hardening() {
+    use std::io::Write;
+
+    use axum::{Extension, Json, extract::State};
+    use grammers_mtsender::RpcError;
+    use zip::write::SimpleFileOptions;
+
+    use crate::api::AppState;
+    use crate::api::system::logs_backup::{
+        BatchDeleteLocalBackupsReq, batch_delete_local_backups, create_and_prune_local_backup,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::error::safe_rpc_error;
+    use crate::models::{
+        AppSettings, BroadcastTarget, DailyQuotaRow, DialogNoteRecord, GroupAnnotation,
+        KnowledgeBaseEntry, MessageTemplate, SseEvent, TargetPreset, TaskItemRecord, TaskKind,
+        TaskRecord,
+    };
+    use crate::storage::{Storage, classify_failure_reason, now_str};
+    use crate::tasks::TaskManager;
+    use crate::{HistoryClientPool, PhoneLoginManager};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    // 1. classify_failure_reason 全量覆盖 safe_rpc_error 中文翻译，不再落入“其他失败”
+    let mk_rpc = |name: &str| {
+        safe_rpc_error(&RpcError {
+            code: 400,
+            name: name.into(),
+            value: Some(30),
+            caused_by: None,
+        })
+    };
+    assert_eq!(
+        classify_failure_reason("失败", &mk_rpc("PEER_FLOOD")),
+        "双向受限 / PEER_FLOOD"
+    );
+    assert_eq!(
+        classify_failure_reason("失败", &mk_rpc("FLOOD_WAIT")),
+        "限流 / 慢速等待"
+    );
+    assert_eq!(
+        classify_failure_reason("失败", &mk_rpc("SLOWMODE_WAIT")),
+        "限流 / 慢速等待"
+    );
+    assert_eq!(
+        classify_failure_reason("失败", &mk_rpc("USER_IS_BLOCKED")),
+        "对方隐私拒收 / 拉黑"
+    );
+    assert_eq!(
+        classify_failure_reason("失败", &mk_rpc("YOU_BLOCKED_USER")),
+        "对方隐私拒收 / 拉黑"
+    );
+    assert_eq!(
+        classify_failure_reason("失败", &mk_rpc("CHAT_WRITE_FORBIDDEN")),
+        "群禁言 / 无权限"
+    );
+    assert_eq!(
+        classify_failure_reason("失败", &mk_rpc("CHAT_SEND_MEDIA_FORBIDDEN")),
+        "群禁言 / 无权限"
+    );
+    assert_eq!(
+        classify_failure_reason("失败", &mk_rpc("CHANNEL_PRIVATE")),
+        "群禁言 / 无权限"
+    );
+    assert_eq!(
+        classify_failure_reason("失败", &mk_rpc("CHANNEL_INVALID")),
+        "群禁言 / 无权限"
+    );
+    assert_eq!(
+        classify_failure_reason("失败", &mk_rpc("USER_BANNED_IN_CHANNEL")),
+        "群禁言 / 无权限"
+    );
+    assert_eq!(
+        classify_failure_reason("失败", &mk_rpc("AUTH_KEY_UNREGISTERED")),
+        "账号失效 / 掉线"
+    );
+    assert_eq!(
+        classify_failure_reason("失败", &mk_rpc("SESSION_REVOKED")),
+        "账号失效 / 掉线"
+    );
+    assert_eq!(
+        classify_failure_reason("失败", &mk_rpc("USER_DEACTIVATED")),
+        "账号失效 / 掉线"
+    );
+    assert_eq!(
+        classify_failure_reason("失败", &mk_rpc("USER_DEACTIVATED_BAN")),
+        "账号失效 / 掉线"
+    );
+    assert_eq!(
+        classify_failure_reason("失败", &mk_rpc("AUTH_KEY_DUPLICATED")),
+        "账号失效 / 掉线"
+    );
+    // 已注销用户不可被误归为“对方隐私拒收 / 拉黑”
+    assert_eq!(
+        classify_failure_reason("失败", &mk_rpc("INPUT_USER_DEACTIVATED")),
+        "其他失败"
+    );
+
+    // 2. dead_groups 诊断过滤中文限流/慢速瞬态错误，仅诊断持续权限/禁言类死群
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r193_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("db.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("logs.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = now_str();
+    let bc_task = TaskRecord {
+        id: "t_bc_r193".into(),
+        name: "R193 群发".into(),
+        kind: TaskKind::Broadcast,
+        status: "完成（有失败）".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 6,
+        processed: 6,
+        succeeded: 0,
+        failed: 6,
+        skipped: 0,
+        config: serde_json::json!({}),
+        stats: serde_json::json!({}),
+    };
+    storage.create_task(&bc_task).unwrap();
+    for (seq, (label, note)) in [
+        ("第1轮 · 限流群", "平台限流，请 30 秒后再试"),
+        ("第2轮 · 限流群", "群组慢速模式，请 15 秒后再试"),
+        ("第1轮 · 真实死群", "该群组或频道不允许当前账号发送消息"),
+        ("第2轮 · 真实死群", "该群组或频道不允许当前账号发送消息"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        storage
+            .upsert_task_item(&TaskItemRecord {
+                task_id: bc_task.id.clone(),
+                item_key: format!("k_{seq}"),
+                seq: seq as i64,
+                account_label: "acc1".into(),
+                target_label: label.into(),
+                state: "失败".into(),
+                note: note.into(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+    }
+    let analytics = storage.compute_dashboard_analytics(7, &[], &[]).unwrap();
+    assert_eq!(analytics.dead_groups.len(), 1);
+    assert_eq!(analytics.dead_groups[0].group_title, "真实死群");
+
+    // 3. restore_from_backup_zip_safe 清理全局设置配额/空白、admin allowed_tags、零 gid 标注/备注/预设与空模板/知识库
+    let mut bad_settings = AppSettings::default();
+    bad_settings.proxy_mode = " DIRECT ".into();
+    bad_settings.notify_webhook_url = "  https://hooks.example.com/ok  ".into();
+    bad_settings.global_daily_join_limit = 250_000;
+    bad_settings.global_daily_invite_limit = 250_000;
+    bad_settings.archive_exclusions = (0..2500).map(|i| format!("u{i}")).collect();
+
+    let presets = vec![
+        TargetPreset {
+            id: "preset_drop_empty".into(),
+            name: "全空目标".into(),
+            targets: vec![BroadcastTarget {
+                account_id: "acc1".into(),
+                account_label: "acc1".into(),
+                group_id: 0,
+                group_title: "坏群".into(),
+                group_type: "supergroup".into(),
+                peer_kind: "channel".into(),
+                access_hash: None,
+                topic_id: None,
+            }],
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        TargetPreset {
+            id: "preset_ok".into(),
+            name: "有效组".into(),
+            targets: vec![
+                BroadcastTarget {
+                    account_id: " ".into(),
+                    account_label: "".into(),
+                    group_id: -1001,
+                    group_title: "空账号".into(),
+                    group_type: "supergroup".into(),
+                    peer_kind: "channel".into(),
+                    access_hash: None,
+                    topic_id: None,
+                },
+                BroadcastTarget {
+                    account_id: "acc1".into(),
+                    account_label: "acc1".into(),
+                    group_id: -1002,
+                    group_title: "好群".into(),
+                    group_type: "supergroup".into(),
+                    peer_kind: "channel".into(),
+                    access_hash: None,
+                    topic_id: Some(-5),
+                },
+            ],
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+    ];
+    let templates = vec![
+        MessageTemplate {
+            id: "tpl_empty".into(),
+            name: "空正文".into(),
+            category: "all".into(),
+            content: "   ".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        MessageTemplate {
+            id: "tpl_ok".into(),
+            name: "正常模板".into(),
+            category: "all".into(),
+            content: "hello".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+    ];
+    let kbs = vec![
+        KnowledgeBaseEntry {
+            id: "kb_empty".into(),
+            title: " ".into(),
+            category: String::new(),
+            keywords: vec![],
+            content: "abc".into(),
+            always_include: false,
+            enabled: true,
+            priority: 10,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        KnowledgeBaseEntry {
+            id: "kb_ok".into(),
+            title: "价格表".into(),
+            category: String::new(),
+            keywords: vec![],
+            content: "100".into(),
+            always_include: false,
+            enabled: true,
+            priority: 5000,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+    ];
+    let quotas = vec![
+        DailyQuotaRow {
+            account_id: "".into(),
+            day: "2026-12-22".into(),
+            direct_sent: 1,
+            broadcast_sent: 0,
+            group_joins: 0,
+            group_invites: 0,
+            updated_at: now.clone(),
+        },
+        DailyQuotaRow {
+            account_id: "acc1".into(),
+            day: "2026-12-22".into(),
+            direct_sent: 2,
+            broadcast_sent: 0,
+            group_joins: 0,
+            group_invites: 0,
+            updated_at: now.clone(),
+        },
+    ];
+    let notes = vec![
+        DialogNoteRecord {
+            account_id: "acc1".into(),
+            dialog_id: 0,
+            assignee: String::new(),
+            note: "bad zero dialog".into(),
+            status: "open".into(),
+            follow_up_at: String::new(),
+            updated_at: now.clone(),
+        },
+        DialogNoteRecord {
+            account_id: " acc1 ".into(),
+            dialog_id: 888,
+            assignee: String::new(),
+            note: "valid note".into(),
+            status: "open".into(),
+            follow_up_at: String::new(),
+            updated_at: now.clone(),
+        },
+    ];
+    let anns = vec![
+        GroupAnnotation {
+            group_id: 0,
+            tags: vec!["x".into()],
+            note: "zero".into(),
+            updated_at: now.clone(),
+        },
+        GroupAnnotation {
+            group_id: -100999,
+            tags: vec!["vip".into()],
+            note: "ok".into(),
+            updated_at: now.clone(),
+        },
+    ];
+    let admin_users = serde_json::json!([
+        {
+            "id": "u_admin_r193",
+            "username": "  subadmin  ",
+            "password_hash": "v3:salt:hash",
+            "role": "admin",
+            "enabled": true,
+            "remark": "",
+            "created_at": now,
+            "updated_at": now,
+            "token_version": 1,
+            "allowed_tags": ["组A"]
+        }
+    ]);
+    let admin_keys = serde_json::json!([
+        {
+            "id": "k_admin_r193",
+            "name": "AdminKey",
+            "key_prefix": "tgp_adm",
+            "key_hash": format!(" {} ", "b".repeat(64)),
+            "role": "admin",
+            "allowed_tags": ["组A"],
+            "enabled": true,
+            "last_used_at": "",
+            "created_at": now
+        }
+    ]);
+
+    let mut cur = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut cur);
+        let opts = SimpleFileOptions::default();
+        zw.start_file("backup_meta.json", opts).unwrap();
+        zw.write_all(br#"{"version":"0.5.0"}"#).unwrap();
+        zw.start_file("settings.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&bad_settings).unwrap())
+            .unwrap();
+        zw.start_file("target_presets.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&presets).unwrap())
+            .unwrap();
+        zw.start_file("templates.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&templates).unwrap())
+            .unwrap();
+        zw.start_file("knowledge_base.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&kbs).unwrap()).unwrap();
+        zw.start_file("daily_quotas.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&quotas).unwrap()).unwrap();
+        zw.start_file("dialog_notes.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&notes).unwrap()).unwrap();
+        zw.start_file("group_annotations.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&anns).unwrap()).unwrap();
+        zw.start_file("panel_users.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&admin_users).unwrap())
+            .unwrap();
+        zw.start_file("api_keys.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&admin_keys).unwrap())
+            .unwrap();
+        zw.finish().unwrap();
+    }
+    let rep = storage
+        .restore_from_backup_zip_safe(&cur.into_inner(), Some(&tmp), "admin")
+        .unwrap();
+    assert_eq!(rep.target_presets, 1);
+    assert_eq!(rep.templates, 1);
+    assert_eq!(rep.knowledge_base, 1);
+    assert_eq!(rep.daily_quotas, 1);
+    assert_eq!(rep.dialog_notes, 1);
+    assert_eq!(rep.group_annotations, 1);
+    assert_eq!(rep.panel_users, 1);
+    assert_eq!(rep.api_keys, 1);
+
+    let rs = storage.get_settings().unwrap();
+    assert_eq!(rs.proxy_mode, "direct");
+    assert_eq!(rs.notify_webhook_url, "https://hooks.example.com/ok");
+    assert_eq!(rs.global_daily_join_limit, 100_000);
+    assert_eq!(rs.global_daily_invite_limit, 100_000);
+    assert_eq!(rs.archive_exclusions.len(), 2_000);
+
+    let restored_preset = storage.list_target_presets().unwrap();
+    assert_eq!(restored_preset.len(), 1);
+    assert_eq!(restored_preset[0].targets.len(), 1);
+    assert_eq!(restored_preset[0].targets[0].group_id, -1002);
+    assert_eq!(restored_preset[0].targets[0].topic_id, None);
+
+    let restored_kb = storage.list_kb_entries().unwrap();
+    assert_eq!(restored_kb[0].priority, 999);
+
+    let restored_user = storage
+        .get_panel_user_by_username("subadmin")
+        .unwrap()
+        .expect("trimmed username must be persisted");
+    assert!(restored_user.allowed_tags.is_empty());
+
+    let restored_key = storage.get_api_key("k_admin_r193").unwrap().unwrap();
+    assert!(restored_key.allowed_tags.is_empty());
+
+    assert!(storage.get_dialog_note("acc1", 0).unwrap().is_none());
+    assert!(storage.get_dialog_note("acc1", 888).unwrap().is_some());
+
+    // 4. 本地备份原子 0600 落盘 & batch_delete_local_backups 前置拦截 >50 原始数组 DoS
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let created = create_and_prune_local_backup(&storage, &cfg, "r193", 3).unwrap();
+    let created_path = cfg.backups_dir().join(&created.filename);
+    assert!(created_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&created_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "local backup zip must be 0600");
+    }
+
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        api_key_id: None,
+        token_version: 1,
+        allowed_tags: vec![],
+    };
+    let over_batch = batch_delete_local_backups(
+        State(state),
+        Extension(admin),
+        Json(BatchDeleteLocalBackupsReq {
+            filenames: vec!["   ".into(); 51],
+        }),
+    )
+    .await;
+    assert!(over_batch.is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

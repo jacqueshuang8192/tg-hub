@@ -1119,6 +1119,7 @@ impl Storage {
 
     /// 清理待恢复的全局设置：拦截恶意 SSRF Webhook、非法 Bot Token、异常代理配置及越界间隔/缓存参数。
     fn sanitize_restored_settings(mut settings: AppSettings) -> AppSettings {
+        settings.proxy_mode = settings.proxy_mode.trim().to_ascii_lowercase();
         if !matches!(settings.proxy_mode.as_str(), "direct" | "proxy") {
             settings.proxy_mode = "direct".to_string();
         }
@@ -1139,19 +1140,24 @@ impl Storage {
                 settings.proxy_pass.clear();
             }
         }
+        settings.translate_provider = settings.translate_provider.trim().to_ascii_lowercase();
         if !matches!(settings.translate_provider.as_str(), "openai" | "deepl") {
             settings.translate_provider = "openai".to_string();
         }
+        settings.username_suffix = settings.username_suffix.trim().to_ascii_lowercase();
         if !matches!(settings.username_suffix.as_str(), "digits" | "alnum") {
             settings.username_suffix = "digits".to_string();
         }
         settings.username_length = settings.username_length.clamp(4, 32);
+        settings.notify_webhook_url = settings.notify_webhook_url.trim().to_string();
         if crate::notify::validate_webhook_url(&settings.notify_webhook_url).is_err() {
             settings.notify_webhook_url.clear();
         }
+        settings.notify_tg_bot_token = settings.notify_tg_bot_token.trim().to_string();
         if crate::notify::validate_telegram_bot_token(&settings.notify_tg_bot_token).is_err() {
             settings.notify_tg_bot_token.clear();
         }
+        settings.notify_tg_chat_id = settings.notify_tg_chat_id.trim().to_string();
         settings.account_interval = settings.account_interval.min(86_400);
         settings.group_interval = settings.group_interval.min(86_400);
         settings.send_interval = settings.send_interval.clamp(1, 86_400);
@@ -1184,10 +1190,13 @@ impl Storage {
         settings.global_daily_invite_limit = settings.global_daily_invite_limit.min(100_000);
         settings.new_account_protect_days = settings.new_account_protect_days.min(365);
         settings.new_account_quota_percent = settings.new_account_quota_percent.clamp(10, 100);
+        settings.archive_exclusions.truncate(2_000);
+        settings.translate_api_url = settings.translate_api_url.trim().to_string();
         if crate::notify::validate_webhook_url(&settings.translate_api_url).is_err() {
             settings.translate_api_url = "https://api.openai.com/v1/chat/completions".into();
             settings.translate_enabled = false;
         }
+        settings.event_webhook_url = settings.event_webhook_url.trim().to_string();
         if crate::notify::validate_webhook_url(&settings.event_webhook_url).is_err() {
             settings.event_webhook_url.clear();
         }
@@ -1378,15 +1387,56 @@ impl Storage {
             .collect()
     }
 
-    /// 规范化待恢复的客服会话备注（要求 `account_id` 非空，约束状态枚举与 `history.rs` 一致：`open` / `following` / `resolved`）。
+    /// 规范化待恢复的客服会话备注（要求 `account_id` 非空且 `dialog_id != 0`，约束状态枚举与 `history.rs` 一致：`open` / `following` / `resolved`）。
     fn sanitize_restored_dialog_note(mut dn: DialogNoteRecord) -> Option<DialogNoteRecord> {
-        if dn.account_id.trim().is_empty() {
+        dn.account_id = dn.account_id.trim().to_string();
+        if dn.account_id.is_empty() || dn.dialog_id == 0 {
             return None;
         }
         if !matches!(dn.status.as_str(), "open" | "following" | "resolved") {
             dn.status = "open".to_string();
         }
         Some(dn)
+    }
+
+    /// 规范化待恢复的群发目标预设（剔除空 ID/名称与 `group_id == 0`/空账号无效目标，清洗非法 `topic_id <= 0` 并限制目标数上限）。
+    fn sanitize_restored_target_preset(mut preset: TargetPreset) -> Option<TargetPreset> {
+        preset.id = preset.id.trim().to_string();
+        preset.name = preset.name.trim().to_string();
+        if preset.id.is_empty() || preset.name.is_empty() {
+            return None;
+        }
+        let mut clean_targets = Vec::with_capacity(preset.targets.len().min(10_000));
+        for mut t in preset.targets {
+            t.account_id = t.account_id.trim().to_string();
+            if t.account_id.is_empty() || t.group_id == 0 {
+                continue;
+            }
+            if matches!(t.topic_id, Some(tid) if tid <= 0) {
+                t.topic_id = None;
+            }
+            clean_targets.push(t);
+            if clean_targets.len() >= 10_000 {
+                break;
+            }
+        }
+        if clean_targets.is_empty() {
+            return None;
+        }
+        preset.targets = clean_targets;
+        Some(preset)
+    }
+
+    /// 创建仅当前用户可读写的临时目录（Unix 权限 `0700`），避免备份预检/恢复拆包 `panel.sqlite3` 期间在共享 `/tmp` 暴露敏感数据。
+    fn create_private_temp_dir(prefix: &str) -> AppResult<PathBuf> {
+        let tmp = std::env::temp_dir().join(format!("{prefix}_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(tmp)
     }
 
     /// 从本系统导出的 MySQL JSON 快照 ZIP 或 SQLite 备份 ZIP 幂等恢复核心配置与防重账本（仅单测便捷入口；生产请调用 [`Self::restore_from_backup_zip_safe`]）。
@@ -1499,9 +1549,7 @@ impl Storage {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        let tmp =
-            std::env::temp_dir().join(format!("tg_panel_inspect_{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&tmp)?;
+        let tmp = Self::create_private_temp_dir("tg_panel_inspect")?;
         let _tmp_guard = TempDirGuard(tmp.clone());
         let db_path = tmp.join("panel.sqlite3");
         let dedup_path = tmp.join("detection_sent.sqlite3");
@@ -1588,6 +1636,12 @@ impl Storage {
             if let Some(bytes) = read_entry(&mut archive, "templates.json")? {
                 if let Ok(list) = serde_json::from_slice::<Vec<MessageTemplate>>(&bytes) {
                     for tpl in &list {
+                        if tpl.id.trim().is_empty()
+                            || tpl.name.trim().is_empty()
+                            || tpl.content.trim().is_empty()
+                        {
+                            continue;
+                        }
                         self.upsert_template(tpl)?;
                         report.templates += 1;
                     }
@@ -1595,8 +1649,11 @@ impl Storage {
             }
             if let Some(bytes) = read_entry(&mut archive, "target_presets.json")? {
                 if let Ok(list) = serde_json::from_slice::<Vec<TargetPreset>>(&bytes) {
-                    for preset in &list {
-                        self.upsert_target_preset(preset)?;
+                    for preset in list
+                        .into_iter()
+                        .filter_map(Self::sanitize_restored_target_preset)
+                    {
+                        self.upsert_target_preset(&preset)?;
                         report.target_presets += 1;
                     }
                 }
@@ -1630,11 +1687,16 @@ impl Storage {
                 if let Ok(list) = serde_json::from_slice::<Vec<PanelUserBackupRecord>>(&bytes) {
                     for rec in list {
                         let mut user: PanelUser = rec.into();
+                        user.username = user.username.trim().to_string();
                         // 仅恢复角色合法、密码哈希有效、不与主管理员重名且无唯一键冲突的子账号
                         if !Self::is_restored_panel_user_valid(&user, admin_username) {
                             continue;
                         }
-                        user.allowed_tags = Self::normalize_restored_tags(user.allowed_tags);
+                        user.allowed_tags = if user.role == "admin" {
+                            Vec::new()
+                        } else {
+                            Self::normalize_restored_tags(user.allowed_tags)
+                        };
                         if let Ok(Some(existing)) = self.get_panel_user_by_username(&user.username) {
                             if existing.id != user.id {
                                 continue;
@@ -1649,6 +1711,9 @@ impl Storage {
             if let Some(bytes) = read_entry(&mut archive, "daily_quotas.json")? {
                 if let Ok(list) = serde_json::from_slice::<Vec<DailyQuotaRow>>(&bytes) {
                     for q in &list {
+                        if q.account_id.trim().is_empty() || q.day.trim().is_empty() {
+                            continue;
+                        }
                         if self.upsert_daily_quota_row(q).is_ok() {
                             report.daily_quotas += 1;
                         }
@@ -1682,8 +1747,15 @@ impl Storage {
             }
             if let Some(bytes) = read_entry(&mut archive, "knowledge_base.json")? {
                 if let Ok(list) = serde_json::from_slice::<Vec<KnowledgeBaseEntry>>(&bytes) {
-                    for kb in &list {
-                        if self.upsert_kb_entry(kb).is_ok() {
+                    for mut kb in list {
+                        if kb.id.trim().is_empty()
+                            || kb.title.trim().is_empty()
+                            || kb.content.trim().is_empty()
+                        {
+                            continue;
+                        }
+                        kb.priority = kb.priority.clamp(1, 999);
+                        if self.upsert_kb_entry(&kb).is_ok() {
                             report.knowledge_base += 1;
                         }
                     }
@@ -1693,7 +1765,15 @@ impl Storage {
                 if let Ok(list) = serde_json::from_slice::<Vec<ApiKeyBackupRecord>>(&bytes) {
                     for rec in list {
                         let mut key: ApiKeyRecord = rec.into();
-                        key.allowed_tags = Self::normalize_restored_tags(key.allowed_tags);
+                        key.key_hash = key.key_hash.trim().to_string();
+                        if key.id.trim().is_empty() {
+                            continue;
+                        }
+                        key.allowed_tags = if key.role == "admin" {
+                            Vec::new()
+                        } else {
+                            Self::normalize_restored_tags(key.allowed_tags)
+                        };
                         if Self::is_restored_api_key_valid(&key)
                             && self.upsert_api_key(&key).is_ok()
                         {
@@ -1705,6 +1785,9 @@ impl Storage {
             if let Some(bytes) = read_entry(&mut archive, "relay_presets.json")? {
                 if let Ok(list) = serde_json::from_slice::<Vec<crate::models::RelayPreset>>(&bytes) {
                     for preset in &list {
+                        if preset.id.trim().is_empty() || preset.name.trim().is_empty() {
+                            continue;
+                        }
                         if self.upsert_relay_preset(preset).is_ok() {
                             report.relay_presets += 1;
                         }
@@ -1714,6 +1797,9 @@ impl Storage {
             if let Some(bytes) = read_entry(&mut archive, "group_annotations.json")? {
                 if let Ok(list) = serde_json::from_slice::<Vec<crate::models::GroupAnnotation>>(&bytes) {
                     for ann in &list {
+                        if ann.group_id == 0 {
+                            continue;
+                        }
                         if self.upsert_group_annotation(ann).is_ok() {
                             report.group_annotations += 1;
                         }
@@ -1763,8 +1849,7 @@ impl Storage {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        let tmp = std::env::temp_dir().join(format!("tg_panel_restore_{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&tmp)?;
+        let tmp = Self::create_private_temp_dir("tg_panel_restore")?;
         let _tmp_guard = TempDirGuard(tmp.clone());
         let db_path = tmp.join("panel.sqlite3");
         let dedup_path = tmp.join("detection_sent.sqlite3");
@@ -1785,11 +1870,21 @@ impl Storage {
             report.settings += 1;
         }
         for tpl in &snap.templates {
+            if tpl.id.trim().is_empty()
+                || tpl.name.trim().is_empty()
+                || tpl.content.trim().is_empty()
+            {
+                continue;
+            }
             self.upsert_template(tpl)?;
             report.templates += 1;
         }
-        for preset in &snap.target_presets {
-            self.upsert_target_preset(preset)?;
+        for preset in snap
+            .target_presets
+            .into_iter()
+            .filter_map(Self::sanitize_restored_target_preset)
+        {
+            self.upsert_target_preset(&preset)?;
             report.target_presets += 1;
         }
         for job in snap.scheduled_jobs {
@@ -1806,10 +1901,15 @@ impl Storage {
             }
         }
         for mut user in snap.panel_users {
+            user.username = user.username.trim().to_string();
             if !Self::is_restored_panel_user_valid(&user, admin_username) {
                 continue;
             }
-            user.allowed_tags = Self::normalize_restored_tags(user.allowed_tags);
+            user.allowed_tags = if user.role == "admin" {
+                Vec::new()
+            } else {
+                Self::normalize_restored_tags(user.allowed_tags)
+            };
             if let Ok(Some(existing)) = self.get_panel_user_by_username(&user.username) {
                 if existing.id != user.id {
                     continue;
@@ -1820,6 +1920,9 @@ impl Storage {
             }
         }
         for q in &snap.daily_quotas {
+            if q.account_id.trim().is_empty() || q.day.trim().is_empty() {
+                continue;
+            }
             if self.upsert_daily_quota_row(q).is_ok() {
                 report.daily_quotas += 1;
             }
@@ -1841,23 +1944,44 @@ impl Storage {
         if !valid_proxies.is_empty() {
             report.proxy_pool += self.upsert_proxy_pool_entries(&valid_proxies).unwrap_or(0);
         }
-        for kb in &snap.knowledge_base {
-            if self.upsert_kb_entry(kb).is_ok() {
+        for mut kb in snap.knowledge_base {
+            if kb.id.trim().is_empty()
+                || kb.title.trim().is_empty()
+                || kb.content.trim().is_empty()
+            {
+                continue;
+            }
+            kb.priority = kb.priority.clamp(1, 999);
+            if self.upsert_kb_entry(&kb).is_ok() {
                 report.knowledge_base += 1;
             }
         }
         for mut key in snap.api_keys {
-            key.allowed_tags = Self::normalize_restored_tags(key.allowed_tags);
+            key.key_hash = key.key_hash.trim().to_string();
+            if key.id.trim().is_empty() {
+                continue;
+            }
+            key.allowed_tags = if key.role == "admin" {
+                Vec::new()
+            } else {
+                Self::normalize_restored_tags(key.allowed_tags)
+            };
             if Self::is_restored_api_key_valid(&key) && self.upsert_api_key(&key).is_ok() {
                 report.api_keys += 1;
             }
         }
         for preset in &snap.relay_presets {
+            if preset.id.trim().is_empty() || preset.name.trim().is_empty() {
+                continue;
+            }
             if self.upsert_relay_preset(preset).is_ok() {
                 report.relay_presets += 1;
             }
         }
         for ann in &snap.group_annotations {
+            if ann.group_id == 0 {
+                continue;
+            }
             if self.upsert_group_annotation(ann).is_ok() {
                 report.group_annotations += 1;
             }
@@ -3076,11 +3200,14 @@ impl Storage {
                 if clean_title.is_empty() {
                     continue;
                 }
-                // 忽略纯网络超时或限流，聚焦明确群组权限/禁言/封禁/无效类持续失败
+                // 忽略纯网络超时、平台限流或群组慢速等待，聚焦明确群组权限/禁言/封禁/无效类持续失败
                 let note_low = it.note.to_lowercase();
                 let transient = note_low.contains("超时")
                     || note_low.contains("timeout")
-                    || note_low.contains("flood");
+                    || note_low.contains("flood")
+                    || note_low.contains("限流")
+                    || note_low.contains("慢速")
+                    || note_low.contains("slowmode");
                 if transient {
                     continue;
                 }
@@ -3388,18 +3515,22 @@ pub fn classify_failure_reason(state: &str, note: &str) -> &'static str {
         || combined.contains("双向")
         || combined.contains("永久受限")
         || combined.contains("spam")
+        || combined.contains("反垃圾限制")
     {
         "双向受限 / PEER_FLOOD"
     } else if combined.contains("flood")
         || combined.contains("限流")
         || combined.contains("slowmode")
         || combined.contains("慢速")
+        || combined.contains("过于频繁")
     {
         "限流 / 慢速等待"
     } else if combined.contains("privacy")
         || combined.contains("隐私")
         || combined.contains("user_is_blocked")
         || combined.contains("拉黑")
+        || combined.contains("对方已屏蔽")
+        || combined.contains("解除对目标的屏蔽")
     {
         "对方隐私拒收 / 拉黑"
     } else if combined.contains("write_forbidden")
@@ -3412,9 +3543,27 @@ pub fn classify_failure_reason(state: &str, note: &str) -> &'static str {
         || combined.contains("chat_guest_send_forbidden")
         || combined.contains("chat_send_media_forbidden")
         || combined.contains("chat_send_plain_forbidden")
+        || combined.contains("不允许当前账号")
+        || combined.contains("限制当前账号发言")
+        || combined.contains("禁止发送")
+        || combined.contains("缺少所需管理员权限")
+        || combined.contains("被该群组或频道限制")
+        || combined.contains("需先加入该群组才能发言")
+        || combined.contains("禁止普通成员发帖")
+        || combined.contains("禁止转发")
+        || combined.contains("已失去访问权限")
+        || combined.contains("无效或已解散")
+        || combined.contains("论坛话题已关闭")
+        || combined.contains("论坛话题已被删除")
     {
         "群禁言 / 无权限"
     } else if combined.contains("登录失效")
+        || combined.contains("登录已失效")
+        || combined.contains("登录会话已过期失效")
+        || combined.contains("登录已被撤销")
+        || combined.contains("账号已停用")
+        || combined.contains("账号已被封禁")
+        || combined.contains("多处同时使用")
         || combined.contains("auth_key")
         || combined.contains("session_revoked")
         || combined.contains("session_expired")
@@ -3432,6 +3581,7 @@ pub fn classify_failure_reason(state: &str, note: &str) -> &'static str {
         || combined.contains("connect")
         || combined.contains("连接")
         || combined.contains("socks")
+        || combined.contains("传输层错误")
     {
         "代理 / 网络超时"
     } else {
