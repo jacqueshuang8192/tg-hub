@@ -652,6 +652,11 @@ pub fn create_and_prune_local_backup(
                 break;
             }
         }
+        if dest.exists() {
+            let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+            filename = format!("{prefix}-{engine_tag}-{stamp}-{suffix}.zip");
+            dest = dir.join(&filename);
+        }
     }
     // 原子落盘：创建时即设 0600 权限（消除写后 chmod 的 TOCTOU 暴露窗口），刷盘后再 rename
     let tmp_path = dir.join(format!(".{filename}.{}.tmp", uuid::Uuid::new_v4().simple()));

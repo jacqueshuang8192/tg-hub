@@ -36784,3 +36784,400 @@ fn test_round221_tdata_dos_guard_analytics_kb_truncation_and_json_scan() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round227_system_api_security_creator_protection_and_bounds() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, Query, State};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::system::kb_apikeys::{
+        CreateApiKeyReq, SaveKbReq, UpdateApiKeyReq, create_api_key, save_kb, update_api_key,
+    };
+    use crate::api::system::settings_db::{TestTranslateReq, test_translate_handler};
+    use crate::api::system::templates_schedules::{
+        BatchDeletePresetsReq, BatchDeleteSchedulesReq, BatchDeleteTemplatesReq,
+        LeaveDeadGroupsReq, SaveTemplateReq, batch_delete_presets, batch_delete_schedules,
+        batch_delete_templates, leave_dead_groups, save_template, validate_schedule_payload,
+    };
+    use crate::api::system::{DashboardQuery, dashboard_handler};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, BroadcastTarget, JoinedGroupInfo, SseEvent, TargetPreset,
+    };
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r227_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "change_me_now".into(),
+        is_default_password: true,
+        jwt_secret: "test_jwt_secret_key_r227".into(),
+        cookie_secure: false,
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    let primary_admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let sub_admin = AuthPrincipal {
+        username: "sub_admin".into(),
+        role: "admin".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let operator = AuthPrincipal {
+        username: "op1".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let support = AuthPrincipal {
+        username: "sup1".into(),
+        role: "support".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 1. dashboard_handler 严禁向非主管理员泄露 is_default_password，且向非 admin 隐藏 data_dir / db_label / has_local_sqlite
+    let Json(dash_primary) = dashboard_handler(
+        State(state.clone()),
+        Extension(primary_admin.clone()),
+        Query(DashboardQuery { days: Some(7) }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dash_primary["is_default_password"], true);
+    assert!(!dash_primary["data_dir"].as_str().unwrap_or("").is_empty());
+    assert!(!dash_primary["db_label"].as_str().unwrap_or("").is_empty());
+
+    let Json(dash_sub_admin) = dashboard_handler(
+        State(state.clone()),
+        Extension(sub_admin),
+        Query(DashboardQuery { days: Some(7) }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dash_sub_admin["is_default_password"], false);
+    assert!(!dash_sub_admin["data_dir"].as_str().unwrap_or("").is_empty());
+
+    let Json(dash_op) = dashboard_handler(
+        State(state.clone()),
+        Extension(operator.clone()),
+        Query(DashboardQuery { days: Some(7) }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dash_op["is_default_password"], false);
+    assert_eq!(dash_op["data_dir"], "");
+    assert_eq!(dash_op["db_label"], "");
+    assert_eq!(dash_op["has_local_sqlite"], false);
+
+    // 2. leave_dead_groups：当自建群（is_creator=true）同时存在于目标预设中时，预设反查不得绕过群主保护
+    let now = now_str();
+    let acc = AccountRecord {
+        id: "acc_creator".into(),
+        phone: "+12345678901".into(),
+        session_path: "acc_creator.session".into(),
+        json_path: "acc_creator.json".into(),
+        fingerprint: "fp_r227".into(),
+        name: "Creator".into(),
+        username: "creator_u".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_note: String::new(),
+        restriction_checked_at: now.clone(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        is_master: false,
+        tags: vec![],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_account(&acc).unwrap();
+    st.save_joined_groups(
+        &acc.id,
+        true,
+        "",
+        &[JoinedGroupInfo {
+            id: -100777,
+            access_hash: Some(42),
+            peer_kind: "channel".into(),
+            title: "My Owned Group".into(),
+            username: String::new(),
+            link: String::new(),
+            group_type: "群组（超级群）".into(),
+            participants_count: Some(10),
+            role: "群主".into(),
+            archived: false,
+            is_creator: true,
+            is_broadcast: false,
+            can_post: true,
+        }],
+    )
+    .unwrap();
+    st.upsert_target_preset(&TargetPreset {
+        id: "preset_creator".into(),
+        name: "含自建群预设".into(),
+        targets: vec![BroadcastTarget {
+            account_id: acc.id.clone(),
+            account_label: acc.display_label(),
+            group_id: -100777,
+            group_title: "My Owned Group".into(),
+            group_type: "supergroup".into(),
+            access_hash: Some(42),
+            peer_kind: "channel".into(),
+            topic_id: Some(9),
+        }],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    let err_leave = leave_dead_groups(
+        State(state.clone()),
+        Extension(primary_admin.clone()),
+        Json(LeaveDeadGroupsReq {
+            group_ids: vec![-100777],
+            group_titles: vec![],
+            interval: Some(5),
+            interval_max: None,
+        }),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err_leave.contains("自建群主"),
+        "expected creator protection error, got: {err_leave}"
+    );
+
+    // 3. validate_schedule_payload 严格校验 jitter_minutes / weekdays / 并发与上限边界
+    let uploads = tmp.join("uploads");
+    let valid_bc = serde_json::json!({
+        "targets": [{
+            "account_id": "acc_creator",
+            "account_label": "Creator",
+            "group_id": -100777,
+            "group_title": "G",
+            "group_type": "supergroup",
+            "access_hash": 42,
+            "peer_kind": "channel"
+        }],
+        "content": { "kind": "text", "text": "hello" },
+        "interval": 10
+    });
+    assert!(validate_schedule_payload(&uploads, "broadcast", &valid_bc).is_ok());
+
+    let mut bad_jitter = valid_bc.clone();
+    bad_jitter["jitter_minutes"] = serde_json::json!(-5);
+    assert!(validate_schedule_payload(&uploads, "broadcast", &bad_jitter).is_err());
+
+    let mut bad_weekdays_type = valid_bc.clone();
+    bad_weekdays_type["weekdays"] = serde_json::json!("1,2");
+    assert!(validate_schedule_payload(&uploads, "broadcast", &bad_weekdays_type).is_err());
+
+    let mut bad_weekdays_len = valid_bc.clone();
+    bad_weekdays_len["weekdays"] = serde_json::json!([1, 2, 3, 4, 5, 6, 7, 1]);
+    assert!(validate_schedule_payload(&uploads, "broadcast", &bad_weekdays_len).is_err());
+
+    let mut bad_autodel = valid_bc.clone();
+    bad_autodel["auto_delete_after_secs"] = serde_json::json!(90_000);
+    assert!(validate_schedule_payload(&uploads, "broadcast", &bad_autodel).is_err());
+
+    let mut bad_conc = valid_bc.clone();
+    bad_conc["concurrency"] = serde_json::json!(6);
+    assert!(validate_schedule_payload(&uploads, "broadcast", &bad_conc).is_err());
+
+    let bad_wu_prob = serde_json::json!({
+        "account_ids": ["acc_creator"],
+        "save_note_to_self": true,
+        "reaction_probability": 101
+    });
+    assert!(validate_schedule_payload(&uploads, "warmup", &bad_wu_prob).is_err());
+
+    let bad_wu_grad = serde_json::json!({
+        "account_ids": ["acc_creator"],
+        "save_note_to_self": true,
+        "graduate_after_runs": 400
+    });
+    assert!(validate_schedule_payload(&uploads, "warmup", &bad_wu_grad).is_err());
+
+    // 4. update_api_key 拒绝空字符串 role（防止误降级管理员密钥）
+    let Json(created_key) = create_api_key(
+        State(state.clone()),
+        Extension(primary_admin.clone()),
+        Json(CreateApiKeyReq {
+            name: "AdminKey".into(),
+            role: "admin".into(),
+            allowed_tags: vec![],
+        }),
+    )
+    .await
+    .unwrap();
+    let key_id = created_key["record"]["id"].as_str().unwrap().to_string();
+    assert!(
+        update_api_key(
+            State(state.clone()),
+            Extension(primary_admin.clone()),
+            Path(key_id.clone()),
+            Json(UpdateApiKeyReq {
+                name: None,
+                role: Some("".into()),
+                allowed_tags: None,
+                enabled: None,
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(st.get_api_key(&key_id).unwrap().unwrap().role, "admin");
+
+    // 5. save_kb 拒绝超量关键词数组；test_translate_handler 拒绝超长示例文本与目标语种
+    assert!(
+        save_kb(
+            State(state.clone()),
+            Extension(primary_admin.clone()),
+            Json(SaveKbReq {
+                id: None,
+                title: "FAQ".into(),
+                category: String::new(),
+                keywords: vec!["k".into(); 201],
+                content: "ans".into(),
+                always_include: false,
+                enabled: true,
+                priority: 10,
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        test_translate_handler(
+            State(state.clone()),
+            Json(TestTranslateReq {
+                translate_provider: None,
+                translate_api_url: None,
+                translate_api_key: None,
+                translate_model: None,
+                target_lang: Some("zh-CN".into()),
+                sample_text: Some("a".repeat(2001)),
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        test_translate_handler(
+            State(state.clone()),
+            Json(TestTranslateReq {
+                translate_provider: None,
+                translate_api_url: None,
+                translate_api_key: None,
+                translate_model: None,
+                target_lang: Some("x".repeat(33)),
+                sample_text: Some("hello".into()),
+            }),
+        )
+        .await
+        .is_err()
+    );
+
+    // 6. 批量删除接口在去重前拒绝 >500 原始 ID 数组，save_template 自动 trim 分类
+    let dup_501 = vec!["same_id".to_string(); 501];
+    assert!(
+        batch_delete_templates(
+            State(state.clone()),
+            Extension(primary_admin.clone()),
+            Json(BatchDeleteTemplatesReq { ids: dup_501.clone() }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        batch_delete_presets(
+            State(state.clone()),
+            Extension(primary_admin.clone()),
+            Json(BatchDeletePresetsReq { ids: dup_501.clone() }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        batch_delete_schedules(
+            State(state.clone()),
+            Extension(primary_admin.clone()),
+            Json(BatchDeleteSchedulesReq { ids: dup_501 }),
+        )
+        .await
+        .is_err()
+    );
+    let Json(saved_tpl) = save_template(
+        State(state.clone()),
+        Extension(support),
+        Json(SaveTemplateReq {
+            id: None,
+            name: "客服快捷".into(),
+            category: " direct ".into(),
+            content: "您好，请问有什么可以帮您？".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved_tpl.category, "direct");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

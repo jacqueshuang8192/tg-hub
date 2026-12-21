@@ -173,7 +173,8 @@ pub async fn dashboard_handler(
             .filter(|t| !matches!(t.status.as_str(), "执行中" | "正在停止" | "已完成"))
             .count();
 
-        let has_local_sqlite = !is_support
+        let is_admin = principal_for_dash.role == "admin";
+        let has_local_sqlite = is_admin
             && (cfg.db_path().is_file()
                 || cfg.dedup_db_path().is_file()
                 || cfg.logs_path().is_file());
@@ -313,11 +314,13 @@ pub async fn dashboard_handler(
             "proxy_pool_summary": proxy_pool_summary,
             "top_auto_reply_rules": top_auto_reply_rules,
             "warmup_summary": warmup_summary,
-            "data_dir": if is_support { String::new() } else { cfg.data_dir.to_string_lossy().to_string() },
+            "data_dir": if is_admin { cfg.data_dir.to_string_lossy().to_string() } else { String::new() },
             "db_backend": if storage.is_mysql() { "mysql" } else { "sqlite" },
-            "db_label": if is_support { String::new() } else { cfg.db_backend_label() },
+            "db_label": if is_admin { cfg.db_backend_label() } else { String::new() },
             "has_local_sqlite": has_local_sqlite,
-            "is_default_password": !is_support && is_using_default_password(&cfg, &storage),
+            "is_default_password": principal_for_dash.is_primary_admin
+                && principal_for_dash.api_key_id.is_none()
+                && is_using_default_password(&cfg, &storage),
         }))
     })
     .await

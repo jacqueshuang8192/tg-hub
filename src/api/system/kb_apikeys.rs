@@ -59,6 +59,9 @@ pub async fn save_kb(
     if content.is_empty() {
         return Err(AppError::bad_request("请填写知识库标准解答或业务口径内容"));
     }
+    if req.keywords.len() > 200 {
+        return Err(AppError::bad_request("单条知识库最多提交 200 个关键词"));
+    }
     let mut seen_kw = std::collections::HashSet::new();
     let keywords: Vec<String> = req
         .keywords
@@ -661,9 +664,10 @@ fn default_apikey_role() -> String {
     "operator".to_string()
 }
 
-fn normalize_api_key_role(raw: &str) -> AppResult<&'static str> {
+fn normalize_api_key_role(raw: &str, allow_empty_default: bool) -> AppResult<&'static str> {
     match raw.trim() {
-        "" | "operator" => Ok("operator"),
+        "" if allow_empty_default => Ok("operator"),
+        "operator" => Ok("operator"),
         "admin" => Ok("admin"),
         "support" => Ok("support"),
         other => Err(AppError::bad_request(format!(
@@ -706,7 +710,7 @@ pub async fn create_api_key(
     if name.is_empty() {
         return Err(AppError::bad_request("请填写 API Key 名称（例如：n8n 线索对接）"));
     }
-    let role = normalize_api_key_role(&req.role)?;
+    let role = normalize_api_key_role(&req.role, true)?;
     let allowed_tags = if role == "admin" {
         Vec::new()
     } else {
@@ -771,7 +775,7 @@ pub async fn update_api_key(
             return Err(AppError::bad_request("不能停用当前正在鉴权的 API Key"));
         }
         if let Some(ref r) = req.role {
-            if normalize_api_key_role(r)? != "admin" {
+            if normalize_api_key_role(r, false)? != "admin" {
                 return Err(AppError::bad_request("不能降级当前正在鉴权的管理员 API Key 角色"));
             }
         }
@@ -785,7 +789,7 @@ pub async fn update_api_key(
         rec.name = cleaned;
     }
     if let Some(ref raw_role) = req.role {
-        rec.role = normalize_api_key_role(raw_role)?.to_string();
+        rec.role = normalize_api_key_role(raw_role, false)?.to_string();
     }
     if let Some(ref raw_tags) = req.allowed_tags {
         rec.allowed_tags = if rec.role == "admin" {

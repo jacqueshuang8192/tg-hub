@@ -846,17 +846,19 @@ pub async fn assign_proxies_from_pool(
         state.tasks.emit_account(acc);
     }
 
-    state.tasks.append_audit_log(
-        "-",
-        "代理池均衡分配",
-        "成功",
-        &if scoped_proxy_count > 0 {
-            format!("已从指定 {scoped_proxy_count} 条代理节点中为 {updated} 个账号均衡分配健康节点")
-        } else {
-            format!("已为 {updated} 个账号从代理池均衡分配健康节点")
-        },
-        &principal.username,
-    );
+    if updated > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "代理池均衡分配",
+            "成功",
+            &if scoped_proxy_count > 0 {
+                format!("已从指定 {scoped_proxy_count} 条代理节点中为 {updated} 个账号均衡分配健康节点")
+            } else {
+                format!("已为 {updated} 个账号从代理池均衡分配健康节点")
+            },
+            &principal.username,
+        );
+    }
     Ok(Json(json!({ "updated": updated })))
 }
 

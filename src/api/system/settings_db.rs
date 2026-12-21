@@ -556,14 +556,14 @@ pub async fn test_translate_handler(
 ) -> AppResult<Json<serde_json::Value>> {
     let mut settings = state.storage.get_settings()?;
     if let Some(p) = req.translate_provider {
-        settings.translate_provider = p;
+        settings.translate_provider = p.trim().to_string();
     }
     if let Some(u) = req.translate_api_url {
-        settings.translate_api_url = u;
+        settings.translate_api_url = u.trim().to_string();
     }
     apply_optional_notify_secret(&mut settings.translate_api_key, req.translate_api_key);
     if let Some(m) = req.translate_model {
-        settings.translate_model = m;
+        settings.translate_model = m.trim().to_string();
     }
     let sample = req
         .sample_text
@@ -571,12 +571,18 @@ pub async fn test_translate_handler(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("Hello, how much is the monthly plan?");
+    if sample.chars().count() > 2000 {
+        return Err(AppError::bad_request("测试翻译示例文本不能超过 2000 字符"));
+    }
     let target = req
         .target_lang
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("zh-CN");
+    if target.chars().count() > 32 {
+        return Err(AppError::bad_request("目标语种标识长度不能超过 32 字符"));
+    }
     let translated = translate_text_with_settings(&settings, sample, target).await?;
     Ok(Json(json!({
         "ok": true,

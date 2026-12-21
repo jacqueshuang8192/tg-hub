@@ -241,6 +241,7 @@ pub async fn update_user(
         }
     }
 
+    let was_scoped = user.role != "admin" && !user.allowed_tags.is_empty();
     let mut need_revoke = false;
     let mut tags_changed = false;
     let mut disabled_now = false;
@@ -299,7 +300,7 @@ pub async fn update_user(
         tokio::task::spawn_blocking(move || release_orphan_dialogs_for_user(&st, &u_clone, true))
             .await
             .unwrap_or(0)
-    } else if tags_changed && user.role != "admin" && !user.allowed_tags.is_empty() {
+    } else if (tags_changed || !was_scoped) && user.role != "admin" && !user.allowed_tags.is_empty() {
         let st = state.storage.clone();
         let u_clone = user.clone();
         tokio::task::spawn_blocking(move || release_orphan_dialogs_for_user(&st, &u_clone, false))

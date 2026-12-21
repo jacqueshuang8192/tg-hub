@@ -59,8 +59,8 @@ pub async fn save_template(
     if req.content.chars().count() > 16_384 {
         return Err(AppError::bad_request("模板文案内容不能超过 16384 字符"));
     }
-    let category = match req.category.as_str() {
-        "broadcast" | "direct" | "all" => req.category.clone(),
+    let category = match req.category.trim() {
+        "broadcast" | "direct" | "all" => req.category.trim().to_string(),
         _ => {
             if principal.role == "support" {
                 "direct".to_string()
@@ -150,6 +150,9 @@ pub async fn batch_delete_templates(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchDeleteTemplatesReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.ids.len() > 500 {
+        return Err(AppError::bad_request("单次批量删除最多支持 500 套话术模板"));
+    }
     let mut seen = std::collections::HashSet::new();
     let ids: Vec<String> = req
         .ids
@@ -159,9 +162,6 @@ pub async fn batch_delete_templates(
         .collect();
     if ids.is_empty() {
         return Err(AppError::bad_request("请先勾选要删除的话术模板"));
-    }
-    if ids.len() > 500 {
-        return Err(AppError::bad_request("单次批量删除最多支持 500 套话术模板"));
     }
 
     let id_set: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
@@ -504,6 +504,9 @@ pub async fn batch_delete_presets(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchDeletePresetsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.ids.len() > 500 {
+        return Err(AppError::bad_request("单次批量删除最多支持 500 个目标组预设方案"));
+    }
     let mut seen = std::collections::HashSet::new();
     let ids: Vec<String> = req
         .ids
@@ -513,9 +516,6 @@ pub async fn batch_delete_presets(
         .collect();
     if ids.is_empty() {
         return Err(AppError::bad_request("请先勾选要删除的目标组预设方案"));
-    }
-    if ids.len() > 500 {
-        return Err(AppError::bad_request("单次批量删除最多支持 500 个目标组预设方案"));
     }
 
     let storage = state.storage.clone();
@@ -730,6 +730,8 @@ pub async fn leave_dead_groups(
                             continue;
                         }
                         if g.is_creator {
+                            // 登记受保护的自建群 (account_id, group_id)，防止下方预设反查阶段将其重新加入退群队列
+                            seen_pairs.insert((acc.id.clone(), g.id));
                             skipped_creators += 1;
                             continue;
                         }
@@ -768,7 +770,9 @@ pub async fn leave_dead_groups(
                             || (!norm_titles.is_empty()
                                 && norm_titles.contains(&t.group_title.trim().to_ascii_lowercase()));
                         if matched && seen_pairs.insert((t.account_id.clone(), t.group_id)) {
-                            targets.push(t);
+                            let mut target = t;
+                            target.topic_id = None;
+                            targets.push(target);
                             if targets.len() >= 10_000 {
                                 return Ok((targets, skipped_creators));
                             }
@@ -901,12 +905,21 @@ pub(crate) fn validate_schedule_payload(
         parts.next().is_none() && h <= 23 && m <= 59
     };
 
-    if let Some(j) = payload.get("jitter_minutes").and_then(|v| v.as_u64()) {
-        if j > 180 {
-            return Err(AppError::bad_request("定时任务随机抖动上限为 180 分钟"));
+    if let Some(jv) = payload.get("jitter_minutes").filter(|v| !v.is_null()) {
+        match jv.as_u64() {
+            Some(j) if j <= 180 => {}
+            _ => {
+                return Err(AppError::bad_request("定时任务随机抖动需为 0–180 的整数分钟"));
+            }
         }
     }
-    if let Some(arr) = payload.get("weekdays").and_then(|v| v.as_array()) {
+    if let Some(wv) = payload.get("weekdays").filter(|v| !v.is_null()) {
+        let Some(arr) = wv.as_array() else {
+            return Err(AppError::bad_request("星期筛选格式无效，需为 1–7 的整数数组"));
+        };
+        if arr.len() > 7 {
+            return Err(AppError::bad_request("星期筛选最多包含 7 个星期项"));
+        }
         for item in arr {
             let valid = item
                 .as_u64()
@@ -969,6 +982,15 @@ pub(crate) fn validate_schedule_payload(
             if cfg.round_interval > 86_400 {
                 return Err(AppError::bad_request("定时群发轮次等待间隔不能超过 86400 秒"));
             }
+            if cfg.concurrency > 5 {
+                return Err(AppError::bad_request("定时群发账号并发数需在 1–5 之间"));
+            }
+            if cfg.auto_delete_after_secs > 86_400 {
+                return Err(AppError::bad_request("定时群发自动自毁时间上限为 86400 秒"));
+            }
+            if cfg.daily_limit_per_account > 100_000 {
+                return Err(AppError::bad_request("定时群发单号日上限不能超过 100000 条"));
+            }
             let st = cfg.active_start.as_deref().map(str::trim).filter(|s| !s.is_empty());
             let ed = cfg.active_end.as_deref().map(str::trim).filter(|s| !s.is_empty());
             if st.is_some() != ed.is_some() {
@@ -1030,6 +1052,15 @@ pub(crate) fn validate_schedule_payload(
             if cfg.account_interval > 86_400 {
                 return Err(AppError::bad_request("定时养号账号间隔不能超过 86400 秒"));
             }
+            if cfg.concurrency > 5 {
+                return Err(AppError::bad_request("定时养号并发数需在 1–5 之间"));
+            }
+            if cfg.reaction_probability > 100 {
+                return Err(AppError::bad_request("定时养号点赞概率需在 0–100 之间"));
+            }
+            if cfg.graduate_after_runs > 365 {
+                return Err(AppError::bad_request("定时养号自动毕业次数上限为 365 次"));
+            }
         }
         "login_check" | "restriction_check" | "sync_groups" => {
             if let Some(arr) = payload.get("account_ids").and_then(|v| v.as_array()) {
@@ -1079,6 +1110,9 @@ pub(crate) fn validate_schedule_payload(
             if cfg.daily_limit_per_account > 1000 {
                 return Err(AppError::bad_request("定时加群单号日上限不能超过 1000 群"));
             }
+            if cfg.concurrency > 5 {
+                return Err(AppError::bad_request("定时加群并发数需在 1–5 之间"));
+            }
         }
         "proxy_check" => {}
         "lead_followup" => {
@@ -1093,6 +1127,9 @@ pub(crate) fn validate_schedule_payload(
             }
             if pl.silent_hours == 0 || pl.silent_hours > 24 * 90 {
                 return Err(AppError::bad_request("沉默时长阈值需在 1–2160 小时之间"));
+            }
+            if pl.max_followups > 100 {
+                return Err(AppError::bad_request("最大追单次数上限为 100 次"));
             }
             if pl.max_leads_per_run == 0 || pl.max_leads_per_run > 1000 {
                 return Err(AppError::bad_request("单次追单人数上限需在 1–1000 人之间"));
@@ -1524,6 +1561,9 @@ pub async fn batch_delete_schedules(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchDeleteSchedulesReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.ids.len() > 500 {
+        return Err(AppError::bad_request("单次批量删除最多支持 500 条定时计划"));
+    }
     let mut seen = std::collections::HashSet::new();
     let ids: Vec<String> = req
         .ids
@@ -1533,9 +1573,6 @@ pub async fn batch_delete_schedules(
         .collect();
     if ids.is_empty() {
         return Err(AppError::bad_request("请先勾选要删除的定时计划"));
-    }
-    if ids.len() > 500 {
-        return Err(AppError::bad_request("单次批量删除最多支持 500 条定时计划"));
     }
 
     let storage = state.storage.clone();
