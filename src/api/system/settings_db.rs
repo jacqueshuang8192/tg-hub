@@ -456,7 +456,7 @@ pub async fn migrate_from_sqlite_handler(
     .map_err(|e| AppError::internal(format!("SQLite 迁移线程异常: {e}")))??;
 
     let msg = format!(
-        "迁移完成：账号 {} 条、群缓存 {} 条、群资产标注 {} 条、模板 {} 条、目标组 {} 条、搬运预设 {} 条、定时任务 {} 条、自动回复规则 {} 条、团队子账号 {} 个、任务 {} 条（明细 {} 条）、防重记录 {} 条、线索池 {} 条、会话备注 {} 条、代理池 {} 条、日志 {} 条",
+        "迁移完成：账号 {} 条、群缓存 {} 条、群资产标注 {} 条、模板 {} 条、目标组 {} 条、搬运预设 {} 条、定时任务 {} 条、自动回复规则 {} 条、知识库 {} 条、API Key {} 个、团队子账号 {} 个、任务 {} 条（明细 {} 条）、防重记录 {} 条、线索池 {} 条、会话备注 {} 条、代理池 {} 条、待自毁队列 {} 条、日志 {} 条",
         report.accounts,
         report.joined_groups_caches,
         report.group_annotations,
@@ -465,6 +465,8 @@ pub async fn migrate_from_sqlite_handler(
         report.relay_presets,
         report.scheduled_jobs,
         report.auto_reply_rules,
+        report.knowledge_base,
+        report.api_keys,
         report.panel_users,
         report.tasks,
         report.task_items,
@@ -472,6 +474,7 @@ pub async fn migrate_from_sqlite_handler(
         report.lead_pool,
         report.dialog_notes,
         report.proxy_pool,
+        report.pending_auto_deletes,
         report.logs
     );
     state.tasks.append_audit_log(

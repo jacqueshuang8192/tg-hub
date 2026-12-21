@@ -457,9 +457,18 @@ function insertExample() {
             <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
             <input
               v-model="manageSearch"
-              class="input !h-7 !bg-[var(--surface)] !pl-7 !text-xs"
+              class="input !h-7 !bg-[var(--surface)] !pl-7 !pr-7 !text-xs"
               placeholder="搜索模板名或文案…"
             />
+            <button
+              v-if="manageSearch"
+              type="button"
+              class="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
+              title="清除搜索词"
+              @click="manageSearch = ''"
+            >
+              <X class="h-3 w-3" />
+            </button>
           </div>
         </div>
         <div class="flex-1 divide-y divide-[var(--line-subtle)] overflow-y-auto px-5">

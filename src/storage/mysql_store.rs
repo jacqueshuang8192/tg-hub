@@ -3032,6 +3032,25 @@ impl MysqlStore {
                 let _ = self.set_meta_value("auto_reply_rule_stats_json", &raw);
             }
         }
+        if !snap.pending_auto_deletes.is_empty() {
+            let _guard = crate::scheduler::pending_auto_delete_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let cur: Vec<crate::scheduler::PendingAutoDelete> = self
+                .get_meta_value(crate::scheduler::PENDING_AUTO_DELETES_META_KEY)
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let (merged, valid_count) =
+                crate::scheduler::merge_pending_auto_deletes_list(cur, &snap.pending_auto_deletes);
+            if valid_count > 0 {
+                if let Ok(raw) = serde_json::to_string(&merged) {
+                    let _ = self.set_meta_value(crate::scheduler::PENDING_AUTO_DELETES_META_KEY, &raw);
+                }
+                report.pending_auto_deletes += valid_count;
+            }
+        }
 
         if !snap.daily_quotas.is_empty() {
             let mut conn = self.conn()?;

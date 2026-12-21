@@ -90,6 +90,8 @@ pub struct SqliteMigrationReport {
     pub daily_quotas: usize,
     #[serde(default)]
     pub auto_reply_cooldowns: usize,
+    #[serde(default)]
+    pub pending_auto_deletes: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -120,6 +122,8 @@ pub struct BackupRestoreReport {
     pub relay_presets: usize,
     #[serde(default)]
     pub group_annotations: usize,
+    #[serde(default)]
+    pub pending_auto_deletes: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -538,6 +542,12 @@ impl Storage {
                         .flatten()
                         .and_then(|s| serde_json::from_str(&s).ok())
                         .unwrap_or_default();
+                let pending_auto_deletes: Vec<crate::scheduler::PendingAutoDelete> = mysql
+                    .get_meta_value(crate::scheduler::PENDING_AUTO_DELETES_META_KEY)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
 
                 let meta = serde_json::json!({
                     "engine": "mysql",
@@ -561,6 +571,7 @@ impl Storage {
                         "api_keys": api_keys.len(),
                         "relay_presets": relay_presets.len(),
                         "group_annotations": group_annotations.len(),
+                        "pending_auto_deletes": pending_auto_deletes.len(),
                         "logs": logs.len(),
                     }
                 });
@@ -615,6 +626,12 @@ impl Storage {
                         opts,
                         "auto_reply_rule_stats.json",
                         &auto_reply_rule_stats,
+                    )?;
+                    write_json(
+                        &mut zw,
+                        opts,
+                        "pending_auto_deletes.json",
+                        &pending_auto_deletes,
                     )?;
 
                     let mut logs_jsonl = String::new();
@@ -1475,6 +1492,14 @@ impl Storage {
                     let _ = self.merge_auto_reply_rule_stats(&map);
                 }
             }
+            if let Some(bytes) = read_entry(&mut archive, "pending_auto_deletes.json")? {
+                if let Ok(list) =
+                    serde_json::from_slice::<Vec<crate::scheduler::PendingAutoDelete>>(&bytes)
+                {
+                    report.pending_auto_deletes +=
+                        crate::scheduler::merge_pending_auto_deletes(self, &list);
+                }
+            }
             return Ok(report);
         }
 
@@ -1601,6 +1626,10 @@ impl Storage {
         }
         if !snap.auto_reply_rule_stats.is_empty() {
             let _ = self.merge_auto_reply_rule_stats(&snap.auto_reply_rule_stats);
+        }
+        if !snap.pending_auto_deletes.is_empty() {
+            report.pending_auto_deletes +=
+                crate::scheduler::merge_pending_auto_deletes(self, &snap.pending_auto_deletes);
         }
         Ok(report)
     }

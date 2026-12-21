@@ -507,9 +507,18 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
             <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
             <input
               v-model="searchQuery"
-              class="input !py-1 !pl-8 !text-xs"
+              class="input !py-1 !pl-8 !pr-7 !text-xs"
               placeholder="搜索 IP / 端口 / 备注 / 用户…"
             />
+            <button
+              v-if="searchQuery"
+              type="button"
+              class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
+              title="清除搜索词"
+              @click="searchQuery = ''"
+            >
+              <X class="h-3.5 w-3.5" />
+            </button>
           </div>
           <button v-if="hasProxyFilters" type="button" class="btn btn-ghost btn-xs" @click="resetProxyFilters">
             重置

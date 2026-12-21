@@ -19777,3 +19777,164 @@ async fn test_round115_export_session_sandbox_and_dead_group_bounds() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round116_pending_auto_deletes_backup_restore_and_snapshot_parity() {
+    use std::io::{Cursor, Write};
+    use zip::write::SimpleFileOptions;
+
+    use crate::config::AppConfig;
+    use crate::scheduler::{
+        PendingAutoDelete, enqueue_pending_auto_delete, pending_auto_delete_count,
+        pop_due_auto_deletes,
+    };
+    use crate::storage::Storage;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r116_{}", uuid::Uuid::new_v4()));
+    let src_dir = tmp.join("src");
+    let dst_dir = tmp.join("dst");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+
+    let mk_cfg = |dir: &std::path::Path| AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18080,
+        data_dir: dir.to_path_buf(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "round116_test_secret_123456789012345".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let src_cfg = mk_cfg(&src_dir);
+    let dst_cfg = mk_cfg(&dst_dir);
+    let src_st = Storage::open(src_cfg.db_path(), src_cfg.dedup_db_path(), src_cfg.logs_path()).unwrap();
+    let dst_st = Storage::open(dst_cfg.db_path(), dst_cfg.dedup_db_path(), dst_cfg.logs_path()).unwrap();
+
+    // 1. 源库写入 2 条待自毁消息（其中一条与目标库重合但计划撤回时间更早）
+    enqueue_pending_auto_delete(
+        &src_st,
+        PendingAutoDelete {
+            account_id: "acc_1".into(),
+            group_id: -1001,
+            access_hash: Some(42),
+            group_title: "群A".into(),
+            msg_id: 10,
+            delay_secs: 60,
+            delete_at_ts: 1_900_000_100,
+            retries: 0,
+        },
+    );
+    enqueue_pending_auto_delete(
+        &src_st,
+        PendingAutoDelete {
+            account_id: "acc_1".into(),
+            group_id: -1002,
+            access_hash: None,
+            group_title: "群B".into(),
+            msg_id: 20,
+            delay_secs: 120,
+            delete_at_ts: 1_900_000_200,
+            retries: 0,
+        },
+    );
+
+    // 目标库先写入同 key 更晚的待自毁记录以及另一条独立记录
+    enqueue_pending_auto_delete(
+        &dst_st,
+        PendingAutoDelete {
+            account_id: "acc_1".into(),
+            group_id: -1001,
+            access_hash: None,
+            group_title: "群A".into(),
+            msg_id: 10,
+            delay_secs: 60,
+            delete_at_ts: 1_900_000_999,
+            retries: 0,
+        },
+    );
+    enqueue_pending_auto_delete(
+        &dst_st,
+        PendingAutoDelete {
+            account_id: "acc_2".into(),
+            group_id: -1003,
+            access_hash: None,
+            group_title: "群C".into(),
+            msg_id: 30,
+            delay_secs: 180,
+            delete_at_ts: 1_900_000_300,
+            retries: 0,
+        },
+    );
+
+    // 2. 通过 SQLite 备份 ZIP 恢复到目标库：必须完整保留 3 条去重记录且重叠项保留更早的 delete_at_ts 与补全 access_hash
+    let zip_bytes = src_st.build_backup_zip_for_config(&src_cfg).unwrap();
+    let report = dst_st.restore_from_backup_zip(&zip_bytes).unwrap();
+    assert_eq!(report.pending_auto_deletes, 2);
+    assert_eq!(pending_auto_delete_count(&dst_st), 3);
+
+    // 3. 通过 MySQL JSON 快照 ZIP 恢复 pending_auto_deletes.json（自动剔除空账号/非法消息 ID）
+    let json_entries = vec![
+        PendingAutoDelete {
+            account_id: "acc_3".into(),
+            group_id: -1004,
+            access_hash: Some(99),
+            group_title: "群D".into(),
+            msg_id: 40,
+            delay_secs: 30,
+            delete_at_ts: 1_900_000_050,
+            retries: 0,
+        },
+        PendingAutoDelete {
+            account_id: "   ".into(),
+            group_id: -1005,
+            access_hash: None,
+            group_title: "非法空号".into(),
+            msg_id: 50,
+            delay_secs: 30,
+            delete_at_ts: 1_900_000_060,
+            retries: 0,
+        },
+        PendingAutoDelete {
+            account_id: "acc_3".into(),
+            group_id: -1006,
+            access_hash: None,
+            group_title: "非法消息ID".into(),
+            msg_id: 0,
+            delay_secs: 30,
+            delete_at_ts: 1_900_000_070,
+            retries: 0,
+        },
+    ];
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut cursor);
+        let opts = SimpleFileOptions::default();
+        zw.start_file("backup_meta.json", opts).unwrap();
+        zw.write_all(b"{\"engine\":\"mysql\"}").unwrap();
+        zw.start_file("pending_auto_deletes.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&json_entries).unwrap())
+            .unwrap();
+        zw.finish().unwrap();
+    }
+    let json_report = dst_st.restore_from_backup_zip(&cursor.into_inner()).unwrap();
+    assert_eq!(json_report.source_format, "json_snapshot");
+    assert_eq!(json_report.pending_auto_deletes, 1);
+    assert_eq!(pending_auto_delete_count(&dst_st), 4);
+
+    // 验证合并后的队列排序与重叠项取更早时间 + access_hash 补齐
+    let all_due = pop_due_auto_deletes(&dst_st, 2_000_000_000, 10);
+    assert_eq!(all_due.len(), 4);
+    assert_eq!(all_due[0].msg_id, 40);
+    assert_eq!(all_due[1].msg_id, 10);
+    assert_eq!(all_due[1].delete_at_ts, 1_900_000_100);
+    assert_eq!(all_due[1].access_hash, Some(42));
+    assert_eq!(all_due[2].msg_id, 20);
+    assert_eq!(all_due[3].msg_id, 30);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

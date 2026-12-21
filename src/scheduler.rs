@@ -199,7 +199,68 @@ pub fn auto_delete_retry_backoff_secs(err_msg: &str, current_retries: u8) -> Opt
 }
 
 static PENDING_AUTO_DELETE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-const PENDING_AUTO_DELETES_META_KEY: &str = "pending_auto_deletes_json";
+pub(crate) const PENDING_AUTO_DELETES_META_KEY: &str = "pending_auto_deletes_json";
+
+pub(crate) fn pending_auto_delete_lock() -> &'static Mutex<()> {
+    PENDING_AUTO_DELETE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// 纯函数：合并去重持久化待自毁队列（按 `(account_id, group_id, msg_id)` 去重；冲突时保留更早的 `delete_at_ts`；过滤空账号或非法消息 ID；上限 5000 条）。
+pub(crate) fn merge_pending_auto_deletes_list(
+    mut existing: Vec<PendingAutoDelete>,
+    incoming: &[PendingAutoDelete],
+) -> (Vec<PendingAutoDelete>, usize) {
+    let mut valid_count = 0usize;
+    for item in incoming {
+        if item.account_id.trim().is_empty() || item.msg_id <= 0 {
+            continue;
+        }
+        valid_count += 1;
+        if let Some(pos) = existing.iter().position(|x| {
+            x.account_id == item.account_id
+                && x.group_id == item.group_id
+                && x.msg_id == item.msg_id
+        }) {
+            if item.delete_at_ts < existing[pos].delete_at_ts {
+                existing[pos].delete_at_ts = item.delete_at_ts;
+            }
+            if existing[pos].access_hash.is_none() && item.access_hash.is_some() {
+                existing[pos].access_hash = item.access_hash;
+            }
+        } else {
+            existing.push(item.clone());
+        }
+    }
+    existing.sort_by_key(|x| x.delete_at_ts);
+    if existing.len() > 5000 {
+        let drop_n = existing.len() - 5000;
+        existing.drain(..drop_n);
+    }
+    (existing, valid_count)
+}
+
+/// 幂等合并备份恢复或跨引擎迁移的待自毁队列，确保容器切库/恢复后定时撤回任务不丢失。
+pub fn merge_pending_auto_deletes(storage: &Storage, incoming: &[PendingAutoDelete]) -> usize {
+    if incoming.is_empty() {
+        return 0;
+    }
+    let _guard = pending_auto_delete_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let cur: Vec<PendingAutoDelete> = storage
+        .get_meta_value(PENDING_AUTO_DELETES_META_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let (merged, valid_count) = merge_pending_auto_deletes_list(cur, incoming);
+    if valid_count > 0 {
+        if let Ok(raw) = serde_json::to_string(&merged) {
+            let _ = storage.set_meta_value(PENDING_AUTO_DELETES_META_KEY, &raw);
+        }
+    }
+    valid_count
+}
 
 /// 将一条群发定时自毁撤回记录原子写入持久化队列（按 `(account_id, group_id, msg_id)` 去重，上限 5000 条）。
 pub fn enqueue_pending_auto_delete(storage: &Storage, entry: PendingAutoDelete) {

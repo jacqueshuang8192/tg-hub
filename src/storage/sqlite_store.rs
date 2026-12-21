@@ -55,6 +55,7 @@ pub struct SqliteSnapshot {
     pub warmup_runs: HashMap<String, u32>,
     pub auto_reply_rule_stats: HashMap<String, crate::models::AutoReplyRuleHitStats>,
     pub auto_reply_cooldowns: Vec<(String, i64, String, i64)>,
+    pub pending_auto_deletes: Vec<crate::scheduler::PendingAutoDelete>,
 }
 
 impl SqliteStore {
@@ -512,6 +513,7 @@ impl SqliteStore {
             warmup_runs: HashMap::new(),
             auto_reply_rule_stats: HashMap::new(),
             auto_reply_cooldowns: Vec::new(),
+            pending_auto_deletes: Vec::new(),
         };
 
         if db_path.is_file() {
@@ -1000,6 +1002,20 @@ impl SqliteStore {
                     >(&raw_ar)
                     {
                         snap.auto_reply_rule_stats = map;
+                    }
+                }
+                if let Ok(Some(raw_del)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = ?1",
+                        params![crate::scheduler::PENDING_AUTO_DELETES_META_KEY],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(list) =
+                        serde_json::from_str::<Vec<crate::scheduler::PendingAutoDelete>>(&raw_del)
+                    {
+                        snap.pending_auto_deletes = list;
                     }
                 }
             }
