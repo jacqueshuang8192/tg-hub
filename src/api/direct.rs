@@ -35,6 +35,8 @@ pub struct CreateDirectReq {
     /// "batch" | "watch" | "keyword" | "list"
     pub mode: String,
     pub name: String,
+    /// 群成员/发言监控的读取账号 ID；指定名单私发（`mode == "list"`）可留空，后端自动回退至首个发送账号
+    #[serde(default)]
     pub reader_account_id: String,
     #[serde(default)]
     pub sender_account_id: String,
@@ -137,14 +139,6 @@ pub async fn create_task(
             return Err(AppError::bad_request("随机间隔上限必须不小于下限且不超过 86400 秒。"));
         }
     }
-    if state
-        .storage
-        .get_account(&req.reader_account_id)?
-        .is_none()
-    {
-        return Err(AppError::bad_request("读取账号不存在或已移除。"));
-    }
-
     // 保序去重发送账号池 ID，防止同一账号被重复加入发送池触发同 auth_key 并发双连（AUTH_KEY_DUPLICATED）
     let mut seen_senders = HashSet::new();
     let mut sender_ids: Vec<String> = req
@@ -156,6 +150,31 @@ pub async fn create_task(
     if sender_ids.len() > 500 {
         return Err(AppError::bad_request("单次私信任务发送账号池最多支持 500 个账号。"));
     }
+
+    // 指定名单私发（mode == "list"）不读取源群：若未传 reader_account_id，自动回退至首个发送账号，兼容外部 Open API 简化调用
+    let raw_reader_id = req.reader_account_id.trim();
+    let effective_reader_id = if !raw_reader_id.is_empty() {
+        raw_reader_id.to_string()
+    } else if req.mode == "list" {
+        if let Some(first) = sender_ids.first() {
+            first.clone()
+        } else if !req.sender_account_id.trim().is_empty() {
+            req.sender_account_id.trim().to_string()
+        } else {
+            return Err(AppError::bad_request("请至少选择一个发送账号。"));
+        }
+    } else {
+        return Err(AppError::bad_request("请选择读取群组信息的账号。"));
+    };
+
+    if state
+        .storage
+        .get_account(&effective_reader_id)?
+        .is_none()
+    {
+        return Err(AppError::bad_request("读取账号不存在或已移除。"));
+    }
+
     let sender_id = if !sender_ids.is_empty() {
         for sid in &sender_ids {
             if state.storage.get_account(sid)?.is_none() {
@@ -164,23 +183,24 @@ pub async fn create_task(
         }
         sender_ids[0].clone()
     } else if req.sender_account_id.trim().is_empty() {
-        sender_ids.push(req.reader_account_id.clone());
-        req.reader_account_id.clone()
+        sender_ids.push(effective_reader_id.clone());
+        effective_reader_id.clone()
     } else {
+        let single_sender = req.sender_account_id.trim().to_string();
         if state
             .storage
-            .get_account(&req.sender_account_id)?
+            .get_account(&single_sender)?
             .is_none()
         {
             return Err(AppError::bad_request("发送账号不存在或已移除。"));
         }
-        sender_ids.push(req.sender_account_id.clone());
-        req.sender_account_id.clone()
+        sender_ids.push(single_sender.clone());
+        single_sender
     };
 
     let mut all_used_ids = sender_ids.clone();
-    if !req.reader_account_id.trim().is_empty() {
-        all_used_ids.push(req.reader_account_id.clone());
+    if !effective_reader_id.is_empty() {
+        all_used_ids.push(effective_reader_id.clone());
     }
     principal.ensure_account_ids_access(&state.storage, &all_used_ids)?;
 
@@ -255,6 +275,10 @@ pub async fn create_task(
         }
         _ => return Err(AppError::bad_request("不支持的单发模式")),
     };
+
+    if kind != TaskKind::DirectList && req.group_id == 0 {
+        return Err(AppError::bad_request("请先选择要读取成员或监听发言的目标群组。"));
+    }
 
     let mut seen_extra_gids = HashSet::new();
     if req.group_id != 0 {
@@ -333,7 +357,7 @@ pub async fn create_task(
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .take(20)
+        .take(50)
         .collect();
     if !req.capture_only {
         let max_units = if req.content.kind == "photo" || req.content.kind == "document" {
@@ -364,7 +388,7 @@ pub async fn create_task(
         )));
     }
     let cfg = DirectTaskConfig {
-        reader_account_id: req.reader_account_id,
+        reader_account_id: effective_reader_id,
         sender_account_id: sender_id,
         sender_account_ids: sender_ids,
         daily_limit_per_account: req.daily_limit_per_account.min(100_000),

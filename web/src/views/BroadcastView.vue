@@ -137,6 +137,49 @@ const parsedAltTexts = computed(() =>
     .filter(Boolean),
 )
 
+// Telegram 消息/配文长度实时监测（JS string.length 即精确 UTF-16 代码单元数）
+const textUtf16Limit = computed(() => (mode.value === 'photo' || mode.value === 'document' ? 1024 : 4096))
+const textUtf16Len = computed(() => text.value.length)
+const overLimitAltCount = computed(
+  () => parsedAltTexts.value.filter((t) => t.length > textUtf16Limit.value).length,
+)
+const textCounterClass = computed(() => {
+  if (textUtf16Len.value > textUtf16Limit.value) return 'font-semibold text-rose-600 dark:text-rose-400'
+  if (textUtf16Len.value >= Math.floor(textUtf16Limit.value * 0.9)) {
+    return 'font-medium text-amber-700 dark:text-amber-300'
+  }
+  return 'text-[var(--muted)]'
+})
+
+// 实时群发预计总条数与耗时估算（按账号并发数、单条平均间隔与轮次间隔粗估）
+const broadcastEstimateSummary = computed(() => {
+  if (targets.value.length === 0) return ''
+  const r = Math.max(0, Number(rounds.value) || 0)
+  const baseIv = Math.max(1, Number(sendInterval.value) || 1)
+  const maxIvRaw =
+    sendIntervalMax.value === '' || sendIntervalMax.value === null
+      ? baseIv
+      : Number(sendIntervalMax.value)
+  const avgIv =
+    Number.isFinite(maxIvRaw) && maxIvRaw > baseIv ? (baseIv + maxIvRaw) / 2 : baseIv
+  const effConc = Math.max(1, Math.min(5, Number(concurrency.value) || 1, targetAccountsCount.value || 1))
+  const perRoundSecs = Math.ceil((targets.value.length / effConc) * avgIv)
+  const fmtSecs = (s: number) => {
+    if (s < 60) return `${s} 秒`
+    const m = Math.round(s / 60)
+    if (m < 60) return `${m} 分钟`
+    const h = Math.floor(m / 60)
+    const rm = m % 60
+    return rm > 0 ? `${h} 小时 ${rm} 分` : `${h} 小时`
+  }
+  if (r === 0) {
+    return `循环模式 · 每轮 ${targets.value.length} 群，单轮约 ${fmtSecs(perRoundSecs)}`
+  }
+  const totalMsgs = targets.value.length * r
+  const totalSecs = perRoundSecs * r + Math.max(0, r - 1) * Math.max(0, Number(roundInterval.value) || 0)
+  return `预计共发 ${totalMsgs} 条（${r} 轮）· 约 ${fmtSecs(totalSecs)}`
+})
+
 function clearBroadcastDraft() {
   draftCtrl.runSilently(() => {
     removeSessionDraft(DRAFT_KEY)
@@ -316,15 +359,22 @@ const targetAccountsCount = computed(() => new Set(targets.value.map((t) => t.ac
 async function onUploadPhotos(e: Event) {
   const files = Array.from((e.target as HTMLInputElement).files || [])
   if (files.length === 0) return
+  const remaining = Math.max(0, 12 - uploadedImages.value.length)
+  if (remaining === 0) {
+    ;(e.target as HTMLInputElement).value = ''
+    return toast('群发配图池最多支持 12 张图片，请先移除旧图再上传', 'info')
+  }
+  const batch = files.slice(0, remaining)
   uploadingImg.value = true
   try {
-    for (const f of files.slice(0, 12)) {
+    for (const f of batch) {
       const fd = new FormData()
       fd.append('file', f, f.name)
       const res = await api.uploadBroadcastImage(fd)
       uploadedImages.value.push({ path: res.path, preview: res.preview_data_url })
     }
-    toast(`已添加 ${Math.min(files.length, 12)} 张群发配图（多图自动轮播）`, 'success')
+    const clipped = files.length > batch.length ? `（已达 12 张上限，忽略其余 ${files.length - batch.length} 张）` : ''
+    toast(`已添加 ${batch.length} 张群发配图${clipped}`, 'success')
   } catch (e: any) {
     toast(e.message, 'error')
   } finally {
@@ -799,6 +849,13 @@ async function del(id: string) {
         </div>
         <MessageTemplateBar v-model="text" category="broadcast" />
         <textarea v-model="text" rows="4" class="textarea" placeholder="请输入要群发的公告或消息内容，支持 {词A|词B} 随机化与 {{group_title}} 变量…"></textarea>
+        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
+          <span v-if="overLimitAltCount > 0" class="font-medium text-rose-600 dark:text-rose-400">
+            轮播池中有 {{ overLimitAltCount }} 条备选文案超过 {{ textUtf16Limit }} 字符单位上限
+          </span>
+          <span v-else class="text-[var(--muted)]">Telegram 单条文字硬上限 4096 UTF-16 单位（部分 Emoji 占 2 单位）</span>
+          <span :class="textCounterClass">{{ textUtf16Len }} / {{ textUtf16Limit }}</span>
+        </div>
         <div v-if="showAltTexts" class="space-y-1">
           <label class="block text-xs text-[var(--muted)]">
             备用轮播文案池（选填，用单独一行 <code>---</code> 分隔多套文案；发往不同群组/轮次自动轮换防同质化风控）
@@ -897,6 +954,13 @@ async function del(id: string) {
           </div>
         </div>
         <textarea v-model="text" rows="3" class="textarea" placeholder="视频/文档附带说明文字（选填，最多 1024 字符单位，支持 Spintax 与 {{group_title}}）"></textarea>
+        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
+          <span v-if="overLimitAltCount > 0" class="font-medium text-rose-600 dark:text-rose-400">
+            轮播池中有 {{ overLimitAltCount }} 条备选配文超过 1024 字符单位上限
+          </span>
+          <span v-else class="text-[var(--muted)]">附件配文上限 1024 UTF-16 单位</span>
+          <span :class="textCounterClass">{{ textUtf16Len }} / {{ textUtf16Limit }}</span>
+        </div>
         <div v-if="showAltTexts" class="space-y-1">
           <label class="block text-xs text-[var(--muted)]">
             备用配文轮播池（用单独一行 <code>---</code> 分隔多套配文）
@@ -968,6 +1032,15 @@ async function del(id: string) {
           </div>
         </div>
         <textarea v-model="text" rows="3" class="textarea" placeholder="图片配文（选填，最多 1024 字符单位，支持 {词A|词B} 与 {{group_title}} 变量）"></textarea>
+        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
+          <span v-if="overLimitAltCount > 0" class="font-medium text-rose-600 dark:text-rose-400">
+            轮播池中有 {{ overLimitAltCount }} 条备选配文超过 1024 字符单位上限
+          </span>
+          <span v-else class="text-[var(--muted)]">
+            已上传 {{ uploadedImages.length }} / 12 张配图 · 配文上限 1024 UTF-16 单位
+          </span>
+          <span :class="textCounterClass">{{ textUtf16Len }} / {{ textUtf16Limit }}</span>
+        </div>
         <div v-if="showAltTexts" class="space-y-1">
           <label class="block text-xs text-[var(--muted)]">
             备用配文轮播池（用单独一行 <code>---</code> 分隔多套配文）
@@ -1073,6 +1146,12 @@ async function del(id: string) {
           </label>
         </div>
         <div class="flex flex-wrap items-center gap-2">
+          <span
+            v-if="broadcastEstimateSummary"
+            class="mr-1 rounded-[5px] bg-[var(--surface-alt)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-secondary)] tabular-nums"
+          >
+            {{ broadcastEstimateSummary }}
+          </span>
           <button
             type="button"
             class="btn"

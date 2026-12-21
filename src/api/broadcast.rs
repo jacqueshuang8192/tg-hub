@@ -259,7 +259,7 @@ pub async fn create_task(
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .take(20)
+        .take(50)
         .collect();
     for (idx, txt) in alt_texts.iter().enumerate() {
         if txt.encode_utf16().count() > max_units {

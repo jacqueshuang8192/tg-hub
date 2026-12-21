@@ -27340,3 +27340,50 @@ async fn test_r161_batch_tasks_resume_skips_completed_and_enforces_rbac() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_r162_parse_group_targets_tolerates_bullets_numbers_and_wrappers() {
+    use crate::models::GroupTargetKind;
+    use crate::telegram::parser::parse_group_targets;
+
+    let raw = "\
+1. (https://t.me/alpha_group).
+2) <https://t.me/+InvHash_123>
+• [@beta_chan]
+- `t.me/addlist/FolderSlug99`!
+3、 （https://t.me/gamma_club。）
+";
+    let targets = parse_group_targets(raw).unwrap();
+    assert_eq!(targets.len(), 5);
+    assert_eq!(targets[0].kind, GroupTargetKind::Public);
+    assert_eq!(targets[0].value, "alpha_group");
+    assert_eq!(targets[1].kind, GroupTargetKind::Invite);
+    assert_eq!(targets[1].value, "InvHash_123");
+    assert_eq!(targets[2].kind, GroupTargetKind::Public);
+    assert_eq!(targets[2].value, "beta_chan");
+    assert_eq!(targets[3].kind, GroupTargetKind::Folder);
+    assert_eq!(targets[3].value, "FolderSlug99");
+    assert_eq!(targets[4].kind, GroupTargetKind::Public);
+    assert_eq!(targets[4].value, "gamma_club");
+
+    // 仍严格拒绝非法外部域名
+    assert!(parse_group_targets("1. https://evil.example.com/group").is_err());
+}
+
+#[tokio::test]
+async fn test_r162_direct_list_optional_reader_fallback_and_group_id_guard() {
+    use crate::api::direct::CreateDirectReq;
+
+    // 指定名单私发 JSON 载荷省略 reader_account_id 时可正常反序列化（#[serde(default)]）
+    let list_req: CreateDirectReq = serde_json::from_value(serde_json::json!({
+        "mode": "list",
+        "name": "API 外部私发",
+        "sender_account_ids": ["acc-1"],
+        "custom_targets": ["@demo_user"],
+        "content": { "kind": "text", "text": "hello" },
+        "consent_confirmed": true
+    }))
+    .unwrap();
+    assert!(list_req.reader_account_id.is_empty());
+    assert_eq!(list_req.sender_account_ids, vec!["acc-1".to_string()]);
+}

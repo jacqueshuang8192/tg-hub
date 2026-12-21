@@ -23,11 +23,24 @@ use crate::models::{BroadcastContent, GroupTarget, GroupTargetKind};
 pub fn parse_group_targets(text: &str) -> AppResult<Vec<GroupTarget>> {
     // 预编译并缓存高频链接解析正则，避免每次请求重复编译 DFA
     static SPLIT_RE: OnceLock<Regex> = OnceLock::new();
+    static LINE_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
     static USERNAME_RE: OnceLock<Regex> = OnceLock::new();
     static BARE_USERNAME_RE: OnceLock<Regex> = OnceLock::new();
     static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
 
     let cleaned = text.replace(['\u{feff}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}'], "");
+    let line_prefix_re = LINE_PREFIX_RE.get_or_init(|| {
+        Regex::new(r"^(?:\d{1,4}[\.\)、]\s+|[-*•·▪▸]\s+)").expect("valid line prefix regex")
+    });
+    // 预处理常见粘贴清单前缀（如 `1. https://t.me/foo`、`• @bar`），避免从聊天记录/表格批量粘贴时因序号或项目符号报错
+    let preprocessed: String = cleaned
+        .lines()
+        .map(|line| {
+            let t = line.trim();
+            line_prefix_re.replace(t, "").into_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     let split_re = SPLIT_RE.get_or_init(|| Regex::new(r"[\s,，;；、\\]+").expect("valid split regex"));
     // 显式 @username / t.me/username / tg://resolve?domain= 兼容 4 字符 Fragment 收藏用户名（4..=32 字符）
     let username_re = USERNAME_RE
@@ -38,12 +51,31 @@ pub fn parse_group_targets(text: &str) -> AppResult<Vec<GroupTarget>> {
     let token_re =
         TOKEN_RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]+$").expect("valid token regex"));
 
+    fn strip_wrappers(mut s: &str) -> &str {
+        loop {
+            let next = s
+                .trim()
+                .trim_matches(|c| {
+                    matches!(
+                        c,
+                        '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '【' | '】' | '（' | '）'
+                    )
+                })
+                .trim_end_matches(|c| matches!(c, '.' | '。' | '!' | '！'))
+                .trim();
+            if next.len() == s.len() {
+                return next;
+            }
+            s = next;
+        }
+    }
+
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
 
     for (idx, raw) in split_re
-        .split(&cleaned)
-        .map(|s| s.trim().trim_matches('"').trim_matches('\'').trim())
+        .split(&preprocessed)
+        .map(strip_wrappers)
         .filter(|s| !s.is_empty())
         .enumerate()
     {
