@@ -56,6 +56,7 @@ const deletingPreset = ref(false)
 watch(
   () => store.accounts,
   (accs) => {
+    if (accs.length === 0 && !store.authenticated) return
     const valid = new Set(accs.map((a) => a.id))
     if (sources.value.length > 0) {
       const nextSrc = sources.value.filter((s) => valid.has(s.account_id))
@@ -70,6 +71,16 @@ watch(
 
 const standbyTagOptions = computed(() =>
   buildStandbyTagOptions(store.accounts, store.role, store.allowedTags, '不启用热备接管'),
+)
+watch(
+  standbyTagOptions,
+  (opts) => {
+    if (store.accounts.length === 0 && !store.authenticated) return
+    if (standbyTag.value && !opts.some((o) => o.value === standbyTag.value)) {
+      standbyTag.value = ''
+    }
+  },
+  { immediate: true },
 )
 
 // 可复用搬运方案预设
@@ -99,11 +110,21 @@ onMounted(() => {
 
 function applyRelayConfigObject(cfg: Partial<RelayPreset>, nameHint?: string) {
   if (nameHint) taskName.value = nameHint
-  sources.value = Array.isArray(cfg.sources) ? [...cfg.sources] : []
-  targets.value = Array.isArray(cfg.targets) ? [...cfg.targets] : []
-  pollIntervalSecs.value = Number(cfg.poll_interval_secs || 15)
-  sendInterval.value = Number(cfg.send_interval ?? 3)
-  sendIntervalMax.value = cfg.send_interval_max != null ? Number(cfg.send_interval_max) : ''
+  const validAccIds = new Set(store.accounts.map((a) => a.id))
+  const rawSources = Array.isArray(cfg.sources) ? cfg.sources : []
+  const rawTargets = Array.isArray(cfg.targets) ? cfg.targets : []
+  sources.value =
+    validAccIds.size > 0 || store.authenticated
+      ? rawSources.filter((s) => validAccIds.has(s.account_id))
+      : [...rawSources]
+  targets.value =
+    validAccIds.size > 0 || store.authenticated
+      ? rawTargets.filter((t) => validAccIds.has(t.account_id))
+      : [...rawTargets]
+  pollIntervalSecs.value = Math.max(5, Math.min(3600, Math.floor(Number(cfg.poll_interval_secs || 15))))
+  sendInterval.value = Math.max(0, Math.min(3600, Math.floor(Number(cfg.send_interval ?? 3))))
+  sendIntervalMax.value =
+    cfg.send_interval_max != null ? Math.max(0, Math.min(3600, Math.floor(Number(cfg.send_interval_max)))) : ''
   includeKeywordsText.value = Array.isArray(cfg.include_keywords) ? cfg.include_keywords.join('\n') : ''
   excludeKeywordsText.value = Array.isArray(cfg.exclude_keywords) ? cfg.exclude_keywords.join('\n') : ''
   replacementsText.value = Array.isArray(cfg.replacements)
@@ -118,10 +139,12 @@ function applyRelayConfigObject(cfg: Partial<RelayPreset>, nameHint?: string) {
   silent.value = Boolean(cfg.silent)
   activeStart.value = cfg.active_start || ''
   activeEnd.value = cfg.active_end || ''
-  standbyTag.value = cfg.standby_tag || ''
-  backfillCount.value = Math.max(0, Math.min(30, Number(cfg.backfill_count || 0)))
+  const nextStandby = cfg.standby_tag || ''
+  standbyTag.value = standbyTagOptions.value.some((o) => o.value === nextStandby) ? nextStandby : ''
+  backfillCount.value = Math.max(0, Math.min(30, Math.floor(Number(cfg.backfill_count || 0))))
   skipForwarded.value = Boolean(cfg.skip_forwarded)
   skipMediaOnly.value = Boolean(cfg.skip_media_only)
+  previewResult.value = null
 }
 
 function onSelectPreset(id: string) {
@@ -168,8 +191,8 @@ function validateRelayTiming(): string | null {
     if (!Number.isFinite(mx) || mx < 0 || mx > 3600) {
       return '多目标随机间隔上限需在 0–3600 秒之间'
     }
-    if (mx > 0 && mx < iv) {
-      return `多目标随机间隔上限 (${mx}s) 不能小于最小间隔 (${iv}s)`
+    if (mx > 0 && Math.floor(mx) < iv) {
+      return `多目标随机间隔上限 (${Math.floor(mx)}s) 不能小于最小间隔 (${iv}s)`
     }
   }
   return null
@@ -204,11 +227,11 @@ async function saveCurrentAsPreset(asCopy = false) {
       name,
       sources: sources.value,
       targets: targets.value,
-      poll_interval_secs: Math.max(5, Number(pollIntervalSecs.value) || 15),
+      poll_interval_secs: Math.max(5, Math.min(3600, Math.floor(Number(pollIntervalSecs.value) || 15))),
       send_interval: resolveRelaySendInterval(),
       send_interval_max:
         sendIntervalMax.value !== '' && Number(sendIntervalMax.value) > 0
-          ? Number(sendIntervalMax.value)
+          ? Math.max(1, Math.min(3600, Math.floor(Number(sendIntervalMax.value))))
           : null,
       include_keywords: includeKeywordsText.value
         .split('\n')
@@ -229,7 +252,7 @@ async function saveCurrentAsPreset(asCopy = false) {
       active_start: activeStart.value.trim() || null,
       active_end: activeEnd.value.trim() || null,
       standby_tag: standbyTag.value,
-      backfill_count: Math.max(0, Math.min(30, Number(backfillCount.value) || 0)),
+      backfill_count: Math.max(0, Math.min(30, Math.floor(Number(backfillCount.value) || 0))),
       skip_forwarded: skipForwarded.value,
       skip_media_only: skipMediaOnly.value,
     })
@@ -245,18 +268,18 @@ async function saveCurrentAsPreset(asCopy = false) {
 }
 
 async function removeSelectedPreset() {
-  if (deletingPreset.value) return
+  if (deletingPreset.value || savingPreset.value || importingPresets.value) return
   const found = presets.value.find((p) => p.id === selectedPresetId.value)
   if (!found) return
-  const ok = await askConfirm({
-    title: '删除搬运预设方案',
-    message: `确定删除搬运预设「${found.name}」？不影响正在运行的搬运任务。`,
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok) return
   deletingPreset.value = true
   try {
+    const ok = await askConfirm({
+      title: '删除搬运预设方案',
+      message: `确定删除搬运预设「${found.name}」？不影响正在运行的搬运任务。`,
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok) return
     await api.deleteRelayPreset(found.id)
     selectedPresetId.value = ''
     presetNameDraft.value = ''
@@ -359,17 +382,22 @@ async function onImportRelayPresetsJson(e: Event) {
             .filter((r: any) => r && typeof r.find === 'string' && r.find.trim())
             .map((r: any) => ({ find: String(r.find), replace: String(r.replace ?? '') }))
         : []
+      const safePoll = Math.max(5, Math.min(3600, Math.floor(Number(row?.poll_interval_secs) || 15)))
+      const rawIv = Number(row?.send_interval ?? 3)
+      const safeSendIv = Number.isFinite(rawIv) ? Math.max(0, Math.min(3600, Math.floor(rawIv))) : 3
+      const rawIvMax = row?.send_interval_max != null ? Number(row.send_interval_max) : 0
+      const safeSendIvMax =
+        Number.isFinite(rawIvMax) && rawIvMax > 0
+          ? Math.max(safeSendIv, Math.min(3600, Math.floor(rawIvMax)))
+          : null
       try {
         await api.saveRelayPreset({
           name,
           sources: validSources,
           targets: validTargets,
-          poll_interval_secs: Math.max(5, Number(row?.poll_interval_secs || 15)),
-          send_interval: Math.max(0, Number(row?.send_interval ?? 3)),
-          send_interval_max:
-            row?.send_interval_max != null && Number(row.send_interval_max) > 0
-              ? Number(row.send_interval_max)
-              : null,
+          poll_interval_secs: safePoll,
+          send_interval: safeSendIv,
+          send_interval_max: safeSendIvMax,
           include_keywords: Array.isArray(row?.include_keywords) ? row.include_keywords.map(String) : [],
           exclude_keywords: Array.isArray(row?.exclude_keywords) ? row.exclude_keywords.map(String) : [],
           replacements,
@@ -383,7 +411,7 @@ async function onImportRelayPresetsJson(e: Event) {
           active_start: typeof row?.active_start === 'string' && row.active_start.trim() ? row.active_start.trim() : null,
           active_end: typeof row?.active_end === 'string' && row.active_end.trim() ? row.active_end.trim() : null,
           standby_tag: standby,
-          backfill_count: Math.max(0, Math.min(30, Number(row?.backfill_count || 0))),
+          backfill_count: Math.max(0, Math.min(30, Math.floor(Number(row?.backfill_count || 0)))),
           skip_forwarded: Boolean(row?.skip_forwarded),
           skip_media_only: Boolean(row?.skip_media_only),
         })
@@ -555,11 +583,11 @@ async function startRelay() {
       name: taskName.value.trim() || undefined,
       sources: sources.value,
       targets: targets.value,
-      poll_interval_secs: Math.max(5, Number(pollIntervalSecs.value) || 15),
+      poll_interval_secs: Math.max(5, Math.min(3600, Math.floor(Number(pollIntervalSecs.value) || 15))),
       send_interval: resolveRelaySendInterval(),
       send_interval_max:
         sendIntervalMax.value !== '' && Number(sendIntervalMax.value) > 0
-          ? Number(sendIntervalMax.value)
+          ? Math.max(1, Math.min(3600, Math.floor(Number(sendIntervalMax.value))))
           : null,
       include_keywords: includeKeywordsText.value
         .split('\n')
@@ -580,11 +608,11 @@ async function startRelay() {
       active_start: activeStart.value.trim() || null,
       active_end: activeEnd.value.trim() || null,
       standby_tag: standbyTag.value,
-      backfill_count: Math.max(0, Math.min(30, Number(backfillCount.value) || 0)),
+      backfill_count: Math.max(0, Math.min(30, Math.floor(Number(backfillCount.value) || 0))),
       skip_forwarded: skipForwarded.value,
       skip_media_only: skipMediaOnly.value,
     })
-    const bf = Math.max(0, Math.min(30, Number(backfillCount.value) || 0))
+    const bf = Math.max(0, Math.min(30, Math.floor(Number(backfillCount.value) || 0)))
     toast(
       bf > 0
         ? `7×24 频道实时搬运任务已启动（冷启动回溯最近 ${bf} 条历史帖）`
@@ -625,15 +653,15 @@ async function resume(id: string) {
 }
 async function del(id: string) {
   if (taskActionBusy.value) return
-  const ok = await askConfirm({
-    title: '删除频道搬运任务',
-    message: '确定删除该搬运任务记录？不会撤回已搬运发布的消息。',
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok) return
   taskActionBusy.value = true
   try {
+    const ok = await askConfirm({
+      title: '删除频道搬运任务',
+      message: '确定删除该搬运任务记录？不会撤回已搬运发布的消息。',
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok) return
     await api.deleteTask(id)
   } catch (e: any) {
     toast(e.message, 'error')

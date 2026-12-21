@@ -167,15 +167,15 @@ async function submitRenameGroupTag() {
 
 async function submitDeleteGroupTag(tag: string, count: number) {
   if (manageTagBusy.value) return
-  const ok = await askConfirm({
-    title: `全库移除群组标签 #${tag}`,
-    message: `将从当前可见的 ${count} 个群组标注中移除标签 #${tag}（群备注与其他标签不受影响）。确认继续？`,
-    confirmText: '确认全库移除',
-    danger: true,
-  })
-  if (!ok) return
   manageTagBusy.value = true
   try {
+    const ok = await askConfirm({
+      title: `全库移除群组标签 #${tag}`,
+      message: `将从当前可见的 ${count} 个群组标注中移除标签 #${tag}（群备注与其他标签不受影响）。确认继续？`,
+      confirmText: '确认全库移除',
+      danger: true,
+    })
+    if (!ok) return
     const res = await api.manageGroupTag({ action: 'delete', from_tag: tag })
     if (tagFilter.value && tagFilter.value.toLowerCase() === res.from_tag.toLowerCase()) {
       tagFilter.value = ''
@@ -275,6 +275,9 @@ async function loadDirectory(silent = false) {
     summary.value = res.summary
     const valid = new Set(res.entries.map((e) => e.group_id))
     selectedIds.value = new Set(Array.from(selectedIds.value).filter((id) => valid.has(id)))
+    if (inspectEntry.value) {
+      inspectEntry.value = res.entries.find((e) => e.group_id === inspectEntry.value?.group_id) || null
+    }
   } catch (e: any) {
     if (seq === loadDirSeq && !silent) toast(e.message || '加载群组资产库失败', 'error')
   } finally {
@@ -457,16 +460,19 @@ function openMetaEditor(e: GroupDirectoryEntry) {
 }
 
 async function saveMetaEditor() {
-  if (!editingEntry.value || savingMeta.value) return
+  const target = editingEntry.value
+  if (!target || savingMeta.value) return
   savingMeta.value = true
   try {
-    const ann = await api.saveGroupMeta(editingEntry.value.group_id, {
+    const ann = await api.saveGroupMeta(target.group_id, {
       tags: parseTags(editTagsDraft.value),
       note: editNoteDraft.value.trim(),
     })
-    editingEntry.value.tags = ann.tags
-    editingEntry.value.note = ann.note
-    editingEntry.value = null
+    target.tags = ann.tags
+    target.note = ann.note
+    if (editingEntry.value?.group_id === target.group_id) {
+      editingEntry.value = null
+    }
     await loadDirectory(true)
     toast('群组标签与备注已保存', 'success')
   } catch (e: any) {
@@ -613,9 +619,10 @@ async function copyPublicLinks() {
     ta.style.opacity = '0'
     document.body.appendChild(ta)
     ta.select()
-    document.execCommand('copy')
+    const ok = document.execCommand('copy')
     document.body.removeChild(ta)
-    toast(`已复制 ${links.length} 条公开群/频道链接`, 'success')
+    if (ok) toast(`已复制 ${links.length} 条公开群/频道链接`, 'success')
+    else toast('复制失败，请检查浏览器剪贴板权限', 'error')
   }
 }
 
@@ -748,19 +755,20 @@ async function leaveSelectedGroups() {
     )
     return
   }
-  const ok = await askConfirm({
-    title: '确认批量退出所选群组',
-    message: `将启动后台退群任务，退出已选 ${selectedEntries.value.length} 个群组下的 ${targets.length} 条账号成员关系（随机间隔 4–10 秒）。${
-      skippedCreators > 0 ? `已自动保护跳过 ${skippedCreators} 条群主身份；` : ''
-    }${skippedInvalid > 0 ? `跳过 ${skippedInvalid} 条失效号缓存。` : ''}确认继续？`,
-    confirmText: '启动批量退群',
-    danger: true,
-  })
-  if (!ok) return
+  const selectedGroupCount = selectedEntries.value.length
   leavingBusy.value = true
   try {
+    const ok = await askConfirm({
+      title: '确认批量退出所选群组',
+      message: `将启动后台退群任务，退出已选 ${selectedGroupCount} 个群组下的 ${targets.length} 条账号成员关系（随机间隔 4–10 秒）。${
+        skippedCreators > 0 ? `已自动保护跳过 ${skippedCreators} 条群主身份；` : ''
+      }${skippedInvalid > 0 ? `跳过 ${skippedInvalid} 条失效号缓存。` : ''}确认继续？`,
+      confirmText: '启动批量退群',
+      danger: true,
+    })
+    if (!ok) return
     const task = await api.startLeaveTask({
-      name: `群资产批量退群 (${selectedEntries.value.length} 群 / ${targets.length} 条)`,
+      name: `群资产批量退群 (${selectedGroupCount} 群 / ${targets.length} 条)`,
       targets,
       interval: 4,
       interval_max: 10,
@@ -813,17 +821,17 @@ async function dedupOverlappingGroups() {
     toast('当前重合群均已仅剩群主或失效号，无需精简', 'info')
     return
   }
-  const ok = await askConfirm({
-    title: '多号重合群精简（每群保留 1 健康号）',
-    message: `共扫描 ${overlaps.length} 个重合群：将为每群保留 1 个最健康可发账号（共保留 ${keptCount} 个），并让 ${affectedGroups} 个群中多余的 ${targets.length} 条重复覆盖关系执行退群（间隔 4–10 秒）。${
-      skippedCreators > 0 ? `已自动保护 ${skippedCreators} 条群主关系；` : ''
-    }${skippedInvalid > 0 ? `跳过 ${skippedInvalid} 条失效号。` : ''}确认执行？`,
-    confirmText: '启动重合群精简',
-    danger: true,
-  })
-  if (!ok) return
   leavingBusy.value = true
   try {
+    const ok = await askConfirm({
+      title: '多号重合群精简（每群保留 1 健康号）',
+      message: `共扫描 ${overlaps.length} 个重合群：将为每群保留 1 个最健康可发账号（共保留 ${keptCount} 个），并让 ${affectedGroups} 个群中多余的 ${targets.length} 条重复覆盖关系执行退群（间隔 4–10 秒）。${
+        skippedCreators > 0 ? `已自动保护 ${skippedCreators} 条群主关系；` : ''
+      }${skippedInvalid > 0 ? `跳过 ${skippedInvalid} 条失效号。` : ''}确认执行？`,
+      confirmText: '启动重合群精简',
+      danger: true,
+    })
+    if (!ok) return
     const task = await api.startLeaveTask({
       name: `重合群精简 (${affectedGroups} 群留 1 号，退 ${targets.length} 冗余)`,
       targets,
@@ -845,9 +853,9 @@ function exportDirectoryCsv() {
   if (src.length === 0) return toast('当前没有可导出的群组资产', 'info')
   const safeCell = (val: unknown): string => {
     const raw = val == null ? '' : String(val)
-    const trimmed = raw.replace(/^ +/, '')
+    const trimmed = raw.replace(/^[ \u00a0]+/, '')
     const needsGuard =
-      /^[=@\t\r]/.test(trimmed) || (/^[+-]/.test(trimmed) && !/^[+-]\d*$/.test(trimmed))
+      /^[=@\t\r\n]/.test(trimmed) || (/^[+-]/.test(trimmed) && !/^[+-]\d*$/.test(trimmed))
     const s = needsGuard ? `'${raw}` : raw
     return `"${s.replace(/"/g, '""')}"`
   }
@@ -1668,7 +1676,11 @@ function exportDirectoryCsv() {
               <button
                 type="button"
                 class="btn btn-primary btn-sm"
-                :disabled="manageTagBusy || !manageToTag.trim() || manageToTag.trim() === manageFromTag"
+                :disabled="
+                  manageTagBusy ||
+                  !manageToTag.trim().replace(/^#+/, '').trim() ||
+                  manageToTag.trim().replace(/^#+/, '').trim() === manageFromTag
+                "
                 @click="submitRenameGroupTag"
               >
                 {{ manageTagBusy ? '处理中…' : '确认改名 / 合并' }}

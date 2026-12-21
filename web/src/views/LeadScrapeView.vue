@@ -275,15 +275,15 @@ async function submitRenameLeadTag() {
 
 async function submitDeleteLeadTag(tag: string, count: number) {
   if (manageLeadTagBusy.value) return
-  const ok = await askConfirm({
-    title: `全库清空线索标签 #${tag}`,
-    message: `将清除全库 ${count} 条线索上的标签 #${tag}（线索记录、状态与跟进备注不受影响）。\n本操作不会自动改动自动回复规则或定时追单配置。确认继续？`,
-    confirmText: '确认全库清空',
-    danger: true,
-  })
-  if (!ok) return
   manageLeadTagBusy.value = true
   try {
+    const ok = await askConfirm({
+      title: `全库清空线索标签 #${tag}`,
+      message: `将清除全库 ${count} 条线索上的标签 #${tag}（线索记录、状态与跟进备注不受影响）。\n本操作不会自动改动自动回复规则或定时追单配置。确认继续？`,
+      confirmText: '确认全库清空',
+      danger: true,
+    })
+    if (!ok) return
     const res = await api.manageLeadTag({
       action: 'delete',
       from_tag: tag,
@@ -422,6 +422,17 @@ watch(
   },
 )
 
+watch(
+  () => store.leadScrapeDraftGroups.length,
+  (len) => {
+    if (len > 0) {
+      pickedGroups.value = [...store.leadScrapeDraftGroups]
+      store.leadScrapeDraftGroups = []
+      activeTab.value = 'scrape'
+    }
+  },
+)
+
 function onPickGroups(list: BroadcastTarget[]) {
   if (list.length === 0) {
     pickedGroups.value = []
@@ -445,7 +456,7 @@ async function runScrape() {
       account_id: pickedGroups.value[0].account_id,
       group_ids: pickedGroups.value.map((g) => g.group_id),
       source: source.value,
-      limit: Number(limit.value) || 200,
+      limit: Math.max(10, Math.min(1000, Math.floor(Number(limit.value) || 200))),
       require_username: requireUsername.value,
       exclude_bots: excludeBots.value,
       exclude_admins: excludeAdmins.value,
@@ -654,20 +665,23 @@ function openNoteEditor(e: LeadPoolEntry) {
 }
 
 async function saveNoteEditor() {
-  if (!editingNoteLead.value || savingNote.value) return
+  const target = editingNoteLead.value
+  if (!target || savingNote.value) return
   savingNote.value = true
   const cleanTag = editingTagDraft.value.trim().replace(/^#+/, '').trim()
   const cleanNote = editingNoteDraft.value.trim()
-  const prevTag = (editingNoteLead.value.tag || '').trim()
+  const prevTag = (target.tag || '').trim()
   try {
-    const res = await api.updateLeadPoolItem(editingNoteLead.value.user_id, {
+    const res = await api.updateLeadPoolItem(target.user_id, {
       tag: cleanTag,
       note: cleanNote,
     })
-    editingNoteLead.value.tag = cleanTag
-    editingNoteLead.value.note = cleanNote
+    target.tag = cleanTag
+    target.note = cleanNote
     if (res.funnel) funnel.value = res.funnel
-    editingNoteLead.value = null
+    if (editingNoteLead.value?.user_id === target.user_id) {
+      editingNoteLead.value = null
+    }
     toast('线索标签与跟进备注已更新', 'success')
     if (cleanTag !== prevTag) {
       void loadLeadPool(true)
@@ -680,10 +694,11 @@ async function saveNoteEditor() {
 }
 
 async function applyBatchCrm() {
-  if (batchBusy.value) return
+  if (batchBusy.value || clearingPool.value) return
   const ids = Array.from(selectedPoolIds.value)
   if (ids.length === 0) return toast('请先勾选要批量处理的线索', 'error')
-  if (!batchStatus.value && !batchTag.value.trim()) {
+  const cleanBatchTag = batchTag.value.trim().replace(/^#+/, '').trim()
+  if (!batchStatus.value && !cleanBatchTag) {
     return toast('请选择批量修改的状态或输入新的分组标签', 'error')
   }
   batchBusy.value = true
@@ -691,7 +706,7 @@ async function applyBatchCrm() {
     const res = await api.batchUpdateLeadPool({
       user_ids: ids,
       status: batchStatus.value || undefined,
-      tag: batchTag.value.trim() ? batchTag.value.trim() : undefined,
+      tag: cleanBatchTag || undefined,
     })
     if (res.funnel) funnel.value = res.funnel
     toast(`已批量更新 ${res.updated} 条线索`, 'success')
@@ -706,18 +721,18 @@ async function applyBatchCrm() {
 }
 
 async function batchBlacklistSelected() {
-  if (batchBusy.value) return
+  if (batchBusy.value || clearingPool.value) return
   const ids = Array.from(selectedPoolIds.value)
   if (ids.length === 0) return toast('请先勾选需要拉黑的线索', 'error')
-  const ok = await askConfirm({
-    title: '批量加入全局防重黑名单',
-    message: `将选中的 ${ids.length} 位客户写入全局防重黑名单（此后私发、监控及自动追单均永久跳过），并同步将 CRM 状态标为「无效/跳过」。确认执行？`,
-    confirmText: '确认批量拉黑',
-    danger: true,
-  })
-  if (!ok) return
   batchBusy.value = true
   try {
+    const ok = await askConfirm({
+      title: '批量加入全局防重黑名单',
+      message: `将选中的 ${ids.length} 位客户写入全局防重黑名单（此后私发、监控及自动追单均永久跳过），并同步将 CRM 状态标为「无效/跳过」。确认执行？`,
+      confirmText: '确认批量拉黑',
+      danger: true,
+    })
+    if (!ok) return
     const bl = await api.dedupAddBlacklist(ids.join('\n'))
     const upd = await api.batchUpdateLeadPool({ user_ids: ids, status: 'ignored' })
     if (upd.funnel) funnel.value = upd.funnel
@@ -732,18 +747,18 @@ async function batchBlacklistSelected() {
 }
 
 async function batchDeleteSelected() {
-  if (batchBusy.value) return
+  if (batchBusy.value || clearingPool.value) return
   const ids = Array.from(selectedPoolIds.value)
   if (ids.length === 0) return toast('请先勾选需要移除的线索', 'error')
-  const ok = await askConfirm({
-    title: '批量移除已选线索',
-    message: `确定从本地 CRM 线索池永久移除选中的 ${ids.length} 条记录？不会影响全局防重库历史记录。`,
-    confirmText: '确认移除',
-    danger: true,
-  })
-  if (!ok) return
   batchBusy.value = true
   try {
+    const ok = await askConfirm({
+      title: '批量移除已选线索',
+      message: `确定从本地 CRM 线索池永久移除选中的 ${ids.length} 条记录？不会影响全局防重库历史记录。`,
+      confirmText: '确认移除',
+      danger: true,
+    })
+    if (!ok) return
     const res = await api.deleteLeadPool(ids)
     poolTotal.value = res.total
     selectedPoolIds.value = new Set()
@@ -762,7 +777,7 @@ function clickPoolTagChip(tag: string) {
 }
 
 async function removePoolLead(uid: number) {
-  if (removingLeadId.value === uid) return
+  if (removingLeadId.value === uid || batchBusy.value || clearingPool.value) return
   removingLeadId.value = uid
   try {
     const res = await api.deleteLeadPool([uid])
@@ -781,19 +796,23 @@ async function removePoolLead(uid: number) {
 }
 
 async function clearPool() {
-  if (clearingPool.value) return
-  const ok = await askConfirm({
-    title: '清空本地持久化线索池',
-    message: `当前本地线索池共保存 ${poolTotal.value} 条线索记录。清空后不可恢复，是否继续？`,
-    confirmText: '确认清空线索池',
-    danger: true,
-  })
-  if (!ok) return
+  if (clearingPool.value || batchBusy.value) return
   clearingPool.value = true
   try {
+    const ok = await askConfirm({
+      title: '清空本地持久化线索池',
+      message: `当前本地线索池共保存 ${poolTotal.value} 条线索记录。清空后不可恢复，是否继续？`,
+      confirmText: '确认清空线索池',
+      danger: true,
+    })
+    if (!ok) return
     const res = await api.clearLeadPool()
+    ++poolLoadSeq
+    poolLoading.value = false
     poolEntries.value = []
     selectedPoolIds.value = new Set()
+    knownPoolTags.value = []
+    poolTagFilter.value = ''
     poolTotal.value = 0
     funnel.value = {
       total: 0,
@@ -881,9 +900,9 @@ function exportCsv() {
   if (filteredLeads.value.length === 0) return toast('没有可导出的线索', 'info')
   const esc = (v: string) => {
     const raw = String(v ?? '')
-    const trimmed = raw.replace(/^ +/, '')
+    const trimmed = raw.replace(/^[ \u00a0]+/, '')
     const needsGuard =
-      /^[=@\t\r]/.test(trimmed) || (/^[+-]/.test(trimmed) && !/^[+-]\d*$/.test(trimmed))
+      /^[=@\t\r\n]/.test(trimmed) || (/^[+-]/.test(trimmed) && !/^[+-]\d*$/.test(trimmed))
     const safe = needsGuard ? `'${raw}` : raw
     return `"${safe.replace(/"/g, '""')}"`
   }
@@ -1622,7 +1641,7 @@ function activityBadgeClass(label?: string): string {
               <Trash2 class="h-3 w-3" />
               批量移除
             </button>
-            <button class="btn btn-ghost btn-xs ml-auto" @click="selectedPoolIds = new Set()">取消勾选</button>
+            <button class="btn btn-ghost btn-xs ml-auto" :disabled="batchBusy" @click="selectedPoolIds = new Set()">取消勾选</button>
           </div>
         </div>
 
@@ -1758,7 +1777,7 @@ function activityBadgeClass(label?: string): string {
                     </button>
                     <button
                       class="btn btn-ghost btn-xs"
-                      :disabled="removingLeadId === e.user_id"
+                      :disabled="removingLeadId === e.user_id || batchBusy || clearingPool"
                       @click="removePoolLead(e.user_id)"
                     >
                       移除
@@ -1971,7 +1990,9 @@ function activityBadgeClass(label?: string): string {
                 type="button"
                 class="btn btn-primary btn-sm"
                 :disabled="
-                  manageLeadTagBusy || !manageLeadToTag.trim() || manageLeadToTag.trim() === manageLeadFromTag
+                  manageLeadTagBusy ||
+                  !manageLeadToTag.trim().replace(/^#+/, '').trim() ||
+                  manageLeadToTag.trim().replace(/^#+/, '').trim() === manageLeadFromTag
                 "
                 @click="submitRenameLeadTag"
               >
