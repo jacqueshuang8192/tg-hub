@@ -809,20 +809,45 @@ pub struct ExportAccountsReq {
     pub ids: Vec<String>,
 }
 
+/// 规范化导出请求中的账号 ID 列表（去除首尾空白并保序去重）。
+fn normalize_export_account_ids(raw: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(raw.len());
+    for id in raw {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// 当本地 `.json` 元数据文件缺失时，按账号记录合成兼容 Telethon 的兜底 `.json`，避免打包备份静默丢弃仍具效力的 `.session` 密钥。
+fn synthesize_fallback_account_json(acc: &AccountRecord) -> Vec<u8> {
+    let body = serde_json::json!({
+        "phone": acc.phone,
+        "app_id": TDESKTOP_FALLBACK_API_ID,
+        "app_hash": TDESKTOP_FALLBACK_API_HASH,
+        "first_name": acc.name,
+        "username": acc.username,
+    });
+    serde_json::to_vec_pretty(&body).unwrap_or_else(|_| b"{}".to_vec())
+}
+
 /// 将选中（或全部）账号的 `.session` + `.json` 文件打包为 ZIP 下载（磁盘读取与压缩卸载至 `spawn_blocking`）。
 pub async fn export_accounts(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<ExportAccountsReq>,
 ) -> AppResult<impl IntoResponse> {
-    if req.ids.len() > 5_000 {
+    let ids = normalize_export_account_ids(&req.ids);
+    if ids.len() > 5_000 {
         return Err(AppError::bad_request("单次最多导出 5000 个账号"));
     }
-    if !req.ids.is_empty() {
-        principal.ensure_account_ids_access(&state.storage, &req.ids)?;
+    if !ids.is_empty() {
+        principal.ensure_account_ids_access(&state.storage, &ids)?;
     }
     let storage = state.storage.clone();
-    let ids = req.ids;
     let principal_for_scope = principal.clone();
     let sessions_dir = state.config.sessions_dir();
     let masters_dir = state.config.manual_masters_dir();
@@ -860,18 +885,13 @@ pub async fn export_accounts(
                 else {
                     continue;
                 };
-                let Some(json_path) = resolve_managed_session_file(&allowed_roots, &acc.json_path)
-                else {
-                    continue;
-                };
                 let sess_bytes = match std::fs::read(&sess_path) {
                     Ok(b) => b,
                     Err(_) => continue,
                 };
-                let json_bytes = match std::fs::read(&json_path) {
-                    Ok(b) => b,
-                    Err(_) => continue,
-                };
+                let json_bytes = resolve_managed_session_file(&allowed_roots, &acc.json_path)
+                    .and_then(|p| std::fs::read(&p).ok())
+                    .unwrap_or_else(|| synthesize_fallback_account_json(acc));
                 let base: String = acc
                     .phone
                     .trim_start_matches('+')
@@ -943,14 +963,14 @@ pub async fn export_string_sessions(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<ExportAccountsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.ids.len() > 5_000 {
+    let ids = normalize_export_account_ids(&req.ids);
+    if ids.len() > 5_000 {
         return Err(AppError::bad_request("单次最多导出 5000 个账号的 StringSession"));
     }
-    if !req.ids.is_empty() {
-        principal.ensure_account_ids_access(&state.storage, &req.ids)?;
+    if !ids.is_empty() {
+        principal.ensure_account_ids_access(&state.storage, &ids)?;
     }
     let storage = state.storage.clone();
-    let ids = req.ids;
     let principal_for_scope = principal.clone();
     let sessions_dir = state.config.sessions_dir();
     let masters_dir = state.config.manual_masters_dir();

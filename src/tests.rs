@@ -28581,3 +28581,182 @@ async fn test_r170_broadcast_interval_max_respects_explicit_fixed_interval_and_t
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r171_export_accounts_synthesizes_missing_json_and_trims_ids_and_proxy_pk_update() {
+    use std::io::{Cursor, Read};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use axum::response::IntoResponse;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::accounts::import_export::{ExportAccountsReq, export_accounts};
+    use crate::api::system::proxies::{UpdateProxyReq, update_proxy};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, ProxyPoolEntry, ProxyType};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r171_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(tmp.join("sessions")).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18171,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "round171_test_secret_1234567890123456".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("tg_panel.sqlite3"),
+            tmp.join("detection_sent.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+
+    // 1. 仅存在 .session 文件而 .json 丢失时，导出 ZIP 不应静默跳过，应打包 .session 并合成兜底 .json
+    let sess_file = cfg.sessions_dir().join("8613800001711.session");
+    std::fs::write(&sess_file, b"SQLite format 3\0mock_session").unwrap();
+    let now = now_str();
+    storage
+        .upsert_account(&AccountRecord {
+            id: "acc-r171".into(),
+            session_path: sess_file.to_string_lossy().to_string(),
+            json_path: cfg.sessions_dir().join("missing.json").to_string_lossy().to_string(),
+            phone: "+8613800001711".into(),
+            fingerprint: "fp171".into(),
+            name: "NoJsonAcc".into(),
+            username: "nojson171".into(),
+            status: "登录有效".into(),
+            about: None,
+            restriction_status: String::new(),
+            restriction_checked_at: String::new(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            connection: AccountConnection::default(),
+            remark: String::new(),
+            is_master: false,
+            tags: vec![],
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+
+    storage
+        .upsert_proxy_pool_entries(&[ProxyPoolEntry {
+            id: "px-r171".into(),
+            name: "old-name".into(),
+            proxy_type: ProxyType::Socks5,
+            addr: "198.51.100.17".into(),
+            port: 1080,
+            username: "u".into(),
+            password: "p".into(),
+            status: "ok".into(),
+            latency_ms: 42,
+            last_checked_at: now.clone(),
+            last_error: String::new(),
+            note: "old".into(),
+            created_at: now.clone(),
+            updated_at: now,
+        }])
+        .unwrap();
+
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    let resp = export_accounts(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(ExportAccountsReq {
+            ids: vec!["  acc-r171  ".into(), "acc-r171".into()],
+        }),
+    )
+    .await
+    .unwrap()
+    .into_response();
+    let body_bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(body_bytes)).unwrap();
+    assert_eq!(archive.len(), 2);
+    let mut json_str = String::new();
+    archive
+        .by_name("8613800001711.json")
+        .unwrap()
+        .read_to_string(&mut json_str)
+        .unwrap();
+    let meta: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+    assert_eq!(meta["phone"], "+8613800001711");
+    assert_eq!(meta["username"], "nojson171");
+
+    // 2. update_proxy 通过主键 O(1) 查询正常更新并返回新名称/备注
+    let Json(px_res) = update_proxy(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path("px-r171".into()),
+        Json(UpdateProxyReq {
+            name: Some("JP-Node-01".into()),
+            note: Some("供应商A".into()),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(px_res["name"], "JP-Node-01");
+    assert_eq!(px_res["note"], "供应商A");
+
+    let not_found = update_proxy(
+        State(state),
+        Extension(admin),
+        Path("px-missing".into()),
+        Json(UpdateProxyReq {
+            name: Some("x".into()),
+            note: None,
+        }),
+    )
+    .await;
+    assert!(not_found.is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

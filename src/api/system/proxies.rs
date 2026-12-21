@@ -340,9 +340,7 @@ pub async fn update_proxy(
     }
     let mut entry = state
         .storage
-        .list_proxy_pool()?
-        .into_iter()
-        .find(|p| p.id == id)
+        .get_proxy_pool_entry(&id)?
         .ok_or_else(|| AppError::not_found("代理节点不存在"))?;
     if let Some(name) = req.name {
         let clean: String = name.trim().chars().take(80).collect();

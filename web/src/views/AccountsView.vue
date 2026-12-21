@@ -9,6 +9,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import {
   Activity,
   CheckCircle2,
+  ChevronDown,
   Copy,
   Download,
   Eraser,
@@ -56,10 +57,13 @@ import { askConfirm, store, toast } from '../stores/app'
 
 const emit = defineEmits<{ (e: 'open-history', accountId: string): void }>()
 
+const showExportMenu = ref(false)
+
 useEscapeKey(
   () =>
     Boolean(
-      exportedStringData.value ||
+      showExportMenu.value ||
+        exportedStringData.value ||
         showCleanDialogs.value ||
         showSpamAppeal.value ||
         showBatchTest.value ||
@@ -69,7 +73,8 @@ useEscapeKey(
         showBatchRemark.value,
     ),
   () => {
-    if (exportedStringData.value) exportedStringData.value = null
+    if (showExportMenu.value) showExportMenu.value = false
+    else if (exportedStringData.value) exportedStringData.value = null
     else if (showCleanDialogs.value) showCleanDialogs.value = false
     else if (showSpamAppeal.value) showSpamAppeal.value = false
     else if (showBatchTest.value) showBatchTest.value = false
@@ -820,6 +825,7 @@ function openJoinedGroups(a: AccountRecord) {
   <div class="space-y-3.5">
     <!-- Action Toolbar -->
     <div class="card space-y-3 p-4">
+      <!-- 主操作条：接入账号 + 全局资产工具 + 导出菜单（去除未勾选时的灰置按钮海） -->
       <div class="flex flex-wrap items-center justify-between gap-2.5">
         <div class="flex flex-wrap items-center gap-2">
           <button class="btn btn-primary" @click="openImportModal">
@@ -830,69 +836,9 @@ function openJoinedGroups(a: AccountRecord) {
             <Phone class="h-3.5 w-3.5" />
             扫码 / 手机登录
           </button>
-          <button
-            v-if="store.accounts.length > 0 && store.role === 'admin'"
-            class="btn"
-            :disabled="exporting"
-            @click="exportZip"
-          >
-            <Download class="h-3.5 w-3.5" />
-            {{ exporting ? '打包中…' : selectedIds.size > 0 ? `导出已选 (${selectedIds.size})` : '导出全部备份' }}
-          </button>
-          <button
-            v-if="store.accounts.length > 0 && store.role === 'admin'"
-            class="btn"
-            :disabled="exportingString"
-            title="导出标准 Telethon v1 StringSession 文本（便于跨工具/脚本复用）"
-            @click="exportStringSessions"
-          >
-            <KeyRound class="h-3.5 w-3.5" />
-            {{ exportingString ? '导出中…' : '导出 StringSession' }}
-          </button>
-          <div class="mx-0.5 hidden h-5 w-px bg-[var(--line-subtle)] sm:block"></div>
-          <AppSelect
-            v-model="checkConcurrency"
-            :options="[
-              { value: 1, label: '体检 1并发' },
-              { value: 2, label: '体检 2并发' },
-              { value: 3, label: '体检 3并发' },
-              { value: 5, label: '体检 5并发' },
-            ]"
-            size="sm"
-            fit
-            tabular
-            title="登录检测与双向检测并发账号数（独立代理建议 3–5 并发，可提速 3–5 倍）"
-          />
-          <button class="btn" :disabled="selectedIds.size === 0" @click="startLoginCheck">
-            <RefreshCw class="h-3.5 w-3.5" />
-            检测登录 <span v-if="selectedIds.size" class="tabular-nums">({{ selectedIds.size }})</span>
-          </button>
-          <button class="btn" :disabled="selectedIds.size === 0" @click="startRestrictionCheck">
-            <ShieldCheck class="h-3.5 w-3.5" />
-            批量检测双向
-          </button>
-          <button
-            class="btn"
-            :disabled="selectedIds.size === 0"
-            title="针对双向受限账号批量向 @SpamBot 提交多步自动申诉解封"
-            @click="showSpamAppeal = true"
-          >
-            <LifeBuoy class="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
-            @SpamBot 申诉
-          </button>
-          <button
-            class="btn"
-            :disabled="selectedIds.size === 0"
-            title="批量清理已注销死号、旧机器人或历史私聊会话（永久保护 777000 与 @SpamBot）"
-            @click="showCleanDialogs = true"
-          >
-            <Eraser class="h-3.5 w-3.5" />
-            清理会话
-          </button>
-          <button class="btn" :disabled="selectedIds.size === 0" @click="openBatchProxy">
-            <Globe class="h-3.5 w-3.5" />
-            批量代理
-          </button>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
           <button
             class="btn"
             title="管理可复用代理资产池、并发测速与坏代理一键故障迁移"
@@ -903,56 +849,171 @@ function openJoinedGroups(a: AccountRecord) {
           </button>
           <button
             class="btn"
-            :disabled="store.accounts.length === 0 || batchTesting"
-            title="一键并发测试已选（或全部）账号的代理延迟与连通性"
-            @click="runBatchProxyTest"
-          >
-            <Activity class="h-3.5 w-3.5" />
-            {{ selectedIds.size > 0 ? `代理测速 (${selectedIds.size})` : '全部代理测速' }}
-          </button>
-          <button
-            class="btn"
-            :disabled="store.accounts.length === 0 || batchRefreshingGroups"
-            title="并发拉取已选（或全部）账号已加入群组列表并写入本地缓存，便于群发选群与死群治理"
-            @click="runBatchRefreshGroups"
-          >
-            <FolderOpen class="h-3.5 w-3.5" :class="{ 'animate-pulse': batchRefreshingGroups }" />
-            {{
-              batchRefreshingGroups
-                ? '同步群组中…'
-                : selectedIds.size > 0
-                  ? `刷新群组 (${selectedIds.size})`
-                  : '批量刷新群组'
-            }}
-          </button>
-          <button class="btn" :disabled="selectedIds.size === 0" @click="openBatchRemark">
-            <Pencil class="h-3.5 w-3.5" />
-            批量备注
-          </button>
-          <button
-            class="btn"
-            :title="
-              selectedIds.size > 0
-                ? '为已勾选账号批量追加、覆盖、移除或流转标签'
-                : '打开全库分组标签治理（改名 / 合并 / 移除）'
-            "
+            title="打开全库分组标签治理（改名 / 合并 / 移除）"
             @click="openBatchTags"
           >
             <Tag class="h-3.5 w-3.5" />
-            {{ selectedIds.size > 0 ? '批量标签' : '标签管理' }}
+            标签管理
+          </button>
+          <button
+            v-if="store.accounts.length > 0"
+            class="btn"
+            :disabled="batchTesting"
+            title="一键并发测试全部账号的代理延迟与连通性"
+            @click="runBatchProxyTest"
+          >
+            <Activity class="h-3.5 w-3.5" />
+            代理测速
+          </button>
+          <button
+            v-if="store.accounts.length > 0"
+            class="btn"
+            :disabled="batchRefreshingGroups"
+            title="并发拉取账号已加入群组列表并写入本地缓存，便于群发选群与死群治理"
+            @click="runBatchRefreshGroups"
+          >
+            <FolderOpen class="h-3.5 w-3.5" :class="{ 'animate-pulse': batchRefreshingGroups }" />
+            {{ batchRefreshingGroups ? '同步中…' : '刷新群组' }}
+          </button>
+
+          <!-- 收纳导出菜单（ZIP / StringSession / 清单 CSV） -->
+          <div v-if="store.accounts.length > 0" class="relative">
+            <button
+              type="button"
+              class="btn"
+              :disabled="exporting || exportingString"
+              @click.stop="showExportMenu = !showExportMenu"
+            >
+              <Download class="h-3.5 w-3.5" />
+              <span>{{ exporting || exportingString ? '导出中…' : '导出' }}</span>
+              <ChevronDown class="h-3.5 w-3.5 opacity-65" />
+            </button>
+            <div
+              v-if="showExportMenu"
+              class="fixed inset-0 z-20"
+              @click="showExportMenu = false"
+            ></div>
+            <div
+              v-if="showExportMenu"
+              class="absolute right-0 z-30 mt-1.5 w-52 overflow-hidden rounded-[10px] border border-[var(--line)] bg-[var(--surface)] p-1 text-xs shadow-lg"
+            >
+              <button
+                v-if="store.role === 'admin'"
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-2 text-left text-[var(--ink)] transition-colors hover:bg-[var(--surface-alt)]"
+                :disabled="exporting"
+                @click="showExportMenu = false; exportZip()"
+              >
+                <Download class="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>{{ selectedIds.size > 0 ? `导出已选备份 ZIP (${selectedIds.size})` : '导出全部协议号 ZIP' }}</span>
+              </button>
+              <button
+                v-if="store.role === 'admin'"
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-2 text-left text-[var(--ink)] transition-colors hover:bg-[var(--surface-alt)]"
+                :disabled="exportingString"
+                @click="showExportMenu = false; exportStringSessions()"
+              >
+                <KeyRound class="h-3.5 w-3.5 text-[var(--muted)]" />
+                <span>导出 StringSession</span>
+              </button>
+              <button
+                v-if="filtered.length > 0"
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-2 text-left text-[var(--ink)] transition-colors hover:bg-[var(--surface-alt)]"
+                @click="showExportMenu = false; exportFilteredCsv()"
+              >
+                <Copy class="h-3.5 w-3.5 text-[var(--muted)]" />
+                <span>导出当前筛选清单 CSV</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 勾选上下文批量操作栏（仅勾选账号后出现，高信噪比分组呈现） -->
+      <div
+        v-if="selectedIds.size > 0"
+        class="flex flex-wrap items-center justify-between gap-2.5 rounded-[10px] border border-[var(--accent-ring)] bg-[var(--accent-soft)] px-3.5 py-2.5 text-xs"
+      >
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="font-semibold text-[var(--accent)] tabular-nums">
+            已选 {{ selectedIds.size }} 个账号
+          </span>
+          <button
+            class="btn btn-xs !bg-[var(--surface)]"
+            title="将已勾选账号的手机号逐行复制到剪贴板"
+            @click="copySelectedPhones"
+          >
+            <Copy class="h-3 w-3" />
+            复制手机号
+          </button>
+          <button class="btn btn-ghost btn-xs" @click="clearSelection">
+            取消勾选
+          </button>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <AppSelect
+            v-model="checkConcurrency"
+            :options="[
+              { value: 1, label: '体检 1并发' },
+              { value: 2, label: '体检 2并发' },
+              { value: 3, label: '体检 3并发' },
+              { value: 5, label: '体检 5并发' },
+            ]"
+            size="xs"
+            fit
+            tabular
+            title="登录检测与双向检测并发账号数"
+          />
+          <button class="btn btn-xs !bg-[var(--surface)]" @click="startLoginCheck">
+            <RefreshCw class="h-3 w-3" />
+            检测登录
+          </button>
+          <button class="btn btn-xs !bg-[var(--surface)]" @click="startRestrictionCheck">
+            <ShieldCheck class="h-3 w-3" />
+            检测双向
+          </button>
+          <button
+            class="btn btn-xs !bg-[var(--surface)]"
+            title="针对双向受限账号批量向 @SpamBot 提交多步自动申诉解封"
+            @click="showSpamAppeal = true"
+          >
+            <LifeBuoy class="h-3 w-3 text-amber-600 dark:text-amber-400" />
+            SpamBot 申诉
+          </button>
+          <button
+            class="btn btn-xs !bg-[var(--surface)]"
+            title="批量清理已注销死号、旧机器人或历史私聊会话"
+            @click="showCleanDialogs = true"
+          >
+            <Eraser class="h-3 w-3" />
+            清理会话
+          </button>
+          <span class="mx-0.5 hidden h-4 w-px bg-[var(--line)] sm:inline-block"></span>
+          <button class="btn btn-xs !bg-[var(--surface)]" @click="openBatchProxy">
+            <Globe class="h-3 w-3" />
+            批量代理
+          </button>
+          <button class="btn btn-xs !bg-[var(--surface)]" @click="openBatchTags">
+            <Tag class="h-3 w-3" />
+            批量标签
+          </button>
+          <button class="btn btn-xs !bg-[var(--surface)]" @click="openBatchRemark">
+            <Pencil class="h-3 w-3" />
+            批量备注
           </button>
           <button
             v-if="store.role === 'admin'"
-            class="btn"
-            :disabled="selectedIds.size === 0"
-            title="批量应用隐私保护（隐藏手机号/禁拉群/隐上线）、踢出其他设备或统一设 2FA"
+            class="btn btn-xs !bg-[var(--surface)]"
+            title="批量应用隐私保护、踢出其他设备或统一设 2FA"
             @click="showBatchSecurity = true"
           >
-            <ShieldCheck class="h-3.5 w-3.5 text-[var(--accent)]" />
-            批量安全加固
+            <ShieldCheck class="h-3 w-3 text-[var(--accent)]" />
+            安全加固
           </button>
-          <button class="btn btn-danger" :disabled="selectedIds.size === 0" @click="removeSelected">
-            <Trash2 class="h-3.5 w-3.5" />
+          <button class="btn btn-danger btn-xs" @click="removeSelected">
+            <Trash2 class="h-3 w-3" />
             移除勾选
           </button>
         </div>
@@ -1025,27 +1086,11 @@ function openJoinedGroups(a: AccountRecord) {
             <Trash2 class="h-3 w-3" />
             清理失效号 ({{ invalidZombieAccounts.length }})
           </button>
-          <button v-if="filtered.length > 0" class="btn btn-xs" @click="exportFilteredCsv">
-            <Download class="h-3 w-3" />
-            导出清单 CSV
-          </button>
           <button v-if="store.accounts.length > 0" class="btn btn-xs" @click="selectValidAccounts">
             全选可用
           </button>
           <button v-if="filtered.length > 0" class="btn btn-xs" @click="selectAllAccounts">
             全选当前筛选 ({{ filtered.length }})
-          </button>
-          <button
-            v-if="selectedIds.size > 0"
-            class="btn btn-xs"
-            title="将已勾选账号的手机号逐行复制到剪贴板，便于号商核对或分组登记"
-            @click="copySelectedPhones"
-          >
-            <Copy class="h-3 w-3" />
-            复制已选手机号 ({{ selectedIds.size }})
-          </button>
-          <button v-if="selectedIds.size > 0" class="btn btn-ghost btn-xs" @click="clearSelection">
-            取消勾选 ({{ selectedIds.size }})
           </button>
         </div>
       </div>
