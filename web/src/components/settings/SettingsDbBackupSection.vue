@@ -137,7 +137,7 @@ async function batchDeleteSelectedBackups() {
         : `已批量删除 ${res.deleted} 份本地快照`,
       'success',
     )
-    await loadLocalBackups()
+    await Promise.all([loadLocalBackups(), loadStorageStats()])
   } catch (e: any) {
     toast(e.message || '批量删除快照失败', 'error')
   } finally {
@@ -161,7 +161,7 @@ async function createLocalBackupNow() {
       `已生成服务端快照 ${res.filename}（${formatBytes(res.size_bytes)}${res.pruned_count > 0 ? `，清理 ${res.pruned_count} 份旧备份` : ''}）`,
       'success',
     )
-    await loadLocalBackups()
+    await Promise.all([loadLocalBackups(), loadStorageStats()])
   } catch (e: any) {
     toast(e.message || '生成本地快照失败', 'error')
   } finally {
@@ -240,17 +240,21 @@ async function runCompactDb() {
 }
 
 async function restoreLocalBackupFile(filename: string) {
-  if (busyBackupName.value) return
+  if (busyBackupName.value || inspectingBackupName.value || restoringBackup.value) return
   let previewNote = ''
-  try {
-    const rep =
-      inspectedBackup.value?.filename === filename
-        ? inspectedBackup.value.report
-        : await api.inspectLocalBackup(filename)
-    inspectedBackup.value = { filename, report: rep }
-    previewNote = `\n预检内容：${formatInspectSummary(rep)}`
-  } catch (e: any) {
-    return toast(e.message || '快照校验未通过，已取消恢复', 'error')
+  if (inspectedBackup.value?.filename === filename) {
+    previewNote = `\n预检内容：${formatInspectSummary(inspectedBackup.value.report)}`
+  } else {
+    inspectingBackupName.value = filename
+    try {
+      const rep = await api.inspectLocalBackup(filename)
+      inspectedBackup.value = { filename, report: rep }
+      previewNote = `\n预检内容：${formatInspectSummary(rep)}`
+    } catch (e: any) {
+      return toast(e.message || '快照校验未通过，已取消恢复', 'error')
+    } finally {
+      inspectingBackupName.value = ''
+    }
   }
   const ok = await askConfirm({
     title: '从本地快照恢复数据',
@@ -292,7 +296,7 @@ async function deleteLocalBackupFile(filename: string) {
       selectedBackupNames.value = next
     }
     toast('已删除本地备份快照', 'success')
-    await loadLocalBackups()
+    await Promise.all([loadLocalBackups(), loadStorageStats()])
   } catch (e: any) {
     toast(e.message || '删除失败', 'error')
   } finally {
@@ -356,23 +360,21 @@ async function onRestoreFileSelected(e: Event) {
   input.value = ''
   if (!file || restoringBackup.value) return
   restoringBackup.value = true
-  let previewSummary = ''
   try {
-    const inspected = await api.inspectBackupZip(file)
-    previewSummary = `\n预检内容：${formatInspectSummary(inspected)}`
-  } catch (err: any) {
-    restoringBackup.value = false
-    return toast(err.message || '备份 ZIP 校验失败，已中止恢复', 'error')
-  }
-  restoringBackup.value = false
-  const ok = await askConfirm({
-    title: '上传备份 ZIP 恢复配置与数据',
-    message: `将从「${file.name}」恢复配置与业务数据（不影响现有账号文件与运行中任务）。${previewSummary}\n确认开始恢复？`,
-    confirmText: '开始恢复',
-  })
-  if (!ok) return
-  restoringBackup.value = true
-  try {
+    let previewSummary = ''
+    try {
+      const inspected = await api.inspectBackupZip(file)
+      previewSummary = `\n预检内容：${formatInspectSummary(inspected)}`
+    } catch (err: any) {
+      toast(err.message || '备份 ZIP 校验失败，已中止恢复', 'error')
+      return
+    }
+    const ok = await askConfirm({
+      title: '上传备份 ZIP 恢复配置与数据',
+      message: `将从「${file.name}」恢复配置与业务数据（不影响现有账号文件与运行中任务）。${previewSummary}\n确认开始恢复？`,
+      confirmText: '开始恢复',
+    })
+    if (!ok) return
     const res = await api.restoreBackupZip(file)
     toast(res.message || '恢复完成', 'success')
     await refreshAll()
@@ -388,13 +390,20 @@ function isInvalidMysqlHost(host: string): boolean {
   return /[\s@/?#]/.test(host)
 }
 
+function parsedMysqlPort(): number | null {
+  const port = Number(mysqlPort.value)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null
+  return port
+}
+
 function buildMysqlEnvString(): string {
   if (mysqlInputMode.value === 'dsn') {
     return mysqlDsn.value.trim()
   }
   const host = mysqlHost.value.trim() || '127.0.0.1'
   if (isInvalidMysqlHost(host)) return ''
-  const port = Number(mysqlPort.value) || 3306
+  const port = parsedMysqlPort()
+  if (port === null) return ''
   const user = encodeURIComponent(mysqlUser.value.trim() || 'root')
   const pass = mysqlPass.value ? `:${encodeURIComponent(mysqlPass.value)}` : ''
   const db = mysqlDb.value.trim().replace(/^\/+/, '')
@@ -413,6 +422,9 @@ async function runMysqlTest() {
   if (mysqlInputMode.value === 'fields' && isInvalidMysqlHost(mysqlHost.value.trim())) {
     return toast('MySQL 主机地址不能包含空白或 @/?# 特殊字符', 'error')
   }
+  if (mysqlInputMode.value === 'fields' && parsedMysqlPort() === null) {
+    return toast('MySQL 端口需为 1–65535 之间的整数', 'error')
+  }
   testingMysql.value = true
   mysqlTestResult.value = null
   try {
@@ -421,7 +433,7 @@ async function runMysqlTest() {
         ? await api.testMysql({ dsn: mysqlDsn.value.trim() })
         : await api.testMysql({
             host: mysqlHost.value.trim(),
-            port: Number(mysqlPort.value) || 3306,
+            port: parsedMysqlPort() || 3306,
             user: mysqlUser.value.trim(),
             password: mysqlPass.value,
             database: mysqlDb.value.trim(),

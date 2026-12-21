@@ -304,6 +304,11 @@ const filteredInbox = computed(() => {
   return list
 })
 
+const filteredUnclaimedCount = computed(
+  () =>
+    filteredInbox.value.filter((it) => !noteForDialog(it.account_id, it.dialog_id)?.assignee).length,
+)
+
 async function runRoundRobinAutoAssign() {
   if (autoAssigning.value) return
   const targets = filteredInbox.value
@@ -337,14 +342,19 @@ async function runRoundRobinAutoAssign() {
 }
 
 let inboxPendingReload = false
+let inboxReqGen = 0
 let isUnmounted = false
 
 async function loadUnifiedInbox(silent = false) {
   if (isUnmounted || store.accounts.length === 0) return
   if (inboxLoading.value) {
-    if (!silent) inboxPendingReload = true
+    if (!silent) {
+      inboxReqGen += 1
+      inboxPendingReload = true
+    }
     return
   }
+  const gen = ++inboxReqGen
   inboxLoading.value = true
   if (!silent) inboxError.value = ''
   try {
@@ -354,7 +364,7 @@ async function loadUnifiedInbox(silent = false) {
       tag: inboxTagFilter.value || undefined,
       limit_per_account: 40,
     })
-    if (isUnmounted) return
+    if (isUnmounted || gen !== inboxReqGen) return
     const prevLoaded = inboxLoadedOnce.value
     const nextKeys = new Set<string>()
     const freshItems: UnifiedInboxItem[] = []
@@ -401,7 +411,7 @@ async function loadUnifiedInbox(silent = false) {
       }
     }
   } catch (e: any) {
-    if (!isUnmounted && !silent) {
+    if (!isUnmounted && !silent && gen === inboxReqGen) {
       inboxError.value = e.message || '加载全号聚合收件箱失败'
       toast(inboxError.value, 'error')
     }
@@ -513,6 +523,16 @@ watch(
   },
 )
 
+watch(availableAccountTags, (tags) => {
+  if (
+    inboxTagFilter.value &&
+    inboxTagFilter.value !== '__untagged__' &&
+    !tags.some(([tg]) => tg === inboxTagFilter.value)
+  ) {
+    inboxTagFilter.value = ''
+  }
+})
+
 watch([inboxUnreadOnly, inboxPrivateOnly, inboxTagFilter], () => {
   if (props.sidebarMode === 'inbox') {
     loadUnifiedInbox(false)
@@ -531,18 +551,20 @@ async function copyOtp(code: string, e: MouseEvent) {
 
 /** 通过 @用户名或 t.me 链接解析目标对话并通知父组件直接打开。 */
 async function startNewChatByUsername() {
-  if (!props.selectedAccountId) return
+  const reqAccId = props.selectedAccountId
+  if (!reqAccId || resolvingChat.value) return
   const u = newChatUsername.value.trim()
   if (!u) return toast('请输入目标 @用户名', 'error')
   resolvingChat.value = true
   try {
-    const res = await api.resolveAccountDialog(props.selectedAccountId, u)
+    const res = await api.resolveAccountDialog(reqAccId, u)
+    if (isUnmounted || props.selectedAccountId !== reqAccId) return
     newChatUsername.value = ''
     showNewChat.value = false
     emit('dialog-resolved', res.dialog)
     toast(`已打开与 ${res.dialog.title} 的对话`, 'success')
   } catch (e: any) {
-    toast(e.message || '查找用户失败', 'error')
+    if (!isUnmounted) toast(e.message || '查找用户失败', 'error')
   } finally {
     resolvingChat.value = false
   }
@@ -842,12 +864,12 @@ defineExpose({ stepDialog })
             <button
               type="button"
               class="btn btn-xs"
-              :disabled="autoAssigning || inboxClaimCounts.unclaimed === 0"
+              :disabled="autoAssigning || filteredUnclaimedCount === 0"
               title="将当前列表中的未认领会话按最轻负载自动均衡派发给团队活跃客服"
               @click="runRoundRobinAutoAssign"
             >
               <Shuffle class="h-3 w-3" />
-              {{ autoAssigning ? '派单中…' : `均衡派单 (${inboxClaimCounts.unclaimed})` }}
+              {{ autoAssigning ? '派单中…' : `均衡派单 (${filteredUnclaimedCount})` }}
             </button>
             <button
               type="button"

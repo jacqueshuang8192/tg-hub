@@ -287,6 +287,10 @@ async function changeSubUserRole(u: PanelUser, role: UserRole) {
   updatingUserId.value = u.id
   try {
     await api.updateUser(u.id, { role })
+    if (role === 'admin' && editScopeTargetId.value === u.id) {
+      editScopeTargetId.value = null
+      editScopeTagsText.value = ''
+    }
     toast(`${u.username} 角色已更新为 ${roleLabel(role)}`, 'success')
     await refreshPanelUsers()
   } catch (e: any) {
@@ -333,6 +337,7 @@ async function submitEditSubUserRemark(u: PanelUser) {
 
 async function removeSubUser(u: PanelUser) {
   if (updatingUserId.value) return
+  if (isSelfUser(u)) return toast('不可删除当前登录账号', 'error')
   const ok = await askConfirm({
     title: `删除子账号「${u.username}」`,
     message: '删除后该成员将立即无法登录控制台，其名下未结单的收件箱会话将自动释放回未认领池，此操作不可撤销。确认删除？',
@@ -343,6 +348,18 @@ async function removeSubUser(u: PanelUser) {
   updatingUserId.value = u.id
   try {
     const res = await api.deleteUser(u.id)
+    if (editScopeTargetId.value === u.id) {
+      editScopeTargetId.value = null
+      editScopeTagsText.value = ''
+    }
+    if (editRemarkTargetId.value === u.id) {
+      editRemarkTargetId.value = null
+      editRemarkValue.value = ''
+    }
+    if (resetPassTargetId.value === u.id) {
+      resetPassTargetId.value = null
+      resetPassValue.value = ''
+    }
     const released = res?.released_dialogs || 0
     toast(
       released > 0
@@ -441,6 +458,7 @@ async function submitRenameApiKey(k: ApiKeyRecord) {
   busyApiKeyId.value = k.id
   try {
     await api.updateApiKey(k.id, { name: trimmed })
+    if (revealedKeyId.value === k.id) revealedKeyName.value = trimmed
     toast(`已将 API Key 改名为「${trimmed}」`, 'success')
     editApiKeyNameId.value = null
     editApiKeyNameValue.value = ''
@@ -450,6 +468,12 @@ async function submitRenameApiKey(k: ApiKeyRecord) {
   } finally {
     busyApiKeyId.value = null
   }
+}
+
+function dismissRevealedKey() {
+  revealedPlaintextKey.value = ''
+  revealedKeyId.value = ''
+  revealedKeyName.value = ''
 }
 
 async function rotateApiKeySecret(k: ApiKeyRecord) {
@@ -658,6 +682,7 @@ async function removeApiKey(k: ApiKeyRecord) {
                 v-if="u.role !== 'admin'"
                 type="button"
                 class="btn btn-xs"
+                :disabled="updatingUserId === u.id"
                 @click="
                   () => {
                     if (editScopeTargetId === u.id) {
@@ -683,6 +708,7 @@ async function removeApiKey(k: ApiKeyRecord) {
               <button
                 type="button"
                 class="btn btn-xs"
+                :disabled="updatingUserId === u.id"
                 @click="
                   () => {
                     if (editRemarkTargetId === u.id) {
@@ -699,6 +725,7 @@ async function removeApiKey(k: ApiKeyRecord) {
               <button
                 type="button"
                 class="btn btn-xs"
+                :disabled="updatingUserId === u.id"
                 @click="
                   () => {
                     resetPassTargetId = resetPassTargetId === u.id ? null : u.id
@@ -779,7 +806,7 @@ async function removeApiKey(k: ApiKeyRecord) {
               class="input !h-7 !bg-[var(--surface)] text-xs"
               placeholder="输入新密码（至少 6 位）"
               @keyup.enter="(e) => { if (!e.isComposing) submitResetSubUserPassword(u) }"
-              @keydown.escape.stop="resetPassTargetId = null"
+              @keydown.escape.stop="resetPassTargetId = null; resetPassValue = ''"
             />
             <button
               type="button"
@@ -832,7 +859,7 @@ async function removeApiKey(k: ApiKeyRecord) {
       >
         <div class="flex items-center justify-between gap-2 font-semibold">
           <span>{{ revealedKeyActionLabel }}「{{ revealedKeyName }}」（明文仅展示此一次，请立即保存）：</span>
-          <button type="button" class="text-[11px] underline" @click="revealedPlaintextKey = ''">关闭提示</button>
+          <button type="button" class="text-[11px] underline" @click="dismissRevealedKey">关闭提示</button>
         </div>
         <div class="flex items-center gap-2">
           <code class="mono flex-1 break-all rounded bg-white/80 px-2 py-1 text-[11.5px] text-slate-900 dark:bg-black/30 dark:text-emerald-100">

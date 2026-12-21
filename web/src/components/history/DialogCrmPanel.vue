@@ -139,6 +139,7 @@ watch(
   () => `${props.accountId}:${props.dialog.dialog_id}`,
   () => {
     editingLeadProfile.value = false
+    crmQuickTagDraft.value = ''
   },
 )
 
@@ -347,8 +348,9 @@ async function applyAiSummaryToCrm() {
       tag: primaryTag || undefined,
       note: noteText,
     })
-    if (res.lead && `${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
-      emit('lead-updated', res.lead)
+    if (`${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
+      if (res.lead) emit('lead-updated', res.lead)
+      else emit('reload-lead', reqDialogId)
     }
     toast('已将 AI 对话摘要、意向标签与建议阶段写入 CRM 档案', 'success')
   } catch (e: any) {
@@ -491,7 +493,7 @@ function intentLabel(level: string): string {
       class="input !h-7 !w-36 !bg-[var(--surface)] !py-0 !text-xs"
       placeholder="CRM 标签（留空清空）"
       @keyup.enter="(e) => { if (!e.isComposing) saveLeadProfileInline() }"
-      @keyup.esc="editingLeadProfile = false"
+      @keydown.escape.stop="!quickSavingLead && (editingLeadProfile = false)"
     />
     <input
       v-model="leadNoteDraft"
@@ -499,7 +501,7 @@ function intentLabel(level: string): string {
       class="input !h-7 min-w-[200px] flex-1 !bg-[var(--surface)] !py-0 !text-xs"
       placeholder="CRM 客户档案备注（留空清空，回车保存）…"
       @keyup.enter="(e) => { if (!e.isComposing) saveLeadProfileInline() }"
-      @keyup.esc="editingLeadProfile = false"
+      @keydown.escape.stop="!quickSavingLead && (editingLeadProfile = false)"
     />
     <button
       type="button"

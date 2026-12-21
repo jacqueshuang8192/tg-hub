@@ -290,6 +290,12 @@ async function loadKbEntries(silent = false) {
     kbEntries.value = list
     const liveIds = new Set(list.map((k) => k.id))
     selectedKbIds.value = selectedKbIds.value.filter((id) => liveIds.has(id))
+    if (
+      kbCategoryFilter.value &&
+      !list.some((k) => (k.category || '').trim() === kbCategoryFilter.value)
+    ) {
+      kbCategoryFilter.value = ''
+    }
     emit('update:enabled-count', enabledKbCount.value)
   } catch (e: any) {
     if (seq === kbLoadSeq && !silent) toast(e.message || '加载知识库失败', 'error')
@@ -365,7 +371,9 @@ async function submitKbEntry() {
       ? 10
       : Number(rawKbPriority)
   const effectiveKbPriority =
-    Number.isFinite(parsedKbPriority) && parsedKbPriority >= 0 ? Math.floor(parsedKbPriority) : 10
+    Number.isFinite(parsedKbPriority) && parsedKbPriority >= 1
+      ? Math.min(999, Math.floor(parsedKbPriority))
+      : 10
   kbSaving.value = true
   try {
     await api.saveKb({
@@ -423,6 +431,7 @@ async function removeKbEntry(entry: KnowledgeBaseEntry) {
   kbBusyId.value = entry.id
   try {
     await api.deleteKb(entry.id)
+    selectedKbIds.value = selectedKbIds.value.filter((id) => id !== entry.id)
     if (kbEditingId.value === entry.id) resetKbForm()
     await loadKbEntries(true)
     toast('知识条目已删除', 'success')
@@ -941,6 +950,7 @@ async function runKbTest() {
             type="button"
             class="segmented-btn !px-3 !py-1 !text-xs"
             :class="{ 'segmented-btn-active': kbCatAction === 'rename' }"
+            :disabled="kbCatBusy"
             @click="kbCatAction = 'rename'"
           >
             <ArrowRightLeft class="mr-1 inline h-3 w-3" />
@@ -950,6 +960,7 @@ async function runKbTest() {
             type="button"
             class="segmented-btn !px-3 !py-1 !text-xs"
             :class="{ 'segmented-btn-active': kbCatAction === 'delete' }"
+            :disabled="kbCatBusy"
             @click="kbCatAction = 'delete'"
           >
             <Trash2 class="mr-1 inline h-3 w-3" />
@@ -1058,7 +1069,7 @@ async function runKbTest() {
               class="hidden"
               @change="onLoadKbImportFile"
             />
-            <button type="button" class="btn btn-xs" @click="kbImportFileInput?.click()">
+            <button type="button" class="btn btn-xs" :disabled="kbImporting" @click="kbImportFileInput?.click()">
               <FileUp class="h-3 w-3" />
               从本地文件载入
             </button>
