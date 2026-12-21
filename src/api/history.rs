@@ -2355,6 +2355,12 @@ pub async fn translate_inbox_text(
     State(state): State<AppState>,
     Json(req): Json<TranslateInboxReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.text.trim().is_empty() {
+        return Err(AppError::bad_request("请输入需要翻译的消息内容"));
+    }
+    if req.text.chars().count() > 8192 {
+        return Err(AppError::bad_request("单次翻译文本不能超过 8192 字符"));
+    }
     let settings = state.storage.get_settings()?;
     if !settings.translate_enabled {
         return Err(AppError::bad_request(

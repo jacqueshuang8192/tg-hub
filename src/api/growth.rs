@@ -719,6 +719,9 @@ pub async fn start_invite_task(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个用于拉人的健康操作账号"));
     }
+    if account_ids.len() > 500 {
+        return Err(AppError::bad_request("单次批量拉人进群最多支持 500 个操作账号"));
+    }
     let group_link = req.group_link.trim().to_string();
     if group_link.is_empty() {
         return Err(AppError::bad_request("请填写目标群组的 @用户名、链接或数字群 ID"));
@@ -821,6 +824,9 @@ pub async fn start_engage_task(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个参与互动的账号"));
     }
+    if account_ids.len() > 2_000 {
+        return Err(AppError::bad_request("单次帖子氛围互动最多支持 2000 个操作账号"));
+    }
     let post_link = req.post_link.trim().to_string();
     parse_message_link(&post_link)?;
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
@@ -921,6 +927,9 @@ pub async fn start_spam_appeal_task(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个受限账号执行 @SpamBot 自动申诉"));
     }
+    if account_ids.len() > 2_000 {
+        return Err(AppError::bad_request("单次自动申诉任务最多支持 2000 个账号"));
+    }
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     let total = account_ids.len();
     let cfg = SpamAppealTaskConfig {
@@ -975,11 +984,19 @@ pub async fn start_clean_dialogs_task(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个要清理历史会话的账号"));
     }
+    if account_ids.len() > 2_000 {
+        return Err(AppError::bad_request("单次批量清理会话最多支持 2000 个账号"));
+    }
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
     let scope = match req.scope.trim() {
+        "" | "deleted_users" => "deleted_users",
         "bots_only" => "bots_only",
         "private_all" => "private_all",
-        _ => "deleted_users",
+        other => {
+            return Err(AppError::bad_request(format!(
+                "不支持的清理范围「{other}」，仅允许 deleted_users / bots_only / private_all"
+            )));
+        }
     };
     let total = account_ids.len();
     let cfg = CleanDialogsTaskConfig {
