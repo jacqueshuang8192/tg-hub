@@ -513,11 +513,20 @@ pub async fn scrape_leads(
     }
     target_gids.truncate(20);
 
+    let acc_id = req.account_id.trim();
+    if acc_id.is_empty() {
+        return Err(AppError::bad_request("请选择用于采集群成员的健康账号"));
+    }
     let acc = state
         .storage
-        .get_account(&req.account_id)?
+        .get_account(acc_id)?
         .ok_or_else(|| AppError::not_found("读取账号不存在"))?;
     principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request(
+            "所选采集账号已登录失效或疑似冻结，请更换健康账号后重试",
+        ));
+    }
     let settings = state.storage.get_settings()?;
     let lease = match state
         .history_pool
@@ -906,6 +915,9 @@ pub async fn save_lead_pool(
             updated_at: now.clone(),
         })
         .collect();
+    if entries.is_empty() {
+        return Err(AppError::bad_request("没有可保存的有效线索（user_id 须为正整数）"));
+    }
     let storage = state.storage.clone();
     let saved = tokio::task::spawn_blocking(move || storage.upsert_leads(&entries))
         .await
@@ -1338,19 +1350,41 @@ pub async fn import_lead_pool(
 
         let mut abort_resolve_reason: Option<String> = None;
         for (idx, uname) in usernames.iter().enumerate() {
+            if state.shutdown_cancel.is_cancelled() && abort_resolve_reason.is_none() {
+                abort_resolve_reason = Some("服务正在关闭，已中止后续解析".into());
+            }
             if let Some(ref reason) = abort_resolve_reason {
                 failed_usernames.push(format!("@{uname}（{reason}）"));
                 continue;
             }
             if idx > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                let cancelled = tokio::select! {
+                    biased;
+                    _ = state.shutdown_cancel.cancelled() => true,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(350)) => false,
+                };
+                if cancelled {
+                    let reason = "服务正在关闭，已中止后续解析".to_string();
+                    abort_resolve_reason = Some(reason.clone());
+                    failed_usernames.push(format!("@{uname}（{reason}）"));
+                    continue;
+                }
             }
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(12),
-                client.resolve_username(uname),
-            )
-            .await
-            {
+            let resolve_res = tokio::select! {
+                biased;
+                _ = state.shutdown_cancel.cancelled() => None,
+                r = tokio::time::timeout(
+                    std::time::Duration::from_secs(12),
+                    client.resolve_username(uname),
+                ) => Some(r),
+            };
+            let Some(resolve_res) = resolve_res else {
+                let reason = "服务正在关闭，已中止后续解析".to_string();
+                abort_resolve_reason = Some(reason.clone());
+                failed_usernames.push(format!("@{uname}（{reason}）"));
+                continue;
+            };
+            match resolve_res {
                 Ok(Ok(Some(grammers_client::peer::Peer::User(u)))) => {
                     if u.is_bot() {
                         failed_usernames.push(format!("@{uname}（目标为机器人账号，已跳过）"));
@@ -1513,6 +1547,9 @@ pub async fn update_lead_pool_item(
     Path(user_id): Path<i64>,
     Json(req): Json<UpdateLeadCrmReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if user_id <= 0 {
+        return Err(AppError::bad_request("无效的线索用户 ID"));
+    }
     let status = match req.status.as_deref() {
         Some(s) => Some(normalize_lead_status(s)?),
         None => None,
@@ -1526,6 +1563,9 @@ pub async fn update_lead_pool_item(
             .collect()
     });
     let note: Option<String> = req.note.map(|s| s.trim().chars().take(400).collect());
+    if status.is_none() && tag.is_none() && note.is_none() {
+        return Err(AppError::bad_request("请至少指定一项要更新的 CRM 字段（状态 / 标签 / 备注）"));
+    }
     let ok = state
         .storage
         .update_lead_crm(user_id, status, tag.as_deref(), note.as_deref())?;
@@ -1572,11 +1612,17 @@ pub async fn batch_update_lead_pool(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchUpdateLeadCrmReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.user_ids.is_empty() {
-        return Err(AppError::bad_request("请先勾选要更新的线索"));
-    }
     if req.user_ids.len() > 20_000 {
         return Err(AppError::bad_request("单次批量更新最多支持 20000 条线索"));
+    }
+    let mut seen_uid = HashSet::new();
+    let clean_user_ids: Vec<i64> = req
+        .user_ids
+        .into_iter()
+        .filter(|&uid| uid > 0 && seen_uid.insert(uid))
+        .collect();
+    if clean_user_ids.is_empty() {
+        return Err(AppError::bad_request("请先勾选要更新的有效线索"));
     }
     let status = match req.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => Some(normalize_lead_status(s)?),
@@ -1594,7 +1640,7 @@ pub async fn batch_update_lead_pool(
         return Err(AppError::bad_request("请至少指定新的跟进状态或分组标签"));
     }
     let storage = state.storage.clone();
-    let user_ids_for_db = req.user_ids.clone();
+    let user_ids_for_db = clean_user_ids.clone();
     let tag_for_db = tag.clone();
     let (updated, funnel) = tokio::task::spawn_blocking(move || -> AppResult<_> {
         let updated = storage.batch_update_leads_crm(
@@ -1627,7 +1673,7 @@ pub async fn batch_update_lead_pool(
                 json!({
                     "batch": true,
                     "count": updated,
-                    "user_ids": req.user_ids.iter().take(200).copied().collect::<Vec<_>>(),
+                    "user_ids": clean_user_ids.iter().take(200).copied().collect::<Vec<_>>(),
                     "status": st,
                     "tag": tag,
                     "operator": principal.username,
@@ -1651,8 +1697,16 @@ pub async fn delete_lead_pool(
     if req.user_ids.len() > 20_000 {
         return Err(AppError::bad_request("单次批量删除最多支持 20000 条线索"));
     }
+    let mut seen_uid = HashSet::new();
+    let ids: Vec<i64> = req
+        .user_ids
+        .into_iter()
+        .filter(|&uid| uid > 0 && seen_uid.insert(uid))
+        .collect();
+    if ids.is_empty() {
+        return Err(AppError::bad_request("请先勾选要移除的有效线索"));
+    }
     let storage = state.storage.clone();
-    let ids = req.user_ids;
     let (removed, total) = tokio::task::spawn_blocking(move || -> AppResult<_> {
         let removed = storage.delete_leads(&ids)?;
         let total = storage.count_leads()?;
@@ -1687,6 +1741,15 @@ pub struct TestDirectKeywordsReq {
 pub async fn test_direct_keywords(
     Json(req): Json<TestDirectKeywordsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.keywords.len() > 200 {
+        return Err(AppError::bad_request("触发关键词单次最多测试 200 条。"));
+    }
+    if req.exclude_keywords.len() > 200 {
+        return Err(AppError::bad_request("排除关键词单次最多测试 200 条。"));
+    }
+    if req.sample_text.chars().count() > 32_768 {
+        return Err(AppError::bad_request("测试示例文本不能超过 32768 字符。"));
+    }
     let opts = WatchOptions {
         history_limit: Some(0),
         keywords: req.keywords,
@@ -2535,11 +2598,16 @@ pub async fn reset_auto_reply_rule_stats_handler(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<ResetRuleStatsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let rid = req
-        .rule_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let rid = match req.rule_id.as_deref() {
+        None | Some("") => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(AppError::bad_request("规则 ID 不能为空白"));
+            }
+            Some(trimmed)
+        }
+    };
     let rule_name = rid.and_then(|id| {
         state
             .storage
@@ -2592,13 +2660,20 @@ pub async fn test_auto_reply_rules(
     if text.is_empty() {
         return Err(AppError::bad_request("请输入模拟来信文本"));
     }
+    if text.chars().count() > 8192 {
+        return Err(AppError::bad_request("模拟来信文本不能超过 8192 字符"));
+    }
     let is_group = req.scene.trim().eq_ignore_ascii_case("group");
+    let raw_rule_ids_non_empty = !req.rule_ids.is_empty();
     let rule_filter: HashSet<String> = req
         .rule_ids
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    if raw_rule_ids_non_empty && rule_filter.is_empty() {
+        return Err(AppError::bad_request("请提供有效的自动回复规则 ID"));
+    }
     let rules: Vec<AutoReplyRule> = state
         .storage
         .list_auto_reply_rules()?
@@ -2785,6 +2860,7 @@ pub async fn start_auto_reply_task(
         return Err(AppError::bad_request("单次自动回复监听任务最多支持 500 个账号"));
     }
     principal.ensure_account_ids_access(&state.storage, &account_ids)?;
+    let raw_rule_ids_non_empty = !req.rule_ids.is_empty();
     let mut seen_rids = HashSet::new();
     let rule_ids: Vec<String> = req
         .rule_ids
@@ -2792,6 +2868,9 @@ pub async fn start_auto_reply_task(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && seen_rids.insert(s.clone()))
         .collect();
+    if raw_rule_ids_non_empty && rule_ids.is_empty() {
+        return Err(AppError::bad_request("请提供有效的自动回复规则 ID"));
+    }
     if rule_ids.len() > 500 {
         return Err(AppError::bad_request("单次绑定自动回复规则最多 500 条"));
     }
@@ -3167,6 +3246,11 @@ pub async fn dedup_add_blacklist(
                 .get_account(aid)?
                 .ok_or_else(|| AppError::not_found("指定的解析账号不存在"))?;
             principal.ensure_account_access(&found)?;
+            if matches!(found.status.as_str(), "登录失效" | "疑似冻结") {
+                return Err(AppError::bad_request(
+                    "所选解析账号已登录失效或疑似冻结，请换一个健康账号。",
+                ));
+            }
             Some(found)
         } else {
             let scoped_accs: Vec<crate::models::AccountRecord> = state
@@ -3191,19 +3275,39 @@ pub async fn dedup_add_blacklist(
                 Ok(lease) => {
                     let mut abort_reason: Option<String> = None;
                     for (idx, uname) in usernames.into_iter().take(50).enumerate() {
+                        if state.shutdown_cancel.is_cancelled() && abort_reason.is_none() {
+                            abort_reason = Some("服务正在关闭".into());
+                        }
                         if abort_reason.is_some() {
                             failed_usernames.push(format!("@{uname}"));
                             continue;
                         }
                         if idx > 0 {
-                            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                            let cancelled = tokio::select! {
+                                biased;
+                                _ = state.shutdown_cancel.cancelled() => true,
+                                _ = tokio::time::sleep(std::time::Duration::from_millis(350)) => false,
+                            };
+                            if cancelled {
+                                abort_reason = Some("服务正在关闭".into());
+                                failed_usernames.push(format!("@{uname}"));
+                                continue;
+                            }
                         }
-                        match tokio::time::timeout(
-                            std::time::Duration::from_secs(12),
-                            lease.client().resolve_username(&uname),
-                        )
-                        .await
-                        {
+                        let resolve_res = tokio::select! {
+                            biased;
+                            _ = state.shutdown_cancel.cancelled() => None,
+                            r = tokio::time::timeout(
+                                std::time::Duration::from_secs(12),
+                                lease.client().resolve_username(&uname),
+                            ) => Some(r),
+                        };
+                        let Some(resolve_res) = resolve_res else {
+                            abort_reason = Some("服务正在关闭".into());
+                            failed_usernames.push(format!("@{uname}"));
+                            continue;
+                        };
+                        match resolve_res {
                             Ok(Ok(Some(grammers_client::peer::Peer::User(u)))) => {
                                 if let Some(uid) = u.id().bare_id() {
                                     if uid > 0 && seen_ids.insert(uid) {
@@ -3291,6 +3395,9 @@ pub async fn dedup_remove(
         return Err(AppError::forbidden(
             "账号标签隔离模式下的子账号不可删除全局私信防重与黑名单记录",
         ));
+    }
+    if user_id <= 0 {
+        return Err(AppError::bad_request("无效的用户 ID"));
     }
     let ok = state.storage.dedup_remove(user_id)?;
     if ok {

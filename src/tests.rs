@@ -31890,3 +31890,417 @@ async fn test_r187_zero_gid_guards_relay_trim_and_username_check_noop() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r188_direct_blank_widening_positive_uid_and_dos_guards() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    use crate::api::AppState;
+    use crate::api::direct::{
+        BatchUpdateLeadCrmReq, DedupBlacklistReq, DeleteLeadPoolReq, ResetRuleStatsReq,
+        SaveLeadPoolReq, ScrapeLeadsReq, StartAutoReplyTaskReq, TestAutoReplyRulesReq,
+        TestDirectKeywordsReq, UpdateLeadCrmReq, batch_update_lead_pool, dedup_add_blacklist,
+        dedup_remove, delete_lead_pool, reset_auto_reply_rule_stats_handler, save_lead_pool,
+        scrape_leads, start_auto_reply_task, test_auto_reply_rules, test_direct_keywords,
+        update_lead_pool_item,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, AutoReplyRule, ScrapedLead};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r188_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18188,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "r188-jwt-secret-0123456789abcdef".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 25,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let now = now_str();
+    storage
+        .upsert_account(&AccountRecord {
+            id: "acc-r188-dead".into(),
+            phone: "+15551880001".into(),
+            name: "Dead".into(),
+            username: "dead188".into(),
+            about: None,
+            remark: String::new(),
+            session_path: tmp.join("missing.session").to_string_lossy().to_string(),
+            json_path: String::new(),
+            status: "疑似冻结".into(),
+            restriction_status: "正常".into(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            restriction_checked_at: String::new(),
+            is_master: false,
+            connection: AccountConnection::default(),
+            fingerprint: String::new(),
+            tags: vec![],
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    storage
+        .upsert_account(&AccountRecord {
+            id: "acc-r188-ok".into(),
+            phone: "+15551880002".into(),
+            name: "Ok".into(),
+            username: "ok188".into(),
+            about: None,
+            remark: String::new(),
+            session_path: tmp.join("missing2.session").to_string_lossy().to_string(),
+            json_path: String::new(),
+            status: "可用".into(),
+            restriction_status: "正常".into(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            restriction_checked_at: String::new(),
+            is_master: false,
+            connection: AccountConnection::default(),
+            fingerprint: String::new(),
+            tags: vec![],
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    storage
+        .upsert_auto_reply_rule(&AutoReplyRule {
+            id: "rule-r188".into(),
+            name: "R188 规则".into(),
+            enabled: true,
+            priority: 10,
+            match_mode: "contains".into(),
+            keywords: vec!["price".into()],
+            exclude_keywords: vec![],
+            reply_text: "hello".into(),
+            parse_mode: "plain".into(),
+            image_path: None,
+            file_path: None,
+            no_webpage: false,
+            notify_on_hit: false,
+            cooldown_minutes: 60,
+            ai_enabled: false,
+            ai_prompt: String::new(),
+            auto_lead_tag: String::new(),
+            auto_lead_status: String::new(),
+            auto_assign_to: String::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 1. scrape_leads 拒绝空白 account_id 以及失效/冻结账号（免无效建连）
+    assert_eq!(
+        scrape_leads(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(ScrapeLeadsReq {
+                account_id: "   ".into(),
+                group_id: Some(-100123),
+                group_ids: vec![],
+                source: "members".into(),
+                limit: 50,
+                require_username: false,
+                exclude_bots: true,
+                exclude_admins: false,
+                exclude_dedup: true,
+                activity_filter: "all".into(),
+                premium_only: false,
+                save_to_pool: false,
+                pool_tag: String::new(),
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        scrape_leads(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(ScrapeLeadsReq {
+                account_id: "  acc-r188-dead  ".into(),
+                group_id: Some(-100123),
+                group_ids: vec![],
+                source: "members".into(),
+                limit: 50,
+                require_username: false,
+                exclude_bots: true,
+                exclude_admins: false,
+                exclude_dedup: true,
+                activity_filter: "all".into(),
+                premium_only: false,
+                save_to_pool: false,
+                pool_tag: String::new(),
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 2. 非正 user_id / 空字段更新在 CRM 与防重接口中被拦截
+    assert_eq!(
+        save_lead_pool(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(SaveLeadPoolReq {
+                leads: vec![ScrapedLead {
+                    user_id: 0,
+                    access_hash: None,
+                    username: "zero".into(),
+                    name: "Zero".into(),
+                    phone: String::new(),
+                    is_admin: false,
+                    source: "member".into(),
+                    last_seen_label: String::new(),
+                    is_premium: false,
+                    source_group: String::new(),
+                }],
+                tag: String::new(),
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        update_lead_pool_item(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Path(0),
+            Json(UpdateLeadCrmReq {
+                status: Some("replied".into()),
+                tag: None,
+                note: None,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        update_lead_pool_item(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Path(12345),
+            Json(UpdateLeadCrmReq {
+                status: None,
+                tag: None,
+                note: None,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        batch_update_lead_pool(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(BatchUpdateLeadCrmReq {
+                user_ids: vec![0, -1],
+                status: Some("replied".into()),
+                tag: None,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        delete_lead_pool(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(DeleteLeadPoolReq {
+                user_ids: vec![0, -5],
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        dedup_remove(State(state.clone()), Extension(admin.clone()), Path(0))
+            .await
+            .unwrap_err()
+            .into_response()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 3. 空白 rule_id / rule_ids 防越界扩散与清零误操作防护
+    assert_eq!(
+        reset_auto_reply_rule_stats_handler(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(ResetRuleStatsReq {
+                rule_id: Some("   ".into()),
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        test_auto_reply_rules(
+            State(state.clone()),
+            Json(TestAutoReplyRulesReq {
+                text: "price".into(),
+                scene: "dm".into(),
+                sender_name: String::new(),
+                group_title: String::new(),
+                rule_ids: vec!["   ".into(), "".into()],
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        start_auto_reply_task(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(StartAutoReplyTaskReq {
+                name: "R188".into(),
+                account_ids: vec!["acc-r188-ok".into()],
+                rule_ids: vec!["   ".into()],
+                poll_interval_secs: 10,
+                reply_delay_secs: 2,
+                reply_delay_max: None,
+                skip_bots: true,
+                auto_save_lead: false,
+                lead_tag: String::new(),
+                active_start: None,
+                active_end: None,
+                simulate_typing: true,
+                standby_tag: String::new(),
+                group_targets: vec![],
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 4. DoS 上限 & 冻结解析账号拦截
+    assert_eq!(
+        test_direct_keywords(Json(TestDirectKeywordsReq {
+            sample_text: "hello".into(),
+            keywords: (0..201).map(|i| format!("kw{i}")).collect(),
+            exclude_keywords: vec![],
+            match_mode: "contains".into(),
+        }))
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        test_auto_reply_rules(
+            State(state.clone()),
+            Json(TestAutoReplyRulesReq {
+                text: "a".repeat(8193),
+                scene: "dm".into(),
+                sender_name: String::new(),
+                group_title: String::new(),
+                rule_ids: vec![],
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        dedup_add_blacklist(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(DedupBlacklistReq {
+                user_ids_text: "@alice_r188".into(),
+                account_id: Some("acc-r188-dead".into()),
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
