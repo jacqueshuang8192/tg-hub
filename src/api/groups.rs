@@ -375,6 +375,35 @@ fn normalize_group_tags(raw: &[String]) -> Vec<String> {
     out
 }
 
+/// 纯函数执行单个群组资产标签集合变更（支持 `add` / `set` / `remove`，先规范化历史 `#` 前缀与空白再忽略大小写去重）。
+pub(crate) fn apply_group_tag_mutation(
+    existing: Vec<String>,
+    mode: &str,
+    tags: &[String],
+) -> Vec<String> {
+    let incoming = normalize_group_tags(tags);
+    let mut next_tags = normalize_group_tags(&existing);
+    match mode {
+        "set" => incoming,
+        "remove" => {
+            let rm: HashSet<String> = incoming.iter().map(|t| t.to_ascii_lowercase()).collect();
+            next_tags.retain(|t| !rm.contains(&t.to_ascii_lowercase()));
+            next_tags
+        }
+        _ => {
+            for t in incoming {
+                if !next_tags.iter().any(|x| x.eq_ignore_ascii_case(&t)) {
+                    next_tags.push(t);
+                    if next_tags.len() >= 10 {
+                        break;
+                    }
+                }
+            }
+            next_tags
+        }
+    }
+}
+
 /// 跨账号聚合群组资产库：自动遵守当前主体的账号标签隔离范围，统计覆盖号数、发言权限与历史群发成功率。
 pub async fn list_group_directory(
     State(state): State<AppState>,
@@ -390,12 +419,16 @@ pub async fn list_group_directory(
 
         // 统计历史群发日志中各群标题的成功/失败次数（最近 5000 条；标签隔离模式下仅聚合受权账号日志，防止跨租户投递遥测泄露）
         let is_scoped = principal.is_account_scoped();
-        let allowed_phones: HashSet<&str> = accounts.iter().map(|a| a.phone.trim()).collect();
+        let allowed_phones: HashSet<String> = accounts
+            .iter()
+            .map(|a| a.phone.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect();
         let mut delivery_by_title: std::collections::HashMap<String, (usize, usize)> =
             std::collections::HashMap::new();
         if let Ok(logs) = storage.read_logs(5000) {
             for log in logs {
-                if is_scoped && !allowed_phones.contains(log.phone.trim()) {
+                if is_scoped && !allowed_phones.contains(&log.phone.trim().to_ascii_lowercase()) {
                     continue;
                 }
                 if let Some(title) = log.op.strip_prefix("群发 · ") {
@@ -661,25 +694,12 @@ pub async fn batch_update_group_tags(
         let mut updated = 0usize;
         for gid in group_ids {
             let prev = existing_map.get(&gid);
-            let mut next_tags = prev.map(|a| a.tags.clone()).unwrap_or_default();
-            match mode_for_blocking.as_str() {
-                "set" => next_tags = clean_tags_for_blocking.clone(),
-                "remove" => {
-                    let rm: HashSet<String> = clean_tags_for_blocking
-                        .iter()
-                        .map(|t| t.to_ascii_lowercase())
-                        .collect();
-                    next_tags.retain(|t| !rm.contains(&t.to_ascii_lowercase()));
-                }
-                _ => {
-                    for t in &clean_tags_for_blocking {
-                        if !next_tags.iter().any(|x| x.eq_ignore_ascii_case(t)) {
-                            next_tags.push(t.clone());
-                        }
-                    }
-                    next_tags.truncate(10);
-                }
-            }
+            let existing_tags = prev.map(|a| a.tags.clone()).unwrap_or_default();
+            let next_tags = apply_group_tag_mutation(
+                existing_tags,
+                &mode_for_blocking,
+                &clean_tags_for_blocking,
+            );
             let ann = crate::models::GroupAnnotation {
                 group_id: gid,
                 tags: next_tags,

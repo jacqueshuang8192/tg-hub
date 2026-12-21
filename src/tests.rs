@@ -23525,3 +23525,60 @@ fn test_round140_auth_allows_tag_structured_csv_leads_and_restriction_stop_state
     ];
     assert_eq!(restriction_check_final_status(&items), ("完成（有失败）", 1));
 }
+
+#[test]
+fn test_round141_webhook_proxy_routing_and_group_tag_normalization() {
+    use crate::api::groups::apply_group_tag_mutation;
+    use crate::notify::should_bypass_proxy_for_url;
+    use crate::tasks::is_resume_skipped_item_state;
+
+    // 1. 告警 Webhook 智能代理分流：国内钉钉/企微/飞书与内网服务始终直连；海外 Discord/Slack/Lark 走全局代理
+    assert!(should_bypass_proxy_for_url(
+        "https://oapi.dingtalk.com/robot/send?access_token=abc"
+    ));
+    assert!(should_bypass_proxy_for_url(
+        "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc"
+    ));
+    assert!(should_bypass_proxy_for_url(
+        "https://open.feishu.cn/open-apis/bot/v2/hook/abc"
+    ));
+    assert!(!should_bypass_proxy_for_url(
+        "https://discord.com/api/webhooks/123456/secret"
+    ));
+    assert!(!should_bypass_proxy_for_url(
+        "https://discordapp.com/api/webhooks/123456/secret"
+    ));
+    assert!(!should_bypass_proxy_for_url(
+        "https://hooks.slack.com/services/T000/B000/XXX"
+    ));
+    assert!(!should_bypass_proxy_for_url(
+        "https://open.larksuite.com/open-apis/bot/v2/hook/abc"
+    ));
+
+    // 2. 群组资产批量标签变更先规范化历史 `#` 前缀与空白，避免 remove 漏删或 add 产生重复
+    let after_rm = apply_group_tag_mutation(
+        vec!["#高转化".into(), " #VIP ".into(), "老群".into()],
+        "remove",
+        &["vip".into()],
+    );
+    assert_eq!(after_rm, vec!["高转化", "老群"]);
+
+    let after_add = apply_group_tag_mutation(
+        vec!["#高转化".into(), "老群".into()],
+        "add",
+        &["高转化".into(), "#新标签".into()],
+    );
+    assert_eq!(after_add, vec!["高转化", "老群", "新标签"]);
+
+    let after_set = apply_group_tag_mutation(
+        vec!["#旧标签".into()],
+        "set",
+        &["#A".into(), "a".into(), "B".into()],
+    );
+    assert_eq!(after_set, vec!["A", "B"]);
+
+    // 3. 群发手动停止后标记的「未完成」绝不会被断点恢复跳过（确保续跑和重跑失败都能补发）
+    assert!(!is_resume_skipped_item_state("未完成"));
+    assert!(is_resume_skipped_item_state("成功"));
+    assert!(is_resume_skipped_item_state("结果未知"));
+}

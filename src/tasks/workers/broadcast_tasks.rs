@@ -559,6 +559,18 @@ pub(super) async fn run_broadcast(
                         let lease = match mgr.acquire_account_session(acc, &settings).await {
                             Ok(l) => l,
                             Err(e) => {
+                                if cancel.is_cancelled() {
+                                    mgr.record_item(
+                                        &task_id,
+                                        format!("r{round}:t{first_idx}"),
+                                        first_seq,
+                                        &first_target.account_label,
+                                        format_broadcast_target_display(round, first_target),
+                                        "未完成",
+                                        "群发已手动停止，未发送",
+                                    );
+                                    return;
+                                }
                                 let err_str = e.to_string();
                                 mgr.record_account_runtime_issue_from_note(&aid, &err_str);
                                 fail_account(&err_str, "account_error", 0);
@@ -568,6 +580,18 @@ pub(super) async fn run_broadcast(
                         let dmap = match load_dialog_map(lease.client(), &cancel).await {
                             Ok(d) => d,
                             Err(e) => {
+                                if cancel.is_cancelled() {
+                                    mgr.record_item(
+                                        &task_id,
+                                        format!("r{round}:t{first_idx}"),
+                                        first_seq,
+                                        &first_target.account_label,
+                                        format_broadcast_target_display(round, first_target),
+                                        "未完成",
+                                        "群发已手动停止，未发送",
+                                    );
+                                    return;
+                                }
                                 let err_str = e.to_string();
                                 mgr.record_account_runtime_issue_from_note(&aid, &err_str);
                                 if matches!(
@@ -593,6 +617,18 @@ pub(super) async fn run_broadcast(
                             {
                                 Ok(f) => Some(f),
                                 Err(e) => {
+                                    if cancel.is_cancelled() {
+                                        mgr.record_item(
+                                            &task_id,
+                                            format!("r{round}:t{first_idx}"),
+                                            first_seq,
+                                            &first_target.account_label,
+                                            format_broadcast_target_display(round, first_target),
+                                            "未完成",
+                                            "群发已手动停止，未发送",
+                                        );
+                                        return;
+                                    }
                                     let err_str = e.to_string();
                                     mgr.record_account_runtime_issue_from_note(&aid, &err_str);
                                     if matches!(
@@ -639,8 +675,24 @@ pub(super) async fn run_broadcast(
                     .map(|a| a.phone.clone())
                     .unwrap_or_else(|| aid.clone());
 
+                let finalize_deferred_as_stopped =
+                    |items: &[(usize, usize, BroadcastTarget, i64, String, String)], start_idx: usize| {
+                        for (_, _, dtgt, dseq, dkey, ddisp) in items.iter().skip(start_idx) {
+                            mgr.record_item(
+                                &task_id,
+                                dkey,
+                                *dseq,
+                                &dtgt.account_label,
+                                ddisp,
+                                "未完成",
+                                "群发已手动停止，未完成慢速补发",
+                            );
+                        }
+                    };
+
                 for (pos, (t_idx, target)) in pending_items.iter().enumerate() {
                     if cancel.is_cancelled() {
+                        finalize_deferred_as_stopped(&deferred_slowmode, 0);
                         return;
                     }
                     let seq = ((round - 1) as usize * per_round + *t_idx) as i64;
@@ -783,6 +835,7 @@ pub(super) async fn run_broadcast(
                     )
                     .await
                     {
+                        finalize_deferred_as_stopped(&deferred_slowmode, 0);
                         return;
                     }
 
@@ -825,6 +878,7 @@ pub(super) async fn run_broadcast(
                             })
                             .await
                             {
+                                finalize_deferred_as_stopped(&deferred_slowmode, 0);
                                 return;
                             }
                         }
@@ -994,7 +1048,19 @@ pub(super) async fn run_broadcast(
                                 &note,
                             );
                         }
-                        SendOutcome::Stopped => return,
+                        SendOutcome::Stopped => {
+                            mgr.record_item(
+                                &task_id,
+                                &key,
+                                seq,
+                                &target.account_label,
+                                &target_display,
+                                "未完成",
+                                "群发已手动停止，未发送",
+                            );
+                            finalize_deferred_as_stopped(&deferred_slowmode, 0);
+                            return;
+                        }
                         SendOutcome::SlowModeDeferred { wait_secs } => {
                             // 单群长慢速模式不阻塞整号：记入本轮末尾复查队列，立刻继续发送其余群组
                             mgr.record_item(
@@ -1168,6 +1234,7 @@ pub(super) async fn run_broadcast(
                     let pos = *pos;
                     let seq = *seq;
                     if cancel.is_cancelled() {
+                        finalize_deferred_as_stopped(&deferred_slowmode, d_idx);
                         return;
                     }
                     if eff_broadcast_limit > 0 {
@@ -1272,6 +1339,7 @@ pub(super) async fn run_broadcast(
                     )
                     .await
                     {
+                        finalize_deferred_as_stopped(&deferred_slowmode, d_idx);
                         return;
                     }
                     let target_info = {
@@ -1295,6 +1363,7 @@ pub(super) async fn run_broadcast(
                             })
                             .await
                         {
+                            finalize_deferred_as_stopped(&deferred_slowmode, d_idx);
                             return;
                         }
                     }
@@ -1441,7 +1510,10 @@ pub(super) async fn run_broadcast(
                                 &skip_note,
                             );
                         }
-                        SendOutcome::Stopped => return,
+                        SendOutcome::Stopped => {
+                            finalize_deferred_as_stopped(&deferred_slowmode, d_idx);
+                            return;
+                        }
                         SendOutcome::DefinitiveFailure { note, auto_left } => {
                             lock_or_recover(&excluded_targets).insert((
                                 aid.clone(),

@@ -169,8 +169,10 @@ fn shared_direct_client() -> AppResult<reqwest::Client> {
     }
 }
 
-/// 判断目标 URL 是否属于内网/容器内部服务（RFC1918 私网 IP、Docker Compose 无点服务名如 `ollama`/`n8n`/`one-api` 或 `.internal`/`.local`/`.lan` 域名），
-/// 此类地址在开启全局 Telegram 代理时必须直连绕过远端代理，避免 1Panel/Docker 同网段 AI 网关或内网 ERP Webhook 不可达。
+/// 判断目标 URL 是否应绕过全局海外 Telegram 代理直连：
+/// - 内网/容器内部服务（RFC1918 私网 IP、ULA IPv6、Docker Compose 无点服务名如 `ollama`/`n8n`/`one-api` 或 `.internal`/`.local`/`.lan` 域名）；
+/// - 国内主流办公告警 Webhook 网关（钉钉、企业微信、国内飞书），避免国内服务器经海外代理绕路抖动；
+/// - 其余公网目标（含 Discord / Slack / 国际 Lark / OpenAI / Telegram Bot API）均自动遵循全局代理配置。
 pub(crate) fn should_bypass_proxy_for_url(raw_url: &str) -> bool {
     let Ok(parsed) = Url::parse(raw_url.trim()) else {
         return false;
@@ -197,6 +199,10 @@ pub(crate) fn should_bypass_proxy_for_url(raw_url: &str) -> bool {
         || host.ends_with(".internal")
         || host.ends_with(".lan")
         || host.ends_with(".home.arpa")
+        || matches!(
+            host.as_str(),
+            "oapi.dingtalk.com" | "qyapi.weixin.qq.com" | "open.feishu.cn"
+        )
 }
 
 /// 按目标 URL 自动选择直连或全局代理客户端（内网/Docker 内部服务自动直连，公网 API 遵循全局代理设置）。
@@ -571,7 +577,6 @@ pub async fn send_notification(
         ));
     }
 
-    let direct_client = shared_direct_client()?;
     let now = now_str();
     let full_text = format!("【TG 控制台 · {title}】\n{body}\n时间：{now}");
     let mut delivered = Vec::new();
@@ -615,7 +620,11 @@ pub async fn send_notification(
                     })
                 };
 
-                match direct_client
+                // 按目标域名智能路由：内网与国内钉钉/企微/飞书直连，海外 Discord/Slack/Lark 自动遵循全局代理
+                let wh_client = build_http_client_for_url(settings, webhook)?;
+                let via_proxy =
+                    settings.proxy_mode == "proxy" && !should_bypass_proxy_for_url(webhook);
+                match wh_client
                     .post(webhook)
                     .timeout(Duration::from_secs(12))
                     .json(&payload)
@@ -629,7 +638,8 @@ pub async fn send_notification(
                         if let Some(logical_err) = inspect_webhook_logical_error(webhook, &body_bytes) {
                             errors.push(logical_err);
                         } else {
-                            delivered.push("Webhook 推送成功".to_string());
+                            let suffix = if via_proxy { "（经全局代理）" } else { "" };
+                            delivered.push(format!("Webhook 推送成功{suffix}"));
                         }
                     }
                     Ok(resp) => {

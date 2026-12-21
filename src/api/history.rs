@@ -1662,10 +1662,12 @@ pub async fn save_inbox_note(
             || raw_target.eq_ignore_ascii_case(&principal.username)
             || raw_target.eq_ignore_ascii_case(&prev_assignee)
         {
-            if raw_target.eq_ignore_ascii_case(&principal.username) {
+            if raw_target.is_empty() {
+                String::new()
+            } else if raw_target.eq_ignore_ascii_case(&principal.username) {
                 principal.username.clone()
             } else {
-                raw_target
+                prev_assignee.clone()
             }
         } else if raw_target.eq_ignore_ascii_case(&state.config.admin_username) {
             state.config.admin_username.clone()
