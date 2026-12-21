@@ -57,8 +57,9 @@ pub(crate) use relay_tasks::{
 };
 pub use warmup_tasks::{WarmupTaskConfig, prune_warmup_runs_for_accounts};
 #[cfg(test)]
-pub use warmup_tasks::{
-    record_warmup_success_and_maybe_graduate, should_count_warmup_account_success,
+pub(crate) use warmup_tasks::{
+    clean_channel_username, record_warmup_success_and_maybe_graduate,
+    should_count_warmup_account_success,
 };
 pub(crate) use warmup_tasks::resolve_warmup_account_ids;
 

@@ -221,21 +221,25 @@ fn default_p2p_messages() -> Vec<String> {
     ]
 }
 
-fn clean_channel_username(raw: &str) -> Option<String> {
-    let mut s = raw.trim();
-    if s.is_empty() {
+pub(crate) fn clean_channel_username(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    for prefix in ["https://t.me/", "http://t.me/", "t.me/", "@"] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            s = rest;
-        }
-    }
-    let uname = s.split(['/', '?', '#']).next().unwrap_or("").trim();
-    if uname.is_empty() || uname.starts_with('+') || uname.eq_ignore_ascii_case("joinchat") {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("/+") || lower.contains("joinchat/") || lower.contains("addlist/") {
         return None;
     }
-    Some(uname.to_string())
+    let uname = crate::telegram::history_ops::normalize_telegram_username_input(trimmed);
+    if uname.len() < 4
+        || uname.starts_with('+')
+        || uname.eq_ignore_ascii_case("joinchat")
+        || uname.eq_ignore_ascii_case("addlist")
+        || !uname.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    Some(uname)
 }
 
 /// 纯函数：将具备公开 `@username` 的账号列表随机两两配对，用于 P2P 互聊养号。
@@ -351,10 +355,15 @@ pub(super) async fn run_warmup(
     let settings = Arc::new(mgr.storage.get_settings().unwrap_or_default());
     let all_accounts = mgr.storage.list_accounts().unwrap_or_default();
     let acc_map = Arc::new(load_account_map(mgr));
-    let account_ids = if cfg.account_ids.is_empty() && !cfg.account_tags.is_empty() {
+    let account_ids = if !cfg.account_tags.is_empty() {
         resolve_warmup_account_ids(&cfg, &all_accounts)
     } else {
-        cfg.account_ids.clone()
+        let mut seen = HashSet::new();
+        cfg.account_ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+            .collect()
     };
     if account_ids.is_empty() {
         mgr.finish_worker(task, "异常结束", "当前无可养号的健康账号");
@@ -598,32 +607,51 @@ pub(super) async fn run_warmup(
 
             // 2. 可选浏览自身已加入群组（随机抽 1–3 个读消息并标记已读）
             if cfg_arc.browse_joined_groups && !cancel.is_cancelled() && !hit_flood_wait {
-                if let Ok(dialog_map) = load_dialog_map(&client, &cancel).await {
-                    let mut group_refs: Vec<_> = dialog_map
-                        .into_values()
-                        .filter(|(info, _)| !info.is_broadcast)
-                        .map(|(_, pref)| pref)
-                        .collect();
-                    group_refs.shuffle(&mut rand::rng());
-                    let take_n = rand::rng().random_range(1..=3).min(group_refs.len());
-                    for pref in group_refs.into_iter().take(take_n) {
-                        if cancel.is_cancelled() {
-                            break;
+                match load_dialog_map(&client, &cancel).await {
+                    Ok(dialog_map) => {
+                        let mut group_refs: Vec<_> = dialog_map
+                            .into_values()
+                            .filter(|(info, _)| !info.is_broadcast)
+                            .map(|(_, pref)| pref)
+                            .collect();
+                        group_refs.shuffle(&mut rand::rng());
+                        let take_n = rand::rng().random_range(1..=3).min(group_refs.len());
+                        for pref in group_refs.into_iter().take(take_n) {
+                            if cancel.is_cancelled() {
+                                break;
+                            }
+                            let mut iter = client.iter_messages(pref).limit(3);
+                            let mut saw = false;
+                            while let Ok(Ok(Some(_))) =
+                                tokio::time::timeout(Duration::from_secs(10), iter.next()).await
+                            {
+                                saw = true;
+                            }
+                            if saw && mark_dialog_read(&client, pref).await.is_ok() {
+                                group_read_ok += 1;
+                            }
+                            let pause_ms = rand::rng().random_range(1200..=3000);
+                            tokio::select! {
+                                _ = cancel.cancelled() => break,
+                                _ = tokio::time::sleep(Duration::from_millis(pause_ms)) => {}
+                            }
                         }
-                        let mut iter = client.iter_messages(pref).limit(3);
-                        let mut saw = false;
-                        while let Ok(Ok(Some(_))) =
-                            tokio::time::timeout(Duration::from_secs(10), iter.next()).await
-                        {
-                            saw = true;
-                        }
-                        if saw && mark_dialog_read(&client, pref).await.is_ok() {
-                            group_read_ok += 1;
-                        }
-                        let pause_ms = rand::rng().random_range(1200..=3000);
-                        tokio::select! {
-                            _ = cancel.cancelled() => break,
-                            _ = tokio::time::sleep(Duration::from_millis(pause_ms)) => {}
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if matches!(
+                            crate::tasks::classify_runtime_issue_from_note(&msg),
+                            Some(
+                                crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                    | crate::tasks::AccountRuntimeIssue::Frozen
+                            )
+                        ) {
+                            lease.invalidate().await;
+                            mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
+                            lock_or_recover(&discovered_usernames).remove(&acc.id);
+                            hit_auth_invalid = true;
+                            hit_flood_wait = true;
+                            notes.push(format!("浏览已加群: {msg}"));
                         }
                     }
                 }
@@ -647,41 +675,52 @@ pub(super) async fn run_warmup(
 
             // 3. 可选向自身收藏夹发送一条 Spintax 日常备忘
             if cfg_arc.save_note_to_self && !cancel.is_cancelled() && !hit_flood_wait {
-                if let Ok(Ok(me)) =
-                    tokio::time::timeout(Duration::from_secs(12), client.get_me()).await
-                {
-                    if let Ok(Ok(Some(self_ref))) =
-                        tokio::time::timeout(Duration::from_secs(10), me.to_ref()).await
-                    {
-                        let pool = if cfg_arc.self_messages.is_empty() {
-                            vec!["{今日签到|每日保活|日常记录} · {OK|正常|备忘}".to_string()]
-                        } else {
-                            cfg_arc.self_messages.clone()
-                        };
-                        let raw_text = &pool[rand::rng().random_range(0..pool.len())];
-                        let text = render_spintax(raw_text);
-                        match tokio::time::timeout(
-                            Duration::from_secs(15),
-                            client.send_message(self_ref, InputMessage::new().text(text)),
-                        )
-                        .await
+                match tokio::time::timeout(Duration::from_secs(12), client.get_me()).await {
+                    Ok(Ok(me)) => {
+                        if let Ok(Ok(Some(self_ref))) =
+                            tokio::time::timeout(Duration::from_secs(10), me.to_ref()).await
                         {
-                            Ok(Ok(_)) => note_ok = true,
-                            Ok(Err(e)) => {
-                                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
-                                    let msg = safe_invocation_error(&e);
-                                    lease.invalidate().await;
-                                    mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
-                                    lock_or_recover(&discovered_usernames).remove(&acc.id);
-                                    hit_auth_invalid = true;
-                                    notes.push(format!("收藏夹: {msg}"));
-                                } else if let Some(wk) = extract_wait_error(&e) {
-                                    mgr.limiter.defer(&acc.id, "saved_messages", wk);
+                            let pool = if cfg_arc.self_messages.is_empty() {
+                                vec!["{今日签到|每日保活|日常记录} · {OK|正常|备忘}".to_string()]
+                            } else {
+                                cfg_arc.self_messages.clone()
+                            };
+                            let raw_text = &pool[rand::rng().random_range(0..pool.len())];
+                            let text = render_spintax(raw_text);
+                            match tokio::time::timeout(
+                                Duration::from_secs(15),
+                                client.send_message(self_ref, InputMessage::new().text(text)),
+                            )
+                            .await
+                            {
+                                Ok(Ok(_)) => note_ok = true,
+                                Ok(Err(e)) => {
+                                    if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                                        let msg = safe_invocation_error(&e);
+                                        lease.invalidate().await;
+                                        mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
+                                        lock_or_recover(&discovered_usernames).remove(&acc.id);
+                                        hit_auth_invalid = true;
+                                        notes.push(format!("收藏夹: {msg}"));
+                                    } else if let Some(wk) = extract_wait_error(&e) {
+                                        mgr.limiter.defer(&acc.id, "saved_messages", wk);
+                                    }
                                 }
+                                Err(_) => {}
                             }
-                            Err(_) => {}
                         }
                     }
+                    Ok(Err(e)) => {
+                        if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                            let msg = safe_invocation_error(&e);
+                            lease.invalidate().await;
+                            mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
+                            lock_or_recover(&discovered_usernames).remove(&acc.id);
+                            hit_auth_invalid = true;
+                            notes.push(format!("收藏夹: {msg}"));
+                        }
+                    }
+                    Err(_) => {}
                 }
             }
 
@@ -789,6 +828,12 @@ pub(super) async fn run_warmup(
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let pairs = build_p2p_pairs(eligible);
+        // 校准任务总数为实际账号数 + 实际可配对互聊组数，防止部分账号无公开用户名时进度条卡在 < 100%
+        {
+            let mut t = lock_or_recover(&task_lock);
+            t.total = account_ids.len() + pairs.len();
+            mgr.save_task_snapshot(&mut t);
+        }
         let p2p_pool = if cfg.p2p_messages.is_empty() {
             default_p2p_messages()
         } else {
@@ -844,52 +889,65 @@ pub(super) async fn run_warmup(
 
             let mut p2p_cancelled = false;
             // A -> B（带模拟打字状态与超时护栏）
-            if let Ok(Ok(Some(peer_b))) = tokio::time::timeout(
+            match tokio::time::timeout(
                 Duration::from_secs(15),
                 client_a.resolve_username(&uname_b),
             )
             .await
             {
-                if let Ok(Ok(Some(ref_b))) =
-                    tokio::time::timeout(Duration::from_secs(10), peer_b.to_ref()).await
-                {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        client_a.invoke(&tl::functions::messages::SetTyping {
-                            peer: ref_b.into(),
-                            top_msg_id: None,
-                            action: tl::enums::SendMessageAction::SendMessageTypingAction,
-                        }),
-                    )
-                    .await;
-                    let typing_ms = rand::rng().random_range(1500..=3200);
-                    tokio::select! {
-                        _ = cancel.cancelled() => { p2p_cancelled = true; }
-                        _ = tokio::time::sleep(Duration::from_millis(typing_ms)) => {}
-                    }
-                    if !p2p_cancelled {
-                        let msg_a = render_spintax(&p2p_pool[rand::rng().random_range(0..p2p_pool.len())]);
-                        match tokio::time::timeout(
-                            Duration::from_secs(15),
-                            client_a.send_message(ref_b, InputMessage::new().text(msg_a)),
+                Ok(Ok(Some(peer_b))) => {
+                    if let Ok(Ok(Some(ref_b))) =
+                        tokio::time::timeout(Duration::from_secs(10), peer_b.to_ref()).await
+                    {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            client_a.invoke(&tl::functions::messages::SetTyping {
+                                peer: ref_b.into(),
+                                top_msg_id: None,
+                                action: tl::enums::SendMessageAction::SendMessageTypingAction,
+                            }),
                         )
-                        .await
-                        {
-                            Ok(Ok(_)) => exchanged += 1,
-                            Ok(Err(e)) => {
-                                let err_msg = safe_invocation_error(&e);
-                                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
-                                    lease_a.invalidate().await;
-                                    mgr.record_account_runtime_issue_from_note(&acc_a.id, &err_msg);
-                                } else if let Some(wk) = extract_wait_error(&e) {
-                                    mgr.limiter.defer(&acc_a.id, &uname_b, wk);
+                        .await;
+                        let typing_ms = rand::rng().random_range(1500..=3200);
+                        tokio::select! {
+                            _ = cancel.cancelled() => { p2p_cancelled = true; }
+                            _ = tokio::time::sleep(Duration::from_millis(typing_ms)) => {}
+                        }
+                        if !p2p_cancelled {
+                            let msg_a = render_spintax(&p2p_pool[rand::rng().random_range(0..p2p_pool.len())]);
+                            match tokio::time::timeout(
+                                Duration::from_secs(15),
+                                client_a.send_message(ref_b, InputMessage::new().text(msg_a)),
+                            )
+                            .await
+                            {
+                                Ok(Ok(_)) => exchanged += 1,
+                                Ok(Err(e)) => {
+                                    let err_msg = safe_invocation_error(&e);
+                                    if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                                        lease_a.invalidate().await;
+                                        mgr.record_account_runtime_issue_from_note(&acc_a.id, &err_msg);
+                                    } else if let Some(wk) = extract_wait_error(&e) {
+                                        mgr.limiter.defer(&acc_a.id, &uname_b, wk);
+                                    }
+                                    err_detail = err_msg;
                                 }
-                                err_detail = err_msg;
+                                Err(_) => err_detail = "发送超时".into(),
                             }
-                            Err(_) => err_detail = "发送超时".into(),
                         }
                     }
                 }
+                Ok(Err(e)) => {
+                    let err_msg = safe_invocation_error(&e);
+                    if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                        lease_a.invalidate().await;
+                        mgr.record_account_runtime_issue_from_note(&acc_a.id, &err_msg);
+                    } else if let Some(wk) = extract_wait_error(&e) {
+                        mgr.limiter.defer(&acc_a.id, &uname_b, wk);
+                    }
+                    err_detail = err_msg;
+                }
+                _ => {}
             }
 
             // B 收到后停留 2–4 秒，标记已读并带打字态回复 A
@@ -986,7 +1044,11 @@ pub(super) async fn run_warmup(
             }
 
             if exchanged >= 1 {
-                let note = format!("双向自然互聊完成（往返 {exchanged} 条 · 已标已读）");
+                let note = if exchanged >= 2 {
+                    format!("双向自然互聊完成（往返 {exchanged} 条 · 已标已读）")
+                } else {
+                    "单向问候已发出（对方回复未送达）".to_string()
+                };
                 mgr.record_item(
                     &task_id,
                     &pkey,

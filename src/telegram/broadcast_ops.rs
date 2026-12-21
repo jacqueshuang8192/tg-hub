@@ -272,10 +272,17 @@ pub async fn resolve_forward_source(
             .ok_or_else(|| {
                 AppError::bad_request("无法读取该频道，请确认链接以及当前账号的访问权限")
             })?;
-            if let grammers_client::peer::Peer::Channel(ref ch) = peer {
-                if ch.raw.noforwards {
-                    return Err(AppError::bad_request("该来源频道已开启内容保护，禁止转发"));
-                }
+            let protected = match &peer {
+                grammers_client::peer::Peer::Channel(ch) => ch.raw.noforwards,
+                grammers_client::peer::Peer::Group(g) => match &g.raw {
+                    tl::enums::Chat::Channel(ch) => ch.noforwards,
+                    tl::enums::Chat::Chat(ch) => ch.noforwards,
+                    _ => false,
+                },
+                _ => false,
+            };
+            if protected {
+                return Err(AppError::bad_request("该来源频道/群组已开启内容保护，禁止转发"));
             }
             let pref = tokio::time::timeout(Duration::from_secs(10), peer.to_ref())
                 .await

@@ -244,8 +244,8 @@ pub async fn check_account_restriction(
                     .map(|s| s.eq_ignore_ascii_case("spambot"))
                     .unwrap_or(false) =>
         {
-            match u.to_ref().await {
-                Ok(Some(r)) => r,
+            match tokio::time::timeout(Duration::from_secs(10), u.to_ref()).await {
+                Ok(Ok(Some(r))) => r,
                 _ => {
                     return RestrictionCheckResult {
                         status: "检测失败".into(),
@@ -463,7 +463,7 @@ fn parse_month_name(token: &str) -> Option<u32> {
         "sep" | "sept" | "september" | "сен" | "сент" | "сентября" => Some(9),
         "oct" | "october" | "окт" | "октября" => Some(10),
         "nov" | "november" | "ноя" | "ноября" => Some(11),
-        "dec" | "decimal" | "december" | "дек" | "декабря" => Some(12),
+        "dec" | "december" | "дек" | "декабря" => Some(12),
         _ => None,
     }
 }
@@ -597,8 +597,12 @@ pub fn classify_spambot_reply_detailed(raw: &str) -> (String, String, String) {
         "good news, no limits are currently applied",
         "your account is free as a bird",
         "no limits are currently applied to your account",
+        "ваш аккаунт свободен от каких-либо ограничений",
+        "хорошие новости",
+        "ограничений не наложено",
         "好消息",
         "目前没有任何限制",
+        "目前沒有任何限制",
         "自由",
     ];
     if free_markers.iter().any(|m| norm.contains(m)) {
@@ -612,15 +616,28 @@ pub fn classify_spambot_reply_detailed(raw: &str) -> (String, String, String) {
     let perm_markers = [
         "permanently limited",
         "account is limited indefinitely",
+        "your account is frozen",
+        "account has been frozen",
+        "ограничен навсегда",
+        "бессрочные ограничения",
+        "аккаунт заморожен",
         "永久限制",
         "无限期限制",
+        "無限期限制",
+        "账号已被冻结",
+        "帳號已被凍結",
     ];
     if perm_markers.iter().any(|m| norm.contains(m)) {
-        return (
-            "永久受限".into(),
-            "账号被 @SpamBot 标记为永久/无限期限制".into(),
-            String::new(),
-        );
+        let note = if norm.contains("frozen")
+            || norm.contains("заморожен")
+            || norm.contains("冻结")
+            || norm.contains("凍結")
+        {
+            "账号被 @SpamBot 标记为冻结/永久限制"
+        } else {
+            "账号被 @SpamBot 标记为永久/无限期限制"
+        };
+        return ("永久受限".into(), note.into(), String::new());
     }
 
     let limited_markers = [
@@ -632,10 +649,19 @@ pub fn classify_spambot_reply_detailed(raw: &str) -> (String, String, String) {
         "automatically removed on",
         "unfortunately",
         "some actions can trigger",
+        "на ваш аккаунт наложены ограничения",
+        "ограничения будут автоматически сняты",
+        "к сожалению",
+        "вы не можете писать",
+        "только взаимным контактам",
         "账号目前受到限制",
+        "帳號目前受到限制",
         "只能给双向联系人",
+        "只能給雙向聯絡人",
         "无法向陌生人",
+        "無法向陌生人",
         "限制将于",
+        "限制將於",
     ];
     if limited_markers.iter().any(|m| norm.contains(m)) {
         let until = parse_spambot_release_until(raw).unwrap_or_default();
@@ -940,58 +966,65 @@ where
 
     let mut any_failed = false;
 
-    // 1. Pre-check target username if requested (before modifying any field)
+    // 1. Pre-check target username if requested (before modifying any field);
+    //    skip if the account already owns the exact target username so retries/re-runs don't falsely fail with USERNAME_OCCUPIED.
     let target_username = plan
         .usernames
         .get(&account.id)
         .map(|s| s.trim().trim_start_matches('@').to_string())
         .filter(|s| !s.is_empty());
+    let already_same_username = target_username.as_deref().is_some_and(|u| {
+        let cur = account.username.trim().trim_start_matches('@');
+        !cur.is_empty() && cur.eq_ignore_ascii_case(u)
+    });
 
     if let Some(ref uname) = target_username {
-        if cancel.is_cancelled() {
-            emit("用户名检测", "已停止", "已停止");
-            return (None, false);
-        }
-        let wres = request_with_wait(
-            limiter,
-            &account.id,
-            &format!("profile_chk_uname:{uname}"),
-            cancel,
-            |_, _| {},
-            || {
-                let c = client.clone();
-                let u = uname.clone();
-                async move {
-                    c.invoke(&tl::functions::account::CheckUsername { username: u })
-                        .await
-                }
-            },
-        )
-        .await;
-        match wres {
-            Ok(true) => {}
-            Ok(false) => {
-                emit(
-                    "用户名检测",
-                    "失败",
-                    "用户名已不可用，请重新生成并检测；本账号未修改",
-                );
-                return (None, true);
-            }
-            Err(WaitOutcome::Stopped) => {
+        if !already_same_username {
+            if cancel.is_cancelled() {
                 emit("用户名检测", "已停止", "已停止");
                 return (None, false);
             }
-            Err(WaitOutcome::Error(e)) => {
-                if is_auth_invalid_error(&e) || crate::error::is_account_frozen_error(&e) {
-                    lease.invalidate().await;
+            let wres = request_with_wait(
+                limiter,
+                &account.id,
+                &format!("profile_chk_uname:{uname}"),
+                cancel,
+                |_, _| {},
+                || {
+                    let c = client.clone();
+                    let u = uname.clone();
+                    async move {
+                        c.invoke(&tl::functions::account::CheckUsername { username: u })
+                            .await
+                    }
+                },
+            )
+            .await;
+            match wres {
+                Ok(true) => {}
+                Ok(false) => {
+                    emit(
+                        "用户名检测",
+                        "失败",
+                        "用户名已不可用，请重新生成并检测；本账号未修改",
+                    );
+                    return (None, true);
                 }
-                emit(
-                    "用户名检测",
-                    "失败",
-                    &format!("{}；本账号未修改", safe_invocation_error(&e)),
-                );
-                return (None, true);
+                Err(WaitOutcome::Stopped) => {
+                    emit("用户名检测", "已停止", "已停止");
+                    return (None, false);
+                }
+                Err(WaitOutcome::Error(e)) => {
+                    if is_auth_invalid_error(&e) || crate::error::is_account_frozen_error(&e) {
+                        lease.invalidate().await;
+                    }
+                    emit(
+                        "用户名检测",
+                        "失败",
+                        &format!("{}；本账号未修改", safe_invocation_error(&e)),
+                    );
+                    return (None, true);
+                }
             }
         }
     }
@@ -1251,39 +1284,48 @@ where
 
     // 5. Update username
     if let Some(ref uname) = target_username {
-        if cancel.is_cancelled() {
-            emit("用户名", "已停止", "已停止；已完成的修改仍然生效");
-            return (None, any_failed);
-        }
-        emit("用户名", "执行中", "正在修改用户名");
-        let wres = request_with_wait(
-            limiter,
-            &account.id,
-            &format!("profile_uname:{uname}"),
-            cancel,
-            |_, _| {},
-            || {
-                let c = client.clone();
-                let u = uname.clone();
-                async move {
-                    c.invoke(&tl::functions::account::UpdateUsername { username: u })
-                        .await
-                }
-            },
-        )
-        .await;
-        match wres {
-            Ok(_) => emit("用户名", "成功", &format!("已修改为 @{uname}")),
-            Err(WaitOutcome::Stopped) => {
+        if already_same_username {
+            emit("用户名", "成功", &format!("当前已为 @{uname}（无需重复修改）"));
+        } else {
+            if cancel.is_cancelled() {
                 emit("用户名", "已停止", "已停止；已完成的修改仍然生效");
                 return (None, any_failed);
             }
-            Err(WaitOutcome::Error(e)) => {
-                any_failed = true;
-                emit("用户名", "失败", &safe_invocation_error(&e));
-                if is_auth_invalid_error(&e) || crate::error::is_account_frozen_error(&e) {
-                    lease.invalidate().await;
-                    return (None, true);
+            emit("用户名", "执行中", "正在修改用户名");
+            let wres = request_with_wait(
+                limiter,
+                &account.id,
+                &format!("profile_uname:{uname}"),
+                cancel,
+                |_, _| {},
+                || {
+                    let c = client.clone();
+                    let u = uname.clone();
+                    async move {
+                        c.invoke(&tl::functions::account::UpdateUsername { username: u })
+                            .await
+                    }
+                },
+            )
+            .await;
+            match wres {
+                Ok(_) => emit("用户名", "成功", &format!("已修改为 @{uname}")),
+                Err(WaitOutcome::Stopped) => {
+                    emit("用户名", "已停止", "已停止；已完成的修改仍然生效");
+                    return (None, any_failed);
+                }
+                Err(WaitOutcome::Error(InvocationError::Rpc(ref rpc)))
+                    if rpc.name == "USERNAME_NOT_MODIFIED" =>
+                {
+                    emit("用户名", "成功", &format!("当前已为 @{uname}（无需重复修改）"));
+                }
+                Err(WaitOutcome::Error(e)) => {
+                    any_failed = true;
+                    emit("用户名", "失败", &safe_invocation_error(&e));
+                    if is_auth_invalid_error(&e) || crate::error::is_account_frozen_error(&e) {
+                        lease.invalidate().await;
+                        return (None, true);
+                    }
                 }
             }
         }

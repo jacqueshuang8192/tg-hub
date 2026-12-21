@@ -22268,3 +22268,62 @@ fn test_round128_pyrogram_sessions_ipv6_dc_tdata_peer_ref_and_deeplinks() {
         "SupportBot"
     );
 }
+
+#[test]
+fn test_round129_warmup_channel_parser_and_multilingual_spambot_classifier() {
+    use crate::tasks::workers::clean_channel_username;
+    use crate::telegram::account_ops::{
+        classify_spambot_reply_detailed, parse_spambot_release_until_with_offset,
+    };
+
+    // 1. 养号公开频道清洗支持 t.me/s/ 预览链、大写 HTTPS、telegram.me、tg://resolve?domain=，拒绝邀请链与过短名
+    assert_eq!(
+        clean_channel_username("https://t.me/s/TelegramNews/102"),
+        Some("TelegramNews".into())
+    );
+    assert_eq!(
+        clean_channel_username("HTTPS://WWW.TELEGRAM.ME/durov"),
+        Some("durov".into())
+    );
+    assert_eq!(
+        clean_channel_username("tg://resolve?domain=@crypto_daily"),
+        Some("crypto_daily".into())
+    );
+    assert_eq!(clean_channel_username("https://t.me/+AbCdEfGh123"), None);
+    assert_eq!(clean_channel_username("https://t.me/joinchat/XYZ"), None);
+    assert_eq!(clean_channel_username("https://t.me/addlist/FolderSlug"), None);
+    assert_eq!(clean_channel_username("https://t.me/ab"), None);
+
+    // 2. @SpamBot 俄语 / 繁体中文 / 冻结回复分类全覆盖（含俄文月份自动提取解限时间）
+    let (st_ru_free, _, _) =
+        classify_spambot_reply_detailed("Ваш аккаунт свободен от каких-либо ограничений.");
+    assert_eq!(st_ru_free, "正常");
+
+    let ru_temp =
+        "К сожалению, на Ваш аккаунт наложены ограничения. Ограничения будут автоматически сняты 15 апр 2026, 14:30 UTC.";
+    let (st_ru_lim, note_ru_lim, until_ru_lim) = classify_spambot_reply_detailed(ru_temp);
+    assert_eq!(st_ru_lim, "双向受限");
+    assert!(!until_ru_lim.is_empty());
+    assert!(note_ru_lim.contains("自动解除"));
+    assert_eq!(
+        parse_spambot_release_until_with_offset(ru_temp, 0),
+        Some("2026-04-15 14:30".into())
+    );
+
+    let (st_ru_perm, _, _) =
+        classify_spambot_reply_detailed("Ваш аккаунт ограничен навсегда из-за нарушений.");
+    assert_eq!(st_ru_perm, "永久受限");
+
+    let (st_frozen, note_frozen, _) = classify_spambot_reply_detailed(
+        "Your account has been frozen due to suspicious activity.",
+    );
+    assert_eq!(st_frozen, "永久受限");
+    assert!(note_frozen.contains("冻结"));
+
+    let (st_tc_free, _, _) = classify_spambot_reply_detailed("您的帳號目前沒有任何限制。");
+    assert_eq!(st_tc_free, "正常");
+
+    let (st_tc_lim, _, _) =
+        classify_spambot_reply_detailed("您的帳號目前受到限制，只能給雙向聯絡人傳送訊息。");
+    assert_eq!(st_tc_lim, "双向受限");
+}
