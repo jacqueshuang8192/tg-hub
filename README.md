@@ -20,8 +20,9 @@
 ```text
 tg-panel-rs/
 ├── Dockerfile                    # 多阶段构建（pnpm frozen-lockfile + Rust release + gosu 权限入口）
-├── docker-compose.yml            # 单容器默认编排（内置 SQLite）
-├── docker-compose.mysql.yml      # 可选叠加编排（MySQL 8.4 + InnoDB utf8mb4）
+├── docker-compose.yml            # 1Panel 生产编排（直拉 GHCR 镜像 + 1panel-network + 对接自建 MySQL / 可选 SQLite）
+├── .env.example                  # 1Panel / Docker Compose 环境变量模板
+├── DEPLOY_1PANEL.md              # 1Panel 面板生产部署、OpenResty 反代与排障指南
 ├── src/                          # Rust 服务端源码（Axum + Tokio + grammers 0.12）
 │   ├── main.rs                   # 服务启动、组件装配与优雅停机入口
 │   ├── config.rs                 # 环境变量配置、数据目录规划与上传路径沙箱校验
@@ -74,39 +75,29 @@ tg-panel-rs/
         └── views/                # 控制台核心业务页面（含 AutoReplyView / LeadScrapeView / WarmupView 等）
 ```
 
-## 快速部署（Docker Compose）
+## 快速部署（1Panel / Docker Compose + GHCR 镜像）
 
-### 方式一：默认内置 SQLite（零依赖，单容器）
+仓库默认提供面向 **1Panel** 适配的 [`docker-compose.yml`](docker-compose.yml) 与 [`.env.example`](.env.example)，直接拉取 GitHub Actions 自动构建的 GHCR 镜像 `ghcr.io/jacqueshuang8192/tg-hub:latest`，零源码、零本地编译，并默认接入 `1panel-network` 对接你自建的 MySQL / MariaDB（完整 1Panel 面板与 OpenResty 反代配置详见 [`DEPLOY_1PANEL.md`](DEPLOY_1PANEL.md)）。
+
+### 方式一：1Panel 面板一键编排（推荐，对接 1Panel 自建 MySQL）
+
+1. 在 1Panel **「应用商店」** 安装 MySQL / MariaDB，创建 `utf8mb4` 数据库（如 `tg_panel`）并允许 `%` 或 Docker 网段访问。
+2. 进入 1Panel **「容器 → 编排 → 创建编排」**：
+   - **编排内容** 直接粘贴 [`docker-compose.yml`](docker-compose.yml)；
+   - **环境变量** 粘贴 [`.env.example`](.env.example)，修改 `ADMIN_PASSWORD` 与 `MYSQL_HOST`（填 1Panel MySQL 容器名，如 `1Panel-mysql-xxxx`）、`MYSQL_USER`、`MYSQL_PASSWORD`、`MYSQL_DATABASE`。
+3. 点击确认即可自动拉取 `ghcr.io/jacqueshuang8192/tg-hub:latest` 并初始化全部 19 张 `InnoDB utf8mb4` 业务表（若想使用内置 SQLite，将 `MYSQL_HOST` 留空即可）。
+
+### 方式二：命令行 Docker Compose 启动
 
 ```bash
+# 若当前服务器未安装 1Panel，先创建共享网络（1Panel 环境已自带，跳过此步）
+docker network create 1panel-network 2>/dev/null || true
+
 cp .env.example .env
-# 编辑 .env，务必修改 ADMIN_PASSWORD
+# 编辑 .env，务必修改 ADMIN_PASSWORD 以及自建 MySQL 连接信息（留空 MYSQL_HOST 则用内置 SQLite）
 vim .env
 
-docker compose up -d --build
-```
-
-### 方式二：连接外部 MySQL / MariaDB（如云 RDS 或宿主机 MySQL）
-
-1. 先在目标 MySQL 中创建空库（建议 `utf8mb4`）：
-   ```sql
-   CREATE DATABASE IF NOT EXISTS tg_panel CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-   ```
-2. 在 `.env` 中配置 `DATABASE_URL`（支持 `mysql://` 或 `mariadb://`，也可以拆分配置 `MYSQL_HOST` / `MYSQL_PORT` / `MYSQL_USER` / `MYSQL_PASSWORD` / `MYSQL_DATABASE`）：
-   ```env
-   DATABASE_URL=mysql://tgpanel:your_password@127.0.0.1:3306/tg_panel
-   ```
-3. 启动容器即可自动完成全部 19 张 `InnoDB utf8mb4` 业务表的建表与索引初始化：
-   ```bash
-   docker compose up -d --build
-   ```
-
-### 方式三：使用内置 MySQL 8.4 容器一键编排
-
-```bash
-cp .env.example .env
-# 编辑 .env 设置 ADMIN_PASSWORD 及可选的 MYSQL_PASSWORD / MYSQL_ROOT_PASSWORD
-docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d --build
+docker compose pull && docker compose up -d
 ```
 
 ### 从本地 SQLite 一键迁移至 MySQL

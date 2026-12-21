@@ -1,47 +1,86 @@
+# ==============================================================================
+# TG-Hub (tg-panel-rs) — 1Panel 生产编排文件
+# ------------------------------------------------------------------------------
+# 特性：
+# 1. 直接拉取 GitHub Actions 自动构建发布的 GHCR 镜像（零源码、零本地编译）
+# 2. 接入 1Panel 共享网络 (1panel-network)，直连 1Panel 应用商店自建 MySQL / MariaDB
+#    （同时支持宿主机 MySQL、云 RDS，或留空 MYSQL_HOST 自动回退内置 SQLite）
+# 3. 兼容 1Panel「容器 → 编排」直接粘贴 YAML + 环境变量(.env) 一键部署与拉取更新
+#
+# 快速使用（1Panel）：
+#   1. 在 1Panel「应用商店」安装 MySQL 8.x/MariaDB 并创建 utf8mb4 库（如 tg_panel）
+#   2. 进入 1Panel「容器 → 编排 → 创建编排」，粘贴本文件，并在「环境变量」栏粘贴修改后的 .env.example
+#   3. 启动后在 1Panel「网站 → 反向代理」将域名反代到 http://127.0.0.1:8080（详见 DEPLOY_1PANEL.md）
+# ==============================================================================
+
 services:
   tg-panel:
-    # 默认直接拉取 GitHub Actions 自动构建的 GHCR 镜像；如需本地源码编译请执行 docker compose up -d --build
+    # 使用 GitHub Container Registry 预构建镜像（可用标签：latest / main / v0.5.0 / sha-xxxxxxx）
     image: "${TG_PANEL_IMAGE:-ghcr.io/jacqueshuang8192/tg-hub:latest}"
-    build:
-      context: .
-      dockerfile: Dockerfile
-    container_name: tg-panel-rs
+    container_name: "${CONTAINER_NAME:-tg-panel-rs}"
     restart: unless-stopped
-    # 预留 20 秒优雅停机窗口（匹配服务端 10 秒任务收尾 + SSE 即时断开 + SQLite WAL 落盘），防止默认 10 秒即被 SIGKILL
+    # 预留 20 秒优雅停机窗口（等待任务断点落盘、SSE 主动断开与数据库刷盘）
     stop_grace_period: 20s
     ports:
-      # 默认仅绑定本机回环 127.0.0.1，配合 1Panel OpenResty / Nginx 反向代理更安全；
-      # 如需无反代直接通过公网 IP:8080 访问，请在 .env 中设置 BIND_HOST=0.0.0.0
-      - "${BIND_HOST:-127.0.0.1}:${PORT:-8080}:8080"
+      # 默认仅监听 127.0.0.1，配合 1Panel OpenResty 反向代理与 HTTPS 更安全；
+      # 如需无反代直接通过 http://服务器IP:8080 访问，请在环境变量中设置 BIND_HOST=0.0.0.0
+      - "${BIND_HOST:-127.0.0.1}:${HOST_PORT:-8080}:8080"
     environment:
+      # ----- 基础服务配置 -----
       HOST: "0.0.0.0"
       PORT: "8080"
       DATA_DIR: "/data"
       TZ: "${TZ:-Asia/Shanghai}"
+      RUST_LOG: "${RUST_LOG:-tg_panel_rs=info,tower_http=info}"
+
+      # ----- 管理员账号与安全设置 -----
       ADMIN_USERNAME: "${ADMIN_USERNAME:-admin}"
+      # 公网部署务必修改为 12 位以上强密码（保留默认占位值时后台会持续发出弱口令警告）
       ADMIN_PASSWORD: "${ADMIN_PASSWORD:-change_me_strong_password}"
-      # Optional: MySQL / MariaDB connection string (leave empty to use embedded SQLite under /data)
-      # Example: mysql://tgpanel:secret@127.0.0.1:3306/tg_panel
-      DATABASE_URL: "${DATABASE_URL:-}"
+      # 可选：自定义 16 位以上 JWT 签名密钥（留空则自动生成并持久化在 /data/.jwt_secret）
+      JWT_SECRET: "${JWT_SECRET:-}"
+      SESSION_TTL_HOURS: "${SESSION_TTL_HOURS:-168}"
+      # 通过 1Panel OpenResty 配置 HTTPS 域名访问后请设为 true；纯 HTTP 临时访问保持 false
+      COOKIE_SECURE: "${COOKIE_SECURE:-false}"
+      # 经由 1Panel OpenResty / Nginx 反向代理访问时保持 true（无反代直连公网 IP 时改 false）
+      TRUST_PROXY: "${TRUST_PROXY:-true}"
+      UPLOAD_LIMIT_MB: "${UPLOAD_LIMIT_MB:-50}"
+
+      # ----- 自建 MySQL / MariaDB 连接配置（推荐使用拆分项，密码含特殊字符自动 URL 编码）-----
+      # 1) 1Panel 应用商店 MySQL：填容器名（如 1Panel-mysql-xxxx 或 mysql，需同在 1panel-network）
+      # 2) 宿主机直接安装的 MySQL：填 host.docker.internal（需 MySQL 监听非仅 127.0.0.1 并放行 Docker 网段）
+      # 3) 外部云数据库 / RDS：填内网或公网域名/IP
+      # 4) 留空则自动使用 /data 下的内置 SQLite
       MYSQL_HOST: "${MYSQL_HOST:-}"
       MYSQL_PORT: "${MYSQL_PORT:-3306}"
       MYSQL_USER: "${MYSQL_USER:-}"
       MYSQL_PASSWORD: "${MYSQL_PASSWORD:-}"
-      MYSQL_DATABASE: "${MYSQL_DATABASE:-}"
-      # Optional: set fixed JWT signing secret (auto-generated in /data/.jwt_secret if omitted)
-      JWT_SECRET: "${JWT_SECRET:-}"
-      SESSION_TTL_HOURS: "${SESSION_TTL_HOURS:-168}"
-      COOKIE_SECURE: "${COOKIE_SECURE:-false}"
-      TRUST_PROXY: "${TRUST_PROXY:-false}"
-      UPLOAD_LIMIT_MB: "${UPLOAD_LIMIT_MB:-50}"
-      RUST_LOG: "${RUST_LOG:-tg_panel_rs=info,tower_http=info}"
+      MYSQL_DATABASE: "${MYSQL_DATABASE:-tg_panel}"
+      # 可选：完整连接串（若填写则优先于上方 MYSQL_* 拆分变量；支持 mysql:// 或 mariadb://）
+      DATABASE_URL: "${DATABASE_URL:-}"
     volumes:
-      - ./data:/data
+      # 即使启用外部 MySQL，仍必须持久化 /data（用于保存 sessions/、manual_masters/、uploads/、backups/ 与 .jwt_secret）
+      - "${HOST_DATA_DIR:-./data}:/data"
     extra_hosts:
+      # 允许容器通过 host.docker.internal 访问宿主机自建 MySQL 或宿主机代理（Mihomo/Clash/Sing-box 等）
       - "host.docker.internal:host-gateway"
-    # 限制单容器标准输出日志体积，防止 7×24 长期挂机占满宿主机磁盘
+    networks:
+      - 1panel-network
+    healthcheck:
+      test: ["CMD", "curl", "--max-time", "4", "-fsS", "http://127.0.0.1:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     logging:
       driver: "json-file"
       options:
         max-size: "20m"
         max-file: "3"
+
+networks:
+  1panel-network:
+    # 1Panel 默认共享网络（安装 MySQL / OpenResty 时由 1Panel 自动创建）；
+    # 若使用自定义网络名可通过环境变量 PANEL_NETWORK 覆盖
+    name: "${PANEL_NETWORK:-1panel-network}"
+    external: true

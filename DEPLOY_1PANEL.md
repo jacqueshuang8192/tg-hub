@@ -99,125 +99,67 @@ docker save ghcr.io/jacqueshuang8192/tg-hub:latest | gzip > tg-hub-amd64.tar.gz
 
 ## 三、在 1Panel 中创建编排并启动容器
 
-先在 1Panel **「文件」** 中创建持久化数据目录：`/opt/tg-panel-rs/data`。  
-然后进入 **「容器 → 编排 → 创建编排」**，名称填 `tg-hub`，按你的数据库选择下方两种方案之一。
+仓库根目录的 [`docker-compose.yml`](docker-compose.yml) 与 [`.env.example`](.env.example) 已原生适配 1Panel：
+- 直接拉取 GitHub Container Registry 预构建镜像 `ghcr.io/jacqueshuang8192/tg-hub:latest`（无 `build:` 源码依赖，可直接粘贴到 1Panel 使用）；
+- 默认接入 1Panel 共享网络 `1panel-network`，可直接连接你在 1Panel 应用商店自建的 MySQL / MariaDB（也支持宿主机 MySQL 或外部云 RDS；若留空 `MYSQL_HOST` 则自动回退内置 SQLite）。
 
-### 方案 1：内置 SQLite 单容器（零依赖、最轻量化，推荐 ≤ 100 账号）
+### 第 1 步：在自建 MySQL 中创建数据库（以 1Panel 应用商店 MySQL 为例）
 
-将以下 YAML 粘贴到 1Panel 编排编辑器中（**务必修改 `ADMIN_PASSWORD` 为强密码**）：
-
-```yaml
-services:
-  tg-panel:
-    image: ghcr.io/jacqueshuang8192/tg-hub:latest
-    container_name: tg-panel-rs
-    restart: unless-stopped
-    # 预留 20 秒优雅停机窗口（等待任务断点落盘、SSE 主动断开与 SQLite WAL 刷盘）
-    stop_grace_period: 20s
-    ports:
-      # 仅监听本机回环，强制通过 1Panel OpenResty 反代与 HTTPS 访问，避免 Docker 穿透防火墙暴露公网
-      # 如需临时用 http://服务器IP:8080 测试，可先改为 "8080:8080"
-      - "127.0.0.1:8080:8080"
-    environment:
-      HOST: "0.0.0.0"
-      PORT: "8080"
-      DATA_DIR: "/data"
-      TZ: "Asia/Shanghai"
-      ADMIN_USERNAME: "admin"
-      # 【必填】请立即替换为 12 位以上强密码
-      ADMIN_PASSWORD: "Replace_With_Strong_Password_2026!"
-      # 可选：固定 JWT 密钥（留空则自动生成并持久化在 /data/.jwt_secret）
-      JWT_SECRET: ""
-      SESSION_TTL_HOURS: "168"
-      # 通过 1Panel 配置 HTTPS 域名访问后务必设为 "true"；仅 HTTP IP 临时访问时设为 "false"
-      COOKIE_SECURE: "true"
-      # 前方经过 1Panel OpenResty 反向代理时设为 "true"
-      TRUST_PROXY: "true"
-      UPLOAD_LIMIT_MB: "50"
-      RUST_LOG: "tg_panel_rs=info,tower_http=info"
-    volumes:
-      - /opt/tg-panel-rs/data:/data
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    networks:
-      - 1panel-network
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "20m"
-        max-file: "3"
-
-networks:
-  1panel-network:
-    external: true
-```
-
----
-
-### 方案 2：复用 1Panel 应用商店的 MySQL / MariaDB（推荐多账号与高并发）
-
-#### 第 1 步：在 1Panel 创建数据库
-1. 进入 **「数据库 → MySQL → 创建数据库」**：
+1. 在 1Panel **「应用商店」** 安装 **MySQL 8.x**（或 **MariaDB**）。
+2. 进入 **「数据库 → MySQL → 创建数据库」**：
    - **名称**：`tg_panel`
    - **字符集**：`utf8mb4`
    - **用户名**：`tgpanel`（或自定义）
    - **密码**：随机生成强密码
-   - **访问权限**：选「所有人（`%`）」或指定 Docker 内网段（跨容器连接不要选仅 `localhost`）
-2. 进入 **「容器 → 容器」**，记下 1Panel MySQL 容器的实际容器名（如 `1Panel-mysql-xxxx`）。
+   - **访问权限**：选 **「所有人（`%`）」** 或指定 Docker 内网段（跨容器连接不要选仅 `localhost`）
+3. 进入 **「容器 → 容器」**，记下 MySQL 容器的实际容器名（如 `1Panel-mysql-xxxx` 或 `mysql`）。
+   - *说明*：若你的 MySQL 直接装在宿主机系统而非 1Panel 容器中，`MYSQL_HOST` 填 `host.docker.internal`（需 MySQL 监听非仅 `127.0.0.1` 并对 Docker 网段放行 `3306`）；若是云厂商 RDS，直接填 RDS 内网/公网地址即可。
 
-#### 第 2 步：在 1Panel 创建编排
+### 第 2 步：在 1Panel 创建编排
 
-> **说明**：使用拆分环境变量 `MYSQL_HOST` / `MYSQL_PORT` / `MYSQL_USER` / `MYSQL_PASSWORD` / `MYSQL_DATABASE` 时，服务端会自动对密码进行 URL 编码，完全兼容 `@ : / ? # %` 等复杂特殊字符。
+1. （可选）若想把持久化目录放在自定义路径（如 `/opt/tg-hub/data`），先在 1Panel **「文件」** 中新建该目录；否则保持 `HOST_DATA_DIR=./data`，数据会自动持久化到 1Panel 编排目录内。
+2. 进入 1Panel 左侧 **「容器 → 编排 → 创建编排」**：
+   - **名称**：`tg-hub`
+   - **编排内容（`docker-compose.yml`）**：直接粘贴仓库根目录的 [`docker-compose.yml`](docker-compose.yml) 全文（无需改动 YAML）；
+   - **环境变量（`.env` 栏）**：粘贴 [`.env.example`](.env.example) 内容并替换为你的真实密码与 MySQL 信息：
 
-```yaml
-services:
-  tg-panel:
-    image: ghcr.io/jacqueshuang8192/tg-hub:latest
-    container_name: tg-panel-rs
-    restart: unless-stopped
-    stop_grace_period: 20s
-    ports:
-      - "127.0.0.1:8080:8080"
-    environment:
-      HOST: "0.0.0.0"
-      PORT: "8080"
-      DATA_DIR: "/data"
-      TZ: "Asia/Shanghai"
-      ADMIN_USERNAME: "admin"
-      ADMIN_PASSWORD: "Replace_With_Strong_Password_2026!"
-      # 对接 1Panel 同网络 MySQL 容器
-      MYSQL_HOST: "1Panel-mysql-xxxx"   # 替换为你的 1Panel MySQL 容器名
-      MYSQL_PORT: "3306"
-      MYSQL_USER: "tgpanel"
-      MYSQL_PASSWORD: "Your_MySQL_Password"
-      MYSQL_DATABASE: "tg_panel"
-      JWT_SECRET: ""
-      SESSION_TTL_HOURS: "168"
-      COOKIE_SECURE: "true"
-      TRUST_PROXY: "true"
-      UPLOAD_LIMIT_MB: "50"
-      RUST_LOG: "tg_panel_rs=info,tower_http=info"
-    volumes:
-      # 注意：即便使用 MySQL，仍必须挂载 /data 以持久化 sessions/、manual_masters/、uploads/ 与 .jwt_secret
-      - /opt/tg-panel-rs/data:/data
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    networks:
-      - 1panel-network
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "20m"
-        max-file: "3"
+```env
+# GitHub GHCR 镜像（默认 latest，也可指定如 :v0.5.0）
+TG_PANEL_IMAGE=ghcr.io/jacqueshuang8192/tg-hub:latest
+CONTAINER_NAME=tg-panel-rs
+PANEL_NETWORK=1panel-network
+HOST_DATA_DIR=/opt/tg-hub/data
 
-networks:
-  1panel-network:
-    external: true
+# 仅监听 127.0.0.1 配合 OpenResty 反向代理；无反代直连公网 IP 时改 0.0.0.0 且 TRUST_PROXY=false
+BIND_HOST=127.0.0.1
+HOST_PORT=8080
+
+# 【必填】修改为 12 位以上强密码
+ADMIN_USERNAME=admin
+ADMIN_PASSWORD=Replace_With_Strong_Password_2026!
+SESSION_TTL_HOURS=168
+# 配置好 OpenResty HTTPS 后改为 true；仅 HTTP 临时访问保持 false
+COOKIE_SECURE=true
+TRUST_PROXY=true
+UPLOAD_LIMIT_MB=50
+
+# 【必填】对接你自建的 MySQL（留空 MYSQL_HOST 则自动回退 /data 内置 SQLite）
+# 使用拆分变量时服务端自动对密码做 URL 编码，完全兼容 @ : / ? # % 等特殊字符
+MYSQL_HOST=1Panel-mysql-xxxx
+MYSQL_PORT=3306
+MYSQL_USER=tgpanel
+MYSQL_PASSWORD=Your_MySQL_Password
+MYSQL_DATABASE=tg_panel
+
+TZ=Asia/Shanghai
+RUST_LOG=tg_panel_rs=info,tower_http=info
 ```
 
-启动后，应用会自动在 `tg_panel` 库中初始化全部 19 张 `InnoDB utf8mb4` 业务表与索引。
+3. 点击 **「确认」** 拉取 GHCR 镜像并启动容器。启动后应用会自动在 `tg_panel` 库中初始化全部 19 张 `InnoDB utf8mb4` 业务表与索引。
 
-> **从旧 SQLite 无损迁移至 MySQL**：保持 `/opt/tg-panel-rs/data` 挂载不变，按方案 2 启动后登录 Web 控制台 → **软件设置 → MySQL 数据库配置与连通测试** → 点击 **「从本地 SQLite 一键导入到当前 MySQL」** 即可（任务明细与防重账本均已按 1,000 条事务批处理加速）。
+> **重要提示**：即使启用了外部 MySQL，仍必须持久化挂载 `/data` 目录，用于保存 `sessions/`、`manual_masters/`、`uploads/`、`backups/` 与 `.jwt_secret`。
+
+> **从旧 SQLite 无损迁移至 MySQL**：保持宿主机数据目录挂载不变，配置好上方 `MYSQL_*` 并重启容器，登录 Web 控制台 → **系统设置 → MySQL 数据库配置与连通测试** → 点击 **「从本地 SQLite 一键导入到当前 MySQL」** 即可（任务明细与防重账本均已按 1,000 条事务批处理加速）。
 
 #### 验证容器健康状态
 
@@ -229,7 +171,7 @@ curl -fsS http://127.0.0.1:8080/api/health
 
 正常返回示例（`200 OK`；容器收到退出信号进入优雅停机收尾阶段时自动返回 `503 Service Unavailable` 与 `"status":"draining"`）：
 ```json
-{"db":"ok","db_backend":"sqlite","running_tasks":0,"status":"ok","ts":1766000000,"uptime_secs":15,"version":"0.5.0"}
+{"db":"ok","db_backend":"mysql","running_tasks":0,"status":"ok","ts":1766000000,"uptime_secs":15,"version":"0.5.0"}
 ```
 
 ---
@@ -310,7 +252,7 @@ location ^~ / {
 
 ### 1. 定时备份策略
 
-`/opt/tg-panel-rs/data` 包含全部核心资产：
+`/opt/tg-hub/data`（或你配置的 `HOST_DATA_DIR`）包含全部核心资产：
 - `sessions/` 与 `manual_masters/`：Telegram 协议号 `.session` + `.json`（**最重要资产，含 `auth_key`，SQLite 与 MySQL 模式均存于此**）
 - `uploads/`：群发/自动回复/头像等上传素材
 - `.jwt_secret`：自动生成的 JWT 签名密钥
@@ -319,7 +261,7 @@ location ^~ / {
 - `media_cache/`：聊天媒体缓存（可随时重建，无需重点备份）
 
 推荐在 1Panel **「计划任务」** 中配置：
-1. **目录备份**：每日备份 `/opt/tg-panel-rs/data`（排除 `media_cache`），同步至本地或 OSS / COS / S3；
+1. **目录备份**：每日备份 `/opt/tg-hub/data`（排除 `media_cache`），同步至本地或 OSS / COS / S3；
 2. **数据库备份**（MySQL 模式）：每日自动备份 `tg_panel` 数据库；
 3. 也可开启内置 **本地滚动自动快照**，或随时在 Web **「系统设置 → 磁盘缓存维护与整库备份」** 手动下载一致性热备份 ZIP。
 

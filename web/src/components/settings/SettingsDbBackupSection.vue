@@ -575,11 +575,9 @@ async function runSqliteMigration() {
       </div>
 
       <p v-else class="text-[11.5px] leading-relaxed text-[var(--muted)]">
-        在 <code class="mono text-[var(--ink-secondary)]">.env</code> 设置
-        <code class="mono text-[var(--ink-secondary)]">DATABASE_URL=mysql://...</code>
-        重启即可自动建表并切换，或使用
-        <code class="mono text-[var(--ink-secondary)]">docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d</code>
-        一键启动内置 MySQL 8.4。
+        在 1Panel 编排环境变量或 <code class="mono text-[var(--ink-secondary)]">.env</code> 中设置
+        <code class="mono text-[var(--ink-secondary)]">MYSQL_HOST / MYSQL_USER / MYSQL_PASSWORD / MYSQL_DATABASE</code>
+        （或 <code class="mono text-[var(--ink-secondary)]">DATABASE_URL=mysql://...</code>），重启容器即可自动建表并切换到自建 MySQL。
       </p>
     </div>
 
