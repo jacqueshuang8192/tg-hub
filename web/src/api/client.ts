@@ -526,6 +526,7 @@ export const api = {
         note: string
         groups: JoinedGroupInfo[]
       }[]
+      skipped_unavailable?: number
     }>('/api/accounts/batch-refresh-groups', {
       method: 'POST',
       body: JSON.stringify({ account_ids }),

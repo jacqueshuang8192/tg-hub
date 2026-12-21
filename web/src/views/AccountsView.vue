@@ -1310,6 +1310,13 @@ function openJoinedGroups(a: AccountRecord) {
       :open="showProxyPool"
       :selected-account-ids="Array.from(selectedIds)"
       @close="showProxyPool = false"
+      @filter-proxy="
+        (ep) => {
+          showProxyPool = false
+          proxyHostFilter = ep
+          page = 1
+        }
+      "
     />
 
     <!-- Batch Remark Modal -->

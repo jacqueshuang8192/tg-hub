@@ -17744,3 +17744,139 @@ async fn test_round106_save_inbox_note_assignee_rbac_and_delete_audit() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round107_spintax_bounds_and_batch_refresh_skips_unavailable() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    use crate::api::AppState;
+    use crate::api::accounts::security_groups::{AccountIdsReq, batch_refresh_groups};
+    use crate::api::system::templates_schedules::{PreviewSpintaxReq, preview_spintax};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. Spintax 预览超过 16384 字符上限应返回 400
+    let huge = preview_spintax(Json(PreviewSpintaxReq {
+        text: "x".repeat(16_385),
+        count: 3,
+    }))
+    .await
+    .unwrap_err();
+    assert_eq!(huge.into_response().status(), StatusCode::BAD_REQUEST);
+
+    let ok_spin = preview_spintax(Json(PreviewSpintaxReq {
+        text: "{你好|您好}".into(),
+        count: 2,
+    }))
+    .await
+    .unwrap();
+    assert_eq!(ok_spin.0["samples"].as_array().map(Vec::len), Some(2));
+
+    // 2. 全号同步群缓存（account_ids=[]）自动跳过登录失效与疑似冻结号，避免无意义拨号超时
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r107_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("tg_panel.sqlite3"),
+            tmp.join("detection_sent.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18107,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password".into(),
+        is_default_password: false,
+        jwt_secret: "round107_test_secret_123456789012345".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let now = now_str();
+    for (id, status) in [("inv1", "登录失效"), ("frz1", "疑似冻结")] {
+        st.upsert_account(&AccountRecord {
+            id: id.into(),
+            session_path: tmp.join(format!("{id}.session")).to_string_lossy().into(),
+            json_path: tmp.join(format!("{id}.json")).to_string_lossy().into(),
+            phone: format!("+861380010700{id}"),
+            fingerprint: format!("fp_{id}"),
+            name: id.into(),
+            username: String::new(),
+            status: status.into(),
+            about: None,
+            restriction_status: String::new(),
+            restriction_checked_at: String::new(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            connection: AccountConnection::default(),
+            remark: String::new(),
+            tags: vec![],
+            is_master: false,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    }
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        allowed_tags: vec![],
+        api_key_id: None,
+    };
+    let err = batch_refresh_groups(
+        State(state),
+        Extension(admin),
+        Json(AccountIdsReq {
+            account_ids: vec![],
+            interval: None,
+            concurrency: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("自动跳过登录失效与疑似冻结账号"),
+        "unexpected error: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

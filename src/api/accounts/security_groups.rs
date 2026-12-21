@@ -322,10 +322,19 @@ pub async fn batch_test_proxy(
         .iter()
         .filter(|r| r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false))
         .count();
+    let total = results.len();
+    let fail_count = total.saturating_sub(ok_count);
+    state.tasks.append_audit_log(
+        "-",
+        "批量代理测速",
+        "成功",
+        &format!("已测速 {total} 个账号（可用 {ok_count} / 失败 {fail_count}）"),
+        &principal.username,
+    );
     Ok(Json(json!({
-        "total": results.len(),
+        "total": total,
         "ok_count": ok_count,
-        "fail_count": results.len().saturating_sub(ok_count),
+        "fail_count": fail_count,
         "results": results,
     })))
 }
@@ -337,13 +346,20 @@ pub async fn batch_refresh_groups(
 ) -> AppResult<Json<serde_json::Value>> {
     let settings = state.storage.get_settings()?;
     let deduped_ids = dedup_account_ids(&req.account_ids);
+    let mut skipped_unavailable = 0usize;
     let target_accounts: Vec<AccountRecord> = if deduped_ids.is_empty() {
-        state
-            .storage
-            .list_accounts()?
-            .into_iter()
-            .filter(|a| principal.allows_account(a))
-            .collect()
+        let mut out = Vec::new();
+        for a in state.storage.list_accounts()? {
+            if !principal.allows_account(&a) {
+                continue;
+            }
+            if matches!(a.status.as_str(), "登录失效" | "疑似冻结") {
+                skipped_unavailable += 1;
+                continue;
+            }
+            out.push(a);
+        }
+        out
     } else {
         principal.ensure_account_ids_access(&state.storage, &deduped_ids)?;
         let mut out = Vec::new();
@@ -355,7 +371,11 @@ pub async fn batch_refresh_groups(
         out
     };
     if target_accounts.is_empty() {
-        return Err(AppError::bad_request("没有可刷新群组的账号"));
+        return Err(AppError::bad_request(if skipped_unavailable > 0 {
+            "当前没有健康的账号可同步群组（已自动跳过登录失效与疑似冻结账号）"
+        } else {
+            "没有可刷新群组的账号"
+        }));
     }
 
     let sem = Arc::new(Semaphore::new(3));
@@ -404,7 +424,29 @@ pub async fn batch_refresh_groups(
             results.push(item);
         }
     }
-    Ok(Json(json!({ "results": results })))
+    let ok_count = results
+        .iter()
+        .filter(|r| r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false))
+        .count();
+    state.tasks.append_audit_log(
+        "-",
+        "批量同步群缓存",
+        "成功",
+        &format!(
+            "已同步 {ok_count} / {} 个账号的已加群缓存{}",
+            results.len(),
+            if skipped_unavailable > 0 {
+                format!("（自动跳过 {skipped_unavailable} 个失效/冻结号）")
+            } else {
+                String::new()
+            }
+        ),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "results": results,
+        "skipped_unavailable": skipped_unavailable,
+    })))
 }
 
 pub async fn list_devices(
@@ -564,7 +606,7 @@ pub async fn start_warmup_task(
     cfg.channel_links = cfg
         .channel_links
         .into_iter()
-        .map(|s| s.trim().to_string())
+        .map(|s| s.trim().chars().take(200).collect::<String>())
         .filter(|s| !s.is_empty())
         .take(50)
         .collect();
@@ -588,9 +630,27 @@ pub async fn start_warmup_task(
         ));
     }
     cfg.channels_per_run = cfg.channels_per_run.min(50);
-    cfg.reaction_emojis.truncate(20);
-    cfg.self_messages.truncate(50);
-    cfg.p2p_messages.truncate(50);
+    cfg.reaction_emojis = cfg
+        .reaction_emojis
+        .into_iter()
+        .map(|s| s.trim().chars().take(16).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .take(20)
+        .collect();
+    cfg.self_messages = cfg
+        .self_messages
+        .into_iter()
+        .map(|s| s.trim().chars().take(1000).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .take(50)
+        .collect();
+    cfg.p2p_messages = cfg
+        .p2p_messages
+        .into_iter()
+        .map(|s| s.trim().chars().take(1000).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .take(50)
+        .collect();
     if cfg.action_interval_min > 3600
         || cfg.action_interval_max > 3600
         || cfg.account_interval > 3600

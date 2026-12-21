@@ -149,6 +149,9 @@ fn default_preview_count() -> usize {
 pub async fn preview_spintax(
     Json(req): Json<PreviewSpintaxReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.text.chars().count() > 16_384 {
+        return Err(AppError::bad_request("预览文案不能超过 16384 字符"));
+    }
     let n = req.count.clamp(1, 5);
     let samples: Vec<String> = (0..n).map(|_| render_spintax(&req.text)).collect();
     Ok(Json(json!({ "samples": samples })))

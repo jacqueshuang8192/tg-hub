@@ -199,7 +199,11 @@ async function syncAllAccountCaches() {
   try {
     const res = await api.batchRefreshGroups([])
     const okCount = res.results.filter((r) => r.ok).length
-    toast(`已同步 ${okCount} / ${res.results.length} 个账号的已加群缓存`, 'success')
+    const skipHint =
+      res.skipped_unavailable && res.skipped_unavailable > 0
+        ? `（自动跳过 ${res.skipped_unavailable} 个失效/冻结号）`
+        : ''
+    toast(`已同步 ${okCount} / ${res.results.length} 个账号的已加群缓存${skipHint}`, 'success')
     await loadDirectory(true)
   } catch (e: any) {
     toast(e.message || '同步已加群缓存失败', 'error')

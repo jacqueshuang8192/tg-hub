@@ -323,9 +323,10 @@ pub struct TestProxiesReq {
     pub ids: Vec<String>,
 }
 
-/// 并发测试代理资产库连通性与延迟，并将结果持久化写回 `proxy_pool`。
+/// 并发测试代理资产库连通性与延迟，并将结果持久化写回 `proxy_pool` 且记录操作人审计日志。
 pub async fn test_proxies(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<TestProxiesReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     let all = state.storage.list_proxy_pool()?;
@@ -378,10 +379,19 @@ pub async fn test_proxies(
         .iter()
         .filter(|r| r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false))
         .count();
+    let total = results.len();
+    let fail_count = total.saturating_sub(ok_count);
+    state.tasks.append_audit_log(
+        "-",
+        "代理池并发测速",
+        "成功",
+        &format!("已测速 {total} 条代理节点（健康 {ok_count} / 失效 {fail_count}）"),
+        &principal.username,
+    );
     Ok(Json(json!({
-        "total": results.len(),
+        "total": total,
         "ok_count": ok_count,
-        "fail_count": results.len().saturating_sub(ok_count),
+        "fail_count": fail_count,
         "results": results,
     })))
 }

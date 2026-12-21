@@ -17,7 +17,10 @@ const props = defineProps<{
   selectedAccountIds: string[]
 }>()
 
-const emit = defineEmits<{ (e: 'close'): void }>()
+const emit = defineEmits<{
+  (e: 'close'): void
+  (e: 'filter-proxy', endpoint: string): void
+}>()
 useEscapeKey(
   () => props.open,
   () => {
@@ -60,6 +63,15 @@ const isAccountScoped = computed(
 )
 const unboundCount = computed(() => proxies.value.filter((p) => p.bound_accounts === 0).length)
 const overloadedCount = computed(() => proxies.value.filter((p) => p.bound_accounts >= 5).length)
+
+const hasProxyFilters = computed(
+  () => Boolean(searchQuery.value.trim() || statusFilter.value !== 'all'),
+)
+
+function resetProxyFilters() {
+  searchQuery.value = ''
+  statusFilter.value = 'all'
+}
 
 const filteredProxies = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
@@ -490,13 +502,18 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
             {{ tab.l }}
           </button>
         </div>
-        <div class="relative w-60 max-w-full">
-          <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
-          <input
-            v-model="searchQuery"
-            class="input !py-1 !pl-8 !text-xs"
-            placeholder="搜索 IP / 端口 / 备注 / 用户…"
-          />
+        <div class="flex items-center gap-1.5">
+          <div class="relative w-60 max-w-full">
+            <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+            <input
+              v-model="searchQuery"
+              class="input !py-1 !pl-8 !text-xs"
+              placeholder="搜索 IP / 端口 / 备注 / 用户…"
+            />
+          </div>
+          <button v-if="hasProxyFilters" type="button" class="btn btn-ghost btn-xs" @click="resetProxyFilters">
+            重置
+          </button>
         </div>
       </div>
 
@@ -593,12 +610,17 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
                 </div>
               </td>
               <td>
-                <span
-                  class="badge tabular-nums"
-                  :class="p.bound_accounts >= 5 ? 'badge-amber' : p.bound_accounts > 0 ? 'badge-blue' : 'badge-gray'"
+                <button
+                  v-if="p.bound_accounts > 0"
+                  type="button"
+                  class="badge cursor-pointer tabular-nums transition hover:opacity-80"
+                  :class="p.bound_accounts >= 5 ? 'badge-amber' : 'badge-blue'"
+                  :title="`点击在账号列表中筛选绑定在 ${p.endpoint} 上的 ${p.bound_accounts} 个账号`"
+                  @click="emit('filter-proxy', p.endpoint)"
                 >
                   {{ p.bound_accounts }} 号
-                </span>
+                </button>
+                <span v-else class="badge badge-gray tabular-nums">0 号</span>
               </td>
               <td class="text-xs text-[var(--muted)]">
                 <div v-if="editingNoteId === p.id" class="flex items-center gap-1">
