@@ -1157,7 +1157,8 @@ pub async fn system_metrics(
     let storage = state.storage.clone();
 
     let snap = tokio::task::spawn_blocking(move || -> AppResult<SystemMetricsSnapshot> {
-        let accounts = storage.list_accounts().unwrap_or_default();
+        // 核心存储探针直接透传数据库错误（返回 HTTP 500），防止 MySQL/SQLite 故障时被监控系统误判为 200 OK 全零健康指标
+        let accounts = storage.list_accounts()?;
         let accounts_valid = accounts.iter().filter(|a| a.status == "可用").count();
         let accounts_restricted = accounts
             .iter()
@@ -1176,16 +1177,17 @@ pub async fn system_metrics(
                 )
             })
             .count();
-        let tasks_total = storage.list_tasks(None).map(|v| v.len()).unwrap_or(0);
+        let tasks_total = storage.list_tasks(None)?.len();
         let schedules_enabled = storage
-            .list_scheduled_jobs()
-            .map(|v| v.into_iter().filter(|j| j.enabled).count())
-            .unwrap_or(0);
-        let proxies = storage.list_proxy_pool().unwrap_or_default();
+            .list_scheduled_jobs()?
+            .into_iter()
+            .filter(|j| j.enabled)
+            .count();
+        let proxies = storage.list_proxy_pool()?;
         let proxies_ok = proxies.iter().filter(|p| p.status == "ok").count();
         let proxies_failed = proxies.iter().filter(|p| p.status == "failed").count();
         let funnel = storage.lead_funnel_stats().ok();
-        let (dedup_sent, dedup_pending) = storage.dedup_stats().unwrap_or((0, 0));
+        let (dedup_sent, dedup_pending) = storage.dedup_stats()?;
         let dialog_notes = storage.list_dialog_notes(None).unwrap_or_default();
         let due_follow_ups = crate::scheduler::find_due_dialog_follow_ups(
             &dialog_notes,

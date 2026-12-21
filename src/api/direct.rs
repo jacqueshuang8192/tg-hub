@@ -2292,19 +2292,23 @@ pub async fn save_auto_reply_rule(
     }
 
     let now = now_str();
-    let rule_id: String = req
+    let explicit_id: Option<String> = req
         .id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(128).collect())
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    // 编辑既有自动回复规则时保留原创建时间与既有派单目标
-    let existing_rule = state
-        .storage
-        .list_auto_reply_rules()
-        .ok()
-        .and_then(|list| list.into_iter().find(|r| r.id == rule_id));
+        .map(|s| s.chars().take(128).collect());
+    // 编辑既有自动回复规则时严格读取原记录以保留原创建时间与既有派单目标，新增 UUID 免查全表
+    let existing_rule = if let Some(ref eid) = explicit_id {
+        state
+            .storage
+            .list_auto_reply_rules()?
+            .into_iter()
+            .find(|r| r.id == *eid)
+    } else {
+        None
+    };
+    let rule_id = explicit_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let created_at = existing_rule
         .as_ref()
         .map(|r| r.created_at.clone())

@@ -60,6 +60,7 @@ pub async fn save_settings(
     preserve_masked_secret_on_save(&mut settings.notify_webhook_url, &prev.notify_webhook_url);
     preserve_masked_secret_on_save(&mut settings.notify_tg_bot_token, &prev.notify_tg_bot_token);
     preserve_masked_secret_on_save(&mut settings.translate_api_key, &prev.translate_api_key);
+    preserve_masked_secret_on_save(&mut settings.event_webhook_url, &prev.event_webhook_url);
     preserve_masked_secret_on_save(&mut settings.event_webhook_secret, &prev.event_webhook_secret);
 
     settings.proxy_mode = match settings.proxy_mode.trim().to_ascii_lowercase().as_str() {
@@ -630,6 +631,14 @@ pub(crate) fn build_dsn_from_test_req(req: &TestMysqlReq) -> AppResult<String> {
         req.user.trim()
     };
     let db = req.database.trim().trim_start_matches('/');
+    if db
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
+    {
+        return Err(AppError::bad_request(
+            "MySQL 数据库名称不能包含空白或 /?# 特殊字符",
+        ));
+    }
     let host_part = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")
     } else {

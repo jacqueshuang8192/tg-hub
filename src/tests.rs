@@ -34866,3 +34866,167 @@ async fn test_r201_private_atomic_writes_and_api_hardening() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_r202_dsn_injection_guard_id_caps_and_masked_event_url() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::system::settings_db::{
+        TestMysqlReq, build_dsn_from_test_req, preserve_masked_secret_on_save,
+    };
+    use crate::api::system::templates_schedules::{
+        SavePresetReq, SaveScheduleReq, SaveTemplateReq, save_preset, save_schedule, save_template,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{BroadcastTarget, SseEvent};
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    // 1. build_dsn_from_test_req blocks query/fragment/path/whitespace injection in database name
+    for bad_db in ["tg_panel?local_infile=1", "tg_panel#frag", "a/b", "tg panel"] {
+        let req = TestMysqlReq {
+            dsn: String::new(),
+            host: "127.0.0.1".into(),
+            port: 3306,
+            user: "root".into(),
+            password: "pw".into(),
+            database: bad_db.into(),
+        };
+        assert!(
+            build_dsn_from_test_req(&req).is_err(),
+            "database '{bad_db}' must be rejected to prevent DSN parameter injection"
+        );
+    }
+    let ok_req = TestMysqlReq {
+        dsn: String::new(),
+        host: "127.0.0.1".into(),
+        port: 3306,
+        user: "root".into(),
+        password: "p%20w".into(),
+        database: "tg_panel".into(),
+    };
+    let ok_dsn = build_dsn_from_test_req(&ok_req).unwrap();
+    assert!(ok_dsn.ends_with("/tg_panel"), "got: {ok_dsn}");
+
+    // 2. Masked event_webhook_url placeholder preserves persisted URL
+    let mut incoming_url = "********".to_string();
+    preserve_masked_secret_on_save(&mut incoming_url, "https://hooks.example.com/events");
+    assert_eq!(incoming_url, "https://hooks.example.com/events");
+
+    // 3. save_template, save_preset, save_schedule enforce 128-char ID cap
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r202_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_jwt_secret_key_r202".into(),
+        cookie_secure: false,
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(16);
+    let pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool: pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    let long_id = "x".repeat(250);
+    let Json(tpl) = save_template(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(SaveTemplateReq {
+            id: Some(long_id.clone()),
+            name: "测试模板".into(),
+            category: "all".into(),
+            content: "hello".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tpl.id.chars().count(), 128);
+
+    let Json(preset) = save_preset(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(SavePresetReq {
+            id: Some(long_id.clone()),
+            name: "测试预设".into(),
+            targets: vec![BroadcastTarget {
+                account_id: "acc1".into(),
+                account_label: "A1".into(),
+                group_id: -100123456,
+                group_title: "G1".into(),
+                group_type: "supergroup".into(),
+                access_hash: None,
+                peer_kind: "channel".into(),
+                topic_id: None,
+            }],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(preset.id.chars().count(), 128);
+
+    let Json(sched) = save_schedule(
+        State(state),
+        Extension(admin),
+        Json(SaveScheduleReq {
+            id: Some(long_id),
+            name: "测试定时巡检".into(),
+            job_type: "proxy_check".into(),
+            schedule_kind: "daily".into(),
+            run_at: String::new(),
+            daily_time: "08:30".into(),
+            enabled: true,
+            payload: serde_json::json!({}),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sched.job.id.chars().count(), 128);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

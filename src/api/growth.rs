@@ -210,18 +210,22 @@ pub async fn save_relay_preset(
     principal.ensure_account_ids_access(&state.storage, &all_acc_ids)?;
 
     let now = crate::storage::now_str();
-    let preset_id: String = req
+    let explicit_id: Option<String> = req
         .id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(128).collect())
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let existing = state
-        .storage
-        .list_relay_presets()
-        .ok()
-        .and_then(|v| v.into_iter().find(|p| p.id == preset_id));
+        .map(|s| s.chars().take(128).collect());
+    let existing = if let Some(ref eid) = explicit_id {
+        state
+            .storage
+            .list_relay_presets()?
+            .into_iter()
+            .find(|p| p.id == *eid)
+    } else {
+        None
+    };
+    let preset_id = explicit_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if let Some(ref prev) = existing {
         if principal.is_account_scoped() {
             let allowed_ids: HashSet<String> = state

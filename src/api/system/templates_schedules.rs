@@ -71,19 +71,23 @@ pub async fn save_template(
     };
     validate_template_access_for_role(&principal.role, &category)?;
     let now = now_str();
-    let tpl_id = req
+    let explicit_id: Option<String> = req
         .id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(String::from)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    // 编辑已有模板时校验原分类权限并保留原创建时间
-    let existing = state
-        .storage
-        .list_templates()
-        .ok()
-        .and_then(|list| list.into_iter().find(|t| t.id == tpl_id));
+        .map(|s| s.chars().take(128).collect());
+    // 编辑已有模板时严禁吞掉存储错误（防 fail-open 绕过原分类 RBAC 校验），新增 UUID 免查全表
+    let existing = if let Some(ref eid) = explicit_id {
+        state
+            .storage
+            .list_templates()?
+            .into_iter()
+            .find(|t| t.id == *eid)
+    } else {
+        None
+    };
+    let tpl_id = explicit_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if let Some(ref prev) = existing {
         validate_template_access_for_role(&principal.role, &prev.category)?;
     }
@@ -410,19 +414,23 @@ pub async fn save_preset(
     principal.ensure_account_ids_access(&state.storage, &target_acc_ids)?;
 
     let now = now_str();
-    let preset_id = req
+    let explicit_id: Option<String> = req
         .id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(String::from)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    // 编辑已有目标预设时校验原预设是否越权，并保留原创建时间
-    let existing = state
-        .storage
-        .list_target_presets()
-        .ok()
-        .and_then(|list| list.into_iter().find(|p| p.id == preset_id));
+        .map(|s| s.chars().take(128).collect());
+    // 编辑已有目标预设时严格校验原预设是否越权（严禁 .ok() fail-open），并保留原创建时间
+    let existing = if let Some(ref eid) = explicit_id {
+        state
+            .storage
+            .list_target_presets()?
+            .into_iter()
+            .find(|p| p.id == *eid)
+    } else {
+        None
+    };
+    let preset_id = explicit_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if let Some(ref prev) = existing {
         if principal.is_account_scoped() {
             let allowed_ids = allowed_account_ids_for_principal(&state, &principal)?;
@@ -694,69 +702,84 @@ pub async fn leave_dead_groups(
         return Err(AppError::bad_request("请指定至少一个有效的死群 ID 或名称"));
     }
 
-    let accounts: Vec<crate::models::AccountRecord> = state
-        .storage
-        .list_accounts()?
-        .into_iter()
-        .filter(|a| principal.allows_account(a))
-        .collect();
-    let mut seen_pairs: std::collections::HashSet<(String, i64)> = std::collections::HashSet::new();
-    let mut targets: Vec<BroadcastTarget> = Vec::new();
-    let mut skipped_creators = 0usize;
+    // 将全账号群缓存与预设反查卸载至阻塞线程池，避免在大号池场景阻塞 Tokio 异步工作线程
+    let storage = state.storage.clone();
+    let principal_for_blocking = principal.clone();
+    let (targets, skipped_creators) =
+        tokio::task::spawn_blocking(move || -> AppResult<(Vec<BroadcastTarget>, usize)> {
+            let accounts: Vec<crate::models::AccountRecord> = storage
+                .list_accounts()?
+                .into_iter()
+                .filter(|a| principal_for_blocking.allows_account(a))
+                .collect();
+            let mut seen_pairs: std::collections::HashSet<(String, i64)> =
+                std::collections::HashSet::new();
+            let mut targets: Vec<BroadcastTarget> = Vec::new();
+            let mut skipped_creators = 0usize;
 
-    for acc in &accounts {
-        if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
-            continue;
-        }
-        if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
-            for g in groups {
-                let matched = id_set.contains(&g.id)
-                    || (!norm_titles.is_empty()
-                        && norm_titles.contains(&g.title.trim().to_ascii_lowercase()));
-                if !matched {
+            for acc in &accounts {
+                if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
                     continue;
                 }
-                if g.is_creator {
-                    skipped_creators += 1;
-                    continue;
-                }
-                if seen_pairs.insert((acc.id.clone(), g.id)) {
-                    targets.push(BroadcastTarget {
-                        account_id: acc.id.clone(),
-                        account_label: acc.display_label(),
-                        group_id: g.id,
-                        group_title: g.title,
-                        group_type: g.group_type,
-                        access_hash: g.access_hash,
-                        peer_kind: g.peer_kind,
-                        topic_id: None,
-                    });
+                if let Ok(Some((_, _, _, groups))) = storage.get_joined_groups_cache(&acc.id) {
+                    for g in groups {
+                        let matched = id_set.contains(&g.id)
+                            || (!norm_titles.is_empty()
+                                && norm_titles.contains(&g.title.trim().to_ascii_lowercase()));
+                        if !matched {
+                            continue;
+                        }
+                        if g.is_creator {
+                            skipped_creators += 1;
+                            continue;
+                        }
+                        if seen_pairs.insert((acc.id.clone(), g.id)) {
+                            targets.push(BroadcastTarget {
+                                account_id: acc.id.clone(),
+                                account_label: acc.display_label(),
+                                group_id: g.id,
+                                group_title: g.title,
+                                group_type: g.group_type,
+                                access_hash: g.access_hash,
+                                peer_kind: g.peer_kind,
+                                topic_id: None,
+                            });
+                            if targets.len() >= 10_000 {
+                                return Ok((targets, skipped_creators));
+                            }
+                        }
+                    }
                 }
             }
-        }
-    }
 
-    // 若部分账号尚未拉取已加群缓存，尝试从目标预设中补充反查
-    if let Ok(presets) = state.storage.list_target_presets() {
-        let valid_acc_ids: std::collections::HashSet<&str> = accounts
-            .iter()
-            .filter(|a| !matches!(a.status.as_str(), "登录失效" | "疑似冻结"))
-            .map(|a| a.id.as_str())
-            .collect();
-        for p in presets {
-            for t in p.targets {
-                if !valid_acc_ids.contains(t.account_id.as_str()) {
-                    continue;
-                }
-                let matched = id_set.contains(&t.group_id)
-                    || (!norm_titles.is_empty()
-                        && norm_titles.contains(&t.group_title.trim().to_ascii_lowercase()));
-                if matched && seen_pairs.insert((t.account_id.clone(), t.group_id)) {
-                    targets.push(t);
+            // 若部分账号尚未拉取已加群缓存，尝试从目标预设中补充反查
+            if let Ok(presets) = storage.list_target_presets() {
+                let valid_acc_ids: std::collections::HashSet<&str> = accounts
+                    .iter()
+                    .filter(|a| !matches!(a.status.as_str(), "登录失效" | "疑似冻结"))
+                    .map(|a| a.id.as_str())
+                    .collect();
+                for p in presets {
+                    for t in p.targets {
+                        if !valid_acc_ids.contains(t.account_id.as_str()) {
+                            continue;
+                        }
+                        let matched = id_set.contains(&t.group_id)
+                            || (!norm_titles.is_empty()
+                                && norm_titles.contains(&t.group_title.trim().to_ascii_lowercase()));
+                        if matched && seen_pairs.insert((t.account_id.clone(), t.group_id)) {
+                            targets.push(t);
+                            if targets.len() >= 10_000 {
+                                return Ok((targets, skipped_creators));
+                            }
+                        }
+                    }
                 }
             }
-        }
-    }
+            Ok((targets, skipped_creators))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("检索待退死群线程异常: {e}")))??;
 
     if targets.is_empty() {
         return Err(AppError::bad_request(if skipped_creators > 0 {
@@ -1216,15 +1239,19 @@ pub async fn save_schedule(
     }
 
     let now = now_str();
-    let job_id = req
+    let explicit_id: Option<String> = req
         .id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(String::from)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    // 编辑既有定时计划时校验原计划权限并保留原创建时间及最近执行记录，避免修改每日计划名称后当天重复触发
-    let existing = state.storage.get_scheduled_job(&job_id).ok().flatten();
+        .map(|s| s.chars().take(128).collect());
+    // 编辑既有定时计划时严格透传存储错误（严禁 .ok() fail-open 绕过跨组覆盖保护），并保留原创建时间及最近执行记录
+    let existing = if let Some(ref eid) = explicit_id {
+        state.storage.get_scheduled_job(eid)?
+    } else {
+        None
+    };
+    let job_id = explicit_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if let Some(ref prev) = existing {
         if principal.is_account_scoped() {
             let allowed_ids = allowed_account_ids_for_principal(&state, &principal)?;

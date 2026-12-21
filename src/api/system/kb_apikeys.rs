@@ -68,20 +68,24 @@ pub async fn save_kb(
         .take(30)
         .collect();
     let now = now_str();
-    let id = req
+    let explicit_id: Option<String> = req
         .id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(128).collect::<String>())
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let created_at = state
-        .storage
-        .list_kb_entries()
-        .ok()
-        .and_then(|list| list.into_iter().find(|x| x.id == id))
-        .map(|x| x.created_at)
-        .unwrap_or_else(|| now.clone());
+        .map(|s| s.chars().take(128).collect());
+    let created_at = if let Some(ref eid) = explicit_id {
+        state
+            .storage
+            .list_kb_entries()?
+            .into_iter()
+            .find(|x| x.id == *eid)
+            .map(|x| x.created_at)
+            .unwrap_or_else(|| now.clone())
+    } else {
+        now.clone()
+    };
+    let id = explicit_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let entry = KnowledgeBaseEntry {
         id,
         title: title.clone(),
