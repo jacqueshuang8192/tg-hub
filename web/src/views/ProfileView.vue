@@ -41,6 +41,7 @@ const enableUsername = ref(false)
 const prefix = ref(store.settings?.username_prefix || 'tg')
 const length = ref(store.settings?.username_length || 10)
 const suffixMode = ref<'digits' | 'alnum'>(store.settings?.username_suffix || 'digits')
+const usernameRuleTouched = ref(false)
 const candidates = ref<Record<string, string>>({})
 const checkTaskId = ref<string | null>(null)
 const generating = ref(false)
@@ -71,7 +72,7 @@ watch(
 watch(
   () => store.settings,
   (s) => {
-    if (s && !prefix.value) {
+    if (s && !usernameRuleTouched.value) {
       prefix.value = s.username_prefix || 'tg'
       length.value = s.username_length || 10
       suffixMode.value = s.username_suffix || 'digits'
@@ -313,11 +314,24 @@ async function startApply() {
     return toast('已勾选头像模块，请上传新头像或勾选「清理历史旧头像」', 'error')
   }
   if (enableUsername.value) {
+    let skippedUnavailable = 0
     for (const id of ids) {
-      if (candidates.value[id]) plan.usernames[id] = candidates.value[id]
+      const cand = candidates.value[id]
+      if (!cand) continue
+      const chk = checkResults.value[id]
+      if (chk && chk.username === cand && chk.ok === false) {
+        skippedUnavailable += 1
+        continue
+      }
+      plan.usernames[id] = cand
     }
     if (Object.keys(plan.usernames).length === 0) {
-      return toast('已勾选用户名修改，请先点击“生成并在线检测可用性”', 'error')
+      return toast(
+        skippedUnavailable > 0
+          ? '所选账号的候选用户名检测均不可用，请重新点击“生成并在线检测可用性”'
+          : '已勾选用户名修改，请先点击“生成并在线检测可用性”',
+        'error',
+      )
     }
   }
 
@@ -729,11 +743,18 @@ async function deleteProfileTask(id: string) {
             <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
               <div>
                 <label class="mb-1 block text-xs text-[var(--muted)]">固定前缀（纯字母）</label>
-                <input v-model="prefix" class="input mono" placeholder="abc" />
+                <input v-model="prefix" class="input mono" placeholder="abc" @input="usernameRuleTouched = true" />
               </div>
               <div>
                 <label class="mb-1 block text-xs text-[var(--muted)]">总长度（5–32）</label>
-                <input v-model.number="length" type="number" min="5" max="32" class="input tabular-nums" />
+                <input
+                  v-model.number="length"
+                  type="number"
+                  min="5"
+                  max="32"
+                  class="input tabular-nums"
+                  @input="usernameRuleTouched = true"
+                />
               </div>
               <div>
                 <label class="mb-1 block text-xs text-[var(--muted)]">随机字符池</label>
@@ -743,6 +764,7 @@ async function deleteProfileTask(id: string) {
                     { value: 'digits', label: '纯数字后缀' },
                     { value: 'alnum', label: '字母 + 数字' },
                   ]"
+                  @update:model-value="usernameRuleTouched = true"
                 />
               </div>
             </div>

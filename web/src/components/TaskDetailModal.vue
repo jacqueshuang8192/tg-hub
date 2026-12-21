@@ -542,7 +542,7 @@ async function retryFailedCurrent() {
                 v-model="nameDraft"
                 class="input !h-8 !w-64 text-sm"
                 maxlength="80"
-                @keyup.enter="saveRename"
+                @keyup.enter="(e) => { if (!e.isComposing) saveRename() }"
                 @keydown.escape.stop="editingName = false"
               />
               <button class="btn btn-primary btn-xs" :disabled="savingName" @click="saveRename">

@@ -246,13 +246,13 @@ const inboxClaimCounts = computed(() => {
   let mine = 0
   let followup = 0
   let slaCritical = 0
-  const me = store.username || ''
+  const meLower = (store.username || '').trim().toLowerCase()
   for (const item of inboxItems.value) {
     if (item.unread_count > 0 || item.otp_code) unread += 1
     const dn = noteForDialog(item.account_id, item.dialog_id)
-    const assignee = dn?.assignee || ''
+    const assignee = (dn?.assignee || '').trim()
     if (!assignee) unclaimed += 1
-    else if (me && assignee === me) mine += 1
+    else if (meLower && assignee.toLowerCase() === meLower) mine += 1
     if (dn?.follow_up_at?.trim()) followup += 1
     if (slaWaitInfo(item).level === 'critical') slaCritical += 1
   }
@@ -261,15 +261,15 @@ const inboxClaimCounts = computed(() => {
 
 const filteredInbox = computed(() => {
   const q = inboxSearch.value.trim().toLowerCase()
-  const me = store.username || ''
+  const meLower = (store.username || '').trim().toLowerCase()
   const list = inboxItems.value.filter((item) => {
     const dn = noteForDialog(item.account_id, item.dialog_id)
-    const assignee = dn?.assignee || ''
+    const assignee = (dn?.assignee || '').trim()
     if (inboxClaimFilter.value === 'unread' && item.unread_count === 0 && !item.otp_code) {
       return false
     }
     if (inboxClaimFilter.value === 'unclaimed' && assignee) return false
-    if (inboxClaimFilter.value === 'mine' && (!me || assignee !== me)) return false
+    if (inboxClaimFilter.value === 'mine' && (!meLower || assignee.toLowerCase() !== meLower)) return false
     if (inboxClaimFilter.value === 'followup' && !dn?.follow_up_at?.trim()) return false
     if (!q) return true
     return (
@@ -337,9 +337,10 @@ async function runRoundRobinAutoAssign() {
 }
 
 let inboxPendingReload = false
+let isUnmounted = false
 
 async function loadUnifiedInbox(silent = false) {
-  if (store.accounts.length === 0) return
+  if (isUnmounted || store.accounts.length === 0) return
   if (inboxLoading.value) {
     if (!silent) inboxPendingReload = true
     return
@@ -353,6 +354,7 @@ async function loadUnifiedInbox(silent = false) {
       tag: inboxTagFilter.value || undefined,
       limit_per_account: 40,
     })
+    if (isUnmounted) return
     const prevLoaded = inboxLoadedOnce.value
     const nextKeys = new Set<string>()
     const freshItems: UnifiedInboxItem[] = []
@@ -399,13 +401,13 @@ async function loadUnifiedInbox(silent = false) {
       }
     }
   } catch (e: any) {
-    if (!silent) {
+    if (!isUnmounted && !silent) {
       inboxError.value = e.message || '加载全号聚合收件箱失败'
       toast(inboxError.value, 'error')
     }
   } finally {
     inboxLoading.value = false
-    if (inboxPendingReload && props.sidebarMode === 'inbox') {
+    if (!isUnmounted && inboxPendingReload && props.sidebarMode === 'inbox') {
       inboxPendingReload = false
       void loadUnifiedInbox(false)
     }
@@ -470,6 +472,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  isUnmounted = true
+  inboxPendingReload = false
   if (inboxPollTimer) {
     clearInterval(inboxPollTimer)
     inboxPollTimer = null
@@ -645,7 +649,7 @@ defineExpose({ stepDialog })
             v-model="newChatUsername"
             class="input flex-1 !bg-[var(--surface)] !py-1 !text-xs mono"
             placeholder="输入 @用户名 或 t.me/xxx 回车打开…"
-            @keyup.enter="startNewChatByUsername"
+            @keyup.enter="(e) => { if (!e.isComposing) startNewChatByUsername() }"
           />
           <button
             type="button"

@@ -337,8 +337,7 @@ const filtered = computed(() => {
   return store.tasks.filter((t) => {
     if (kindFilter.value !== 'all' && t.kind !== kindFilter.value) return false
     if (statusFilter.value === 'running' && !['执行中', '正在停止'].includes(t.status)) return false
-    if (statusFilter.value === 'recoverable' && ['执行中', '正在停止', '已完成'].includes(t.status))
-      return false
+    if (statusFilter.value === 'recoverable' && !canResumeTask(t)) return false
     if (statusFilter.value === 'finished' && !isFinishedStatus(t.status)) return false
     if (!q) return true
     return (

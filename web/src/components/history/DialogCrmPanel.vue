@@ -459,7 +459,7 @@ function intentLabel(level: string): string {
         v-model="crmQuickTagDraft"
         class="input !h-6 !w-28 !bg-[var(--surface)] !px-2 !py-0 !text-[11px]"
         placeholder="客户标签(选填)"
-        @keyup.enter="quickSaveCustomerToPool('replied')"
+        @keyup.enter="(e) => { if (!e.isComposing) quickSaveCustomerToPool('replied') }"
       />
       <button
         type="button"
@@ -490,7 +490,7 @@ function intentLabel(level: string): string {
       maxlength="40"
       class="input !h-7 !w-36 !bg-[var(--surface)] !py-0 !text-xs"
       placeholder="CRM 标签（留空清空）"
-      @keyup.enter="saveLeadProfileInline"
+      @keyup.enter="(e) => { if (!e.isComposing) saveLeadProfileInline() }"
       @keyup.esc="editingLeadProfile = false"
     />
     <input
@@ -498,7 +498,7 @@ function intentLabel(level: string): string {
       maxlength="400"
       class="input !h-7 min-w-[200px] flex-1 !bg-[var(--surface)] !py-0 !text-xs"
       placeholder="CRM 客户档案备注（留空清空，回车保存）…"
-      @keyup.enter="saveLeadProfileInline"
+      @keyup.enter="(e) => { if (!e.isComposing) saveLeadProfileInline() }"
       @keyup.esc="editingLeadProfile = false"
     />
     <button
@@ -577,7 +577,7 @@ function intentLabel(level: string): string {
           v-model="crmNoteDraft"
           class="input flex-1 !bg-[var(--surface)] !py-1 !text-xs"
           placeholder="输入客户跟进备注（所有客服可见）…"
-          @keyup.enter="saveDialogCrmNote"
+          @keyup.enter="(e) => { if (!e.isComposing) saveDialogCrmNote() }"
         />
         <button class="btn btn-primary btn-xs shrink-0" :disabled="crmSaving" @click="saveDialogCrmNote">
           存备注

@@ -40,7 +40,7 @@ const isSupportOnly = computed(() => store.role === 'support')
 const activeCountsByAgent = computed(() => {
   const map: Record<string, number> = {}
   for (const dn of Object.values(props.dialogNotesMap || {})) {
-    const a = (dn.assignee || '').trim()
+    const a = (dn.assignee || '').trim().toLowerCase()
     if (!a) continue
     if (!includeResolved.value && dn.status === 'resolved') continue
     map[a] = (map[a] || 0) + 1
@@ -48,20 +48,40 @@ const activeCountsByAgent = computed(() => {
   return map
 })
 
+function countForAgent(username: string): number {
+  const k = (username || '').trim().toLowerCase()
+  return k ? activeCountsByAgent.value[k] || 0 : 0
+}
+
 const fromOptions = computed(() => {
   if (isSupportOnly.value) {
     const me = store.username || ''
-    return [{ value: me, label: `@${me}（我 · ${activeCountsByAgent.value[me] || 0} 条）` }]
+    return [{ value: me, label: `@${me}（我 · ${countForAgent(me)} 条）` }]
   }
-  const names = new Set<string>()
-  for (const ag of agents.value) names.add(ag.username)
-  for (const k of Object.keys(activeCountsByAgent.value)) names.add(k)
-  if (store.username) names.add(store.username)
-  return Array.from(names)
-    .sort((a, b) => (activeCountsByAgent.value[b] || 0) - (activeCountsByAgent.value[a] || 0) || a.localeCompare(b))
+  const canonicalByLower = new Map<string, string>()
+  for (const ag of agents.value) {
+    const u = (ag.username || '').trim()
+    if (u) canonicalByLower.set(u.toLowerCase(), u)
+  }
+  if (store.username) {
+    const me = store.username.trim()
+    if (me && !canonicalByLower.has(me.toLowerCase())) {
+      canonicalByLower.set(me.toLowerCase(), me)
+    }
+  }
+  for (const dn of Object.values(props.dialogNotesMap || {})) {
+    const a = (dn.assignee || '').trim()
+    if (!a) continue
+    if (!includeResolved.value && dn.status === 'resolved') continue
+    const lower = a.toLowerCase()
+    if (!canonicalByLower.has(lower)) canonicalByLower.set(lower, a)
+  }
+  return Array.from(canonicalByLower.values())
+    .sort((a, b) => countForAgent(b) - countForAgent(a) || a.localeCompare(b))
     .map((u) => {
-      const cnt = activeCountsByAgent.value[u] || 0
-      const info = agents.value.find((x) => x.username === u)
+      const cnt = countForAgent(u)
+      const uLower = u.toLowerCase()
+      const info = agents.value.find((x) => x.username.trim().toLowerCase() === uLower)
       const roleTag = info?.role_label || ''
       const scopeHint = info?.allowed_tags?.length ? ` · #${info.allowed_tags.join(' #')}` : ''
       return {
@@ -74,9 +94,9 @@ const fromOptions = computed(() => {
 const toOptions = computed(() => {
   const base = [{ value: '', label: '释放回未认领公共池（清除跟进人）' }]
   const list = agents.value
-    .filter((ag) => ag.username.toLowerCase() !== fromAssignee.value.toLowerCase())
+    .filter((ag) => ag.username.trim().toLowerCase() !== fromAssignee.value.trim().toLowerCase())
     .map((ag) => {
-      const cnt = activeCountsByAgent.value[ag.username] || 0
+      const cnt = countForAgent(ag.username)
       const scopeHint = ag.allowed_tags?.length ? ` · #${ag.allowed_tags.join(' #')}` : ''
       return {
         value: ag.username,
@@ -89,7 +109,7 @@ const toOptions = computed(() => {
 const estimatedCount = computed(() => {
   const from = fromAssignee.value.trim()
   if (!from) return 0
-  return activeCountsByAgent.value[from] || 0
+  return countForAgent(from)
 })
 
 async function loadAgents() {
@@ -114,9 +134,16 @@ watch(
     await loadAgents()
     if (isSupportOnly.value) {
       fromAssignee.value = store.username || ''
-    } else if (!fromAssignee.value || !fromOptions.value.some((o) => o.value === fromAssignee.value)) {
-      const firstBusy = fromOptions.value.find((o) => (activeCountsByAgent.value[o.value] || 0) > 0)
-      fromAssignee.value = firstBusy?.value || store.username || fromOptions.value[0]?.value || ''
+    } else if (
+      !fromAssignee.value ||
+      !fromOptions.value.some((o) => o.value.toLowerCase() === fromAssignee.value.toLowerCase())
+    ) {
+      const firstBusy = fromOptions.value.find((o) => countForAgent(o.value) > 0)
+      const meLower = (store.username || '').trim().toLowerCase()
+      const meOption = meLower
+        ? fromOptions.value.find((o) => o.value.toLowerCase() === meLower)
+        : undefined
+      fromAssignee.value = firstBusy?.value || meOption?.value || store.username || fromOptions.value[0]?.value || ''
     }
   },
 )

@@ -265,8 +265,8 @@ const healthyAccounts = computed(() => store.accounts.filter((a) => !isAccountUn
 useEscapeKey(
   () => Boolean(showSyncModal.value || showSchedModal.value),
   () => {
-    if (showSyncModal.value) showSyncModal.value = false
-    else if (showSchedModal.value) showSchedModal.value = false
+    if (showSyncModal.value && !syncLoading.value) showSyncModal.value = false
+    else if (showSchedModal.value && !savingSched.value) showSchedModal.value = false
   },
 )
 const isAccountScoped = computed(
@@ -319,10 +319,15 @@ function toggleAccount(id: string) {
 }
 
 function selectAllAccounts() {
-  const candidates = store.accounts.filter((a) => a.id !== syncExcludeMasterId.value)
+  const candidates = filteredJoinAccounts.value.filter((a) => a.id !== syncExcludeMasterId.value)
   const healthy = candidates.filter((a) => !isAccountUnavailable(a.status))
   const list = healthy.length > 0 ? healthy : candidates
   selectedIds.value = new Set(list.map((a) => a.id))
+}
+
+function selectAllInviteHealthyAccounts() {
+  const healthy = filteredInviteAccounts.value.filter((a) => !isAccountUnavailable(a.status))
+  inviteSelectedIds.value = new Set(healthy.map((a) => a.id))
 }
 
 function onLoadLinksFile(e: Event) {
@@ -338,6 +343,7 @@ function onLoadLinksFile(e: Event) {
     linksText.value = linksText.value.trim()
       ? `${linksText.value.trim()}\n${content}`
       : content
+    parseInfo.value = null
     toast(`已载入群链接文件 ${f.name}，可点击「整理去重」标准化`, 'info')
   }
   reader.readAsText(f)
@@ -854,6 +860,7 @@ async function del(id: string) {
           rows="7"
           class="textarea mono text-xs leading-relaxed"
           placeholder="粘贴后可自动分行去重，支持空格、换行和逗号：&#10;@群组或频道用户名&#10;https://t.me/+邀请代码&#10;https://t.me/addlist/共享文件夹代码"
+          @input="parseInfo = null"
         ></textarea>
         <div class="space-y-3 pt-1">
           <div class="flex flex-wrap items-center gap-3 text-xs text-[var(--ink-secondary)]">
@@ -1113,7 +1120,7 @@ async function del(id: string) {
               拉人账号轮询池 <span class="tabular-nums text-xs font-normal text-[var(--muted)]">（已选 {{ inviteSelectedIds.size }}）</span>
             </h3>
             <div class="flex gap-1.5">
-              <button class="btn btn-xs" @click="inviteSelectedIds = new Set(healthyAccounts.map((a) => a.id))">全选健康号</button>
+              <button class="btn btn-xs" @click="selectAllInviteHealthyAccounts">全选健康号</button>
               <button class="btn btn-ghost btn-xs" @click="inviteSelectedIds = new Set()">清空</button>
             </div>
           </div>
@@ -1377,7 +1384,7 @@ async function del(id: string) {
           </div>
         </div>
         <div class="mt-5 flex justify-end gap-2">
-          <button type="button" class="btn" @click="showSchedModal = false">取消</button>
+          <button type="button" class="btn" :disabled="savingSched" @click="showSchedModal = false">取消</button>
           <button type="button" class="btn btn-primary" :disabled="savingSched" @click="saveJoinSchedule">
             {{ savingSched ? '保存中…' : '保存定时加群计划' }}
           </button>
@@ -1408,7 +1415,7 @@ async function del(id: string) {
           </label>
         </div>
         <div class="mt-6 flex justify-end gap-2">
-          <button class="btn" @click="showSyncModal = false">取消</button>
+          <button class="btn" :disabled="syncLoading" @click="showSyncModal = false">取消</button>
           <button class="btn btn-primary" :disabled="syncLoading || !syncMasterId" @click="refreshAndSyncMaster">
             {{ syncLoading ? '读取主号群组中…' : '读取并导入链接' }}
           </button>

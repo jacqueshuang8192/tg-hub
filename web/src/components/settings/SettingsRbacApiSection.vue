@@ -725,6 +725,8 @@ async function removeApiKey(k: ApiKeyRecord) {
                 v-model="editScopeTagsText"
                 class="input !h-7 flex-1 !bg-[var(--field-bg)] text-xs"
                 placeholder="逗号分隔允许访问的标签（留空 = 不限制全量可见）"
+                @keyup.enter="(e) => { if (!e.isComposing) submitEditSubUserScope(u) }"
+                @keydown.escape.stop="editScopeTargetId = null"
               />
               <button
                 type="button"
@@ -758,7 +760,8 @@ async function removeApiKey(k: ApiKeyRecord) {
               maxlength="100"
               class="input !h-7 !bg-[var(--surface)] text-xs"
               placeholder="输入成员备注（如：夜班客服 / 欧洲推广组，留空清空）"
-              @keyup.enter="submitEditSubUserRemark(u)"
+              @keyup.enter="(e) => { if (!e.isComposing) submitEditSubUserRemark(u) }"
+              @keydown.escape.stop="editRemarkTargetId = null"
             />
             <button
               type="button"
@@ -775,6 +778,8 @@ async function removeApiKey(k: ApiKeyRecord) {
               type="password"
               class="input !h-7 !bg-[var(--surface)] text-xs"
               placeholder="输入新密码（至少 6 位）"
+              @keyup.enter="(e) => { if (!e.isComposing) submitResetSubUserPassword(u) }"
+              @keydown.escape.stop="resetPassTargetId = null"
             />
             <button
               type="button"

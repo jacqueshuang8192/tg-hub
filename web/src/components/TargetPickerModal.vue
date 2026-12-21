@@ -252,10 +252,11 @@ async function saveCurrentPreset(overwriteActive = false) {
   if (selectedList.value.length === 0) return toast('请先勾选至少一个目标', 'error')
   const name = presetName.value.trim()
   if (!name) return toast('请填写目标组方案名称', 'error')
+  const wasOverwrite = Boolean(overwriteActive && activePresetId.value)
   savingPreset.value = true
   try {
     const saved = await api.savePreset({
-      id: overwriteActive && activePresetId.value ? activePresetId.value : undefined,
+      id: wasOverwrite ? activePresetId.value : undefined,
       name,
       targets: selectedList.value,
     })
@@ -263,7 +264,7 @@ async function saveCurrentPreset(overwriteActive = false) {
     activePresetId.value = saved.id
     presetName.value = saved.name
     toast(
-      overwriteActive && activePresetId.value
+      wasOverwrite
         ? `目标组方案「${saved.name}」已覆盖更新`
         : `目标组方案「${saved.name}」已保存`,
       'success',
@@ -733,7 +734,7 @@ function confirm() {
               v-model="presetName"
               class="input !w-60 !bg-[var(--surface)] !py-1.5 !text-xs"
               placeholder="输入方案名称，保存当前已选目标…"
-              @keyup.enter="saveCurrentPreset(Boolean(activePresetId))"
+              @keyup.enter="(e) => { if (!e.isComposing) saveCurrentPreset(Boolean(activePresetId)) }"
             />
             <button
               v-if="activePresetId"

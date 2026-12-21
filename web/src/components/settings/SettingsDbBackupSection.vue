@@ -354,7 +354,7 @@ async function onRestoreFileSelected(e: Event) {
   const input = e.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
-  if (!file) return
+  if (!file || restoringBackup.value) return
   restoringBackup.value = true
   let previewSummary = ''
   try {

@@ -585,13 +585,16 @@ const newPass = ref('')
 const confirmPass = ref('')
 const changingPass = ref(false)
 
+let settingsSyncedOnce = false
+
 watch(
   () => store.settings,
   (s) => {
-    if (s) {
-      draft.value = { ...s }
-      exclText.value = (s.archive_exclusions || []).join('\n')
-    }
+    if (!s) return
+    if (settingsSyncedOnce && hasUnsavedChanges.value) return
+    draft.value = { ...s }
+    exclText.value = (s.archive_exclusions || []).join('\n')
+    settingsSyncedOnce = true
   },
   { immediate: true },
 )
@@ -636,12 +639,25 @@ function discardChanges() {
 
 async function save() {
   if (saving.value) return
+  if (draft.value.proxy_mode === 'proxy') {
+    if (!String(draft.value.proxy_host || '').trim()) {
+      return toast('已启用代理模式，请填写代理主机地址', 'error')
+    }
+    const port = Number(draft.value.proxy_port)
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return toast('代理端口需为 1–65535 之间的整数', 'error')
+    }
+  }
+  const sendInterval = Number(draft.value.send_interval)
+  if (!Number.isFinite(sendInterval) || sendInterval < 1) {
+    return toast('群发单条间隔不能小于 1 秒', 'error')
+  }
   const groupMax = parseOptionalNum(draft.value.group_interval_max)
   const sendMax = parseOptionalNum(draft.value.send_interval_max)
   if (groupMax !== null && groupMax < Number(draft.value.group_interval || 0)) {
     return toast('加群随机上限不能小于加群间隔', 'error')
   }
-  if (sendMax !== null && sendMax < Number(draft.value.send_interval || 0)) {
+  if (sendMax !== null && sendMax < sendInterval) {
     return toast('群发随机上限不能小于群发单条间隔', 'error')
   }
   const quotaPct = Number(draft.value.new_account_quota_percent)
@@ -652,10 +668,19 @@ async function save() {
   if (!Number.isFinite(keepBackups) || keepBackups < 1 || keepBackups > 30) {
     return toast('本地滚动备份保留份数需在 1–30 份之间', 'error')
   }
+  const cacheMb = Number(draft.value.media_cache_max_mb)
+  if (!Number.isFinite(cacheMb) || cacheMb < 20 || cacheMb > 51200) {
+    return toast('媒体缓存上限需在 20–51200 MB 之间', 'error')
+  }
+  const cacheDays = Number(draft.value.media_cache_max_days)
+  if (!Number.isFinite(cacheDays) || cacheDays < 1 || cacheDays > 365) {
+    return toast('媒体缓存保留天数需在 1–365 天之间', 'error')
+  }
   saving.value = true
   try {
     const payload: AppSettings = {
       ...draft.value,
+      proxy_host: String(draft.value.proxy_host || '').trim(),
       group_interval_max: groupMax,
       send_interval_max: sendMax,
       archive_exclusions: exclText.value
@@ -665,6 +690,9 @@ async function save() {
     }
     const saved = await api.saveSettings(payload)
     store.settings = saved
+    draft.value = { ...saved }
+    exclText.value = (saved.archive_exclusions || []).join('\n')
+    settingsSyncedOnce = true
     toast('全局设置已保存，对下一次启动的任务生效', 'success')
   } catch (e: any) {
     toast(e.message || '保存失败', 'error')

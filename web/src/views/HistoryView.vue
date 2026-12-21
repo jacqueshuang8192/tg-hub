@@ -159,18 +159,34 @@ const editingMsgText = ref('')
 const editingMsgBusy = ref(false)
 const forwardingMsg = ref<ChatMessageItem | null>(null)
 
-const handoffAgentOptions = computed(() => [
-  { value: '', label: '未指派（待认领）' },
-  ...inboxAgents.value.map((a) => ({
-    value: a.username,
-    label: a.username === store.username ? `${a.username} (我)` : a.username,
-    hint: a.allowed_tags?.length ? `${a.role_label} · #${a.allowed_tags.join(' #')}` : a.role_label,
-  })),
-])
+const handoffAgentOptions = computed(() => {
+  const meLower = (store.username || '').trim().toLowerCase()
+  return [
+    { value: '', label: '未指派（待认领）' },
+    ...inboxAgents.value.map((a) => ({
+      value: a.username,
+      label:
+        meLower && a.username.trim().toLowerCase() === meLower
+          ? `${a.username} (我)`
+          : a.username,
+      hint: a.allowed_tags?.length ? `${a.role_label} · #${a.allowed_tags.join(' #')}` : a.role_label,
+    })),
+  ]
+})
 
 const activeDialogNote = computed<DialogNoteRecord | null>(() => {
   if (!selectedAccountId.value || !activeDialog.value) return null
   return dialogNotesMap.value[`${selectedAccountId.value}:${activeDialog.value.dialog_id}`] || null
+})
+
+const activeAssigneeOptionValue = computed(() => {
+  const raw = (activeDialogNote.value?.assignee || '').trim()
+  if (!raw) return ''
+  const rawLower = raw.toLowerCase()
+  const matched = handoffAgentOptions.value.find(
+    (opt) => opt.value && opt.value.trim().toLowerCase() === rawLower,
+  )
+  return matched ? matched.value : raw
 })
 
 const isPrivateCustomerDialog = computed(
@@ -310,7 +326,11 @@ async function toggleClaimDialog() {
   crmSaving.value = true
   try {
     const cur = activeDialogNote.value
-    const alreadyMine = cur?.assignee && cur.assignee === store.username
+    const meLower = (store.username || '').trim().toLowerCase()
+    const alreadyMine =
+      Boolean(meLower) &&
+      Boolean(cur?.assignee) &&
+      (cur?.assignee || '').trim().toLowerCase() === meLower
     const saved = await api.saveInboxNote({
       account_id: selectedAccountId.value,
       dialog_id: activeDialog.value.dialog_id,
@@ -334,6 +354,7 @@ function openEditOwnMessage(m: ChatMessageItem) {
 }
 
 async function submitEditOwnMessage() {
+  if (editingMsgBusy.value) return
   if (!selectedAccountId.value || !activeDialog.value || !editingMsg.value) return
   const trimmed = editingMsgText.value.trim()
   if (!trimmed) return toast('消息内容不能为空', 'error')
@@ -1280,7 +1301,7 @@ onBeforeUnmount(() => {
             </button>
             <AppSelect
               v-if="inboxAgents.length > 1"
-              :model-value="activeDialogNote?.assignee || ''"
+              :model-value="activeAssigneeOptionValue"
               :options="handoffAgentOptions"
               placeholder="转派…"
               size="xs"
@@ -1378,7 +1399,7 @@ onBeforeUnmount(() => {
                 v-model="msgQuery"
                 class="input !bg-[var(--surface)] !py-1.5 !pl-8 !pr-7 !text-xs"
                 placeholder="搜索该对话服务端历史关键词（回车查询）…"
-                @keyup.enter="loadMessages(true)"
+                @keyup.enter="(e) => { if (!e.isComposing) loadMessages(true) }"
               />
               <button
                 v-if="msgQuery"
