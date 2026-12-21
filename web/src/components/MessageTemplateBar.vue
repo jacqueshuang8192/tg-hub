@@ -402,7 +402,7 @@ function insertExample() {
         <div class="mt-4 space-y-3">
           <div>
             <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">模板名称</label>
-            <input v-model="tplName" class="input" placeholder="例如：新品推广开场白" @keyup.enter="submitSave" />
+            <input v-model="tplName" class="input" placeholder="例如：新品推广开场白" @keyup.enter="(e) => { if (!e.isComposing) submitSave() }" />
           </div>
           <div>
             <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">适用范围</label>

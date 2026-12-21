@@ -602,8 +602,12 @@ function toggleSenderPool(aid: string) {
 }
 
 async function onUploadPhotos(e: Event) {
-  const files = Array.from((e.target as HTMLInputElement).files || [])
-  if (files.length === 0) return
+  const input = e.target as HTMLInputElement
+  const files = Array.from(input.files || [])
+  if (files.length === 0 || uploadingImg.value) {
+    input.value = ''
+    return
+  }
   const remaining = Math.max(0, 12 - uploadedImages.value.length)
   if (remaining === 0) {
     ;(e.target as HTMLInputElement).value = ''
@@ -632,8 +636,12 @@ async function onUploadPhotos(e: Event) {
 }
 
 async function onUploadMedia(e: Event) {
-  const f = (e.target as HTMLInputElement).files?.[0]
-  if (!f) return
+  const input = e.target as HTMLInputElement
+  const f = input.files?.[0]
+  if (!f || uploadingMedia.value) {
+    input.value = ''
+    return
+  }
   uploadingMedia.value = true
   try {
     const fd = new FormData()
@@ -683,9 +691,13 @@ async function submit() {
   if ((winStart && !winEnd) || (!winStart && winEnd)) {
     return toast('活跃发送时段需同时填写开始和结束时间，或全部留空表示全天运行', 'error')
   }
+  const baseIv = Number(interval.value)
+  if (!Number.isFinite(baseIv) || baseIv < 1 || baseIv > 86400) {
+    return toast('基础发送间隔需在 1–86400 秒之间', 'error')
+  }
   const ivMaxVal =
     intervalMax.value === '' || intervalMax.value === null ? null : Number(intervalMax.value)
-  if (ivMaxVal !== null && Number.isFinite(ivMaxVal) && ivMaxVal > 0 && ivMaxVal < Number(interval.value)) {
+  if (ivMaxVal !== null && Number.isFinite(ivMaxVal) && ivMaxVal > 0 && ivMaxVal < baseIv) {
     return toast('私信间隔随机上限不能小于基础发送间隔', 'error')
   }
 
@@ -1166,7 +1178,7 @@ async function del(id: string) {
                 v-model="kwTestSample"
                 class="input !bg-[var(--surface)] !pl-8 !text-xs"
                 placeholder="输入一条模拟群消息（如：请问 USDT 怎么开户？），点击试测验证上方关键词/正则与排除词…"
-                @keyup.enter="runKeywordTest"
+                @keyup.enter="(e) => { if (!e.isComposing) runKeywordTest() }"
               />
             </div>
             <button type="button" class="btn btn-xs" :disabled="kwTesting" @click="runKeywordTest">

@@ -42,11 +42,14 @@ const phoneFilterOptions = computed(() => [
 ])
 
 const distinctOperators = computed(() => {
-  const s = new Set<string>()
+  const byLower = new Map<string, string>()
   for (const l of store.logs) {
-    if (l.operator?.trim()) s.add(l.operator.trim())
+    const op = (l.operator || '').trim()
+    if (!op) continue
+    const lower = op.toLowerCase()
+    if (!byLower.has(lower)) byLower.set(lower, op)
   }
-  return Array.from(s).sort()
+  return Array.from(byLower.values()).sort((a, b) => a.localeCompare(b))
 })
 
 const ERROR_STATES = new Set([
@@ -96,7 +99,12 @@ const filtered = computed(() => {
       return false
     }
     if (stateFilter.value && l.state !== stateFilter.value) return false
-    if (operatorFilter.value && (l.operator || '').trim() !== operatorFilter.value) return false
+    if (
+      operatorFilter.value &&
+      (l.operator || '').trim().toLowerCase() !== operatorFilter.value.trim().toLowerCase()
+    ) {
+      return false
+    }
     if (dateFrom.value && l.time.slice(0, 10) < dateFrom.value) return false
     if (dateTo.value && l.time.slice(0, 10) > dateTo.value) return false
     if (!q) return true
@@ -427,6 +435,7 @@ async function exportCsv() {
               class="input !pl-8 !pr-7"
               placeholder="搜手机号 / 操作 / 操作人 / 详情…"
               @input="page = 1"
+              @keyup.enter="(e) => { if (!e.isComposing) reload() }"
             />
             <button
               v-if="search"

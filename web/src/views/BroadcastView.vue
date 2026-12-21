@@ -387,8 +387,12 @@ async function submitTestSend() {
 const targetAccountsCount = computed(() => new Set(targets.value.map((t) => t.account_id)).size)
 
 async function onUploadPhotos(e: Event) {
-  const files = Array.from((e.target as HTMLInputElement).files || [])
-  if (files.length === 0) return
+  const input = e.target as HTMLInputElement
+  const files = Array.from(input.files || [])
+  if (files.length === 0 || uploadingImg.value) {
+    input.value = ''
+    return
+  }
   const remaining = Math.max(0, 12 - uploadedImages.value.length)
   if (remaining === 0) {
     ;(e.target as HTMLInputElement).value = ''
@@ -418,8 +422,12 @@ function removeImage(idx: number) {
 }
 
 async function onUploadMedia(e: Event) {
-  const f = (e.target as HTMLInputElement).files?.[0]
-  if (!f) return
+  const input = e.target as HTMLInputElement
+  const f = input.files?.[0]
+  if (!f || uploadingMedia.value) {
+    input.value = ''
+    return
+  }
   uploadingMedia.value = true
   try {
     const fd = new FormData()
@@ -503,6 +511,17 @@ function validateBroadcastTiming(): string | null {
     return '活跃时段需同时填写开始和结束时间，或全部留空表示全天运行'
   }
   const baseIv = Number(sendInterval.value)
+  if (!Number.isFinite(baseIv) || baseIv < 1 || baseIv > 86400) {
+    return '基础发送间隔需在 1–86400 秒之间'
+  }
+  const r = Number(rounds.value)
+  if (!Number.isFinite(r) || r < 0 || r > 10000) {
+    return '群发轮数需在 0–10000 之间（0 表示无限循环）'
+  }
+  const roundIv = Number(roundInterval.value)
+  if (!Number.isFinite(roundIv) || roundIv < 0 || roundIv > 86400) {
+    return '轮次间隔需在 0–86400 秒之间'
+  }
   const maxVal =
     sendIntervalMax.value === '' || sendIntervalMax.value === null
       ? null
@@ -1481,7 +1500,7 @@ async function del(id: string) {
     <div v-if="renameTarget" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!renamingTask && (renameTarget = null)">
       <div class="modal-panel w-full max-w-md p-6">
         <h3 class="text-[15px] font-semibold text-[var(--ink)]">修改任务名称</h3>
-        <input v-model="renameTarget.name" class="input mt-3.5" @keyup.enter="submitRename" />
+        <input v-model="renameTarget.name" class="input mt-3.5" @keyup.enter="(e) => { if (!e.isComposing) submitRename() }" />
         <div class="mt-5 flex justify-end gap-2">
           <button class="btn" :disabled="renamingTask" @click="renameTarget = null">取消</button>
           <button class="btn btn-primary" :disabled="renamingTask || !renameTarget.name.trim()" @click="submitRename">

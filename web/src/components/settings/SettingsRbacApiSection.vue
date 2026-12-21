@@ -1026,7 +1026,8 @@ async function removeApiKey(k: ApiKeyRecord) {
                 v-model="editApiKeyScopeTagsText"
                 class="input !h-7 flex-1 !bg-[var(--field-bg)] text-xs"
                 placeholder="逗号分隔允许访问的标签（留空 = 不限制全量可见）"
-                @keyup.enter="submitEditApiKeyScope(k)"
+                @keyup.enter="(e) => { if (!e.isComposing) submitEditApiKeyScope(k) }"
+                @keydown.escape.stop="editApiKeyScopeId = null"
               />
               <button
                 type="button"
@@ -1061,7 +1062,8 @@ async function removeApiKey(k: ApiKeyRecord) {
               maxlength="80"
               class="input !h-7 !bg-[var(--surface)] text-xs"
               placeholder="输入新的 API Key 名称（如：n8n 生产线索同步）"
-              @keyup.enter="submitRenameApiKey(k)"
+              @keyup.enter="(e) => { if (!e.isComposing) submitRenameApiKey(k) }"
+              @keydown.escape.stop="editApiKeyNameId = null"
             />
             <button
               type="button"

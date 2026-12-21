@@ -122,9 +122,10 @@ const manageFromTag = ref('')
 const manageToTag = ref('')
 const manageTagBusy = ref(false)
 
-const otherMergeGroupTags = computed(() =>
-  allTagsWithCounts.value.filter((t) => t.tag.toLowerCase() !== manageFromTag.value.toLowerCase()),
-)
+const otherMergeGroupTags = computed(() => {
+  const fromLower = manageFromTag.value.trim().replace(/^#+/, '').trim().toLowerCase()
+  return allTagsWithCounts.value.filter((t) => t.tag.toLowerCase() !== fromLower)
+})
 
 function openGroupTagManager() {
   manageFromTag.value = tagFilter.value || allTagsWithCounts.value[0]?.tag || ''
@@ -475,7 +476,7 @@ async function saveMetaEditor() {
 
 async function applyBatchTags() {
   if (batchBusy.value) return
-  const ids = Array.from(selectedIds.value)
+  const ids = selectedEntries.value.map((e) => e.group_id)
   if (ids.length === 0) return toast('请先勾选需要打标的群组', 'error')
   const tags = parseTags(batchTagsText.value)
   if (batchTagMode.value !== 'set' && tags.length === 0) {
@@ -984,8 +985,8 @@ function exportDirectoryCsv() {
             >
               <Send class="h-3 w-3" />
               {{
-                selectedIds.size > 0
-                  ? `防撞车带入群发 (${selectedIds.size})`
+                selectedEntries.length > 0
+                  ? `防撞车带入群发 (${selectedEntries.length})`
                   : `防撞车带入群发 (${filtered.length})`
               }}
             </button>
@@ -1014,7 +1015,7 @@ function exportDirectoryCsv() {
                   @click="moreActionsOpen = false; sendSelectedToJoinGroups()"
                 >
                   <UserPlus class="h-3.5 w-3.5 text-[var(--accent)]" />
-                  <span>{{ selectedIds.size > 0 ? `新号同步加群 (${selectedIds.size})` : '带入批量加群' }}</span>
+                  <span>{{ selectedEntries.length > 0 ? `新号同步加群 (${selectedEntries.length})` : '带入批量加群' }}</span>
                 </button>
                 <button
                   type="button"
@@ -1023,7 +1024,7 @@ function exportDirectoryCsv() {
                   @click="moreActionsOpen = false; sendSelectedToScrape()"
                 >
                   <Crosshair class="h-3.5 w-3.5 text-[var(--muted)]" />
-                  <span>{{ selectedIds.size > 0 ? `带入线索采集 (${selectedIds.size})` : '带入线索采集' }}</span>
+                  <span>{{ selectedEntries.length > 0 ? `带入线索采集 (${selectedEntries.length})` : '带入线索采集' }}</span>
                 </button>
                 <button
                   type="button"
@@ -1070,7 +1071,7 @@ function exportDirectoryCsv() {
                   @click="moreActionsOpen = false; exportDirectoryCsv()"
                 >
                   <Download class="h-3.5 w-3.5 text-[var(--muted)]" />
-                  <span>{{ selectedIds.size > 0 ? `导出选中 CSV (${selectedIds.size})` : '导出全部筛选 CSV' }}</span>
+                  <span>{{ selectedEntries.length > 0 ? `导出选中 CSV (${selectedEntries.length})` : '导出全部筛选 CSV' }}</span>
                 </button>
               </div>
             </div>
@@ -1190,10 +1191,12 @@ function exportDirectoryCsv() {
 
         <!-- 多选批量打标栏 -->
         <div
-          v-if="selectedIds.size > 0"
+          v-if="selectedEntries.length > 0"
           class="flex flex-wrap items-center gap-2 rounded-[6px] bg-[var(--accent-soft)] px-3 py-2 text-xs"
         >
-          <span class="font-semibold text-[var(--accent)] tabular-nums">已选 {{ selectedIds.size }} 个群：</span>
+          <span class="font-semibold text-[var(--accent)] tabular-nums">
+            已选 {{ selectedEntries.length }} 个群<template v-if="selectedIds.size > selectedEntries.length">（另有 {{ selectedIds.size - selectedEntries.length }} 个在筛选外）</template>：
+          </span>
           <AppSelect
             v-model="batchTagMode"
             :options="[
@@ -1209,6 +1212,7 @@ function exportDirectoryCsv() {
             v-model="batchTagsText"
             class="input !w-48 !bg-[var(--surface)] !py-1 !text-xs"
             placeholder="输入标签，逗号分隔（如：币圈高活）"
+            @keyup.enter="(e) => { if (!e.isComposing) applyBatchTags() }"
           />
           <button class="btn btn-primary btn-xs" :disabled="batchBusy" @click="applyBatchTags">
             <Tag class="h-3 w-3" />
@@ -1523,7 +1527,7 @@ function exportDirectoryCsv() {
             v-model="presetNameDraft"
             class="input"
             placeholder="例如：北美币圈高活群组"
-            @keyup.enter="confirmSavePreset"
+            @keyup.enter="(e) => { if (!e.isComposing) confirmSavePreset() }"
           />
         </div>
         <div class="flex justify-end gap-2">
@@ -1633,7 +1637,7 @@ function exportDirectoryCsv() {
                 class="input"
                 maxlength="24"
                 placeholder="例如：北美币圈高活"
-                @keyup.enter="submitRenameGroupTag"
+                @keyup.enter="(e) => { if (!e.isComposing) submitRenameGroupTag() }"
               />
             </div>
             <div v-if="otherMergeGroupTags.length > 0" class="space-y-1">

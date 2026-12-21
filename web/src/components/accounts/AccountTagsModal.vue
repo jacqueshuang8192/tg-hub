@@ -322,7 +322,7 @@ async function submitDeleteTag(tag: string, count: number) {
                 class="input"
                 maxlength="24"
                 placeholder="例如：北美主力"
-                @keyup.enter="submitRenameTag"
+                @keyup.enter="(e) => { if (!e.isComposing) submitRenameTag() }"
               />
             </div>
             <div v-if="otherMergeTargets.length > 0" class="space-y-1">
@@ -421,7 +421,7 @@ async function submitDeleteTag(tag: string, count: number) {
               v-model="tagRemoveDraftText"
               class="input"
               placeholder="例如：新号, 待养号"
-              @keyup.enter="submitTagsModal"
+              @keyup.enter="(e) => { if (!e.isComposing) submitTagsModal() }"
             />
           </div>
           <div>
@@ -432,7 +432,7 @@ async function submitDeleteTag(tag: string, count: number) {
               v-model="tagDraftText"
               class="input"
               placeholder="例如：群发主力"
-              @keyup.enter="submitTagsModal"
+              @keyup.enter="(e) => { if (!e.isComposing) submitTagsModal() }"
             />
           </div>
           <p class="text-[11px] text-[var(--muted)]">
@@ -446,7 +446,7 @@ async function submitDeleteTag(tag: string, count: number) {
             v-model="tagDraftText"
             class="input"
             placeholder="例如：北美号, 老号, 客服专号"
-            @keyup.enter="submitTagsModal"
+            @keyup.enter="(e) => { if (!e.isComposing) submitTagsModal() }"
           />
         </div>
 

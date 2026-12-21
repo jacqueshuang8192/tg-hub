@@ -196,10 +196,11 @@ async function saveCurrentAsPreset(asCopy = false) {
       : baseName
   const timingErr = validateRelayTiming()
   if (timingErr) return toast(timingErr, 'error')
+  const wasOverwrite = !asCopy && Boolean(selectedPresetId.value)
   savingPreset.value = true
   try {
     const saved = await api.saveRelayPreset({
-      id: asCopy ? undefined : selectedPresetId.value || undefined,
+      id: wasOverwrite ? selectedPresetId.value : undefined,
       name,
       sources: sources.value,
       targets: targets.value,
@@ -235,7 +236,7 @@ async function saveCurrentAsPreset(asCopy = false) {
     await loadRelayPresets(true)
     selectedPresetId.value = saved.id
     presetNameDraft.value = saved.name
-    toast(`搬运预设「${saved.name}」已保存`, 'success')
+    toast(wasOverwrite ? `搬运预设「${saved.name}」已更新` : `搬运预设「${saved.name}」已保存`, 'success')
   } catch (e: any) {
     toast(e.message || '保存搬运预设失败', 'error')
   } finally {
@@ -311,7 +312,10 @@ function exportRelayPresetsJson() {
 async function onImportRelayPresetsJson(e: Event) {
   const input = e.target as HTMLInputElement
   const file = input.files?.[0]
-  if (!file || importingPresets.value) return
+  if (!file || importingPresets.value) {
+    input.value = ''
+    return
+  }
   if (file.size > 1024 * 1024) {
     toast('搬运预设 JSON 文件请勿超过 1MB', 'error')
     input.value = ''
@@ -700,6 +704,7 @@ async function del(id: string) {
             v-model="presetNameDraft"
             class="input !w-52 !bg-[var(--surface)] !py-1 !text-xs"
             placeholder="方案名称（如：币圈快讯洗稿）"
+            @keyup.enter="(e) => { if (!e.isComposing) saveCurrentAsPreset(false) }"
           />
           <button
             type="button"

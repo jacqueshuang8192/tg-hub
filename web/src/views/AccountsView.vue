@@ -1482,7 +1482,7 @@ function openJoinedGroups(a: AccountRecord) {
           v-model="batchRemarkDraft"
           class="input mt-3.5"
           placeholder="留空可批量清空备注（最多 100 字）"
-          @keyup.enter="submitBatchRemark"
+          @keyup.enter="(e) => { if (!e.isComposing) submitBatchRemark() }"
         />
         <div class="mt-5 flex justify-end gap-2">
           <button class="btn" :disabled="batchRemarkBusy" @click="showBatchRemark = false">取消</button>
@@ -1497,7 +1497,7 @@ function openJoinedGroups(a: AccountRecord) {
     <div v-if="remarkAccount" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!savingRemark && (remarkAccount = null)">
       <div class="modal-panel w-full max-w-md p-6">
         <h3 class="text-[15px] font-semibold text-[var(--ink)]">修改备注 · <span class="mono">{{ remarkAccount.phone }}</span></h3>
-        <input v-model="remarkDraft" class="input mt-3.5" placeholder="留空可清除备注（最多 100 字）" @keyup.enter="saveRemark" />
+        <input v-model="remarkDraft" class="input mt-3.5" placeholder="留空可清除备注（最多 100 字）" @keyup.enter="(e) => { if (!e.isComposing) saveRemark() }" />
         <div class="mt-5 flex justify-end gap-2">
           <button class="btn" :disabled="savingRemark" @click="remarkAccount = null">取消</button>
           <button class="btn btn-primary" :disabled="savingRemark" @click="saveRemark">

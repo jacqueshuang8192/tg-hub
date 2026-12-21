@@ -710,7 +710,7 @@ onBeforeUnmount(() => {
             v-model="secret"
             :type="stage === 'password_required' ? 'password' : 'text'"
             class="input"
-            @keyup.enter="submitSecret"
+            @keyup.enter="(e) => { if (!e.isComposing) submitSecret() }"
           />
           <p v-if="stage === 'password_required'" class="mt-2 text-[11.5px] text-amber-700 dark:text-amber-300">
             提示：请核对大小写后再提交，短时间内连续输错多次可能触发 Telegram 406 登录冷却。

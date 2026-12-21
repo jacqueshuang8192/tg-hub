@@ -307,7 +307,7 @@ async function exportDedupCsv() {
               v-model="dedupSearch"
               class="input !bg-[var(--surface)] !pl-8 !pr-7 !text-xs"
               placeholder="按用户 ID 或发送者 ID 搜索（支持叠加状态筛选）…"
-              @keyup.enter="loadDedupList"
+              @keyup.enter="(e) => { if (!e.isComposing) loadDedupList() }"
             />
             <button
               v-if="dedupSearch"

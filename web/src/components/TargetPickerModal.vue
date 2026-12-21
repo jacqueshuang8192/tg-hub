@@ -815,7 +815,7 @@ function confirm() {
                 v-model="editingPresetName"
                 maxlength="80"
                 class="input !h-6 !w-36 !py-0 !text-xs"
-                @keyup.enter="submitRenamePreset(p)"
+                @keyup.enter="(e) => { if (!e.isComposing) submitRenamePreset(p) }"
                 @keyup.esc="editingPresetId = ''"
               />
               <button

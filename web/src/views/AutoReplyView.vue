@@ -649,7 +649,15 @@ function loadRuleForEdit(r: AutoReplyRule) {
     r.auto_lead_status === 'converted'
       ? r.auto_lead_status
       : ''
-  ruleAutoAssignTo.value = r.auto_assign_to || ''
+  const rawAssign = (r.auto_assign_to || '').trim()
+  if (!rawAssign || rawAssign === '__round_robin__') {
+    ruleAutoAssignTo.value = rawAssign
+  } else {
+    const matchedAgent = inboxAgents.value.find(
+      (a) => a.username.trim().toLowerCase() === rawAssign.toLowerCase(),
+    )
+    ruleAutoAssignTo.value = matchedAgent ? matchedAgent.username : rawAssign
+  }
   ruleEnabled.value = r.enabled
   window.scrollTo({ top: 0, behavior: 'smooth' })
 }
@@ -664,8 +672,12 @@ function cloneRule(r: AutoReplyRule) {
 }
 
 async function onUploadRuleMedia(e: Event) {
-  const f = (e.target as HTMLInputElement).files?.[0]
-  if (!f) return
+  const input = e.target as HTMLInputElement
+  const f = input.files?.[0]
+  if (!f || uploadingMedia.value) {
+    input.value = ''
+    return
+  }
   uploadingMedia.value = true
   try {
     const fd = new FormData()
@@ -691,8 +703,12 @@ async function onUploadRuleMedia(e: Event) {
 }
 
 async function onUploadRuleImage(e: Event) {
-  const f = (e.target as HTMLInputElement).files?.[0]
-  if (!f) return
+  const input = e.target as HTMLInputElement
+  const f = input.files?.[0]
+  if (!f || uploadingImg.value) {
+    input.value = ''
+    return
+  }
   uploadingImg.value = true
   try {
     const fd = new FormData()
@@ -1442,7 +1458,7 @@ function crmStatusLabel(st?: string): string {
                 v-model="ruleTestText"
                 class="input flex-1 !bg-[var(--surface)] !py-1 !text-xs"
                 placeholder="输入模拟客户消息，即时验算哪条规则命中及 Spintax 渲染效果…"
-                @keyup.enter="runRuleTest"
+                @keyup.enter="(e) => { if (!e.isComposing) runRuleTest() }"
               />
               <button
                 type="button"
@@ -1697,7 +1713,7 @@ function crmStatusLabel(st?: string): string {
               <button
                 type="button"
                 class="text-xs text-[var(--accent)] hover:underline"
-                @click="selectedAccountIds = new Set(store.accounts.filter((a) => !isAccountUnavailable(a.status)).map((a) => a.id))"
+                @click="selectedAccountIds = new Set(filteredListenAccounts.filter((a) => !isAccountUnavailable(a.status)).map((a) => a.id))"
               >
                 全选可用
               </button>

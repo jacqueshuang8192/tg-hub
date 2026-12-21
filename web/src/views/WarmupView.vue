@@ -420,7 +420,12 @@ function onLoadChannelsFile(e: Event) {
 
 async function startNow() {
   if (launching.value) return
-  if (Number(actionMax.value) > 0 && Number(actionMax.value) < Number(actionMin.value)) {
+  const rawMin = Number(actionMin.value)
+  if (!Number.isFinite(rawMin) || rawMin < 1 || rawMin > 300) {
+    return toast('单步动作最小间隔需在 1–300 秒之间', 'error')
+  }
+  const rawMax = Number(actionMax.value)
+  if (Number.isFinite(rawMax) && rawMax > 0 && rawMax < rawMin) {
     return toast('单步动作最大间隔不能小于最小间隔', 'error')
   }
   const payload = buildPayload()
@@ -457,7 +462,12 @@ async function startNow() {
 
 async function saveDailySchedule() {
   if (savingSchedule.value) return
-  if (Number(actionMax.value) > 0 && Number(actionMax.value) < Number(actionMin.value)) {
+  const rawMin = Number(actionMin.value)
+  if (!Number.isFinite(rawMin) || rawMin < 1 || rawMin > 300) {
+    return toast('单步动作最小间隔需在 1–300 秒之间', 'error')
+  }
+  const rawMax = Number(actionMax.value)
+  if (Number.isFinite(rawMax) && rawMax > 0 && rawMax < rawMin) {
     return toast('单步动作最大间隔不能小于最小间隔', 'error')
   }
   const base = buildPayload()
@@ -694,7 +704,7 @@ async function deleteWarmupTask(id: string) {
               <button
                 type="button"
                 class="text-xs text-[var(--accent)] hover:underline"
-                @click="selectedIds = new Set(store.accounts.filter((a) => !isAccountUnavailable(a.status)).map((a) => a.id))"
+                @click="selectedIds = new Set(filteredWarmupAccounts.filter((a) => !isAccountUnavailable(a.status)).map((a) => a.id))"
               >
                 全选可用
               </button>
@@ -1213,7 +1223,7 @@ async function deleteWarmupTask(id: string) {
               <button
                 type="button"
                 class="text-[var(--accent)] hover:underline"
-                @click="engageSelectedIds = new Set(store.accounts.filter((a) => !isAccountUnavailable(a.status)).map((a) => a.id))"
+                @click="engageSelectedIds = new Set(filteredEngageAccounts.filter((a) => !isAccountUnavailable(a.status)).map((a) => a.id))"
               >
                 全选健康号
               </button>

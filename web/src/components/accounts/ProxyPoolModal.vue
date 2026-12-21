@@ -949,7 +949,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
                 maxlength="160"
                 class="input !h-7 !w-44 !bg-[var(--surface)] !py-0.5 !text-xs"
                 placeholder="统一备注（留空可清空）…"
-                @keyup.enter="batchApplyProxyNote"
+                @keyup.enter="(e) => { if (!e.isComposing) batchApplyProxyNote() }"
               />
               <button
                 type="button"
@@ -1065,7 +1065,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
                     v-model="editingNoteDraft"
                     class="input !w-40 !py-0.5 !text-xs"
                     placeholder="供应商 / 地区 / 到期日…"
-                    @keyup.enter="saveEditNote(p)"
+                    @keyup.enter="(e) => { if (!e.isComposing) saveEditNote(p) }"
                     @keyup.esc="cancelEditNote"
                   />
                   <button

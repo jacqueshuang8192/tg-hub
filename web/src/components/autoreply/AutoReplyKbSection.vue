@@ -471,7 +471,7 @@ function exportKbJson() {
   document.body.appendChild(a)
   a.click()
   a.remove()
-  URL.revokeObjectURL(url)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
   toast(`已导出 ${payload.length} 条知识库 JSON`, 'success')
 }
 
@@ -987,7 +987,7 @@ async function runKbTest() {
               class="input text-xs"
               maxlength="40"
               placeholder="输入新的统一分类名称"
-              @keyup.enter="submitKbCatManage"
+              @keyup.enter="(e) => { if (!e.isComposing) submitKbCatManage() }"
             />
           </div>
           <div

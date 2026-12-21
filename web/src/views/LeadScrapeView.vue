@@ -1334,7 +1334,7 @@ function activityBadgeClass(label?: string): string {
                   v-model="poolSearch"
                   class="input !w-52 !py-1 !pl-8 !pr-7 !text-xs"
                   placeholder="搜 @用户名 / 来源群 / 变体 / 备注…"
-                  @keyup.enter="loadLeadPool(false)"
+                  @keyup.enter="(e) => { if (!e.isComposing) loadLeadPool(false) }"
                 />
                 <button
                   v-if="poolSearch"
@@ -1351,7 +1351,7 @@ function activityBadgeClass(label?: string): string {
                   v-model="poolTagFilter"
                   class="input !w-32 !py-1 !pr-7 !text-xs"
                   placeholder="标签筛选…"
-                  @keyup.enter="loadLeadPool(false)"
+                  @keyup.enter="(e) => { if (!e.isComposing) loadLeadPool(false) }"
                 />
                 <button
                   v-if="poolTagFilter"
@@ -1937,7 +1937,7 @@ function activityBadgeClass(label?: string): string {
                 class="input"
                 maxlength="40"
                 placeholder="例如：高意向官网"
-                @keyup.enter="submitRenameLeadTag"
+                @keyup.enter="(e) => { if (!e.isComposing) submitRenameLeadTag() }"
               />
             </div>
             <div v-if="otherMergeLeadTags.length > 0" class="space-y-1">
