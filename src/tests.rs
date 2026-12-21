@@ -35689,3 +35689,72 @@ async fn test_r208_global_direct_signature_media_symlink_guard_and_clone_name_ca
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_r209_telegram_core_guards() {
+    use crate::models::{ProxyConfig, ProxyType};
+    use crate::telegram::broadcast_ops::sanitize_attachment_filename;
+    use crate::telegram::direct_ops::should_commit_watch_batch;
+    use crate::telegram::proxy::validate_proxy;
+    use crate::telegram::session::{
+        TelethonSessionData, encode_telethon_string_session, parse_telethon_string_session,
+    };
+
+    // 1. validate_proxy rejects empty/malformed bracket hosts & overlong addresses, while allowing valid IPv6
+    for bad_addr in ["[]", "[1.2.3.4]", "[example.com", "example.com]", "[[::1]]", &"a".repeat(256)] {
+        assert!(
+            validate_proxy(&ProxyConfig {
+                proxy_type: ProxyType::Socks5,
+                addr: bad_addr.into(),
+                port: 1080,
+                username: String::new(),
+                password: String::new(),
+            })
+            .is_err(),
+            "expected validate_proxy to reject malformed addr: {bad_addr}"
+        );
+    }
+    for good_addr in ["1.2.3.4", "proxy.example.com", "2001:db8::1", "[2001:db8::1]"] {
+        assert!(
+            validate_proxy(&ProxyConfig {
+                proxy_type: ProxyType::Socks5,
+                addr: good_addr.into(),
+                port: 1080,
+                username: String::new(),
+                password: String::new(),
+            })
+            .is_ok(),
+            "expected validate_proxy to accept valid addr: {good_addr}"
+        );
+    }
+
+    // 2. watch_chat_authors must NOT commit or advance cursor on incomplete newest-first batches
+    assert!(should_commit_watch_batch(5, false));
+    assert!(!should_commit_watch_batch(0, false));
+    assert!(!should_commit_watch_batch(5, true));
+
+    // 3. sanitize_attachment_filename strips directory traversal, control chars, and enforces fallback
+    assert_eq!(
+        sanitize_attachment_filename("../../evil/demo\r\n.pdf", "fallback.bin"),
+        "demo.pdf"
+    );
+    assert_eq!(
+        sanitize_attachment_filename("C:\\Users\\a\\video.mp4", "fallback.bin"),
+        "video.mp4"
+    );
+    assert_eq!(sanitize_attachment_filename("..", "fallback.bin"), "fallback.bin");
+    assert_eq!(sanitize_attachment_filename("   ", "fallback.bin"), "fallback.bin");
+
+    // 4. All-zero 256-byte MTProto auth_key must be rejected on StringSession import
+    let zero_sess = TelethonSessionData {
+        dc_id: 2,
+        server_address: "149.154.167.51".into(),
+        port: 443,
+        auth_key: [0u8; 256],
+    };
+    let encoded_zero = encode_telethon_string_session(&zero_sess).unwrap();
+    assert!(
+        parse_telethon_string_session(&encoded_zero).is_err(),
+        "all-zero StringSession auth_key must be rejected"
+    );
+}

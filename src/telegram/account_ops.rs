@@ -1518,6 +1518,8 @@ pub struct PendingLogin {
     pub password_token: Option<PasswordToken>,
     /// 标记已进入 2FA 云密码阶段：若 `check_password` 因网络超时/限流失败消费了旧 `PasswordToken`，重试时可自动调用 `GetPassword` 刷新
     pub awaiting_password: bool,
+    /// 标记登录会话已终结（已完成、已取消或已失效），防止并发等待同一互斥锁的重复提交/轮询二次落盘
+    pub completed: bool,
     pub connection: AccountConnection,
     pub created_at: Instant,
 }
@@ -1718,6 +1720,7 @@ impl PhoneLoginManager {
             login_token: Some(token),
             password_token: None,
             awaiting_password: false,
+            completed: false,
             connection,
             created_at: Instant::now(),
         }));
@@ -1771,7 +1774,11 @@ impl PhoneLoginManager {
 
         let mut guard = entry.lock().await;
         ensure_pending_login_owner(&guard.owner, actor, is_admin)?;
+        if guard.completed {
+            return Err(AppError::bad_request("该登录会话已完成或已取消，请勿重复提交"));
+        }
         if guard.created_at.elapsed() > Duration::from_secs(600) {
+            guard.completed = true;
             drop(guard);
             self.sessions.lock().await.remove(login_id);
             return Err(AppError::bad_request(
@@ -1783,6 +1790,11 @@ impl PhoneLoginManager {
             return Err(AppError::bad_request("输入的验证码或两步验证密码长度超出限制"));
         }
         let in_password_stage = guard.password_token.is_some() || guard.awaiting_password;
+        if guard.is_qr && !in_password_stage {
+            return Err(AppError::bad_request(
+                "请先使用手机 Telegram 完成扫码确认，再输入两步验证密码",
+            ));
+        }
         if in_password_stage {
             // Telegram 2FA 云密码允许首尾空格，不得 trim 篡改原始密码
             if secret.is_empty() {
@@ -1823,18 +1835,21 @@ impl PhoneLoginManager {
                     return Err(AppError::bad_request("两步验证密码不正确，请重新输入。"));
                 }
                 Ok(Err(SignInError::Other(e))) => {
-                    let should_evict = matches!(
-                        &e,
-                        InvocationError::Rpc(rpc)
-                            if matches!(
-                                rpc.name.as_str(),
-                                "PHONE_CODE_EXPIRED"
-                                    | "CODE_HASH_EXPIRED"
-                                    | "PHONE_CODE_HASH_EMPTY"
-                                    | "AUTH_RESTART"
-                            )
-                    );
+                    let should_evict = !guard.managed.is_alive()
+                        || is_auth_invalid_error(&e)
+                        || matches!(
+                            &e,
+                            InvocationError::Rpc(rpc)
+                                if matches!(
+                                    rpc.name.as_str(),
+                                    "PHONE_CODE_EXPIRED"
+                                        | "CODE_HASH_EXPIRED"
+                                        | "PHONE_CODE_HASH_EMPTY"
+                                        | "AUTH_RESTART"
+                                )
+                        );
                     if should_evict {
+                        guard.completed = true;
                         drop(guard);
                         self.sessions.lock().await.remove(login_id);
                     }
@@ -1870,6 +1885,7 @@ impl PhoneLoginManager {
                     return Err(AppError::bad_request("验证码不正确，请重新输入。"));
                 }
                 Ok(Err(SignInError::SignUpRequired)) => {
+                    guard.completed = true;
                     drop(guard);
                     self.sessions.lock().await.remove(login_id);
                     return Err(AppError::bad_request(
@@ -1877,18 +1893,21 @@ impl PhoneLoginManager {
                     ));
                 }
                 Ok(Err(SignInError::Other(e))) => {
-                    let should_evict = matches!(
-                        &e,
-                        InvocationError::Rpc(rpc)
-                            if matches!(
-                                rpc.name.as_str(),
-                                "PHONE_CODE_EXPIRED"
-                                    | "CODE_HASH_EXPIRED"
-                                    | "PHONE_CODE_HASH_EMPTY"
-                                    | "AUTH_RESTART"
-                            )
-                    );
+                    let should_evict = !guard.managed.is_alive()
+                        || is_auth_invalid_error(&e)
+                        || matches!(
+                            &e,
+                            InvocationError::Rpc(rpc)
+                                if matches!(
+                                    rpc.name.as_str(),
+                                    "PHONE_CODE_EXPIRED"
+                                        | "CODE_HASH_EXPIRED"
+                                        | "PHONE_CODE_HASH_EMPTY"
+                                        | "AUTH_RESTART"
+                                )
+                        );
                     if should_evict {
+                        guard.completed = true;
                         drop(guard);
                         self.sessions.lock().await.remove(login_id);
                     }
@@ -1903,6 +1922,7 @@ impl PhoneLoginManager {
 
         let acc = finalize_logged_in_user(&guard, &user, masters_dir, remark).await?;
 
+        guard.completed = true;
         drop(guard);
         self.sessions.lock().await.remove(login_id);
 
@@ -2022,6 +2042,7 @@ impl PhoneLoginManager {
             login_token: None,
             password_token: None,
             awaiting_password: false,
+            completed: false,
             connection,
             created_at: Instant::now(),
         }));
@@ -2077,7 +2098,11 @@ impl PhoneLoginManager {
 
         let mut guard = entry.lock().await;
         ensure_pending_login_owner(&guard.owner, actor, is_admin)?;
+        if guard.completed {
+            return Err(AppError::bad_request("该登录会话已完成或已取消，请勿重复提交"));
+        }
         if guard.created_at.elapsed() > Duration::from_secs(600) {
+            guard.completed = true;
             drop(guard);
             self.sessions.lock().await.remove(login_id);
             return Err(AppError::bad_request(
@@ -2157,6 +2182,7 @@ impl PhoneLoginManager {
                     succ.authorization,
                     tl::enums::auth::Authorization::SignUpRequired(_)
                 ) {
+                    guard.completed = true;
                     drop(guard);
                     self.sessions.lock().await.remove(login_id);
                     return Err(AppError::bad_request("该账号尚未完成注册，无法导入。"));
@@ -2170,6 +2196,7 @@ impl PhoneLoginManager {
                 .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
 
                 let acc = finalize_logged_in_user(&guard, &user, masters_dir, remark).await?;
+                guard.completed = true;
                 drop(guard);
                 self.sessions.lock().await.remove(login_id);
                 Ok(QrLoginStepResult {
@@ -2222,7 +2249,24 @@ impl PhoneLoginManager {
                     account: None,
                 })
             }
-            Err(e) => Err(AppError::bad_request(safe_invocation_error(&e))),
+            Err(e) => {
+                let should_evict = !guard.managed.is_alive()
+                    || is_auth_invalid_error(&e)
+                    || matches!(
+                        &e,
+                        InvocationError::Rpc(rpc)
+                            if matches!(
+                                rpc.name.as_str(),
+                                "AUTH_RESTART" | "AUTH_TOKEN_EXPIRED" | "AUTH_TOKEN_INVALID"
+                            )
+                    );
+                if should_evict {
+                    guard.completed = true;
+                    drop(guard);
+                    self.sessions.lock().await.remove(login_id);
+                }
+                Err(AppError::bad_request(safe_invocation_error(&e)))
+            }
         }
     }
 
@@ -2256,8 +2300,9 @@ impl PhoneLoginManager {
             map.get(login_id).cloned()
         };
         if let Some(entry) = entry {
-            let guard = entry.lock().await;
+            let mut guard = entry.lock().await;
             ensure_pending_login_owner(&guard.owner, actor, is_admin)?;
+            guard.completed = true;
             drop(guard);
             self.sessions.lock().await.remove(login_id);
         }
@@ -2339,7 +2384,10 @@ pub async fn list_active_devices(
     {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
-            if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+            if is_auth_invalid_error(&e)
+                || is_account_frozen_error(&e)
+                || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+            {
                 lease.invalidate().await;
             }
             return Err(AppError::bad_request(safe_invocation_error(&e)));
@@ -2396,7 +2444,10 @@ pub async fn kick_account_devices(
         {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
-                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
                     lease.invalidate().await;
                 }
                 return Err(AppError::bad_request(safe_invocation_error(&e)));
@@ -2414,7 +2465,10 @@ pub async fn kick_account_devices(
         {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
-                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
                     lease.invalidate().await;
                 }
                 return Err(AppError::bad_request(safe_invocation_error(&e)));
@@ -2439,7 +2493,10 @@ pub async fn get_twofa_status(
     {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
-            if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+            if is_auth_invalid_error(&e)
+                || is_account_frozen_error(&e)
+                || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+            {
                 lease.invalidate().await;
             }
             return Err(AppError::bad_request(safe_invocation_error(&e)));
@@ -2535,7 +2592,10 @@ pub async fn update_twofa_password(
     {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
-            if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+            if is_auth_invalid_error(&e)
+                || is_account_frozen_error(&e)
+                || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+            {
                 lease.invalidate().await;
             }
             return Err(AppError::bad_request(safe_invocation_error(&e)));
@@ -2568,10 +2628,14 @@ pub async fn update_twofa_password(
             .srp_b
             .ok_or_else(|| AppError::bad_request("缺少 SRP 参数 B"))?;
         let cur_pw_bytes = ZeroizeBytes::new(current_password.as_bytes().to_vec());
-        let (m1, g_a) = tokio::task::spawn_blocking(move || {
+        let (m1, g_a) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+            let big_p = BigUint::from_bytes_be(&cur_algo.p);
+            if cur_algo.p.is_empty() || big_p <= BigUint::from(1u32) || cur_algo.g <= 0 {
+                return Err(AppError::bad_request("Telegram 返回了异常的当前 2FA SRP 模数参数"));
+            }
             let mut a_rand = vec![0u8; 256];
             rand::rng().fill(&mut a_rand[..]);
-            grammers_crypto::two_factor_auth::calculate_2fa(
+            Ok(grammers_crypto::two_factor_auth::calculate_2fa(
                 &cur_algo.salt1,
                 &cur_algo.salt2,
                 &cur_algo.p,
@@ -2579,10 +2643,10 @@ pub async fn update_twofa_password(
                 srp_b,
                 a_rand,
                 cur_pw_bytes.as_slice(),
-            )
+            ))
         })
         .await
-        .map_err(|e| AppError::internal(format!("2FA SRP 校验计算线程异常: {e}")))?;
+        .map_err(|e| AppError::internal(format!("2FA SRP 校验计算线程异常: {e}")))??;
         tl::enums::InputCheckPasswordSrp::Srp(tl::types::InputCheckPasswordSrp {
             srp_id,
             a: g_a.to_vec(),
@@ -2659,7 +2723,10 @@ pub async fn update_twofa_password(
     {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => {
-            if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+            if is_auth_invalid_error(&e)
+                || is_account_frozen_error(&e)
+                || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+            {
                 lease.invalidate().await;
             }
             return Err(AppError::bad_request(safe_invocation_error(&e)));
@@ -2695,7 +2762,10 @@ pub async fn apply_account_privacy(
         {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
-                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
                     lease.invalidate().await;
                 }
                 return Err(AppError::bad_request(format!(
@@ -2741,7 +2811,10 @@ pub async fn apply_account_privacy(
         {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
-                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
                     lease.invalidate().await;
                 }
                 return Err(AppError::bad_request(format!(
@@ -2769,7 +2842,10 @@ pub async fn apply_account_privacy(
         {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
-                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
                     lease.invalidate().await;
                 }
                 return Err(AppError::bad_request(format!(
@@ -2797,7 +2873,10 @@ pub async fn apply_account_privacy(
         {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
-                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
                     lease.invalidate().await;
                 }
                 return Err(AppError::bad_request(format!(

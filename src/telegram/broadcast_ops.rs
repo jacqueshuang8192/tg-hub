@@ -169,11 +169,32 @@ pub async fn forward_messages_batch_with_options(
     Ok(extract_sent_msg_id_from_updates(&updates))
 }
 
+/// 清洗待发送附件文件名：仅保留安全基名、去除路径分隔符与控制字符并限制在 128 字符以内。
+pub(crate) fn sanitize_attachment_filename(raw: &str, fallback: &str) -> String {
+    let base = raw
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\0' | '/' | '\\'))
+        .take(128)
+        .collect::<String>();
+    let cleaned = base.trim();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        fallback.to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
 /// Pre-load configured photo pool OR single document/video file, enforcing strict sandbox containment under `uploads_dir`.
 pub async fn preload_content_images(
     uploads_dir: &Path,
     content: &BroadcastContent,
 ) -> AppResult<Vec<(String, Vec<u8>)>> {
+    const MAX_SINGLE_FILE_BYTES: u64 = 25 * 1024 * 1024;
+    const MAX_POOL_TOTAL_BYTES: u64 = 100 * 1024 * 1024;
     if content.kind == "document" {
         let raw_path = content
             .file_path
@@ -188,21 +209,17 @@ pub async fn preload_content_images(
         if meta.len() == 0 {
             return Err(AppError::bad_request("待发送附件为空文件，请重新上传"));
         }
-        if meta.len() > 25 * 1024 * 1024 {
+        if meta.len() > MAX_SINGLE_FILE_BYTES {
             return Err(AppError::bad_request("待发送附件超过 25 MB 上限，请压缩后重新上传"));
         }
         let bytes = tokio::fs::read(&safe_path)
             .await
             .map_err(|e| AppError::bad_request(format!("无法读取待发送附件: {e}")))?;
-        let fname = if !content.file_name.trim().is_empty() {
-            content.file_name.trim().to_string()
-        } else {
-            safe_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(String::from)
-                .unwrap_or_else(|| "attachment.bin".to_string())
-        };
+        let disk_fallback = safe_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("attachment.bin");
+        let fname = sanitize_attachment_filename(&content.file_name, disk_fallback);
         return Ok(vec![(fname, bytes)]);
     }
     if content.kind != "photo" {
@@ -229,6 +246,7 @@ pub async fn preload_content_images(
     }
 
     let mut out = Vec::with_capacity(paths.len());
+    let mut total_bytes: u64 = 0;
     for (idx, p) in paths.iter().enumerate() {
         let safe_path = crate::config::resolve_safe_upload_path(uploads_dir, p)?;
         let meta = tokio::fs::metadata(&safe_path)
@@ -237,8 +255,14 @@ pub async fn preload_content_images(
         if meta.len() == 0 {
             return Err(AppError::bad_request("待发送图片为空文件，请重新上传"));
         }
-        if meta.len() > 25 * 1024 * 1024 {
+        if meta.len() > MAX_SINGLE_FILE_BYTES {
             return Err(AppError::bad_request("待发送图片超过 25 MB 上限，请重新上传"));
+        }
+        total_bytes = total_bytes.saturating_add(meta.len());
+        if total_bytes > MAX_POOL_TOTAL_BYTES {
+            return Err(AppError::bad_request(
+                "图片轮播池总大小超过 100 MB 安全上限，请减少图片数量或压缩体积",
+            ));
         }
         let bytes = tokio::fs::read(&safe_path)
             .await

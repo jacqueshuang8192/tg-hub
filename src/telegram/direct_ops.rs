@@ -414,6 +414,13 @@ pub(crate) fn is_fatal_watch_group_loss_error(err: &grammers_mtsender::Invocatio
     )
 }
 
+/// 判定本次倒序拉取的新消息批次是否完整可提交：
+/// 由于 Telegram `iter_messages` 按消息 ID 从新到旧返回，若拉取中途遇到超时、网络错误或 `FloodWait` 中断，
+/// 仅包含最新端残片时推进 `cursor_id` 会永久跳过中间未读消息；必须丢弃不完整批次待下次轮询完整补齐。
+pub(crate) fn should_commit_watch_batch(batch_len: usize, batch_incomplete: bool) -> bool {
+    batch_len > 0 && !batch_incomplete
+}
+
 /// 决定群聊发言监控生产者是否前置过滤全局已发账本：
 /// - 仅在启用防重账本且非二次追单、非纯采集模式时提前拦截已发用户；
 /// - 关闭防重、二次追单或仅采集入库模式下放行至消费端，由消费端严格执行黑名单 / CRM 进度 / 入库逻辑。
@@ -657,6 +664,7 @@ where
         let mut iter = client.iter_messages(peer_ref).limit(100);
         let mut fetch_err: Option<String> = None;
         let mut poll_failed = false;
+        let mut batch_incomplete = false;
 
         loop {
             if cancel.is_cancelled() {
@@ -676,6 +684,7 @@ where
                 }
                 Ok(Ok(None)) => break,
                 Ok(Err(e)) => {
+                    batch_incomplete = true;
                     if let Some(wait) = extract_wait_error(&e) {
                         let secs = match wait {
                             crate::error::WaitKind::FloodWait(s)
@@ -704,6 +713,7 @@ where
                     break;
                 }
                 Err(_) => {
+                    batch_incomplete = true;
                     poll_failed = true;
                     last_poll_err = "拉取新消息超时".to_string();
                     break;
@@ -729,7 +739,7 @@ where
             consecutive_poll_errors = 0;
         }
 
-        if !batch.is_empty() {
+        if should_commit_watch_batch(batch.len(), batch_incomplete) {
             // Process oldest-to-newest
             batch.reverse();
             let mut receiver_closed = false;
@@ -778,7 +788,7 @@ async fn process_message_author(
     keyword_mode: bool,
     precheck_dedup_ledger: bool,
     filter_blacklist: bool,
-    storage: &Storage,
+    storage: &Arc<Storage>,
     seen_users: &mut BoundedSeenSet,
     prog: &mut ReadProgress,
     tx: &mpsc::Sender<DirectRecipient>,
@@ -837,15 +847,27 @@ async fn process_message_author(
         return true;
     }
 
-    // Deduplicate in-memory; honor ledger precheck when enabled and always respect blacklist when sending
-    let blocked_by_ledger = if precheck_dedup_ledger {
-        storage.dedup_contains(uid).unwrap_or(false)
-    } else if filter_blacklist {
-        storage.dedup_is_blacklisted(uid).unwrap_or(false)
+    // Deduplicate in-memory first; offload ledger SQLite/MySQL check to blocking pool so Tokio workers never stall
+    if seen_users.contains(uid) {
+        prog.duplicate += 1;
+        return true;
+    }
+    let blocked_by_ledger = if precheck_dedup_ledger || filter_blacklist {
+        let st = Arc::clone(storage);
+        let check_full = precheck_dedup_ledger;
+        tokio::task::spawn_blocking(move || {
+            if check_full {
+                st.dedup_contains(uid).unwrap_or(false)
+            } else {
+                st.dedup_is_blacklisted(uid).unwrap_or(false)
+            }
+        })
+        .await
+        .unwrap_or(false)
     } else {
         false
     };
-    if seen_users.contains(uid) || blocked_by_ledger {
+    if blocked_by_ledger {
         prog.duplicate += 1;
         return true;
     }
@@ -1361,7 +1383,7 @@ pub async fn scrape_group_leads(
     source_group_title: &str,
     own_id: i64,
     opts: &ScrapeOptions,
-    storage: &Storage,
+    storage: &Arc<Storage>,
     seen: &mut HashSet<i64>,
     cancel: &CancellationToken,
 ) -> AppResult<(Vec<ScrapedLead>, ScrapeStats)> {
@@ -1450,9 +1472,17 @@ pub async fn scrape_group_leads(
                         stats.filtered_no_username += 1;
                         continue;
                     }
-                    if opts.exclude_dedup && storage.dedup_contains(uid).unwrap_or(false) {
-                        stats.filtered_dedup += 1;
-                        continue;
+                    if opts.exclude_dedup {
+                        let st = Arc::clone(storage);
+                        let is_dup = tokio::task::spawn_blocking(move || {
+                            st.dedup_contains(uid).unwrap_or(false)
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if is_dup {
+                            stats.filtered_dedup += 1;
+                            continue;
+                        }
                     }
                     leads.push(ScrapedLead {
                         user_id: uid,
@@ -1546,9 +1576,17 @@ pub async fn scrape_group_leads(
                         stats.filtered_no_username += 1;
                         continue;
                     }
-                    if opts.exclude_dedup && storage.dedup_contains(uid).unwrap_or(false) {
-                        stats.filtered_dedup += 1;
-                        continue;
+                    if opts.exclude_dedup {
+                        let st = Arc::clone(storage);
+                        let is_dup = tokio::task::spawn_blocking(move || {
+                            st.dedup_contains(uid).unwrap_or(false)
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if is_dup {
+                            stats.filtered_dedup += 1;
+                            continue;
+                        }
                     }
                     leads.push(ScrapedLead {
                         user_id: uid,

@@ -93,7 +93,7 @@ pub fn read_telethon_session(session_path: &Path) -> AppResult<TelethonSessionDa
             "session 包含无效的 DC 编号（{dc_id}，仅支持 1–5）"
         )));
     }
-    if key_bytes.len() != 256 {
+    if key_bytes.len() != 256 || key_bytes.iter().all(|&b| b == 0) {
         return Err(AppError::bad_request("session 缺少有效 256 字节登录密钥"));
     }
     let mut auth_key = [0u8; 256];
@@ -138,7 +138,7 @@ fn try_parse_pyrogram_string_session(raw: &str) -> Option<TelethonSessionData> {
         263 => (decoded[0] as i32, decoded[1], &decoded[2..258], decoded[262]),
         _ => return None,
     };
-    if !(1..=5).contains(&dc_id) || test_mode > 1 || is_bot > 1 {
+    if !(1..=5).contains(&dc_id) || test_mode > 1 || is_bot > 1 || key_slice.iter().all(|&b| b == 0) {
         return None;
     }
     let mut auth_key = [0u8; 256];
@@ -190,6 +190,9 @@ pub fn parse_telethon_string_session(raw: &str) -> AppResult<TelethonSessionData
                 let port = u16::from_be_bytes([decoded[port_offset], decoded[port_offset + 1]]);
                 let mut auth_key = [0u8; 256];
                 auth_key.copy_from_slice(&decoded[port_offset + 2..port_offset + 258]);
+                if auth_key.iter().all(|&b| b == 0) {
+                    return Err(AppError::bad_request("StringSession 登录密钥为空或未授权"));
+                }
 
                 return Ok(TelethonSessionData {
                     dc_id,
@@ -290,11 +293,12 @@ fn read_qbytearray<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
         return Some(&[]);
     }
     let n = len as usize;
-    if *pos + n > buf.len() {
+    let end = pos.checked_add(n)?;
+    if end > buf.len() {
         return None;
     }
-    let slice = &buf[*pos..*pos + n];
-    *pos += n;
+    let slice = &buf[*pos..end];
+    *pos = end;
     Some(slice)
 }
 
@@ -420,7 +424,9 @@ fn parse_tdata_mtp_block(data: &[u8]) -> Option<TelethonSessionData> {
         let mut ak = [0u8; 256];
         ak.copy_from_slice(&inner[ipos..ipos + 256]);
         ipos += 256;
-        keys.insert(dc, ak);
+        if !ak.iter().all(|&b| b == 0) {
+            keys.insert(dc, ak);
+        }
     }
 
     let (chosen_dc, chosen_key) = if (1..=5).contains(&main_dc_id) {

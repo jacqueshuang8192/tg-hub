@@ -25,6 +25,9 @@ pub fn validate_proxy(cfg: &ProxyConfig) -> AppResult<()> {
     if addr.is_empty() {
         return Err(AppError::bad_request("请填写代理地址"));
     }
+    if addr.len() > 255 {
+        return Err(AppError::bad_request("代理地址长度不能超过 255 字符"));
+    }
     if addr
         .chars()
         .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '@' | '?' | '#' | '\\'))
@@ -33,8 +36,26 @@ pub fn validate_proxy(cfg: &ProxyConfig) -> AppResult<()> {
             "代理地址只填写 IP 或域名，不包含协议、端口或账号密码",
         ));
     }
-    // Check accidental host:port in IPv4/domain (allow raw IPv6)
-    let stripped = addr.trim_start_matches('[').trim_end_matches(']');
+    // Check accidental host:port in IPv4/domain and malformed bracket syntax (only balanced single `[ipv6]` allowed)
+    let stripped = if addr.contains('[') || addr.contains(']') {
+        let Some(inner) = addr.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return Err(AppError::bad_request(
+                "代理地址格式无效，IPv6 地址请填写合法地址",
+            ));
+        };
+        if inner.is_empty()
+            || inner.contains('[')
+            || inner.contains(']')
+            || inner.parse::<Ipv6Addr>().is_err()
+        {
+            return Err(AppError::bad_request(
+                "代理地址格式无效，IPv6 地址请填写合法地址",
+            ));
+        }
+        inner
+    } else {
+        addr
+    };
     if stripped.contains(':') && stripped.parse::<Ipv6Addr>().is_err() {
         return Err(AppError::bad_request(
             "地址和端口请分开填写；IPv6 地址可直接填写",
