@@ -30,7 +30,13 @@ import {
   UserPlus,
   Users,
 } from 'lucide-vue-next'
-import { api, computeAccountHealthScore, statusBadgeClass, taskKindName } from '../api/client'
+import {
+  api,
+  computeAccountHealthScore,
+  formatProxyEndpointKey,
+  statusBadgeClass,
+  taskKindName,
+} from '../api/client'
 import {
   askConfirm,
   refreshAll,
@@ -128,18 +134,13 @@ const avgAccountHealth = computed(() => {
   if (store.accounts.length === 0) return null
   const density = new Map<string, number>()
   for (const a of store.accounts) {
-    if (a.connection.mode === 'proxy' && a.connection.addr) {
-      const k = `${a.connection.proxy_type}://${a.connection.addr.toLowerCase()}:${a.connection.port}`
-      density.set(k, (density.get(k) || 0) + 1)
-    }
+    const k = formatProxyEndpointKey(a.connection)
+    if (k) density.set(k, (density.get(k) || 0) + 1)
   }
   const qMap = new Map(todayQuotas.value.map((q) => [q.account_id, q]))
   let sum = 0
   for (const a of store.accounts) {
-    const k =
-      a.connection.mode === 'proxy' && a.connection.addr
-        ? `${a.connection.proxy_type}://${a.connection.addr.toLowerCase()}:${a.connection.port}`
-        : ''
+    const k = formatProxyEndpointKey(a.connection)
     sum += computeAccountHealthScore(a, k ? density.get(k) || 0 : 0, qMap.get(a.id)).score
   }
   return Math.round(sum / store.accounts.length)

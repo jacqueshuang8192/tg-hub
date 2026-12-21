@@ -50,6 +50,7 @@ import {
   clearSessionState,
   connectSse,
   disconnectSse,
+  dismissToast,
   refreshAll,
   resolveConfirm,
   store,
@@ -424,21 +425,32 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <!-- 悬浮通知堆栈（置于顶栏下方，避免短暂遮挡主题切换与同步按钮） -->
+  <!-- 悬浮通知堆栈（置于顶栏下方，点击单条通知可立即关闭避免短时遮挡操作按钮） -->
   <div class="pointer-events-none fixed right-4 top-[78px] z-[80] flex max-w-sm flex-col gap-2">
     <div
       v-for="t in store.toasts"
       :key="t.id"
-      class="pointer-events-auto flex items-center gap-2.5 rounded-[12px] border px-4 py-2.5 text-[12.5px] font-medium shadow-[var(--shadow-float)] backdrop-blur-md"
+      role="status"
+      title="点击立即关闭提示"
+      class="group pointer-events-auto flex cursor-pointer items-center gap-2.5 rounded-[12px] border px-4 py-2.5 text-[12.5px] font-medium shadow-[var(--shadow-float)] backdrop-blur-md transition-opacity hover:opacity-95"
       :class="{
         'border-emerald-400/30 bg-[#0c6b58]/95 text-white': t.type === 'success',
         'border-rose-400/30 bg-[#b82331]/95 text-white': t.type === 'error',
         'border-white/10 bg-[var(--ink-field)]/95 text-[var(--ink-field-text)]': t.type === 'info',
       }"
+      @click="dismissToast(t.id)"
     >
       <CheckCircle2 v-if="t.type === 'success'" class="h-4 w-4 shrink-0" />
       <ShieldAlert v-else-if="t.type === 'error'" class="h-4 w-4 shrink-0" />
-      <span>{{ t.text }}</span>
+      <span class="min-w-0 flex-1">{{ t.text }}</span>
+      <button
+        type="button"
+        aria-label="关闭通知"
+        class="ml-1 shrink-0 rounded p-0.5 opacity-65 transition-opacity hover:opacity-100"
+        @click.stop="dismissToast(t.id)"
+      >
+        <X class="h-3.5 w-3.5" />
+      </button>
     </div>
   </div>
 

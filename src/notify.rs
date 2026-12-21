@@ -1565,6 +1565,9 @@ pub struct WebhookDeliveryRecord {
     pub latency_ms: u64,
     pub error: String,
     pub data: serde_json::Value,
+    /// 该失败记录是否已通过手动/批量重放成功补发（防止二次批量重放重复推送同一事件）。
+    #[serde(default)]
+    pub replayed: bool,
 }
 
 const MAX_WEBHOOK_DELIVERY_LOGS: usize = 50;
@@ -1610,6 +1613,51 @@ pub fn get_webhook_delivery(id: &str) -> Option<WebhookDeliveryRecord> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     ring.iter().find(|r| r.id == id).cloned()
+}
+
+/// 将指定历史失败投递记录标记为“已补发成功”，防止批量重放失败时重复投递同一事件。
+pub fn mark_webhook_delivery_replayed(id: &str) -> bool {
+    let mut ring = webhook_delivery_ring()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(rec) = ring.iter_mut().find(|r| r.id == id) {
+        rec.replayed = true;
+        true
+    } else {
+        false
+    }
+}
+
+/// 清空内存中保留的出站 JSON 业务事件投递流水，返回实际清除条数。
+pub fn clear_webhook_deliveries() -> usize {
+    let mut ring = webhook_delivery_ring()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let n = ring.len();
+    ring.clear();
+    n
+}
+
+/// 从按时间倒序排列的投递流水中筛选“待补发失败事件”（排除已成功与已补发记录），并按发生先后顺序（旧→新）返回。
+pub fn select_failed_webhook_deliveries_for_replay(
+    logs: &[WebhookDeliveryRecord],
+    filter_ids: &[String],
+) -> Vec<WebhookDeliveryRecord> {
+    let id_set: std::collections::HashSet<&str> = filter_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut selected: Vec<WebhookDeliveryRecord> = logs
+        .iter()
+        .filter(|r| !r.ok && !r.replayed)
+        .filter(|r| id_set.is_empty() || id_set.contains(r.id.as_str()))
+        .take(MAX_WEBHOOK_DELIVERY_LOGS)
+        .cloned()
+        .collect();
+    // 环状队列头部为最新记录；按原事件产生顺序（旧 → 新）依次重放，保证下游 CRM/n8n 状态流转顺序一致
+    selected.reverse();
+    selected
 }
 
 /// 使用 HMAC-SHA256 对出站业务事件 JSON 请求体签名，返回 `sha256=<hex>`（供 n8n / 自建 ERP / CRM 验签）。
@@ -1687,6 +1735,7 @@ async fn send_business_event_webhook_once(
                 latency_ms,
                 error: msg.clone(),
                 data,
+                replayed: false,
             });
             return Err((AppError::bad_request(msg), None));
         }
@@ -1702,6 +1751,7 @@ async fn send_business_event_webhook_once(
                 latency_ms,
                 error: msg.clone(),
                 data,
+                replayed: false,
             });
             return Err((AppError::bad_request(msg), None));
         }
@@ -1721,6 +1771,7 @@ async fn send_business_event_webhook_once(
             latency_ms,
             error: msg.clone(),
             data,
+            replayed: false,
         });
         return Err((AppError::bad_request(msg), Some(code)));
     }
@@ -1734,6 +1785,7 @@ async fn send_business_event_webhook_once(
         latency_ms,
         error: String::new(),
         data,
+        replayed: false,
     });
     Ok(format!("业务事件 [{event}] 已投递成功 (HTTP {code} · {latency_ms}ms)"))
 }

@@ -69,6 +69,7 @@ export interface LeadsPresetFilter {
 }
 
 let toastSeq = 0
+const toastTimers = new Map<number, ReturnType<typeof setTimeout>>()
 let sse: EventSource | null = null
 let sseWasDisconnected = false
 let lastSseAuthProbeAt = 0
@@ -223,16 +224,35 @@ setUnauthorizedHandler(() => {
   }
 })
 
+export function dismissToast(id: number) {
+  const timer = toastTimers.get(id)
+  if (timer) {
+    clearTimeout(timer)
+    toastTimers.delete(id)
+  }
+  const idx = store.toasts.findIndex((t) => t.id === id)
+  if (idx !== -1) store.toasts.splice(idx, 1)
+}
+
 export function toast(text: string, type: 'info' | 'success' | 'error' = 'info') {
   const id = ++toastSeq
-  while (store.toasts.length >= 5) {
-    store.toasts.shift()
+  while (store.toasts.length >= 4) {
+    const evicted = store.toasts.shift()
+    if (evicted) {
+      const t = toastTimers.get(evicted.id)
+      if (t) {
+        clearTimeout(t)
+        toastTimers.delete(evicted.id)
+      }
+    }
   }
   store.toasts.push({ id, type, text })
-  setTimeout(() => {
+  const timer = setTimeout(() => {
+    toastTimers.delete(id)
     const idx = store.toasts.findIndex((t) => t.id === id)
     if (idx !== -1) store.toasts.splice(idx, 1)
   }, 3600)
+  toastTimers.set(id, timer)
 }
 
 export function askConfirm(opts: ConfirmOptions): Promise<boolean> {

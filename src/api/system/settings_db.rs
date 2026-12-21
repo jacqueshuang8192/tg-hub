@@ -308,6 +308,9 @@ pub async fn replay_event_webhook_log(
     let event_name = rec.event.clone();
     let settings = state.storage.get_settings()?;
     let msg = crate::notify::send_business_event_webhook(&settings, &rec.event, rec.data).await?;
+    if !rec.ok {
+        crate::notify::mark_webhook_delivery_replayed(&id);
+    }
     state.tasks.append_audit_log(
         "-",
         "重放业务事件 Webhook",
@@ -316,6 +319,127 @@ pub async fn replay_event_webhook_log(
         &principal.username,
     );
     Ok(Json(json!({ "ok": true, "message": msg })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ReplayFailedWebhookLogsReq {
+    #[serde(default)]
+    pub ids: Vec<String>,
+}
+
+/// 批量按时间先后顺序重放所有（或指定 ID 列表中的）待补发失败 Webhook 事件；若连续失败 3 次自动熔断止损。
+pub async fn replay_failed_event_webhook_logs(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    req: Option<Json<ReplayFailedWebhookLogsReq>>,
+) -> AppResult<Json<serde_json::Value>> {
+    let filter_ids = req.map(|Json(body)| body.ids).unwrap_or_default();
+    let settings = state.storage.get_settings()?;
+    let url = settings.event_webhook_url.trim();
+    if url.is_empty() {
+        return Err(AppError::bad_request(
+            "请先配置并保存外部业务事件 Webhook URL 后再执行批量重放",
+        ));
+    }
+    validate_webhook_url(url)?;
+
+    let snapshot = crate::notify::list_webhook_deliveries();
+    let candidates =
+        crate::notify::select_failed_webhook_deliveries_for_replay(&snapshot, &filter_ids);
+    if candidates.is_empty() {
+        return Ok(Json(json!({
+            "ok": true,
+            "attempted": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "aborted": false,
+            "remaining": 0,
+            "message": "当前没有待补发的失败 Webhook 记录",
+        })));
+    }
+
+    let total = candidates.len();
+    let mut attempted = 0usize;
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut consecutive_failures = 0usize;
+    let mut aborted = false;
+    let mut remaining = 0usize;
+    let mut first_error: Option<String> = None;
+
+    for (idx, rec) in candidates.into_iter().enumerate() {
+        attempted += 1;
+        match crate::notify::send_business_event_webhook(&settings, &rec.event, rec.data).await {
+            Ok(_) => {
+                crate::notify::mark_webhook_delivery_replayed(&rec.id);
+                succeeded += 1;
+                consecutive_failures = 0;
+            }
+            Err(e) => {
+                failed += 1;
+                consecutive_failures += 1;
+                if first_error.is_none() {
+                    first_error = Some(e.to_string());
+                }
+                if consecutive_failures >= 3 && idx + 1 < total {
+                    aborted = true;
+                    remaining = total - (idx + 1);
+                    break;
+                }
+            }
+        }
+    }
+
+    let message = if aborted {
+        format!(
+            "已补发 {succeeded} 条，连续失败 {consecutive_failures} 次触发熔断止损（失败 {failed} 条，未重放 {remaining} 条）：{}",
+            first_error.as_deref().unwrap_or("接收端不可达")
+        )
+    } else if failed > 0 {
+        format!(
+            "批量重放完成：成功 {succeeded} 条，失败 {failed} 条（首个错误：{}）",
+            first_error.as_deref().unwrap_or("未知错误")
+        )
+    } else {
+        format!("批量重放成功：已按原时间顺序补发全部 {succeeded} 条失败事件")
+    };
+
+    state.tasks.append_audit_log(
+        "-",
+        "批量重放失败 Webhook",
+        if failed == 0 { "成功" } else { "部分失败" },
+        &message,
+        &principal.username,
+    );
+
+    Ok(Json(json!({
+        "ok": failed == 0 && !aborted,
+        "attempted": attempted,
+        "succeeded": succeeded,
+        "failed": failed,
+        "aborted": aborted,
+        "remaining": remaining,
+        "message": message,
+    })))
+}
+
+/// 清空内存中保留的出站 JSON 业务事件投递流水，并写入操作人审计日志。
+pub async fn clear_event_webhook_logs(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> AppResult<Json<serde_json::Value>> {
+    let cleared = crate::notify::clear_webhook_deliveries();
+    state.tasks.append_audit_log(
+        "-",
+        "清空 Webhook 投递流水",
+        "成功",
+        &format!("已清空 {cleared} 条出站事件投递记录"),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "cleared": cleared,
+    })))
 }
 
 #[derive(Debug, Deserialize)]

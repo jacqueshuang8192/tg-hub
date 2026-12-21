@@ -8,6 +8,8 @@ import {
   Bell,
   BellOff,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Globe,
   History,
@@ -21,6 +23,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
+  Trash2,
 } from 'lucide-vue-next'
 import {
   api,
@@ -33,7 +36,7 @@ import {
 import AppSelect from '../components/AppSelect.vue'
 import SettingsDbBackupSection from '../components/settings/SettingsDbBackupSection.vue'
 import SettingsRbacApiSection from '../components/settings/SettingsRbacApiSection.vue'
-import { store, toast } from '../stores/app'
+import { askConfirm, store, toast } from '../stores/app'
 
 const draft = ref<AppSettings>({
   proxy_mode: 'direct',
@@ -116,11 +119,64 @@ function toggleEventWebhookType(key: string) {
   draft.value.event_webhook_events = Array.from(cur)
 }
 
-// 出站 JSON Webhook 投递流水状态
+// 出站 JSON Webhook 投递流水状态与治理（状态/事件筛选、载荷展开复制、批量重放失败与清空）
 const webhookLogs = ref<WebhookDeliveryRecord[]>([])
 const showWebhookLogs = ref(false)
 const loadingWebhookLogs = ref(false)
 const replayingWebhookId = ref('')
+const replayingFailedWebhooks = ref(false)
+const clearingWebhookLogs = ref(false)
+const webhookStatusFilter = ref<'all' | 'failed' | 'ok'>('all')
+const webhookEventFilter = ref('')
+const expandedWebhookId = ref('')
+
+const pendingFailedWebhooksCount = computed(
+  () => webhookLogs.value.filter((wl) => !wl.ok && !wl.replayed).length,
+)
+
+const webhookEventFilterOptions = computed(() => {
+  const known = new Map<string, string>(EVENT_WEBHOOK_OPTIONS.map((o) => [o.key, o.label]))
+  known.set('test', '联调测试事件 (test)')
+  const extras = new Set<string>()
+  for (const wl of webhookLogs.value) {
+    if (wl.event && !known.has(wl.event)) extras.add(wl.event)
+  }
+  return [
+    { value: '', label: '全部事件类型' },
+    ...Array.from(known.entries()).map(([value, label]) => ({ value, label })),
+    ...Array.from(extras).map((value) => ({ value, label: value })),
+  ]
+})
+
+const filteredWebhookLogs = computed(() =>
+  webhookLogs.value.filter((wl) => {
+    if (webhookStatusFilter.value === 'failed' && (wl.ok || wl.replayed)) return false
+    if (webhookStatusFilter.value === 'ok' && !wl.ok) return false
+    if (webhookEventFilter.value && wl.event !== webhookEventFilter.value) return false
+    return true
+  }),
+)
+
+function toggleWebhookPayload(id: string) {
+  expandedWebhookId.value = expandedWebhookId.value === id ? '' : id
+}
+
+function formatWebhookPayload(data: Record<string, any>): string {
+  try {
+    return JSON.stringify(data ?? {}, null, 2)
+  } catch {
+    return String(data ?? '')
+  }
+}
+
+async function copyWebhookPayload(wl: WebhookDeliveryRecord) {
+  try {
+    await navigator.clipboard.writeText(formatWebhookPayload(wl.data))
+    toast(`已复制事件 ${wl.event} 的 JSON 载荷`, 'success')
+  } catch {
+    toast('复制失败，请手动展开选中复制', 'error')
+  }
+}
 
 async function loadWebhookLogs(silent = false) {
   if (loadingWebhookLogs.value) return
@@ -135,7 +191,7 @@ async function loadWebhookLogs(silent = false) {
 }
 
 async function replayWebhookLog(id: string) {
-  if (replayingWebhookId.value) return
+  if (replayingWebhookId.value || replayingFailedWebhooks.value) return
   replayingWebhookId.value = id
   try {
     const res = await api.replayEventWebhookLog(id)
@@ -146,6 +202,60 @@ async function replayWebhookLog(id: string) {
     await loadWebhookLogs(true)
   } finally {
     replayingWebhookId.value = ''
+  }
+}
+
+async function replayAllFailedWebhooks() {
+  if (replayingFailedWebhooks.value || pendingFailedWebhooksCount.value === 0) return
+  const targetIds = webhookEventFilter.value
+    ? webhookLogs.value
+        .filter((wl) => !wl.ok && !wl.replayed && wl.event === webhookEventFilter.value)
+        .map((wl) => wl.id)
+    : []
+  const count = webhookEventFilter.value ? targetIds.length : pendingFailedWebhooksCount.value
+  if (count === 0) {
+    toast('当前筛选下没有待补发的失败事件', 'info')
+    return
+  }
+  const ok = await askConfirm({
+    title: '批量重放失败 Webhook 事件',
+    message: `将按原事件发生顺序（旧 → 新）向当前已保存的 Webhook URL 补发 ${count} 条未恢复的失败记录；若连续失败 3 次将自动熔断停止。确认继续？`,
+    confirmText: '开始批量补发',
+  })
+  if (!ok) return
+  replayingFailedWebhooks.value = true
+  try {
+    const res = await api.replayFailedEventWebhookLogs(targetIds)
+    toast(res.message || `已尝试补发 ${res.attempted} 条`, res.ok ? 'success' : 'error')
+    await loadWebhookLogs(true)
+  } catch (e: any) {
+    toast(e.message || '批量重放失败', 'error')
+    await loadWebhookLogs(true)
+  } finally {
+    replayingFailedWebhooks.value = false
+  }
+}
+
+async function clearAllWebhookLogs() {
+  if (clearingWebhookLogs.value || webhookLogs.value.length === 0) return
+  const ok = await askConfirm({
+    title: '清空 Webhook 投递流水',
+    message: `将清空内存中的全部 ${webhookLogs.value.length} 条出站 JSON 事件投递记录（仅影响流水展示与重放队列，不改动 Webhook 配置）。确认清空？`,
+    confirmText: '确认清空',
+    danger: true,
+  })
+  if (!ok) return
+  clearingWebhookLogs.value = true
+  try {
+    const res = await api.clearEventWebhookLogs()
+    webhookLogs.value = []
+    expandedWebhookId.value = ''
+    toast(`已清空 ${res.cleared} 条 Webhook 投递流水`, 'success')
+    if (isAdmin.value) loadSystemMetrics(true)
+  } catch (e: any) {
+    toast(e.message || '清空投递流水失败', 'error')
+  } finally {
+    clearingWebhookLogs.value = false
   }
 }
 
@@ -808,6 +918,12 @@ async function submitPasswordChange() {
             >
               <History class="h-3 w-3" />
               投递流水 ({{ webhookLogs.length }})
+              <span
+                v-if="pendingFailedWebhooksCount > 0"
+                class="rounded-full bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-rose-600 dark:text-rose-300"
+              >
+                {{ pendingFailedWebhooksCount }} 失败
+              </span>
             </button>
             <button
               type="button"
@@ -855,55 +971,139 @@ async function submitPasswordChange() {
               <span>{{ ev.label }}</span>
             </label>
           </div>
-          <div v-if="showWebhookLogs" class="space-y-2 border-t border-[var(--line-subtle)] pt-3">
-            <div class="flex items-center justify-between">
-              <span class="font-semibold text-[var(--ink)]">
-                最近投递记录（最多保留 50 条，支持失败事件一键重放）
-              </span>
-              <button
-                type="button"
-                class="btn btn-xs"
-                :disabled="loadingWebhookLogs"
-                @click="loadWebhookLogs(false)"
-              >
-                <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': loadingWebhookLogs }" />
-                刷新
-              </button>
-            </div>
-            <div
-              v-if="webhookLogs.length === 0"
-              class="rounded bg-[var(--surface)] px-3 py-4 text-center text-[11.5px] text-[var(--muted)]"
-            >
-              暂无出站 JSON 事件投递记录（触发业务事件或点击「发送测试 JSON」后在此查看状态码与耗时）。
-            </div>
-            <div v-else class="max-h-56 space-y-1.5 overflow-y-auto pr-0.5">
-              <div
-                v-for="wl in webhookLogs"
-                :key="wl.id"
-                class="flex flex-wrap items-center justify-between gap-2 rounded bg-[var(--surface)] px-2.5 py-2 text-[11.5px]"
-              >
-                <div class="min-w-0 flex-1">
-                  <div class="flex flex-wrap items-center gap-1.5">
-                    <span class="badge" :class="wl.ok ? 'badge-green' : 'badge-red'">
-                      {{ wl.http_status ? `HTTP ${wl.http_status}` : wl.ok ? '成功' : '网络异常' }}
-                    </span>
-                    <code class="mono font-semibold text-[var(--ink)]">{{ wl.event }}</code>
-                    <span class="tabular-nums text-[10.5px] text-[var(--muted)]">{{ wl.latency_ms }} ms</span>
-                    <span class="tabular-nums text-[10.5px] text-[var(--muted)]">{{ wl.time }}</span>
-                  </div>
-                  <div v-if="wl.error" class="mt-0.5 truncate text-[11px] text-rose-600 dark:text-rose-300" :title="wl.error">
-                    {{ wl.error }}
-                  </div>
-                </div>
+          <div v-if="showWebhookLogs" class="space-y-2.5 border-t border-[var(--line-subtle)] pt-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
-                  class="btn btn-xs shrink-0"
-                  :disabled="replayingWebhookId === wl.id"
-                  @click="replayWebhookLog(wl.id)"
+                  class="btn btn-xs"
+                  :class="webhookStatusFilter === 'all' ? 'btn-primary' : ''"
+                  @click="webhookStatusFilter = 'all'"
                 >
-                  <RotateCcw class="h-3 w-3" />
-                  {{ replayingWebhookId === wl.id ? '重放中…' : '重放' }}
+                  全部 ({{ webhookLogs.length }})
                 </button>
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  :class="webhookStatusFilter === 'failed' ? 'btn-primary' : ''"
+                  @click="webhookStatusFilter = 'failed'"
+                >
+                  待补发失败 ({{ pendingFailedWebhooksCount }})
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  :class="webhookStatusFilter === 'ok' ? 'btn-primary' : ''"
+                  @click="webhookStatusFilter = 'ok'"
+                >
+                  已成功 ({{ webhookLogs.filter((w) => w.ok).length }})
+                </button>
+                <div class="w-44">
+                  <AppSelect
+                    v-model="webhookEventFilter"
+                    size="sm"
+                    surface="card"
+                    :options="webhookEventFilterOptions"
+                  />
+                </div>
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  class="btn btn-xs !border-[var(--accent-ring)] !text-[var(--accent)]"
+                  :disabled="replayingFailedWebhooks || pendingFailedWebhooksCount === 0"
+                  title="按事件发生顺序批量补发未恢复的失败记录（连续失败 3 次自动熔断）"
+                  @click="replayAllFailedWebhooks"
+                >
+                  <RotateCcw class="h-3 w-3" :class="{ 'animate-spin': replayingFailedWebhooks }" />
+                  {{ replayingFailedWebhooks ? '补发中…' : `批量重放失败 (${pendingFailedWebhooksCount})` }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-danger btn-xs"
+                  :disabled="clearingWebhookLogs || webhookLogs.length === 0"
+                  @click="clearAllWebhookLogs"
+                >
+                  <Trash2 class="h-3 w-3" />
+                  {{ clearingWebhookLogs ? '清空中…' : '清空流水' }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  :disabled="loadingWebhookLogs"
+                  @click="loadWebhookLogs(false)"
+                >
+                  <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': loadingWebhookLogs }" />
+                  刷新
+                </button>
+              </div>
+            </div>
+            <div
+              v-if="filteredWebhookLogs.length === 0"
+              class="rounded bg-[var(--surface)] px-3 py-4 text-center text-[11.5px] text-[var(--muted)]"
+            >
+              {{
+                webhookLogs.length === 0
+                  ? '暂无出站 JSON 事件投递记录（触发业务事件或点击「发送测试 JSON」后在此查看状态码、载荷与耗时）。'
+                  : '当前筛选条件下没有匹配的投递记录。'
+              }}
+            </div>
+            <div v-else class="max-h-72 space-y-1.5 overflow-y-auto pr-0.5">
+              <div
+                v-for="wl in filteredWebhookLogs"
+                :key="wl.id"
+                class="rounded bg-[var(--surface)] px-2.5 py-2 text-[11.5px]"
+              >
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="min-w-0 flex-1">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span class="badge" :class="wl.ok ? 'badge-green' : 'badge-red'">
+                        {{ wl.http_status ? `HTTP ${wl.http_status}` : wl.ok ? '成功' : '网络异常' }}
+                      </span>
+                      <span v-if="!wl.ok && wl.replayed" class="badge badge-blue">已补发</span>
+                      <code class="mono font-semibold text-[var(--ink)]">{{ wl.event }}</code>
+                      <span class="tabular-nums text-[10.5px] text-[var(--muted)]">{{ wl.latency_ms }} ms</span>
+                      <span class="tabular-nums text-[10.5px] text-[var(--muted)]">{{ wl.time }}</span>
+                    </div>
+                    <div v-if="wl.error" class="mt-0.5 truncate text-[11px] text-rose-600 dark:text-rose-300" :title="wl.error">
+                      {{ wl.error }}
+                    </div>
+                  </div>
+                  <div class="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      class="btn btn-xs"
+                      :title="expandedWebhookId === wl.id ? '收起 JSON 载荷' : '展开查看目标 URL 与 JSON 载荷'"
+                      @click="toggleWebhookPayload(wl.id)"
+                    >
+                      <ChevronUp v-if="expandedWebhookId === wl.id" class="h-3 w-3" />
+                      <ChevronDown v-else class="h-3 w-3" />
+                      载荷
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-xs shrink-0"
+                      :disabled="replayingWebhookId === wl.id || replayingFailedWebhooks"
+                      @click="replayWebhookLog(wl.id)"
+                    >
+                      <RotateCcw class="h-3 w-3" />
+                      {{ replayingWebhookId === wl.id ? '重放中…' : '重放' }}
+                    </button>
+                  </div>
+                </div>
+                <div
+                  v-if="expandedWebhookId === wl.id"
+                  class="mt-2 space-y-1.5 border-t border-[var(--line-subtle)] pt-2"
+                >
+                  <div class="flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-[var(--muted)]">
+                    <span class="mono truncate" :title="wl.url">目标：{{ wl.url || '-' }}</span>
+                    <button type="button" class="btn btn-xs" @click="copyWebhookPayload(wl)">
+                      <Copy class="h-3 w-3" />
+                      复制 JSON
+                    </button>
+                  </div>
+                  <pre class="max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-2 text-[10.5px] leading-relaxed text-[var(--ink-secondary)] mono">{{ formatWebhookPayload(wl.data) }}</pre>
+                </div>
               </div>
             </div>
           </div>

@@ -267,6 +267,23 @@ export const api = {
       `/api/notifications/event-webhook-logs/${encodeURIComponent(id)}/replay`,
       { method: 'POST' },
     ),
+  replayFailedEventWebhookLogs: (ids: string[] = []) =>
+    request<{
+      ok: boolean
+      attempted: number
+      succeeded: number
+      failed: number
+      aborted: boolean
+      remaining: number
+      message: string
+    }>('/api/notifications/event-webhook-logs/replay-failed', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+  clearEventWebhookLogs: () =>
+    request<{ ok: boolean; cleared: number }>('/api/notifications/event-webhook-logs', {
+      method: 'DELETE',
+    }),
   // AI Knowledge Base (FAQ)
   listKb: () => request<KnowledgeBaseEntry[]>('/api/kb'),
   importKb: (payload: { raw_text: string; default_category?: string }) =>

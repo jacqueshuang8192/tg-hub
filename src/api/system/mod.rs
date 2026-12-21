@@ -30,9 +30,10 @@ pub use proxies::{
     replace_failed_proxies, sync_proxies_from_accounts, test_proxies, update_proxy,
 };
 pub use settings_db::{
-    get_settings, list_event_webhook_logs, migrate_from_sqlite_handler, replay_event_webhook_log,
-    save_settings, send_daily_digest_handler, test_event_webhook_handler, test_mysql_handler,
-    test_notification, test_proxy_handler, test_translate_handler,
+    clear_event_webhook_logs, get_settings, list_event_webhook_logs, migrate_from_sqlite_handler,
+    replay_event_webhook_log, replay_failed_event_webhook_logs, save_settings,
+    send_daily_digest_handler, test_event_webhook_handler, test_mysql_handler, test_notification,
+    test_proxy_handler, test_translate_handler,
 };
 pub use templates_schedules::{
     batch_delete_schedules, batch_delete_templates, batch_toggle_schedules,

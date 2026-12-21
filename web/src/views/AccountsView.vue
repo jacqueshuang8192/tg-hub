@@ -33,6 +33,7 @@ import {
   api,
   computeAccountHealthScore,
   connectionLabel,
+  formatProxyEndpointKey,
   statusBadgeClass,
   type AccountConnection,
   type AccountDailyQuotaSummary,
@@ -96,14 +97,7 @@ const savingConn = ref(false)
 
 /** 统计各独立代理出口（区分住宅/粘性代理用户名）被多少账号共享，防多号共 IP 连坐风控。 */
 function proxyEndpointKey(a: AccountRecord): string {
-  if (a.connection.mode === 'proxy' && a.connection.addr) {
-    const user = (a.connection.username || '').trim()
-    const host = a.connection.addr.trim().toLowerCase()
-    return user
-      ? `${a.connection.proxy_type}://${user}@${host}:${a.connection.port}`
-      : `${a.connection.proxy_type}://${host}:${a.connection.port}`
-  }
-  return ''
+  return formatProxyEndpointKey(a.connection)
 }
 
 const proxyDensityMap = computed(() => {

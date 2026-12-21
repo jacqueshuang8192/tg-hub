@@ -5351,6 +5351,7 @@ fn test_round21_relay_v2_csrf_apikey_webhook_logs() {
     assert_eq!(units[3].len(), 2);
 
     // 4. 出站 Webhook 投递流水环状记录与按 ID 检索重放
+    let _ring_guard = WEBHOOK_RING_TEST_LOCK.blocking_lock();
     let rec_id = format!("wh-r21-{}", uuid::Uuid::new_v4());
     record_webhook_delivery(WebhookDeliveryRecord {
         id: rec_id.clone(),
@@ -5362,6 +5363,7 @@ fn test_round21_relay_v2_csrf_apikey_webhook_logs() {
         latency_ms: 42,
         error: String::new(),
         data: serde_json::json!({ "user_id": 778899 }),
+        replayed: false,
     });
     let found = get_webhook_delivery(&rec_id).expect("delivery record should be retrievable");
     assert_eq!(found.event, "lead_created");
@@ -25530,6 +25532,232 @@ async fn test_round151_batch_delete_schedules_rules_and_templates_rbac() {
         stats_after.get("ar_151_keep").map(|s| s.hit_count),
         Some(1)
     );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+static WEBHOOK_RING_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[tokio::test]
+async fn test_round152_webhook_delivery_ops_and_rbac() {
+    use crate::api::AppState;
+    use crate::api::system::settings_db::{
+        ReplayFailedWebhookLogsReq, clear_event_webhook_logs, replay_failed_event_webhook_logs,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter, role_allows_route};
+    use crate::config::AppConfig;
+    use crate::models::SseEvent;
+    use crate::notify::{
+        WebhookDeliveryRecord, clear_webhook_deliveries, get_webhook_delivery,
+        list_webhook_deliveries, mark_webhook_delivery_replayed, record_webhook_delivery,
+        select_failed_webhook_deliveries_for_replay,
+    };
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::{HistoryClientPool, PhoneLoginManager};
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    // 1. RBAC：批量重放失败与清空 Webhook 流水仅限超级管理员
+    assert!(role_allows_route(
+        "admin",
+        "POST",
+        "/api/notifications/event-webhook-logs/replay-failed"
+    ));
+    assert!(role_allows_route(
+        "admin",
+        "DELETE",
+        "/api/notifications/event-webhook-logs"
+    ));
+    assert!(!role_allows_route(
+        "operator",
+        "POST",
+        "/api/notifications/event-webhook-logs/replay-failed"
+    ));
+    assert!(!role_allows_route(
+        "operator",
+        "DELETE",
+        "/api/notifications/event-webhook-logs"
+    ));
+    assert!(!role_allows_route(
+        "support",
+        "POST",
+        "/api/notifications/event-webhook-logs/replay-failed"
+    ));
+    assert!(!role_allows_route(
+        "support",
+        "DELETE",
+        "/api/notifications/event-webhook-logs"
+    ));
+
+    // 2. 纯函数选择逻辑：排除成功与已补发记录，按旧→新顺序返回，并支持按 ID 精准筛选
+    let sample_newest_first = vec![
+        WebhookDeliveryRecord {
+            id: "w-new-fail".into(),
+            time: "2026-12-21 12:03:00".into(),
+            event: "inbound_dm".into(),
+            url: "https://crm.example.com/hook".into(),
+            ok: false,
+            http_status: Some(502),
+            latency_ms: 88,
+            error: "HTTP 502".into(),
+            data: serde_json::json!({ "seq": 3 }),
+            replayed: false,
+        },
+        WebhookDeliveryRecord {
+            id: "w-already-replayed".into(),
+            time: "2026-12-21 12:02:00".into(),
+            event: "lead_created".into(),
+            url: "https://crm.example.com/hook".into(),
+            ok: false,
+            http_status: Some(500),
+            latency_ms: 50,
+            error: "HTTP 500".into(),
+            data: serde_json::json!({ "seq": 2 }),
+            replayed: true,
+        },
+        WebhookDeliveryRecord {
+            id: "w-ok".into(),
+            time: "2026-12-21 12:01:00".into(),
+            event: "lead_created".into(),
+            url: "https://crm.example.com/hook".into(),
+            ok: true,
+            http_status: Some(200),
+            latency_ms: 15,
+            error: String::new(),
+            data: serde_json::json!({ "seq": 1 }),
+            replayed: false,
+        },
+        WebhookDeliveryRecord {
+            id: "w-old-fail".into(),
+            time: "2026-12-21 12:00:00".into(),
+            event: "lead_status_changed".into(),
+            url: "https://crm.example.com/hook".into(),
+            ok: false,
+            http_status: None,
+            latency_ms: 12000,
+            error: "timeout".into(),
+            data: serde_json::json!({ "seq": 0 }),
+            replayed: false,
+        },
+    ];
+    let all_pending = select_failed_webhook_deliveries_for_replay(&sample_newest_first, &[]);
+    let ids: Vec<&str> = all_pending.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["w-old-fail", "w-new-fail"]);
+
+    let filtered = select_failed_webhook_deliveries_for_replay(
+        &sample_newest_first,
+        &["w-new-fail".into(), "w-already-replayed".into(), "w-ok".into()],
+    );
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].id, "w-new-fail");
+
+    // 3. 环状队列 mark_replayed + clear + HTTP 接口前置校验与审计日志（加锁隔离全局 ring）
+    let tmp = std::env::temp_dir().join(format!("tg-r152-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _) = broadcast::channel::<SseEvent>(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 未配置 Webhook URL 时批量重放应立即快速失败返回 400
+    let err_empty = replay_failed_event_webhook_logs(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Some(Json(ReplayFailedWebhookLogsReq { ids: vec![] })),
+    )
+    .await;
+    assert!(err_empty.is_err());
+
+    // 配置有效 URL 后测试队列标记补发、0 待重放快返与清空流水
+    let mut settings = storage.get_settings().unwrap();
+    settings.event_webhook_url = "https://crm.example.com/webhooks/tg-hub".into();
+    storage.save_settings(&settings).unwrap();
+
+    {
+        let _ring_guard = WEBHOOK_RING_TEST_LOCK.lock().await;
+        let _ = clear_webhook_deliveries();
+        record_webhook_delivery(WebhookDeliveryRecord {
+            id: "r152-fail-1".into(),
+            time: "2026-12-21 12:10:00".into(),
+            event: "lead_created".into(),
+            url: "https://crm.example.com/webhooks/tg-hub".into(),
+            ok: false,
+            http_status: Some(503),
+            latency_ms: 120,
+            error: "HTTP 503".into(),
+            data: serde_json::json!({ "lead": "u1" }),
+            replayed: false,
+        });
+        assert!(mark_webhook_delivery_replayed("r152-fail-1"));
+        assert!(!mark_webhook_delivery_replayed("non-existent-id"));
+        assert!(get_webhook_delivery("r152-fail-1").unwrap().replayed);
+
+        // 所有失败均已补发，批量重放接口直接返回 attempted = 0（不产生任何外部网络请求）
+        let Json(noop_res) = replay_failed_event_webhook_logs(
+            State(state.clone()),
+            Extension(admin.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(noop_res["ok"], true);
+        assert_eq!(noop_res["attempted"], 0);
+
+        // 清空流水接口返回实际清除数量并写入审计日志
+        let Json(clr) = clear_event_webhook_logs(State(state), Extension(admin))
+            .await
+            .unwrap();
+        assert_eq!(clr["ok"], true);
+        assert_eq!(clr["cleared"], 1);
+        assert!(list_webhook_deliveries().is_empty());
+    }
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -806,6 +806,7 @@ export interface WebhookDeliveryRecord {
   latency_ms: number
   error: string
   data: Record<string, any>
+  replayed?: boolean
 }
 
 export interface InboxSummaryResult {

@@ -26,6 +26,17 @@ export function connectionLabel(c: AccountConnection): string {
     : `${c.proxy_type.toUpperCase()} · ${c.addr}:${c.port}`
 }
 
+/**
+ * 构造与后端 `format_proxy_endpoint_key` 严格一致的独立代理出口键（不含密码）。
+ * - 区分同网关不同用户名的住宅/粘性会话出口，避免驾驶舱与账号页误判多号共 IP 扣分。
+ */
+export function formatProxyEndpointKey(c: AccountConnection): string {
+  if (c.mode !== 'proxy' || !c.addr?.trim()) return ''
+  const host = c.addr.trim().toLowerCase()
+  const user = (c.username || '').trim()
+  return user ? `${c.proxy_type}://${user}@${host}:${c.port}` : `${c.proxy_type}://${host}:${c.port}`
+}
+
 /** 将后端任务类型枚举转换为中文展示名称。 */
 export function taskKindName(k: TaskKind): string {
   const m: Record<TaskKind, string> = {

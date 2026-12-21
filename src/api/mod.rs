@@ -116,7 +116,11 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/notifications/event-webhook-logs",
-            get(system::list_event_webhook_logs),
+            get(system::list_event_webhook_logs).delete(system::clear_event_webhook_logs),
+        )
+        .route(
+            "/notifications/event-webhook-logs/replay-failed",
+            post(system::replay_failed_event_webhook_logs),
         )
         .route(
             "/notifications/event-webhook-logs/{id}/replay",
