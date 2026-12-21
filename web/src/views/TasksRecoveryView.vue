@@ -198,7 +198,7 @@ async function saveEditedSchedule() {
   try {
     const jitter =
       editSchedKind.value === 'daily'
-        ? Math.max(0, Math.min(180, Number(editSchedJitter.value) || 0))
+        ? Math.max(0, Math.min(180, Math.floor(Number(editSchedJitter.value) || 0)))
         : 0
     const nextPayload: Record<string, any> = {
       ...(job.payload || {}),
@@ -419,15 +419,15 @@ function selectAllFilteredTasks() {
 async function batchStopSelectedTasks() {
   const ids = selectedRunningIds.value
   if (ids.length === 0 || batchTaskBusy.value) return
-  const ok = await askConfirm({
-    title: `批量停止 ${ids.length} 个运行中任务`,
-    message: '仅向当前勾选的运行中任务发送安全停止信号，其余常驻监听与群发任务不受影响。确认停止？',
-    confirmText: '确认批量停止',
-    danger: true,
-  })
-  if (!ok) return
   batchTaskBusy.value = true
   try {
+    const ok = await askConfirm({
+      title: `批量停止 ${ids.length} 个运行中任务`,
+      message: '仅向当前勾选的运行中任务发送安全停止信号，其余常驻监听与群发任务不受影响。确认停止？',
+      confirmText: '确认批量停止',
+      danger: true,
+    })
+    if (!ok) return
     const res = await api.batchTasks('stop', ids)
     toast(
       `已向 ${res.succeeded} 个勾选任务发送停止指令${res.skipped > 0 ? `（跳过非运行 ${res.skipped} 项）` : ''}`,
@@ -444,14 +444,14 @@ async function batchStopSelectedTasks() {
 async function batchResumeSelectedTasks() {
   const ids = selectedResumableIds.value
   if (ids.length === 0 || batchTaskBusy.value) return
-  const ok = await askConfirm({
-    title: `批量恢复 ${ids.length} 条可续跑任务`,
-    message: '将对已勾选的已中断/已停止/含失败任务执行断点续跑（自动跳过已完成和结果未知项，已完成任务不会被重复执行）。确认恢复？',
-    confirmText: `确认批量恢复 (${ids.length})`,
-  })
-  if (!ok) return
   batchTaskBusy.value = true
   try {
+    const ok = await askConfirm({
+      title: `批量恢复 ${ids.length} 条可续跑任务`,
+      message: '将对已勾选的已中断/已停止/含失败任务执行断点续跑（自动跳过已完成和结果未知项，已完成任务不会被重复执行）。确认恢复？',
+      confirmText: `确认批量恢复 (${ids.length})`,
+    })
+    if (!ok) return
     const res = await api.batchTasks('resume', ids)
     toast(
       `已恢复执行 ${res.succeeded} 条勾选任务${res.skipped > 0 ? `（跳过不可恢复/运行中 ${res.skipped} 项）` : ''}`,
@@ -469,17 +469,17 @@ async function batchDeleteSelectedTasks() {
   const ids = selectedDeletableIds.value
   if (ids.length === 0 || batchTaskBusy.value) return
   const runningSkipped = selectedRunningIds.value.length
-  const ok = await askConfirm({
-    title: `批量删除 ${ids.length} 条任务记录`,
-    message: `将永久删除所选 ${ids.length} 条已结束/待恢复任务及其断点明细（已执行的 Telegram 操作不会撤回）${
-      runningSkipped > 0 ? `；另有 ${runningSkipped} 个运行中任务将自动跳过保留` : ''
-    }。确认删除？`,
-    confirmText: '确认批量删除',
-    danger: true,
-  })
-  if (!ok) return
   batchTaskBusy.value = true
   try {
+    const ok = await askConfirm({
+      title: `批量删除 ${ids.length} 条任务记录`,
+      message: `将永久删除所选 ${ids.length} 条已结束/待恢复任务及其断点明细（已执行的 Telegram 操作不会撤回）${
+        runningSkipped > 0 ? `；另有 ${runningSkipped} 个运行中任务将自动跳过保留` : ''
+      }。确认删除？`,
+      confirmText: '确认批量删除',
+      danger: true,
+    })
+    if (!ok) return
     const res = await api.batchTasks('delete', ids)
     toast(
       `已删除 ${res.succeeded} 条勾选任务记录${res.skipped > 0 ? `（跳过运行中 ${res.skipped} 项）` : ''}`,
@@ -582,7 +582,7 @@ function toggleAllVisibleSchedules() {
 }
 
 async function batchToggleSelectedSchedules(enable: boolean) {
-  if (batchToggleSchedBusy.value) return
+  if (batchToggleSchedBusy.value || batchDeleteSchedBusy.value) return
   const ids = enable ? selectedPausedScheduleIds.value : selectedEnabledScheduleIds.value
   if (ids.length === 0) {
     return toast(enable ? '所选定时计划均已处于启用状态' : '所选定时计划均已处于暂停状态', 'info')
@@ -603,18 +603,18 @@ async function batchToggleSelectedSchedules(enable: boolean) {
 }
 
 async function batchDeleteSelectedSchedules() {
-  if (batchDeleteSchedBusy.value) return
+  if (batchDeleteSchedBusy.value || batchToggleSchedBusy.value) return
   const targets = selectedVisibleSchedules.value
   if (targets.length === 0) return
-  const ok = await askConfirm({
-    title: `批量删除 ${targets.length} 条定时计划`,
-    message: `确定永久删除已勾选的 ${targets.length} 条定时计划？删除后不再自动触发，但不影响已启动的历史任务记录。`,
-    confirmText: `确认删除 (${targets.length})`,
-    danger: true,
-  })
-  if (!ok) return
   batchDeleteSchedBusy.value = true
   try {
+    const ok = await askConfirm({
+      title: `批量删除 ${targets.length} 条定时计划`,
+      message: `确定永久删除已勾选的 ${targets.length} 条定时计划？删除后不再自动触发，但不影响已启动的历史任务记录。`,
+      confirmText: `确认删除 (${targets.length})`,
+      danger: true,
+    })
+    if (!ok) return
     const ids = targets.map((j) => j.id)
     const res = await api.batchDeleteSchedules(ids)
     const next = new Set(selectedScheduleIds.value)
@@ -630,24 +630,24 @@ async function batchDeleteSelectedSchedules() {
 }
 
 async function batchToggleVisibleSchedules(enable: boolean) {
-  if (batchToggleSchedBusy.value) return
+  if (batchToggleSchedBusy.value || batchDeleteSchedBusy.value) return
   const targets = enable ? pausedVisibleSchedules.value : enabledVisibleSchedules.value
   if (targets.length === 0) return
   const hasFilter =
     Boolean(schedSearch.value.trim()) ||
     schedStatusFilter.value !== 'all' ||
     schedTypeFilter.value !== 'all'
-  const ok = await askConfirm({
-    title: enable ? `批量启用 ${targets.length} 条定时计划` : `批量暂停 ${targets.length} 条定时计划`,
-    message: enable
-      ? `确定立即启用当前${hasFilter ? '筛选范围内的' : '全部已暂停的'} ${targets.length} 条定时计划？恢复后将按各自周期自动触发。`
-      : `确定立即暂停当前${hasFilter ? '筛选范围内的' : '全部启用中的'} ${targets.length} 条定时计划？（适用于代理切换、维护窗口或紧急止损，可随时一键恢复）`,
-    confirmText: enable ? '确认全部启用' : '确认全部暂停',
-    danger: !enable,
-  })
-  if (!ok) return
   batchToggleSchedBusy.value = true
   try {
+    const ok = await askConfirm({
+      title: enable ? `批量启用 ${targets.length} 条定时计划` : `批量暂停 ${targets.length} 条定时计划`,
+      message: enable
+        ? `确定立即启用当前${hasFilter ? '筛选范围内的' : '全部已暂停的'} ${targets.length} 条定时计划？恢复后将按各自周期自动触发。`
+        : `确定立即暂停当前${hasFilter ? '筛选范围内的' : '全部启用中的'} ${targets.length} 条定时计划？（适用于代理切换、维护窗口或紧急止损，可随时一键恢复）`,
+      confirmText: enable ? '确认全部启用' : '确认全部暂停',
+      danger: !enable,
+    })
+    if (!ok) return
     const res = await api.batchToggleSchedules(
       enable,
       hasFilter ? targets.map((j) => j.id) : [],
@@ -680,7 +680,7 @@ async function createHealthSchedule() {
   try {
     const jitter =
       newSchedKind.value === 'daily'
-        ? Math.max(0, Math.min(180, Number(newSchedJitter.value) || 0))
+        ? Math.max(0, Math.min(180, Math.floor(Number(newSchedJitter.value) || 0)))
         : 0
     const weekdays = newSchedKind.value === 'daily' ? [...newSchedWeekdays.value] : []
     const payload =
@@ -758,15 +758,15 @@ async function cloneSchedule(job: ScheduledJob) {
 
 async function removeSchedule(job: ScheduledJob) {
   if (deletingSchedId.value) return
-  const ok = await askConfirm({
-    title: '删除定时计划',
-    message: `确定删除定时计划「${job.name}」？`,
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok) return
   deletingSchedId.value = job.id
   try {
+    const ok = await askConfirm({
+      title: '删除定时计划',
+      message: `确定删除定时计划「${job.name}」？`,
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok) return
     await api.deleteSchedule(job.id)
     await refreshSchedules()
     toast('定时计划已删除', 'success')
@@ -779,14 +779,14 @@ async function removeSchedule(job: ScheduledJob) {
 
 async function runScheduleNow(job: ScheduledJob) {
   if (runningSchedId.value) return
-  const ok = await askConfirm({
-    title: '立即触发定时计划',
-    message: `立即手动执行一次定时计划「${job.name}」？不会改变该计划原本的启用状态与周期。`,
-    confirmText: '立即执行',
-  })
-  if (!ok) return
   runningSchedId.value = job.id
   try {
+    const ok = await askConfirm({
+      title: '立即触发定时计划',
+      message: `立即手动执行一次定时计划「${job.name}」？不会改变该计划原本的启用状态与周期。`,
+      confirmText: '立即执行',
+    })
+    if (!ok) return
     const res = await api.runScheduleNow(job.id)
     await refreshSchedules()
     toast(res.message || '已触发执行', 'success')
@@ -801,15 +801,15 @@ async function purgeFinished() {
   if (purgingFinished.value) return
   if (finishedCount.value === 0) return toast('当前没有可清理的已结束任务', 'info')
   const scopeHint = isAccountScoped.value ? '本组 ' : ''
-  const ok = await askConfirm({
-    title: '一键清理已结束任务',
-    message: `将永久清理 ${scopeHint}${finishedCount.value} 条已结束（含已完成、已停止、完成有失败及异常结束）任务记录及其明细，运行中与待恢复断点任务完全保留。确认继续？`,
-    confirmText: '确认清理',
-    danger: true,
-  })
-  if (!ok) return
   purgingFinished.value = true
   try {
+    const ok = await askConfirm({
+      title: '一键清理已结束任务',
+      message: `将永久清理 ${scopeHint}${finishedCount.value} 条已结束（含已完成、已停止、完成有失败及异常结束）任务记录及其明细，运行中与待恢复断点任务完全保留。确认继续？`,
+      confirmText: '确认清理',
+      danger: true,
+    })
+    if (!ok) return
     const res = await api.purgeFinishedTasks()
     toast(`已清理 ${res.deleted} 条已结束任务记录`, 'success')
   } catch (e: any) {
@@ -870,15 +870,15 @@ async function retryFailed(id: string) {
 }
 async function del(id: string) {
   if (taskActionBusyId.value) return
-  const ok = await askConfirm({
-    title: '删除任务与断点记录',
-    message: '确定删除此任务及其保存的恢复进度？已执行的操作不会撤回。',
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok) return
   taskActionBusyId.value = id
   try {
+    const ok = await askConfirm({
+      title: '删除任务与断点记录',
+      message: '确定删除此任务及其保存的恢复进度？已执行的操作不会撤回。',
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok) return
     await api.deleteTask(id)
   } catch (e: any) {
     toast(e.message, 'error')
@@ -890,15 +890,15 @@ async function stopAll() {
   if (stoppingAll.value) return
   if (runningCount.value === 0) return toast('当前没有正在运行的任务', 'info')
   const scopeHint = isAccountScoped.value ? '本组 ' : ''
-  const ok = await askConfirm({
-    title: '停止全部运行中任务',
-    message: `将向当前 ${scopeHint}${runningCount.value} 个运行中任务发送安全停止信号，完成后可在列表随时断点恢复。`,
-    confirmText: '停止全部任务',
-    danger: true,
-  })
-  if (!ok) return
   stoppingAll.value = true
   try {
+    const ok = await askConfirm({
+      title: '停止全部运行中任务',
+      message: `将向当前 ${scopeHint}${runningCount.value} 个运行中任务发送安全停止信号，完成后可在列表随时断点恢复。`,
+      confirmText: '停止全部任务',
+      danger: true,
+    })
+    if (!ok) return
     const res = await api.stopAllTasks()
     toast(`已向 ${res.stopping} 个运行中任务发送停止信号`, 'info')
   } catch (e: any) {

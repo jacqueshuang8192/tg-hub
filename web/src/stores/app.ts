@@ -173,6 +173,11 @@ if (typeof document !== 'undefined') {
 export function clearSessionState() {
   refreshAllSeq += 1
   dashboardRefreshSeq += 1
+  autoReplyRefreshSeq += 1
+  panelUsersRefreshSeq += 1
+  presetsRefreshSeq += 1
+  schedulesRefreshSeq += 1
+  templatesRefreshSeq += 1
   sseWasDisconnected = false
   disconnectSse()
   clearAllChatDrafts()
@@ -289,6 +294,11 @@ export function onTaskItemEvent(cb: (item: TaskItemRecord) => void): () => void 
 
 let refreshAllSeq = 0
 let dashboardRefreshSeq = 0
+let autoReplyRefreshSeq = 0
+let panelUsersRefreshSeq = 0
+let presetsRefreshSeq = 0
+let schedulesRefreshSeq = 0
+let templatesRefreshSeq = 0
 
 /** 并行拉取控制台核心业务数据，用于登录初始化、手动刷新与 SSE 断线重连校准（按角色自动容忍 403）。 */
 export async function refreshAll() {
@@ -343,9 +353,10 @@ export async function refreshAll() {
 }
 
 export async function refreshAutoReplyRules() {
-  const seq = refreshAllSeq
+  const baseSeq = refreshAllSeq
+  const seq = ++autoReplyRefreshSeq
   const next = await api.listAutoReplyRules().catch(() => null)
-  if (next && seq === refreshAllSeq && store.authenticated) {
+  if (next && seq === autoReplyRefreshSeq && baseSeq === refreshAllSeq && store.authenticated) {
     store.autoReplyRules = next
   }
 }
@@ -355,33 +366,37 @@ export async function refreshPanelUsers() {
     store.panelUsers = []
     return
   }
-  const seq = refreshAllSeq
+  const baseSeq = refreshAllSeq
+  const seq = ++panelUsersRefreshSeq
   const next = await api.listUsers().catch(() => null)
-  if (next && seq === refreshAllSeq && store.authenticated) {
+  if (next && seq === panelUsersRefreshSeq && baseSeq === refreshAllSeq && store.authenticated) {
     store.panelUsers = next
   }
 }
 
 export async function refreshPresets() {
-  const seq = refreshAllSeq
+  const baseSeq = refreshAllSeq
+  const seq = ++presetsRefreshSeq
   const next = await api.listPresets()
-  if (seq === refreshAllSeq && store.authenticated) {
+  if (seq === presetsRefreshSeq && baseSeq === refreshAllSeq && store.authenticated) {
     store.presets = next
   }
 }
 
 export async function refreshSchedules() {
-  const seq = refreshAllSeq
+  const baseSeq = refreshAllSeq
+  const seq = ++schedulesRefreshSeq
   const next = await api.listSchedules()
-  if (seq === refreshAllSeq && store.authenticated) {
+  if (seq === schedulesRefreshSeq && baseSeq === refreshAllSeq && store.authenticated) {
     store.schedules = next
   }
 }
 
 export async function refreshTemplates() {
-  const seq = refreshAllSeq
+  const baseSeq = refreshAllSeq
+  const seq = ++templatesRefreshSeq
   const next = await api.listTemplates()
-  if (seq === refreshAllSeq && store.authenticated) {
+  if (seq === templatesRefreshSeq && baseSeq === refreshAllSeq && store.authenticated) {
     store.templates = next
   }
 }
@@ -434,13 +449,15 @@ export function connectSse() {
     const now = Date.now()
     if (store.authenticated && now - lastSseAuthProbeAt > 8000) {
       lastSseAuthProbeAt = now
+      const probeSeq = refreshAllSeq
       api
         .me()
         .then((me) => {
-          if (!me.authenticated && store.authenticated) {
+          if (probeSeq !== refreshAllSeq || !store.authenticated) return
+          if (!me.authenticated) {
             clearSessionState()
             toast('登录会话已过期或已在他处改密，请重新登录', 'error')
-          } else if (me.authenticated) {
+          } else {
             store.role = me.role || 'admin'
             store.allowedTags = Array.isArray(me.allowed_tags) ? me.allowed_tags : []
             store.isDefaultPassword = me.is_default_password
@@ -450,6 +467,7 @@ export function connectSse() {
     }
   }
   sse.onmessage = (ev) => {
+    if (!store.authenticated) return
     try {
       const msg = JSON.parse(ev.data)
       if (!msg?.event) return
@@ -522,8 +540,10 @@ export function connectSse() {
         }
         case 'log_added': {
           const entry: LogEntry = msg.data
-          store.logs.unshift(entry)
-          if (store.logs.length > 1000) store.logs.pop()
+          if (!store.logs.some((l) => l.id === entry.id)) {
+            store.logs.unshift(entry)
+            if (store.logs.length > 1000) store.logs.pop()
+          }
           break
         }
       }

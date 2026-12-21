@@ -102,6 +102,7 @@ const railCollapsed = ref(readInitialRail())
 const mobileDrawerOpen = ref(false)
 const refreshing = ref(false)
 const stoppingAll = ref(false)
+const loggingOut = ref(false)
 const paletteOpen = ref(false)
 
 /** 重组为 5 个清晰业务域，避免长列表视觉拥挤。 */
@@ -354,8 +355,14 @@ async function bootstrapAuth() {
 }
 
 async function doLogout() {
-  await api.logout().catch(() => {})
-  clearSessionState()
+  if (loggingOut.value) return
+  loggingOut.value = true
+  try {
+    await api.logout().catch(() => {})
+    clearSessionState()
+  } finally {
+    loggingOut.value = false
+  }
 }
 
 async function handleRefresh() {
@@ -377,15 +384,15 @@ async function stopAll() {
     store.role !== 'admin' && store.allowedTags.length > 0
       ? '（仅影响当前授权标签分组内的任务）'
       : ''
-  const ok = await askConfirm({
-    title: '停止全部运行中任务',
-    message: `确定向当前 ${runningCount.value} 个运行中的任务发送停止信号${scopeHint}？系统将等待当前请求结束并安全保存断点。`,
-    confirmText: '确认全部停止',
-    danger: true,
-  })
-  if (!ok) return
   stoppingAll.value = true
   try {
+    const ok = await askConfirm({
+      title: '停止全部运行中任务',
+      message: `确定向当前 ${runningCount.value} 个运行中的任务发送停止信号${scopeHint}？系统将等待当前请求结束并安全保存断点。`,
+      confirmText: '确认全部停止',
+      danger: true,
+    })
+    if (!ok) return
     const res = await api.stopAllTasks()
     toast(`正在停止 ${res.stopping} 个任务`, 'info')
   } catch (e: any) {
@@ -665,8 +672,9 @@ onBeforeUnmount(() => {
           </div>
           <button
             type="button"
-            class="inline-flex h-7 items-center justify-center gap-1 rounded-[7px] px-2 text-xs font-medium text-[var(--muted)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+            class="inline-flex h-7 items-center justify-center gap-1 rounded-[7px] px-2 text-xs font-medium text-[var(--muted)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-50"
             title="退出登录"
+            :disabled="loggingOut"
             @click="doLogout"
           >
             <LogOut class="h-3.5 w-3.5" />

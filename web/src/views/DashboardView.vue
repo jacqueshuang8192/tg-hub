@@ -156,14 +156,14 @@ function focusAnalyticsTab(tab: AnalyticsTabKey) {
 
 async function rebalanceOverloadedProxies() {
   if (rebalancingProxies.value || proxyOverloads.value.length === 0) return
-  const ok = await askConfirm({
-    title: '一键均衡分流过载代理节点',
-    message: `当前有 ${proxyOverloads.value.length} 个代理出口挂载 ≥ 4 个账号。系统将把独立代理节点的超额账号（保留每节点 ≤ 3 号）自动迁往代理池内负载最轻且测速健康的空闲节点，并重置对应长连接。确认执行？`,
-    confirmText: '立即均衡分流',
-  })
-  if (!ok) return
   rebalancingProxies.value = true
   try {
+    const ok = await askConfirm({
+      title: '一键均衡分流过载代理节点',
+      message: `当前有 ${proxyOverloads.value.length} 个代理出口挂载 ≥ 4 个账号。系统将把独立代理节点的超额账号（保留每节点 ≤ 3 号）自动迁往代理池内负载最轻且测速健康的空闲节点，并重置对应长连接。确认执行？`,
+      confirmText: '立即均衡分流',
+    })
+    if (!ok) return
     const res = await api.rebalanceOverloadedProxies(3)
     if (res.rebalanced > 0) {
       const remHint =

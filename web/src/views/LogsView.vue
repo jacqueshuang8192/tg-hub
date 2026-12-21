@@ -218,6 +218,20 @@ async function copyLogDetail(l: { time: string; phone: string; op: string; state
 
 function setQuickPreset(preset: 'all' | 'errors' | 'mine' | 'audit') {
   quickPreset.value = preset
+  if (preset === 'mine') {
+    operatorFilter.value = ''
+  }
+  page.value = 1
+}
+
+function onOperatorSelectChange() {
+  if (
+    quickPreset.value === 'mine' &&
+    operatorFilter.value &&
+    operatorFilter.value.trim().toLowerCase() !== (store.username || '').trim().toLowerCase()
+  ) {
+    quickPreset.value = 'all'
+  }
   page.value = 1
 }
 
@@ -230,7 +244,15 @@ function togglePhoneFilter(phone: string) {
 function toggleOperatorFilter(op: string) {
   const clean = (op || '').trim()
   if (!clean) return
-  operatorFilter.value = operatorFilter.value === clean ? '' : clean
+  const same = operatorFilter.value.trim().toLowerCase() === clean.toLowerCase()
+  operatorFilter.value = same ? '' : clean
+  if (
+    !same &&
+    quickPreset.value === 'mine' &&
+    clean.toLowerCase() !== (store.username || '').trim().toLowerCase()
+  ) {
+    quickPreset.value = 'all'
+  }
   page.value = 1
 }
 
@@ -342,15 +364,15 @@ async function resetFilters() {
 
 async function clearLogs() {
   if (clearing.value) return
-  const ok = await askConfirm({
-    title: '清除全部历史记录',
-    message: '清空全部本地操作日志？清除后无法恢复（不影响私信去重账本与任务断点）。',
-    confirmText: '确认清除',
-    danger: true,
-  })
-  if (!ok) return
   clearing.value = true
   try {
+    const ok = await askConfirm({
+      title: '清除全部历史记录',
+      message: '清空全部本地操作日志？清除后无法恢复（不影响私信去重账本与任务断点）。',
+      confirmText: '确认清除',
+      danger: true,
+    })
+    if (!ok) return
     await api.clearLogs()
     ++logLoadSeq
     reloading.value = false
@@ -478,7 +500,7 @@ async function exportCsv() {
               ...distinctOperators.map((op) => ({ value: op, label: `@${op}` })),
             ]"
             fit
-            @change="page = 1"
+            @change="onOperatorSelectChange"
           />
           <input v-model="dateFrom" type="date" class="input !w-auto !text-xs" title="开始日期" @change="page = 1" />
           <span class="text-xs text-[var(--muted)]">~</span>
@@ -710,11 +732,15 @@ async function exportCsv() {
                   type="button"
                   class="ml-1.5 cursor-pointer rounded-[4px] px-1.5 py-0.5 text-[10.5px] font-medium transition hover:text-[var(--accent)]"
                   :class="
-                    operatorFilter === l.operator.trim()
+                    operatorFilter.trim().toLowerCase() === l.operator.trim().toLowerCase()
                       ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
                       : 'bg-[var(--surface-alt)] text-[var(--muted)] hover:bg-[var(--surface-hover)]'
                   "
-                  :title="operatorFilter === l.operator.trim() ? '点击取消按该操作人筛选' : `点击仅查看 @${l.operator} 的操作`"
+                  :title="
+                    operatorFilter.trim().toLowerCase() === l.operator.trim().toLowerCase()
+                      ? '点击取消按该操作人筛选'
+                      : `点击仅查看 @${l.operator} 的操作`
+                  "
                   @click="toggleOperatorFilter(l.operator)"
                 >
                   @{{ l.operator }}
