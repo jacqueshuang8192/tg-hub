@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -569,7 +570,32 @@ pub fn should_emit_alert(event: &str, title: &str) -> bool {
     true
 }
 
-/// 异步非阻塞告警派发入口（不阻塞主任务），支持以下事件类型：
+/// RAII 待发异步通知计数守卫：确保后台任务正常结束、提前返回或异常取消时均归还配额。
+pub(crate) struct AsyncDispatchPendingGuard(&'static AtomicUsize);
+impl Drop for AsyncDispatchPendingGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// 尝试预占一个异步通知排队槽位（超过上限时返回 `None` 丢弃，防止外部 Webhook 故障期间无限堆积后台任务）。
+pub(crate) fn try_reserve_dispatch_slot(
+    counter: &'static AtomicUsize,
+    limit: usize,
+) -> Option<AsyncDispatchPendingGuard> {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur >= limit {
+            return None;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(AsyncDispatchPendingGuard(counter)),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// 异步非阻塞告警派发入口（不阻塞主任务，内置并发与排队上限防告警风暴堆积），支持以下事件类型：
 /// - `"account_error"`：账号会话失效 / 封禁 / 连接失败
 /// - `"rate_limit"`：触发 `PEER_FLOOD` 或严重限流中止
 /// - `"task_done"`：任务执行结束
@@ -580,11 +606,25 @@ pub fn emit_alert_async(
     title: String,
     body: String,
 ) {
+    const MAX_ALERT_CONCURRENCY: usize = 8;
+    const MAX_ALERT_PENDING: usize = 64;
+    static ALERT_SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    static ALERT_PENDING: AtomicUsize = AtomicUsize::new(0);
+
     if !should_emit_alert(event, &title) {
         debug!("alert suppressed by 30s cooldown: ({event}) {title}");
         return;
     }
+    let Some(pending_guard) = try_reserve_dispatch_slot(&ALERT_PENDING, MAX_ALERT_PENDING) else {
+        warn!("alert async queue full ({MAX_ALERT_PENDING}), dropping ({event}) {title}");
+        return;
+    };
+    let sem = Arc::clone(ALERT_SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_ALERT_CONCURRENCY))));
     tokio::spawn(async move {
+        let _pending = pending_guard;
+        let Ok(_permit) = sem.acquire_owned().await else {
+            return;
+        };
         let Ok(Ok(settings)) =
             tokio::task::spawn_blocking(move || storage.get_settings()).await
         else {
@@ -639,7 +679,7 @@ pub async fn send_notification(
                 let payload = if lower.contains("open.feishu.cn") || lower.contains("open.larksuite.com") {
                     json!({
                         "msg_type": "text",
-                        "content": { "text": full_text }
+                        "content": { "text": truncate_notification_utf8_bytes(&full_text, 8000) }
                     })
                 } else if lower.contains("qyapi.weixin.qq.com") {
                     json!({
@@ -649,7 +689,7 @@ pub async fn send_notification(
                 } else if lower.contains("oapi.dingtalk.com") {
                     json!({
                         "msgtype": "text",
-                        "text": { "content": full_text }
+                        "text": { "content": truncate_notification_utf8_bytes(&full_text, 8000) }
                     })
                 } else if lower.contains("discord.com/api/webhooks")
                     || lower.contains("discordapp.com/api/webhooks")
@@ -1877,6 +1917,8 @@ async fn send_business_event_webhook_once(
         });
         return Err((AppError::bad_request(msg), Some(code), Some(rec_id)));
     }
+    // 消费小体积响应体以复用底层 HTTP/HTTPS Keep-Alive 连接池，避免高频事件推送反复新建 TLS 连接
+    let _ = read_bounded_response_bytes(resp, 4 * 1024, 3).await;
     record_webhook_delivery(WebhookDeliveryRecord {
         id: uuid::Uuid::new_v4().to_string(),
         time: crate::storage::now_str(),
@@ -1903,14 +1945,30 @@ pub async fn send_business_event_webhook(
         .map_err(|(err, _, _)| err)
 }
 
-/// 非阻塞异步投递结构化 JSON 业务事件（若未配置 URL 或未订阅该事件则静默忽略；遇到瞬态网络/5xx/429 错误 2 秒后自动重试一次并在成功后自动回标原失败流水为已补发）。
+/// 非阻塞异步投递结构化 JSON 业务事件（若未配置 URL 或未订阅该事件则静默忽略；内置 16 并发 / 128 排队上限防慢端堆积；遇到瞬态网络/5xx/429 错误 2 秒后自动重试一次并在成功后自动回标原失败流水为已补发）。
 pub fn emit_business_event_async(
     storage: std::sync::Arc<Storage>,
     event: impl Into<String>,
     data: serde_json::Value,
 ) {
+    const MAX_EVENT_CONCURRENCY: usize = 16;
+    const MAX_EVENT_PENDING: usize = 128;
+    static EVENT_SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    static EVENT_PENDING: AtomicUsize = AtomicUsize::new(0);
+
     let event = event.into();
+    let Some(pending_guard) = try_reserve_dispatch_slot(&EVENT_PENDING, MAX_EVENT_PENDING) else {
+        tracing::warn!("business event webhook queue full ({MAX_EVENT_PENDING}), dropping [{event}]");
+        return;
+    };
+    let sem = Arc::clone(
+        EVENT_SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_EVENT_CONCURRENCY))),
+    );
     tokio::spawn(async move {
+        let _pending = pending_guard;
+        let Ok(_permit) = sem.acquire_owned().await else {
+            return;
+        };
         let Ok(Ok(settings)) =
             tokio::task::spawn_blocking(move || storage.get_settings()).await
         else {

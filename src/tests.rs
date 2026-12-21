@@ -35352,3 +35352,96 @@ fn test_r204_backup_migration_sanitizers_upload_caps_and_overflow_guards() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_r206_auth_fail_closed_webhook_bounds_and_autodelete_zero_gid() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::auth::{hash_password, verify_credentials_with_storage};
+    use crate::config::AppConfig;
+    use crate::notify::{truncate_notification_utf8_bytes, try_reserve_dispatch_slot};
+    use crate::scheduler::{
+        PendingAutoDelete, enqueue_pending_auto_delete, list_pending_auto_deletes,
+        merge_pending_auto_deletes_list,
+    };
+    use crate::storage::Storage;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "tg-hub-r206-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("tasks.jsonl"),
+    )
+    .unwrap();
+
+    // 1. Auto-delete queue rejects group_id == 0 in both merge and enqueue paths
+    let bad_zero_gid = PendingAutoDelete {
+        account_id: "acc1".into(),
+        group_id: 0,
+        access_hash: None,
+        group_title: "broken".into(),
+        msg_id: 42,
+        delay_secs: 60,
+        delete_at_ts: 1_900_000_000,
+        retries: 0,
+    };
+    let good_entry = PendingAutoDelete {
+        account_id: "acc1".into(),
+        group_id: -100123456,
+        access_hash: Some(99),
+        group_title: "valid".into(),
+        msg_id: 43,
+        delay_secs: 60,
+        delete_at_ts: 1_900_000_000,
+        retries: 0,
+    };
+    let (merged, valid_cnt) =
+        merge_pending_auto_deletes_list(Vec::new(), &[bad_zero_gid.clone(), good_entry.clone()]);
+    assert_eq!(valid_cnt, 1);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].group_id, -100123456);
+
+    enqueue_pending_auto_delete(&st, bad_zero_gid);
+    assert!(list_pending_auto_deletes(&st).is_empty());
+    enqueue_pending_auto_delete(&st, good_entry);
+    assert_eq!(list_pending_auto_deletes(&st).len(), 1);
+
+    // 2. Async webhook pending slot limiter enforces cap and releases cleanly on Drop
+    static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let g1 = try_reserve_dispatch_slot(&TEST_COUNTER, 2);
+    let g2 = try_reserve_dispatch_slot(&TEST_COUNTER, 2);
+    let g3 = try_reserve_dispatch_slot(&TEST_COUNTER, 2);
+    assert!(g1.is_some());
+    assert!(g2.is_some());
+    assert!(g3.is_none());
+    assert_eq!(TEST_COUNTER.load(Ordering::Acquire), 2);
+    drop(g1);
+    assert_eq!(TEST_COUNTER.load(Ordering::Acquire), 1);
+    let g4 = try_reserve_dispatch_slot(&TEST_COUNTER, 2);
+    assert!(g4.is_some());
+    drop(g2);
+    drop(g4);
+    assert_eq!(TEST_COUNTER.load(Ordering::Acquire), 0);
+
+    // 3. Multibyte Feishu/DingTalk notification truncation stays within UTF-8 byte budget
+    let long_cn = "运营日报条目·".repeat(800);
+    let clipped = truncate_notification_utf8_bytes(&long_cn, 8000);
+    assert!(clipped.len() <= 8000);
+    assert!(clipped.ends_with("（内容过长已截断）"));
+
+    // 4. Auth verify_credentials_with_storage respects DB hash override and rejects old env password
+    let mut cfg = AppConfig::load().unwrap();
+    cfg.admin_username = "admin".into();
+    cfg.admin_password = "old_env_password".into();
+    assert!(verify_credentials_with_storage(&cfg, &st, "admin", "old_env_password"));
+    let new_hash = hash_password("new_secure_pass");
+    st.set_admin_password_hash(&new_hash).unwrap();
+    assert!(!verify_credentials_with_storage(&cfg, &st, "admin", "old_env_password"));
+    assert!(verify_credentials_with_storage(&cfg, &st, "admin", "new_secure_pass"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -280,7 +280,7 @@ location ^~ / {
 - **运行指标（管理员 / API Key）**：在 **「系统设置 → 开放 API Key」** 创建 `admin` 角色的长期密钥（`tghub_...`）后，可通过请求头 `X-API-Key: tghub_...` 采集：
   - JSON 指标：`GET /api/system/metrics`（涵盖账号健康统计、运行任务数、MTProto 连接池水位、代理池健康度、CRM 线索漏斗、防重账本与近期 Webhook 投递统计）
   - Prometheus 指标：`GET /api/system/metrics?format=prometheus`（原生 `text/plain; version=0.0.4`，可直接供 Prometheus / Grafana 抓取）
-- **出站业务事件 Webhook**：在 **「系统设置 → 出站业务事件 Webhook」** 配置接收端地址与密钥，服务端会自动附带 `X-TGHub-Signature: sha256=<HMAC>` 请求头推送 `inbound_dm`、`lead_created`、`lead_status_changed`、`task_finished`、`account_error` 等结构化 JSON 事件，并可在「投递流水」中查看最近 50 条投递记录并一键重放。
+- **出站业务事件 Webhook**：在 **「系统设置 → 出站业务事件 Webhook」** 配置接收端地址与密钥，服务端会自动附带 `X-TGHub-Signature-256: sha256=<HMAC>` 请求头推送 `inbound_dm`、`lead_created`、`lead_status_changed`、`task_finished`、`account_error` 等结构化 JSON 事件，并可在「投递流水」中查看最近 50 条投递记录并一键重放。
 
 ---
 

@@ -241,7 +241,7 @@ pub(crate) fn merge_pending_auto_deletes_list(
 ) -> (Vec<PendingAutoDelete>, usize) {
     let mut valid_count = 0usize;
     for item in incoming {
-        if item.account_id.trim().is_empty() || item.msg_id <= 0 {
+        if item.account_id.trim().is_empty() || item.group_id == 0 || item.msg_id <= 0 {
             continue;
         }
         valid_count += 1;
@@ -304,7 +304,7 @@ pub(crate) fn requeue_auto_deletes_on_shutdown(
 
 /// 将一条群发定时自毁撤回记录原子写入持久化队列（按 `(account_id, group_id, msg_id)` 去重，上限 5000 条）。
 pub fn enqueue_pending_auto_delete(storage: &Storage, entry: PendingAutoDelete) {
-    if entry.account_id.trim().is_empty() || entry.msg_id <= 0 {
+    if entry.account_id.trim().is_empty() || entry.group_id == 0 || entry.msg_id <= 0 {
         return;
     }
     let lock = PENDING_AUTO_DELETE_LOCK.get_or_init(|| Mutex::new(()));

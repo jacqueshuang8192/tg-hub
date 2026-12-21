@@ -450,10 +450,14 @@ pub fn verify_credentials_with_storage(
     if !constant_time_eq(username.trim().as_bytes(), cfg.admin_username.as_bytes()) {
         return false;
     }
-    if let Ok(Some(stored_hash)) = storage.get_admin_password_hash() {
-        return verify_password_hash(&stored_hash, password);
+    match storage.get_admin_password_hash() {
+        Ok(Some(stored_hash)) => verify_password_hash(&stored_hash, password),
+        Ok(None) => constant_time_eq(password.as_bytes(), cfg.admin_password.as_bytes()),
+        Err(e) => {
+            tracing::error!("读取管理员密码哈希失败，按安全 fail-closed 策略拒绝校验: {e}");
+            false
+        }
     }
-    constant_time_eq(password.as_bytes(), cfg.admin_password.as_bytes())
 }
 
 pub fn is_using_default_password(cfg: &AppConfig, storage: &Storage) -> bool {
@@ -1132,6 +1136,9 @@ pub async fn change_password_handler(
             let mut user = storage_clone
                 .get_panel_user_by_username(&username_clone)?
                 .ok_or_else(|| AppError::not_found("子账号不存在"))?;
+            if !user.enabled {
+                return Err(AppError::unauthorized("当前子账号已被管理员禁用"));
+            }
             if !verify_password_hash(&user.password_hash, &current_pw) {
                 return Err(AppError::bad_request("当前密码不正确"));
             }
