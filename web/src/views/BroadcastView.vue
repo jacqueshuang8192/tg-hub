@@ -105,6 +105,16 @@ const standbyTag = ref<string>(
 const standbyTagOptions = computed(() =>
   buildStandbyTagOptions(store.accounts, store.role, store.allowedTags, '不启用热备接管'),
 )
+watch(
+  standbyTagOptions,
+  (opts) => {
+    if (store.accounts.length === 0 && !store.authenticated) return
+    if (standbyTag.value && !opts.some((o) => o.value === standbyTag.value)) {
+      standbyTag.value = ''
+    }
+  },
+  { immediate: true },
+)
 const altTextsRaw = ref<string>(
   typeof initialDraft.altTextsRaw === 'string' ? initialDraft.altTextsRaw : '',
 )
@@ -354,6 +364,9 @@ useEscapeKey(
 )
 
 function openTestSendModal() {
+  if (uploadingImg.value || uploadingMedia.value) {
+    return toast('配图或附件正在上传中，请稍候完成后再预览', 'info')
+  }
   const contentErr = validateBroadcastContentClient()
   if (contentErr) return toast(contentErr, 'error')
   if (!testSendAccountId.value || !healthyAccounts.value.some((a) => a.id === testSendAccountId.value)) {
@@ -364,6 +377,9 @@ function openTestSendModal() {
 
 async function submitTestSend() {
   if (testSending.value) return
+  if (uploadingImg.value || uploadingMedia.value) {
+    return toast('配图或附件正在上传中，请稍候完成后再预览', 'info')
+  }
   const contentErr = validateBroadcastContentClient()
   if (contentErr) return toast(contentErr, 'error')
   if (!testSendAccountId.value) return toast('请先选择用于接收预览的账号', 'error')
@@ -468,23 +484,26 @@ function buildBroadcastPayload() {
       no_webpage: noWebpage.value,
       silent: silent.value,
     },
-    interval: Number(sendInterval.value),
-    interval_max: maxVal && maxVal > 0 ? maxVal : null,
-    rounds: Number(rounds.value),
-    round_interval: Number(roundInterval.value),
+    interval: Math.max(1, Math.min(86400, Math.floor(Number(sendInterval.value) || 1))),
+    interval_max:
+      maxVal !== null && Number.isFinite(maxVal) && maxVal > 0
+        ? Math.max(1, Math.min(86400, Math.floor(maxVal)))
+        : null,
+    rounds: Math.max(0, Math.min(10000, Math.floor(Number(rounds.value) || 0))),
+    round_interval: Math.max(0, Math.min(86400, Math.floor(Number(roundInterval.value) || 0))),
     auto_leave: autoLeave.value,
-    concurrency: Number(concurrency.value) || 1,
+    concurrency: Math.max(1, Math.min(5, Math.floor(Number(concurrency.value) || 1))),
     active_start: activeStart.value.trim() || null,
     active_end: activeEnd.value.trim() || null,
-    slowmode_skip_secs: Math.max(0, Number(slowmodeSkipSecs.value) || 0),
+    slowmode_skip_secs: Math.max(0, Math.min(86400, Math.floor(Number(slowmodeSkipSecs.value) || 0))),
     shuffle_targets: shuffleTargets.value,
     alt_texts: mode.value === 'forward' ? [] : parsedAltTexts.value,
     delete_previous: deletePrevious.value,
     pin_after_send: pinAfterSend.value,
     pin_silent: true,
     dedup_group_across_accounts: dedupGroupAcrossAccounts.value,
-    auto_delete_after_secs: Math.max(0, Math.min(86400, Number(autoDeleteAfterSecs.value) || 0)),
-    daily_limit_per_account: Math.max(0, Number(dailyLimitPerAccount.value) || 0),
+    auto_delete_after_secs: Math.max(0, Math.min(86400, Math.floor(Number(autoDeleteAfterSecs.value) || 0))),
+    daily_limit_per_account: Math.max(0, Math.min(10000, Math.floor(Number(dailyLimitPerAccount.value) || 0))),
     standby_tag: standbyTag.value,
   }
 }
@@ -526,8 +545,13 @@ function validateBroadcastTiming(): string | null {
     sendIntervalMax.value === '' || sendIntervalMax.value === null
       ? null
       : Number(sendIntervalMax.value)
-  if (maxVal !== null && Number.isFinite(maxVal) && maxVal > 0 && maxVal < baseIv) {
-    return '发送间隔随机上限不能小于基础发送间隔'
+  if (maxVal !== null) {
+    if (!Number.isFinite(maxVal) || maxVal < 0 || maxVal > 86400) {
+      return '发送间隔随机上限需在 0–86400 秒之间（留空表示固定间隔）'
+    }
+    if (maxVal > 0 && Math.floor(maxVal) < Math.floor(baseIv)) {
+      return '发送间隔随机上限不能小于基础发送间隔'
+    }
   }
   return null
 }
@@ -566,6 +590,9 @@ function removeBroadcastTarget(idx: number) {
 
 async function createTask() {
   if (creatingTask.value) return
+  if (uploadingImg.value || uploadingMedia.value) {
+    return toast('配图或附件正在上传中，请稍候完成后再启动群发', 'info')
+  }
   if (targets.value.length === 0) return toast('请先选择发送账号与已加入群组 / 频道', 'error')
   const contentErr = validateBroadcastContentClient()
   if (contentErr) return toast(contentErr, 'error')
@@ -573,9 +600,9 @@ async function createTask() {
   if (timingErr) return toast(timingErr, 'error')
   const payload = buildBroadcastPayload()
   const roundText =
-    rounds.value === 0
+    payload.rounds === 0
       ? '无限循环，直到手动停止'
-      : `${rounds.value} 轮（共 ${rounds.value * targets.value.length} 条）`
+      : `${payload.rounds} 轮（共 ${payload.rounds * payload.targets.length} 条）`
   const intervalText =
     payload.interval_max && payload.interval_max > payload.interval
       ? `${payload.interval} ~ ${payload.interval_max} 秒随机`
@@ -599,14 +626,14 @@ async function createTask() {
   if (payload.daily_limit_per_account > 0) extraFlags.push(`单号日上限 ${payload.daily_limit_per_account} 条`)
   if (payload.standby_tag) extraFlags.push(`热备池 #${payload.standby_tag}`)
   if (payload.alt_texts.length > 0) extraFlags.push(`多文案轮播 ${payload.alt_texts.length + 1} 套`)
-  const ok = await askConfirm({
-    title: '确认创建并启动批量群发',
-    message: `目标：${targetAccountsCount.value} 个账号、${targets.value.length} 个群组/频道（并发 ${payload.concurrency} 号，单号故障自动隔离）\n轮数：${roundText}\n间隔：单条 ${intervalText} / 轮次 ${roundInterval.value} 秒\n活跃时段：${windowText}\n长慢速群处理：${slowText}\n失败自动退群：${autoLeave.value ? '开启' : '关闭'}${extraFlags.length ? `\n增强策略：${extraFlags.join(' · ')}` : ''}`,
-    confirmText: '立即启动群发',
-  })
-  if (!ok) return
   creatingTask.value = true
   try {
+    const ok = await askConfirm({
+      title: '确认创建并启动批量群发',
+      message: `目标：${targetAccountsCount.value} 个账号、${payload.targets.length} 个群组/频道（并发 ${payload.concurrency} 号，单号故障自动隔离）\n轮数：${roundText}\n间隔：单条 ${intervalText} / 轮次 ${payload.round_interval} 秒\n活跃时段：${windowText}\n长慢速群处理：${slowText}\n失败自动退群：${payload.auto_leave ? '开启' : '关闭'}${extraFlags.length ? `\n增强策略：${extraFlags.join(' · ')}` : ''}`,
+      confirmText: '立即启动群发',
+    })
+    if (!ok) return
     const task = await api.createBroadcastTask(payload)
     draftCtrl.runSilently(() => {
       taskName.value = ''
@@ -622,6 +649,9 @@ async function createTask() {
 }
 
 function openScheduleModal() {
+  if (uploadingImg.value || uploadingMedia.value) {
+    return toast('配图或附件正在上传中，请稍候完成后再设定定时计划', 'info')
+  }
   if (targets.value.length === 0) return toast('请先选择发送目标与文案后再设定定时任务', 'error')
   const contentErr = validateBroadcastContentClient()
   if (contentErr) return toast(contentErr, 'error')
@@ -636,6 +666,9 @@ function openScheduleModal() {
 
 async function submitSchedule() {
   if (schedBusy.value) return
+  if (uploadingImg.value || uploadingMedia.value) {
+    return toast('配图或附件正在上传中，请稍候完成后再保存定时计划', 'info')
+  }
   if (schedKind.value === 'once' && !schedRunAt.value.trim()) {
     return toast('请选择计划启动时间', 'error')
   }
@@ -652,7 +685,7 @@ async function submitSchedule() {
       ...buildBroadcastPayload(),
       jitter_minutes:
         schedKind.value === 'daily'
-          ? Math.max(0, Math.min(180, Number(schedJitter.value) || 0))
+          ? Math.max(0, Math.min(180, Math.floor(Number(schedJitter.value) || 0)))
           : 0,
       weekdays: schedKind.value === 'daily' ? [...schedWeekdays.value] : [],
     }
@@ -743,15 +776,15 @@ async function retryFailed(id: string) {
 }
 async function del(id: string) {
   if (taskActionBusy.value) return
-  const ok = await askConfirm({
-    title: '删除群发任务',
-    message: '删除此群发任务记录？已发送的消息不会撤回。',
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok) return
   taskActionBusy.value = true
   try {
+    const ok = await askConfirm({
+      title: '删除群发任务',
+      message: '删除此群发任务记录？已发送的消息不会撤回。',
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok) return
     await api.deleteTask(id)
   } catch (e: any) {
     toast(e.message, 'error')
@@ -1025,6 +1058,7 @@ async function del(id: string) {
               type="file"
               accept="video/*,audio/*,.pdf,.zip,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt"
               class="hidden"
+              :disabled="uploadingMedia"
               @change="onUploadMedia"
             />
           </label>
@@ -1103,7 +1137,7 @@ async function del(id: string) {
               <ImagePlus class="h-4 w-4 text-[var(--muted)]" />
               {{ uploadingImg ? '图片上传中…' : '点击选择单张或多张配图（上传多张时按群轮换防重复）' }}
             </span>
-            <input type="file" multiple accept="image/*" class="hidden" @change="onUploadPhotos" />
+            <input type="file" multiple accept="image/*" class="hidden" :disabled="uploadingImg" @change="onUploadPhotos" />
           </label>
         </div>
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -1308,18 +1342,22 @@ async function del(id: string) {
           <button
             type="button"
             class="btn"
-            :disabled="healthyAccounts.length === 0"
+            :disabled="healthyAccounts.length === 0 || uploadingImg || uploadingMedia"
             title="发 1 条完整渲染效果到自己账号的「收藏夹 (Saved Messages)」，先验排版/配图/视频再批量群发"
             @click="openTestSendModal"
           >
             <Eye class="h-3.5 w-3.5 text-[var(--accent)]" />
             收藏夹预览
           </button>
-          <button class="btn" :disabled="targets.length === 0" @click="openScheduleModal">
+          <button class="btn" :disabled="targets.length === 0 || uploadingImg || uploadingMedia" @click="openScheduleModal">
             <CalendarClock class="h-3.5 w-3.5" />
             加入定时计划
           </button>
-          <button class="btn btn-primary" :disabled="targets.length === 0 || creatingTask" @click="createTask">
+          <button
+            class="btn btn-primary"
+            :disabled="targets.length === 0 || creatingTask || uploadingImg || uploadingMedia"
+            @click="createTask"
+          >
             <Send class="h-3.5 w-3.5" />
             {{ creatingTask ? '创建中…' : '立即启动群发' }}
           </button>

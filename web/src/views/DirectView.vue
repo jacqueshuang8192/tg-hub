@@ -78,6 +78,16 @@ const standbyTag = ref<string>(typeof initDraft.standbyTag === 'string' ? initDr
 const standbyTagOptions = computed(() =>
   buildStandbyTagOptions(store.accounts, store.role, store.allowedTags, '不启用热备池'),
 )
+watch(
+  standbyTagOptions,
+  (opts) => {
+    if (store.accounts.length === 0 && !store.authenticated) return
+    if (standbyTag.value && !opts.some((o) => o.value === standbyTag.value)) {
+      standbyTag.value = ''
+    }
+  },
+  { immediate: true },
+)
 const taskName = ref<string>(typeof initDraft.taskName === 'string' ? initDraft.taskName : '')
 const contentMode = ref<'text' | 'photo' | 'document' | 'forward'>(
   initDraft.contentMode === 'photo' ||
@@ -184,30 +194,37 @@ useEscapeKey(
   },
 )
 
-function validateDirectContentForPreview(): string | null {
+function validateDirectContent(context: 'preview' | 'submit'): string | null {
+  if (uploadingImg.value || uploadingMedia.value) {
+    return '配图或附件正在上传中，请稍候完成后再操作'
+  }
+  const suffix = context === 'preview' ? '再试投预览' : '后再提交任务'
   if (contentMode.value === 'text' && !text.value.trim()) {
-    return '请先输入私信文案再试投预览'
+    return `请先输入私信文案${suffix}`
   }
   if (contentMode.value === 'photo' && uploadedImages.value.length === 0) {
-    return '图片模式下请先上传至少一张图片再试投预览'
+    return `图片模式下请先上传至少一张图片${suffix}`
   }
   if (contentMode.value === 'document' && !uploadedMedia.value) {
-    return '附件模式下请先上传视频、音频或文档附件再试投预览'
+    return `附件模式下请先上传视频、音频或文档附件${suffix}`
   }
   if (contentMode.value === 'forward' && !link.value.trim()) {
-    return '转发模式下请先填写来源频道/群组消息链接再试投预览'
+    return `转发模式下请先填写来源频道/群组消息链接${suffix}`
   }
   if (contentMode.value !== 'forward') {
     const maxLen = contentMode.value === 'photo' || contentMode.value === 'document' ? 1024 : 4096
     if (text.value.length > maxLen) {
-      return `主文案长度 (${text.value.length}) 超过 Telegram 上限（${maxLen} UTF-16），请精简后再试投`
+      return `${contentMode.value === 'text' ? '私信正文' : '媒体配文'}长度 (${text.value.length}) 超过 Telegram 上限（${maxLen} UTF-16 字符单位），请精简后再操作`
+    }
+    if (context === 'submit' && overLimitAltCount.value > 0) {
+      return `多${contentMode.value === 'text' ? '文案' : '配文'}轮播池中有 ${overLimitAltCount.value} 条备选话术超过 ${maxLen} 字符单位上限，请精简后再提交`
     }
   }
   return null
 }
 
 function openTestSendModal() {
-  const err = validateDirectContentForPreview()
+  const err = validateDirectContent('preview')
   if (err) return toast(err, 'error')
   if (!testSendAccountId.value || !healthyAccounts.value.some((a) => a.id === testSendAccountId.value)) {
     testSendAccountId.value =
@@ -221,7 +238,7 @@ function openTestSendModal() {
 
 async function submitTestSend() {
   if (testSending.value) return
-  const err = validateDirectContentForPreview()
+  const err = validateDirectContent('preview')
   if (err) return toast(err, 'error')
   if (!testSendAccountId.value) return toast('请先选择用于接收预览的账号', 'error')
   testSending.value = true
@@ -394,10 +411,11 @@ function hydrateDraftForMode(m: DirectMode) {
     } else {
       followupMode.value = false
     }
-    // 切换不同私信模式时同步重置已上传配图/附件与同意勾选，防止跨模式串图
+    // 切换不同私信模式时同步重置已上传配图/附件、同意勾选与旧规则试测结果，防止跨模式串图或串状态
     uploadedImages.value = []
     uploadedMedia.value = null
     consent.value = false
+    kwTestResult.value = null
     useDedupLedger.value = typeof d.useDedupLedger === 'boolean' ? d.useDedupLedger : true
     altTextsRaw.value = typeof d.altTextsRaw === 'string' ? d.altTextsRaw : ''
     saveToLeadPool.value =
@@ -674,17 +692,9 @@ async function submit() {
   if (!isCaptureMode && !consent.value) {
     return toast('请勾选确认接收成员已同意接收此次私信', 'error')
   }
-  if (!isCaptureMode && textOverLimit.value) {
-    return toast(
-      `${contentMode.value === 'text' ? '私信正文' : '媒体配文'}长度 (${textUtf16Len.value}) 超过 Telegram 上限 (${textUtf16Limit.value} UTF-16 字符单位)`,
-      'error',
-    )
-  }
-  if (!isCaptureMode && overLimitAltCount.value > 0) {
-    return toast(
-      `多${contentMode.value === 'text' ? '文案' : '配文'}轮播池中有 ${overLimitAltCount.value} 条备选话术超过 ${textUtf16Limit.value} 字符单位上限，请精简后再提交`,
-      'error',
-    )
+  if (!isCaptureMode) {
+    const contentErr = validateDirectContent('submit')
+    if (contentErr) return toast(contentErr, 'error')
   }
   const winStart = activeStart.value.trim()
   const winEnd = activeEnd.value.trim()
@@ -697,8 +707,13 @@ async function submit() {
   }
   const ivMaxVal =
     intervalMax.value === '' || intervalMax.value === null ? null : Number(intervalMax.value)
-  if (ivMaxVal !== null && Number.isFinite(ivMaxVal) && ivMaxVal > 0 && ivMaxVal < baseIv) {
-    return toast('私信间隔随机上限不能小于基础发送间隔', 'error')
+  if (ivMaxVal !== null) {
+    if (!Number.isFinite(ivMaxVal) || ivMaxVal < 0 || ivMaxVal > 86400) {
+      return toast('私信间隔随机上限需在 0–86400 秒之间（留空表示固定间隔）', 'error')
+    }
+    if (ivMaxVal > 0 && Math.floor(ivMaxVal) < Math.floor(baseIv)) {
+      return toast('私信间隔随机上限不能小于基础发送间隔', 'error')
+    }
   }
 
   const keywords = keywordsText.value
@@ -747,7 +762,7 @@ async function submit() {
       reader_account_id: readerAccountId,
       sender_account_id: senders[0],
       sender_account_ids: senders,
-      daily_limit_per_account: Number(dailyLimitPerAccount.value) || 0,
+      daily_limit_per_account: Math.max(0, Math.min(10000, Math.floor(Number(dailyLimitPerAccount.value) || 0))),
       group_id: primaryGroupId,
       group_title: groupTitle,
       extra_groups: extraGroups,
@@ -765,11 +780,9 @@ async function submit() {
         no_webpage: noWebpage.value,
         silent: silent.value,
       },
-      interval: Number(interval.value),
+      interval: Math.max(1, Math.min(86400, Math.floor(baseIv))),
       interval_max:
-        intervalMax.value !== '' && Number(intervalMax.value) > 0
-          ? Number(intervalMax.value)
-          : null,
+        ivMaxVal !== null && ivMaxVal > 0 ? Math.max(1, Math.min(86400, Math.floor(ivMaxVal))) : null,
       history_scope: props.mode === 'watch' ? historyScope.value : undefined,
       keywords: props.mode === 'keyword' ? keywords : undefined,
       exclude_keywords: excludeKeywords,
@@ -818,6 +831,9 @@ function onLoadCustomTargetsFile(e: Event) {
       : content
     toast(`已载入名单文件 ${f.name}（共识别 ${parsedCustomTargets.value.length} 人）`, 'info')
   }
+  reader.onerror = () => {
+    toast(`读取名单文件「${f.name}」失败，请确认文件可读且为 UTF-8 文本`, 'error')
+  }
   reader.readAsText(f)
   ;(e.target as HTMLInputElement).value = ''
 }
@@ -829,15 +845,15 @@ function openDedupLedger() {
 const clearingDedup = ref(false)
 async function clearDedup() {
   if (clearingDedup.value) return
-  const ok = await askConfirm({
-    title: '清空本地私信去重账本',
-    message: `当前去重账本共记录 ${store.dedup.total} 个用户 ID（其中已发送 ${store.dedup.sent} 人）。\n清空后，历史已发送过的人员在后续任务中可能会再次收到私信。`,
-    confirmText: '确认清空账本',
-    danger: true,
-  })
-  if (!ok) return
   clearingDedup.value = true
   try {
+    const ok = await askConfirm({
+      title: '清空本地私信去重账本',
+      message: `当前去重账本共记录 ${store.dedup.total} 个用户 ID（其中已发送 ${store.dedup.sent} 人）。\n清空后，历史已发送过的人员在后续任务中可能会再次收到私信。`,
+      confirmText: '确认清空账本',
+      danger: true,
+    })
+    if (!ok) return
     const res = await api.dedupClear()
     await refreshDashboard()
     toast(`已清空 ${res.cleared} 条去重记录`, 'success')
@@ -899,15 +915,15 @@ async function retryFailed(id: string) {
 }
 async function del(id: string) {
   if (taskActionBusy.value) return
-  const ok = await askConfirm({
-    title: '删除任务记录',
-    message: '确定删除此任务记录？已发送消息不会撤回，本地去重账本仍会保留。',
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok) return
   taskActionBusy.value = true
   try {
+    const ok = await askConfirm({
+      title: '删除任务记录',
+      message: '确定删除此任务记录？已发送消息不会撤回，本地去重账本仍会保留。',
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok) return
     await api.deleteTask(id)
   } catch (e: any) {
     toast(e.message, 'error')
@@ -935,9 +951,9 @@ async function del(id: string) {
             <Database class="h-3 w-3" />
             检索 / 导出 / 黑名单
           </button>
-          <button v-if="canClearDedup" class="btn btn-xs" @click="clearDedup">
+          <button v-if="canClearDedup" class="btn btn-xs" :disabled="clearingDedup" @click="clearDedup">
             <Trash2 class="h-3 w-3" />
-            清空去重库
+            {{ clearingDedup ? '清空中…' : '清空去重库' }}
           </button>
         </div>
       </div>
@@ -1136,8 +1152,8 @@ async function del(id: string) {
       </div>
 
       <div v-if="mode === 'keyword'" class="grid grid-cols-1 gap-3 md:grid-cols-2">
-        <div class="space-y-1.5">
-          <div class="flex items-center justify-between gap-2">
+        <div class="flex flex-col gap-1.5">
+          <div class="flex min-h-[28px] items-center justify-between gap-2">
             <label class="text-xs font-medium text-[var(--ink-secondary)]">触发关键词（每行一个）</label>
             <AppSelect
               v-model="matchMode"
@@ -1154,18 +1170,20 @@ async function del(id: string) {
           <textarea
             v-model="keywordsText"
             rows="3"
-            class="textarea mono text-xs"
+            class="textarea mono mt-auto text-xs"
             :placeholder="matchMode === 'regex' ? '例如：\\b(USDT|开户)\\b\n怎么(买|充值)' : '例如：\n咨询\n价格\n合作'"
           ></textarea>
         </div>
-        <div class="space-y-1.5">
-          <label class="block text-xs font-medium text-[var(--ink-secondary)]">
-            负面排除词（选填，每行一个；含排除词的消息不触发）
-          </label>
+        <div class="flex flex-col gap-1.5">
+          <div class="flex min-h-[28px] items-center">
+            <label class="block text-xs font-medium text-[var(--ink-secondary)]">
+              负面排除词（选填，每行一个；含排除词的消息不触发）
+            </label>
+          </div>
           <textarea
             v-model="excludeKeywordsText"
             rows="3"
-            class="textarea text-xs"
+            class="textarea mt-auto text-xs"
             placeholder="例如：&#10;广告&#10;同行&#10;骗子"
           ></textarea>
         </div>
@@ -1361,7 +1379,7 @@ async function del(id: string) {
               <ImagePlus class="h-4 w-4 text-[var(--muted)]" />
               {{ uploadingImg ? '图片上传中…' : '选择单张或多张私信配图（自动轮换）' }}
             </span>
-            <input type="file" multiple accept="image/*" class="hidden" @change="onUploadPhotos" />
+            <input type="file" multiple accept="image/*" class="hidden" :disabled="uploadingImg" @change="onUploadPhotos" />
           </label>
         </div>
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -1420,6 +1438,7 @@ async function del(id: string) {
               type="file"
               accept="video/*,audio/*,.pdf,.zip,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt"
               class="hidden"
+              :disabled="uploadingMedia"
               @change="onUploadMedia"
             />
           </label>
@@ -1519,14 +1538,14 @@ async function del(id: string) {
             v-if="!captureOnly"
             type="button"
             class="btn"
-            :disabled="healthyAccounts.length === 0"
+            :disabled="healthyAccounts.length === 0 || uploadingImg || uploadingMedia"
             title="发 1 条完整渲染效果到自己账号的「收藏夹」，先核对私信排版与附件再批量发送"
             @click="openTestSendModal"
           >
             <Eye class="h-3.5 w-3.5 text-[var(--accent)]" />
             收藏夹预览
           </button>
-          <button class="btn btn-primary" :disabled="submitting" @click="submit">
+          <button class="btn btn-primary" :disabled="submitting || uploadingImg || uploadingMedia" @click="submit">
             <Send class="h-3.5 w-3.5" />
             {{ submitting ? '创建中…' : captureOnly ? '创建仅采集监控任务' : modeMeta.button }}
           </button>

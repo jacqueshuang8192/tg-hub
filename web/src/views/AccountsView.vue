@@ -77,7 +77,7 @@ useEscapeKey(
     else if (exportedStringData.value) exportedStringData.value = null
     else if (showCleanDialogs.value && !startingClean.value) showCleanDialogs.value = false
     else if (showSpamAppeal.value && !startingAppeal.value) showSpamAppeal.value = false
-    else if (showBatchTest.value) showBatchTest.value = false
+    else if (showBatchTest.value && !batchTesting.value) showBatchTest.value = false
     else if (restrictionAccount.value) restrictionAccount.value = null
     else if (connAccount.value && !savingConn.value && !connTesting.value) connAccount.value = null
     else if (remarkAccount.value && !savingRemark.value) remarkAccount.value = null
@@ -139,9 +139,9 @@ function exportFilteredCsv() {
   if (filtered.value.length === 0) return toast('当前筛选结果为空', 'info')
   const esc = (v: string) => {
     const raw = String(v ?? '')
-    const trimmed = raw.replace(/^ +/, '')
+    const trimmed = raw.replace(/^[ \u00a0]+/, '')
     const needsGuard =
-      /^[=@\t\r]/.test(trimmed) || (/^[+-]/.test(trimmed) && !/^[+-]\d*$/.test(trimmed))
+      /^[=@\t\r\n]/.test(trimmed) || (/^[+-]/.test(trimmed) && !/^[+-]\d*$/.test(trimmed))
     const safe = needsGuard ? `'${raw}` : raw
     return `"${safe.replace(/"/g, '""')}"`
   }
@@ -214,7 +214,7 @@ async function submitSpamAppeal() {
     const task = await api.startSpamAppealTask({
       account_ids: ids,
       appeal_text: appealText.value.trim() || undefined,
-      interval: Math.max(1, Number(appealInterval.value) || 5),
+      interval: Math.max(1, Math.min(300, Math.floor(Number(appealInterval.value) || 5))),
     })
     showSpamAppeal.value = false
     toast(`已启动 @SpamBot 批量自动申诉任务（${ids.length} 个账号）`, 'success')
@@ -230,26 +230,27 @@ async function submitCleanDialogs() {
   if (startingClean.value) return
   const ids = Array.from(selectedIds.value)
   if (ids.length === 0) return toast('请先勾选需要清理会话的账号', 'error')
+  const cleanLimit = Math.max(1, Math.min(500, Math.floor(Number(cleanMaxPerAccount.value) || 100)))
   const scopeLabel =
     cleanScope.value === 'deleted_users'
       ? '已注销账号 (Deleted Account)'
       : cleanScope.value === 'bots_only'
         ? '机器人会话 (排除 @SpamBot)'
         : '全部普通私聊会话'
-  const ok = await askConfirm({
-    title: '确认启动批量清理历史会话',
-    message: `将对 ${ids.length} 个账号清理「${scopeLabel}」（单号上限 ${cleanMaxPerAccount.value} 个，${cleanRevoke.value ? '双向删除对方记录' : '仅删除本号侧会话'}）。\n系统内置白名单将永久保护 Telegram 777000 官方通知、@SpamBot 及 Saved Messages。`,
-    confirmText: '开始清理',
-    danger: cleanScope.value === 'private_all',
-  })
-  if (!ok) return
   startingClean.value = true
   try {
+    const ok = await askConfirm({
+      title: '确认启动批量清理历史会话',
+      message: `将对 ${ids.length} 个账号清理「${scopeLabel}」（单号上限 ${cleanLimit} 个，${cleanRevoke.value ? '双向删除对方记录' : '仅删除本号侧会话'}）。\n系统内置白名单将永久保护 Telegram 777000 官方通知、@SpamBot 及 Saved Messages。`,
+      confirmText: '开始清理',
+      danger: cleanScope.value === 'private_all',
+    })
+    if (!ok) return
     const task = await api.startCleanDialogsTask({
       account_ids: ids,
       scope: cleanScope.value,
       revoke: cleanRevoke.value,
-      max_per_account: Math.max(1, Math.min(500, Number(cleanMaxPerAccount.value) || 100)),
+      max_per_account: cleanLimit,
     })
     showCleanDialogs.value = false
     toast(`已启动批量清理历史会话任务（${ids.length} 个账号）`, 'success')
@@ -649,8 +650,11 @@ async function runBatchRefreshGroups() {
 
 function selectFailedProxyAccounts() {
   if (!batchTestData.value) return
-  const failed = batchTestData.value.results.filter((r) => !r.ok).map((r) => r.account_id)
-  if (failed.length === 0) return toast('没有测速失败的账号', 'info')
+  const valid = new Set(store.accounts.map((a) => a.id))
+  const failed = batchTestData.value.results
+    .filter((r) => !r.ok && valid.has(r.account_id))
+    .map((r) => r.account_id)
+  if (failed.length === 0) return toast('没有可勾选的测速失败账号', 'info')
   selectedIds.value = new Set(failed)
   showBatchTest.value = false
   toast(`已勾选 ${failed.length} 个代理失效账号，可直接批量更换代理`, 'info')
@@ -684,14 +688,14 @@ async function startRestrictionCheck() {
   if (startingCheck.value) return
   const ids = Array.from(selectedIds.value)
   if (ids.length === 0) return toast('请先勾选账号', 'error')
-  const ok = await askConfirm({
-    title: '批量检测双向状态',
-    message: `将使用已选的 ${ids.length} 个账号（并发 ${checkConcurrency.value} 号），分别向官方 @SpamBot 发送 /start 并解析回复原文。\n\n不会联系任何陌生人，也不会自动提交申诉。`,
-    confirmText: '开始检测',
-  })
-  if (!ok) return
   startingCheck.value = true
   try {
+    const ok = await askConfirm({
+      title: '批量检测双向状态',
+      message: `将使用已选的 ${ids.length} 个账号（并发 ${checkConcurrency.value} 号），分别向官方 @SpamBot 发送 /start 并解析回复原文。\n\n不会联系任何陌生人，也不会自动提交申诉。`,
+      confirmText: '开始检测',
+    })
+    if (!ok) return
     const task = await api.checkRestrictions(ids, undefined, checkConcurrency.value)
     toast(`已启动双向检测（${ids.length} 个账号 · 并发 ${checkConcurrency.value}）`, 'success')
     store.detailTaskId = task.id
@@ -710,15 +714,15 @@ async function cleanupInvalidZombies() {
   if (deletingAccounts.value) return
   const zombies = invalidZombieAccounts.value
   if (zombies.length === 0) return toast('当前没有登录失效的僵尸号', 'info')
-  const ok = await askConfirm({
-    title: `一键清理登录失效账号 (${zombies.length} 个)`,
-    message: `将永久移除全部 ${zombies.length} 个状态为「登录失效」的僵尸号，并清理对应的 .session / .json 文件。此操作无法撤销，确认继续？`,
-    confirmText: '确认清理失效号',
-    danger: true,
-  })
-  if (!ok) return
   deletingAccounts.value = true
   try {
+    const ok = await askConfirm({
+      title: `一键清理登录失效账号 (${zombies.length} 个)`,
+      message: `将永久移除全部 ${zombies.length} 个状态为「登录失效」的僵尸号，并清理对应的 .session / .json 文件。此操作无法撤销，确认继续？`,
+      confirmText: '确认清理失效号',
+      danger: true,
+    })
+    if (!ok) return
     const ids = zombies.map((a) => a.id)
     await api.deleteAccounts(ids, true)
     const next = new Set(selectedIds.value)
@@ -736,15 +740,15 @@ async function removeSelected() {
   if (deletingAccounts.value) return
   const ids = Array.from(selectedIds.value)
   if (ids.length === 0) return toast('请先勾选账号', 'error')
-  const ok = await askConfirm({
-    title: '移除已选账号',
-    message: `确定从系统移除勾选的 ${ids.length} 个账号，并清理服务端存储的对应 .session / .json 文件？此操作无法撤销。`,
-    confirmText: '确认移除',
-    danger: true,
-  })
-  if (!ok) return
   deletingAccounts.value = true
   try {
+    const ok = await askConfirm({
+      title: '移除已选账号',
+      message: `确定从系统移除勾选的 ${ids.length} 个账号，并清理服务端存储的对应 .session / .json 文件？此操作无法撤销。`,
+      confirmText: '确认移除',
+      danger: true,
+    })
+    if (!ok) return
     await api.deleteAccounts(ids, true)
     selectedIds.value = new Set()
     toast(`已移除 ${ids.length} 个账号`, 'success')
@@ -780,20 +784,48 @@ function openConnection(a: AccountRecord) {
   connTestResult.value = null
 }
 
+function sanitizeConnDraft(): { ok: true; payload: AccountConnection } | { ok: false; error: string } {
+  const addr = String(connDraft.value.addr || '').trim()
+  const rawPort = Number(connDraft.value.port)
+  if (connDraft.value.mode === 'proxy') {
+    if (!addr) return { ok: false, error: '请填写代理服务器 IP 或域名' }
+    if (!Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535) {
+      return { ok: false, error: '代理端口需为 1–65535 之间的整数' }
+    }
+  }
+  const safePort = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 1080
+  return {
+    ok: true,
+    payload: {
+      ...connDraft.value,
+      addr,
+      port: safePort,
+      username: String(connDraft.value.username || '').trim(),
+      password: String(connDraft.value.password || ''),
+    },
+  }
+}
+
 async function testAccountConn() {
-  if (connTesting.value) return
+  if (connTesting.value || savingConn.value || !connAccount.value) return
+  const checked = sanitizeConnDraft()
+  if (!checked.ok) return toast(checked.error, 'error')
+  const reqAccId = connAccount.value.id
   connTesting.value = true
   connTestResult.value = null
   try {
-    connTestResult.value = await api.testProxy({
-      mode: connDraft.value.mode,
-      proxy_type: connDraft.value.proxy_type,
-      addr: connDraft.value.addr,
-      port: Number(connDraft.value.port),
-      username: connDraft.value.username,
-      password: connDraft.value.password,
+    const res = await api.testProxy({
+      mode: checked.payload.mode,
+      proxy_type: checked.payload.proxy_type,
+      addr: checked.payload.addr,
+      port: checked.payload.port,
+      username: checked.payload.username,
+      password: checked.payload.password,
     })
+    if (connAccount.value?.id !== reqAccId) return
+    connTestResult.value = res
   } catch (e: any) {
+    if (connAccount.value?.id !== reqAccId) return
     connTestResult.value = {
       ok: false,
       latency_ms: 0,
@@ -806,12 +838,17 @@ async function testAccountConn() {
 }
 
 async function saveConnection() {
-  if (!connAccount.value || savingConn.value) return
+  if (!connAccount.value || savingConn.value || connTesting.value) return
+  const checked = sanitizeConnDraft()
+  if (!checked.ok) return toast(checked.error, 'error')
+  const reqAccId = connAccount.value.id
   savingConn.value = true
   try {
-    await api.updateConnection(connAccount.value.id, connDraft.value)
+    await api.updateConnection(reqAccId, checked.payload)
     toast('账号连接方式已保存', 'success')
-    connAccount.value = null
+    if (connAccount.value?.id === reqAccId) {
+      connAccount.value = null
+    }
   } catch (e: any) {
     toast(e.message, 'error')
   } finally {
@@ -969,11 +1006,11 @@ function openJoinedGroups(a: AccountRecord) {
             tabular
             title="登录检测与双向检测并发账号数"
           />
-          <button class="btn btn-xs !bg-[var(--surface)]" @click="startLoginCheck">
+          <button class="btn btn-xs !bg-[var(--surface)]" :disabled="startingCheck" @click="startLoginCheck">
             <RefreshCw class="h-3 w-3" />
             检测登录
           </button>
-          <button class="btn btn-xs !bg-[var(--surface)]" @click="startRestrictionCheck">
+          <button class="btn btn-xs !bg-[var(--surface)]" :disabled="startingCheck" @click="startRestrictionCheck">
             <ShieldCheck class="h-3 w-3" />
             检测双向
           </button>
@@ -1015,7 +1052,7 @@ function openJoinedGroups(a: AccountRecord) {
             <ShieldCheck class="h-3 w-3 text-[var(--accent)]" />
             安全加固
           </button>
-          <button class="btn btn-danger btn-xs" @click="removeSelected">
+          <button class="btn btn-danger btn-xs" :disabled="deletingAccounts" @click="removeSelected">
             <Trash2 class="h-3 w-3" />
             移除勾选
           </button>
@@ -1083,6 +1120,7 @@ function openJoinedGroups(a: AccountRecord) {
           <button
             v-if="invalidZombieAccounts.length > 0"
             class="btn btn-danger btn-xs"
+            :disabled="deletingAccounts"
             title="一键移除全部状态为「登录失效」的僵尸账号及 session 文件"
             @click="cleanupInvalidZombies"
           >
@@ -1610,7 +1648,7 @@ function openJoinedGroups(a: AccountRecord) {
     <JoinedGroupsModal :account="joinedAccount" @close="joinedAccount = null" />
 
     <!-- Batch Proxy Speed Test Modal -->
-    <div v-if="showBatchTest" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="showBatchTest = false">
+    <div v-if="showBatchTest" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!batchTesting && (showBatchTest = false)">
       <div class="modal-panel flex max-h-[85dvh] w-full max-w-3xl flex-col overflow-hidden">
         <div class="flex items-center justify-between border-b border-[var(--line-subtle)] px-6 py-4">
           <div>
@@ -1627,7 +1665,7 @@ function openJoinedGroups(a: AccountRecord) {
             >
               一键勾选异常账号 ({{ batchTestData.fail_count }})
             </button>
-            <button class="btn btn-xs" @click="showBatchTest = false">关闭</button>
+            <button class="btn btn-xs" :disabled="batchTesting" @click="showBatchTest = false">关闭</button>
           </div>
         </div>
         <div v-if="batchTesting" class="py-12 text-center text-xs text-[var(--muted)]">
