@@ -527,6 +527,10 @@ fn parse_single_tdata_dir(
         .ok_or_else(|| AppError::bad_request("无法读取 tdata salt"))?;
     let key_enc = read_qbytearray(payload, &mut pos)
         .ok_or_else(|| AppError::bad_request("无法读取 tdata 加密密钥"))?;
+    // 在执行 100,000 轮 PBKDF2-HMAC-SHA512 前先校验 salt 与 AES-IGE 密文长度，拦截畸形数据导致的无谓 CPU 消耗
+    if salt.is_empty() || key_enc.len() < 32 || (key_enc.len() - 16) % 16 != 0 {
+        return Err(AppError::bad_request("tdata key_datas 密钥块格式无效"));
+    }
 
     let pass_key = tdata_create_local_key(passcode.as_bytes(), salt);
     let local_key_vec = tdata_decrypt_local(key_enc, &pass_key)
@@ -618,6 +622,19 @@ pub fn parse_tdata_zip(zip_bytes: &[u8], passcode: &str) -> AppResult<Vec<Teleth
         .collect();
     if tdata_dirs.is_empty() {
         return Err(AppError::bad_request("tdata 压缩包中未找到 key_datas 文件"));
+    }
+    const MAX_TDATA_DIRS: usize = 200;
+    const MAX_TDATA_PASSCODE_DIRS: usize = 32;
+    let dir_cap = if passcode.is_empty() {
+        MAX_TDATA_DIRS
+    } else {
+        MAX_TDATA_PASSCODE_DIRS
+    };
+    if tdata_dirs.len() > dir_cap {
+        return Err(AppError::bad_request(format!(
+            "单次 tdata 压缩包最多支持 {dir_cap} 个独立账号目录（当前包含 {} 个），请分批导入",
+            tdata_dirs.len()
+        )));
     }
     tdata_dirs.sort_by(|a, b| a.0.cmp(&b.0));
 

@@ -1078,12 +1078,15 @@ pub fn select_relevant_kb_entries(
     out
 }
 
-/// 将命中的知识库条目格式化为结构化 Prompt 片段（总长度限制 2600 字符，防止撑爆模型上下文）。
+/// 将命中的知识库条目格式化为结构化 Prompt 片段（总长度限制 2600 字符，防止撑爆模型上下文；
+/// 单条超长权威知识按剩余预算安全截断并保留 `…`，避免高优条目因单条超限导致整个知识库上下文变空）。
 pub fn format_kb_context(entries: &[crate::models::KnowledgeBaseEntry]) -> String {
+    const MAX_KB_CONTEXT_CHARS: usize = 2600;
     if entries.is_empty() {
         return String::new();
     }
     let mut buf = String::new();
+    let mut used_chars = 0usize;
     for (idx, e) in entries.iter().enumerate() {
         let cat = if e.category.trim().is_empty() {
             String::new()
@@ -1091,10 +1094,21 @@ pub fn format_kb_context(entries: &[crate::models::KnowledgeBaseEntry]) -> Strin
             format!("[{}] ", e.category.trim())
         };
         let snippet = format!("{}. {}{}：{}\n", idx + 1, cat, e.title.trim(), e.content.trim());
-        if buf.chars().count() + snippet.chars().count() > 2600 {
-            break;
+        let snip_chars = snippet.chars().count();
+        if used_chars + snip_chars <= MAX_KB_CONTEXT_CHARS {
+            buf.push_str(&snippet);
+            used_chars += snip_chars;
+            continue;
         }
-        buf.push_str(&snippet);
+        let remain = MAX_KB_CONTEXT_CHARS.saturating_sub(used_chars);
+        // 首条无论多长必须截断注入；后续条目若剩余预算 >= 80 字符也做截断保留，否则停止追加
+        if buf.is_empty() || remain >= 80 {
+            let take_n = remain.saturating_sub(1);
+            let clipped: String = snippet.chars().take(take_n).collect();
+            buf.push_str(clipped.trim_end());
+            buf.push('…');
+        }
+        break;
     }
     buf.trim().to_string()
 }
@@ -1218,9 +1232,10 @@ pub async fn generate_ai_auto_reply(
     Ok(reply.chars().take(2000).collect())
 }
 
-/// 从带前后说明文字的文本中扫描提取首个括号配对平衡的 JSON 数组片段（防止尾部注释含 `[1]` 导致 `rfind(']')` 切坏）。
-fn extract_balanced_json_array(s: &str) -> Option<&str> {
-    let start = s.find('[')?;
+/// 从带前后说明文字的文本中扫描提取从 `offset` 起的下一个括号配对平衡的 JSON 数组片段及结束偏移（防止前文含 `[3套]` 或尾注含 `[1]` 干扰提取）。
+fn extract_balanced_json_array_from(s: &str, offset: usize) -> Option<(&str, usize)> {
+    let tail = s.get(offset..)?;
+    let start = offset + tail.find('[')?;
     let mut depth = 0usize;
     let mut in_str = false;
     let mut escape = false;
@@ -1241,7 +1256,8 @@ fn extract_balanced_json_array(s: &str) -> Option<&str> {
             ']' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    return Some(&s[start..=start + rel]);
+                    let end = start + rel + 1;
+                    return Some((&s[start..end], end));
                 }
             }
             _ => {}
@@ -1299,13 +1315,19 @@ pub fn parse_ai_variants_response(raw: &str, max_count: usize) -> Vec<String> {
             return out;
         }
     }
-    if let Some(arr_slice) = extract_balanced_json_array(stripped) {
+    let mut scan_offset = 0usize;
+    for _ in 0..16 {
+        let Some((arr_slice, next_offset)) = extract_balanced_json_array_from(stripped, scan_offset)
+        else {
+            break;
+        };
         if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(arr_slice) {
             collect_strings(&arr, &mut out, &mut seen);
             if !out.is_empty() {
                 return out;
             }
         }
+        scan_offset = next_offset;
     }
     // 2. 回退：按 `---` 分隔符拆分
     let parts: Vec<&str> = if stripped.contains("\n---") {
@@ -2032,9 +2054,10 @@ pub struct InboxSummaryResult {
     pub model: String,
 }
 
-/// 从带前后说明文字的文本中扫描提取首个花括号配对平衡的 JSON 对象片段（防止尾部注释含 `{name}` 导致 `rfind('}')` 切坏）。
-fn extract_balanced_json_object(s: &str) -> Option<&str> {
-    let start = s.find('{')?;
+/// 从带前后说明文字的文本中扫描提取从 `offset` 起的下一个花括号配对平衡的 JSON 对象片段及结束偏移（防止前文含 `{客户}` 或尾注含 `{变量}` 干扰提取）。
+fn extract_balanced_json_object_from(s: &str, offset: usize) -> Option<(&str, usize)> {
+    let tail = s.get(offset..)?;
+    let start = offset + tail.find('{')?;
     let mut depth = 0usize;
     let mut in_str = false;
     let mut escape = false;
@@ -2055,7 +2078,8 @@ fn extract_balanced_json_object(s: &str) -> Option<&str> {
             '}' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    return Some(&s[start..=start + rel]);
+                    let end = start + rel + 1;
+                    return Some((&s[start..end], end));
                 }
             }
             _ => {}
@@ -2064,7 +2088,7 @@ fn extract_balanced_json_object(s: &str) -> Option<&str> {
     None
 }
 
-/// 解析大模型返回的对话摘要 JSON（兼容 ```json 代码块包裹、尾注含 `{变量}` 与非严格格式降级）。
+/// 解析大模型返回的对话摘要 JSON（兼容 ```json 代码块包裹、前文含 `{客户}`、尾注含 `{变量}` 与非严格格式降级）。
 pub fn parse_ai_summary_response(raw: &str, model: &str) -> InboxSummaryResult {
     let no_think = strip_reasoning_think_blocks(raw);
     let cleaned = no_think
@@ -2074,9 +2098,26 @@ pub fn parse_ai_summary_response(raw: &str, model: &str) -> InboxSummaryResult {
         .trim_start_matches("```")
         .trim_end_matches("```")
         .trim();
-    let json_slice = extract_balanced_json_object(cleaned).unwrap_or(cleaned);
+    let parsed_val: Option<serde_json::Value> =
+        serde_json::from_str::<serde_json::Value>(cleaned)
+            .ok()
+            .filter(|v| v.is_object())
+            .or_else(|| {
+                let mut scan_offset = 0usize;
+                for _ in 0..16 {
+                    let (obj_slice, next_offset) =
+                        extract_balanced_json_object_from(cleaned, scan_offset)?;
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(obj_slice) {
+                        if v.is_object() {
+                            return Some(v);
+                        }
+                    }
+                    scan_offset = next_offset;
+                }
+                None
+            });
 
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_slice) {
+    if let Some(v) = parsed_val {
         let summary = v
             .get("summary")
             .and_then(|s| s.as_str())

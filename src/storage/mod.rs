@@ -3061,8 +3061,9 @@ impl Storage {
                     slot.2 += 1;
                 }
             }
-            if !entry.phone.trim().is_empty() && by_day.contains_key(day) {
-                let acc = by_acc.entry(entry.phone.clone()).or_insert((0, 0, 0));
+            let phone_trim = entry.phone.trim();
+            if !phone_trim.is_empty() && phone_trim != "-" && by_day.contains_key(day) {
+                let acc = by_acc.entry(phone_trim.to_string()).or_insert((0, 0, 0));
                 acc.0 += 1;
                 if is_ok {
                     acc.1 += 1;
@@ -3151,7 +3152,7 @@ impl Storage {
         let mut by_acc: HashMap<String, (usize, usize, usize)> = HashMap::new();
         let mut by_op: HashMap<&'static str, (usize, usize, usize)> = HashMap::new();
         let mut today_direct: HashMap<String, usize> = HashMap::new();
-        let mut by_operator: HashMap<String, (usize, usize)> = HashMap::new(); // (replies, total_ops)
+        let mut by_operator: HashMap<String, (String, usize, usize)> = HashMap::new(); // lower_key -> (display_name, replies, total_ops)
         let mut by_fail_reason: HashMap<&'static str, usize> = HashMap::new();
         let mut total_fail_classified = 0usize;
 
@@ -3196,8 +3197,9 @@ impl Storage {
                     slot.2 += 1;
                 }
             }
-            if !entry.phone.trim().is_empty() {
-                let acc = by_acc.entry(entry.phone.clone()).or_insert((0, 0, 0));
+            let phone_trim = entry.phone.trim();
+            if !phone_trim.is_empty() && phone_trim != "-" {
+                let acc = by_acc.entry(phone_trim.to_string()).or_insert((0, 0, 0));
                 acc.0 += 1;
                 if is_ok {
                     acc.1 += 1;
@@ -3218,20 +3220,23 @@ impl Storage {
                 total_fail_classified += 1;
             }
 
-            if day == today_str && is_ok && cat == "私信触达" && !entry.phone.trim().is_empty() {
-                *today_direct.entry(entry.phone.clone()).or_insert(0) += 1;
+            if day == today_str && is_ok && cat == "私信触达" && !phone_trim.is_empty() && phone_trim != "-" {
+                *today_direct.entry(phone_trim.to_string()).or_insert(0) += 1;
             }
 
             let op_user = entry.operator.trim();
             if !op_user.is_empty() && op_user != "-" {
-                let slot = by_operator.entry(op_user.to_string()).or_insert((0, 0));
-                slot.1 += 1;
+                let op_key = op_user.to_ascii_lowercase();
+                let slot = by_operator
+                    .entry(op_key)
+                    .or_insert_with(|| (op_user.to_string(), 0, 0));
+                slot.2 += 1;
                 if is_ok
                     && (entry.op.contains("在线回复")
                         || entry.op.contains("在线发附件")
                         || entry.op.contains("自动回复"))
                 {
-                    slot.0 += 1;
+                    slot.1 += 1;
                 }
             }
         }
@@ -3506,10 +3511,11 @@ impl Storage {
         let mut by_variant: HashMap<String, (usize, usize, usize)> = HashMap::new(); // (contacted, replied, converted)
         if let Ok(leads) = self.list_leads(None, None, None, 20_000) {
             for lead in leads {
+                let clean_tag = lead.tag.trim().trim_start_matches('#').trim();
                 let src = if !lead.source_group.trim().is_empty() {
                     lead.source_group.trim().to_string()
-                } else if !lead.tag.trim().is_empty() {
-                    format!("#{}", lead.tag.trim())
+                } else if !clean_tag.is_empty() {
+                    format!("#{clean_tag}")
                 } else {
                     "未标来源".to_string()
                 };
@@ -3600,8 +3606,8 @@ impl Storage {
         });
         source_roi.truncate(10);
 
-        // 2. 团队客服 / 运营工作量汇总（近 N 日日志回复 + 当前认领中对话数）
-        let mut claimed_by_op: HashMap<String, usize> = HashMap::new();
+        // 2. 团队客服 / 运营工作量汇总（近 N 日日志回复 + 当前认领中对话数；按 ASCII 小写归并与登录/派单口径对齐）
+        let mut claimed_by_op: HashMap<String, (String, usize)> = HashMap::new();
         if let Ok(notes) = self.list_dialog_notes(None) {
             let allowed_acc_ids: HashSet<&str> = accounts.iter().map(|a| a.id.as_str()).collect();
             for dn in notes {
@@ -3610,17 +3616,31 @@ impl Storage {
                 }
                 let who = dn.assignee.trim();
                 if !who.is_empty() && dn.status != "resolved" {
-                    *claimed_by_op.entry(who.to_string()).or_insert(0) += 1;
+                    let who_key = who.to_ascii_lowercase();
+                    let slot = claimed_by_op
+                        .entry(who_key)
+                        .or_insert_with(|| (who.to_string(), 0));
+                    slot.1 += 1;
                 }
             }
         }
-        let mut all_ops_names: HashSet<String> = by_operator.keys().cloned().collect();
-        all_ops_names.extend(claimed_by_op.keys().cloned());
-        let mut operator_workload: Vec<OperatorWorkloadRow> = all_ops_names
+        let mut all_op_keys: HashSet<String> = by_operator.keys().cloned().collect();
+        all_op_keys.extend(claimed_by_op.keys().cloned());
+        let mut operator_workload: Vec<OperatorWorkloadRow> = all_op_keys
             .into_iter()
-            .map(|operator| {
-                let (replies, total_ops) = by_operator.get(&operator).copied().unwrap_or((0, 0));
-                let claimed_dialogs = claimed_by_op.get(&operator).copied().unwrap_or(0);
+            .map(|op_key| {
+                let (display_from_log, replies, total_ops) = by_operator
+                    .get(&op_key)
+                    .map(|(n, r, t)| (Some(n.as_str()), *r, *t))
+                    .unwrap_or((None, 0, 0));
+                let (display_from_claim, claimed_dialogs) = claimed_by_op
+                    .get(&op_key)
+                    .map(|(n, c)| (Some(n.as_str()), *c))
+                    .unwrap_or((None, 0));
+                let operator = display_from_claim
+                    .or(display_from_log)
+                    .unwrap_or(op_key.as_str())
+                    .to_string();
                 OperatorWorkloadRow {
                     operator,
                     replies,
@@ -3939,10 +3959,10 @@ pub fn format_dedup_as_csv(entries: &[DedupEntry]) -> String {
 /// - 阻断以 `=`、`@`、`\t`、`\r` 开头的值，以及非纯数字/手机号格式的 `+`/`-` 开头表达式（前置单引号 `'`）；
 /// - 对包含逗号、引号或换行的单元格执行标准 RFC 4180 双引号包裹。
 fn csv_escape(s: &str) -> String {
-    let trimmed_start = s.trim_start_matches(' ');
+    let trimmed_start = s.trim_start_matches([' ', '\u{00a0}']);
     let needs_formula_guard = if let Some(first) = trimmed_start.chars().next() {
         match first {
-            '=' | '@' | '\t' | '\r' => true,
+            '=' | '@' | '\t' | '\r' | '\n' => true,
             '+' | '-' => {
                 let tail = &trimmed_start[first.len_utf8()..];
                 // 放行单独占位符 "-" 以及纯手机号/数字 ID（如 "+8613800138000" / "-10012345"），拦截 "+cmd|..." / "+1+1" 等公式

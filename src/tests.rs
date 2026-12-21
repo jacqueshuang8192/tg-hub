@@ -36585,3 +36585,202 @@ fn test_round219_monotonic_lead_upsert_tag_filter_and_atomic_task_purge() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round221_tdata_dos_guard_analytics_kb_truncation_and_json_scan() {
+    use std::io::Write;
+    use std::sync::Arc;
+
+    use crate::models::{
+        AccountConnection, AccountRecord, DialogNoteRecord, KnowledgeBaseEntry, LeadPoolEntry,
+        LogEntry, TaskKind, TaskRecord,
+    };
+    use crate::notify::{format_kb_context, parse_ai_summary_response, parse_ai_variants_response};
+    use crate::storage::{Storage, format_logs_as_csv, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+    use crate::telegram::session::parse_tdata_zip;
+
+    // 1. tdata ZIP PBKDF2 amplification cap (>32 dirs with passcode rejected immediately)
+    let mut zip_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut zip_buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        for i in 0..33 {
+            zw.start_file(format!("acc_{i}/key_datas"), opts).unwrap();
+            zw.write_all(b"TDF$1234payload1234567890123456").unwrap();
+        }
+        zw.finish().unwrap();
+    }
+    let err = parse_tdata_zip(zip_buf.get_ref(), "secret123").unwrap_err();
+    assert!(err.to_string().contains("32"));
+
+    // 2. Dashboard analytics: exclude '-' system logs from account_stats, normalize '#tag', merge operator case-insensitively
+    let tmp = std::env::temp_dir().join(format!("tg-hub-r221-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("logs.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = now_str();
+    let acc = AccountRecord {
+        id: "acc_221".into(),
+        session_path: String::new(),
+        json_path: String::new(),
+        phone: "+8613800002211".into(),
+        fingerprint: "fp221".into(),
+        name: "Test221".into(),
+        username: "test221".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec!["测试".into()],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_account(&acc).unwrap();
+    st.append_log_with_operator("-", "系统审计", "成功", "定时备份完成", "Alice")
+        .unwrap();
+    st.append_log_with_operator("+8613800002211", "在线回复", "成功", "已回复", "alice")
+        .unwrap();
+    st.upsert_dialog_note(&DialogNoteRecord {
+        account_id: "acc_221".into(),
+        dialog_id: 99221,
+        assignee: "Alice".into(),
+        status: "claimed".into(),
+        note: String::new(),
+        follow_up_at: String::new(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    st.upsert_leads(&[LeadPoolEntry {
+        user_id: 22101,
+        username: "lead221".into(),
+        name: "Lead221".into(),
+        phone: String::new(),
+        source_group: String::new(),
+        source: "import".into(),
+        last_seen_label: String::new(),
+        is_premium: false,
+        tag: "#VIP".into(),
+        status: "contacted".into(),
+        note: String::new(),
+        last_variant: String::new(),
+        follow_up_count: 0,
+        last_contacted_at: now.clone(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    }])
+    .unwrap();
+
+    let analytics = st.compute_dashboard_analytics(7, &[acc], &[]).unwrap();
+    assert!(!analytics.account_stats.iter().any(|r| r.phone == "-"));
+    assert_eq!(analytics.account_stats.len(), 1);
+    assert_eq!(analytics.account_stats[0].phone, "+8613800002211");
+    assert_eq!(analytics.source_roi.len(), 1);
+    assert_eq!(analytics.source_roi[0].source_group, "#VIP");
+    assert_eq!(analytics.operator_workload.len(), 1);
+    assert_eq!(analytics.operator_workload[0].replies, 1);
+    assert_eq!(analytics.operator_workload[0].claimed_dialogs, 1);
+    assert_eq!(analytics.operator_workload[0].total_ops, 2);
+
+    // 3. CSV escape guards leading newline and NBSP formula prefixes
+    let csv = format_logs_as_csv(&[
+        LogEntry {
+            id: "log-221".into(),
+            time: now.clone(),
+            phone: "-".into(),
+            op: "\n=1+1".into(),
+            state: "成功".into(),
+            note: "\u{00a0}=CMD()".into(),
+            operator: "admin".into(),
+        },
+    ]);
+    assert!(csv.contains("\"'\n=1+1\""));
+    assert!(csv.contains("'\u{00a0}=CMD()"));
+
+    // 4. format_kb_context safely truncates oversized single entry instead of returning empty
+    let giant = KnowledgeBaseEntry {
+        id: "kb_big".into(),
+        title: "定价全表".into(),
+        category: "产品".into(),
+        keywords: vec!["价格".into()],
+        content: "标准套餐说明：".to_string() + &"甲".repeat(3000),
+        enabled: true,
+        always_include: true,
+        priority: 1,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let formatted = format_kb_context(&[giant]);
+    assert!(!formatted.is_empty());
+    assert!(formatted.chars().count() <= 2600);
+    assert!(formatted.ends_with('…'));
+
+    // 5. AI JSON extraction skips non-JSON bracketed prose prefixes
+    let vars = parse_ai_variants_response(
+        "以下是[3套]改写结果：\n[\"你好，欢迎了解方案A\", \"您好，方案B限时优惠\"]\n备注[1]",
+        3,
+    );
+    assert_eq!(vars, vec!["你好，欢迎了解方案A", "您好，方案B限时优惠"]);
+
+    let sum = parse_ai_summary_response(
+        "针对{客户}的分析如下：\n{\"summary\":\"客户询问专业版报价\",\"intent_level\":\"high\",\"suggested_status\":\"replied\",\"suggested_tags\":[\"#询价\"],\"next_action\":\"发送价目表\"}",
+        "gpt-4o-mini",
+    );
+    assert_eq!(sum.summary, "客户询问专业版报价");
+    assert_eq!(sum.intent_level, "high");
+    assert_eq!(sum.suggested_tags, vec!["询价"]);
+
+    // 6. TaskManager::delete_task blocks running task atomically and deletes finished task cleanly
+    let (tx, _) = tokio::sync::broadcast::channel(16);
+    let mgr = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::new(HistoryClientPool::new()),
+        tx,
+    );
+    let task = TaskRecord {
+        id: "t_221".into(),
+        name: "T221".into(),
+        kind: TaskKind::Broadcast,
+        status: "已完成".into(),
+        config: serde_json::json!({}),
+        total: 1,
+        processed: 1,
+        succeeded: 1,
+        failed: 0,
+        skipped: 0,
+        summary: String::new(),
+        countdown: String::new(),
+        hold_until: 0.0,
+        stats: serde_json::json!({}),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.create_task(&task).unwrap();
+    mgr.insert_running_for_test("t_221");
+    assert!(mgr.delete_task("t_221").is_err());
+    assert!(st.get_task("t_221").unwrap().is_some());
+
+    let task2 = TaskRecord {
+        id: "t_221_done".into(),
+        ..task
+    };
+    st.create_task(&task2).unwrap();
+    mgr.delete_task("t_221_done").unwrap();
+    assert!(st.get_task("t_221_done").unwrap().is_none());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

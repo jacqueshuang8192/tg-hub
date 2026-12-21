@@ -824,10 +824,11 @@ impl TaskManager {
         count
     }
 
-    pub fn delete_task(&self, task_id: &str) -> AppResult<()> {
-        if self.is_running(task_id) {
-            return Err(AppError::conflict("请先停止运行中的任务后再删除"));
-        }
+    pub fn delete_task(self: &Arc<Self>, task_id: &str) -> AppResult<()> {
+        // 先原子占位运行槽，消除与并发 resume_task / retry_failed_task 之间的 TOCTOU 删运行中任务竞态
+        let (_cancel, _guard) = self
+            .try_reserve_running(task_id)
+            .map_err(|_| AppError::conflict("请先停止运行中的任务后再删除"))?;
         if !self.storage.delete_task(task_id)? {
             return Err(AppError::not_found("任务不存在"));
         }
