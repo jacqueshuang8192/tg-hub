@@ -76,7 +76,7 @@ fn clean_bounded_keywords(raw: Vec<String>, max_items: usize, max_chars: usize) 
     let mut out = Vec::new();
     for s in raw {
         let clean: String = s.trim().chars().take(max_chars).collect();
-        if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
+        if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
             out.push(clean);
             if out.len() >= max_items {
                 break;
@@ -209,12 +209,12 @@ pub async fn save_relay_preset(
     principal.ensure_account_ids_access(&state.storage, &all_acc_ids)?;
 
     let now = crate::storage::now_str();
-    let preset_id = req
+    let preset_id: String = req
         .id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(String::from)
+        .map(|s| s.chars().take(128).collect())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let existing = state
         .storage
@@ -284,16 +284,38 @@ pub async fn save_relay_preset(
         })
         .take(50)
         .collect();
+    if !clean_sources.is_empty() && !clean_targets.is_empty() {
+        let self_overlaps = find_self_relay_overlap(&clean_sources, &clean_targets);
+        if !self_overlaps.is_empty() {
+            let names: Vec<String> = self_overlaps
+                .iter()
+                .take(3)
+                .map(|(_, title)| format!("「{title}」"))
+                .collect();
+            let extra = if self_overlaps.len() > 3 {
+                format!(" 等 {} 个", self_overlaps.len())
+            } else {
+                String::new()
+            };
+            return Err(AppError::bad_request(format!(
+                "监听源与发布目标存在相同频道/群组（{}{}），为防止 7×24 死循环自转发已拦截，请先移除冲突项再保存预设",
+                names.join("、"),
+                extra
+            )));
+        }
+    }
+    let send_interval = req.send_interval.min(3600);
     let preset = RelayPreset {
         id: preset_id,
         name: name.chars().take(80).collect(),
         sources: clean_sources,
         targets: clean_targets,
         poll_interval_secs: req.poll_interval_secs.clamp(5, 3600),
-        send_interval: req.send_interval.min(3600),
+        send_interval,
         send_interval_max: req
             .send_interval_max
-            .map(|m| m.clamp(req.send_interval.min(3600), 3600)),
+            .filter(|&m| m > 0)
+            .map(|m| m.clamp(send_interval, 3600)),
         include_keywords: clean_bounded_keywords(req.include_keywords, 50, 120),
         exclude_keywords: clean_bounded_keywords(req.exclude_keywords, 50, 120),
         replacements: clean_bounded_replacements(req.replacements, 40),
@@ -530,7 +552,10 @@ pub async fn create_relay_task(
 
     let poll_interval_secs = req.poll_interval_secs.clamp(5, 3600);
     let send_interval = req.send_interval.min(3600);
-    let send_interval_max = req.send_interval_max.map(|m| m.clamp(send_interval, 3600));
+    let send_interval_max = req
+        .send_interval_max
+        .filter(|&m| m > 0)
+        .map(|m| m.clamp(send_interval, 3600));
     let (active_start, active_end) =
         validate_optional_hhmm_window(&req.active_start, &req.active_end)?;
 
@@ -802,7 +827,10 @@ pub async fn start_invite_task(
     }
 
     let interval = req.interval.clamp(2, 3600);
-    let interval_max = req.interval_max.map(|m| m.clamp(interval, 3600));
+    let interval_max = req
+        .interval_max
+        .filter(|&m| m > 0)
+        .map(|m| m.clamp(interval, 3600));
     let total = targets.len();
     let acc_cnt = account_ids.len();
     let cfg = InviteGroupTaskConfig {
@@ -908,15 +936,17 @@ pub async fn start_engage_task(
         return Err(AppError::bad_request("请至少启用一项互动动作（浏览 / 表情 / 投票 / 评论）"));
     }
 
-    let emojis: Vec<String> = if req.reaction_emojis.is_empty() {
+    let cleaned_emojis: Vec<String> = req
+        .reaction_emojis
+        .into_iter()
+        .map(|s| s.trim().chars().take(16).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .take(20)
+        .collect();
+    let emojis: Vec<String> = if cleaned_emojis.is_empty() {
         vec!["👍".into(), "❤️".into(), "🔥".into(), "👏".into()]
     } else {
-        req.reaction_emojis
-            .into_iter()
-            .map(|s| s.trim().chars().take(16).collect::<String>())
-            .filter(|s| !s.is_empty())
-            .take(20)
-            .collect()
+        cleaned_emojis
     };
     let comments: Vec<String> = req
         .comment_texts
@@ -930,7 +960,10 @@ pub async fn start_engage_task(
     }
 
     let interval = req.interval.min(3600);
-    let interval_max = req.interval_max.map(|m| m.clamp(interval, 3600));
+    let interval_max = req
+        .interval_max
+        .filter(|&m| m > 0)
+        .map(|m| m.clamp(interval, 3600));
     let total = account_ids.len();
     let cfg = PostEngageTaskConfig {
         account_ids,

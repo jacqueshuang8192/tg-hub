@@ -832,14 +832,14 @@ pub async fn login_handler(
     let storage_for_auth = state.storage.clone();
     let global_ver = state.token_version.load(Ordering::Relaxed);
 
-    // 将 100,000 轮 PBKDF2 密码校验与哈希无感升级卸载至阻塞线程池，防止高并发登录卡顿 Tokio 异步工作线程
+    // 将 100,000 轮 PBKDF2 密码校验、哈希无感升级及默认口令状态检查一并卸载至阻塞线程池，防止卡顿 Tokio 异步工作线程
     enum AuthOutcome {
         Ok {
             username: String,
             role: String,
             allowed_tags: Vec<String>,
             token_ver: i64,
-            is_primary: bool,
+            is_default_password: bool,
         },
         Disabled,
         Invalid,
@@ -860,12 +860,14 @@ pub async fn login_handler(
                         let _ = storage_for_auth.set_admin_password_hash(&upgraded);
                     }
                 }
+                let is_default_password =
+                    is_using_default_password(&cfg_for_auth, &storage_for_auth);
                 return AuthOutcome::Ok {
                     username: cfg_for_auth.admin_username.clone(),
                     role: "admin".to_string(),
                     allowed_tags: Vec::new(),
                     token_ver: global_ver,
-                    is_primary: true,
+                    is_default_password,
                 };
             }
             return AuthOutcome::Invalid;
@@ -891,7 +893,7 @@ pub async fn login_handler(
                     role: sub_user.role,
                     allowed_tags,
                     token_ver: sub_user.token_version.max(1),
-                    is_primary: false,
+                    is_default_password: false,
                 };
             }
         }
@@ -900,14 +902,14 @@ pub async fn login_handler(
     .await
     .map_err(|e| AppError::internal(format!("登录密码校验线程异常: {e}")))?;
 
-    let (username, authed_role, allowed_tags, token_ver, is_primary) = match outcome {
+    let (username, authed_role, allowed_tags, token_ver, is_default_password) = match outcome {
         AuthOutcome::Ok {
             username,
             role,
             allowed_tags,
             token_ver,
-            is_primary,
-        } => (username, role, allowed_tags, token_ver, is_primary),
+            is_default_password,
+        } => (username, role, allowed_tags, token_ver, is_default_password),
         AuthOutcome::Disabled => {
             return Err(AppError::unauthorized("该账号已被管理员禁用"));
         }
@@ -925,7 +927,6 @@ pub async fn login_handler(
     let (token, expires_at) =
         issue_token_with_role(&state.config, &username, &authed_role, token_ver)?;
     let cookie = build_auth_cookie(&state.config, token.clone());
-    let is_default_password = is_primary && is_using_default_password(&state.config, &state.storage);
 
     state.tasks.append_audit_log(
         "-",

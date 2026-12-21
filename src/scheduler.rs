@@ -530,14 +530,33 @@ pub fn spawn_scheduler(
                         ) else {
                             continue;
                         };
-                        match tasks_del.acquire_account_session(&acc, &settings).await {
+                        let lease_opt = tokio::select! {
+                            _ = cancel_del.cancelled() => {
+                                enqueue_pending_auto_delete(&st_del, item);
+                                for rest in iter {
+                                    enqueue_pending_auto_delete(&st_del, rest);
+                                }
+                                break;
+                            }
+                            r = tasks_del.acquire_account_session(&acc, &settings) => r,
+                        };
+                        match lease_opt {
                             Ok(lease) => {
-                                match tokio::time::timeout(
-                                    Duration::from_secs(15),
-                                    lease.client().delete_messages(peer_ref, &[item.msg_id]),
-                                )
-                                .await
-                                {
+                                let msg_ids = [item.msg_id];
+                                let del_res = tokio::select! {
+                                    _ = cancel_del.cancelled() => {
+                                        enqueue_pending_auto_delete(&st_del, item);
+                                        for rest in iter {
+                                            enqueue_pending_auto_delete(&st_del, rest);
+                                        }
+                                        break;
+                                    }
+                                    r = tokio::time::timeout(
+                                        Duration::from_secs(15),
+                                        lease.client().delete_messages(peer_ref, &msg_ids),
+                                    ) => r,
+                                };
+                                match del_res {
                                     Ok(Ok(_)) => {
                                         tasks_del.append_log(
                                             &acc.phone,
@@ -1403,7 +1422,10 @@ pub fn select_due_silent_lead_targets(
         if e.status != "contacted" || e.follow_up_count > max_followups {
             continue;
         }
-        if dedup_map.get(&e.user_id).map(String::as_str) == Some("blacklist") {
+        if matches!(
+            dedup_map.get(&e.user_id).map(String::as_str),
+            Some("blacklist" | "sending")
+        ) {
             continue;
         }
         let ts_raw = if !e.last_contacted_at.trim().is_empty() {

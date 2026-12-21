@@ -5,8 +5,8 @@
  * 支持批量导入/去重保存代理节点、全池并发连通测速、实时展示每个代理绑定的账号密度、
  * 按「最少绑号 + 最低延迟」均衡分配给已勾选账号，以及坏代理一键平滑故障迁移。
  */
-import { computed, ref, watch } from 'vue'
-import { Activity, ArrowRightLeft, Check, Copy, Download, FileSpreadsheet, Globe, Pencil, Plus, RefreshCw, Search, Trash2, Upload, X } from 'lucide-vue-next'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { Activity, ArrowRightLeft, Check, ChevronDown, Copy, Download, FileSpreadsheet, Globe, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Trash2, Upload, X } from 'lucide-vue-next'
 import { api, type ProxyPoolItem, type ProxyType } from '../../api/client'
 import { askConfirm, store, toast } from '../../stores/app'
 import { useEscapeKey } from '../../composables/useEscapeKey'
@@ -24,6 +24,10 @@ const emit = defineEmits<{
 useEscapeKey(
   () => props.open,
   () => {
+    if (showToolbarMenu.value) {
+      showToolbarMenu.value = false
+      return
+    }
     if (editingNoteId.value) {
       editingNoteId.value = null
       return
@@ -50,7 +54,19 @@ const batchNoteDraft = ref('')
 const batchNoteBusy = ref(false)
 const batchDeleteBusy = ref(false)
 const showImport = ref(false)
+const showToolbarMenu = ref(false)
+const toolbarMenuRef = ref<HTMLElement | null>(null)
 let loadProxySeq = 0
+
+function onToolbarDocClick(e: MouseEvent) {
+  if (!showToolbarMenu.value) return
+  if (toolbarMenuRef.value && !toolbarMenuRef.value.contains(e.target as Node)) {
+    showToolbarMenu.value = false
+  }
+}
+
+onMounted(() => document.addEventListener('click', onToolbarDocClick))
+onBeforeUnmount(() => document.removeEventListener('click', onToolbarDocClick))
 
 const proxies = ref<ProxyPoolItem[]>([])
 const summary = ref<{
@@ -305,6 +321,7 @@ watch(
   (val) => {
     if (val) {
       showImport.value = false
+      showToolbarMenu.value = false
       selectedProxyIds.value = []
       batchNoteDraft.value = ''
       loadProxies()
@@ -593,7 +610,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
         </button>
       </div>
 
-      <!-- 工具栏 -->
+      <!-- 工具栏（精简主操作 + 更多操作分组菜单，告别按钮墙） -->
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-6 py-3">
         <div class="flex flex-wrap items-center gap-2">
           <button
@@ -604,54 +621,9 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
             <Plus class="h-3.5 w-3.5" />
             {{ showImport ? '收起导入框' : '批量导入代理' }}
           </button>
-          <button
-            v-if="!isAccountScoped"
-            class="btn btn-xs"
-            :class="(summary.untracked_account_proxies || 0) > 0 ? 'text-[var(--accent)]' : ''"
-            :disabled="syncingFromAccounts"
-            title="自动扫描已绑定独立代理的账号，将尚未入池的代理一键纳管进代理资产池，便于统一测速与故障切换"
-            @click="syncFromAccounts"
-          >
-            <Upload class="h-3.5 w-3.5" />
-            {{
-              syncingFromAccounts
-                ? '纳管中…'
-                : (summary.untracked_account_proxies || 0) > 0
-                  ? `从账号纳管 (+${summary.untracked_account_proxies})`
-                  : '从账号纳管'
-            }}
-          </button>
           <button class="btn btn-xs" :disabled="testing || summary.total === 0" @click="testAll()">
             <Activity class="h-3.5 w-3.5" :class="{ 'animate-pulse': testing }" />
             {{ testing ? '全池测速中…' : '全池并发测速' }}
-          </button>
-          <button
-            v-if="filteredProxies.length > 0 && filteredProxies.length < proxies.length"
-            class="btn btn-xs"
-            :disabled="testing"
-            title="仅对当前筛选/搜索命中的代理节点执行并发测速"
-            @click="testAll(filteredProxies.map((p) => p.id))"
-          >
-            <Activity class="h-3.5 w-3.5" />
-            测速当前筛选 ({{ filteredProxies.length }})
-          </button>
-          <button
-            class="btn btn-xs"
-            :disabled="assigning || selectedAccountIds.length === 0 || summary.total === 0"
-            title="按最少绑号 + 最低延迟均衡分配健康代理给当前列表已勾选的账号"
-            @click="assignSelectedAccounts()"
-          >
-            {{ assigning ? '分配中…' : `均衡分配给已选账号 (${selectedAccountIds.length})` }}
-          </button>
-          <button
-            v-if="overloadedCount > 0"
-            class="btn btn-xs text-amber-700 dark:text-amber-300"
-            :disabled="rebalancing"
-            title="将高密度（≥5 号/IP）代理节点上的超额账号平滑分流至健康空闲代理（降至 ≤4 号/IP）"
-            @click="rebalanceOverloaded"
-          >
-            <ArrowRightLeft class="h-3.5 w-3.5" />
-            {{ rebalancing ? '分流中…' : `均衡分流过载 (${overloadedCount})` }}
           </button>
           <button
             v-if="summary.failed > 0"
@@ -662,34 +634,135 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
             <ArrowRightLeft class="h-3.5 w-3.5" />
             {{ replacing ? '迁移中…' : `坏代理一键故障迁移 (${summary.failed})` }}
           </button>
-          <button
-            v-if="summary.failed > 0 && !isAccountScoped"
-            class="btn btn-xs"
-            :disabled="pruning"
-            title="批量删除状态为已失效且当前未绑任何账号的闲置代理"
-            @click="pruneFailed"
-          >
-            <Trash2 class="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />
-            {{ pruning ? '清理中…' : '清理闲置失效' }}
-          </button>
-          <button
-            v-if="summary.ok > 0"
-            class="btn btn-xs"
-            title="导出健康可用代理节点清单（TXT，密码脱敏）"
-            @click="exportHealthyProxies"
-          >
-            <Download class="h-3.5 w-3.5" />
-            导出健康 TXT ({{ summary.ok }})
-          </button>
-          <button
-            v-if="summary.total > 0"
-            class="btn btn-xs"
-            title="导出当前筛选范围内的代理资产台账 CSV（含备注、延迟与绑号数，密码脱敏）"
-            @click="exportProxiesCsv()"
-          >
-            <FileSpreadsheet class="h-3.5 w-3.5" />
-            导出 CSV ({{ filteredProxies.length }})
-          </button>
+          <div ref="toolbarMenuRef" class="relative">
+            <button
+              type="button"
+              class="btn btn-xs"
+              :aria-expanded="showToolbarMenu"
+              @click.stop="showToolbarMenu = !showToolbarMenu"
+            >
+              <MoreHorizontal class="h-3.5 w-3.5" />
+              <span>更多操作</span>
+              <span
+                v-if="(summary.untracked_account_proxies || 0) > 0 || overloadedCount > 0"
+                class="ml-0.5 inline-flex h-1.5 w-1.5 rounded-full bg-[var(--accent)]"
+              />
+              <ChevronDown
+                class="h-3 w-3 transition-transform"
+                :class="showToolbarMenu ? 'rotate-180' : ''"
+              />
+            </button>
+            <div
+              v-if="showToolbarMenu"
+              class="absolute left-0 top-full z-40 mt-1.5 w-60 rounded-[8px] border border-[var(--line)] bg-[var(--surface)] p-1.5 text-xs shadow-xl"
+            >
+              <div class="px-2.5 py-1 text-[10.5px] font-medium text-[var(--muted)]">节点调度与测速</div>
+              <button
+                type="button"
+                class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[5px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                :disabled="assigning || selectedAccountIds.length === 0 || summary.total === 0"
+                title="按最少绑号 + 最低延迟均衡分配健康代理给当前列表已勾选的账号"
+                @click="showToolbarMenu = false; assignSelectedAccounts()"
+              >
+                <span class="flex items-center gap-2">
+                  <ArrowRightLeft class="h-3.5 w-3.5 text-[var(--accent)]" />
+                  <span>{{ assigning ? '分配中…' : '均衡分配给已选账号' }}</span>
+                </span>
+                <span class="tabular-nums text-[11px] text-[var(--muted)]">{{ selectedAccountIds.length }}</span>
+              </button>
+              <button
+                v-if="overloadedCount > 0"
+                type="button"
+                class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[5px] px-2.5 py-1.5 text-left text-amber-700 hover:bg-[var(--surface-hover)] disabled:opacity-45 dark:text-amber-300"
+                :disabled="rebalancing"
+                title="将高密度（≥5 号/IP）代理节点上的超额账号平滑分流至健康空闲代理（降至 ≤4 号/IP）"
+                @click="showToolbarMenu = false; rebalanceOverloaded()"
+              >
+                <span class="flex items-center gap-2">
+                  <ArrowRightLeft class="h-3.5 w-3.5" />
+                  <span>{{ rebalancing ? '分流中…' : '均衡分流过载节点' }}</span>
+                </span>
+                <span class="tabular-nums text-[11px]">{{ overloadedCount }}</span>
+              </button>
+              <button
+                v-if="filteredProxies.length > 0 && filteredProxies.length < proxies.length"
+                type="button"
+                class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[5px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-hover)] disabled:opacity-45"
+                :disabled="testing"
+                @click="showToolbarMenu = false; testAll(filteredProxies.map((p) => p.id))"
+              >
+                <span class="flex items-center gap-2">
+                  <Activity class="h-3.5 w-3.5 text-[var(--muted)]" />
+                  <span>测速当前筛选结果</span>
+                </span>
+                <span class="tabular-nums text-[11px] text-[var(--muted)]">{{ filteredProxies.length }}</span>
+              </button>
+
+              <template v-if="!isAccountScoped">
+                <div class="my-1 border-t border-[var(--line-subtle)]" />
+                <div class="px-2.5 py-1 text-[10.5px] font-medium text-[var(--muted)]">纳管与维护</div>
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[5px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-hover)] disabled:opacity-45"
+                  :disabled="syncingFromAccounts"
+                  title="自动扫描已绑定独立代理的账号，将尚未入池的代理一键纳管进代理资产池"
+                  @click="showToolbarMenu = false; syncFromAccounts()"
+                >
+                  <span class="flex items-center gap-2">
+                    <Upload class="h-3.5 w-3.5 text-[var(--accent)]" />
+                    <span>{{ syncingFromAccounts ? '纳管中…' : '从账号反向纳管' }}</span>
+                  </span>
+                  <span
+                    v-if="(summary.untracked_account_proxies || 0) > 0"
+                    class="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent)] tabular-nums"
+                  >
+                    +{{ summary.untracked_account_proxies }}
+                  </span>
+                </button>
+                <button
+                  v-if="summary.failed > 0"
+                  type="button"
+                  class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[5px] px-2.5 py-1.5 text-left text-rose-600 hover:bg-rose-500/10 disabled:opacity-45 dark:text-rose-400"
+                  :disabled="pruning"
+                  title="批量删除状态为已失效且当前未绑任何账号的闲置代理"
+                  @click="showToolbarMenu = false; pruneFailed()"
+                >
+                  <span class="flex items-center gap-2">
+                    <Trash2 class="h-3.5 w-3.5" />
+                    <span>{{ pruning ? '清理中…' : '清理闲置失效节点' }}</span>
+                  </span>
+                </button>
+              </template>
+
+              <template v-if="summary.total > 0">
+                <div class="my-1 border-t border-[var(--line-subtle)]" />
+                <div class="px-2.5 py-1 text-[10.5px] font-medium text-[var(--muted)]">资产导出（密码脱敏）</div>
+                <button
+                  v-if="summary.ok > 0"
+                  type="button"
+                  class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[5px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-hover)]"
+                  @click="showToolbarMenu = false; exportHealthyProxies()"
+                >
+                  <span class="flex items-center gap-2">
+                    <Download class="h-3.5 w-3.5 text-[var(--muted)]" />
+                    <span>导出健康节点 TXT</span>
+                  </span>
+                  <span class="tabular-nums text-[11px] text-[var(--muted)]">{{ summary.ok }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[5px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-hover)]"
+                  @click="showToolbarMenu = false; exportProxiesCsv()"
+                >
+                  <span class="flex items-center gap-2">
+                    <FileSpreadsheet class="h-3.5 w-3.5 text-[var(--muted)]" />
+                    <span>导出当前筛选 CSV</span>
+                  </span>
+                  <span class="tabular-nums text-[11px] text-[var(--muted)]">{{ filteredProxies.length }}</span>
+                </button>
+              </template>
+            </div>
+          </div>
         </div>
         <button class="btn btn-xs" :disabled="loading" @click="loadProxies">
           <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': loading }" />

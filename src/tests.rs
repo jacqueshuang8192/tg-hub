@@ -14157,6 +14157,9 @@ async fn test_round78_api_dedup_scoped_group_dir_telemetry_and_validation() {
         group_type: "群组（超级群）".into(),
         topic_id: Some(-5),
     };
+    let mut dup_pub_target = dup_target.clone();
+    dup_pub_target.group_id = dup_target.group_id + 1;
+    dup_pub_target.group_title = "发布目标群".into();
     let preset = save_relay_preset(
         State(state.clone()),
         Extension(admin.clone()),
@@ -14164,7 +14167,7 @@ async fn test_round78_api_dedup_scoped_group_dir_telemetry_and_validation() {
             id: None,
             name: "去重搬运预设".into(),
             sources: vec![dup_target.clone(), dup_target.clone()],
-            targets: vec![dup_target.clone(), dup_target.clone()],
+            targets: vec![dup_pub_target.clone(), dup_pub_target.clone()],
             poll_interval_secs: 15,
             send_interval: 3,
             send_interval_max: None,
@@ -29355,5 +29358,232 @@ async fn test_r175_worker_cancel_safety_and_security_harden_outcome() {
     assert_eq!(task.status, "已停止");
     assert!(task.summary.contains("头像预处理阶段停止"));
 
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_r176_silent_lead_dedup_skip_and_growth_guards() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use chrono::NaiveDateTime;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::growth::{
+        SaveRelayPresetReq, StartEngageReq, save_relay_preset, start_engage_task,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{BroadcastTarget, DedupEntry, LeadPoolEntry};
+    use crate::scheduler::select_due_silent_lead_targets;
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r176_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret_password_123".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+
+    // 1. select_due_silent_lead_targets 必须跳过 dedup 中为 blacklist 与 sending（在途防重占用）的客户
+    let old_ts = "2026-01-01 10:00:00".to_string();
+    let mk_lead = |uid: i64, uname: &str| LeadPoolEntry {
+        user_id: uid,
+        username: uname.into(),
+        name: uname.into(),
+        phone: String::new(),
+        source_group: "g1".into(),
+        source: String::new(),
+        last_seen_label: String::new(),
+        is_premium: false,
+        tag: "vip".into(),
+        status: "contacted".into(),
+        note: String::new(),
+        follow_up_count: 0,
+        last_contacted_at: old_ts.clone(),
+        last_variant: String::new(),
+        created_at: old_ts.clone(),
+        updated_at: old_ts.clone(),
+    };
+    storage
+        .upsert_leads(&[
+            mk_lead(1001, "lead_due"),
+            mk_lead(1003, "lead_sending"),
+            mk_lead(1004, "lead_blacklisted"),
+        ])
+        .unwrap();
+    let mk_dedup = |uid: i64, st: &str| DedupEntry {
+        user_id: uid,
+        status: st.into(),
+        sender_id: 1,
+        updated: old_ts.clone(),
+    };
+    storage
+        .dedup_import_batch(&[
+            mk_dedup(1001, "sent"),
+            mk_dedup(1004, "blacklist"),
+        ])
+        .unwrap();
+    assert!(storage.dedup_reserve(1003, 1).unwrap());
+
+    let now_dt = NaiveDateTime::parse_from_str("2026-01-05 10:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+    let targets = select_due_silent_lead_targets(&storage, 24, 1, "vip", 100, now_dt);
+    assert_eq!(targets, vec!["@lead_due".to_string()]);
+
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 2. save_relay_preset 拒绝自转发闭环预设，并截断超长 id 与归一化 send_interval_max=Some(0)
+    let tgt = |gid: i64, title: &str| BroadcastTarget {
+        account_id: "acc1".into(),
+        account_label: "acc1".into(),
+        group_id: gid,
+        group_title: title.into(),
+        group_type: "channel".into(),
+        access_hash: None,
+        peer_kind: "channel".into(),
+        topic_id: None,
+    };
+    let loop_res = save_relay_preset(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(SaveRelayPresetReq {
+            id: None,
+            name: "死循环预设".into(),
+            sources: vec![tgt(9001, "频道A")],
+            targets: vec![tgt(9001, "频道A")],
+            poll_interval_secs: 15,
+            send_interval: 3,
+            send_interval_max: None,
+            include_keywords: vec![],
+            exclude_keywords: vec![],
+            replacements: vec![],
+            strip_links: false,
+            append_footer: String::new(),
+            drop_author: true,
+            ai_rewrite: false,
+            ai_prompt: String::new(),
+            no_webpage: false,
+            silent: false,
+            active_start: None,
+            active_end: None,
+            standby_tag: String::new(),
+            backfill_count: 0,
+            skip_forwarded: false,
+            skip_media_only: false,
+        }),
+    )
+    .await;
+    assert!(loop_res.is_err());
+
+    let long_id = "p".repeat(300);
+    let saved = save_relay_preset(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(SaveRelayPresetReq {
+            id: Some(long_id),
+            name: "合法多语预设".into(),
+            sources: vec![tgt(9001, "频道A")],
+            targets: vec![tgt(9002, "频道B")],
+            poll_interval_secs: 15,
+            send_interval: 5,
+            send_interval_max: Some(0),
+            include_keywords: vec!["Цена".into(), "цена".into()],
+            exclude_keywords: vec![],
+            replacements: vec![],
+            strip_links: false,
+            append_footer: String::new(),
+            drop_author: true,
+            ai_rewrite: false,
+            ai_prompt: String::new(),
+            no_webpage: false,
+            silent: false,
+            active_start: None,
+            active_end: None,
+            standby_tag: String::new(),
+            backfill_count: 0,
+            skip_forwarded: false,
+            skip_media_only: false,
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(saved.id.chars().count(), 128);
+    assert_eq!(saved.send_interval_max, None);
+    assert_eq!(saved.include_keywords.len(), 1);
+
+    // 3. start_engage_task 纯空白 reaction_emojis 自动回退默认表情池，且 interval_max=Some(0) 归一化为 None
+    let task = start_engage_task(
+        State(state),
+        Extension(admin),
+        Json(StartEngageReq {
+            name: Some("空白表情回退".into()),
+            account_ids: vec!["acc-nonexistent".into()],
+            post_link: "https://t.me/demo_channel/42".into(),
+            increment_view: true,
+            send_reaction: true,
+            reaction_emojis: vec!["   ".into(), "\t".into()],
+            reaction_probability: 80,
+            vote_option_index: None,
+            enable_comment: false,
+            comment_texts: vec![],
+            interval: 5,
+            interval_max: Some(0),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    let emojis = task.config.get("reaction_emojis").and_then(|v| v.as_array()).unwrap();
+    assert!(!emojis.is_empty());
+    assert!(task.config.get("interval_max").map(|v| v.is_null()).unwrap_or(true));
+
+    let _ = now_str();
     let _ = std::fs::remove_dir_all(&tmp);
 }
