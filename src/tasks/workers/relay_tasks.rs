@@ -492,6 +492,13 @@ fn save_watermarks(stats: &mut serde_json::Value, wm: &HashMap<i64, i32>) {
     }
 }
 
+/// 判定本轮频道搬运拉取的新消息批次是否完整可提交：
+/// 由于 `iter_messages` 按消息 ID 从新到旧倒序拉取，若中途遇到超时或非限流网络错误（`src_ok == false`），
+/// 仅处理最新端残片并推进 `watermarks` 会永久跳过中间未拉取到的旧帖；必须放弃残片待下次完整重拉。
+pub(crate) fn should_commit_relay_poll(src_ok: bool, newer_len: usize) -> bool {
+    src_ok && newer_len > 0
+}
+
 /// 计算本轮频道搬运轮询后的休眠秒数：若读取号触发平台 `FloodWait` / `SlowModeWait` 退避，
 /// 取退避秒数与基础轮询间隔的较大值，避免在限流窗口内空转重试并误触连续失败熔断。
 pub(crate) fn compute_relay_poll_sleep_secs(
@@ -978,7 +985,7 @@ pub(crate) async fn run_channel_relay(
                 if reader_fatal_reason.is_some() {
                     break;
                 }
-                if newer.is_empty() {
+                if !should_commit_relay_poll(src_ok, newer.len()) {
                     continue;
                 }
                 // 按时间先后顺序归并相册组（grouped_id）后逐单元搬运

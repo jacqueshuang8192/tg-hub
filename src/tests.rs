@@ -35758,3 +35758,43 @@ fn test_r209_telegram_core_guards() {
         "all-zero StringSession auth_key must be rejected"
     );
 }
+
+#[test]
+fn test_r210_worker_watermark_and_dedup_claim_guards() {
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+    use crate::tasks::workers::{
+        RoundGroupClaimGuard, should_commit_group_auto_reply_poll, should_commit_relay_poll,
+    };
+
+    // 1. Relay & group auto-reply must NOT commit newest-first partial batches on timeout/error
+    assert!(should_commit_relay_poll(true, 3));
+    assert!(!should_commit_relay_poll(true, 0));
+    assert!(!should_commit_relay_poll(false, 3));
+
+    assert!(should_commit_group_auto_reply_poll(false));
+    assert!(!should_commit_group_auto_reply_poll(true));
+
+    // 2. RoundGroupClaimGuard guarantees mutual exclusion across concurrent broadcast accounts
+    let claimed: Arc<Mutex<HashSet<(i64, Option<i32>)>>> = Arc::new(Mutex::new(HashSet::new()));
+    let key = (-1001234567890i64, Some(42));
+    {
+        let g1 = RoundGroupClaimGuard::try_claim(&claimed, key);
+        assert!(g1.is_some(), "first concurrent account should claim the group slot");
+        assert!(
+            RoundGroupClaimGuard::try_claim(&claimed, key).is_none(),
+            "second concurrent account must be blocked while first is in flight"
+        );
+        // Drop g1 without commit (e.g., definitive send error or slowmode deferred) -> slot released
+    }
+    let g2 = RoundGroupClaimGuard::try_claim(&claimed, key);
+    assert!(
+        g2.is_some(),
+        "slot must be released when uncommitted guard drops"
+    );
+    g2.unwrap().commit();
+    assert!(
+        RoundGroupClaimGuard::try_claim(&claimed, key).is_none(),
+        "committed slot must remain locked for the rest of the round"
+    );
+}

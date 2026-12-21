@@ -631,8 +631,23 @@ pub(crate) async fn run_direct(
                         mgr.finish_worker(task, "已停止", "任务已手动停止");
                         return;
                     }
+                    let err_str = e.to_string();
+                    let issue = crate::tasks::classify_runtime_issue_from_note(&err_str);
+                    if let Some(iss) = issue {
+                        mgr.record_account_runtime_issue(&reader_acc.id, iss, &err_str);
+                        if matches!(
+                            iss,
+                            crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                | crate::tasks::AccountRuntimeIssue::Frozen
+                        ) {
+                            reader_lease.invalidate().await;
+                            let st = classify_broadcast_stop_status(&err_str);
+                            mgr.finish_worker(task, st, &err_str);
+                            return;
+                        }
+                    }
                     if resolved_groups.is_empty() && group_specs.len() == 1 {
-                        mgr.finish_worker(task, "失败停止", &e.to_string());
+                        mgr.finish_worker(task, "失败停止", &err_str);
                         return;
                     }
                 }
@@ -1306,11 +1321,51 @@ pub(crate) async fn run_direct(
                                 }
                                 res = tokio::time::timeout(Duration::from_secs(20), c.get_me()) => res,
                             };
-                            if let Ok(Ok(me)) = me_res {
-                                entry.uid = me.id().bare_id().unwrap_or(0);
+                            match me_res {
+                                Ok(Ok(me)) => {
+                                    entry.uid = me.id().bare_id().unwrap_or(0);
+                                    entry.client = Some(c);
+                                    entry.lease = Some(lease);
+                                }
+                                Ok(Err(e))
+                                    if crate::error::is_auth_invalid_error(&e)
+                                        || crate::error::is_account_frozen_error(&e) =>
+                                {
+                                    lease.invalidate().await;
+                                    let err_str = crate::error::safe_invocation_error(&e);
+                                    let dead_lbl = entry.account.display_label();
+                                    mgr.record_account_runtime_issue_from_note(
+                                        &entry.account.id,
+                                        &err_str,
+                                    );
+                                    entry.retire_state = SenderRetireState::PermanentFailure(
+                                        format!("发送账号认证异常: {err_str}"),
+                                    );
+                                    mgr.notify_alert(
+                                        "account_error",
+                                        format!("单发账号异常 ({dead_lbl})"),
+                                        err_str,
+                                    );
+                                    if try_recruit_standby_sender(
+                                        mgr,
+                                        &cfg.standby_tag,
+                                        &mut used_sender_ids,
+                                        &mut sender_pool,
+                                        &cur_day,
+                                        &dead_lbl,
+                                        "校验身份",
+                                        true,
+                                    ) {
+                                        rr_cursor = sender_pool.len() - 1;
+                                        checked_slots = 0;
+                                    }
+                                    continue;
+                                }
+                                _ => {
+                                    entry.client = Some(c);
+                                    entry.lease = Some(lease);
+                                }
                             }
-                            entry.client = Some(c);
-                            entry.lease = Some(lease);
                         }
                         Err(e) => {
                             if cancel.is_cancelled() {

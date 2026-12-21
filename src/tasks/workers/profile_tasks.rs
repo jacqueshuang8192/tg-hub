@@ -1,6 +1,8 @@
 //! 批量修改账号资料（姓名、简介、头像、用户名）后台任务执行器。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use rand::Rng;
 use tokio_util::sync::CancellationToken;
@@ -77,7 +79,10 @@ pub(crate) async fn run_profile_edit(
         }
     }
 
-    let mut avatar_jpegs: Vec<Vec<u8>> = Vec::with_capacity(raw_avatar_paths.len());
+    const MAX_AVATAR_POOL_DECODED_BYTES: usize = 64 * 1024 * 1024;
+    let mut avatar_jpegs: Vec<Arc<[u8]>> = Vec::with_capacity(raw_avatar_paths.len());
+    let mut decoded_cache: HashMap<PathBuf, Arc<[u8]>> = HashMap::new();
+    let mut total_decoded_bytes: usize = 0;
     for p in &raw_avatar_paths {
         if cancel.is_cancelled() {
             mgr.finish_worker(task, "已停止", "批量修改已在头像预处理阶段停止，未修改资料");
@@ -90,6 +95,10 @@ pub(crate) async fn run_profile_edit(
                 return;
             }
         };
+        if let Some(cached) = decoded_cache.get(&safe_path) {
+            avatar_jpegs.push(Arc::clone(cached));
+            continue;
+        }
         match tokio::fs::metadata(&safe_path).await {
             Ok(meta) if meta.len() == 0 || meta.len() > 25 * 1024 * 1024 => {
                 mgr.finish_worker(task, "异常结束", "头像文件为空或超过 25 MB 上限");
@@ -112,7 +121,20 @@ pub(crate) async fn run_profile_edit(
                     r = tokio::task::spawn_blocking(move || process_avatar_square_jpeg(&raw)) => r,
                 };
                 match jpeg_res {
-                    Ok(Ok(jpeg)) => avatar_jpegs.push(jpeg),
+                    Ok(Ok(jpeg)) => {
+                        total_decoded_bytes = total_decoded_bytes.saturating_add(jpeg.len());
+                        if total_decoded_bytes > MAX_AVATAR_POOL_DECODED_BYTES {
+                            mgr.finish_worker(
+                                task,
+                                "异常结束",
+                                "头像素材池预处理后总内存超过 64 MB 安全上限，请减少头像数量后分批修改",
+                            );
+                            return;
+                        }
+                        let arc_jpeg: Arc<[u8]> = Arc::from(jpeg);
+                        decoded_cache.insert(safe_path, Arc::clone(&arc_jpeg));
+                        avatar_jpegs.push(arc_jpeg);
+                    }
                     Ok(Err(e)) => {
                         mgr.finish_worker(task, "异常结束", &format!("头像处理失败: {e}"));
                         return;
@@ -212,7 +234,7 @@ pub(crate) async fn run_profile_edit(
             } else {
                 idx % avatar_jpegs.len()
             };
-            Some(avatar_jpegs[pos].as_slice())
+            Some(avatar_jpegs[pos].as_ref())
         };
 
         let (updated, any_failed) = apply_profile_plan(

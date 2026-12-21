@@ -28,6 +28,45 @@ fn lock_or_recover<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// RAII 跨号同群防撞车原子占位守卫：
+/// 在并发多号发送前抢占 `(group_id, topic_id)`，防止同轮内其他账号因候选集合动态收缩（某号掉线）而重复进入同一群发送；
+/// 发送确认成功（`Sent`）或结果不确定（`UncertainStop`）时调用 [`Self::commit`] 锁定本轮占位，
+/// 若在发送前取消或收到 Telegram 明确拒发/慢速延后，Drop 时自动释放占位供后续健康号或末尾补发接管。
+pub(crate) struct RoundGroupClaimGuard {
+    claimed: Arc<StdMutex<HashSet<(i64, Option<i32>)>>>,
+    key: (i64, Option<i32>),
+    committed: bool,
+}
+
+impl RoundGroupClaimGuard {
+    pub(crate) fn try_claim(
+        claimed: &Arc<StdMutex<HashSet<(i64, Option<i32>)>>>,
+        key: (i64, Option<i32>),
+    ) -> Option<Self> {
+        if lock_or_recover(claimed).insert(key) {
+            Some(Self {
+                claimed: Arc::clone(claimed),
+                key,
+                committed: false,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for RoundGroupClaimGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            lock_or_recover(&self.claimed).remove(&self.key);
+        }
+    }
+}
+
 /// 根据全部账号熔断原因归类最终任务终止状态（统一覆盖限流、登录失效、冻结/封禁与连接异常）。
 pub(crate) fn classify_broadcast_stop_status(reason: &str) -> &'static str {
     if let Some(issue) = crate::tasks::classify_runtime_issue_from_note(reason) {
@@ -841,9 +880,11 @@ pub(crate) async fn run_broadcast(
                         mgr.save_task_snapshot(&mut t);
                         continue;
                     }
+                    let mut group_claim_guard: Option<RoundGroupClaimGuard> = None;
                     if cfg_arc.dedup_group_across_accounts {
-                        let already_sent_in_round = lock_or_recover(&round_sent_groups)
-                            .contains(&(target.group_id, target.topic_id));
+                        let gt_key = (target.group_id, target.topic_id);
+                        let already_sent_in_round =
+                            lock_or_recover(&round_sent_groups).contains(&gt_key);
                         let assigned = if already_sent_in_round {
                             false
                         } else {
@@ -857,7 +898,18 @@ pub(crate) async fn run_broadcast(
                                 &excl_guard,
                             )
                         };
-                        if !assigned {
+                        let claim_failed = if assigned {
+                            match RoundGroupClaimGuard::try_claim(&round_sent_groups, gt_key) {
+                                Some(guard) => {
+                                    group_claim_guard = Some(guard);
+                                    false
+                                }
+                                None => true,
+                            }
+                        } else {
+                            false
+                        };
+                        if !assigned || claim_failed {
                             mgr.record_item(
                                 &task_id,
                                 &key,
@@ -865,8 +917,8 @@ pub(crate) async fn run_broadcast(
                                 &target.account_label,
                                 &target_display,
                                 "跳过",
-                                if already_sent_in_round {
-                                    "跨号同群防撞车：本轮已由其他覆盖账号完成发送"
+                                if already_sent_in_round || claim_failed {
+                                    "跨号同群防撞车：本轮已由其他覆盖账号接管或完成发送"
                                 } else {
                                     "跨号同群防撞车：本轮已由其他覆盖账号轮值发送"
                                 },
@@ -1019,8 +1071,12 @@ pub(crate) async fn run_broadcast(
                     match outcome {
                         SendOutcome::Sent { mut note, msg_id } => {
                             sent_in_round = true;
-                            lock_or_recover(&round_sent_groups)
-                                .insert((target.group_id, target.topic_id));
+                            if let Some(g) = group_claim_guard.take() {
+                                g.commit();
+                            } else {
+                                lock_or_recover(&round_sent_groups)
+                                    .insert((target.group_id, target.topic_id));
+                            }
                             let today_ymd = Local::now().format("%Y-%m-%d").to_string();
                             let db_sent = mgr
                                 .storage
@@ -1181,6 +1237,10 @@ pub(crate) async fn run_broadcast(
                             );
                         }
                         SendOutcome::UncertainStop(note) => {
+                            // 结果未知时保留本轮防撞车占位，防止同轮其他覆盖账号补发导致重复广告
+                            if let Some(g) = group_claim_guard.take() {
+                                g.commit();
+                            }
                             mgr.record_item(
                                 &task_id,
                                 &key,
@@ -1338,23 +1398,27 @@ pub(crate) async fn run_broadcast(
                             continue;
                         }
                     }
-                    if cfg_arc.dedup_group_across_accounts
-                        && lock_or_recover(&round_sent_groups)
-                            .contains(&(target.group_id, target.topic_id))
-                    {
-                        mgr.record_item(
-                            &task_id,
-                            key,
-                            seq,
-                            &target.account_label,
-                            target_display,
-                            "跳过",
-                            "跨号同群防撞车：本轮已由其他覆盖账号完成发送",
-                        );
-                        let mut t = lock_or_recover(&task_lock);
-                        mgr.recount_task_from_items(&mut t);
-                        mgr.save_task_snapshot(&mut t);
-                        continue;
+                    let mut retry_claim_guard: Option<RoundGroupClaimGuard> = None;
+                    if cfg_arc.dedup_group_across_accounts {
+                        let gt_key = (target.group_id, target.topic_id);
+                        match RoundGroupClaimGuard::try_claim(&round_sent_groups, gt_key) {
+                            Some(guard) => retry_claim_guard = Some(guard),
+                            None => {
+                                mgr.record_item(
+                                    &task_id,
+                                    key,
+                                    seq,
+                                    &target.account_label,
+                                    target_display,
+                                    "跳过",
+                                    "跨号同群防撞车：本轮已由其他覆盖账号接管或完成发送",
+                                );
+                                let mut t = lock_or_recover(&task_lock);
+                                mgr.recount_task_from_items(&mut t);
+                                mgr.save_task_snapshot(&mut t);
+                                continue;
+                            }
+                        }
                     }
                     let slow_tkey = broadcast_slowmode_target_key(target.group_id);
                     let rem = mgr.limiter.slowmode_remaining_secs(&aid, &slow_tkey);
@@ -1475,8 +1539,12 @@ pub(crate) async fn run_broadcast(
                     match retry_outcome {
                         SendOutcome::Sent { mut note, msg_id } => {
                             sent_in_round = true;
-                            lock_or_recover(&round_sent_groups)
-                                .insert((target.group_id, target.topic_id));
+                            if let Some(g) = retry_claim_guard.take() {
+                                g.commit();
+                            } else {
+                                lock_or_recover(&round_sent_groups)
+                                    .insert((target.group_id, target.topic_id));
+                            }
                             let today_ymd = Local::now().format("%Y-%m-%d").to_string();
                             let db_sent = mgr
                                 .storage
@@ -1623,6 +1691,9 @@ pub(crate) async fn run_broadcast(
                             );
                         }
                         SendOutcome::UncertainStop(note) => {
+                            if let Some(g) = retry_claim_guard.take() {
+                                g.commit();
+                            }
                             mgr.record_item(
                                 &task_id,
                                 key,

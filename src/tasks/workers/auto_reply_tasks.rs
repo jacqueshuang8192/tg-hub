@@ -351,6 +351,12 @@ pub(crate) async fn read_auto_reply_media_limited(
     }
 }
 
+/// 判定本轮群聊自动答疑拉取的新消息批次是否完整可推进高水位：
+/// 由于 `iter_messages` 从新到旧拉取，中途超时或报错中断时推进 `last_seen_groups` 会永久跳过中间未读群消息。
+pub(crate) fn should_commit_group_auto_reply_poll(poll_incomplete: bool) -> bool {
+    !poll_incomplete
+}
+
 /// 群聊自动答疑安全匹配器：为防群内刷屏骚扰，群聊场景下自动跳过 `match_mode == "any"`（兜底欢迎语）规则，
 /// 仅允许明确配置了关键词（`contains`）或正则（`regex`）且未命中排除词的规则触发。
 pub fn match_group_auto_reply_rule(rule: &AutoReplyRule, text: &str) -> Option<String> {
@@ -1528,7 +1534,7 @@ pub(crate) async fn run_auto_reply(
                                     }
                                 }
                             }
-                            Err(e) => Err(format!("读取规则附件失败: {e}")),
+                            Err(e) => Err(e),
                         },
                         Err(e) => Err(e.to_string()),
                     }
@@ -1846,6 +1852,7 @@ pub(crate) async fn run_auto_reply(
                     let mut group_poll_fatal: Option<String> = None;
                     let mut group_perm_lost: Option<String> = None;
                     let mut group_poll_flood_secs: Option<u64> = None;
+                    let mut group_poll_incomplete = false;
                     loop {
                         let g_next = tokio::select! {
                             biased;
@@ -1905,6 +1912,7 @@ pub(crate) async fn run_auto_reply(
                             }
                             Ok(Ok(None)) => break,
                             Ok(Err(e)) => {
+                                group_poll_incomplete = true;
                                 if let Some(wk) = extract_wait_error(&e) {
                                     mgr.limiter.defer(&sess.account_id, "auto_reply_poll", wk);
                                     group_poll_flood_secs =
@@ -1919,7 +1927,10 @@ pub(crate) async fn run_auto_reply(
                                 }
                                 break;
                             }
-                            Err(_) => break,
+                            Err(_) => {
+                                group_poll_incomplete = true;
+                                break;
+                            }
                         }
                     }
                     if let Some(wait_s) = group_poll_flood_secs {
@@ -1976,6 +1987,9 @@ pub(crate) async fn run_auto_reply(
                                 gt.group_title
                             ),
                         );
+                        continue;
+                    }
+                    if !should_commit_group_auto_reply_poll(group_poll_incomplete) {
                         continue;
                     }
                     sess.last_seen_groups.insert(gt.group_id, max_mid);
@@ -2327,7 +2341,7 @@ pub(crate) async fn run_auto_reply(
                                             }
                                         }
                                     }
-                                    Err(e) => Err(format!("读取规则附件失败: {e}")),
+                                    Err(e) => Err(e),
                                 },
                                 Err(e) => Err(e.to_string()),
                             }

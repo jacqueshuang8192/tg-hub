@@ -38,11 +38,11 @@ pub(crate) use auto_reply_tasks::{
     apply_rule_crm_and_assign_actions, compute_poll_flood_backoff_secs, is_fatal_auto_reply_error,
     is_permanent_group_loss_note, is_pre_startup_dm_message, prune_cooldown_cache,
     read_auto_reply_media_limited, record_auto_reply_rule_hit, run_auto_reply,
-    should_skip_auto_reply_user,
+    should_commit_group_auto_reply_poll, should_skip_auto_reply_user,
 };
 #[cfg(test)]
 pub(crate) use broadcast_tasks::{
-    are_all_live_targets_excluded, classify_broadcast_stop_status,
+    RoundGroupClaimGuard, are_all_live_targets_excluded, classify_broadcast_stop_status,
     is_broadcast_round_fully_skipped, is_target_assigned_in_round,
     is_target_assigned_in_round_with_exclusions, quota_pause_item_state, run_broadcast,
 };
@@ -72,6 +72,7 @@ pub use relay_tasks::{
 pub(crate) use relay_tasks::{
     apply_relay_text_pipeline, compute_backfill_watermark, compute_relay_poll_sleep_secs,
     format_relay_item_key, group_relay_units, resolve_standby_peer, run_channel_relay,
+    should_commit_relay_poll,
 };
 pub use warmup_tasks::{WarmupTaskConfig, prune_warmup_runs_for_accounts};
 #[cfg(test)]
