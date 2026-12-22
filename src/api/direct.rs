@@ -1965,77 +1965,67 @@ pub async fn manage_lead_pool_tag(
         let mut remaining_schedule_refs = 0usize;
 
         if sync_refs {
-            if let Ok(rules) = storage.list_auto_reply_rules() {
-                for mut rule in rules {
-                    let cur = rule.auto_lead_tag.trim().trim_start_matches('#').trim();
-                    if !cur.is_empty()
-                        && cur.eq_ignore_ascii_case(&from_b)
-                        && rule.auto_lead_tag.trim() != to_b
-                    {
-                        rule.auto_lead_tag = to_b.clone();
-                        rule.updated_at = now.clone();
-                        if storage.upsert_auto_reply_rule(&rule).is_ok() {
-                            updated_rules += 1;
-                        }
-                    }
+            for mut rule in storage.list_auto_reply_rules()? {
+                let cur = rule.auto_lead_tag.trim().trim_start_matches('#').trim();
+                if !cur.is_empty()
+                    && cur.eq_ignore_ascii_case(&from_b)
+                    && rule.auto_lead_tag.trim() != to_b
+                {
+                    rule.auto_lead_tag = to_b.clone();
+                    rule.updated_at = now.clone();
+                    storage.upsert_auto_reply_rule(&rule)?;
+                    updated_rules += 1;
                 }
             }
-            if let Ok(jobs) = storage.list_scheduled_jobs() {
-                for mut job in jobs {
-                    if job.job_type != "lead_followup" {
-                        continue;
-                    }
-                    let matched = job
-                        .payload
-                        .get("tag_filter")
-                        .and_then(|v| v.as_str())
-                        .map(|s| {
-                            let cur = s.trim().trim_start_matches('#').trim();
-                            !cur.is_empty()
-                                && cur.eq_ignore_ascii_case(&from_b)
-                                && s.trim() != to_b
-                        })
-                        .unwrap_or(false);
-                    if matched {
-                        if let Some(obj) = job.payload.as_object_mut() {
-                            obj.insert(
-                                "tag_filter".to_string(),
-                                serde_json::Value::String(to_b.clone()),
-                            );
-                            job.updated_at = now.clone();
-                            if storage.upsert_scheduled_job(&job).is_ok() {
-                                updated_schedules += 1;
-                            }
-                        }
+            for mut job in storage.list_scheduled_jobs()? {
+                if job.job_type != "lead_followup" {
+                    continue;
+                }
+                let matched = job
+                    .payload
+                    .get("tag_filter")
+                    .and_then(|v| v.as_str())
+                    .map(|s| {
+                        let cur = s.trim().trim_start_matches('#').trim();
+                        !cur.is_empty()
+                            && cur.eq_ignore_ascii_case(&from_b)
+                            && s.trim() != to_b
+                    })
+                    .unwrap_or(false);
+                if matched {
+                    if let Some(obj) = job.payload.as_object_mut() {
+                        obj.insert(
+                            "tag_filter".to_string(),
+                            serde_json::Value::String(to_b.clone()),
+                        );
+                        job.updated_at = now.clone();
+                        storage.upsert_scheduled_job(&job)?;
+                        updated_schedules += 1;
                     }
                 }
             }
         } else {
-            if let Ok(rules) = storage.list_auto_reply_rules() {
-                for rule in rules {
-                    let cur = rule.auto_lead_tag.trim().trim_start_matches('#').trim();
-                    if !cur.is_empty() && cur.eq_ignore_ascii_case(&from_b) {
-                        remaining_rule_refs += 1;
-                    }
+            for rule in storage.list_auto_reply_rules()? {
+                let cur = rule.auto_lead_tag.trim().trim_start_matches('#').trim();
+                if !cur.is_empty() && cur.eq_ignore_ascii_case(&from_b) {
+                    remaining_rule_refs += 1;
                 }
             }
-            if let Ok(jobs) = storage.list_scheduled_jobs() {
-                for job in jobs {
-                    if job.job_type != "lead_followup" {
-                        continue;
-                    }
-                    let matched = job
-                        .payload
-                        .get("tag_filter")
-                        .and_then(|v| v.as_str())
-                        .map(|s| {
-                            let cur = s.trim().trim_start_matches('#').trim();
-                            !cur.is_empty() && cur.eq_ignore_ascii_case(&from_b)
-                        })
-                        .unwrap_or(false);
-                    if matched {
-                        remaining_schedule_refs += 1;
-                    }
+            for job in storage.list_scheduled_jobs()? {
+                if job.job_type != "lead_followup" {
+                    continue;
+                }
+                let matched = job
+                    .payload
+                    .get("tag_filter")
+                    .and_then(|v| v.as_str())
+                    .map(|s| {
+                        let cur = s.trim().trim_start_matches('#').trim();
+                        !cur.is_empty() && cur.eq_ignore_ascii_case(&from_b)
+                    })
+                    .unwrap_or(false);
+                if matched {
+                    remaining_schedule_refs += 1;
                 }
             }
         }
@@ -2123,8 +2113,10 @@ pub(crate) fn csv_escape_cell(raw: &str) -> String {
 pub async fn export_lead_pool_csv(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
-    Query(q): Query<LeadPoolQuery>,
+    Query(mut q): Query<LeadPoolQuery>,
 ) -> AppResult<impl IntoResponse> {
+    // 导出固定按 50,000 硬上限评估截断状态，忽略前端查询携带的列表分页 limit 参数，防止 X-Truncated 失真
+    q.limit = None;
     let storage = state.storage.clone();
     let (csv, exported_count, truncated) =
         tokio::task::spawn_blocking(move || -> AppResult<(String, usize, bool)> {
@@ -2605,11 +2597,16 @@ pub async fn delete_auto_reply_rule(
     Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "账号标签隔离模式下禁止删除全局自动回复规则，请联系全局管理员操作",
+        ));
+    }
     let existing_name = state
         .storage
-        .list_auto_reply_rules()
-        .ok()
-        .and_then(|list| list.into_iter().find(|r| r.id == id))
+        .list_auto_reply_rules()?
+        .into_iter()
+        .find(|r| r.id == id)
         .map(|r| r.name);
     let ok = state.storage.delete_auto_reply_rule(&id)?;
     if !ok {
@@ -2637,6 +2634,11 @@ pub async fn batch_delete_auto_reply_rules(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchDeleteAutoReplyRulesReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "账号标签隔离模式下禁止批量删除全局自动回复规则，请联系全局管理员操作",
+        ));
+    }
     if req.ids.len() > 500 {
         return Err(AppError::bad_request("单次批量删除最多支持 500 条自动回复规则"));
     }
@@ -3035,10 +3037,24 @@ pub async fn start_auto_reply_task(
             "自动回复值守时段需同时填写开始和结束时间（或同时留空表示 7×24 全天）。",
         ));
     }
+    let is_strict_hhmm = |raw: &str| -> bool {
+        let mut parts = raw.split(':');
+        let Some(hs) = parts.next() else {
+            return false;
+        };
+        let Some(ms) = parts.next() else {
+            return false;
+        };
+        if parts.next().is_some() || hs.len() != 2 || ms.len() != 2 {
+            return false;
+        }
+        matches!(
+            (hs.parse::<u32>(), ms.parse::<u32>()),
+            (Ok(h), Ok(m)) if h < 24 && m < 60
+        )
+    };
     if let (Some(st), Some(ed)) = (&active_start, &active_end) {
-        if chrono::NaiveTime::parse_from_str(st, "%H:%M").is_err()
-            || chrono::NaiveTime::parse_from_str(ed, "%H:%M").is_err()
-        {
+        if !is_strict_hhmm(st) || !is_strict_hhmm(ed) {
             return Err(AppError::bad_request("值守时段格式无效，需为 HH:MM（如 22:00 ~ 08:30）"));
         }
     }

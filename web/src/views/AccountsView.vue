@@ -1717,7 +1717,7 @@ function openJoinedGroups(a: AccountRecord) {
             <input v-model="connDraft.addr" maxlength="255" :disabled="connTesting || savingConn" class="input mono" placeholder="代理 IP 或域名，如 127.0.0.1" />
             <div class="grid grid-cols-2 gap-2.5">
               <input v-model="connDraft.username" :maxlength="connDraft.proxy_type === 'socks5' ? 255 : 512" :disabled="connTesting || savingConn" class="input" placeholder="用户名（可选）" />
-              <input v-model="connDraft.password" type="password" :maxlength="connDraft.proxy_type === 'socks5' ? 255 : 512" :disabled="connTesting || savingConn" class="input" placeholder="密码（可选）" />
+              <input v-model="connDraft.password" type="password" :maxlength="connDraft.proxy_type === 'socks5' ? 255 : 512" :disabled="connTesting || savingConn" class="input" :placeholder="connDraft.password_required ? '已保存密码（留空保持不变）' : '密码（可选）'" />
             </div>
           </template>
           <div

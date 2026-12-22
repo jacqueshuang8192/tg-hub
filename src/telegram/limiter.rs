@@ -218,14 +218,18 @@ where
                     account_id: account_id.to_string(),
                 };
                 report_wait("执行中", 0);
-                // 为单次发送/操作 RPC 设置 60 秒超时，防止死代理半开连接永久占用账号槽位引发跨任务死锁；
-                // 超时映射为 Io(TimedOut)，上层会归类为「结果未知」停止而不盲目重发。
-                let rpc_res = match tokio::time::timeout(Duration::from_secs(60), op()).await {
-                    Ok(res) => res,
-                    Err(_) => Err(InvocationError::Io(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "Telegram 请求超过 60 秒未返回",
-                    ))),
+                // 为单次发送/操作 RPC 设置 60 秒超时并实时响应 cancel 取消令牌：
+                // 防止死代理半开连接永久占用账号槽位或拖垮停机 10 秒优雅退出窗口。
+                let rpc_res = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(PolicyWaitOutcome::Stopped),
+                    r = tokio::time::timeout(Duration::from_secs(60), op()) => match r {
+                        Ok(res) => res,
+                        Err(_) => Err(InvocationError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "Telegram 请求超过 60 秒未返回",
+                        ))),
+                    },
                 };
                 match rpc_res {
                     Ok(v) => return Ok(v),

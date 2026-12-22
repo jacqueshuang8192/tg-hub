@@ -203,7 +203,14 @@ pub(crate) async fn persist_logged_in_account(
         if new_acc.connection.mode != ConnectionMode::Global {
             existing.connection = new_acc.connection;
         }
+        let old_tags = existing.tags.clone();
         merge_login_tags(&mut existing.tags, tags);
+        super::ensure_no_cross_tenant_tag_tampering(
+            &state.storage,
+            principal,
+            &old_tags,
+            &existing.tags,
+        )?;
         existing.updated_at = now_str();
         if let Err(err) = state.storage.upsert_account(&existing) {
             if existing.session_path != old_sess {
@@ -239,7 +246,7 @@ pub(crate) async fn persist_logged_in_account(
             "已刷新原账号登录会话（保留原备注与代理配置）",
             &principal.username,
         );
-        Ok(existing)
+        Ok(super::redact_account_for_role(existing, &principal.role))
     } else {
         merge_login_tags(&mut new_acc.tags, tags);
         // 标签隔离主体新登录的主号默认带有「主号」标签，必须按 allows_account 判断并补齐首个授权标签，避免刚登录即不可见
@@ -257,6 +264,12 @@ pub(crate) async fn persist_logged_in_account(
                 }
             }
         }
+        super::ensure_no_cross_tenant_tag_tampering(
+            &state.storage,
+            principal,
+            &[],
+            &new_acc.tags,
+        )?;
         let clean_remark: String = new_acc.remark.trim().chars().take(100).collect();
         new_acc.remark = clean_remark;
         if let Err(err) = state.storage.upsert_account(&new_acc) {
@@ -277,7 +290,7 @@ pub(crate) async fn persist_logged_in_account(
             &format!("登录成功并保存为主号{tags_note}"),
             &principal.username,
         );
-        Ok(new_acc)
+        Ok(super::redact_account_for_role(new_acc, &principal.role))
     }
 }
 

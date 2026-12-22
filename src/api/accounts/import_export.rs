@@ -218,6 +218,7 @@ pub async fn import_accounts(
         })?;
     }
     let import_tags = enforce_scoped_import_tags(&principal, import_tags)?;
+    super::ensure_no_cross_tenant_tag_tampering(&state.storage, &principal, &[], &import_tags)?;
 
     let sessions_dir = state.config.sessions_dir();
     let storage = state.storage.clone();
@@ -235,16 +236,25 @@ pub async fn import_accounts(
         const MAX_ENTRY_BYTES: u64 = 20 * 1024 * 1024;
         const MAX_TOTAL_UNPACKED_BYTES: u64 = 100 * 1024 * 1024;
         const MAX_TOTAL_IMPORT_STEMS: usize = 2_000;
+        const MAX_TOTAL_ZIP_ENTRIES: usize = 50_000;
         let max_tdata_zips: usize = if tdata_passcode.is_empty() { 16 } else { 4 };
         let mut total_unpacked: u64 = 0;
+        let mut total_zip_entries: usize = 0;
 
         for (upload_idx, (base_name, data)) in raw_uploads.into_iter().enumerate() {
             if base_name.to_lowercase().ends_with(".zip") {
                 let mut archive = zip::ZipArchive::new(Cursor::new(data.as_slice())).map_err(|e| {
                     AppError::bad_request(format!("解析 ZIP 压缩包失败 ({base_name}): {e}"))
                 })?;
-                // 扫描目录头上限提升至 20,000 项（仅校验文件名，不解压无关缓存），确保大体积真实 tdata 包能正确识别 key_datas
-                let max_entries = archive.len().min(20_000);
+                // 扫描目录头单包上限 20,000、跨包累计上限 50,000，阻断多小 ZIP 放大遍历 DoS
+                let remaining_entries = MAX_TOTAL_ZIP_ENTRIES.saturating_sub(total_zip_entries);
+                if remaining_entries == 0 {
+                    return Err(AppError::bad_request(
+                        "本次导入所有 ZIP 累计条目数超过 50,000 安全上限，请分批上传",
+                    ));
+                }
+                let max_entries = archive.len().min(20_000).min(remaining_entries);
+                total_zip_entries = total_zip_entries.saturating_add(max_entries);
                 let mut looks_like_tdata = false;
                 for i in 0..max_entries {
                     let entry = match archive.by_index(i) {
@@ -307,6 +317,14 @@ pub async fn import_accounts(
                             "单次最多同时导入 {max_tdata_zips} 个 tdata 压缩包，请分批上传"
                         )));
                     }
+                    // 将 tdata ZIP 体积计入共享 100 MB 预算，防止多包 tdata 绕过总内存配额
+                    let next_total = total_unpacked.saturating_add(data.len() as u64);
+                    if next_total > MAX_TOTAL_UNPACKED_BYTES {
+                        return Err(AppError::bad_request(format!(
+                            "本次导入累计体积超过 100 MB 安全上限（处理至 {base_name}），请分批导入"
+                        )));
+                    }
+                    total_unpacked = next_total;
                     tdata_zips.push((base_name, data));
                 }
             } else {
@@ -610,11 +628,15 @@ pub async fn import_accounts(
             0
         };
 
+        let redacted_accounts = new_accounts
+            .into_iter()
+            .map(|a| super::redact_account_for_role(a, &principal_for_scope.role))
+            .collect();
         Ok(ImportSummary {
             added,
             skipped,
             errors,
-            accounts: new_accounts,
+            accounts: redacted_accounts,
             auto_assigned_proxies,
         })
     })
@@ -716,6 +738,7 @@ pub async fn import_string_sessions(
     let req_api_hash = req.api_hash.unwrap_or_default().trim().to_string();
     let remark_clean: String = req.remark.trim().chars().take(100).collect();
     let import_tags = enforce_scoped_import_tags(&principal, sanitize_import_tags(&req.tags))?;
+    super::ensure_no_cross_tenant_tag_tampering(&state.storage, &principal, &[], &import_tags)?;
     let auto_assign_proxy = req.auto_assign_proxy;
     let sessions_dir = state.config.sessions_dir();
     let storage = state.storage.clone();
@@ -832,11 +855,15 @@ pub async fn import_string_sessions(
             0
         };
 
+        let redacted_accounts = new_accounts
+            .into_iter()
+            .map(|a| super::redact_account_for_role(a, &principal_for_scope.role))
+            .collect();
         Ok(ImportSummary {
             added,
             skipped,
             errors,
-            accounts: new_accounts,
+            accounts: redacted_accounts,
             auto_assigned_proxies,
         })
     })

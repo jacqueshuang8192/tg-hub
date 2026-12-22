@@ -482,8 +482,7 @@ pub async fn list_group_directory(
         }
 
         let ann_map: std::collections::HashMap<i64, crate::models::GroupAnnotation> = storage
-            .list_group_annotations()
-            .unwrap_or_default()
+            .list_group_annotations()?
             .into_iter()
             .map(|a| (a.group_id, a))
             .collect();
@@ -491,8 +490,8 @@ pub async fn list_group_directory(
         let mut by_gid: std::collections::HashMap<i64, crate::models::GroupDirectoryEntry> =
             std::collections::HashMap::new();
         for acc in &accounts {
-            let Ok(Some((_fetched_at, _complete, _note, groups))) =
-                storage.get_joined_groups_cache(&acc.id)
+            let Some((_fetched_at, _complete, _note, groups)) =
+                storage.get_joined_groups_cache(&acc.id)?
             else {
                 continue;
             };
@@ -622,7 +621,7 @@ pub fn ensure_scoped_group_ids_access(
         if !principal.allows_account(&acc) {
             continue;
         }
-        if let Ok(Some((_, _, _, groups))) = storage.get_joined_groups_cache(&acc.id) {
+        if let Some((_, _, _, groups)) = storage.get_joined_groups_cache(&acc.id)? {
             for g in groups {
                 allowed_gids.insert(g.id);
             }
@@ -900,7 +899,7 @@ pub async fn manage_group_tag(
                 if !principal_b.allows_account(&acc) {
                     continue;
                 }
-                if let Ok(Some((_, _, _, groups))) = storage.get_joined_groups_cache(&acc.id) {
+                if let Some((_, _, _, groups)) = storage.get_joined_groups_cache(&acc.id)? {
                     for g in groups {
                         set.insert(g.id);
                     }

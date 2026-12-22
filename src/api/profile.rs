@@ -285,15 +285,27 @@ pub async fn apply_profile(
             "请至少勾选一个有效修改项目（若仅修改用户名，请先为当前所选账号生成候选用户名）。",
         ));
     }
-    if !has_name_pool {
-        if let Some(ref fnm) = plan.first_name {
-            if fnm.trim().is_empty() {
-                return Err(AppError::bad_request("已勾选姓名，请输入名字或姓名库。"));
-            }
-            if fnm.chars().count() > 128 {
-                return Err(AppError::bad_request("名字长度不能超过 128 字符。"));
-            }
+    if let Some(ref fnm) = plan.first_name {
+        if !has_name_pool && fnm.trim().is_empty() {
+            return Err(AppError::bad_request("已勾选姓名，请输入名字或姓名库。"));
         }
+        if fnm.chars().count() > 128 {
+            return Err(AppError::bad_request("名字长度不能超过 128 字符。"));
+        }
+    }
+    if plan.first_names.iter().any(|s| {
+        let left = s.split_once('|').map(|(l, _)| l).unwrap_or(s.as_str());
+        left.trim().is_empty()
+            && plan
+                .first_name
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+    }) {
+        return Err(AppError::bad_request(
+            "多行姓名库存在仅含「| 姓氏」而名字为空的条目，请补全名字或填写统一兜底名字。",
+        ));
     }
     if plan.last_name.chars().count() > 128 {
         return Err(AppError::bad_request("姓氏长度不能超过 128 字符。"));

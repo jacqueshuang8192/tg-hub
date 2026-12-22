@@ -1726,6 +1726,7 @@ function crmStatusLabel(st?: string): string {
                 批量停用
               </button>
               <button
+                v-if="!isAccountScoped"
                 type="button"
                 class="btn btn-danger btn-xs"
                 :disabled="isRuleMutationBusy"
@@ -1847,6 +1848,7 @@ function crmStatusLabel(st?: string): string {
                     <Copy class="h-3 w-3" />
                   </button>
                   <button
+                    v-if="!isAccountScoped"
                     type="button"
                     class="btn btn-danger btn-xs"
                     :disabled="isRuleMutationBusy"

@@ -41,11 +41,18 @@ pub(super) const TDESKTOP_FALLBACK_API_ID: i32 = 2040;
 /// 官方 Telegram Desktop 兜底 `api_hash`。
 pub(super) const TDESKTOP_FALLBACK_API_HASH: &str = "b18441a1ff607e10a989891a5462e627";
 
-/// 按角色对账号敏感连接字段脱敏：`support`（仅客服）屏蔽代理账号密码，防止凭据越权读取。
+/// 按角色对账号敏感连接字段脱敏：
+/// - 所有非 `admin` 角色（含 `operator` 与 `support`）均隐藏代理密码并置位 `password_required`，防止借代理池分配接口套取全局代理明文密码；
+/// - `support`（仅客服）额外清空代理用户名，最小化凭据暴露面。
 pub fn redact_account_for_role(mut acc: AccountRecord, role: &str) -> AccountRecord {
-    if role == "support" {
-        acc.connection.username.clear();
-        acc.connection.password.clear();
+    if role != "admin" {
+        if !acc.connection.password.is_empty() {
+            acc.connection.password_required = true;
+            acc.connection.password.clear();
+        }
+        if role == "support" {
+            acc.connection.username.clear();
+        }
     }
     acc
 }
@@ -224,7 +231,7 @@ pub async fn update_remark(
         },
         &principal.username,
     );
-    Ok(Json(acc))
+    Ok(Json(redact_account_for_role(acc, &principal.role)))
 }
 
 pub async fn update_connection(
@@ -233,9 +240,23 @@ pub async fn update_connection(
     Path(id): Path<String>,
     Json(mut conn): Json<AccountConnection>,
 ) -> AppResult<Json<AccountRecord>> {
+    let mut acc = state
+        .storage
+        .get_account(&id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
     if conn.mode == ConnectionMode::Proxy {
         conn.addr = conn.addr.trim().to_string();
         conn.username = conn.username.trim().to_string();
+        // 非管理员响应会脱敏密码并置位 password_required；若端点与用户名均未变化且前端留空提交，保留原已保存密码避免误清空
+        let same_proxy_endpoint = acc.connection.mode == ConnectionMode::Proxy
+            && acc.connection.proxy_type == conn.proxy_type
+            && acc.connection.addr.eq_ignore_ascii_case(&conn.addr)
+            && acc.connection.port == conn.port
+            && acc.connection.username == conn.username;
+        if conn.password.is_empty() && conn.password_required && same_proxy_endpoint {
+            conn.password = acc.connection.password.clone();
+        }
         conn.password_required = false;
         validate_proxy(&crate::models::ProxyConfig {
             proxy_type: conn.proxy_type,
@@ -245,11 +266,6 @@ pub async fn update_connection(
             password: conn.password.clone(),
         })?;
     }
-    let mut acc = state
-        .storage
-        .get_account(&id)?
-        .ok_or_else(|| AppError::not_found("账号不存在"))?;
-    principal.ensure_account_access(&acc)?;
     acc.connection = conn;
     acc.updated_at = now_str();
     state.storage.upsert_account(&acc)?;
@@ -262,7 +278,7 @@ pub async fn update_connection(
         &format!("连接配置更新为：{}", acc.connection.label()),
         &principal.username,
     );
-    Ok(Json(acc))
+    Ok(Json(redact_account_for_role(acc, &principal.role)))
 }
 
 
@@ -524,6 +540,78 @@ pub fn ensure_scoped_tags_retained(
     Ok(())
 }
 
+/// 校验标签隔离主体对账号标签的增删不包含其他租户的隔离边界标签：
+/// - 保留分组内自由添加/移除辅助运营标签（如「主力」「批次A」）的灵活性；
+/// - 禁止向账号注入归属其他隔离用户的 `allowed_tags`（防止跨组渗透他组热备池或定时任务）；
+/// - 禁止从共享账号中剥离归属其他隔离用户的 `allowed_tags`（防止跨组越权踢出）。
+pub(crate) fn ensure_no_cross_tenant_tag_tampering(
+    storage: &crate::storage::Storage,
+    principal: &AuthPrincipal,
+    old_tags: &[String],
+    next_tags: &[String],
+) -> AppResult<()> {
+    if !principal.is_account_scoped() {
+        return Ok(());
+    }
+    let norm_tag = |raw: &str| {
+        raw.trim()
+            .trim_start_matches('#')
+            .trim()
+            .to_ascii_lowercase()
+    };
+    let mut foreign_scope_tags: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for u in storage.list_panel_users()? {
+        if u.role == "admin" {
+            continue;
+        }
+        for t in u.allowed_tags {
+            let n = norm_tag(&t);
+            if !n.is_empty() && !principal.allows_tag(&n) {
+                foreign_scope_tags.insert(n);
+            }
+        }
+    }
+    for k in storage.list_api_keys()? {
+        if k.role == "admin" {
+            continue;
+        }
+        for t in k.allowed_tags {
+            let n = norm_tag(&t);
+            if !n.is_empty() && !principal.allows_tag(&n) {
+                foreign_scope_tags.insert(n);
+            }
+        }
+    }
+    if foreign_scope_tags.is_empty() {
+        return Ok(());
+    }
+    let old_set: std::collections::HashSet<String> = old_tags
+        .iter()
+        .map(|s| norm_tag(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let next_set: std::collections::HashSet<String> = next_tags
+        .iter()
+        .map(|s| norm_tag(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    for added in next_set.difference(&old_set) {
+        if foreign_scope_tags.contains(added) {
+            return Err(AppError::forbidden(
+                "账号标签隔离模式下禁止添加归属其他隔离分组的受保护标签",
+            ));
+        }
+    }
+    for removed in old_set.difference(&next_set) {
+        if foreign_scope_tags.contains(removed) {
+            return Err(AppError::forbidden(
+                "账号标签隔离模式下禁止移除归属其他隔离分组的共享受保护标签",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// 更新单个账号的分组标签。
 pub async fn update_tags(
     State(state): State<AppState>,
@@ -541,6 +629,7 @@ pub async fn update_tags(
     principal.ensure_account_access(&acc)?;
     let next_tags = normalize_tags(&req.tags);
     ensure_scoped_tags_retained(&principal, &next_tags)?;
+    ensure_no_cross_tenant_tag_tampering(&state.storage, &principal, &acc.tags, &next_tags)?;
     acc.tags = next_tags;
     acc.updated_at = now_str();
     state.storage.upsert_account(&acc)?;
@@ -559,7 +648,7 @@ pub async fn update_tags(
         ),
         &principal.username,
     );
-    Ok(Json(acc))
+    Ok(Json(redact_account_for_role(acc, &principal.role)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -672,6 +761,12 @@ pub async fn batch_update_tags(
                     &remove_for_blocking,
                 );
                 ensure_scoped_tags_retained(&principal_for_blocking, &next_tags)?;
+                ensure_no_cross_tenant_tag_tampering(
+                    &storage,
+                    &principal_for_blocking,
+                    &acc.tags,
+                    &next_tags,
+                )?;
                 planned.push((acc, next_tags));
             }
         }
@@ -945,11 +1040,17 @@ pub async fn manage_account_tag(
             } else {
                 None
             };
-            // 第一阶段：原子预校验所有受影响账号均满足标签隔离保留规则
+            // 第一阶段：原子预校验所有受影响账号均满足标签隔离保留与防跨租户篡改规则
             let mut planned_accounts: Vec<(AccountRecord, Vec<String>)> = Vec::new();
             for acc in visible_accounts {
                 if let Some(next_tags) = rewrite_tag_list(&acc.tags, &from_b, to_opt, 12) {
                     ensure_scoped_tags_retained(&principal_for_blocking, &next_tags)?;
+                    ensure_no_cross_tenant_tag_tampering(
+                        &storage,
+                        &principal_for_blocking,
+                        &acc.tags,
+                        &next_tags,
+                    )?;
                     planned_accounts.push((acc, next_tags));
                 }
             }

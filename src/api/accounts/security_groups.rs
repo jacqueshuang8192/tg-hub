@@ -292,31 +292,47 @@ pub async fn batch_test_proxy(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<AccountIdsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.account_ids.len() > 5_000 {
-        return Err(AppError::bad_request("单次批量测速最多支持 5000 个账号"));
+    const MAX_SYNC_BATCH_ACCOUNTS: usize = 200;
+    if req.account_ids.len() > MAX_SYNC_BATCH_ACCOUNTS {
+        return Err(AppError::bad_request(format!(
+            "单次同步批量测速最多支持 {MAX_SYNC_BATCH_ACCOUNTS} 个账号，请分批勾选或在任务面板执行"
+        )));
     }
-    let settings = state.storage.get_settings()?;
+    let storage = state.storage.clone();
+    let principal_b = principal.clone();
     let deduped_ids = dedup_account_ids(&req.account_ids);
     if !req.account_ids.is_empty() && deduped_ids.is_empty() {
         return Err(AppError::bad_request("请提供有效的账号 ID"));
     }
-    let target_accounts: Vec<AccountRecord> = if deduped_ids.is_empty() {
-        state
-            .storage
-            .list_accounts()?
-            .into_iter()
-            .filter(|a| principal.allows_account(a))
-            .collect()
-    } else {
-        principal.ensure_account_ids_access(&state.storage, &deduped_ids)?;
-        let mut out = Vec::new();
-        for id in &deduped_ids {
-            if let Some(a) = state.storage.get_account(id)? {
-                out.push(a);
+    let (settings, target_accounts) =
+        tokio::task::spawn_blocking(move || -> AppResult<(crate::models::AppSettings, Vec<AccountRecord>)> {
+            let settings = storage.get_settings()?;
+            let accounts: Vec<AccountRecord> = if deduped_ids.is_empty() {
+                storage
+                    .list_accounts()?
+                    .into_iter()
+                    .filter(|a| principal_b.allows_account(a))
+                    .collect()
+            } else {
+                principal_b.ensure_account_ids_access(&storage, &deduped_ids)?;
+                let mut out = Vec::with_capacity(deduped_ids.len());
+                for id in &deduped_ids {
+                    if let Some(a) = storage.get_account(id)? {
+                        out.push(a);
+                    }
+                }
+                out
+            };
+            if accounts.len() > MAX_SYNC_BATCH_ACCOUNTS {
+                return Err(AppError::bad_request(format!(
+                    "单次同步批量测速最多支持 {MAX_SYNC_BATCH_ACCOUNTS} 个账号（当前命中 {} 个），请勾选子集分批测试",
+                    accounts.len()
+                )));
             }
-        }
-        out
-    };
+            Ok((settings, accounts))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("加载批量测速账号线程异常: {e}")))??;
     if target_accounts.is_empty() {
         return Err(AppError::bad_request("没有可测速的账号"));
     }
@@ -405,38 +421,56 @@ pub async fn batch_refresh_groups(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<AccountIdsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.account_ids.len() > 5_000 {
-        return Err(AppError::bad_request("单次批量同步群组最多支持 5000 个账号"));
+    const MAX_SYNC_REFRESH_ACCOUNTS: usize = 200;
+    if req.account_ids.len() > MAX_SYNC_REFRESH_ACCOUNTS {
+        return Err(AppError::bad_request(format!(
+            "单次同步批量刷新群组最多支持 {MAX_SYNC_REFRESH_ACCOUNTS} 个账号，请分批勾选或改用后台「同步群组」任务"
+        )));
     }
-    let settings = state.storage.get_settings()?;
     let deduped_ids = dedup_account_ids(&req.account_ids);
     if !req.account_ids.is_empty() && deduped_ids.is_empty() {
         return Err(AppError::bad_request("请提供有效的账号 ID"));
     }
-    let mut skipped_unavailable = 0usize;
-    let target_accounts: Vec<AccountRecord> = if deduped_ids.is_empty() {
-        let mut out = Vec::new();
-        for a in state.storage.list_accounts()? {
-            if !principal.allows_account(&a) {
-                continue;
+    let storage = state.storage.clone();
+    let principal_b = principal.clone();
+    let (settings, target_accounts, skipped_unavailable) = tokio::task::spawn_blocking(
+        move || -> AppResult<(crate::models::AppSettings, Vec<AccountRecord>, usize)> {
+            let settings = storage.get_settings()?;
+            let mut skipped = 0usize;
+            let accounts: Vec<AccountRecord> = if deduped_ids.is_empty() {
+                let mut out = Vec::new();
+                for a in storage.list_accounts()? {
+                    if !principal_b.allows_account(&a) {
+                        continue;
+                    }
+                    if matches!(a.status.as_str(), "登录失效" | "疑似冻结") {
+                        skipped += 1;
+                        continue;
+                    }
+                    out.push(a);
+                }
+                out
+            } else {
+                principal_b.ensure_account_ids_access(&storage, &deduped_ids)?;
+                let mut out = Vec::with_capacity(deduped_ids.len());
+                for id in &deduped_ids {
+                    if let Some(a) = storage.get_account(id)? {
+                        out.push(a);
+                    }
+                }
+                out
+            };
+            if accounts.len() > MAX_SYNC_REFRESH_ACCOUNTS {
+                return Err(AppError::bad_request(format!(
+                    "单次同步批量刷新群组最多支持 {MAX_SYNC_REFRESH_ACCOUNTS} 个账号（当前命中 {} 个），请勾选子集分批刷新或改用后台同步任务",
+                    accounts.len()
+                )));
             }
-            if matches!(a.status.as_str(), "登录失效" | "疑似冻结") {
-                skipped_unavailable += 1;
-                continue;
-            }
-            out.push(a);
-        }
-        out
-    } else {
-        principal.ensure_account_ids_access(&state.storage, &deduped_ids)?;
-        let mut out = Vec::new();
-        for id in &deduped_ids {
-            if let Some(a) = state.storage.get_account(id)? {
-                out.push(a);
-            }
-        }
-        out
-    };
+            Ok((settings, accounts, skipped))
+        },
+    )
+    .await
+    .map_err(|e| AppError::internal(format!("加载群组同步账号线程异常: {e}")))??;
     if target_accounts.is_empty() {
         return Err(AppError::bad_request(if skipped_unavailable > 0 {
             "当前没有健康的账号可同步群组（已自动跳过登录失效与疑似冻结账号）"
@@ -896,6 +930,14 @@ pub async fn start_warmup_task(
             return Err(AppError::forbidden(
                 "分组隔离角色启用养号毕业移除旧标签时，必须同时指定已授权的晋升目标标签",
             ));
+        }
+        if !cfg.graduate_remove_tag.is_empty() {
+            super::ensure_no_cross_tenant_tag_tampering(
+                &state.storage,
+                &principal,
+                std::slice::from_ref(&cfg.graduate_remove_tag),
+                &[],
+            )?;
         }
     }
     let total = cfg.account_ids.len();

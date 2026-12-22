@@ -42,6 +42,7 @@ use crate::auth::{
     me_handler, require_auth_middleware,
 };
 use crate::config::AppConfig;
+use crate::error::{AppError, AppResult};
 use crate::models::{SseEvent, TaskKind};
 use crate::storage::Storage;
 use crate::tasks::TaskManager;
@@ -568,12 +569,13 @@ pub(crate) fn filter_sse_event_for_role(
         return Some(ev);
     }
     if role != "support" {
-        if let SseEvent::TaskUpdated(ref task) = ev {
-            if task.kind == TaskKind::SecurityHarden {
-                return None;
-            }
-        }
-        return Some(ev);
+        return match ev {
+            SseEvent::TaskUpdated(ref task) if task.kind == TaskKind::SecurityHarden => None,
+            SseEvent::AccountUpdated(acc) => Some(SseEvent::AccountUpdated(Box::new(
+                accounts::redact_account_for_role(*acc, role),
+            ))),
+            other => Some(other),
+        };
     }
     match ev {
         SseEvent::AccountUpdated(acc) => Some(SseEvent::AccountUpdated(Box::new(
@@ -725,21 +727,21 @@ pub(crate) fn apply_scoped_sse_filter(
 async fn sse_handler(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
-) -> impl IntoResponse {
+) -> AppResult<impl IntoResponse> {
     let mut rx = state.sse_tx.subscribe();
     let shutdown_cancel = state.shutdown_cancel.clone();
     let is_scoped = principal.is_account_scoped();
-    // 建连时预先缓存有权限的 (account_id -> phone) 映射与受权任务 ID 集合，保障标签隔离与客服角色下 SSE 零越权泄露
+    // 建连时 fail-closed 预先缓存有权限的 (account_id -> phone) 映射、受权任务 ID 及非 admin 屏蔽任务集合；
+    // 任一初始查库失败直接返回 500 拒绝建连，严禁以空黑名单降级放行敏感任务事件。
     let (mut allowed_accounts, mut allowed_task_ids): (
         HashMap<String, String>,
         HashSet<String>,
     ) = if principal.role == "support" || is_scoped {
         let storage = state.storage.clone();
         let p_clone = principal.clone();
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || -> AppResult<(HashMap<String, String>, HashSet<String>)> {
             let accs: Vec<crate::models::AccountRecord> = storage
-                .list_accounts()
-                .unwrap_or_default()
+                .list_accounts()?
                 .into_iter()
                 .filter(|a| p_clone.allows_account(a))
                 .collect();
@@ -754,31 +756,29 @@ async fn sse_handler(
                 None
             };
             let task_ids: HashSet<String> = storage
-                .list_tasks(kind_filter)
-                .unwrap_or_default()
+                .list_tasks(kind_filter)?
                 .into_iter()
                 .filter(|t| system::task_allowed_for_principal(t, &p_clone, &acc_ids))
                 .map(|t| t.id)
                 .collect();
-            (acc_map, task_ids)
+            Ok((acc_map, task_ids))
         })
         .await
-        .unwrap_or_default()
+        .map_err(|e| AppError::internal(format!("初始化 SSE 权限视图失败: {e}")))??
     } else {
         (HashMap::new(), HashSet::new())
     };
     let mut blocked_admin_task_ids: HashSet<String> = if principal.role != "admin" {
         let storage = state.storage.clone();
-        tokio::task::spawn_blocking(move || {
-            storage
-                .list_tasks(Some(&[TaskKind::SecurityHarden]))
-                .unwrap_or_default()
+        tokio::task::spawn_blocking(move || -> AppResult<HashSet<String>> {
+            Ok(storage
+                .list_tasks(Some(&[TaskKind::SecurityHarden]))?
                 .into_iter()
                 .map(|t| t.id)
-                .collect()
+                .collect())
         })
         .await
-        .unwrap_or_default()
+        .map_err(|e| AppError::internal(format!("初始化 SSE 安全任务屏蔽表失败: {e}")))??
     } else {
         HashSet::new()
     };
@@ -844,8 +844,9 @@ async fn sse_handler(
                                     _ => {}
                                 }
                             }
-                            // 账号标签分组隔离：过滤不属于当前子账号授权标签范围的事件并实时回收改标账号权限
+                            // 账号标签分组隔离：过滤不属于当前子账号授权标签范围的事件并实时回收改标账号及其关联任务权限
                             let ev = if is_scoped {
+                                let prev_acc_len = allowed_accounts.len();
                                 match apply_scoped_sse_filter(
                                     ev,
                                     &principal,
@@ -853,7 +854,44 @@ async fn sse_handler(
                                     &mut allowed_accounts,
                                     &mut allowed_task_ids,
                                 ) {
-                                    Some(passed) => passed,
+                                    Some(passed) => {
+                                        if allowed_accounts.len() < prev_acc_len {
+                                            // 账号被改标回收或删除后，立即从库重建受权任务集合，防止残留任务继续推送明细/倒计时
+                                            let st_sync = state.storage.clone();
+                                            let p_sync = principal.clone();
+                                            let acc_ids_sync: HashSet<String> =
+                                                allowed_accounts.keys().cloned().collect();
+                                            match tokio::task::spawn_blocking(move || -> AppResult<HashSet<String>> {
+                                                let kf = if p_sync.role == "support" {
+                                                    Some(&[TaskKind::AutoReply][..])
+                                                } else {
+                                                    None
+                                                };
+                                                Ok(st_sync
+                                                    .list_tasks(kf)?
+                                                    .into_iter()
+                                                    .filter(|t| {
+                                                        system::task_allowed_for_principal(
+                                                            t,
+                                                            &p_sync,
+                                                            &acc_ids_sync,
+                                                        )
+                                                    })
+                                                    .map(|t| t.id)
+                                                    .collect())
+                                            })
+                                            .await
+                                            {
+                                                Ok(Ok(next_ids)) => {
+                                                    allowed_task_ids = next_ids;
+                                                }
+                                                _ => {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        passed
+                                    }
                                     None => continue,
                                 }
                             } else {
@@ -865,7 +903,13 @@ async fn sse_handler(
                                 }
                             }
                         }
-                        Err(tokio_broadcast::error::RecvError::Lagged(_)) => continue,
+                        // 广播环形缓冲溢出滞后时：对非 admin / 隔离会话主动断开 SSE 触发前端重连并全量重建权限与屏蔽集，杜绝漏收改标或 SecurityHarden 事件导致越权推送
+                        Err(tokio_broadcast::error::RecvError::Lagged(_)) => {
+                            if principal.role != "admin" || is_scoped {
+                                break;
+                            }
+                            continue;
+                        }
                         Err(tokio_broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -874,7 +918,7 @@ async fn sse_handler(
     };
 
     // 显式下发 X-Accel-Buffering: no 与 Cache-Control: no-cache, no-transform，确保 1Panel OpenResty/Nginx 反代下 SSE 零缓冲即时推送
-    (
+    Ok((
         [
             (header::CACHE_CONTROL, "no-cache, no-transform"),
             (
@@ -883,7 +927,7 @@ async fn sse_handler(
             ),
         ],
         Sse::new(s).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))),
-    )
+    ))
 }
 
 async fn serve_frontend(uri: Uri) -> Response {

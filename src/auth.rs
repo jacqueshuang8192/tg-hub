@@ -1110,10 +1110,11 @@ pub async fn me_handler(State(state): State<AppState>, req: Request) -> impl Int
     let expected_ver = state.token_version.load(Ordering::Acquire);
     if let Some(tok) = extract_token_from_request(&req) {
         if let Some(claims) = verify_token_claims(&state.config, &tok) {
-            let is_primary = constant_time_eq(
-                claims.sub.trim().as_bytes(),
-                state.config.admin_username.as_bytes(),
-            );
+            let is_primary = claims.role == "admin"
+                && constant_time_eq(
+                    claims.sub.trim().as_bytes(),
+                    state.config.admin_username.as_bytes(),
+                );
             if is_primary {
                 if claims.ver == expected_ver {
                     let cfg_dp = state.config.clone();
@@ -1193,10 +1194,7 @@ pub async fn change_password_handler(
         return Err(AppError::bad_request("新密码长度不能超过 128 位"));
     }
 
-    let is_primary = constant_time_eq(
-        principal.username.trim().as_bytes(),
-        state.config.admin_username.as_bytes(),
-    );
+    let is_primary = principal.is_primary_admin;
 
     let cfg_clone = state.config.clone();
     let storage_clone = state.storage.clone();

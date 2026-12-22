@@ -2165,13 +2165,16 @@ fn test_rbac_hardening_secret_masking_token_isolation_and_pool_sig() {
         created_at: now.clone(),
         updated_at: now.clone(),
     };
-    assert_eq!(
-        redact_account_for_role(acc.clone(), "operator").connection.password,
-        "acc_proxy_p"
-    );
+    let acc_admin = redact_account_for_role(acc.clone(), "admin");
+    assert_eq!(acc_admin.connection.password, "acc_proxy_p");
+    let acc_op = redact_account_for_role(acc.clone(), "operator");
+    assert!(acc_op.connection.password.is_empty());
+    assert!(acc_op.connection.password_required);
+    assert_eq!(acc_op.connection.username, "acc_proxy_u");
     let acc_sup = redact_account_for_role(acc.clone(), "support");
     assert!(acc_sup.connection.username.is_empty());
     assert!(acc_sup.connection.password.is_empty());
+    assert!(acc_sup.connection.password_required);
 
     // 3. 历史连接池签名：Global 模式完整覆盖 proxy_type / proxy_user / proxy_pass；Proxy/Direct 模式不受全局代理变更干扰
     let mut acc_global = acc.clone();
@@ -9214,9 +9217,17 @@ async fn test_round43_ai_draft_rbac_and_rule_schedule_audit() {
     .unwrap()
     .0;
     assert!(!toggled_rule.enabled);
-    let del_rule = delete_auto_reply_rule(
+    let del_denied = delete_auto_reply_rule(
         State(state.clone()),
         Extension(scoped_eu),
+        Path(saved.id.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(del_denied.into_response().status(), StatusCode::FORBIDDEN);
+    let del_rule = delete_auto_reply_rule(
+        State(state.clone()),
+        Extension(admin.clone()),
         Path(saved.id.clone()),
     )
     .await
@@ -9253,7 +9264,7 @@ async fn test_round43_ai_draft_rbac_and_rule_schedule_audit() {
     let logs = st.read_logs(50).unwrap();
     assert!(logs.iter().any(|l| l.op == "保存自动回复规则" && l.operator == "cs_eu" && l.note.contains("价格咨询规则")));
     assert!(logs.iter().any(|l| l.op == "启停自动回复规则" && l.operator == "cs_eu" && l.note.contains("停用")));
-    assert!(logs.iter().any(|l| l.op == "删除自动回复规则" && l.operator == "cs_eu" && l.note.contains("价格咨询规则")));
+    assert!(logs.iter().any(|l| l.op == "删除自动回复规则" && l.operator == "admin" && l.note.contains("价格咨询规则")));
     assert!(logs.iter().any(|l| l.op == "更新线索 CRM" && l.operator == "admin" && l.note.contains("943001")));
     assert!(logs.iter().any(|l| l.op == "启停定时计划" && l.operator == "admin" && l.note.contains("每日午间巡检")));
 
@@ -20295,7 +20306,34 @@ async fn test_round118_profile_and_security_groups_task_bounds() {
     .unwrap_err();
     assert!(pool_err.to_string().contains("2000"));
 
-    // 2. security_groups 6 项批量接口 5000 账号上限
+    // 2. security_groups 异步任务接口 5000 账号上限；同步批量测速/刷群收紧至 200（防同步 HTTP DoS）
+    for err in [
+        batch_test_proxy(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(AccountIdsReq {
+                account_ids: over_5k.clone(),
+                interval: None,
+                concurrency: None,
+            }),
+        )
+        .await
+        .unwrap_err(),
+        batch_refresh_groups(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(AccountIdsReq {
+                account_ids: over_5k.clone(),
+                interval: None,
+                concurrency: None,
+            }),
+        )
+        .await
+        .unwrap_err(),
+    ] {
+        assert!(err.to_string().contains("200"), "expected 200 cap, got: {err}");
+    }
+
     for err in [
         start_login_check(
             State(state.clone()),
@@ -20309,28 +20347,6 @@ async fn test_round118_profile_and_security_groups_task_bounds() {
         .await
         .unwrap_err(),
         start_restriction_check(
-            State(state.clone()),
-            Extension(admin.clone()),
-            Json(AccountIdsReq {
-                account_ids: over_5k.clone(),
-                interval: None,
-                concurrency: None,
-            }),
-        )
-        .await
-        .unwrap_err(),
-        batch_test_proxy(
-            State(state.clone()),
-            Extension(admin.clone()),
-            Json(AccountIdsReq {
-                account_ids: over_5k.clone(),
-                interval: None,
-                concurrency: None,
-            }),
-        )
-        .await
-        .unwrap_err(),
-        batch_refresh_groups(
             State(state.clone()),
             Extension(admin.clone()),
             Json(AccountIdsReq {
@@ -41343,6 +41359,273 @@ fn test_round250_access_hash_json_storage_parity_and_lossy_jsonl() {
     assert_eq!(snap.logs.len(), 2);
 
     assert!(storage.collect_referenced_upload_paths().is_ok());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round251_rbac_proxy_redaction_tenant_tags_limiter_and_exports() {
+    use crate::api::accounts::ensure_no_cross_tenant_tag_tampering;
+    use crate::api::direct::{
+        BatchDeleteAutoReplyRulesReq, LeadPoolQuery, batch_delete_auto_reply_rules,
+        delete_auto_reply_rule, export_lead_pool_csv,
+    };
+    use crate::auth::AuthPrincipal;
+    use crate::config::AppConfig;
+    use crate::models::{AutoReplyRule, LeadPoolEntry, PanelUser};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::limiter::{BroadcastLimiter, PolicyWaitOutcome, request_with_wait_policy};
+    use axum::Json;
+    use axum::extract::{Extension, Path, Query, State};
+    use axum::response::IntoResponse;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tg_r251_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18251,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "admin".into(),
+        is_default_password: false,
+        jwt_secret: "r251-secret-key-at-least-32-bytes-long".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).expect("open storage"),
+    );
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        history_pool,
+        token_version: Arc::new(AtomicI64::new(1)),
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    // 1. Cross-tenant tag tampering guard allows free operational sub-tags,
+    //    but blocks injecting or stripping another tenant's isolation tag.
+    let now = now_str();
+    storage
+        .upsert_panel_user(&PanelUser {
+            id: "u_teamb".into(),
+            username: "op_teamb".into(),
+            password_hash: "v3:salt:hash".into(),
+            role: "operator".into(),
+            enabled: true,
+            remark: String::new(),
+            token_version: 1,
+            allowed_tags: vec!["TeamB".into()],
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .expect("upsert TeamB user");
+    let op_a = AuthPrincipal {
+        username: "op_teama".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["TeamA".into()],
+    };
+    // Operational sub-tag "主力" is NOT another tenant's boundary -> allowed
+    assert!(
+        ensure_no_cross_tenant_tag_tampering(
+            &storage,
+            &op_a,
+            &["TeamA".into()],
+            &["TeamA".into(), "主力".into()]
+        )
+        .is_ok()
+    );
+    // Injecting TeamB's boundary tag -> rejected
+    assert!(
+        ensure_no_cross_tenant_tag_tampering(
+            &storage,
+            &op_a,
+            &["TeamA".into()],
+            &["TeamA".into(), "TeamB".into()]
+        )
+        .is_err()
+    );
+    // Stripping TeamB's boundary tag from a shared account -> rejected
+    assert!(
+        ensure_no_cross_tenant_tag_tampering(
+            &storage,
+            &op_a,
+            &["TeamA".into(), "TeamB".into()],
+            &["TeamA".into()]
+        )
+        .is_err()
+    );
+
+    // 2. Tag-scoped principal cannot delete global auto-reply rules
+    storage
+        .upsert_auto_reply_rule(&AutoReplyRule {
+            id: "rule_r251".into(),
+            name: "Global Rule".into(),
+            enabled: true,
+            priority: 10,
+            match_mode: "contains".into(),
+            keywords: vec!["hi".into()],
+            exclude_keywords: vec![],
+            reply_text: "hello".into(),
+            parse_mode: "plain".into(),
+            no_webpage: false,
+            notify_on_hit: false,
+            image_path: None,
+            file_path: None,
+            cooldown_minutes: 60,
+            ai_enabled: false,
+            ai_prompt: String::new(),
+            auto_lead_tag: String::new(),
+            auto_lead_status: String::new(),
+            auto_assign_to: String::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .expect("upsert rule");
+    assert!(
+        delete_auto_reply_rule(
+            State(state.clone()),
+            Extension(op_a.clone()),
+            Path("rule_r251".into()),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        batch_delete_auto_reply_rules(
+            State(state.clone()),
+            Extension(op_a.clone()),
+            Json(BatchDeleteAutoReplyRulesReq {
+                ids: vec!["rule_r251".into()],
+            }),
+        )
+        .await
+        .is_err()
+    );
+
+    // 3. request_with_wait_policy returns Stopped immediately when cancel fires mid-RPC (no 60s hang!)
+    let limiter = BroadcastLimiter::new();
+    let cancel = CancellationToken::new();
+    let cancel_bg = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        cancel_bg.cancel();
+    });
+    let t0 = Instant::now();
+    let res: Result<(), PolicyWaitOutcome> = request_with_wait_policy(
+        &limiter,
+        "acc_r251",
+        "tgt_r251",
+        None,
+        None,
+        &cancel,
+        |_, _| {},
+        || async {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            Ok(())
+        },
+    )
+    .await;
+    assert!(matches!(res, Err(PolicyWaitOutcome::Stopped)));
+    assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+
+    // 4. export_lead_pool_csv ignores caller ?limit= so X-Exported-Count & X-Truncated stay accurate
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    storage
+        .upsert_leads(&[
+            LeadPoolEntry {
+                user_id: 7001,
+                username: "u1".into(),
+                name: "U1".into(),
+                phone: String::new(),
+                source_group: String::new(),
+                source: "member".into(),
+                last_seen_label: String::new(),
+                is_premium: false,
+                tag: String::new(),
+                status: "new".into(),
+                note: String::new(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                follow_up_count: 0,
+                last_contacted_at: String::new(),
+                last_variant: String::new(),
+            },
+            LeadPoolEntry {
+                user_id: 7002,
+                username: "u2".into(),
+                name: "U2".into(),
+                phone: String::new(),
+                source_group: String::new(),
+                source: "member".into(),
+                last_seen_label: String::new(),
+                is_premium: false,
+                tag: String::new(),
+                status: "new".into(),
+                note: String::new(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                follow_up_count: 0,
+                last_contacted_at: String::new(),
+                last_variant: String::new(),
+            },
+        ])
+        .expect("upsert leads");
+    let resp = export_lead_pool_csv(
+        State(state.clone()),
+        Extension(admin),
+        Query(LeadPoolQuery {
+            status: None,
+            tag: None,
+            q: None,
+            exclude_dedup: false,
+            silent_hours: None,
+            max_followups: None,
+            premium_only: false,
+            require_username: false,
+            limit: Some(1),
+        }),
+    )
+    .await
+    .expect("export csv")
+    .into_response();
+    assert_eq!(
+        resp.headers()
+            .get("x-exported-count")
+            .and_then(|v| v.to_str().ok()),
+        Some("2")
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

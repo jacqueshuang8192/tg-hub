@@ -798,22 +798,29 @@ pub async fn get_message_media(
             if let Some(parsed) = parse_byte_range(range_val, total) {
                 match parsed {
                     Ok((start, end)) => {
-                        let slice = read_file_byte_range(&cached.bin_path, start, end).await?;
-                        let content_range = format!("bytes {start}-{end}/{total}");
-                        return Ok((
-                            StatusCode::PARTIAL_CONTENT,
-                            [
-                                (header::CONTENT_TYPE, safe_ct),
-                                (header::CONTENT_DISPOSITION, disp),
-                                (header::ACCEPT_RANGES, "bytes".to_string()),
-                                (header::CONTENT_RANGE, content_range),
-                                (header::CONTENT_LENGTH, slice.len().to_string()),
-                                (header::CACHE_CONTROL, "private, max-age=3600".to_string()),
-                                (header::CONTENT_SECURITY_POLICY, media_csp),
-                            ],
-                            slice,
-                        )
-                            .into_response());
+                        let expected_len = (end - start + 1) as usize;
+                        match read_file_byte_range(&cached.bin_path, start, end).await {
+                            Ok(slice) if slice.len() == expected_len => {
+                                let content_range = format!("bytes {start}-{end}/{total}");
+                                return Ok((
+                                    StatusCode::PARTIAL_CONTENT,
+                                    [
+                                        (header::CONTENT_TYPE, safe_ct),
+                                        (header::CONTENT_DISPOSITION, disp),
+                                        (header::ACCEPT_RANGES, "bytes".to_string()),
+                                        (header::CONTENT_RANGE, content_range),
+                                        (header::CONTENT_LENGTH, slice.len().to_string()),
+                                        (header::CACHE_CONTROL, "private, max-age=3600".to_string()),
+                                        (header::CONTENT_SECURITY_POLICY, media_csp),
+                                    ],
+                                    slice,
+                                )
+                                    .into_response());
+                            }
+                            Ok(_) | Err(_) => {
+                                // 本地缓存文件在并发淘汰中被删除或截断，平滑回退至 Telegram 重新拉取，避免误报 500 或帧错位
+                            }
+                        }
                     }
                     Err(()) => {
                         return Ok((
@@ -826,19 +833,22 @@ pub async fn get_message_media(
             }
         }
 
-        let bytes = tokio::fs::read(&cached.bin_path).await?;
-        return Ok((
-            [
-                (header::CONTENT_TYPE, safe_ct),
-                (header::CONTENT_DISPOSITION, disp),
-                (header::ACCEPT_RANGES, "bytes".to_string()),
-                (header::CONTENT_LENGTH, bytes.len().to_string()),
-                (header::CACHE_CONTROL, "private, max-age=3600".to_string()),
-                (header::CONTENT_SECURITY_POLICY, media_csp),
-            ],
-            bytes,
-        )
-            .into_response());
+        if let Ok(bytes) = tokio::fs::read(&cached.bin_path).await {
+            if bytes.len() == total {
+                return Ok((
+                    [
+                        (header::CONTENT_TYPE, safe_ct),
+                        (header::CONTENT_DISPOSITION, disp),
+                        (header::ACCEPT_RANGES, "bytes".to_string()),
+                        (header::CONTENT_LENGTH, bytes.len().to_string()),
+                        (header::CACHE_CONTROL, "private, max-age=3600".to_string()),
+                        (header::CONTENT_SECURITY_POLICY, media_csp),
+                    ],
+                    bytes,
+                )
+                    .into_response());
+            }
+        }
     }
 
     let settings = state.storage.get_settings()?;
@@ -2316,24 +2326,22 @@ pub async fn list_inbox_agents(
         "role_label": crate::auth::role_label("admin"),
         "allowed_tags": Vec::<String>::new(),
     })];
-    if let Ok(users) = state.storage.list_panel_users() {
-        for u in users {
-            if !u.enabled {
-                continue;
-            }
-            if u.username.eq_ignore_ascii_case(&state.config.admin_username) {
-                continue;
-            }
-            if !agent_visible_to_principal(&principal, &u) {
-                continue;
-            }
-            agents.push(json!({
-                "username": u.username,
-                "role": u.role,
-                "role_label": crate::auth::role_label(&u.role),
-                "allowed_tags": u.allowed_tags,
-            }));
+    for u in state.storage.list_panel_users()? {
+        if !u.enabled {
+            continue;
         }
+        if u.username.eq_ignore_ascii_case(&state.config.admin_username) {
+            continue;
+        }
+        if !agent_visible_to_principal(&principal, &u) {
+            continue;
+        }
+        agents.push(json!({
+            "username": u.username,
+            "role": u.role,
+            "role_label": crate::auth::role_label(&u.role),
+            "allowed_tags": u.allowed_tags,
+        }));
     }
     Ok(Json(json!({ "agents": agents })))
 }

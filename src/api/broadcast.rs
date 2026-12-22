@@ -18,7 +18,7 @@ use crate::telegram::broadcast_ops::{
 };
 use crate::telegram::group_ops::load_dialog_map;
 use crate::telegram::parser::{
-    MessageSource, TemplateContext, parse_message_link, render_message_template,
+    MessageSource, TemplateContext, parse_message_link, render_message_template_for_mode,
     validate_broadcast_content,
 };
 
@@ -501,12 +501,12 @@ pub async fn test_send_to_saved_messages(
         group_title: &sample_group,
         keyword: "示例词",
     };
+    let parse_mode = req.content.parse_mode.as_str();
     let rendered = if req.content.kind != "forward" {
-        render_message_template(&req.content.text, &ctx)
+        render_message_template_for_mode(&req.content.text, &ctx, parse_mode)
     } else {
         String::new()
     };
-    let parse_mode = req.content.parse_mode.as_str();
 
     let send_res: AppResult<()> = async {
         match req.content.kind.as_str() {
