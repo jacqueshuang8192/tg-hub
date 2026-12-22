@@ -107,6 +107,19 @@ impl BroadcastLimiter {
         st.busy_accounts.remove(account_id);
     }
 
+    /// 查询指定账号全局 `FloodWait` 剩余冷却秒数（`0` 表示无账号级限流冷却）。
+    pub fn flood_remaining_secs(&self, account_id: &str) -> u64 {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some(&until) = st.account_until.get(account_id) {
+            if until > now {
+                return (until - now).as_secs_f64().ceil() as u64;
+            }
+            st.account_until.remove(account_id);
+        }
+        0
+    }
+
     /// 查询指定 `(account_id, target_key)` 剩余慢速模式冷却秒数（`0` 表示冷却已结束）。
     pub fn slowmode_remaining_secs(&self, account_id: &str, target_key: &str) -> u64 {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());

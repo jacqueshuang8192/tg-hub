@@ -15,7 +15,8 @@ use grammers_session::SessionData;
 use grammers_session::storages::MemorySession;
 use grammers_session::types::DcOption;
 use hmac::Hmac;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::config::DbConfig;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
@@ -125,32 +126,121 @@ pub fn read_telethon_session(session_path: &Path) -> AppResult<TelethonSessionDa
     if !session_path.is_file() {
         return Err(AppError::bad_request("session 文件不存在"));
     }
+    if let Ok(meta) = std::fs::metadata(session_path) {
+        if meta.len() > 64 * 1024 * 1024 {
+            return Err(AppError::bad_request("session 文件体积超过 64 MB 安全上限"));
+        }
+    }
     let conn = Connection::open_with_flags(
         session_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|_| AppError::bad_request("不支持或已损坏的 session（支持 Telethon / Pyrogram SQLite 格式）"))?;
 
-    // Primary: Telethon SQLite schema
-    let telethon_res: rusqlite::Result<(i32, String, i64, Vec<u8>)> = conn.query_row(
-        "SELECT dc_id, server_address, port, auth_key FROM sessions LIMIT 1",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-    );
+    // 防御不可信 SQLite session DoS（递归 VIEW 死循环、虚拟表/触发器、生成列 zeroblob OOM 炸弹）
+    let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
+    let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false);
+    let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false);
+    let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false);
+    let _ = conn.execute_batch("PRAGMA query_only = ON;");
 
-    let (dc_id, server_address, port_raw, key_bytes) = match telethon_res {
-        Ok(row) => row,
-        Err(_) => {
-            // Fallback: Pyrogram SQLite schema (`dc_id, auth_key`)
-            let pyro: (i32, Vec<u8>) = conn
-                .query_row("SELECT dc_id, auth_key FROM sessions LIMIT 1", [], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })
-                .map_err(|_| {
-                    AppError::bad_request("不支持或已损坏的 session（缺少 sessions 表或记录）")
-                })?;
-            (pyro.0, default_dc_ip(pyro.0).to_string(), 443, pyro.1)
+    let schema_row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT type, COALESCE(sql, '') FROM sqlite_master WHERE lower(name) = 'sessions' LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| AppError::bad_request("不支持或已损坏的 session（无法校验 sessions 表结构）"))?;
+    let Some((obj_type, create_sql)) = schema_row else {
+        return Err(AppError::bad_request("不支持或已损坏的 session（缺少 sessions 表或记录）"));
+    };
+    let upper_sql = create_sql.to_ascii_uppercase();
+    if !obj_type.eq_ignore_ascii_case("table")
+        || upper_sql.starts_with("CREATE VIRTUAL TABLE")
+        || upper_sql.contains("VIRTUAL TABLE")
+        || upper_sql.contains("GENERATED ALWAYS")
+    {
+        return Err(AppError::bad_request(
+            "拒绝解析包含视图、虚拟表或生成列的非标准 session 文件",
+        ));
+    }
+
+    // 校验真实列结构：拒绝任何虚拟/持久化生成列（hidden != 0），并探测 Telethon / Pyrogram 列集
+    let mut has_server_addr = false;
+    let mut has_port = false;
+    let mut has_dc_id = false;
+    let mut has_auth_key = false;
+    {
+        let mut stmt = conn
+            .prepare("PRAGMA table_xinfo(sessions)")
+            .map_err(|_| AppError::bad_request("不支持或已损坏的 session（无法读取列定义）"))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|_| AppError::bad_request("不支持或已损坏的 session（无法读取列定义）"))?;
+        while let Some(r) = rows
+            .next()
+            .map_err(|_| AppError::bad_request("不支持或已损坏的 session（列定义损坏）"))?
+        {
+            let col_name: String = r.get(1).unwrap_or_default();
+            let hidden: i32 = r.get(6).unwrap_or(0);
+            if hidden != 0 {
+                return Err(AppError::bad_request(
+                    "拒绝解析包含隐藏或生成列的非标准 session 文件",
+                ));
+            }
+            match col_name.to_ascii_lowercase().as_str() {
+                "dc_id" => has_dc_id = true,
+                "auth_key" => has_auth_key = true,
+                "server_address" => has_server_addr = true,
+                "port" => has_port = true,
+                _ => {}
+            }
         }
+    }
+    if !has_dc_id || !has_auth_key {
+        return Err(AppError::bad_request("不支持或已损坏的 session（缺少 dc_id 或 auth_key 列）"));
+    }
+
+    // 预检 auth_key 与 server_address 的类型及字节长度，阻止超大 BLOB/TEXT 直接加载进内存触发 OOM
+    let (key_type, key_len): (String, i64) = conn
+        .query_row(
+            "SELECT typeof(auth_key), COALESCE(length(auth_key), 0) FROM sessions LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| AppError::bad_request("不支持或已损坏的 session（缺少 sessions 表或记录）"))?;
+    if key_type != "blob" || key_len != 256 {
+        return Err(AppError::bad_request("session 缺少有效 256 字节登录密钥"));
+    }
+
+    let (dc_id, server_address, port_raw, key_bytes) = if has_server_addr && has_port {
+        let addr_len: i64 = conn
+            .query_row(
+                "SELECT COALESCE(length(server_address), 0) FROM sessions LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if addr_len > 256 {
+            return Err(AppError::bad_request("session 中的服务器地址长度异常"));
+        }
+        conn.query_row(
+            "SELECT dc_id, server_address, port, auth_key FROM sessions LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .map_err(|_| AppError::bad_request("不支持或已损坏的 session（Telethon 记录字段损坏）"))?
+    } else {
+        // Fallback: Pyrogram SQLite schema (`dc_id, auth_key`)
+        let pyro: (i32, Vec<u8>) = conn
+            .query_row("SELECT dc_id, auth_key FROM sessions LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(|_| {
+                AppError::bad_request("不支持或已损坏的 session（缺少 sessions 表或记录）")
+            })?;
+        (pyro.0, default_dc_ip(pyro.0).to_string(), 443, pyro.1)
     };
 
     if !(1..=5).contains(&dc_id) {

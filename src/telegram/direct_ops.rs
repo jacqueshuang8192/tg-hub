@@ -1075,19 +1075,49 @@ where
         );
     }
 
-    if simulate_typing && !cancel.is_cancelled() {
+    let flood_rem = limiter.flood_remaining_secs(account_id);
+    if flood_rem > DIRECT_MAX_INLINE_FLOOD_SECS {
+        return DirectSendOutcome::FloodCooldown {
+            wait_secs: flood_rem,
+            note: format!(
+                "账号仍处于平台限流冷却（剩余 {flood_rem} 秒），跳过输入态交由号池切号接力"
+            ),
+        };
+    }
+
+    if simulate_typing && flood_rem == 0 && !cancel.is_cancelled() {
         let typing_req = tl::functions::messages::SetTyping {
             peer: recipient_peer.into(),
             top_msg_id: None,
             action: tl::enums::SendMessageAction::SendMessageTypingAction,
         };
-        tokio::select! {
+        let typing_res = tokio::select! {
             biased;
             _ = cancel.cancelled() => return DirectSendOutcome::Stopped,
-            _ = tokio::time::timeout(
+            r = tokio::time::timeout(
                 Duration::from_secs(5),
                 sender_client.invoke(&typing_req),
-            ) => {}
+            ) => r,
+        };
+        if let Ok(Err(e)) = typing_res {
+            if let Some(wk) = extract_wait_error(&e) {
+                limiter.defer(account_id, target_key, wk);
+                if let crate::error::WaitKind::FloodWait(secs) = wk {
+                    if secs > DIRECT_MAX_INLINE_FLOOD_SECS {
+                        return DirectSendOutcome::FloodCooldown {
+                            wait_secs: secs,
+                            note: format!(
+                                "输入态触发平台限流 {secs} 秒，该号已进入定时冷却并自动切换其他健康号"
+                            ),
+                        };
+                    }
+                }
+            } else if is_auth_invalid_error(&e)
+                || is_peer_flood_error(&e)
+                || is_account_frozen_error(&e)
+            {
+                return DirectSendOutcome::StopWithReason("失败".into(), safe_invocation_error(&e));
+            }
         }
         let pause_ms = rand::Rng::random_range(&mut rand::rng(), 900u64..=2100u64);
         tokio::select! {

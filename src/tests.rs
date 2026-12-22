@@ -41846,3 +41846,129 @@ async fn test_round253_atomic_account_columns_dialog_claim_and_batch_conn_redact
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round254_session_dos_defense_http2_headers_scheduler_shutdown_and_limiter() {
+    use crate::api::is_csrf_request_allowed;
+    use crate::auth::{extract_token_from_request, resolve_client_ip_key};
+    use crate::error::WaitKind;
+    use crate::models::ScheduledJob;
+    use crate::scheduler::execute_scheduled_job;
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::telegram::limiter::BroadcastLimiter;
+    use crate::telegram::session::read_telethon_session;
+    use axum::body::Body;
+    use axum::http::{HeaderMap, HeaderValue, Method, Request, header};
+    use std::sync::Arc;
+
+    let tmp = std::env::temp_dir().join(format!("tg_r254_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+    // 1. Malicious recursive VIEW `.session` is rejected instantly without CPU hang
+    let view_sess = tmp.join("evil_view.session");
+    {
+        let conn = rusqlite::Connection::open(&view_sess).expect("create sqlite");
+        conn.execute_batch(
+            "CREATE VIEW sessions AS WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r) \
+             SELECT 1 AS dc_id, '149.154.167.51' AS server_address, 443 AS port, zeroblob(256) AS auth_key \
+             FROM r WHERE x < 0;",
+        )
+        .expect("create view");
+    }
+    assert!(read_telethon_session(&view_sess).is_err());
+
+    // 2. Malicious GENERATED ALWAYS AS (zeroblob(1GB)) VIRTUAL `.session` is rejected without OOM
+    let gen_sess = tmp.join("evil_gen.session");
+    {
+        let conn = rusqlite::Connection::open(&gen_sess).expect("create sqlite");
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                dc_id INTEGER,
+                server_address TEXT,
+                port INTEGER,
+                auth_key BLOB GENERATED ALWAYS AS (zeroblob(1000000000)) VIRTUAL
+             );
+             INSERT INTO sessions(dc_id, server_address, port) VALUES (2, '149.154.167.51', 443);",
+        )
+        .expect("create generated table");
+    }
+    assert!(read_telethon_session(&gen_sess).is_err());
+
+    // 3. Multi-header HTTP/2 X-Forwarded-For, X-Forwarded-Host, and Cookie handling
+    let mut xff_hdrs = HeaderMap::new();
+    xff_hdrs.append("x-forwarded-for", HeaderValue::from_static("1.1.1.1"));
+    xff_hdrs.append("x-forwarded-for", HeaderValue::from_static("203.0.113.42"));
+    assert_eq!(resolve_client_ip_key(&xff_hdrs, None, true), "203.0.113.42");
+
+    let mut csrf_hdrs = HeaderMap::new();
+    csrf_hdrs.insert(header::HOST, HeaderValue::from_static("internal:8080"));
+    csrf_hdrs.append("x-forwarded-host", HeaderValue::from_static("evil.example"));
+    csrf_hdrs.append("x-forwarded-host", HeaderValue::from_static("real.example"));
+    csrf_hdrs.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
+    assert!(!is_csrf_request_allowed(&Method::POST, &csrf_hdrs, true));
+    csrf_hdrs.insert(header::ORIGIN, HeaderValue::from_static("https://real.example"));
+    assert!(is_csrf_request_allowed(&Method::POST, &csrf_hdrs, true));
+
+    let req = Request::builder()
+        .uri("/api/accounts")
+        .header(header::COOKIE, "theme=dark")
+        .header(header::COOKIE, "tg_panel_token=http2_multi_frame_jwt")
+        .body(Body::empty())
+        .expect("build req");
+    assert_eq!(
+        extract_token_from_request(&req).as_deref(),
+        Some("http2_multi_frame_jwt")
+    );
+
+    // 4. execute_scheduled_job during shutdown does NOT disable due `once` job or burn `last_run_at`
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .expect("open storage"),
+    );
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx,
+    );
+    let job = ScheduledJob {
+        id: "sched_r254_once".into(),
+        name: "R254 Once Job".into(),
+        job_type: "login_check".into(),
+        schedule_kind: "once".into(),
+        daily_time: String::new(),
+        run_at: "2020-01-01 00:00".into(),
+        enabled: true,
+        payload: serde_json::json!({ "account_ids": [] }),
+        last_run_at: String::new(),
+        last_status: String::new(),
+        created_at: "2026-01-01 00:00:00".into(),
+        updated_at: "2026-01-01 00:00:00".into(),
+    };
+    storage.upsert_scheduled_job(&job).expect("upsert job");
+    tasks.begin_shutdown();
+    let exec_res = execute_scheduled_job(&job, &storage, &tasks, false);
+    assert!(exec_res.is_err());
+    let saved = storage
+        .get_scheduled_job("sched_r254_once")
+        .expect("get job")
+        .expect("exists");
+    assert!(saved.enabled, "once job must NOT be disabled during shutdown");
+    assert!(saved.last_run_at.is_empty(), "last_run_at must NOT be burned during shutdown");
+
+    // 5. BroadcastLimiter::flood_remaining_secs reports active account-level FloodWait
+    let limiter = BroadcastLimiter::new();
+    assert_eq!(limiter.flood_remaining_secs("acc_r254"), 0);
+    limiter.defer("acc_r254", "tgt", WaitKind::FloodWait(45));
+    let rem = limiter.flood_remaining_secs("acc_r254");
+    assert!(rem >= 40 && rem <= 46, "expected ~45s flood remaining, got {rem}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

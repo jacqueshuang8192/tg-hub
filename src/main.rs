@@ -48,7 +48,15 @@ async fn main() -> anyhow::Result<()> {
     // 2. 加载环境变量配置并确保数据目录及子目录就绪
     let cfg = AppConfig::load()?;
 
-    // 3. 初始化双引擎持久化层（按 DATABASE_URL 自动选择 MySQL 或内置 SQLite）
+    // 3. 优先绑定监听端口，再打开数据库并执行崩溃恢复，彻底防止重复启动端口冲突（EADDRINUSE）误将在线实例的运行中任务改写为已中断
+    let addr: SocketAddr = if cfg.host.contains(':') && !cfg.host.starts_with('[') {
+        format!("[{}]:{}", cfg.host, cfg.port).parse()?
+    } else {
+        format!("{}:{}", cfg.host, cfg.port).parse()?
+    };
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+
+    // 4. 初始化双引擎持久化层（按 DATABASE_URL 自动选择 MySQL 或内置 SQLite）
     let storage = Arc::new(Storage::open_from_config(&cfg)?);
     // 结合数据库已保存密码哈希判断是否仍在使用默认密码，避免在线改密后重启误报
     if crate::auth::is_using_default_password(&cfg, &storage) {
@@ -56,11 +64,11 @@ async fn main() -> anyhow::Result<()> {
             "当前正在使用默认管理员密码（'admin123'），生产公网部署请设置 ADMIN_PASSWORD 或在线修改密码！"
         );
     }
-    // 读取全局令牌版本号，用于修改密码后立即令所有旧 JWT 会话失效
-    let token_version = Arc::new(AtomicI64::new(storage.get_token_version().unwrap_or(1)));
+    // 严格 fail-closed 读取全局令牌版本号，严禁查库异常时静默回落 1 复活已吊销旧 JWT
+    let token_version = Arc::new(AtomicI64::new(storage.get_token_version()?));
 
-    // 4. 构建跨请求共享的运行时组件
-    let (sse_tx, _) = broadcast::channel(512);
+    // 5. 构建跨请求共享的运行时组件
+    let (sse_tx, _) = broadcast::channel(520);
     let phone_logins = Arc::new(PhoneLoginManager::new());
     let login_limiter = Arc::new(LoginRateLimiter::new());
     let history_pool = Arc::new(HistoryClientPool::new());
@@ -71,7 +79,6 @@ async fn main() -> anyhow::Result<()> {
         sse_tx.clone(),
     );
 
-    // 5. 先绑定监听端口再启动后台调度与自动续跑，避免端口冲突启动失败时误清空常驻任务待续跑队列
     let shutdown_cancel = CancellationToken::new();
     let state = AppState {
         config: cfg.clone(),
@@ -87,12 +94,6 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let app = build_router(state);
-    let addr: SocketAddr = if cfg.host.contains(':') && !cfg.host.starts_with('[') {
-        format!("[{}]:{}", cfg.host, cfg.port).parse()?
-    } else {
-        format!("{}:{}", cfg.host, cfg.port).parse()?
-    };
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     info!(
         "tg-panel-rs v{} 正在监听 http://{} (数据目录={}, 存储引擎={})",
         env!("CARGO_PKG_VERSION"),
@@ -101,7 +102,7 @@ async fn main() -> anyhow::Result<()> {
         cfg.db_backend_label()
     );
 
-    // 6. 端口绑定成功后启动后台常驻调度器（定时任务、待自毁队列、缓存与连接清理）与常驻任务错峰自动续跑
+    // 6. 端口绑定与存储就绪后启动后台常驻调度器（定时任务、待自毁队列、缓存与连接清理）与常驻任务错峰自动续跑
     let scheduler_handle = spawn_scheduler(
         cfg.clone(),
         Arc::clone(&storage),
@@ -112,39 +113,57 @@ async fn main() -> anyhow::Result<()> {
     );
     tasks.spawn_boot_auto_resume(shutdown_cancel.clone());
 
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal(
-        Arc::clone(&tasks),
-        shutdown_cancel.clone(),
-    ))
-    .await?;
+    let serve_tasks = Arc::clone(&tasks);
+    let serve_cancel = shutdown_cancel.clone();
+    let mut serve_handle = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_signal(serve_tasks, serve_cancel))
+        .await
+    });
 
-    // HTTP 服务已停止接收新请求且在线 SSE 已断开，此时捕获全部常驻任务并有序等待任务与调度器完成断点/待自毁回队落盘
-    let running_count = tasks.running_ids().len();
-    let captured_resident = tasks.capture_resident_tasks_for_auto_resume();
-    if !captured_resident.is_empty() {
-        info!(
-            "已登记 {} 个常驻任务，下次容器启动将按设置自动续跑。",
-            captured_resident.len()
-        );
+    tokio::select! {
+        res = &mut serve_handle => {
+            // 非信号触发的 HTTP 服务异常退出：立即闭锁并停止后台任务，避免泄漏
+            tasks.begin_shutdown();
+            let _ = tasks.capture_resident_tasks_for_auto_resume();
+            tasks.stop_all();
+            shutdown_cancel.cancel();
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Err(e.into()),
+                Err(e) => return Err(anyhow::anyhow!("HTTP 服务任务异常终止: {e}")),
+            }
+        }
+        _ = shutdown_cancel.cancelled() => {
+            // 退出信号已立即登记常驻任务并广播 stop_all；对 HTTP 优雅排水设 3 秒上限，
+            // 防止慢上传/代理测速/媒体下载阻塞停机，确保在 Docker 10s SIGKILL 窗口内完成断点落盘与 WAL checkpoint
+            match tokio::time::timeout(std::time::Duration::from_secs(3), &mut serve_handle).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(e))) => warn!("HTTP 服务优雅停机返回错误: {e}"),
+                Ok(Err(e)) => warn!("HTTP 服务任务异常结束: {e}"),
+                Err(_) => {
+                    warn!("HTTP 连接排水超过 3 秒，强制中止残留 HTTP 连接以保障后台任务断点与 WAL 落盘");
+                    serve_handle.abort();
+                }
+            }
+        }
     }
-    info!("收到退出信号，正在停止 {running_count} 个运行中任务并等待断点落盘...");
-    tasks.stop_all();
+
     let _ = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(1),
         phone_logins.clear_all(),
     )
     .await;
     let remaining = tasks
-        .wait_all_stopped(std::time::Duration::from_secs(10))
+        .wait_all_stopped(std::time::Duration::from_secs(4))
         .await;
     // 等待调度器及其进行中的待自毁回队任务收尾，避免进程直接退出丢失未撤回队列条目
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), scheduler_handle).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), scheduler_handle).await;
     let _ = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(1),
         history_pool.clear_all(),
     )
     .await;
@@ -161,8 +180,8 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 监听系统退出信号（Ctrl+C / SIGTERM）：立即闭锁任务启动门闩并取消 `shutdown_cancel`，
-/// 让 Axum 立刻停止接收新 HTTP 请求并断开 SSE，再由主流程统一收尾后台任务与连接池。
+/// 监听系统退出信号（Ctrl+C / SIGTERM）：立即闭锁任务启动门闩、登记常驻任务并广播停止信号，
+/// 随后取消 `shutdown_cancel` 让 Axum 立刻停止接收新请求并进入有界排水阶段，不因慢 HTTP 请求延迟停机收尾。
 async fn shutdown_signal(tasks: Arc<TaskManager>, shutdown_cancel: CancellationToken) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -190,5 +209,15 @@ async fn shutdown_signal(tasks: Arc<TaskManager>, shutdown_cancel: CancellationT
     }
 
     tasks.begin_shutdown();
+    let running_count = tasks.running_ids().len();
+    let captured_resident = tasks.capture_resident_tasks_for_auto_resume();
+    if !captured_resident.is_empty() {
+        info!(
+            "已登记 {} 个常驻任务，下次容器启动将按设置自动续跑。",
+            captured_resident.len()
+        );
+    }
+    info!("收到退出信号，正在停止 {running_count} 个运行中任务并等待断点落盘...");
+    tasks.stop_all();
     shutdown_cancel.cancel();
 }

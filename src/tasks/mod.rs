@@ -195,6 +195,11 @@ impl TaskManager {
         self.shutting_down.store(true, Ordering::Release);
     }
 
+    /// 返回当前任务调度中心是否已进入优雅停机阶段。
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
     /// 将批量安全加固使用的 2FA 密码暂存于进程内存并返回短期随机令牌（绝不写入数据库，上限 64 条，到期或移除时自动清零）。
     pub fn store_ephemeral_twofa_secret(&self, current_pw: String, new_pw: String) -> String {
         let mut map = self.twofa_secrets.lock().unwrap_or_else(|e| e.into_inner());
@@ -378,6 +383,12 @@ impl TaskManager {
                     }
                 })
                 .await;
+                // 若在 resume_task 期间触发优雅停机且该任务尚未成功进入 running，保留其在 pending_boot_resume 中供下次重启续跑且不误报失败告警
+                if (cancel.is_cancelled() || mgr.is_shutting_down())
+                    && !matches!(step_outcome, Ok(Ok(Some(_))))
+                {
+                    break;
+                }
                 match step_outcome {
                     Ok(Ok(Some(name))) => resumed_names.push(name),
                     Ok(Ok(None)) => {}

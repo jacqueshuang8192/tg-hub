@@ -447,11 +447,14 @@ pub fn is_csrf_request_allowed(method: &Method, headers: &HeaderMap, trust_proxy
             return true;
         }
         if trust_proxy {
-            // 与 X-Forwarded-For 保持一致：取反代在最右侧追加的非空 Host，防止客户端伪造左侧 X-Forwarded-Host 绕过同源校验
+            // 与 X-Forwarded-For 保持一致：逆序遍历多帧 X-Forwarded-Host，仅取最右侧反代追加的非空 Host，
+            // 防止客户端伪造首个 X-Forwarded-Host 绕过同源 CSRF 校验
             if let Some(xfh) = headers
-                .get("x-forwarded-host")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.rsplit(',').find(|part| !part.trim().is_empty()))
+                .get_all("x-forwarded-host")
+                .iter()
+                .rev()
+                .filter_map(|v| v.to_str().ok())
+                .find_map(|s| s.rsplit(',').find(|part| !part.trim().is_empty()))
             {
                 if origin_matches_host(src, xfh) {
                     return true;

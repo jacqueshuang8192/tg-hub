@@ -150,17 +150,20 @@ pub fn resolve_client_ip_key(
 ) -> String {
     let peer_is_trusted_proxy = peer_addr.map(|a| is_trusted_proxy_peer(a.ip())).unwrap_or(true);
     if trust_proxy && peer_is_trusted_proxy {
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            if let Some(last) = xff
-                .rsplit(',')
-                .find_map(sanitize_forwarded_ip_token)
-            {
-                return last;
+        // 逆序遍历全部同名转发头（兼容 HTTP/2 多帧重复 X-Forwarded-For / X-Real-IP 头），
+        // 严格读取最右侧由可信反代追加的合法 IP，防止客户端伪造首个转发头绕过登录防爆破限流。
+        for hv in headers.get_all("x-forwarded-for").iter().rev() {
+            if let Ok(xff) = hv.to_str() {
+                if let Some(last) = xff.rsplit(',').find_map(sanitize_forwarded_ip_token) {
+                    return last;
+                }
             }
         }
-        if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-            if let Some(clean) = sanitize_forwarded_ip_token(xri) {
-                return clean;
+        for hv in headers.get_all("x-real-ip").iter().rev() {
+            if let Ok(xri) = hv.to_str() {
+                if let Some(clean) = sanitize_forwarded_ip_token(xri) {
+                    return clean;
+                }
             }
         }
     }
@@ -581,13 +584,16 @@ pub fn extract_token_from_request(req: &Request) -> Option<String> {
         return Some(t.to_string());
     }
 
-    // 2. Cookie header
-    if let Some(cookie_hdr) = req.headers().get(header::COOKIE).and_then(|v| v.to_str().ok()) {
-        for part in cookie_hdr.split(';') {
-            let trimmed = part.trim();
-            if let Some(val) = trimmed.strip_prefix(&format!("{AUTH_COOKIE_NAME}=")) {
-                if !val.is_empty() {
-                    return Some(val.to_string());
+    // 2. Cookie header（遍历全部 Cookie 头帧以兼容 HTTP/2 RFC 9113 多 cookie 头拆分）
+    let cookie_prefix = format!("{AUTH_COOKIE_NAME}=");
+    for hv in req.headers().get_all(header::COOKIE) {
+        if let Ok(cookie_hdr) = hv.to_str() {
+            for part in cookie_hdr.split(';') {
+                let trimmed = part.trim();
+                if let Some(val) = trimmed.strip_prefix(&cookie_prefix) {
+                    if !val.is_empty() {
+                        return Some(val.to_string());
+                    }
                 }
             }
         }

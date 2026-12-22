@@ -551,6 +551,10 @@ pub fn spawn_scheduler(
             }
             phone_logins.cleanup_expired().await;
 
+            if cancel.is_cancelled() || tasks.is_shutting_down() {
+                break;
+            }
+
             // 1.5 消费持久化队列中已到期的群发定时自毁撤回（跨容器重启不丢失；停机时未处理条目自动回队；单批次串行防重叠）
             if auto_delete_running
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -680,6 +684,16 @@ pub fn spawn_scheduler(
                             );
                             continue;
                         };
+                        let flood_rem = tasks_del.limiter.flood_remaining_secs(&acc.id);
+                        if flood_rem > 0 {
+                            // 账号正处于活跃 FloodWait 冷却期：无损顺延至冷却结束后再撤回，不消耗 retries 且不顶着限流继续发 RPC
+                            let mut deferred = item.clone();
+                            deferred.delete_at_ts = chrono::Utc::now()
+                                .timestamp()
+                                .saturating_add(flood_rem.saturating_add(5) as i64);
+                            enqueue_auto_delete_async(&st_del, deferred).await;
+                            continue;
+                        }
                         let lease_opt = tokio::select! {
                             biased;
                             _ = cancel_del.cancelled() => {
@@ -842,16 +856,24 @@ pub fn spawn_scheduler(
                 }
             }
 
+            if cancel.is_cancelled() || tasks.is_shutting_down() {
+                break;
+            }
+
             // 2. Check due scheduled jobs (offloaded to blocking pool so MySQL/SQLite scans never stall Tokio)
             {
                 let st_jobs = Arc::clone(&storage);
                 let tasks_jobs = Arc::clone(&tasks);
+                let cancel_jobs = cancel.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     if let Ok(jobs) = st_jobs.list_scheduled_jobs() {
                         let now_dt = Local::now().naive_local();
                         let today_str = now_dt.format("%Y-%m-%d").to_string();
                         let now_hm = now_dt.format("%H:%M").to_string();
                         for job in jobs {
+                            if cancel_jobs.is_cancelled() || tasks_jobs.is_shutting_down() {
+                                break;
+                            }
                             if !job.enabled {
                                 continue;
                             }
@@ -862,6 +884,10 @@ pub fn spawn_scheduler(
                     }
                 })
                 .await;
+            }
+
+            if cancel.is_cancelled() || tasks.is_shutting_down() {
+                break;
             }
 
             // 2.5 每 5 分钟巡检临时双向受限已到期的账号，自动拉起 @SpamBot 复检恢复健康态
@@ -927,6 +953,10 @@ pub fn spawn_scheduler(
                 for id in triggered_ids {
                     expiry_recheck_cooldown.insert(id, now_inst);
                 }
+            }
+
+            if cancel.is_cancelled() || tasks.is_shutting_down() {
+                break;
             }
 
             // 3. 每小时在后台阻塞线程池异步执行在用素材保护清理与历史日志裁剪（不阻塞 20s 调度主循环，且防重叠）
@@ -1012,12 +1042,24 @@ pub fn spawn_scheduler(
                 });
             }
 
+            if cancel.is_cancelled() || tasks.is_shutting_down() {
+                break;
+            }
+
             // 4–5. 每日定时自动备份与运营战报检查（卸载至阻塞线程池读取 settings/meta，避免阻塞 Tokio 调度线程）
             let st_daily = Arc::clone(&storage);
+            let tasks_daily = Arc::clone(&tasks);
+            let cancel_daily = cancel.clone();
             let daily_tick = tokio::task::spawn_blocking(move || {
+                if cancel_daily.is_cancelled() || tasks_daily.is_shutting_down() {
+                    return None;
+                }
                 let Ok(settings) = st_daily.get_settings() else {
                     return None;
                 };
+                if cancel_daily.is_cancelled() || tasks_daily.is_shutting_down() {
+                    return None;
+                }
                 let now_dt = Local::now().naive_local();
                 let today_str = now_dt.format("%Y-%m-%d").to_string();
 
@@ -1163,16 +1205,25 @@ pub fn spawn_scheduler(
                 }
 
                 // 6. 每 60 秒巡检到期的客服会话回访提醒（follow_up_at），支持幂等去重、告警推送与出站 JSON 事件
-                if last_followup_check
-                    .map(|t| t.elapsed() >= Duration::from_secs(60))
-                    .unwrap_or(true)
+                if !cancel.is_cancelled()
+                    && !tasks.is_shutting_down()
+                    && last_followup_check
+                        .map(|t| t.elapsed() >= Duration::from_secs(60))
+                        .unwrap_or(true)
                 {
                     last_followup_check = Some(Instant::now());
                     let st_fu = Arc::clone(&storage);
                     let tasks_fu = Arc::clone(&tasks);
+                    let cancel_fu = cancel.clone();
                     let sets_fu = settings.clone();
                     let _ = tokio::task::spawn_blocking(move || {
+                        if cancel_fu.is_cancelled() || tasks_fu.is_shutting_down() {
+                            return;
+                        }
                         if let Ok(notes) = st_fu.list_dialog_notes(None) {
+                            if cancel_fu.is_cancelled() || tasks_fu.is_shutting_down() {
+                                return;
+                            }
                             let now_dt = Local::now().naive_local();
                             let mut notified: HashSet<String> = st_fu
                                 .get_meta_value("notified_follow_ups_json")
@@ -1792,6 +1843,9 @@ pub(crate) fn execute_scheduled_job(
     // - 自动定时触发（manual == false）必须确认计划未被删除、仍启用且仍到期，杜绝陈旧快照导致重复触发或已停用计划误执行；
     // - 手动试跑（manual == true）优先采用最新已落盘配置（兼容单元测试直接传入未落盘内存结构）。
     let active_job: ScheduledJob = if !manual {
+        if tasks.is_shutting_down() {
+            return Err("服务正在关闭，定时任务已顺延至下次启动执行".to_string());
+        }
         let fresh = storage
             .get_scheduled_job(&job.id)
             .map_err(|e| format!("读取定时计划最新状态失败: {e}"))?
@@ -2204,6 +2258,10 @@ pub(crate) fn execute_scheduled_job(
             Ok(msg)
         }
         Err(e) => {
+            if !manual && tasks.is_shutting_down() {
+                // 停机门闩导致的启动拒绝绝不标记 last_run_at 或禁用 once 计划，避免重启后永久丢失当日/单次任务
+                return Err("服务正在关闭，定时任务已顺延至下次启动执行".to_string());
+            }
             let err_msg = format!("触发失败: {e}");
             warn!("scheduled job '{}' failed: {}", job.name, err_msg);
             if manual {

@@ -1996,7 +1996,16 @@ impl PhoneLoginManager {
             )
             .await
             {
-                Ok(Ok(auth)) => extract_authorized_user(&guard.managed.client, auth).await?,
+                Ok(Ok(auth)) => match extract_authorized_user(&guard.managed.client, auth).await {
+                    Ok(u) => u,
+                    Err(e) => {
+                        // auth.CheckPassword 已经在 Telegram 远端成功完成，即使后续拉取资料超时也必须立刻回收登录槽位防止泄漏
+                        guard.completed = true;
+                        drop(guard);
+                        self.sessions.lock().await.remove(login_id);
+                        return Err(e);
+                    }
+                },
                 Ok(Err(InvocationError::Rpc(rpc))) if rpc.name == "PASSWORD_HASH_INVALID" => {
                     return Err(AppError::bad_request("两步验证密码不正确，请重新输入。"));
                 }

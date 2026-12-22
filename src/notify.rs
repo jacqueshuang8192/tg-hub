@@ -275,11 +275,12 @@ impl reqwest::dns::Resolve for SsrfSafeDnsResolver {
     }
 }
 
-/// 返回进程级复用的直连 HTTP 客户端（禁用自动重定向防止 302 跳转内网 SSRF；注入防 DNS 重绑定解析器；设置 30 秒兜底超时）。
+/// 返回进程级复用的直连 HTTP 客户端（禁用环境代理与自动重定向防止绕过 SSRF 解析器或 302 跳转内网；注入防 DNS 重绑定解析器；设置 30 秒兜底超时）。
 fn shared_direct_client() -> AppResult<reqwest::Client> {
     static DIRECT_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     match DIRECT_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .dns_resolver(Arc::new(SsrfSafeDnsResolver))
@@ -377,7 +378,10 @@ pub(crate) fn build_telegram_bot_client(settings: &AppSettings) -> AppResult<req
         let mut p = reqwest::Proxy::all(&proxy_url)
             .map_err(|e| AppError::bad_request(format!("全局代理配置无法用于外部请求: {e}")))?;
         if !proxy_cfg.username.is_empty() || !proxy_cfg.password.is_empty() {
-            p = p.basic_auth(&proxy_cfg.username, &proxy_cfg.password);
+            // hyper-util 对 proxy basic_auth 凭证执行 percent_decode，必须先将字面 '%' 转义为 '%25' 防止含 %XX 密码损坏
+            let escaped_user = crate::config::escape_url_userinfo_percent(&proxy_cfg.username);
+            let escaped_pass = crate::config::escape_url_userinfo_percent(&proxy_cfg.password);
+            p = p.basic_auth(&escaped_user, &escaped_pass);
         }
         let c = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
