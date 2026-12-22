@@ -1389,6 +1389,21 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// 仅定向更新定时计划的 `last_status` 与 `updated_at`（用于手动试跑，绝不覆盖并发自动调度写入的 `last_run_at` 或 `enabled`）。
+    pub fn update_scheduled_job_last_status(
+        &self,
+        id: &str,
+        last_status: &str,
+        updated_at: &str,
+    ) -> AppResult<()> {
+        let conn = self.db_conn();
+        conn.execute(
+            "UPDATE scheduled_jobs SET last_status = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, last_status, updated_at],
+        )?;
+        Ok(())
+    }
+
     // ---------- Accounts ----------
 
     pub fn list_accounts(&self) -> AppResult<Vec<AccountRecord>> {
@@ -2382,6 +2397,47 @@ impl SqliteStore {
             )
             .optional()?;
         Ok(res)
+    }
+
+    /// 原子仅更新启用中子账号的密码哈希（及可选递增 `token_version`），绝不覆盖并发管理修改的 `role`/`allowed_tags`/`enabled`，也绝不复活已删除或禁用账号。
+    pub fn change_panel_user_password_atomic(
+        &self,
+        id: &str,
+        new_password_hash: &str,
+        updated_at: &str,
+        bump_token_version: bool,
+    ) -> AppResult<Option<PanelUser>> {
+        let conn = self.db_conn();
+        let affected = if bump_token_version {
+            conn.execute(
+                "UPDATE panel_users
+                 SET password_hash = ?1,
+                     token_version = CASE WHEN COALESCE(token_version, 1) < 1 THEN 2 ELSE token_version + 1 END,
+                     updated_at = ?2
+                 WHERE id = ?3 AND enabled = 1",
+                params![new_password_hash, updated_at, id],
+            )?
+        } else {
+            conn.execute(
+                "UPDATE panel_users
+                 SET password_hash = ?1, updated_at = ?2
+                 WHERE id = ?3 AND enabled = 1",
+                params![new_password_hash, updated_at, id],
+            )?
+        };
+        if affected == 0 {
+            return Ok(None);
+        }
+        let row = conn
+            .query_row(
+                "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at,
+                        COALESCE(token_version, 1), COALESCE(allowed_tags_json, '[]')
+                 FROM panel_users WHERE id = ?1 AND enabled = 1",
+                params![id],
+                map_panel_user_row,
+            )
+            .optional()?;
+        Ok(row)
     }
 
     pub fn delete_panel_user(&self, id: &str) -> AppResult<bool> {

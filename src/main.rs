@@ -71,20 +71,8 @@ async fn main() -> anyhow::Result<()> {
         sse_tx.clone(),
     );
 
-    // 5. 启动后台常驻调度器（定时任务、日志/媒体缓存定期清理、空闲连接与过期登录态回收）
+    // 5. 先绑定监听端口再启动后台调度与自动续跑，避免端口冲突启动失败时误清空常驻任务待续跑队列
     let shutdown_cancel = CancellationToken::new();
-    spawn_scheduler(
-        cfg.clone(),
-        Arc::clone(&storage),
-        Arc::clone(&tasks),
-        Arc::clone(&history_pool),
-        Arc::clone(&phone_logins),
-        shutdown_cancel.clone(),
-    );
-    // 5.5 若上次停机前存在运行中的 7×24 常驻任务，按设置错峰自动恢复
-    tasks.spawn_boot_auto_resume(shutdown_cancel.clone());
-
-    // 6. 装配 Axum 路由并绑定监听地址
     let state = AppState {
         config: cfg.clone(),
         storage: Arc::clone(&storage),
@@ -104,6 +92,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         format!("{}:{}", cfg.host, cfg.port).parse()?
     };
+    let listener = tokio::net::TcpListener::bind(addr).await?;
     info!(
         "tg-panel-rs v{} 正在监听 http://{} (数据目录={}, 存储引擎={})",
         env!("CARGO_PKG_VERSION"),
@@ -112,33 +101,69 @@ async fn main() -> anyhow::Result<()> {
         cfg.db_backend_label()
     );
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    // 6. 端口绑定成功后启动后台常驻调度器（定时任务、待自毁队列、缓存与连接清理）与常驻任务错峰自动续跑
+    let scheduler_handle = spawn_scheduler(
+        cfg.clone(),
+        Arc::clone(&storage),
+        Arc::clone(&tasks),
+        Arc::clone(&history_pool),
+        Arc::clone(&phone_logins),
+        shutdown_cancel.clone(),
+    );
+    tasks.spawn_boot_auto_resume(shutdown_cancel.clone());
+
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal(
-        tasks,
-        history_pool,
-        phone_logins,
-        shutdown_cancel,
+        Arc::clone(&tasks),
+        shutdown_cancel.clone(),
     ))
     .await?;
 
-    // 在 HTTP 服务与所有 SSE 长连接彻底关闭后再执行最终 SQLite WAL 截断落盘，保证数据零丢失
+    // HTTP 服务已停止接收新请求且在线 SSE 已断开，此时捕获全部常驻任务并有序等待任务与调度器完成断点/待自毁回队落盘
+    let running_count = tasks.running_ids().len();
+    let captured_resident = tasks.capture_resident_tasks_for_auto_resume();
+    if !captured_resident.is_empty() {
+        info!(
+            "已登记 {} 个常驻任务，下次容器启动将按设置自动续跑。",
+            captured_resident.len()
+        );
+    }
+    info!("收到退出信号，正在停止 {running_count} 个运行中任务并等待断点落盘...");
+    tasks.stop_all();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        phone_logins.clear_all(),
+    )
+    .await;
+    let remaining = tasks
+        .wait_all_stopped(std::time::Duration::from_secs(10))
+        .await;
+    // 等待调度器及其进行中的待自毁回队任务收尾，避免进程直接退出丢失未撤回队列条目
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), scheduler_handle).await;
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        history_pool.clear_all(),
+    )
+    .await;
+    if remaining == 0 {
+        info!("全部运行中任务已安全停止并保存断点。");
+    } else {
+        warn!("优雅停机超时，仍有 {remaining} 个任务处于收尾阶段。");
+    }
+
+    // 在 HTTP 服务、后台任务与调度器彻底收尾后再执行最终 SQLite WAL 截断落盘，保证数据零丢失
     let storage_for_wal = Arc::clone(&storage);
     let _ = tokio::task::spawn_blocking(move || storage_for_wal.checkpoint_wal()).await;
 
     Ok(())
 }
 
-/// 监听系统退出信号（Ctrl+C / SIGTERM），先通知调度器与在线 SSE 退出，再优雅终止后台任务并释放连接池。
-async fn shutdown_signal(
-    tasks: Arc<TaskManager>,
-    history_pool: Arc<HistoryClientPool>,
-    phone_logins: Arc<PhoneLoginManager>,
-    shutdown_cancel: CancellationToken,
-) {
+/// 监听系统退出信号（Ctrl+C / SIGTERM）：立即闭锁任务启动门闩并取消 `shutdown_cancel`，
+/// 让 Axum 立刻停止接收新 HTTP 请求并断开 SSE，再由主流程统一收尾后台任务与连接池。
+async fn shutdown_signal(tasks: Arc<TaskManager>, shutdown_cancel: CancellationToken) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -164,36 +189,6 @@ async fn shutdown_signal(
         _ = terminate => {},
     }
 
-    // 先通知后台定时调度器与所有活跃 SSE 长连接立即退出，避免 Axum 优雅停机被浏览器 SSE 挂死至 SIGKILL
+    tasks.begin_shutdown();
     shutdown_cancel.cancel();
-
-    let running_count = tasks.running_ids().len();
-    let captured_resident = tasks.capture_resident_tasks_for_auto_resume();
-    if !captured_resident.is_empty() {
-        info!(
-            "已登记 {} 个常驻任务，下次容器启动将按设置自动续跑。",
-            captured_resident.len()
-        );
-    }
-    info!("收到退出信号，正在停止 {running_count} 个运行中任务并等待断点落盘...");
-    // 立即广播任务取消信号并等待全部后台任务先完成断点落盘，再释放底层 Telegram 会话池
-    tasks.stop_all();
-    let _ = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        phone_logins.clear_all(),
-    )
-    .await;
-    let remaining = tasks
-        .wait_all_stopped(std::time::Duration::from_secs(10))
-        .await;
-    let _ = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        history_pool.clear_all(),
-    )
-    .await;
-    if remaining == 0 {
-        info!("全部运行中任务已安全停止并保存断点。");
-    } else {
-        warn!("优雅停机超时，仍有 {remaining} 个任务处于收尾阶段。");
-    }
 }

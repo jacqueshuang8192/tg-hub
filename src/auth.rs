@@ -120,35 +120,47 @@ fn sanitize_forwarded_ip_token(raw: &str) -> Option<String> {
     if let Ok(sa) = trimmed.parse::<SocketAddr>() {
         return Some(sa.ip().to_string());
     }
-    let clean: String = trimmed
-        .chars()
-        .filter(|c| !c.is_control() && !c.is_whitespace())
-        .take(64)
-        .collect();
-    if clean.is_empty() { None } else { Some(clean) }
+    // 严格拒绝非 IP 任意伪造字符串，防止攻击者构造无限随机限流键绕过防爆破锁定
+    None
+}
+
+fn is_trusted_proxy_peer(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                mapped.is_loopback() || mapped.is_private() || mapped.is_link_local()
+            } else {
+                let seg0 = v6.segments()[0];
+                v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+            }
+        }
+    }
 }
 
 /// 根据配置与对端 TCP 地址解析限流客户端键：
-/// - 仅在 `trust_proxy == true` 时读取反代转发头：优先信任反代覆盖写入的 `X-Real-IP`，
-///   否则取 `X-Forwarded-For` 最右侧由可信反代追加的真实对端 IP，防止客户端伪造左侧 XFF 绕过登录防爆破限流；
-/// - 未开启 `trust_proxy` 时始终使用内核提供的真实 TCP 对端 IP。
+/// - 仅在 `trust_proxy == true` 且直连对端为可信内网/本机反代（或单元测试未传 peer_addr）时读取转发头；
+/// - 优先取 `X-Forwarded-For` 最右侧由可信反代追加的合法 IP（防止在仅追加 XFF 的 Caddy/Traefik/ALB/Cloudflare 反代后伪造 `X-Real-IP` 绕过防爆破），
+///   仅当缺少合法 XFF 时再回退 `X-Real-IP`；
+/// - 未开启 `trust_proxy`、直连来自公网直达或转发头无效时，始终使用内核提供的真实 TCP 对端 IP。
 pub fn resolve_client_ip_key(
     headers: &HeaderMap,
     peer_addr: Option<SocketAddr>,
     trust_proxy: bool,
 ) -> String {
-    if trust_proxy {
-        if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-            if let Some(clean) = sanitize_forwarded_ip_token(xri) {
-                return clean;
-            }
-        }
+    let peer_is_trusted_proxy = peer_addr.map(|a| is_trusted_proxy_peer(a.ip())).unwrap_or(true);
+    if trust_proxy && peer_is_trusted_proxy {
         if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
             if let Some(last) = xff
                 .rsplit(',')
                 .find_map(sanitize_forwarded_ip_token)
             {
                 return last;
+            }
+        }
+        if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+            if let Some(clean) = sanitize_forwarded_ip_token(xri) {
+                return clean;
             }
         }
     }
@@ -706,9 +718,9 @@ pub async fn require_auth_middleware(
         return AppError::unauthorized("未登录或登录已过期，请重新登录").into_response();
     };
 
-    // 按主体分别校验令牌版本：主管理员校验全局 token_version；子账号校验自身 panel_users.token_version，互不误伤
-    let is_primary_admin =
-        constant_time_eq(claims.sub.trim().as_bytes(), state.config.admin_username.as_bytes());
+    // 按主体分别校验令牌版本：主管理员须同时满足 sub 匹配且 claims.role == "admin"，防止重名或配置变更导致子账号 JWT 提权为主管理员
+    let is_primary_admin = claims.role == "admin"
+        && constant_time_eq(claims.sub.trim().as_bytes(), state.config.admin_username.as_bytes());
     let (effective_role, allowed_tags) = if is_primary_admin {
         let expected_ver = state.token_version.load(Ordering::Acquire);
         if claims.ver != expected_ver {
@@ -954,9 +966,18 @@ pub async fn login_handler(
                     return AuthOutcome::Disabled;
                 }
                 if password_hash_needs_upgrade(&sub_user.password_hash) {
-                    sub_user.password_hash = hash_password(&input_pass);
-                    sub_user.updated_at = crate::storage::now_str();
-                    let _ = storage_for_auth.upsert_panel_user(&sub_user);
+                    let upgraded = hash_password(&input_pass);
+                    let now = crate::storage::now_str();
+                    match storage_for_auth.change_panel_user_password_atomic(
+                        &sub_user.id,
+                        &upgraded,
+                        &now,
+                        false,
+                    ) {
+                        Ok(Some(live)) => sub_user = live,
+                        Ok(None) => return AuthOutcome::Disabled,
+                        Err(_) => {}
+                    }
                 }
                 let allowed_tags = if sub_user.role == "admin" {
                     Vec::new()
@@ -1182,8 +1203,8 @@ pub async fn change_password_handler(
     let username_clone = principal.username.clone();
     let current_pw = payload.current_password.clone();
 
-    // 将旧密码 PBKDF2 校验与新密码哈希生成卸载至阻塞线程池，且仅递增当前主体的令牌版本（互不误伤）
-    let next_ver = tokio::task::spawn_blocking(move || -> AppResult<i64> {
+    // 将旧密码 PBKDF2 校验与新密码哈希生成卸载至阻塞线程池，且仅原子定向更新当前主体的密码与令牌版本（绝不覆写并发管理变更的 role/tags/enabled）
+    let (next_ver, effective_role) = tokio::task::spawn_blocking(move || -> AppResult<(i64, String)> {
         if is_primary {
             if !verify_credentials_with_storage(
                 &cfg_clone,
@@ -1195,9 +1216,10 @@ pub async fn change_password_handler(
             }
             let hashed = hash_password(&new_pw);
             storage_clone.set_admin_password_hash(&hashed)?;
-            storage_clone.bump_token_version()
+            let ver = storage_clone.bump_token_version()?;
+            Ok((ver, "admin".to_string()))
         } else {
-            let mut user = storage_clone
+            let user = storage_clone
                 .get_panel_user_by_username(&username_clone)?
                 .ok_or_else(|| AppError::not_found("子账号不存在"))?;
             if !user.enabled {
@@ -1206,12 +1228,12 @@ pub async fn change_password_handler(
             if !verify_password_hash(&user.password_hash, &current_pw) {
                 return Err(AppError::bad_request("当前密码不正确"));
             }
-            user.password_hash = hash_password(&new_pw);
-            user.token_version = user.token_version.max(1).saturating_add(1);
-            user.updated_at = crate::storage::now_str();
-            let ver = user.token_version;
-            storage_clone.upsert_panel_user(&user)?;
-            Ok(ver)
+            let new_hash = hash_password(&new_pw);
+            let now = crate::storage::now_str();
+            let updated = storage_clone
+                .change_panel_user_password_atomic(&user.id, &new_hash, &now, true)?
+                .ok_or_else(|| AppError::unauthorized("当前子账号已被管理员禁用或删除"))?;
+            Ok((updated.token_version.max(1), updated.role))
         }
     })
     .await
@@ -1223,7 +1245,7 @@ pub async fn change_password_handler(
     let (token, _) = issue_token_with_role(
         &state.config,
         &principal.username,
-        &principal.role,
+        &effective_role,
         next_ver,
     )?;
     let cookie = build_auth_cookie(&state.config, token);

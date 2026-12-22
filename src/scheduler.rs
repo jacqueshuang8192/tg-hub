@@ -264,9 +264,9 @@ pub(crate) fn merge_pending_auto_deletes_list(
         }
     }
     existing.sort_by_key(|x| x.delete_at_ts);
+    // 按 delete_at_ts 升序排列：最早到期的待撤回项在队首，超限时截断尾部（最远期）以优先保留最紧迫到期条目
     if existing.len() > 5000 {
-        let drop_n = existing.len() - 5000;
-        existing.drain(..drop_n);
+        existing.truncate(5000);
     }
     (existing, valid_count)
 }
@@ -325,16 +325,17 @@ pub fn enqueue_pending_auto_delete(storage: &Storage, entry: PendingAutoDelete) 
     });
     list.push(entry);
     list.sort_by_key(|x| x.delete_at_ts);
+    // 截断队尾最远期条目，优先保住即将到期或已逾期的撤回项
     if list.len() > 5000 {
-        let drop_n = list.len() - 5000;
-        list.drain(..drop_n);
+        list.truncate(5000);
     }
     if let Ok(raw) = serde_json::to_string(&list) {
         let _ = storage.set_meta_value(PENDING_AUTO_DELETES_META_KEY, &raw);
     }
 }
 
-/// 原子取出当前已到期（`delete_at_ts <= now_ts`）的待撤回群发消息（单批最多 `max_batch` 条）。
+/// 原子取出当前已到期（`delete_at_ts <= now_ts`）的待撤回群发消息（单批最多 `max_batch` 条）；
+/// 若回写剩余队列失败则 fail-closed 返回空列表，防止同一批条目在下次轮询被重复撤回。
 pub fn pop_due_auto_deletes(
     storage: &Storage,
     now_ts: i64,
@@ -361,8 +362,14 @@ pub fn pop_due_auto_deletes(
         }
     }
     if !due.is_empty() {
-        if let Ok(raw) = serde_json::to_string(&remain) {
-            let _ = storage.set_meta_value(PENDING_AUTO_DELETES_META_KEY, &raw);
+        let Ok(raw) = serde_json::to_string(&remain) else {
+            return Vec::new();
+        };
+        if storage
+            .set_meta_value(PENDING_AUTO_DELETES_META_KEY, &raw)
+            .is_err()
+        {
+            return Vec::new();
         }
     }
     due
@@ -507,15 +514,16 @@ pub fn spawn_scheduler(
     history_pool: Arc<HistoryClientPool>,
     phone_logins: Arc<PhoneLoginManager>,
     cancel: CancellationToken,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         // 用 Option<Instant> 替代 `Instant::now() - 3600s`，防止刚开机不满 1 小时的主机/容器发生单调时钟下溢 Panic
         let mut last_cache_clean: Option<Instant> = None;
         let mut last_expiry_check: Option<Instant> = None;
         let mut last_followup_check: Option<Instant> = None;
-        // 避免每小时磁盘缓存/日志维护阻塞 20s 调度主循环，并防止慢盘下重叠触发；同时串行化定时自毁撤回批次
+        // 避免每小时磁盘缓存/日志维护阻塞 20s 调度主循环，并防止慢盘下重叠触发；同时串行化并追踪定时自毁撤回批次句柄
         let cache_clean_running = Arc::new(AtomicBool::new(false));
         let auto_delete_running = Arc::new(AtomicBool::new(false));
+        let mut auto_delete_handle: Option<tokio::task::JoinHandle<()>> = None;
         // 避免到期复检若因网络抖动或 @SpamBot 延迟释放而反复刷屏：每个账号 2 小时内仅自动复检一次
         let mut expiry_recheck_cooldown: HashMap<String, Instant> = HashMap::new();
         loop {
@@ -557,7 +565,7 @@ pub fn spawn_scheduler(
                     let tasks_del = Arc::clone(&tasks);
                     let cancel_del = cancel.clone();
                     let del_flag = Arc::clone(&auto_delete_running);
-                    tokio::spawn(async move {
+                    auto_delete_handle = Some(tokio::spawn(async move {
                         let _flag_guard = AtomicFlagGuard(del_flag);
                         let st_sets = Arc::clone(&st_del);
                         let settings = tokio::task::spawn_blocking(move || {
@@ -825,7 +833,7 @@ pub fn spawn_scheduler(
                             }
                         }
                     }
-                    });
+                    }));
                 }
             }
 
@@ -1266,7 +1274,11 @@ pub fn spawn_scheduler(
                 }
             }
         }
-    });
+        // 优雅停机时等待在途待自毁批次完成回队写库，防止主进程退出中断 requeue 丢失撤回条目
+        if let Some(h) = auto_delete_handle.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        }
+    })
 }
 
 /// 基于 `(job_id, today_str)` 计算当日确定性随机抖动后的触发时刻（`HH:MM`），
@@ -1748,6 +1760,29 @@ pub(crate) fn execute_scheduled_job(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
 
+    // 在临界区内从持久化库复核最新计划状态：
+    // - 自动定时触发（manual == false）必须确认计划未被删除、仍启用且仍到期，杜绝陈旧快照导致重复触发或已停用计划误执行；
+    // - 手动试跑（manual == true）优先采用最新已落盘配置（兼容单元测试直接传入未落盘内存结构）。
+    let active_job: ScheduledJob = if !manual {
+        let fresh = storage
+            .get_scheduled_job(&job.id)
+            .map_err(|e| format!("读取定时计划最新状态失败: {e}"))?
+            .ok_or_else(|| "该定时计划已被删除，跳过自动触发".to_string())?;
+        let now_dt = Local::now().naive_local();
+        let today_str = now_dt.format("%Y-%m-%d").to_string();
+        let now_hm = now_dt.format("%H:%M").to_string();
+        if !fresh.enabled || !is_job_due(&fresh, now_dt, &today_str, &now_hm) {
+            return Err("该定时计划已停用或本周期已触发，已跳过重复执行".to_string());
+        }
+        fresh
+    } else {
+        match storage.get_scheduled_job(&job.id) {
+            Ok(Some(fresh)) => fresh,
+            _ => job.clone(),
+        }
+    };
+    let job = &active_job;
+
     if is_scheduled_job_running(&job.id, storage, tasks) {
         return Err("该定时计划的上一次任务仍在运行中，已跳过重叠触发".to_string());
     }
@@ -2132,9 +2167,9 @@ pub(crate) fn execute_scheduled_job(
         Ok(msg) => {
             info!("scheduled job '{}' triggered: {}", job.name, msg);
             if manual {
-                // 手动试跑保留原 last_run_at，不干扰原定一次性/每日周期触发
+                // 手动试跑仅定向写回 last_status，绝不触碰 last_run_at 或 enabled，防止覆盖并发自动触发记录导致重复执行
                 let status_note = format!("手动试跑 ({now}): {msg}");
-                let _ = storage.mark_scheduled_job_ran(&job.id, &job.last_run_at, &status_note, false);
+                let _ = storage.update_scheduled_job_last_status(&job.id, &status_note, &now);
             } else {
                 let _ = storage.mark_scheduled_job_ran(&job.id, &now, &msg, disable_after);
             }
@@ -2145,7 +2180,7 @@ pub(crate) fn execute_scheduled_job(
             warn!("scheduled job '{}' failed: {}", job.name, err_msg);
             if manual {
                 let status_note = format!("手动试跑 ({now}): {err_msg}");
-                let _ = storage.mark_scheduled_job_ran(&job.id, &job.last_run_at, &status_note, false);
+                let _ = storage.update_scheduled_job_last_status(&job.id, &status_note, &now);
             } else {
                 let _ = storage.mark_scheduled_job_ran(&job.id, &now, &err_msg, disable_after);
             }

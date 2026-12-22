@@ -926,6 +926,18 @@ impl Storage {
         }
     }
 
+    pub fn update_scheduled_job_last_status(
+        &self,
+        id: &str,
+        last_status: &str,
+        updated_at: &str,
+    ) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.update_scheduled_job_last_status(id, last_status, updated_at),
+            DbBackend::Mysql(m) => m.update_scheduled_job_last_status(id, last_status, updated_at),
+        }
+    }
+
     // ---------- Accounts ----------
 
     pub fn list_accounts(&self) -> AppResult<Vec<AccountRecord>> {
@@ -2681,6 +2693,29 @@ impl Storage {
         match &self.backend {
             DbBackend::Sqlite(s) => s.update_panel_user_atomic(id, patch),
             DbBackend::Mysql(m) => m.update_panel_user_atomic(id, patch),
+        }
+    }
+
+    pub fn change_panel_user_password_atomic(
+        &self,
+        id: &str,
+        new_password_hash: &str,
+        updated_at: &str,
+        bump_token_version: bool,
+    ) -> AppResult<Option<PanelUser>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.change_panel_user_password_atomic(
+                id,
+                new_password_hash,
+                updated_at,
+                bump_token_version,
+            ),
+            DbBackend::Mysql(m) => m.change_panel_user_password_atomic(
+                id,
+                new_password_hash,
+                updated_at,
+                bump_token_version,
+            ),
         }
     }
 

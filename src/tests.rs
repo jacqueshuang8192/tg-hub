@@ -1374,13 +1374,23 @@ fn test_ip_rate_limit_key_zip_bomb_range_and_utf8_filename() {
     use crate::models::DedupEntry;
     use crate::storage::read_zip_entry_limited;
 
-    // 1. 登录限流真实 IP：trust_proxy=false 必须忽略伪造 X-Forwarded-For；trust_proxy=true 优先 X-Real-IP，否则取 XFF 最右侧防伪造
+    // 1. 登录限流真实 IP：trust_proxy=false 必须忽略转发头；trust_proxy=true 仅信任可信反代对端，优先 XFF 最右侧防伪造 X-Real-IP，缺少 XFF 时回退 X-Real-IP
     let mut headers = HeaderMap::new();
     headers.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4, 5.6.7.8"));
     let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)), 54321);
+    let public_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)), 54321);
     assert_eq!(resolve_client_ip_key(&headers, Some(peer), false), "10.0.0.9");
     assert_eq!(resolve_client_ip_key(&headers, Some(peer), true), "5.6.7.8");
+    // 公网直达对端即便 trust_proxy=true 也不得信任客户端伪造的 XFF/X-Real-IP
+    assert_eq!(
+        resolve_client_ip_key(&headers, Some(public_peer), true),
+        "198.51.100.9"
+    );
+    // 同时存在 XFF 与伪造 X-Real-IP 时优先采用反代追加的 XFF 最右侧
     headers.insert("x-real-ip", HeaderValue::from_static("9.8.7.6"));
+    assert_eq!(resolve_client_ip_key(&headers, Some(peer), true), "5.6.7.8");
+    // 仅存在 X-Real-IP 时正常回退
+    headers.remove("x-forwarded-for");
     assert_eq!(resolve_client_ip_key(&headers, Some(peer), true), "9.8.7.6");
 
     // 2. ZIP 解压流防炸弹字节上限
@@ -12744,7 +12754,7 @@ fn test_round65_auth_ip_sanitization_tag_hash_secret_mode_prompt_and_digest_filt
     use crate::storage::Storage;
     use crate::tasks::workers::record_auto_reply_rule_hit;
 
-    // 1. resolve_client_ip_key 规范化带端口 IP 并截断超长伪造转发头
+    // 1. resolve_client_ip_key 规范化带端口 IP，并严格拒绝非 IP 伪造转发头（防止随机字符串绕过限流）
     let mut h1 = HeaderMap::new();
     h1.insert("x-real-ip", HeaderValue::from_static("203.0.113.9:54321"));
     assert_eq!(resolve_client_ip_key(&h1, None, true), "203.0.113.9");
@@ -12753,7 +12763,7 @@ fn test_round65_auth_ip_sanitization_tag_hash_secret_mode_prompt_and_digest_filt
     let long_garbage = "a".repeat(200);
     h2.insert("x-forwarded-for", HeaderValue::from_str(&long_garbage).unwrap());
     let key2 = resolve_client_ip_key(&h2, None, true);
-    assert_eq!(key2.len(), 64);
+    assert_eq!(key2, "direct");
 
     // 2. AuthPrincipal::allows_account 统一剥离 # 前缀
     let scoped = AuthPrincipal {
@@ -40760,4 +40770,273 @@ async fn test_round245_telegram_core_p0_p1_hardening() {
     let safe_opt = safe_mem.dc_option(2).unwrap().unwrap();
     assert_eq!(safe_opt.ipv4.ip().to_string(), "149.154.167.51");
     assert_eq!(safe_opt.ipv4.port(), 443);
+}
+
+#[tokio::test]
+async fn test_round246_core_runtime_deadlock_auth_notify_and_scheduler() {
+    use crate::auth::{hash_password, issue_token_with_role, require_auth_middleware};
+    use crate::config::AppConfig;
+    use crate::models::{PanelUser, ScheduledJob, TaskItemRecord, TaskKind, TaskRecord};
+    use crate::notify::{parse_ai_summary_response, parse_ai_variants_response};
+    use crate::scheduler::{
+        PendingAutoDelete, execute_scheduled_job, merge_pending_auto_deletes_list,
+    };
+    use crate::storage::Storage;
+    use crate::{HistoryClientPool, PhoneLoginManager, TaskManager};
+    use axum::Router;
+    use axum::http::{Request, StatusCode};
+    use axum::routing::get;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use tokio_util::sync::CancellationToken;
+    use tower::ServiceExt;
+
+    let tmp = std::env::temp_dir().join(format!("tg_r246_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18246,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_r246".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let now = now_str();
+
+    // 1. UTF-8 boundary panic fix in strip_markdown_code_fence (multi-byte char spanning byte index 4)
+    let cjk_fence = "```你好世界```";
+    let variants = parse_ai_variants_response(cjk_fence, 3);
+    assert!(!variants.is_empty());
+    let summary = parse_ai_summary_response("```中文摘要```", "gpt-4o-mini");
+    assert!(!summary.summary.is_empty());
+
+    // 2. TaskManager retry_failed_task rejects infinite rounds==0 Broadcast, stopped tasks, and shutdown gate
+    let mut inf_bc = TaskRecord {
+        id: "t-r246-inf".into(),
+        name: "Infinite BC".into(),
+        kind: TaskKind::Broadcast,
+        status: "完成（有失败）".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 1,
+        processed: 1,
+        succeeded: 0,
+        failed: 1,
+        skipped: 0,
+        config: serde_json::json!({ "rounds": 0 }),
+        stats: serde_json::json!({}),
+    };
+    storage.create_task(&inf_bc).unwrap();
+    storage
+        .upsert_task_item(&TaskItemRecord {
+            task_id: inf_bc.id.clone(),
+            item_key: "r1:a1:1".into(),
+            seq: 1,
+            account_label: "a1".into(),
+            target_label: "g1".into(),
+            state: "失败".into(),
+            note: "err".into(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    assert!(tasks.retry_failed_task(&inf_bc.id).is_err());
+
+    inf_bc.id = "t-r246-stopped".into();
+    inf_bc.status = "已停止".into();
+    inf_bc.config = serde_json::json!({ "rounds": 1 });
+    storage.create_task(&inf_bc).unwrap();
+    storage
+        .upsert_task_item(&TaskItemRecord {
+            task_id: inf_bc.id.clone(),
+            item_key: "r1:a1:1".into(),
+            seq: 1,
+            account_label: "a1".into(),
+            target_label: "g1".into(),
+            state: "失败".into(),
+            note: "err".into(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    let stopped_err = tasks.retry_failed_task(&inf_bc.id).unwrap_err();
+    assert!(stopped_err.to_string().contains("恢复"));
+
+    // finish_worker must NOT prematurely remove the running slot (RunningTaskGuard owns removal)
+    tasks.insert_running_for_test("t-r246-guard");
+    let mut fin_t = inf_bc.clone();
+    fin_t.id = "t-r246-guard".into();
+    storage.create_task(&fin_t).unwrap();
+    tasks.finish_worker(&mut fin_t, "已完成", "done");
+    assert!(tasks.is_running("t-r246-guard"));
+
+    // 3. Sub-user atomic password update preserves concurrent admin role/tag edits and fails closed when disabled/deleted
+    let u = PanelUser {
+        id: "u-r246".into(),
+        username: "op_r246".into(),
+        password_hash: hash_password("oldpass123"),
+        role: "operator".into(),
+        enabled: true,
+        remark: String::new(),
+        token_version: 1,
+        allowed_tags: vec!["VIP".into()],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    storage.insert_panel_user(&u).unwrap();
+    // Admin concurrently demotes user to support and narrows allowed_tags
+    storage
+        .update_panel_user_atomic(
+            "u-r246",
+            &crate::storage::PanelUserPatch {
+                role: Some("support".into()),
+                enabled: None,
+                remark: None,
+                password_hash: None,
+                allowed_tags: Some(vec!["ONLY_ONE".into()]),
+                bump_token_version: false,
+                updated_at: now.clone(),
+            },
+        )
+        .unwrap();
+    let changed = storage
+        .change_panel_user_password_atomic("u-r246", &hash_password("newpass456"), &now, true)
+        .unwrap()
+        .expect("enabled user password change should succeed");
+    assert_eq!(changed.role, "support");
+    assert_eq!(changed.allowed_tags, vec!["ONLY_ONE".to_string()]);
+    assert_eq!(changed.token_version, 2);
+    // Disabling user makes atomic password update return None (no resurrection / no stale override)
+    storage
+        .update_panel_user_atomic(
+            "u-r246",
+            &crate::storage::PanelUserPatch {
+                role: None,
+                enabled: Some(false),
+                remark: None,
+                password_hash: None,
+                allowed_tags: None,
+                bump_token_version: true,
+                updated_at: now.clone(),
+            },
+        )
+        .unwrap();
+    assert!(
+        storage
+            .change_panel_user_password_atomic("u-r246", &hash_password("bypass789"), &now, true)
+            .unwrap()
+            .is_none()
+    );
+
+    // 4. Primary-admin middleware requires claims.role == "admin" (prevents operator/support JWT promotion if ADMIN_USERNAME collides)
+    let state = crate::api::AppState {
+        config: cfg.clone(),
+        storage: Arc::clone(&storage),
+        tasks: Arc::clone(&tasks),
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let app = Router::new()
+        .route("/api/ping", get(|| async { "ok" }))
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            require_auth_middleware,
+        ));
+    let (forged_role_tok, _) = issue_token_with_role(&cfg, "admin", "support", 1).unwrap();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/ping")
+                .header("authorization", format!("Bearer {forged_role_tok}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 5. Auto-delete queue cap preserves earliest/due items (truncating farthest-future tail, not due front)
+    let incoming: Vec<PendingAutoDelete> = (1..=5005)
+        .map(|i| PendingAutoDelete {
+            account_id: "a1".into(),
+            group_id: -1001,
+            access_hash: Some(1),
+            group_title: "G".into(),
+            msg_id: i,
+            delay_secs: 60,
+            delete_at_ts: 1_000_000 + i as i64,
+            retries: 0,
+        })
+        .collect();
+    let (merged, _) = merge_pending_auto_deletes_list(Vec::new(), &incoming);
+    assert_eq!(merged.len(), 5000);
+    assert_eq!(merged.first().unwrap().msg_id, 1, "earliest due deletion must be preserved");
+    assert_eq!(merged.last().unwrap().msg_id, 5000);
+
+    // 6. Scheduler re-checks persisted job inside DISPATCH_LOCK & manual run never clobbers last_run_at
+    let sched = ScheduledJob {
+        id: "sched-r246".into(),
+        name: "R246 Sched".into(),
+        job_type: "login_check".into(),
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "09:00".into(),
+        enabled: true,
+        payload: serde_json::json!({ "account_ids": ["nonexistent-acc"] }),
+        last_run_at: "2026-12-22 09:00:00".into(),
+        last_status: "old".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    storage.upsert_scheduled_job(&sched).unwrap();
+    // Stale snapshot with empty last_run_at passed to manual run must NOT overwrite DB's last_run_at!
+    let mut stale_snapshot = sched.clone();
+    stale_snapshot.last_run_at.clear();
+    let _ = execute_scheduled_job(&stale_snapshot, &storage, &tasks, true);
+    let after_manual = storage.get_scheduled_job("sched-r246").unwrap().unwrap();
+    assert_eq!(after_manual.last_run_at, "2026-12-22 09:00:00");
+    // Automated dispatch with stale enabled snapshot must skip if disabled in DB
+    storage
+        .set_scheduled_job_enabled("sched-r246", false, &now)
+        .unwrap();
+    let auto_err = execute_scheduled_job(&stale_snapshot, &storage, &tasks, false).unwrap_err();
+    assert!(auto_err.contains("已停用") || auto_err.contains("已跳过"));
+
+    // 7. begin_shutdown blocks new task reservations
+    tasks.begin_shutdown();
+    assert!(
+        tasks
+            .start_task(
+                "blocked".into(),
+                TaskKind::LoginCheck,
+                serde_json::json!({}),
+                1
+            )
+            .is_err()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

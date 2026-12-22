@@ -228,13 +228,61 @@ pub fn validate_telegram_bot_token(token: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// 返回进程级复用的直连 HTTP 客户端（禁用自动重定向防止 302 跳转内网 SSRF；设置 30 秒兜底超时，具体单次接口由每请求 timeout 精细控制）。
+/// 校验直连出站请求 DNS 解析结果的自定义 `reqwest` 解析器：
+/// 直接将已核验非回环/非云元数据的 `SocketAddr` 交给连接层，彻底消除预检与拨号之间的 DNS Rebinding TOCTOU 窗口，
+/// 并在解析超时、失败或空结果时 fail-closed 拒绝连接。
+struct SsrfSafeDnsResolver;
+
+impl reqwest::dns::Resolve for SsrfSafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = match tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::net::lookup_host((host.as_str(), 0)),
+            )
+            .await
+            {
+                Ok(Ok(iter)) => iter.collect(),
+                Ok(Err(e)) => {
+                    return Err(Box::new(std::io::Error::other(format!(
+                        "DNS 解析失败: {e}"
+                    ))) as Box<dyn std::error::Error + Send + Sync>);
+                }
+                Err(_) => {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "DNS 解析超时",
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            };
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::other(
+                    "DNS 未返回任何可用地址",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for sa in &addrs {
+                if is_forbidden_webhook_ip(sa.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "安全限制：目标域名解析到了本机回环或云元数据地址，已拒绝连接",
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+/// 返回进程级复用的直连 HTTP 客户端（禁用自动重定向防止 302 跳转内网 SSRF；注入防 DNS 重绑定解析器；设置 30 秒兜底超时）。
 fn shared_direct_client() -> AppResult<reqwest::Client> {
     static DIRECT_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     match DIRECT_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(SsrfSafeDnsResolver))
             .build()
             .map_err(|e| e.to_string())
     }) {
@@ -1347,9 +1395,12 @@ fn strip_markdown_code_fence(raw: &str) -> &str {
         } else {
             after_open
         }
-    } else if after_open.len() >= 4
-        && after_open[..4].eq_ignore_ascii_case("json")
-        && after_open[4..].starts_with(|c: char| c.is_whitespace() || matches!(c, '[' | '{'))
+    } else if after_open
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("json"))
+        && after_open
+            .get(4..)
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_whitespace() || matches!(c, '[' | '{')))
     {
         &after_open[4..]
     } else {

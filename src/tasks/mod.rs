@@ -9,6 +9,7 @@ pub mod workers;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -140,8 +141,12 @@ pub struct TaskManager {
     pub history_pool: Arc<HistoryClientPool>,
     pub limiter: Arc<BroadcastLimiter>,
     pub sse_tx: broadcast::Sender<SseEvent>,
-    /// 运行中任务映射表：`task_id -> CancellationToken`
-    running: Mutex<HashMap<String, CancellationToken>>,
+    /// 运行中任务映射表：`task_id -> (run_id, CancellationToken)`，用单调 `run_id` 避免旧守卫析构误删新实例句柄
+    running: Mutex<HashMap<String, (u64, CancellationToken)>>,
+    /// 单调递增任务执行实例编号，严格配对 `RunningTaskGuard` 释放范围
+    next_run_id: AtomicU64,
+    /// 优雅停机门闩：进入停机阶段后禁止接受新任务/恢复/重试，杜绝停机间隙漏网启动未取消任务
+    shutting_down: AtomicBool,
     /// 当全部运行中任务退出时唤醒优雅停机等待者
     idle_notify: Notify,
     /// 批量安全加固 2FA 密码短期内存暂存池（绝不落盘，任务结束或超时自动易失擦除）
@@ -150,15 +155,16 @@ pub struct TaskManager {
     pending_boot_resume: Mutex<Vec<String>>,
 }
 
-/// RAII 守卫：确保后台任务无论正常结束、取消还是异常退出，都会自动从 `running` 表中移除。
+/// RAII 守卫：确保后台任务无论正常结束、取消还是异常退出，在完全退栈释放所有连接租约后精确释放自身 `run_id` 对应的运行槽。
 struct RunningTaskGuard {
     mgr: Arc<TaskManager>,
     task_id: String,
+    run_id: u64,
 }
 
 impl Drop for RunningTaskGuard {
     fn drop(&mut self) {
-        self.mgr.remove_running(&self.task_id);
+        self.mgr.remove_running(&self.task_id, self.run_id);
     }
 }
 
@@ -176,10 +182,17 @@ impl TaskManager {
             limiter: Arc::new(BroadcastLimiter::new()),
             sse_tx,
             running: Mutex::new(HashMap::new()),
+            next_run_id: AtomicU64::new(1),
+            shutting_down: AtomicBool::new(false),
             idle_notify: Notify::new(),
             twofa_secrets: Mutex::new(HashMap::new()),
             pending_boot_resume: Mutex::new(Vec::new()),
         })
+    }
+
+    /// 标记任务调度中心进入优雅停机状态，拒绝后续任何新启动、恢复或重试请求。
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
     }
 
     /// 将批量安全加固使用的 2FA 密码暂存于进程内存并返回短期随机令牌（绝不写入数据库，上限 64 条，到期或移除时自动清零）。
@@ -248,9 +261,11 @@ impl TaskManager {
         self.history_pool.evict(account_id).await;
     }
 
-    fn remove_running(&self, task_id: &str) {
+    fn remove_running(&self, task_id: &str, run_id: u64) {
         let mut map = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(task_id);
+        if map.get(task_id).is_some_and(|(rid, _)| *rid == run_id) {
+            map.remove(task_id);
+        }
         if map.is_empty() {
             self.idle_notify.notify_waiters();
         }
@@ -435,10 +450,11 @@ impl TaskManager {
     /// 仅供单元测试注入模拟运行中任务句柄（验证防重入等运行态守卫）。
     #[cfg(test)]
     pub(crate) fn insert_running_for_test(&self, task_id: &str) {
+        let rid = self.next_run_id.fetch_add(1, Ordering::Relaxed);
         self.running
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(task_id.to_string(), CancellationToken::new());
+            .insert(task_id.to_string(), (rid, CancellationToken::new()));
     }
 
     pub fn emit(&self, ev: SseEvent) {
@@ -588,22 +604,30 @@ impl TaskManager {
     }
 
     /// 在单次互斥锁内原子占位运行中任务槽位并返回 RAII 守卫与取消令牌；
-    /// 若该 `task_id` 已在运行中则立即返回冲突错误，彻底杜绝并发连点恢复/重试引发双实例竞态。
+    /// 若系统正在停机或该 `task_id` 已在运行中则立即拒绝，彻底杜绝并发双实例或停机漏网启动竞态。
     fn try_reserve_running(
         self: &Arc<Self>,
         task_id: &str,
     ) -> AppResult<(CancellationToken, RunningTaskGuard)> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(AppError::conflict("服务正在关闭，暂不允许启动或恢复后台任务"));
+        }
         let mut map = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(AppError::conflict("服务正在关闭，暂不允许启动或恢复后台任务"));
+        }
         if map.contains_key(task_id) {
             return Err(AppError::conflict("该任务正在运行中"));
         }
+        let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
         let cancel = CancellationToken::new();
-        map.insert(task_id.to_string(), cancel.clone());
+        map.insert(task_id.to_string(), (run_id, cancel.clone()));
         Ok((
             cancel,
             RunningTaskGuard {
                 mgr: Arc::clone(self),
                 task_id: task_id.to_string(),
+                run_id,
             },
         ))
     }
@@ -716,21 +740,25 @@ impl TaskManager {
             .ok_or_else(|| AppError::not_found("任务不存在"))?;
         self.ensure_ephemeral_secrets_available(&task)?;
 
-        // 常驻流式监听类任务与全量扫描型任务并非固定分项队列，不支持「仅重跑失败项」
-        if matches!(
-            task.kind,
-            TaskKind::AutoReply
-                | TaskKind::DirectWatch
-                | TaskKind::DirectKeyword
-                | TaskKind::ChannelRelay
-        ) {
+        if matches!(task.status.as_str(), "执行中" | "正在停止") {
+            return Err(AppError::conflict("该任务正在运行中"));
+        }
+
+        // 常驻流式监听类任务与无限循环群发（rounds == 0）并非固定分项队列，不支持「仅重跑失败项」
+        if is_resident_task(&task) {
             return Err(AppError::bad_request(
-                "实时监听类任务请直接使用「恢复」继续监听，无需「仅重跑失败项」",
+                "常驻监听或无限循环群发任务请直接使用「恢复」继续运行，无需「仅重跑失败项」",
             ));
         }
         if matches!(task.kind, TaskKind::MuteArchive | TaskKind::ProxyCheck) {
             return Err(AppError::bad_request(
                 "该类型任务为全量扫描执行，不支持按单条失败项局部重试，请点击「克隆」重新执行",
+            ));
+        }
+        // 仅允许已完整跑完一轮的任务执行「仅重跑失败项」；中途停止/中断的任务仍有未执行项，必须走「恢复」断点续跑
+        if !matches!(task.status.as_str(), "完成（有失败）" | "已完成") {
+            return Err(AppError::bad_request(
+                "仅已运行完结的「完成（有失败）」任务支持「仅重跑失败项」；中途停止或异常中断的任务请点击「恢复」从断点续跑",
             ));
         }
 
@@ -795,7 +823,7 @@ impl TaskManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(task_id)
-            .cloned();
+            .map(|(_, tok)| tok.clone());
         if let Some(tok) = token {
             // 先执行条件更新（WHERE status = '执行中'），再发出取消信号：
             // 彻底杜绝 worker 抢先写完「已停止/已完成」后被 stop_task 倒覆写回「正在停止」导致永久卡死。
@@ -814,7 +842,7 @@ impl TaskManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .map(|(k, (_, tok))| (k.clone(), tok.clone()))
             .collect();
         let count = tokens.len();
         for (id, tok) in tokens {
@@ -980,7 +1008,8 @@ impl TaskManager {
         task.updated_at = now_str();
         let _ = self.storage.update_task(task);
         self.emit(SseEvent::TaskUpdated(Box::new(task.clone())));
-        self.remove_running(&task.id);
+        // 不在此提前摘除 `running` 槽：交由外层 `RunningTaskGuard::drop` 在任务彻底退栈并释放全部 `AccountSessionLease` 后精确按 `run_id` 释放，
+        // 彻底杜绝客户端收到终态 SSE 瞬间立刻重跑时被旧守卫误删新任务取消令牌。
 
         // Emit webhook / Telegram Bot alert for notable outcomes
         let event = if status.contains("限流") {

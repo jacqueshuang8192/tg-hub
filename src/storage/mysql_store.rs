@@ -883,6 +883,23 @@ impl MysqlStore {
         Ok(())
     }
 
+    /// 仅定向更新定时计划的 `last_status` 与 `updated_at`（用于手动试跑，绝不覆盖并发自动调度写入的 `last_run_at` 或 `enabled`）。
+    pub fn update_scheduled_job_last_status(
+        &self,
+        id: &str,
+        last_status: &str,
+        updated_at: &str,
+    ) -> AppResult<()> {
+        let mut conn = self.conn()?;
+        let safe_status = truncate_chars(last_status, 255);
+        let safe_updated = truncate_chars(updated_at, 32);
+        conn.exec_drop(
+            "UPDATE scheduled_jobs SET last_status = ?, updated_at = ? WHERE id = ?",
+            (&safe_status, &safe_updated, id),
+        )?;
+        Ok(())
+    }
+
     // ---------- Accounts ----------
 
     pub fn list_accounts(&self) -> AppResult<Vec<AccountRecord>> {
@@ -2007,6 +2024,44 @@ impl MysqlStore {
                     COALESCE(token_version, 1), COALESCE(allowed_tags_json, '[]')
              FROM panel_users WHERE id = ?",
             (id,),
+        )?;
+        Ok(row.map(map_panel_user_row))
+    }
+
+    /// 原子仅更新启用中子账号的密码哈希（及可选递增 `token_version`），绝不覆盖并发管理修改的 `role`/`allowed_tags`/`enabled`，也绝不复活已删除或禁用账号。
+    pub fn change_panel_user_password_atomic(
+        &self,
+        id: &str,
+        new_password_hash: &str,
+        updated_at: &str,
+        bump_token_version: bool,
+    ) -> AppResult<Option<PanelUser>> {
+        let mut conn = self.conn()?;
+        let safe_hash = truncate_chars(new_password_hash, 255);
+        let safe_updated = truncate_chars(updated_at, 32);
+        let safe_id = truncate_chars(id, 191);
+        if bump_token_version {
+            conn.exec_drop(
+                "UPDATE panel_users
+                 SET password_hash = ?,
+                     token_version = CASE WHEN COALESCE(token_version, 1) < 1 THEN 2 ELSE token_version + 1 END,
+                     updated_at = ?
+                 WHERE id = ? AND enabled = 1",
+                (&safe_hash, &safe_updated, &safe_id),
+            )?;
+        } else {
+            conn.exec_drop(
+                "UPDATE panel_users
+                 SET password_hash = ?, updated_at = ?
+                 WHERE id = ? AND enabled = 1",
+                (&safe_hash, &safe_updated, &safe_id),
+            )?;
+        }
+        let row: Option<Row> = conn.exec_first(
+            "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at,
+                    COALESCE(token_version, 1), COALESCE(allowed_tags_json, '[]')
+             FROM panel_users WHERE id = ? AND enabled = 1",
+            (&safe_id,),
         )?;
         Ok(row.map(map_panel_user_row))
     }

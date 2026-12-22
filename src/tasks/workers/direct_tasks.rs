@@ -765,7 +765,12 @@ pub(crate) async fn run_direct(
                         source_group_title: String::new(),
                         matched_keyword: String::new(),
                     };
-                    if tx_clone.send(rec).await.is_err() {
+                    let sent = tokio::select! {
+                        biased;
+                        _ = p_cancel.cancelled() => false,
+                        res = tx_clone.send(rec) => res.is_ok(),
+                    };
+                    if !sent {
                         break;
                     }
                 } else {
@@ -870,7 +875,12 @@ pub(crate) async fn run_direct(
                                 source_group_title: String::new(),
                                 matched_keyword: String::new(),
                             };
-                            if tx_clone.send(rec).await.is_err() {
+                            let sent = tokio::select! {
+                                biased;
+                                _ = p_cancel.cancelled() => false,
+                                res = tx_clone.send(rec) => res.is_ok(),
+                            };
+                            if !sent {
                                 break;
                             }
                         }
@@ -1204,7 +1214,8 @@ pub(crate) async fn run_direct(
                 continue;
             }
             Err(e) => {
-                // 先停止并回收所有生产者任务再落盘终态，防止生产者退出时的 save_task_snapshot 将终态倒覆写回「执行中」
+                // 先关闭接收端并通知生产者取消，消除有界通道满载时的 AB-BA 死锁，再等待生产者退出
+                drop(rx);
                 cancel.cancel();
                 for h in producer_handles {
                     let _ = h.await;
@@ -1732,6 +1743,7 @@ pub(crate) async fn run_direct(
                             &format!("发送池已达今日私信上限（{cap_hint}），留待次日续跑"),
                         );
                     }
+                    drop(rx);
                     cancel.cancel();
                     for h in producer_handles {
                         let _ = h.await;
@@ -1765,6 +1777,7 @@ pub(crate) async fn run_direct(
                         &format!("全部发送账号已停用：{summary_reason}"),
                     );
                 }
+                drop(rx);
                 cancel.cancel();
                 for h in producer_handles {
                     let _ = h.await;
@@ -1989,7 +2002,8 @@ pub(crate) async fn run_direct(
                             &format!("去重库校验异常中止：{e}"),
                         );
                     }
-                    // 先停止并回收所有生产者任务再落盘终态，防止生产者退出时的 save_task_snapshot 将终态倒覆写回「执行中」
+                    // 先关闭接收端并停止回收生产者，消除有界通道满载时的 AB-BA 死锁
+                    drop(rx);
                     cancel.cancel();
                     for h in producer_handles {
                         let _ = h.await;
@@ -2223,6 +2237,7 @@ pub(crate) async fn run_direct(
                         .count();
                     if remaining_recoverable == 0 {
                         mgr.record_item(&task.id, &key, seq, &sender_label, &rec_label, &st, &note);
+                        drop(rx);
                         cancel.cancel();
                         for h in producer_handles {
                             let _ = h.await;
@@ -2282,6 +2297,7 @@ pub(crate) async fn run_direct(
     // 必须在向 producer 广播 cancel 前记录是否由用户手动触发取消，
     // 否则有限名单/批量单发在条间休眠期点击「停止」时 `processed == total` 会被误判为「已完成」导致无法断点续跑。
     let user_cancelled = cancel.is_cancelled();
+    drop(rx);
     cancel.cancel();
     let mut first_prod_err = None;
     for h in producer_handles {
