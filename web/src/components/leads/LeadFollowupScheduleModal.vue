@@ -338,7 +338,7 @@ async function submitFollowupSchedule() {
             :key="tg"
             type="button"
             class="btn btn-xs"
-            :class="fuAccountTags.has(tg) ? '!bg-[var(--accent)] !text-white' : ''"
+            :class="fuAccountTags.has(tg) ? '!bg-[var(--accent)] !text-[var(--accent-ink)]' : ''"
             :disabled="fuSaving"
             @click="toggleFuAccountTag(tg)"
           >

@@ -46,6 +46,7 @@ async function doLogin() {
       toast('初始化数据同步失败，请稍后点击顶部「同步」重试', 'error')
     }
     if (store.authenticated) {
+      store.workspaceReady = true
       connectSse()
       toast('已进入 TG-Hub 控制台', 'success')
     }

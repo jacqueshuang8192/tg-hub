@@ -73,7 +73,7 @@ const showRawConfig = ref(false)
 const task = computed(() => store.tasks.find((t) => t.id === store.detailTaskId) || null)
 
 useEscapeKey(
-  () => Boolean(store.detailTaskId),
+  () => Boolean(store.detailTaskId && task.value),
   () => {
     if (editingName.value) {
       if (!savingName.value) editingName.value = false
@@ -88,6 +88,7 @@ const canMutateTask = computed(
 )
 
 let loadItemsSeq = 0
+let inFlightSseItems = new Map<string, TaskItemRecord>()
 
 function upsertTaskInStore(record: typeof store.tasks[number]) {
   const idx = store.tasks.findIndex((t) => t.id === record.id)
@@ -97,6 +98,7 @@ function upsertTaskInStore(record: typeof store.tasks[number]) {
 
 async function loadItems(id: string) {
   const seq = ++loadItemsSeq
+  inFlightSseItems = new Map()
   loading.value = true
   try {
     const [latestTask, res] = await Promise.all([
@@ -107,15 +109,32 @@ async function loadItems(id: string) {
     if (seq !== loadItemsSeq || store.detailTaskId !== id) return
     if (latestTask) {
       upsertTaskInStore(latestTask)
+    } else if (!task.value) {
+      store.detailTaskId = null
+      return
     }
-    items.value = res
+    if (inFlightSseItems.size > 0) {
+      const merged = [...res]
+      for (const [k, liveItem] of inFlightSseItems.entries()) {
+        const idx = merged.findIndex((x) => x.item_key === k)
+        if (idx >= 0) merged[idx] = liveItem
+        else merged.push(liveItem)
+      }
+      items.value = merged
+    } else {
+      items.value = res
+    }
     page.value = 1
   } catch (e: any) {
     if (seq === loadItemsSeq && store.detailTaskId === id) {
       toast(e.message || '加载明细失败', 'error')
+      if (!task.value) {
+        store.detailTaskId = null
+      }
     }
   } finally {
     if (seq === loadItemsSeq) {
+      inFlightSseItems.clear()
       loading.value = false
     }
   }
@@ -340,7 +359,8 @@ async function saveRename() {
   if (!next) return toast('任务名称不能为空', 'error')
   savingName.value = true
   try {
-    await api.renameTask(task.value.id, next)
+    const updated = await api.renameTask(task.value.id, next)
+    upsertTaskInStore(updated)
     editingName.value = false
     toast('任务名称已更新', 'success')
   } catch (e: any) {
@@ -383,8 +403,25 @@ function exportFilteredCsv() {
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
+const FAILURE_ITEM_STATES = new Set([
+  '失败',
+  '结果未知',
+  '连接失败',
+  '连接超时',
+  '检测失败',
+  '未通过',
+  '未完成',
+  '登录失效',
+  '疑似冻结',
+  '双向受限',
+  '永久受限',
+])
+
 const unsub = onTaskItemEvent((it) => {
   if (it.task_id !== store.detailTaskId) return
+  if (loading.value) {
+    inFlightSseItems.set(it.item_key, it)
+  }
   const idx = items.value.findIndex((x) => x.item_key === it.item_key)
   if (idx >= 0) items.value[idx] = it
   else items.value.push(it)
@@ -396,14 +433,15 @@ const filtered = computed(() => {
   return items.value.filter((it) => {
     if (stateFilter.value !== '全部' && it.state !== stateFilter.value) return false
     if (!q) return true
-    if (q === '未知原因' && !(it.note || '').trim() && (it.state === '失败' || it.state === '结果未知')) {
+    if (q === '未知原因' && !(it.note || '').trim() && FAILURE_ITEM_STATES.has(it.state)) {
       return true
     }
     return (
       it.account_label.toLowerCase().includes(q) ||
       it.target_label.toLowerCase().includes(q) ||
       it.state.toLowerCase().includes(q) ||
-      it.note.toLowerCase().includes(q)
+      it.note.toLowerCase().includes(q) ||
+      normalizeFailureReason(it.note).toLowerCase() === q
     )
   })
 })
@@ -426,7 +464,7 @@ const distinctStates = computed(() => {
 })
 
 const failedItems = computed(() =>
-  items.value.filter((it) => it.state === '失败' || it.state === '结果未知'),
+  items.value.filter((it) => FAILURE_ITEM_STATES.has(it.state)),
 )
 
 function normalizeFailureReason(note: string | null | undefined): string {
@@ -581,7 +619,7 @@ async function retryFailedCurrent() {
                 v-model="nameDraft"
                 class="input !h-8 !w-64 text-sm"
                 maxlength="120"
-                @keyup.enter="(e) => { if (!e.isComposing) saveRename() }"
+                @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); saveRename() } }"
                 @keydown.escape.stop="(e) => { if (!e.isComposing && !savingName) editingName = false }"
               />
               <button class="btn btn-primary btn-xs" :disabled="savingName" @click="saveRename">

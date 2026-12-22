@@ -65,7 +65,7 @@ export function avatarTone(seed: number): string {
 /** 根据对话属性（官方 777000 / 收藏夹 / 普通对话）返回头像样式。 */
 export function dialogAvatarClass(d: DialogSummary): string {
   if (d.is_official) return 'bg-[#0b0c0e] text-white dark:bg-[#2a3142]'
-  if (d.is_self) return 'bg-[var(--accent)] text-white'
+  if (d.is_self) return 'bg-[var(--accent)] text-[var(--accent-ink)]'
   return avatarTone(d.dialog_id)
 }
 

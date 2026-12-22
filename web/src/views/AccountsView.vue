@@ -1328,7 +1328,7 @@ function openJoinedGroups(a: AccountRecord) {
           class="cursor-pointer rounded-[4px] px-2 py-0.5 text-[11.5px] font-medium transition-colors"
           :class="
             tagFilter === item.tag
-              ? 'bg-[var(--accent)] text-white'
+              ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
               : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
           "
           @click="

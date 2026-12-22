@@ -2,7 +2,7 @@
 /**
  * 通用话术模板与 Spintax 随机预览工具栏：支持一键插入模板、保存新模板及实时生成随机展开示例。
  */
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { BookmarkPlus, BookOpen, Copy, Download, Pencil, Search, Shuffle, Sparkles, Trash2, Upload, X } from 'lucide-vue-next'
 import { api, type MessageTemplate } from '../api/client'
 import { useEscapeKey } from '../composables/useEscapeKey'
@@ -61,6 +61,15 @@ function canModifyTemplate(t: MessageTemplate): boolean {
 
 const previewing = ref(false)
 const previews = ref<string[]>([])
+let previewSeq = 0
+
+watch(
+  () => props.modelValue,
+  () => {
+    previewSeq += 1
+    previews.value = []
+  },
+)
 
 const availableTemplates = computed(() =>
   store.templates.filter((t) => t.category === 'all' || t.category === props.category),
@@ -259,6 +268,7 @@ async function onImportTemplatesJson(e: Event) {
     if (!Array.isArray(parsed)) {
       throw new Error('JSON 根节点必须是模板数组 [{ name, category, content }]')
     }
+    const truncatedCount = Math.max(0, parsed.length - 50)
     const items = parsed.slice(0, 50)
     let skipped = 0
     for (const row of items) {
@@ -278,8 +288,11 @@ async function onImportTemplatesJson(e: Event) {
       imported++
     }
     await refreshTemplates()
+    const suffixParts: string[] = []
+    if (skipped > 0) suffixParts.push(`跳过无效 ${skipped} 条`)
+    if (truncatedCount > 0) suffixParts.push(`单次最多导入 50 条，已忽略超出部分 ${truncatedCount} 条`)
     toast(
-      `已导入 ${imported} 套话术模板${skipped > 0 ? `（跳过无效 ${skipped} 条）` : ''}`,
+      `已导入 ${imported} 套话术模板${suffixParts.length > 0 ? `（${suffixParts.join('，')}）` : ''}`,
       imported > 0 ? 'success' : 'info',
     )
   } catch (err: any) {
@@ -315,14 +328,22 @@ async function removeTemplate(tpl: MessageTemplate) {
 
 async function runPreview() {
   if (previewing.value || !props.modelValue.trim()) return
+  const seq = ++previewSeq
+  const text = props.modelValue
   previewing.value = true
   try {
-    const res = await api.previewSpintax(props.modelValue, 3)
-    previews.value = res.samples
+    const res = await api.previewSpintax(text, 3)
+    if (seq === previewSeq) {
+      previews.value = res.samples
+    }
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (seq === previewSeq) {
+      toast(e.message, 'error')
+    }
   } finally {
-    previewing.value = false
+    if (seq === previewSeq) {
+      previewing.value = false
+    }
   }
 }
 
@@ -408,13 +429,14 @@ function insertExample() {
     </div>
 
     <!-- Save / Edit Template Modal -->
-    <div
-      v-if="showSaveModal"
-      class="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      @click.self="!saving && (showSaveModal = false)"
-    >
+    <Teleport to="body">
+      <div
+        v-if="showSaveModal"
+        class="modal-backdrop !z-[60]"
+        role="dialog"
+        aria-modal="true"
+        @click.self="!saving && (showSaveModal = false)"
+      >
       <div class="modal-panel w-full max-w-md p-6">
         <h3 class="text-[15px] font-semibold text-[var(--ink)]">
           {{ editingTemplateId ? '编辑话术模板' : '保存为话术模板' }}
@@ -425,7 +447,7 @@ function insertExample() {
         <div class="mt-4 space-y-3">
           <div>
             <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">模板名称</label>
-            <input ref="tplNameInputRef" v-model="tplName" maxlength="120" class="input" placeholder="例如：新品推广开场白" @keyup.enter="(e) => { if (!e.isComposing) submitSave() }" />
+            <input ref="tplNameInputRef" v-model="tplName" maxlength="120" class="input" placeholder="例如：新品推广开场白" @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); submitSave() } }" />
           </div>
           <div>
             <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">适用范围</label>
@@ -479,16 +501,18 @@ function insertExample() {
           </button>
         </div>
       </div>
-    </div>
+      </div>
+    </Teleport>
 
     <!-- Manage Templates Modal -->
-    <div
-      v-if="showManageModal"
-      class="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      @click.self="!importingTemplates && !batchDeletingTemplates && !deletingTemplateId && (showManageModal = false)"
-    >
+    <Teleport to="body">
+      <div
+        v-if="showManageModal"
+        class="modal-backdrop !z-[60]"
+        role="dialog"
+        aria-modal="true"
+        @click.self="!importingTemplates && !batchDeletingTemplates && !deletingTemplateId && (showManageModal = false)"
+      >
       <div class="modal-panel flex max-h-[80dvh] w-full max-w-lg flex-col overflow-hidden">
         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-5 py-4">
           <h3 class="text-[15px] font-semibold text-[var(--ink)]">管理已存话术模板</h3>
@@ -686,6 +710,7 @@ function insertExample() {
           </div>
         </div>
       </div>
-    </div>
+      </div>
+    </Teleport>
   </div>
 </template>

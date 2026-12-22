@@ -41,6 +41,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import { api, roleLabel, type UserRole } from './api/client'
+import { hasActiveEscapeHandler } from './composables/useEscapeKey'
 import ConfirmDialog from './components/ConfirmDialog.vue'
 import TaskDetailModal from './components/TaskDetailModal.vue'
 import CommandPalette from './components/layout/CommandPalette.vue'
@@ -288,6 +289,16 @@ watch(validTabs, (tabs) => {
   }
 })
 
+watch(
+  () => store.authenticated,
+  (ok) => {
+    if (!ok) {
+      mobileDrawerOpen.value = false
+      paletteOpen.value = false
+    }
+  },
+)
+
 const currentNav = computed(() => flatNav.value.find((i) => i.key === activeTab.value) || flatNav.value[0])
 const currentGroupTitle = computed(
   () => navGroups.value.find((g) => g.items.some((i) => i.key === activeTab.value))?.title || '工作台',
@@ -346,9 +357,12 @@ async function bootstrapAuth() {
         toast('初始化数据同步失败，请点击右上角「同步」重试', 'error')
       }
       if (store.authenticated) {
+        store.workspaceReady = true
         connectSse()
       }
     }
+  } catch (e: any) {
+    toast(e?.message || '无法连接 TG-Hub 服务端，请检查服务状态后刷新重试', 'error')
   } finally {
     store.authChecked = true
   }
@@ -417,7 +431,7 @@ function onGlobalKeydown(e: KeyboardEvent) {
     } else if (paletteOpen.value) {
       e.preventDefault()
       paletteOpen.value = false
-    } else if (mobileDrawerOpen.value) {
+    } else if (mobileDrawerOpen.value && !hasActiveEscapeHandler()) {
       e.preventDefault()
       mobileDrawerOpen.value = false
     }
@@ -477,8 +491,8 @@ onBeforeUnmount(() => {
     </div>
   </div>
 
-  <!-- 管理员与团队登录屏 -->
-  <LoginBoard v-else-if="!store.authenticated" />
+  <!-- 管理员与团队登录屏（等待首屏 refreshAll 完成后再切换主工作台，确保业务视图挂载时 store.settings 等已就绪） -->
+  <LoginBoard v-else-if="!store.authenticated || !store.workspaceReady" />
 
   <!-- 主工作台壳体 -->
   <div v-else class="flex min-h-dvh gap-3 p-2.5 sm:p-3">
@@ -501,13 +515,13 @@ onBeforeUnmount(() => {
     >
       <!-- 品牌标识区 -->
       <div
-        class="flex h-15 shrink-0 items-center border-b border-[var(--line-subtle)] px-3.5"
-        :class="railCollapsed ? 'lg:justify-center' : 'justify-between'"
+        class="flex h-15 shrink-0 items-center justify-between border-b border-[var(--line-subtle)] px-3.5"
+        :class="railCollapsed ? 'lg:justify-center' : ''"
       >
         <button
-          v-if="!railCollapsed"
           type="button"
           class="flex min-w-0 cursor-pointer items-center gap-2.5 text-left"
+          :class="railCollapsed ? 'lg:hidden' : ''"
           @click="selectTab('dashboard')"
         >
           <div
@@ -556,12 +570,15 @@ onBeforeUnmount(() => {
       <nav class="flex-1 overflow-y-auto px-2.5 py-2.5" aria-label="主导航">
         <div v-for="(group, gi) in navGroups" :key="group.title" :class="gi > 0 ? 'mt-3.5' : ''">
           <div
-            v-if="!railCollapsed"
             class="mb-1.5 px-2.5 text-[10.5px] font-semibold tracking-[0.06em] text-[var(--muted)]/85"
+            :class="railCollapsed ? 'lg:hidden' : ''"
           >
             {{ group.title }}
           </div>
-          <div v-else-if="gi > 0" class="mx-2 my-2 h-px bg-[var(--line-subtle)]"></div>
+          <div
+            v-if="gi > 0 && railCollapsed"
+            class="mx-2 my-2 hidden h-px bg-[var(--line-subtle)] lg:block"
+          ></div>
 
           <div class="space-y-0.5">
             <button
@@ -570,7 +587,7 @@ onBeforeUnmount(() => {
               type="button"
               class="group relative flex w-full items-center rounded-[9px] text-[12.5px] transition-all duration-150 focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
               :class="[
-                railCollapsed ? 'px-2.5 py-2 lg:h-11 lg:justify-center lg:px-0' : 'gap-2.5 px-2.5 py-1.5',
+                railCollapsed ? 'gap-2.5 px-2.5 py-2 lg:h-11 lg:justify-center lg:gap-0 lg:px-0' : 'gap-2.5 px-2.5 py-1.5',
                 activeTab === item.key
                   ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
                   : 'font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-alt)] hover:text-[var(--ink)]',
@@ -581,20 +598,22 @@ onBeforeUnmount(() => {
             >
               <!-- 左侧高亮指示条 -->
               <span
-                v-if="activeTab === item.key && !railCollapsed"
+                v-if="activeTab === item.key"
                 class="absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-full bg-[var(--accent)]"
+                :class="railCollapsed ? 'lg:hidden' : ''"
               ></span>
               <component
                 :is="item.icon"
                 class="h-[16px] w-[16px] shrink-0 transition-transform duration-150 group-hover:scale-105"
                 :class="activeTab === item.key ? 'text-[var(--accent)]' : 'opacity-65 group-hover:opacity-100'"
               />
-              <span :class="railCollapsed ? 'lg:sr-only' : 'flex-1 truncate text-left'">
+              <span :class="railCollapsed ? 'flex-1 truncate text-left lg:sr-only' : 'flex-1 truncate text-left'">
                 {{ item.label }}
               </span>
               <span
-                v-if="item.key === 'tasks' && runningCount > 0 && !railCollapsed"
+                v-if="item.key === 'tasks' && runningCount > 0"
                 class="tabular-nums rounded-full bg-[var(--accent)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--accent-ink)]"
+                :class="railCollapsed ? 'lg:hidden' : ''"
               >
                 {{ runningCount }}
               </span>
@@ -603,8 +622,9 @@ onBeforeUnmount(() => {
                 class="hidden h-2 w-2 rounded-full bg-[var(--accent)] lg:absolute lg:right-2.5 lg:top-2.5 lg:block"
               ></span>
               <span
-                v-if="item.key === 'history' && dueFollowUpsCount > 0 && !railCollapsed"
-                class="tabular-nums rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-white"
+                v-if="item.key === 'history' && dueFollowUpsCount > 0"
+                class="tabular-nums rounded-full bg-amber-600 px-1.5 py-0.5 text-[10px] font-bold text-white dark:bg-amber-400 dark:text-[#1c1200]"
+                :class="railCollapsed ? 'lg:hidden' : ''"
                 :title="`${dueFollowUpsCount} 条预约回访已到期`"
               >
                 {{ dueFollowUpsCount > 99 ? '99+' : dueFollowUpsCount }}
@@ -622,8 +642,8 @@ onBeforeUnmount(() => {
       <!-- 底部在线状态与账户面板 -->
       <div class="shrink-0 border-t border-[var(--line-subtle)] p-2.5">
         <div
-          class="flex items-center rounded-[11px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-2.5"
-          :class="railCollapsed ? 'justify-between lg:flex-col lg:gap-2' : 'justify-between gap-2'"
+          class="flex items-center justify-between gap-2 rounded-[11px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-2.5"
+          :class="railCollapsed ? 'lg:flex-col lg:gap-2' : ''"
         >
           <div
             class="flex min-w-0 items-center gap-2.5"
@@ -639,7 +659,7 @@ onBeforeUnmount(() => {
                 :class="store.sseConnected ? 'bg-emerald-500' : 'bg-amber-500'"
               ></span>
             </span>
-            <div v-if="!railCollapsed" class="min-w-0">
+            <div class="min-w-0" :class="railCollapsed ? 'lg:hidden' : ''">
               <div class="flex items-center gap-1.5">
                 <span class="truncate text-xs font-semibold text-[var(--ink)]">{{ store.username }}</span>
                 <span class="rounded-full border border-[var(--line-subtle)] bg-[var(--surface)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--muted)]">
@@ -678,7 +698,7 @@ onBeforeUnmount(() => {
             @click="doLogout"
           >
             <LogOut class="h-3.5 w-3.5" />
-            <span v-if="!railCollapsed">退出</span>
+            <span :class="railCollapsed ? 'lg:hidden' : ''">退出</span>
           </button>
         </div>
       </div>

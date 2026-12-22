@@ -182,10 +182,12 @@ function updatePosition() {
     left = margin
   }
 
+  const availH = Math.max(120, Math.floor(openTop ? spaceAbove : spaceBelow))
   const style: Record<string, string> = {
     left: `${Math.round(left)}px`,
     minWidth: `${Math.round(minW)}px`,
     maxWidth: `${Math.round(maxW)}px`,
+    maxHeight: `${availH}px`,
   }
   if (openTop) {
     style.bottom = `${Math.round(vh - rect.top + gap)}px`
@@ -267,7 +269,7 @@ function onTriggerKeydown(e: KeyboardEvent) {
 }
 
 function onGlobalKeydown(e: KeyboardEvent) {
-  if (!open.value || e.isComposing) return
+  if (!open.value || e.defaultPrevented || e.isComposing || e.keyCode === 229) return
   const inSearch = document.activeElement === searchInputRef.value
   if (e.key === 'Escape') {
     e.preventDefault()
@@ -307,7 +309,7 @@ function onGlobalKeydown(e: KeyboardEvent) {
     scrollActiveIntoView()
     return
   }
-  if (e.key === 'Enter') {
+  if (e.key === 'Enter' || (!inSearch && e.key === ' ')) {
     const opt = filteredOptions.value[activeIdx.value]
     if (opt && !opt.disabled) {
       e.preventDefault()
@@ -434,7 +436,7 @@ onBeforeUnmount(() => {
         ref="menuRef"
         role="listbox"
         :style="menuStyle"
-        class="app-select-menu fixed z-[95] overflow-hidden rounded-[12px] border border-[var(--line)] bg-[var(--surface)] shadow-[var(--shadow-float)]"
+        class="app-select-menu fixed z-[95] flex flex-col overflow-hidden rounded-[12px] border border-[var(--line)] bg-[var(--surface)] shadow-[var(--shadow-float)]"
         :class="placement === 'top' ? 'origin-bottom' : 'origin-top'"
       >
         <div
@@ -456,7 +458,7 @@ onBeforeUnmount(() => {
 
         <div
           ref="listRef"
-          class="max-h-[264px] overflow-y-auto overscroll-contain p-1"
+          class="min-h-0 flex-1 max-h-[264px] overflow-y-auto overscroll-contain p-1"
         >
           <div
             v-if="filteredOptions.length === 0"

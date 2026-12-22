@@ -664,7 +664,7 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="btn h-10 w-10 shrink-0 !p-0"
-        :class="showQuickTemplates ? '!bg-[var(--accent)] !text-white' : ''"
+        :class="showQuickTemplates ? '!bg-[var(--accent)] !text-[var(--accent-ink)]' : ''"
         title="插入常用话术模板"
         @click="showQuickTemplates = !showQuickTemplates"
       >

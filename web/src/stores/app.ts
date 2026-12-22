@@ -10,6 +10,7 @@ import { reactive } from 'vue'
 import { clearAllChatDrafts } from '../composables/useChatDrafts'
 import { clearAllSessionDrafts } from '../composables/useSessionDraft'
 import {
+  ApiError,
   api,
   setUnauthorizedHandler,
   type AccountRecord,
@@ -75,9 +76,16 @@ const toastTimers = new Map<number, ReturnType<typeof setTimeout>>()
 let sse: EventSource | null = null
 let sseWasDisconnected = false
 let lastSseAuthProbeAt = 0
+let sseAuthProbeInFlight = false
+let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null
+let sseReconnectAttempt = 0
 let dashboardRefreshTimer: ReturnType<typeof setTimeout> | null = null
 let itemSubscribers = new Set<(item: TaskItemRecord) => void>()
 let confirmResolver: ((ok: boolean) => void) | null = null
+
+function isForbiddenError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 403
+}
 
 function loadSavedTheme(): 'light' | 'dark' {
   try {
@@ -104,6 +112,7 @@ export function toggleTheme() {
 export const store = reactive({
   authChecked: false,
   authenticated: false,
+  workspaceReady: false,
   username: '' as string,
   role: 'admin' as UserRole,
   allowedTags: [] as string[],
@@ -179,10 +188,14 @@ export function clearSessionState() {
   schedulesRefreshSeq += 1
   templatesRefreshSeq += 1
   sseWasDisconnected = false
+  lastSseAuthProbeAt = 0
+  sseAuthProbeInFlight = false
+  sseReconnectAttempt = 0
   disconnectSse()
   clearAllChatDrafts()
   clearAllSessionDrafts()
   store.authenticated = false
+  store.workspaceReady = false
   store.username = ''
   store.role = 'admin'
   store.allowedTags = []
@@ -300,9 +313,15 @@ let presetsRefreshSeq = 0
 let schedulesRefreshSeq = 0
 let templatesRefreshSeq = 0
 
-/** 并行拉取控制台核心业务数据，用于登录初始化、手动刷新与 SSE 断线重连校准（按角色自动容忍 403）。 */
+/** 并行拉取控制台核心业务数据，用于登录初始化、手动刷新与 SSE 断线重连校准（按角色自动容忍 403，且瞬时网络故障不会清空已有缓存）。 */
 export async function refreshAll() {
   const seq = ++refreshAllSeq
+  if (dashboardRefreshTimer) {
+    clearTimeout(dashboardRefreshTimer)
+    dashboardRefreshTimer = null
+  }
+  const dashSeq = ++dashboardRefreshSeq
+  const isSupport = store.role === 'support'
   const [
     accounts,
     tasks,
@@ -315,28 +334,40 @@ export async function refreshAll() {
     dashboard,
     dedup,
   ] = await Promise.all([
-    api.listAccounts().catch(() => [] as AccountRecord[]),
-    api.listTasks().catch(() => [] as TaskRecord[]),
-    store.role === 'support' ? Promise.resolve([] as LogEntry[]) : api.listLogs(400).catch(() => [] as LogEntry[]),
-    api.listTemplates().catch(() => [] as MessageTemplate[]),
-    api.listPresets().catch(() => [] as TargetPreset[]),
-    api.listSchedules().catch(() => [] as ScheduledJob[]),
-    api.listAutoReplyRules().catch(() => [] as AutoReplyRule[]),
+    api.listAccounts().catch((e) => (isForbiddenError(e) ? ([] as AccountRecord[]) : null)),
+    api.listTasks().catch((e) => (isForbiddenError(e) ? ([] as TaskRecord[]) : null)),
+    isSupport
+      ? Promise.resolve([] as LogEntry[])
+      : api.listLogs(400).catch((e) => (isForbiddenError(e) ? ([] as LogEntry[]) : null)),
+    api.listTemplates().catch((e) => (isForbiddenError(e) ? ([] as MessageTemplate[]) : null)),
+    isSupport
+      ? Promise.resolve([] as TargetPreset[])
+      : api.listPresets().catch((e) => (isForbiddenError(e) ? ([] as TargetPreset[]) : null)),
+    isSupport
+      ? Promise.resolve([] as ScheduledJob[])
+      : api.listSchedules().catch((e) => (isForbiddenError(e) ? ([] as ScheduledJob[]) : null)),
+    api.listAutoReplyRules().catch((e) => (isForbiddenError(e) ? ([] as AutoReplyRule[]) : null)),
     api.getSettings().catch(() => null as AppSettings | null),
     api.dashboard(store.dashboardDays),
-    api.dedupStats().catch(() => ({ sent: 0, pending: 0, total: 0 })),
+    isSupport
+      ? Promise.resolve({ sent: 0, pending: 0, total: 0 })
+      : api
+          .dedupStats()
+          .catch((e) => (isForbiddenError(e) ? { sent: 0, pending: 0, total: 0 } : null)),
   ])
   if (seq !== refreshAllSeq || !store.authenticated) return
-  store.accounts = accounts
-  store.tasks = tasks
-  store.logs = logs
-  store.templates = templates
-  store.presets = presets
-  store.schedules = schedules
-  store.autoReplyRules = autoReplyRules
+  if (accounts !== null) store.accounts = accounts
+  if (tasks !== null) store.tasks = tasks
+  if (logs !== null) store.logs = logs
+  if (templates !== null) store.templates = templates
+  if (presets !== null) store.presets = presets
+  if (schedules !== null) store.schedules = schedules
+  if (autoReplyRules !== null) store.autoReplyRules = autoReplyRules
   if (settings) store.settings = settings
-  store.dashboard = dashboard
-  store.dedup = dedup
+  if (dashSeq === dashboardRefreshSeq) {
+    store.dashboard = dashboard
+    if (dedup !== null) store.dedup = dedup
+  }
   store.isDefaultPassword = dashboard.is_default_password
   if (store.role === 'admin') {
     api
@@ -405,17 +436,22 @@ export async function refreshDashboard(days?: 7 | 14 | 30, throwOnError = false)
   const prevDays = store.dashboardDays
   if (days) store.dashboardDays = days
   const seq = ++dashboardRefreshSeq
+  const isSupport = store.role === 'support'
   try {
     const [d, dedup] = await Promise.all([
       api.dashboard(store.dashboardDays),
-      api.dedupStats().catch(() => store.dedup),
+      isSupport
+        ? Promise.resolve({ sent: 0, pending: 0, total: 0 })
+        : api.dedupStats().catch(() => store.dedup),
     ])
     if (seq !== dashboardRefreshSeq || !store.authenticated) return
     store.dashboard = d
     store.dedup = dedup
   } catch (err) {
     if (days && seq === dashboardRefreshSeq) {
-      store.dashboardDays = prevDays
+      const loadedDays = store.dashboard?.days
+      store.dashboardDays =
+        loadedDays === 7 || loadedDays === 14 || loadedDays === 30 ? loadedDays : prevDays
     }
     if (throwOnError) throw err
   }
@@ -429,26 +465,47 @@ function scheduleRefreshDashboard() {
   }, 1200)
 }
 
+function scheduleSseReconnect() {
+  if (sseReconnectTimer || !store.authenticated || sse) return
+  const delay = Math.min(30_000, 1500 * Math.pow(2, Math.min(sseReconnectAttempt, 4)))
+  sseReconnectAttempt += 1
+  sseReconnectTimer = setTimeout(() => {
+    sseReconnectTimer = null
+    if (store.authenticated && !sse) {
+      connectSse()
+    }
+  }, delay)
+}
+
 /** 建立服务端 SSE 事件流连接，实时同步任务进度、明细变更、账号状态与操作日志。 */
 export function connectSse() {
   disconnectSse()
-  sseWasDisconnected = false
-  sse = new EventSource('/api/events', { withCredentials: true })
-  sse.onopen = () => {
+  const es = new EventSource('/api/events', { withCredentials: true })
+  sse = es
+  es.onopen = () => {
+    if (es !== sse) return
     const reconnected = sseWasDisconnected
     sseWasDisconnected = false
+    sseReconnectAttempt = 0
     store.sseConnected = true
     if (reconnected && store.authenticated) {
       refreshAll().catch(() => {})
     }
   }
-  sse.onerror = () => {
+  es.onerror = () => {
+    if (es !== sse) return
     sseWasDisconnected = true
     store.sseConnected = false
-    // EventSource 无法直接读取 HTTP 401 状态码；节流探测 /api/auth/me，若登录已失效则主动停连并回到登录页
+    const isClosed = es.readyState === EventSource.CLOSED
+    if (isClosed) {
+      es.close()
+      sse = null
+    }
+    // EventSource 无法直接读取 HTTP 401/502 状态码；CLOSED（例如反代 502/503 或 401 永久终止）时立即探测鉴权并按退避重建，避免通道永久失活
     const now = Date.now()
-    if (store.authenticated && now - lastSseAuthProbeAt > 8000) {
+    if (store.authenticated && !sseAuthProbeInFlight && (isClosed || now - lastSseAuthProbeAt > 8000)) {
       lastSseAuthProbeAt = now
+      sseAuthProbeInFlight = true
       const probeSeq = refreshAllSeq
       api
         .me()
@@ -461,13 +518,25 @@ export function connectSse() {
             store.role = me.role || 'admin'
             store.allowedTags = Array.isArray(me.allowed_tags) ? me.allowed_tags : []
             store.isDefaultPassword = me.is_default_password
+            if (isClosed && !sse) {
+              scheduleSseReconnect()
+            }
           }
         })
-        .catch(() => {})
+        .catch(() => {
+          if (isClosed && probeSeq === refreshAllSeq && store.authenticated && !sse) {
+            scheduleSseReconnect()
+          }
+        })
+        .finally(() => {
+          sseAuthProbeInFlight = false
+        })
+    } else if (isClosed && store.authenticated && !sse) {
+      scheduleSseReconnect()
     }
   }
-  sse.onmessage = (ev) => {
-    if (!store.authenticated) return
+  es.onmessage = (ev) => {
+    if (es !== sse || !store.authenticated) return
     try {
       const msg = JSON.parse(ev.data)
       if (!msg?.event) return
@@ -553,11 +622,15 @@ export function connectSse() {
   }
 }
 
-/** 主动关闭 SSE 连接并清理待执行的统计防抖定时器。 */
+/** 主动关闭 SSE 连接并清理待执行的统计防抖与断线重连定时器。 */
 export function disconnectSse() {
   if (dashboardRefreshTimer) {
     clearTimeout(dashboardRefreshTimer)
     dashboardRefreshTimer = null
+  }
+  if (sseReconnectTimer) {
+    clearTimeout(sseReconnectTimer)
+    sseReconnectTimer = null
   }
   if (sse) {
     sse.close()

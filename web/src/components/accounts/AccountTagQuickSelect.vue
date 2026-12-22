@@ -67,7 +67,7 @@ function pickValid() {
         type="button"
         class="cursor-pointer rounded-[4px] bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)] transition hover:opacity-80"
         title="按该分组标签快选健康账号（自动跳过登录失效与疑似冻结号）"
-        @click="emit('select-ids', g.ids)"
+        @click="emit('select-ids', [...g.ids])"
       >
         #{{ g.tag }} ({{ g.ids.length }})
       </button>

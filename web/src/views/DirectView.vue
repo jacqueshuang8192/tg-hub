@@ -1181,7 +1181,7 @@ async function del(id: string) {
         <AccountTagQuickSelect
           v-model:search="senderPoolSearch"
           show-search
-          @select-ids="(ids) => (senderPoolIds = ids)"
+          @select-ids="(ids) => (senderPoolIds = [...ids])"
         />
         <div class="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto">
           <span v-if="filteredSenderPoolAccounts.length === 0 && store.accounts.length > 0" class="text-xs text-[var(--muted)]">

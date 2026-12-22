@@ -1887,7 +1887,7 @@ onBeforeUnmount(() => {
                   class="max-w-[78%] overflow-hidden rounded-[6px]"
                   :class="
                     entry.msg.outgoing
-                      ? 'bg-[var(--accent)] text-white'
+                      ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
                       : 'bg-[var(--chat-bubble-in)] text-[var(--ink)]'
                   "
                 >
@@ -1906,7 +1906,7 @@ onBeforeUnmount(() => {
                   <div
                     v-if="entry.msg.forwarded_from"
                     class="px-3.5 pt-2 text-[11px] font-medium"
-                    :class="entry.msg.outgoing ? 'text-white/80' : 'text-[var(--accent)]'"
+                    :class="entry.msg.outgoing ? 'text-[var(--accent-ink)]/80' : 'text-[var(--accent)]'"
                   >
                     转发自 {{ entry.msg.forwarded_from }}
                   </div>
@@ -1918,7 +1918,7 @@ onBeforeUnmount(() => {
                     class="mx-3 mt-2 block w-[calc(100%-24px)] cursor-pointer border-l-2 pl-2 text-left text-[11.5px] hover:opacity-80"
                     :class="
                       entry.msg.outgoing
-                        ? 'border-white/60 text-white/85'
+                        ? 'border-[var(--accent-ink)]/50 text-[var(--accent-ink)]/85'
                         : 'border-[var(--accent)] text-[var(--muted)]'
                     "
                     title="点击定位原消息"
@@ -1978,7 +1978,7 @@ onBeforeUnmount(() => {
                     <div
                       v-else
                       class="flex items-center justify-between gap-3 rounded-[4px] px-3 py-2 text-xs"
-                      :class="entry.msg.outgoing ? 'bg-white/15 text-white' : 'bg-[var(--surface-alt)] text-[var(--muted)]'"
+                      :class="entry.msg.outgoing ? 'bg-white/15 text-[var(--accent-ink)] dark:bg-black/15' : 'bg-[var(--surface-alt)] text-[var(--muted)]'"
                     >
                       <span>{{ entry.msg.media_label }}（加载失败）</span>
                       <button
@@ -2030,7 +2030,7 @@ onBeforeUnmount(() => {
                       class="flex w-full cursor-pointer items-center justify-between gap-3 rounded-[4px] px-2.5 py-2 text-left text-xs transition disabled:cursor-wait disabled:opacity-60"
                       :class="
                         entry.msg.outgoing
-                          ? 'bg-white/15 text-white hover:bg-white/25'
+                          ? 'bg-white/15 text-[var(--accent-ink)] hover:bg-white/25 dark:bg-black/15 dark:hover:bg-black/25'
                           : 'bg-[var(--surface-alt)] text-[var(--ink)] hover:bg-[var(--surface-hover)]'
                       "
                       @click="downloadAttachment(entry.msg)"
@@ -2054,7 +2054,7 @@ onBeforeUnmount(() => {
                       class="inline-block rounded-[4px] px-2 py-0.5 text-[11.5px] font-medium"
                       :class="
                         entry.msg.outgoing
-                          ? 'bg-white/15 text-white'
+                          ? 'bg-white/15 text-[var(--accent-ink)] dark:bg-black/15'
                           : 'bg-[var(--surface-alt)] text-[var(--ink)]'
                       "
                     >
@@ -2091,7 +2091,7 @@ onBeforeUnmount(() => {
                       class="mt-1.5 rounded-[4px] border-l-2 px-2.5 py-1.5 text-[12.5px] leading-relaxed whitespace-pre-wrap break-words"
                       :class="
                         entry.msg.outgoing
-                          ? 'border-white/60 bg-white/15 text-white'
+                          ? 'border-[var(--accent-ink)]/50 bg-white/15 text-[var(--accent-ink)] dark:bg-black/15'
                           : 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--ink)]'
                       "
                     >
@@ -2115,7 +2115,7 @@ onBeforeUnmount(() => {
                     </div>
                     <div
                       class="mt-1 flex items-center justify-end gap-2 text-[10.5px]"
-                      :class="entry.msg.outgoing ? 'text-white/75' : 'text-[var(--muted)]'"
+                      :class="entry.msg.outgoing ? 'text-[var(--accent-ink)]/75' : 'text-[var(--muted)]'"
                     >
                       <span
                         v-if="entry.msg.pinned"
@@ -2135,7 +2135,7 @@ onBeforeUnmount(() => {
                     <div
                       v-if="reactPickerMsgId === entry.msg.id"
                       class="mt-1.5 flex flex-wrap items-center gap-1 rounded-[5px] px-1.5 py-1"
-                      :class="entry.msg.outgoing ? 'bg-white/15' : 'bg-[var(--surface-alt)]'"
+                      :class="entry.msg.outgoing ? 'bg-white/15 dark:bg-black/15' : 'bg-[var(--surface-alt)]'"
                     >
                       <button
                         v-for="em in QUICK_REACTIONS"
@@ -2146,10 +2146,10 @@ onBeforeUnmount(() => {
                         :class="
                           entry.msg.reactions?.some((r) => r.emoji === em && r.chosen)
                             ? entry.msg.outgoing
-                              ? 'bg-white/30 ring-1 ring-white/50'
+                              ? 'bg-white/30 ring-1 ring-white/50 dark:bg-black/25 dark:ring-black/30'
                               : 'bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]/40'
                             : entry.msg.outgoing
-                              ? 'hover:bg-white/20'
+                              ? 'hover:bg-white/20 dark:hover:bg-black/20'
                               : 'hover:bg-[var(--surface-hover)]'
                         "
                         @click="reactToMessage(entry.msg, em)"
@@ -2172,7 +2172,7 @@ onBeforeUnmount(() => {
                           entry.msg.outgoing
                             ? r.chosen
                               ? 'bg-white text-emerald-700 font-semibold dark:bg-emerald-950/85 dark:text-emerald-200 dark:ring-1 dark:ring-emerald-400/50'
-                              : 'bg-white/20 text-white hover:bg-white/30'
+                              : 'bg-white/20 text-[var(--accent-ink)] hover:bg-white/30 dark:bg-black/15 dark:hover:bg-black/25'
                             : r.chosen
                               ? 'bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent)]/40 font-semibold'
                               : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'

@@ -640,7 +640,7 @@ defineExpose({ stepDialog })
             聚合收件箱
             <span
               v-if="inboxTotalUnread > 0"
-              class="tabular-nums rounded-[4px] bg-[var(--accent)] px-1.5 py-0.5 text-[10px] font-semibold leading-none text-white"
+              class="tabular-nums rounded-[4px] bg-[var(--accent)] px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[var(--accent-ink)]"
             >
               {{ inboxTotalUnread > 99 ? '99+' : inboxTotalUnread }}
             </span>
@@ -662,7 +662,7 @@ defineExpose({ stepDialog })
           />
           <button
             class="btn btn-sm shrink-0 !px-2.5"
-            :class="showNewChat ? '!bg-[var(--accent)] !text-white' : ''"
+            :class="showNewChat ? '!bg-[var(--accent)] !text-[var(--accent-ink)]' : ''"
             :disabled="!selectedAccountId"
             title="按 @用户名 发起新私聊"
             @click="showNewChat = !showNewChat"
@@ -1003,7 +1003,7 @@ defineExpose({ stepDialog })
               </span>
               <span
                 v-if="d.unread_count > 0"
-                class="tabular-nums shrink-0 rounded-[4px] bg-[var(--accent)] px-1.5 py-0.5 text-[10.5px] font-semibold leading-none text-white"
+                class="tabular-nums shrink-0 rounded-[4px] bg-[var(--accent)] px-1.5 py-0.5 text-[10.5px] font-semibold leading-none text-[var(--accent-ink)]"
               >
                 {{ d.unread_count > 999 ? '999+' : d.unread_count }}
               </span>
@@ -1115,7 +1115,7 @@ defineExpose({ stepDialog })
               </span>
               <span
                 v-if="item.unread_count > 0"
-                class="tabular-nums ml-auto shrink-0 rounded-[4px] bg-[var(--accent)] px-1.5 py-0.5 text-[10px] font-semibold leading-none text-white"
+                class="tabular-nums ml-auto shrink-0 rounded-[4px] bg-[var(--accent)] px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[var(--accent-ink)]"
               >
                 {{ item.unread_count }}
               </span>

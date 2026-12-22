@@ -707,7 +707,7 @@ async function runKbTest() {
                 class="cursor-pointer rounded-[4px] px-2 py-0.5 text-[11px] font-medium transition-colors"
                 :class="
                   kbCategoryFilter === c.category
-                    ? 'bg-[var(--accent)] text-white'
+                    ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
                     : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
                 "
                 @click="kbCategoryFilter = kbCategoryFilter === c.category ? '' : c.category"
@@ -992,7 +992,7 @@ async function runKbTest() {
               class="cursor-pointer rounded-[4px] px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50"
               :class="
                 kbCatSource === c.category
-                  ? 'bg-[var(--accent)] text-white'
+                  ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
                   : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
               "
               :disabled="kbCatBusy"
