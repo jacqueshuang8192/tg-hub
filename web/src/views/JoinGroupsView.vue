@@ -216,9 +216,15 @@ async function createInviteTask() {
       confirmText: '开始拉人进群',
     })
     if (!ok) return
+    const aliveIds = new Set(store.accounts.map((a) => a.id))
+    const liveIds = ids.filter((id) => aliveIds.has(id))
+    if (liveIds.length === 0) {
+      toast('所选拉人账号均已被移除，任务已取消', 'info')
+      return
+    }
     const task = await api.startInviteTask({
       name: inviteTaskName.value.trim() || undefined,
-      account_ids: ids,
+      account_ids: liveIds,
       group_link: inviteGroupLink.value.trim(),
       targets: parsedInviteTargets.value,
       interval: baseIv,
@@ -609,13 +615,15 @@ function toggleSchedWeekday(d: number) {
 }
 
 function toggleSchedTagChip(tag: string) {
+  const cleanTag = tag.trim().replace(/^#+/, '').trim()
+  if (!cleanTag) return
   const list = schedAccountTags.value
     .split(/[,，\s]+/)
-    .map((s) => s.trim())
+    .map((s) => s.trim().replace(/^#+/, '').trim())
     .filter(Boolean)
-  const idx = list.indexOf(tag)
+  const idx = list.findIndex((x) => x.toLowerCase() === cleanTag.toLowerCase())
   if (idx >= 0) list.splice(idx, 1)
-  else list.push(tag)
+  else list.push(cleanTag)
   schedAccountTags.value = list.join(', ')
 }
 
@@ -623,11 +631,22 @@ async function saveJoinSchedule() {
   if (savingSched.value) return
   if (!schedName.value.trim()) return toast('请填写定时计划名称', 'error')
   if (!linksText.value.trim()) return toast('请先填写目标链接', 'error')
-  const tags = schedAccountTags.value
-    .split(/[,，\s]+/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-  const ids = Array.from(selectedIds.value).filter((id) => id !== syncExcludeMasterId.value)
+  const rawTagsText = schedAccountTags.value.trim()
+  const tags = Array.from(
+    new Set(
+      rawTagsText
+        .split(/[,，\s]+/)
+        .map((s) => s.trim().replace(/^#+/, '').trim())
+        .filter(Boolean),
+    ),
+  )
+  if (rawTagsText.length > 0 && tags.length === 0) {
+    return toast('动态分组标签格式无效（不可仅填写 # 或分隔符）；如按已选账号执行请清空标签框', 'error')
+  }
+  const aliveIds = new Set(store.accounts.map((a) => a.id))
+  const ids = Array.from(selectedIds.value).filter(
+    (id) => id !== syncExcludeMasterId.value && aliveIds.has(id),
+  )
   if (tags.length === 0 && ids.length === 0) {
     return toast('请勾选加群账号，或在下方填写动态分组标签', 'error')
   }
@@ -747,9 +766,15 @@ async function createJoinTask() {
       confirmText: '确认加群',
     })
     if (!ok) return
+    const aliveIds = new Set(store.accounts.map((a) => a.id))
+    const liveIds = ids.filter((id) => aliveIds.has(id))
+    if (liveIds.length === 0) {
+      toast('所选加群账号均已被移除，任务已取消', 'info')
+      return
+    }
     const task = await api.startJoinTask({
       name: taskName.value.trim() || undefined,
-      account_ids: ids,
+      account_ids: liveIds,
       text: parsed.formatted,
       group_interval: checked.groupIv,
       group_interval_max: checked.groupIvMax,

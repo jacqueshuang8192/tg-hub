@@ -216,32 +216,50 @@ watch(activeAccountId, async (aid) => {
   if (props.open && aid) await loadCached(aid)
 })
 
+const loadSeqByAccount = new Map<string, number>()
+
+function bumpAccountLoadSeq(aid: string): number {
+  const next = (loadSeqByAccount.get(aid) || 0) + 1
+  loadSeqByAccount.set(aid, next)
+  return next
+}
+
 async function loadCached(aid: string) {
-  const seq = ++loadCachedSeq
+  const seq = bumpAccountLoadSeq(aid)
+  const globalSeq = ++loadCachedSeq
   loadingCached.value = true
   try {
     const res = await api.getJoinedGroups(aid)
-    if (!props.open || seq !== loadCachedSeq) return
+    if (!props.open || loadSeqByAccount.get(aid) !== seq) return
     groupsByAccount.value[aid] = res
   } catch (e: any) {
-    if (props.open && seq === loadCachedSeq) toast(e.message, 'error')
+    if (props.open && loadSeqByAccount.get(aid) === seq && activeAccountId.value === aid) {
+      toast(e.message, 'error')
+    }
   } finally {
-    if (seq === loadCachedSeq) loadingCached.value = false
+    if (globalSeq === loadCachedSeq) loadingCached.value = false
   }
 }
 
 async function refreshLive() {
   if (loadingAccount.value) return
-  // 锁定发起请求时的目标账号 ID 并递增缓存序列号，防止慢速 loadCached 反向覆盖刚刷新的实时群列表
+  // 仅递增目标账号自身的缓存序列号，避免刷新账号 A 时误杀或冻结切换后账号 B 的 loadCached 状态
   const targetAccountId = activeAccountId.value
   if (!targetAccountId) return
-  ++loadCachedSeq
-  loadingCached.value = false
+  bumpAccountLoadSeq(targetAccountId)
+  if (activeAccountId.value === targetAccountId) {
+    ++loadCachedSeq
+    loadingCached.value = false
+  }
   loadingAccount.value = true
   try {
     const res = await api.refreshJoinedGroups(targetAccountId)
-    ++loadCachedSeq
+    bumpAccountLoadSeq(targetAccountId)
     groupsByAccount.value[targetAccountId] = res
+    if (activeAccountId.value === targetAccountId) {
+      ++loadCachedSeq
+      loadingCached.value = false
+    }
     if (props.open) toast(`读取完成，共 ${res.groups.length} 个群组/频道`, 'success')
   } catch (e: any) {
     if (props.open) toast(e.message || '读取失败', 'error')
@@ -270,11 +288,16 @@ async function refreshAllAccounts() {
     for (const r of res.results) {
       if (r.ok) {
         okCount += 1
+        bumpAccountLoadSeq(r.account_id)
         groupsByAccount.value[r.account_id] = {
           fetched_at: r.fetched_at || '',
           complete: Boolean(r.complete),
           note: r.note,
           groups: r.groups,
+        }
+        if (activeAccountId.value === r.account_id) {
+          ++loadCachedSeq
+          loadingCached.value = false
         }
       }
     }

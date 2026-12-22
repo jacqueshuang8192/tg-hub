@@ -53,9 +53,15 @@ watch(
   () => props.open,
   (val) => {
     if (val) {
+      if (store.confirmDialog) {
+        emit('close')
+        return
+      }
       query.value = ''
       activeIdx.value = 0
-      nextTick(() => inputRef.value?.focus())
+      nextTick(() => {
+        if (!store.confirmDialog) inputRef.value?.focus()
+      })
     }
   },
 )
@@ -98,7 +104,11 @@ const items = computed<PaletteEntry[]>(() => {
         group: '定时计划',
         title: j.name,
         desc: `${j.enabled ? '已启用' : '已暂停'} · ${j.schedule_kind === 'daily' ? `每日 ${j.daily_time}` : j.run_at}`,
-        run: () => emit('select-tab', 'tasks'),
+        run: () => {
+          store.tasksOpenSection = 'schedules'
+          store.tasksSchedSearch = j.name
+          emit('select-tab', 'tasks')
+        },
       })
     }
   }
@@ -291,7 +301,7 @@ function runEntry(entry: PaletteEntry) {
 }
 
 function onKeydown(e: KeyboardEvent) {
-  if (e.isComposing) return
+  if (e.isComposing || store.confirmDialog) return
   const list = items.value
   if (e.key === 'ArrowDown') {
     e.preventDefault()
@@ -316,7 +326,7 @@ function onKeydown(e: KeyboardEvent) {
 <template>
   <div
     v-if="open"
-    class="modal-backdrop !items-start !pt-[11vh]"
+    class="modal-backdrop !z-[60] !items-start !pt-[11vh]"
     role="dialog"
     aria-modal="true"
     aria-label="全局快捷命令面板"

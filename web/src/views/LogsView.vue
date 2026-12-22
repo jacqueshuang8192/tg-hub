@@ -235,12 +235,25 @@ async function copyLogDetail(l: { time: string; phone: string; op: string; state
   }
 }
 
+function clearServerSnapshot() {
+  if (serverRows.value !== null) serverRows.value = null
+  ++logLoadSeq
+  reloading.value = false
+}
+
 function setQuickPreset(preset: 'all' | 'errors' | 'mine' | 'audit') {
   quickPreset.value = preset
   if (preset === 'mine') {
     operatorFilter.value = ''
   }
   page.value = 1
+  if (serverRows.value !== null) {
+    if (dateFrom.value || dateTo.value) {
+      void reload()
+    } else {
+      clearServerSnapshot()
+    }
+  }
 }
 
 function onOperatorSelectChange() {
@@ -251,12 +264,30 @@ function onOperatorSelectChange() {
   ) {
     quickPreset.value = 'all'
   }
+  if (serverRows.value !== null && !dateFrom.value && !dateTo.value) {
+    clearServerSnapshot()
+  }
+  page.value = 1
+}
+
+function toggleSearchKeyword(kw: string) {
+  const clean = (kw || '').trim()
+  if (!clean) return
+  const same = search.value.trim() === clean
+  search.value = same ? '' : clean
+  if (same && serverRows.value !== null && !dateFrom.value && !dateTo.value) {
+    clearServerSnapshot()
+  }
   page.value = 1
 }
 
 function togglePhoneFilter(phone: string) {
   if (!phone) return
-  phoneFilter.value = phoneFilter.value === phone ? '' : phone
+  const same = phoneFilter.value === phone
+  phoneFilter.value = same ? '' : phone
+  if (same && serverRows.value !== null && !dateFrom.value && !dateTo.value) {
+    clearServerSnapshot()
+  }
   page.value = 1
 }
 
@@ -272,6 +303,9 @@ function toggleOperatorFilter(op: string) {
   ) {
     quickPreset.value = 'all'
   }
+  if (same && serverRows.value !== null && !dateFrom.value && !dateTo.value) {
+    clearServerSnapshot()
+  }
   page.value = 1
 }
 
@@ -279,6 +313,7 @@ function consumeLogsPresetFilter() {
   const preset = store.logsPresetFilter
   if (!preset) return
   store.logsPresetFilter = null
+  clearServerSnapshot()
   search.value = preset.search ?? ''
   phoneFilter.value = preset.phone ?? ''
   stateFilter.value = ''
@@ -576,7 +611,7 @@ async function exportCsv() {
             </button>
           </div>
           <button
-            v-if="search || phoneFilter || stateFilter || operatorFilter || quickPreset !== 'all' || dateFrom || dateTo || failureCategoryFilter"
+            v-if="search || phoneFilter || stateFilter || operatorFilter || quickPreset !== 'all' || dateFrom || dateTo || failureCategoryFilter || serverRows !== null"
             class="btn btn-ghost btn-xs"
             @click="resetFilters"
           >

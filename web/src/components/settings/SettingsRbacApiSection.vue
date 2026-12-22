@@ -176,10 +176,22 @@ function parseTagsCsv(raw: string): string[] {
     new Set(
       raw
         .split(/[,，;；\n]+/)
-        .map((s) => s.trim().replace(/^#/, ''))
+        .map((s) => s.trim().replace(/^#+/, '').trim())
         .filter(Boolean),
     ),
   )
+}
+
+/** 校验非管理员隔离标签输入：填写了非空内容但解析后为空（如 "#"、",,,"）时强制 fail-closed，防止静默降级为全局无限制权限。 */
+function parseScopedTagsStrict(raw: string): { ok: true; tags: string[] } | { ok: false; error: string } {
+  const tags = parseTagsCsv(raw)
+  if (raw.trim().length > 0 && tags.length === 0) {
+    return {
+      ok: false,
+      error: '账号隔离标签格式无效（不可仅填写 # 或分隔符）；如需不限分组请清空输入框',
+    }
+  }
+  return { ok: true, tags }
 }
 
 function appendTagToInput(current: string, tag: string): string {
@@ -207,6 +219,8 @@ async function loadApiKeys() {
   }
 }
 
+defineExpose({ reloadApiKeys: loadApiKeys })
+
 onMounted(() => {
   if (store.role === 'admin') {
     refreshPanelUsers()
@@ -219,10 +233,14 @@ async function submitCreateUser() {
   const uname = newUserForm.value.username.trim()
   if (uname.length < 2) return toast('子账号用户名至少 2 位', 'error')
   if (newUserForm.value.password.trim().length < 6) return toast('子账号密码至少 6 位', 'error')
+  let allowed_tags: string[] = []
+  if (newUserForm.value.role !== 'admin') {
+    const parsed = parseScopedTagsStrict(newUserForm.value.allowedTagsText)
+    if (!parsed.ok) return toast(parsed.error, 'error')
+    allowed_tags = parsed.tags
+  }
   creatingUser.value = true
   try {
-    const allowed_tags =
-      newUserForm.value.role === 'admin' ? [] : parseTagsCsv(newUserForm.value.allowedTagsText)
     await api.createUser({
       username: uname,
       password: newUserForm.value.password.trim(),
@@ -242,9 +260,14 @@ async function submitCreateUser() {
 
 async function submitEditSubUserScope(u: PanelUser) {
   if (updatingUserId.value) return
+  let allowed_tags: string[] = []
+  if (u.role !== 'admin') {
+    const parsed = parseScopedTagsStrict(editScopeTagsText.value)
+    if (!parsed.ok) return toast(parsed.error, 'error')
+    allowed_tags = parsed.tags
+  }
   updatingUserId.value = u.id
   try {
-    const allowed_tags = u.role === 'admin' ? [] : parseTagsCsv(editScopeTagsText.value)
     await api.updateUser(u.id, { allowed_tags })
     toast(
       allowed_tags.length > 0
@@ -377,9 +400,14 @@ async function removeSubUser(u: PanelUser) {
 async function submitCreateApiKey() {
   if (creatingApiKey.value) return
   if (!newKeyName.value.trim()) return toast('请填写 API Key 备注名称', 'error')
+  let allowed_tags: string[] = []
+  if (newKeyRole.value !== 'admin') {
+    const parsed = parseScopedTagsStrict(newKeyTagsText.value)
+    if (!parsed.ok) return toast(parsed.error, 'error')
+    allowed_tags = parsed.tags
+  }
   creatingApiKey.value = true
   try {
-    const allowed_tags = newKeyRole.value === 'admin' ? [] : parseTagsCsv(newKeyTagsText.value)
     const res = await api.createApiKey({
       name: newKeyName.value.trim(),
       role: newKeyRole.value,
@@ -430,9 +458,14 @@ async function changeApiKeyRole(k: ApiKeyRecord, role: UserRole) {
 
 async function submitEditApiKeyScope(k: ApiKeyRecord) {
   if (busyApiKeyId.value) return
+  let allowed_tags: string[] = []
+  if (k.role !== 'admin') {
+    const parsed = parseScopedTagsStrict(editApiKeyScopeTagsText.value)
+    if (!parsed.ok) return toast(parsed.error, 'error')
+    allowed_tags = parsed.tags
+  }
   busyApiKeyId.value = k.id
   try {
-    const allowed_tags = k.role === 'admin' ? [] : parseTagsCsv(editApiKeyScopeTagsText.value)
     await api.updateApiKey(k.id, { allowed_tags })
     toast(
       allowed_tags.length > 0

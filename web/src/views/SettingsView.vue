@@ -566,11 +566,22 @@ async function copyPrometheusSnippet() {
 
 function onGlobalKeydown(e: KeyboardEvent) {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+    if (store.confirmDialog) return
     if (isAdmin.value && hasUnsavedChanges.value && !saving.value) {
       e.preventDefault()
       void save()
     }
   }
+}
+
+const rbacApiSectionRef = ref<InstanceType<typeof SettingsRbacApiSection> | null>(null)
+
+function onDataRestored() {
+  if (!isAdmin.value) return
+  void loadSystemMetrics(true)
+  void loadPendingAutoDeletes(true)
+  void loadWebhookLogs(true)
+  void rbacApiSectionRef.value?.reloadApiKeys?.()
 }
 
 onMounted(() => {
@@ -775,6 +786,13 @@ async function save() {
   } finally {
     saving.value = false
   }
+}
+
+function setProxyMode(mode: 'direct' | 'proxy') {
+  draft.value.proxy_mode = mode
+  ++proxyTestSeq
+  testingProxy.value = false
+  testResult.value = null
 }
 
 async function runProxyTest() {
@@ -1055,14 +1073,7 @@ async function submitPasswordChange() {
               type="button"
               class="segmented-btn"
               :class="{ 'segmented-btn-active': draft.proxy_mode === 'direct' }"
-              @click="
-                () => {
-                  draft.proxy_mode = 'direct'
-                  ++proxyTestSeq
-                  testingProxy.value = false
-                  testResult = null
-                }
-              "
+              @click="setProxyMode('direct')"
             >
               直连（不使用代理）
             </button>
@@ -1070,14 +1081,7 @@ async function submitPasswordChange() {
               type="button"
               class="segmented-btn"
               :class="{ 'segmented-btn-active': draft.proxy_mode === 'proxy' }"
-              @click="
-                () => {
-                  draft.proxy_mode = 'proxy'
-                  ++proxyTestSeq
-                  testingProxy.value = false
-                  testResult = null
-                }
-              "
+              @click="setProxyMode('proxy')"
             >
               使用全局代理
             </button>
@@ -1998,7 +2002,7 @@ async function submitPasswordChange() {
 
       <!-- 团队多角色子账号管理（RBAC）与开放 API Key 管理 -->
       <div class="min-w-0 xl:col-span-7">
-        <SettingsRbacApiSection />
+        <SettingsRbacApiSection ref="rbacApiSectionRef" />
       </div>
     </div>
 
@@ -2008,7 +2012,7 @@ async function submitPasswordChange() {
     <div v-show="activeTab === 'storage'" class="grid grid-cols-1 items-start gap-4 xl:grid-cols-12">
       <!-- MySQL / MariaDB 数据库支持、磁盘缓存维护与整库备份 -->
       <div class="min-w-0 xl:col-span-7">
-        <SettingsDbBackupSection :draft="draft" />
+        <SettingsDbBackupSection :draft="draft" @restored="onDataRestored" />
       </div>
 
       <div class="card space-y-3 p-5 xl:col-span-5">

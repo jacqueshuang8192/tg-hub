@@ -418,7 +418,7 @@ async function stopAll() {
 
 function onGlobalKeydown(e: KeyboardEvent) {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-    if (!store.authenticated) return
+    if (!store.authenticated || store.confirmDialog) return
     e.preventDefault()
     paletteOpen.value = !paletteOpen.value
     return

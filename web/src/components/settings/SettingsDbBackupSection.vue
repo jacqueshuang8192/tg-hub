@@ -35,6 +35,10 @@ defineProps<{
   draft: AppSettings
 }>()
 
+const emit = defineEmits<{
+  (e: 'restored'): void
+}>()
+
 const storageStats = ref<StorageUsageStats | null>(null)
 const localBackups = ref<LocalBackupInfo[]>([])
 const selectedBackupNames = ref<Set<string>>(new Set())
@@ -278,6 +282,7 @@ async function restoreLocalBackupFile(filename: string) {
     toast(res.message || '恢复完成', 'success')
     await refreshAll()
     await loadStorageStats()
+    emit('restored')
   } catch (e: any) {
     toast(e.message || '恢复失败', 'error')
   } finally {
@@ -393,6 +398,7 @@ async function onRestoreFileSelected(e: Event) {
     toast(res.message || '恢复完成', 'success')
     await refreshAll()
     await loadStorageStats()
+    emit('restored')
   } catch (err: any) {
     toast(err.message || '恢复备份失败', 'error')
   } finally {
@@ -522,6 +528,7 @@ async function runSqliteMigration() {
     toast(res.message || '迁移完成', 'success')
     await refreshAll()
     await loadStorageStats()
+    emit('restored')
   } catch (e: any) {
     toast(e.message || '迁移失败', 'error')
   } finally {

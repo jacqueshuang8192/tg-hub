@@ -25,6 +25,21 @@ const kindFilter = ref<'all' | TaskKind>('all')
 const statusFilter = ref<'all' | 'running' | 'recoverable' | 'finished'>('all')
 const search = ref('')
 const schedSearch = ref('')
+
+watch(
+  () => [store.tasksOpenSection, store.tasksSchedSearch] as const,
+  ([section, q]) => {
+    if (section) {
+      activeSection.value = section
+      store.tasksOpenSection = ''
+    }
+    if (q) {
+      schedSearch.value = q
+      store.tasksSchedSearch = ''
+    }
+  },
+  { immediate: true },
+)
 const schedStatusFilter = ref<'all' | 'enabled' | 'paused'>('all')
 const schedTypeFilter = ref<'all' | ScheduledJob['job_type']>('all')
 const batchToggleSchedBusy = ref(false)
@@ -290,6 +305,7 @@ const editSchedTagOptions = computed(() => {
 })
 
 function openNewSchedModal() {
+  if (scheduleMutating.value) return
   if (isAccountScoped.value) {
     if (newSchedJobType.value === 'proxy_check') newSchedJobType.value = 'login_check'
     if (newSchedTags.value.size === 0 && store.allowedTags.length > 0) {
@@ -1035,7 +1051,7 @@ onBeforeUnmount(() => {
             v-if="enabledVisibleSchedules.length > 0"
             type="button"
             class="btn btn-xs"
-            :disabled="batchToggleSchedBusy"
+            :disabled="scheduleMutating"
             title="紧急维护窗口一键暂停全部当前可见的启用定时计划"
             @click="batchToggleVisibleSchedules(false)"
           >
@@ -1046,14 +1062,14 @@ onBeforeUnmount(() => {
             v-if="pausedVisibleSchedules.length > 0"
             type="button"
             class="btn btn-xs"
-            :disabled="batchToggleSchedBusy"
+            :disabled="scheduleMutating"
             title="一键恢复启用全部当前可见的暂停定时计划"
             @click="batchToggleVisibleSchedules(true)"
           >
             <Play class="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
             全部启用 ({{ pausedVisibleSchedules.length }})
           </button>
-          <button class="btn btn-primary btn-xs" @click="openNewSchedModal">
+          <button class="btn btn-primary btn-xs" :disabled="scheduleMutating" @click="openNewSchedModal">
             <Plus class="h-3.5 w-3.5" />
             新建定时体检
           </button>
@@ -1140,7 +1156,7 @@ onBeforeUnmount(() => {
             v-if="selectedPausedScheduleIds.length > 0"
             type="button"
             class="btn btn-xs"
-            :disabled="batchToggleSchedBusy || batchDeleteSchedBusy"
+            :disabled="scheduleMutating"
             @click="batchToggleSelectedSchedules(true)"
           >
             <Play class="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
@@ -1150,7 +1166,7 @@ onBeforeUnmount(() => {
             v-if="selectedEnabledScheduleIds.length > 0"
             type="button"
             class="btn btn-xs"
-            :disabled="batchToggleSchedBusy || batchDeleteSchedBusy"
+            :disabled="scheduleMutating"
             @click="batchToggleSelectedSchedules(false)"
           >
             <Pause class="h-3 w-3 text-amber-600 dark:text-amber-400" />
@@ -1159,7 +1175,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="btn btn-danger btn-xs"
-            :disabled="batchToggleSchedBusy || batchDeleteSchedBusy"
+            :disabled="scheduleMutating"
             @click="batchDeleteSelectedSchedules"
           >
             <Trash2 class="h-3 w-3" />

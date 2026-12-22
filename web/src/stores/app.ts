@@ -160,6 +160,8 @@ export const store = reactive({
   warmupOpenTab: '' as '' | 'warmup' | 'engage',
   autoReplyOpenTab: '' as '' | 'rules' | 'kb',
   settingsOpenTab: '' as '' | 'network' | 'ai_notify' | 'storage' | 'security' | 'monitor',
+  tasksOpenSection: '' as '' | 'tasks' | 'schedules',
+  tasksSchedSearch: '' as string,
   /** 由「运营驾驶舱」点击标签健康/过密代理/风险号钻取到「账号管理」的一次性预置筛选条件 */
   accountsPresetFilter: null as AccountsPresetFilter | null,
   /** 由「运营驾驶舱」失败归因 / 团队工作量钻取到「审计日志」的一次性预置筛选条件 */
@@ -227,6 +229,8 @@ export function clearSessionState() {
   store.warmupOpenTab = ''
   store.autoReplyOpenTab = ''
   store.settingsOpenTab = ''
+  store.tasksOpenSection = ''
+  store.tasksSchedSearch = ''
   store.accountsPresetFilter = null
   store.logsPresetFilter = null
   store.groupDirPresetFilter = null

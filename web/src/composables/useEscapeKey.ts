@@ -1,4 +1,4 @@
-import { onBeforeUnmount, watch } from 'vue'
+import { onBeforeUnmount, onMounted, watch, type WatchStopHandle } from 'vue'
 import { store } from '../stores/app'
 
 interface EscapeEntry {
@@ -51,22 +51,28 @@ export function hasActiveEscapeHandler(): boolean {
  */
 export function useEscapeKey(isOpen: () => boolean, onClose: () => void) {
   const entry: EscapeEntry = { isOpen, onClose }
+  let stopWatch: WatchStopHandle | null = null
 
-  const stopWatch = watch(
-    isOpen,
-    (open) => {
-      const idx = escapeStack.indexOf(entry)
-      if (idx >= 0) escapeStack.splice(idx, 1)
-      if (open) {
-        escapeStack.push(entry)
-      }
-      syncListener()
-    },
-    { immediate: true },
-  )
+  onMounted(() => {
+    // 延迟至 onMounted 启动 watch(..., { immediate: true })，避免在 <script setup> 顶部调用时
+    // 访问后声明的 ref/computed 触发 TDZ ReferenceError 导致 Esc 监听静默失效。
+    stopWatch = watch(
+      isOpen,
+      (open) => {
+        const idx = escapeStack.indexOf(entry)
+        if (idx >= 0) escapeStack.splice(idx, 1)
+        if (open) {
+          escapeStack.push(entry)
+        }
+        syncListener()
+      },
+      { immediate: true },
+    )
+  })
 
   onBeforeUnmount(() => {
-    stopWatch()
+    stopWatch?.()
+    stopWatch = null
     removeEntry(entry)
   })
 }

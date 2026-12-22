@@ -414,7 +414,29 @@ async function startApply() {
       confirmText: '确认执行修改',
     })
     if (!ok) return
-    const task = await api.applyProfile(ids, plan, iv, customName || undefined)
+    const aliveIds = new Set(store.accounts.map((a) => a.id))
+    const liveIds = ids.filter((id) => aliveIds.has(id))
+    if (liveIds.length === 0) {
+      toast('所选账号均已被移除，批量改资料已取消', 'info')
+      return
+    }
+    if (enableUsername.value && plan.usernames) {
+      const prunedUsernames: Record<string, string> = {}
+      for (const id of liveIds) {
+        if (plan.usernames[id]) prunedUsernames[id] = plan.usernames[id]
+      }
+      plan.usernames = prunedUsernames
+      if (
+        !enableName.value &&
+        !enableAbout.value &&
+        !enableAvatar.value &&
+        Object.keys(prunedUsernames).length === 0
+      ) {
+        toast('剩余存活账号没有可用的候选用户名，已取消提交', 'info')
+        return
+      }
+    }
+    const task = await api.applyProfile(liveIds, plan, iv, customName || undefined)
     taskName.value = ''
     toast('已启动批量修改资料任务', 'success')
     store.detailTaskId = task.id

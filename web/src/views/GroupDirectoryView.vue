@@ -112,6 +112,28 @@ const liveInspectEntry = computed<GroupDirectoryEntry | null>(() => {
   return liveEntries.value.find((e) => e.group_id === inspectEntry.value?.group_id) || null
 })
 
+/** 与下方 filtered 筛选口径严格一致的实时汇总 KPI，避免 SSE 掉号/删号后卡片数字与列表行矛盾。 */
+const liveSummary = computed(() => {
+  const list = liveEntries.value
+  let postable = 0
+  let overlapping = 0
+  let lowHealth = 0
+  let tagged = 0
+  for (const e of list) {
+    if (e.can_post_any) postable += 1
+    if (e.covered_accounts.length >= 2) overlapping += 1
+    if (e.sent_ok + e.sent_fail >= 2 && (e.success_rate_pct ?? 100) < 60) lowHealth += 1
+    if ((e.tags || []).length > 0) tagged += 1
+  }
+  return {
+    total_groups: list.length,
+    postable_groups: postable,
+    overlapping_groups: overlapping,
+    low_health_groups: lowHealth,
+    tagged_groups: tagged,
+  }
+})
+
 const search = ref('')
 const scopeFilter = ref<
   'all' | 'postable' | 'overlap' | 'groups' | 'channels' | 'low_health' | 'tagged' | 'untagged'
@@ -839,14 +861,20 @@ async function leaveSelectedGroups() {
       danger: true,
     })
     if (!ok) return
+    const aliveIds = new Set(store.accounts.map((a) => a.id))
+    const liveTargets = targets.filter((t) => aliveIds.has(t.account_id))
+    if (liveTargets.length === 0) {
+      toast('所选账号均已被移除，批量退群已取消', 'info')
+      return
+    }
     const task = await api.startLeaveTask({
-      name: `群资产批量退群 (${selectedGroupCount} 群 / ${targets.length} 条)`,
-      targets,
+      name: `群资产批量退群 (${selectedGroupCount} 群 / ${liveTargets.length} 条)`,
+      targets: liveTargets,
       interval: 4,
       interval_max: 10,
     })
     store.detailTaskId = task.id
-    toast(`已启动批量退群任务（共 ${targets.length} 条成员关系）`, 'success')
+    toast(`已启动批量退群任务（共 ${liveTargets.length} 条成员关系）`, 'success')
   } catch (e: any) {
     toast(e.message || '启动批量退群失败', 'error')
   } finally {
@@ -904,14 +932,20 @@ async function dedupOverlappingGroups() {
       danger: true,
     })
     if (!ok) return
+    const aliveIds = new Set(store.accounts.map((a) => a.id))
+    const liveTargets = targets.filter((t) => aliveIds.has(t.account_id))
+    if (liveTargets.length === 0) {
+      toast('待精简账号均已被移除，重合群精简已取消', 'info')
+      return
+    }
     const task = await api.startLeaveTask({
-      name: `重合群精简 (${affectedGroups} 群留 1 号，退 ${targets.length} 冗余)`,
-      targets,
+      name: `重合群精简 (${affectedGroups} 群留 1 号，退 ${liveTargets.length} 冗余)`,
+      targets: liveTargets,
       interval: 4,
       interval_max: 10,
     })
     store.detailTaskId = task.id
-    toast(`已启动重合群精简任务，将自动退出 ${targets.length} 条冗余覆盖`, 'success')
+    toast(`已启动重合群精简任务，将自动退出 ${liveTargets.length} 条冗余覆盖`, 'success')
   } catch (e: any) {
     toast(e.message || '启动重合群精简失败', 'error')
   } finally {
@@ -992,7 +1026,7 @@ function exportDirectoryCsv() {
         @click="scopeFilter = 'all'"
       >
         <div class="text-[11.5px] text-[var(--muted)]">去重群资产总数</div>
-        <div class="mt-1 tabular-nums text-xl font-bold text-[var(--ink)]">{{ summary.total_groups }}</div>
+        <div class="mt-1 tabular-nums text-xl font-bold text-[var(--ink)]">{{ liveSummary.total_groups }}</div>
       </button>
       <button
         type="button"
@@ -1002,7 +1036,7 @@ function exportDirectoryCsv() {
       >
         <div class="text-[11.5px] text-[var(--muted)]">允许发言 (Can Post)</div>
         <div class="mt-1 tabular-nums text-xl font-bold text-emerald-700 dark:text-emerald-400">
-          {{ summary.postable_groups }}
+          {{ liveSummary.postable_groups }}
         </div>
       </button>
       <button
@@ -1012,7 +1046,7 @@ function exportDirectoryCsv() {
         @click="scopeFilter = 'overlap'"
       >
         <div class="text-[11.5px] text-[var(--muted)]">多号重合群 (≥2 号)</div>
-        <div class="mt-1 tabular-nums text-xl font-bold text-[var(--accent)]">{{ summary.overlapping_groups }}</div>
+        <div class="mt-1 tabular-nums text-xl font-bold text-[var(--accent)]">{{ liveSummary.overlapping_groups }}</div>
       </button>
       <button
         type="button"
@@ -1022,7 +1056,7 @@ function exportDirectoryCsv() {
       >
         <div class="text-[11.5px] text-[var(--muted)]">低成功率预警 (&lt;60%)</div>
         <div class="mt-1 tabular-nums text-xl font-bold text-rose-600 dark:text-rose-400">
-          {{ summary.low_health_groups }}
+          {{ liveSummary.low_health_groups }}
         </div>
       </button>
       <button
@@ -1032,7 +1066,7 @@ function exportDirectoryCsv() {
         @click="scopeFilter = scopeFilter === 'tagged' ? 'all' : 'tagged'"
       >
         <div class="text-[11.5px] text-[var(--muted)]">已打业务标签</div>
-        <div class="mt-1 tabular-nums text-xl font-bold text-[var(--ink)]">{{ summary.tagged_groups }}</div>
+        <div class="mt-1 tabular-nums text-xl font-bold text-[var(--ink)]">{{ liveSummary.tagged_groups }}</div>
       </button>
     </div>
 

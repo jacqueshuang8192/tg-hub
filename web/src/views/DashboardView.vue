@@ -431,12 +431,12 @@ async function rebalanceOverloadedProxies() {
         <template v-if="isSupportRole">
           <div class="mt-3 flex items-baseline gap-2">
             <span class="tabular-nums text-[32px] font-bold leading-none tracking-[-0.03em] text-[var(--ink)]">
-              {{ store.dedup.sent }}
+              {{ store.dashboard?.dedup_sent ?? store.dedup.sent }}
             </span>
             <span class="text-[11.5px] text-[var(--muted)]">已送达</span>
           </div>
           <div class="mt-2.5 text-[11.5px] text-[var(--muted)] tabular-nums">
-            待确认 {{ store.dedup.pending }} · 到期回访 {{ dueFollowUps }}
+            待确认 {{ store.dashboard?.dedup_pending ?? store.dedup.pending }} · 到期回访 {{ dueFollowUps }}
           </div>
         </template>
         <template v-else>
@@ -459,7 +459,7 @@ async function rebalanceOverloadedProxies() {
               class="underline decoration-[var(--line)] underline-offset-2 hover:text-[var(--ink)]"
               @click.stop="emit('navigate', 'direct_watch')"
             >
-              去重已发 {{ store.dedup.sent }}
+              去重已发 {{ store.dashboard?.dedup_sent ?? store.dedup.sent }}
             </span>
           </div>
         </template>

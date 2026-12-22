@@ -37,6 +37,12 @@ function onKey(e: KeyboardEvent) {
     e.stopPropagation()
     e.stopImmediatePropagation()
     resolveConfirm(false)
+    return
+  }
+  if ((e.metaKey || e.ctrlKey) && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 's')) {
+    e.preventDefault()
+    e.stopPropagation()
+    e.stopImmediatePropagation()
   }
 }
 
