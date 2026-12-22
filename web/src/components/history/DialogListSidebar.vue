@@ -536,6 +536,23 @@ watch(
   },
 )
 
+watch(
+  () => store.accounts,
+  (list) => {
+    if (inboxItems.value.length === 0) return
+    const validIds = new Set(list.map((a) => a.id))
+    const pruned = inboxItems.value.filter((item) => validIds.has(item.account_id))
+    if (pruned.length !== inboxItems.value.length) {
+      inboxItems.value = pruned
+      const nextUnread = pruned.reduce((sum, it) => sum + (it.unread_count || 0), 0)
+      inboxTotalUnread.value = nextUnread
+      if (props.sidebarMode === 'inbox') {
+        syncDocumentTitleUnread(nextUnread)
+      }
+    }
+  },
+)
+
 watch(availableAccountTags, (tags) => {
   if (
     inboxTagFilter.value &&
@@ -684,7 +701,7 @@ defineExpose({ stepDialog })
             v-model="newChatUsername"
             class="input flex-1 !bg-[var(--surface)] !py-1 !text-xs mono"
             placeholder="输入 @用户名 或 t.me/xxx 回车打开…"
-            @keyup.enter="(e) => { if (!e.isComposing) startNewChatByUsername() }"
+            @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); startNewChatByUsername() } }"
             @keydown.escape.stop="(e) => { if (!e.isComposing && !resolvingChat) showNewChat = false }"
           />
           <button
@@ -944,18 +961,14 @@ defineExpose({ stepDialog })
           class="flex w-full cursor-pointer items-center gap-3 rounded-[6px] px-2.5 py-2.5 text-left transition-colors"
           :class="
             activeDialogId === d.dialog_id
-              ? 'bg-[var(--ink-field)] text-[var(--ink-field-text)]'
+              ? 'bg-[var(--accent-soft)] text-[var(--ink)] ring-1 ring-inset ring-[var(--accent-ring)]'
               : 'text-[var(--ink)] hover:bg-[var(--surface-alt)]'
           "
           @click="emit('select-dialog', d)"
         >
           <div
             class="flex h-9 w-9 shrink-0 items-center justify-center rounded-[6px] text-[12px] font-bold tracking-tight"
-            :class="
-              activeDialogId === d.dialog_id
-                ? 'bg-white/15 text-current'
-                : dialogAvatarClass(d)
-            "
+            :class="dialogAvatarClass(d)"
           >
             <Shield v-if="d.is_official" class="h-4 w-4" />
             <Bookmark v-else-if="d.is_self" class="h-4 w-4" />
@@ -1045,7 +1058,7 @@ defineExpose({ stepDialog })
           class="flex w-full cursor-pointer items-start gap-2.5 rounded-[6px] px-2.5 py-2.5 text-left transition-colors"
           :class="
             selectedAccountId === item.account_id && activeDialogId === item.dialog_id
-              ? 'bg-[var(--ink-field)] text-[var(--ink-field-text)]'
+              ? 'bg-[var(--accent-soft)] text-[var(--ink)] ring-1 ring-inset ring-[var(--accent-ring)]'
               : 'text-[var(--ink)] hover:bg-[var(--surface-alt)]'
           "
           @click="emit('select-inbox-item', item)"
@@ -1053,11 +1066,9 @@ defineExpose({ stepDialog })
           <div
             class="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] text-[11px] font-bold"
             :class="
-              selectedAccountId === item.account_id && activeDialogId === item.dialog_id
-                ? 'bg-white/15 text-current'
-                : item.is_official
-                  ? 'bg-[#0b0c0e] text-white'
-                  : 'bg-[var(--surface-alt)] text-[var(--ink)]'
+              item.is_official
+                ? 'bg-[#0b0c0e] text-white dark:bg-[#2a3142]'
+                : 'bg-[var(--surface-alt)] text-[var(--ink)]'
             "
           >
             <Shield v-if="item.is_official" class="h-3.5 w-3.5" />

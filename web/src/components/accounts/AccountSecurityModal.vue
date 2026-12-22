@@ -314,7 +314,7 @@ useEscapeKey(
                 v-model="twoFaHint"
                 class="input"
                 placeholder="方便记忆的提示词"
-                @keyup.enter="(e) => { if (!e.isComposing) submitTwoFaUpdate(false) }"
+                @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); submitTwoFaUpdate(false) } }"
               />
             </div>
           </div>

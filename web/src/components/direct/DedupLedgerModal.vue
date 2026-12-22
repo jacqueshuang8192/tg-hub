@@ -318,7 +318,7 @@ async function exportDedupCsv() {
               v-model="dedupSearch"
               class="input !bg-[var(--surface)] !pl-8 !pr-7 !text-xs"
               placeholder="按用户 ID 或发送者 ID 搜索（支持叠加状态筛选）…"
-              @keyup.enter="(e) => { if (!e.isComposing) loadDedupList() }"
+              @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); loadDedupList() } }"
             />
             <button
               v-if="dedupSearch"
@@ -341,7 +341,7 @@ async function exportDedupCsv() {
             v-model="blacklistInput"
             class="input flex-1 !bg-[var(--surface)] !text-xs mono"
             placeholder="批量导入黑名单：支持数字 User ID 或 @用户名 / t.me/username（空格或逗号分隔）"
-            @keyup.enter="(e) => { if (!e.isComposing) addBlacklist() }"
+            @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); addBlacklist() } }"
           />
           <label
             class="btn btn-xs"

@@ -47,7 +47,9 @@ const selectedKbIds = ref<string[]>([])
 const kbSearch = ref('')
 const kbStatusFilter = ref<'all' | 'enabled' | 'always' | 'disabled'>('all')
 const kbCategoryFilter = ref('')
-const canEditKb = computed(() => store.role !== 'support')
+const canEditKb = computed(
+  () => store.role === 'admin' || (store.role === 'operator' && store.allowedTags.length === 0),
+)
 
 // 知识库分类治理弹窗状态
 const showKbCatModal = ref(false)
@@ -599,7 +601,7 @@ async function runKbTest() {
               </span>
             </h3>
             <div class="flex flex-wrap items-center gap-1.5">
-              <span v-if="!canEditKb" class="badge badge-gray">只读查阅 · 维护请联系运营/管理员</span>
+              <span v-if="!canEditKb" class="badge badge-gray">只读查阅 · 全局知识库维护需全局运营/管理员</span>
               <button
                 v-if="canEditKb && enabledVisibleKb.length > 0"
                 type="button"
@@ -1013,7 +1015,7 @@ async function runKbTest() {
               class="input text-xs"
               maxlength="40"
               placeholder="输入新的统一分类名称"
-              @keyup.enter="(e) => { if (!e.isComposing) submitKbCatManage() }"
+              @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); submitKbCatManage() } }"
             />
           </div>
           <div

@@ -486,7 +486,7 @@ async function exportCsv() {
               class="input !pl-8 !pr-7"
               placeholder="搜手机号 / 操作 / 操作人 / 详情…"
               @input="page = 1"
-              @keyup.enter="(e) => { if (!e.isComposing) reload() }"
+              @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); reload() } }"
             />
             <button
               v-if="search"

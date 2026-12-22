@@ -416,7 +416,7 @@ async function syncFromAccounts() {
 }
 
 async function testAll(ids: string[] = []) {
-  if (testing.value) return
+  if (testing.value || isAccountScoped.value) return
   testing.value = true
   try {
     const res = await api.testProxies(ids)
@@ -643,7 +643,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
             <Plus class="h-3.5 w-3.5" />
             {{ showImport ? '收起导入框' : '批量导入代理' }}
           </button>
-          <button class="btn btn-xs" :disabled="testing || summary.total === 0" @click="testAll()">
+          <button v-if="!isAccountScoped" class="btn btn-xs" :disabled="testing || summary.total === 0" @click="testAll()">
             <Activity class="h-3.5 w-3.5" :class="{ 'animate-pulse': testing }" />
             {{ testing ? '全池测速中…' : '全池并发测速' }}
           </button>
@@ -707,7 +707,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
                 <span class="tabular-nums text-[11px]">{{ overloadedCount }}</span>
               </button>
               <button
-                v-if="filteredProxies.length > 0 && filteredProxies.length < proxies.length"
+                v-if="!isAccountScoped && filteredProxies.length > 0 && filteredProxies.length < proxies.length"
                 type="button"
                 class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[5px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-hover)] disabled:opacity-45"
                 :disabled="testing"
@@ -934,6 +934,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
             }}
           </button>
           <button
+            v-if="!isAccountScoped"
             type="button"
             class="btn btn-xs"
             :disabled="testing"
@@ -958,7 +959,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
                 maxlength="160"
                 class="input !h-7 !w-44 !bg-[var(--surface)] !py-0.5 !text-xs"
                 placeholder="统一备注（留空可清空）…"
-                @keyup.enter="(e) => { if (!e.isComposing) batchApplyProxyNote() }"
+                @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); batchApplyProxyNote() } }"
               />
               <button
                 type="button"
@@ -1075,7 +1076,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
                     v-model="editingNoteDraft"
                     class="input !w-40 !py-0.5 !text-xs"
                     placeholder="供应商 / 地区 / 到期日…"
-                    @keyup.enter="(e) => { if (!e.isComposing) saveEditNote(p) }"
+                    @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); saveEditNote(p) } }"
                     @keydown.escape.stop="(e) => { if (!e.isComposing && !savingNote) cancelEditNote() }"
                   />
                   <button
@@ -1123,7 +1124,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
                   >
                     迁移
                   </button>
-                  <button class="btn btn-xs" :disabled="testing" @click="testAll([p.id])">测速</button>
+                  <button v-if="!isAccountScoped" class="btn btn-xs" :disabled="testing" @click="testAll([p.id])">测速</button>
                   <button
                     v-if="!isAccountScoped"
                     class="btn btn-ghost btn-xs text-rose-600 dark:text-rose-400"

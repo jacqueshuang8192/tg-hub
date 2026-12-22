@@ -130,11 +130,34 @@ function formatLocalDateTime(dt: Date): string {
   return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`
 }
 
+let lastSyncedDialogKey = ''
+let lastSyncedNote = ''
+let lastSyncedFollowUp = ''
+
+const canUnblacklist = computed(
+  () => store.role === 'admin' || store.allowedTags.length === 0,
+)
+
 watch(
   () => `${props.accountId}:${props.dialog.dialog_id}:${props.dialogNote?.updated_at ?? ''}`,
   () => {
-    crmNoteDraft.value = props.dialogNote?.note || ''
-    crmFollowUpDraft.value = toLocalDatetimeInputValue(props.dialogNote?.follow_up_at)
+    const dialogKey = `${props.accountId}:${props.dialog.dialog_id}`
+    const nextNote = props.dialogNote?.note || ''
+    const nextFollowUp = toLocalDatetimeInputValue(props.dialogNote?.follow_up_at)
+    if (dialogKey !== lastSyncedDialogKey) {
+      crmNoteDraft.value = nextNote
+      crmFollowUpDraft.value = nextFollowUp
+      lastSyncedDialogKey = dialogKey
+    } else {
+      if (crmNoteDraft.value === lastSyncedNote) {
+        crmNoteDraft.value = nextNote
+      }
+      if (crmFollowUpDraft.value === lastSyncedFollowUp) {
+        crmFollowUpDraft.value = nextFollowUp
+      }
+    }
+    lastSyncedNote = nextNote
+    lastSyncedFollowUp = nextFollowUp
   },
   { immediate: true },
 )
@@ -309,7 +332,7 @@ async function quickBlacklistCustomer() {
 }
 
 async function quickUnblacklistCustomer() {
-  if (!props.isPrivateCustomer || blacklisting.value) return
+  if (!props.isPrivateCustomer || !canUnblacklist.value || blacklisting.value) return
   const reqDialogId = props.dialog.dialog_id
   const reqTitle = props.dialog.title
   const ok = await askConfirm({
@@ -397,7 +420,7 @@ function intentLabel(level: string): string {
         全局黑名单
       </span>
       <button
-        v-if="blacklisted"
+        v-if="blacklisted && canUnblacklist"
         type="button"
         class="btn btn-xs !py-0 !text-[10.5px]"
         :disabled="blacklisting"
@@ -466,7 +489,7 @@ function intentLabel(level: string): string {
         maxlength="40"
         class="input !h-6 !w-28 !bg-[var(--surface)] !px-2 !py-0 !text-[11px]"
         placeholder="客户标签(选填)"
-        @keyup.enter="(e) => { if (!e.isComposing) quickSaveCustomerToPool('replied') }"
+        @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); quickSaveCustomerToPool('replied') } }"
       />
       <button
         type="button"
@@ -497,7 +520,7 @@ function intentLabel(level: string): string {
       maxlength="40"
       class="input !h-7 !w-36 !bg-[var(--surface)] !py-0 !text-xs"
       placeholder="CRM 标签（留空清空）"
-      @keyup.enter="(e) => { if (!e.isComposing) saveLeadProfileInline() }"
+      @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); saveLeadProfileInline() } }"
       @keydown.escape.stop="(e) => { if (!e.isComposing && !quickSavingLead) editingLeadProfile = false }"
     />
     <input
@@ -505,7 +528,7 @@ function intentLabel(level: string): string {
       maxlength="400"
       class="input !h-7 min-w-[200px] flex-1 !bg-[var(--surface)] !py-0 !text-xs"
       placeholder="CRM 客户档案备注（留空清空，回车保存）…"
-      @keyup.enter="(e) => { if (!e.isComposing) saveLeadProfileInline() }"
+      @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); saveLeadProfileInline() } }"
       @keydown.escape.stop="(e) => { if (!e.isComposing && !quickSavingLead) editingLeadProfile = false }"
     />
     <button
@@ -585,7 +608,7 @@ function intentLabel(level: string): string {
           maxlength="480"
           class="input flex-1 !bg-[var(--surface)] !py-1 !text-xs"
           placeholder="输入客户跟进备注（所有客服可见）…"
-          @keyup.enter="(e) => { if (!e.isComposing) saveDialogCrmNote() }"
+          @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); saveDialogCrmNote() } }"
         />
         <button class="btn btn-primary btn-xs shrink-0" :disabled="isNoteSaving" @click="saveDialogCrmNote">
           存备注
@@ -614,7 +637,7 @@ function intentLabel(level: string): string {
           标已转化
         </button>
         <button
-          v-if="blacklisted"
+          v-if="blacklisted && canUnblacklist"
           class="btn btn-xs !border-emerald-400/50 !text-emerald-700 dark:!text-emerald-300"
           :disabled="blacklisting"
           @click="quickUnblacklistCustomer"
@@ -622,7 +645,7 @@ function intentLabel(level: string): string {
           <ShieldCheck class="h-3 w-3" />
           {{ blacklisting ? '处理中…' : '移出黑名单' }}
         </button>
-        <button v-else class="btn btn-danger btn-xs" :disabled="blacklisting" @click="quickBlacklistCustomer">
+        <button v-else-if="!blacklisted" class="btn btn-danger btn-xs" :disabled="blacklisting" @click="quickBlacklistCustomer">
           <Ban class="h-3 w-3" />
           {{ blacklisting ? '拉黑中…' : '拉黑防重' }}
         </button>

@@ -169,7 +169,7 @@ watch(
 )
 
 async function submitHandover() {
-  if (submitting.value) return
+  if (submitting.value || loadingAgents.value) return
   if (!fromAssignee.value.trim()) return toast('请选择交出会话的源坐席', 'error')
   submitting.value = true
   try {
@@ -293,7 +293,7 @@ async function submitHandover() {
         <button
           type="button"
           class="btn btn-primary"
-          :disabled="submitting || !fromAssignee"
+          :disabled="submitting || loadingAgents || !fromAssignee"
           @click="submitHandover"
         >
           {{

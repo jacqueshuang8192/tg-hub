@@ -44,7 +44,15 @@ watch(
   (val) => {
     if (val) {
       proxyLines.value = ''
-      singleConn.value.password = ''
+      singleConn.value = {
+        mode: 'global',
+        proxy_type: 'socks5',
+        addr: '',
+        port: 1080,
+        username: '',
+        password: '',
+        password_required: false,
+      }
     }
   },
 )

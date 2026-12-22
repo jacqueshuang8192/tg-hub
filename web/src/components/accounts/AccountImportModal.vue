@@ -80,7 +80,15 @@ watch(
   (val) => {
     importDragging.value = false
     importPasscode.value = ''
-    importConn.value.password = ''
+    importConn.value = {
+      mode: 'global',
+      proxy_type: 'socks5',
+      addr: '',
+      port: 1080,
+      username: '',
+      password: '',
+      password_required: false,
+    }
     if (!val) return
     importErrors.value = []
     importFiles.value = []

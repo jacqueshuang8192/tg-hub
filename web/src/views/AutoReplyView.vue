@@ -314,6 +314,10 @@ function resetRuleFilters() {
   ruleStatusFilter.value = 'all'
 }
 
+const isAccountScoped = computed(
+  () => store.role !== 'admin' && store.allowedTags.length > 0,
+)
+
 async function batchToggleVisibleRules(enable: boolean) {
   if (isRuleMutationBusy.value) return
   const targets = enable ? disabledVisibleRules.value : enabledVisibleRules.value
@@ -331,7 +335,7 @@ async function batchToggleVisibleRules(enable: boolean) {
   try {
     const res = await api.batchToggleAutoReplyRules(
       enable,
-      hasRuleFilters.value ? targets.map((r) => r.id) : [],
+      hasRuleFilters.value || isAccountScoped.value ? targets.map((r) => r.id) : [],
     )
     await refreshAutoReplyRules()
     toast(
@@ -507,6 +511,7 @@ async function onImportRulesJson(e: Event) {
 
 async function resetRuleHitStats(rule?: AutoReplyRule) {
   if (isRuleMutationBusy.value) return
+  if (!rule && isAccountScoped.value) return
   const ok = await askConfirm({
     title: rule ? `清零规则「${rule.name}」命中统计` : '清零全部规则命中统计',
     message: rule
@@ -569,6 +574,7 @@ async function runRuleTest() {
 
 watch([ruleTestScene, () => Array.from(selectedRuleIds.value).sort().join(',')], () => {
   ruleTestSeq += 1
+  ruleTesting.value = false
   ruleTestResult.value = null
 })
 
@@ -647,6 +653,7 @@ watch(
   () => store.autoReplyRules,
   (list) => {
     ruleTestSeq += 1
+    ruleTesting.value = false
     ruleTestResult.value = null
     const valid = new Set(list.map((r) => r.id))
     if (selectedRuleIds.value.size > 0) {
@@ -1541,7 +1548,7 @@ function crmStatusLabel(st?: string): string {
                       <span class="tabular-nums text-[11px] text-[var(--muted)]">{{ enabledVisibleRules.length }}</span>
                     </button>
                   </template>
-                  <template v-if="totalRuleHits > 0">
+                  <template v-if="totalRuleHits > 0 && !isAccountScoped">
                     <div class="my-1 border-t border-[var(--line-subtle)]" />
                     <button
                       type="button"
@@ -1630,7 +1637,7 @@ function crmStatusLabel(st?: string): string {
                 maxlength="8192"
                 class="input flex-1 !bg-[var(--surface)] !py-1 !text-xs"
                 placeholder="输入模拟客户消息，即时验算哪条规则命中及 Spintax 渲染效果…"
-                @keyup.enter="(e) => { if (!e.isComposing) runRuleTest() }"
+                @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); runRuleTest() } }"
               />
               <button
                 type="button"

@@ -78,6 +78,15 @@ watch(
   },
 )
 
+watch(
+  () => props.selectedAccountIds.length,
+  (len) => {
+    if (props.open && !props.targetAccount && len === 0 && activePanel.value === 'batch') {
+      activePanel.value = 'manage'
+    }
+  },
+)
+
 function parseTagInput(raw: string): string[] {
   return raw
     .split(/[\n,，;；]+/)
@@ -101,6 +110,9 @@ function startRenameTag(tag: string) {
 
 async function submitTagsModal() {
   if (tagBusy.value) return
+  if (!props.targetAccount && props.selectedAccountIds.length === 0) {
+    return toast('请先勾选至少一个账号', 'error')
+  }
   const tags = parseTagInput(tagDraftText.value)
   const removeTags = parseTagInput(tagRemoveDraftText.value)
   if (!props.targetAccount && tagBatchMode.value === 'replace') {
@@ -332,7 +344,7 @@ async function submitDeleteTag(tag: string, count: number) {
                 class="input"
                 maxlength="24"
                 placeholder="例如：北美主力"
-                @keyup.enter="(e) => { if (!e.isComposing) submitRenameTag() }"
+                @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); submitRenameTag() } }"
               />
             </div>
             <div v-if="otherMergeTargets.length > 0" class="space-y-1">
@@ -436,7 +448,7 @@ async function submitDeleteTag(tag: string, count: number) {
               v-model="tagRemoveDraftText"
               class="input"
               placeholder="例如：新号, 待养号"
-              @keyup.enter="(e) => { if (!e.isComposing) submitTagsModal() }"
+              @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); submitTagsModal() } }"
             />
           </div>
           <div>
@@ -447,7 +459,7 @@ async function submitDeleteTag(tag: string, count: number) {
               v-model="tagDraftText"
               class="input"
               placeholder="例如：群发主力"
-              @keyup.enter="(e) => { if (!e.isComposing) submitTagsModal() }"
+              @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); submitTagsModal() } }"
             />
           </div>
           <p class="text-[11px] text-[var(--muted)]">
@@ -461,7 +473,7 @@ async function submitDeleteTag(tag: string, count: number) {
             v-model="tagDraftText"
             class="input"
             placeholder="例如：北美号, 老号, 客服专号"
-            @keyup.enter="(e) => { if (!e.isComposing) submitTagsModal() }"
+            @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); submitTagsModal() } }"
           />
         </div>
 
@@ -515,7 +527,7 @@ async function submitDeleteTag(tag: string, count: number) {
 
         <div class="flex justify-end gap-2 pt-1">
           <button class="btn" :disabled="tagBusy" @click="emit('close')">取消</button>
-          <button class="btn btn-primary" :disabled="tagBusy" @click="submitTagsModal">
+          <button class="btn btn-primary" :disabled="tagBusy || (!targetAccount && selectedAccountIds.length === 0)" @click="submitTagsModal">
             {{ tagBusy ? '保存中…' : '确认保存' }}
           </button>
         </div>

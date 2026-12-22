@@ -55,6 +55,7 @@ watch(
     hideArchived.value = false
     showExclEditor.value = false
     joinedLoading.value = false
+    runningArchive.value = false
     exclText.value = (store.settings?.archive_exclusions || []).join('\n')
     if (!acc) {
       cacheLoading.value = false
@@ -150,25 +151,30 @@ async function copyPublicLinks() {
 }
 
 async function runMuteArchive(saveExcl: boolean) {
-  if (!props.account || runningArchive.value) return
+  const targetId = props.account?.id
+  if (!targetId || runningArchive.value) return
   const exclusions = exclText.value
     .split('\n')
     .map((s) => s.trim())
     .filter(Boolean)
   runningArchive.value = true
   try {
-    const task = await api.startMuteArchive(props.account.id, exclusions, saveExcl)
+    const task = await api.startMuteArchive(targetId, exclusions, saveExcl)
     if (saveExcl && store.settings) {
       store.settings.archive_exclusions = exclusions
     }
     toast('已创建静音并归档任务', 'success')
-    showExclEditor.value = false
-    emit('close')
+    if (props.account?.id === targetId) {
+      showExclEditor.value = false
+      emit('close')
+    }
     store.detailTaskId = task.id
   } catch (e: any) {
     toast(e.message, 'error')
   } finally {
-    runningArchive.value = false
+    if (!props.account || props.account.id === targetId) {
+      runningArchive.value = false
+    }
   }
 }
 </script>

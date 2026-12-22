@@ -2,7 +2,7 @@
 /**
  * 私信触达统一视图（批量单发 / 发言者检测私发 / 关键词触发私发）：支持多发送号轮询池、防重账本检索/黑名单与按模式独立草稿暂存。
  */
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   Clock,
   Copy,
@@ -148,27 +148,12 @@ const listReaderAccountId = ref<string>(
     ? initDraft.listReaderAccountId
     : pickPreferredReaderAccount(store.accounts),
 )
-const hasIncomingListTargets = props.mode === 'list' && Boolean(store.directListDraftTargets)
 const customTargetsText = ref<string>(
-  hasIncomingListTargets
-    ? store.directListDraftTargets
-    : typeof initDraft.customTargetsText === 'string'
-      ? initDraft.customTargetsText
-      : '',
+  typeof initDraft.customTargetsText === 'string' ? initDraft.customTargetsText : '',
 )
 const followupMode = ref<boolean>(
-  props.mode === 'list'
-    ? hasIncomingListTargets
-      ? Boolean(store.directListDraftFollowup)
-      : store.directListDraftFollowup || Boolean(initDraft.followupMode)
-    : false,
+  props.mode === 'list' ? Boolean(initDraft.followupMode) : false,
 )
-if (hasIncomingListTargets) {
-  store.directListDraftTargets = ''
-  store.directListDraftFollowup = false
-} else if (props.mode === 'list' && store.directListDraftFollowup) {
-  store.directListDraftFollowup = false
-}
 const consent = ref(false)
 const useDedupLedger = ref<boolean>(
   typeof initDraft.useDedupLedger === 'boolean' ? initDraft.useDedupLedger : true,
@@ -410,9 +395,25 @@ const directListEstimateLabel = computed(() => {
   return `预计向 ${targetCount} 人发送 · ${sendersCount} 号轮询 · ${dur}${capHint}`
 })
 
+function consumeDirectListDraft() {
+  if (props.mode !== 'list') return
+  const hasTargets = Boolean(store.directListDraftTargets)
+  const hasFollowup = Boolean(store.directListDraftFollowup)
+  if (!hasTargets && !hasFollowup) return
+  if (hasTargets) {
+    customTargetsText.value = store.directListDraftTargets
+    followupMode.value = hasFollowup
+  } else if (hasFollowup) {
+    followupMode.value = true
+  }
+  store.directListDraftTargets = ''
+  store.directListDraftFollowup = false
+}
+
 function hydrateDraftForMode(m: DirectMode) {
   composerGen += 1
   kwTestSeq += 1
+  kwTesting.value = false
   if (activeTargetsReader) {
     try {
       activeTargetsReader.abort()
@@ -454,25 +455,8 @@ function hydrateDraftForMode(m: DirectMode) {
       typeof d.listReaderAccountId === 'string' && d.listReaderAccountId
         ? d.listReaderAccountId
         : pickPreferredReaderAccount(store.accounts)
-    const incomingTargets = m === 'list' && Boolean(store.directListDraftTargets)
-    if (incomingTargets) {
-      customTargetsText.value = store.directListDraftTargets
-      followupMode.value = Boolean(store.directListDraftFollowup)
-      store.directListDraftTargets = ''
-      store.directListDraftFollowup = false
-    } else {
-      customTargetsText.value = typeof d.customTargetsText === 'string' ? d.customTargetsText : ''
-      if (m === 'list') {
-        if (store.directListDraftFollowup) {
-          followupMode.value = true
-          store.directListDraftFollowup = false
-        } else {
-          followupMode.value = Boolean(d.followupMode)
-        }
-      } else {
-        followupMode.value = false
-      }
-    }
+    customTargetsText.value = typeof d.customTargetsText === 'string' ? d.customTargetsText : ''
+    followupMode.value = m === 'list' ? Boolean(d.followupMode) : false
     // 切换不同私信模式时同步重置已上传配图/附件、同意勾选与旧规则试测结果，防止跨模式串图或串状态
     uploadedImages.value = []
     uploadedMedia.value = null
@@ -486,6 +470,10 @@ function hydrateDraftForMode(m: DirectMode) {
     captureOnly.value = (m === 'keyword' || m === 'watch') && Boolean(d.captureOnly)
     simulateTyping.value = typeof d.simulateTyping === 'boolean' ? d.simulateTyping : true
   })
+  // 在 runSilently 之外消费外部从 CRM 带入的名单与追单标记，确保触发草稿持久化写入 sessionStorage
+  if (m === 'list') {
+    consumeDirectListDraft()
+  }
 }
 
 watch(
@@ -608,7 +596,19 @@ async function runKeywordTest() {
 
 watch([keywordsText, excludeKeywordsText, matchMode, kwTestSample], () => {
   kwTestSeq += 1
+  kwTesting.value = false
   kwTestResult.value = null
+})
+
+watch(
+  () => [store.directListDraftTargets, store.directListDraftFollowup] as const,
+  () => {
+    consumeDirectListDraft()
+  },
+)
+
+onMounted(() => {
+  consumeDirectListDraft()
 })
 
 watch(
@@ -1360,7 +1360,7 @@ async function del(id: string) {
                 :disabled="kwTesting"
                 class="input !bg-[var(--surface)] !pl-8 !text-xs"
                 placeholder="输入一条模拟群消息（如：请问 USDT 怎么开户？），点击试测验证上方关键词/正则与排除词…"
-                @keyup.enter="(e) => { if (!e.isComposing) runKeywordTest() }"
+                @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); runKeywordTest() } }"
               />
             </div>
             <button type="button" class="btn btn-xs" :disabled="kwTesting" @click="runKeywordTest">

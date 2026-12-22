@@ -363,6 +363,7 @@ watch(
   connDraft,
   () => {
     connTestSeq += 1
+    connTesting.value = false
     connTestResult.value = null
   },
   { deep: true },
@@ -494,7 +495,12 @@ watch(
       if (changed) selectedIds.value = next
     }
     if (remarkAccount.value && !valid.has(remarkAccount.value.id)) remarkAccount.value = null
-    if (connAccount.value && !valid.has(connAccount.value.id)) connAccount.value = null
+    if (connAccount.value && !valid.has(connAccount.value.id)) {
+      connTestSeq += 1
+      connTesting.value = false
+      connTestResult.value = null
+      connAccount.value = null
+    }
     if (restrictionAccountId.value && !valid.has(restrictionAccountId.value)) {
       restrictionAccountId.value = null
     }
@@ -855,7 +861,7 @@ async function removeSelected() {
 }
 
 function openRemark(a: AccountRecord) {
-  if (deletingAccounts.value) return
+  if (deletingAccounts.value || savingRemark.value) return
   remarkAccount.value = a
   remarkDraft.value = a.remark || ''
 }
@@ -865,11 +871,14 @@ async function saveRemark() {
   if (Array.from(remarkDraft.value.trim()).length > 100) {
     return toast('账号备注不能超过 100 个字符', 'error')
   }
+  const reqAccId = remarkAccount.value.id
   savingRemark.value = true
   try {
-    await api.updateRemark(remarkAccount.value.id, remarkDraft.value)
+    await api.updateRemark(reqAccId, remarkDraft.value)
     toast('备注已更新', 'success')
-    remarkAccount.value = null
+    if (remarkAccount.value?.id === reqAccId) {
+      remarkAccount.value = null
+    }
   } catch (e: any) {
     toast(e.message, 'error')
   } finally {
@@ -878,7 +887,9 @@ async function saveRemark() {
 }
 
 function openConnection(a: AccountRecord) {
-  if (deletingAccounts.value) return
+  if (deletingAccounts.value || savingConn.value) return
+  connTestSeq += 1
+  connTesting.value = false
   connAccount.value = a
   connDraft.value = { ...a.connection }
   connTestResult.value = null
@@ -1644,7 +1655,7 @@ function openJoinedGroups(a: AccountRecord) {
           :disabled="batchRemarkBusy"
           class="input mt-3.5"
           placeholder="留空可批量清空备注（最多 100 字）"
-          @keyup.enter="(e) => { if (!e.isComposing) submitBatchRemark() }"
+          @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); submitBatchRemark() } }"
         />
         <div class="mt-5 flex justify-end gap-2">
           <button class="btn" :disabled="batchRemarkBusy" @click="showBatchRemark = false">取消</button>
@@ -1659,7 +1670,7 @@ function openJoinedGroups(a: AccountRecord) {
     <div v-if="remarkAccount" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!savingRemark && (remarkAccount = null)">
       <div class="modal-panel w-full max-w-md p-6">
         <h3 class="text-[15px] font-semibold text-[var(--ink)]">修改备注 · <span class="mono">{{ remarkAccount.phone }}</span></h3>
-        <input v-model="remarkDraft" maxlength="100" :disabled="savingRemark" class="input mt-3.5" placeholder="留空可清除备注（最多 100 字）" @keyup.enter="(e) => { if (!e.isComposing) saveRemark() }" />
+        <input v-model="remarkDraft" maxlength="100" :disabled="savingRemark" class="input mt-3.5" placeholder="留空可清除备注（最多 100 字）" @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); saveRemark() } }" />
         <div class="mt-5 flex justify-end gap-2">
           <button class="btn" :disabled="savingRemark" @click="remarkAccount = null">取消</button>
           <button class="btn btn-primary" :disabled="savingRemark" @click="saveRemark">

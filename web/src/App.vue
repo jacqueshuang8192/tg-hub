@@ -662,7 +662,7 @@ onBeforeUnmount(() => {
             <div class="min-w-0" :class="railCollapsed ? 'lg:hidden' : ''">
               <div class="flex items-center gap-1.5">
                 <span class="truncate text-xs font-semibold text-[var(--ink)]">{{ store.username }}</span>
-                <span class="rounded-full border border-[var(--line-subtle)] bg-[var(--surface)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--muted)]">
+                <span class="shrink-0 whitespace-nowrap rounded-full border border-[var(--line-subtle)] bg-[var(--surface)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--muted)]">
                   {{ roleLabel(store.role) }}
                 </span>
               </div>
@@ -692,7 +692,7 @@ onBeforeUnmount(() => {
           </div>
           <button
             type="button"
-            class="inline-flex h-7 items-center justify-center gap-1 rounded-[7px] px-2 text-xs font-medium text-[var(--muted)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-50"
+            class="inline-flex h-7 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-[7px] px-2 text-xs font-medium text-[var(--muted)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] disabled:opacity-50"
             title="退出登录"
             :disabled="loggingOut"
             @click="doLogout"

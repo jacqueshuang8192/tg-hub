@@ -77,11 +77,15 @@ async function submitHarden() {
     danger: kickOtherDevices.value || setTwofa.value,
   })
   if (!ok) return
+  const targetIds = [...props.accountIds]
+  if (targetIds.length === 0) {
+    return toast('所选账号已失效，请重新勾选', 'error')
+  }
 
   submitting.value = true
   try {
     const task = await api.startBatchSecurityHarden({
-      account_ids: props.accountIds,
+      account_ids: targetIds,
       hide_phone: hidePhone.value,
       restrict_group_invite: restrictGroupInvite.value,
       hide_last_seen: hideLastSeen.value,
@@ -265,7 +269,7 @@ useEscapeKey(
         </span>
         <div class="flex items-center gap-2">
           <button class="btn" :disabled="submitting" @click="emit('close')">取消</button>
-          <button class="btn btn-primary" :disabled="submitting" @click="submitHarden">
+          <button class="btn btn-primary" :disabled="submitting || accountIds.length === 0" @click="submitHarden">
             {{ submitting ? '提交中…' : '立即开始加固' }}
           </button>
         </div>

@@ -1296,6 +1296,9 @@ async function consumeResolveUsername() {
     accId = preferred.id
     selectedAccountId.value = accId
   }
+  // 等待 watch(selectedAccountId) 完成异步微任务 flush，防止其在请求在途时自增 resolveSeq 误取消本次私聊直达
+  await nextTick()
+  if (isUnmounted || selectedAccountId.value !== accId) return
   const reqSeq = ++resolveSeq
   try {
     const res = await api.resolveAccountDialog(accId, uname)
@@ -1377,9 +1380,9 @@ onMounted(() => {
       const valid = store.accounts.find((a) => a.status === '可用')
       selectedAccountId.value = (valid || store.accounts[0]).id
     }
-    if (store.historyResolveUsername.trim()) {
-      void consumeResolveUsername()
-    }
+  }
+  if (store.historyResolveUsername.trim()) {
+    void consumeResolveUsername()
   }
 })
 
@@ -1635,7 +1638,7 @@ onBeforeUnmount(() => {
                 v-model="msgQuery"
                 class="input !bg-[var(--surface)] !py-1.5 !pl-8 !pr-7 !text-xs"
                 placeholder="搜索该对话服务端历史关键词（回车查询）…"
-                @keyup.enter="(e) => { if (!e.isComposing) loadMessages(true) }"
+                @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); loadMessages(true) } }"
               />
               <button
                 v-if="msgQuery"
@@ -2298,8 +2301,8 @@ onBeforeUnmount(() => {
           rows="4"
           class="textarea text-xs"
           placeholder="输入修改后的消息文本…（Ctrl/⌘ + Enter 快速保存）"
-          @keydown.ctrl.enter.prevent="(e) => { if (!e.isComposing) submitEditOwnMessage() }"
-          @keydown.meta.enter.prevent="(e) => { if (!e.isComposing) submitEditOwnMessage() }"
+          @keydown.ctrl.enter.prevent="(e) => { if (!e.isComposing && e.keyCode !== 229) submitEditOwnMessage() }"
+          @keydown.meta.enter.prevent="(e) => { if (!e.isComposing && e.keyCode !== 229) submitEditOwnMessage() }"
         ></textarea>
         <div class="flex items-center justify-between text-[11px] tabular-nums">
           <span class="text-[var(--muted)]">Ctrl/⌘ + Enter 确认修改</span>

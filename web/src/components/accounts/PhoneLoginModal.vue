@@ -276,22 +276,27 @@ function fillDesktopApiDefaults() {
 
 async function switchMode(nextMode: 'phone' | 'qr') {
   if (loginMode.value === nextMode || busy.value) return
-  if (loginId.value) {
-    stopQrTimers()
-    const idToCancel = loginId.value
-    loginId.value = ''
-    await (loginMode.value === 'qr'
-      ? api.qrLoginCancel(idToCancel)
-      : api.phoneLoginCancel(idToCancel)
-    ).catch(() => {})
+  busy.value = true
+  try {
+    if (loginId.value) {
+      stopQrTimers()
+      const idToCancel = loginId.value
+      loginId.value = ''
+      await (loginMode.value === 'qr'
+        ? api.qrLoginCancel(idToCancel)
+        : api.phoneLoginCancel(idToCancel)
+      ).catch(() => {})
+    }
+    loginMode.value = nextMode
+    stage.value = 'init'
+    secret.value = ''
+    qrUrl.value = ''
+    qrExpiresAt.value = null
+    remark.value = nextMode === 'qr' ? '扫码登录主号' : '手动登录主号'
+    note.value = defaultNoteForMode(nextMode)
+  } finally {
+    busy.value = false
   }
-  loginMode.value = nextMode
-  stage.value = 'init'
-  secret.value = ''
-  qrUrl.value = ''
-  qrExpiresAt.value = null
-  remark.value = nextMode === 'qr' ? '扫码登录主号' : '手动登录主号'
-  note.value = defaultNoteForMode(nextMode)
 }
 
 /** 在发起登录前测试当前选择的网络通道是否可连通 Telegram DC2。 */
@@ -335,29 +340,39 @@ async function testProxy() {
 /** 取消后端临时会话并重置表单回到初始步骤。 */
 async function resetFlow() {
   if (busy.value) return
-  stopQrTimers()
-  if (loginId.value) {
-    const id = loginId.value
-    loginId.value = ''
-    await (loginMode.value === 'qr' ? api.qrLoginCancel(id) : api.phoneLoginCancel(id)).catch(() => {})
+  busy.value = true
+  try {
+    stopQrTimers()
+    if (loginId.value) {
+      const id = loginId.value
+      loginId.value = ''
+      await (loginMode.value === 'qr' ? api.qrLoginCancel(id) : api.phoneLoginCancel(id)).catch(() => {})
+    }
+    stage.value = 'init'
+    secret.value = ''
+    qrUrl.value = ''
+    qrExpiresAt.value = null
+    note.value = defaultNoteForMode(loginMode.value)
+  } finally {
+    busy.value = false
   }
-  stage.value = 'init'
-  secret.value = ''
-  qrUrl.value = ''
-  qrExpiresAt.value = null
-  note.value = defaultNoteForMode(loginMode.value)
 }
 
 /** 关闭弹窗时若存在未完成登录会话则主动通知服务端清理释放。 */
 async function closeModal() {
   if (busy.value) return
-  stopQrTimers()
-  if (loginId.value) {
-    const id = loginId.value
-    loginId.value = ''
-    await (loginMode.value === 'qr' ? api.qrLoginCancel(id) : api.phoneLoginCancel(id)).catch(() => {})
+  busy.value = true
+  try {
+    stopQrTimers()
+    if (loginId.value) {
+      const id = loginId.value
+      loginId.value = ''
+      await (loginMode.value === 'qr' ? api.qrLoginCancel(id) : api.phoneLoginCancel(id)).catch(() => {})
+    }
+    emit('close')
+  } finally {
+    busy.value = false
   }
-  emit('close')
 }
 
 async function startPhoneLogin() {
@@ -771,7 +786,7 @@ onBeforeUnmount(() => {
             v-model="secret"
             :type="stage === 'password_required' ? 'password' : 'text'"
             class="input"
-            @keyup.enter="(e) => { if (!e.isComposing) submitSecret() }"
+            @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); submitSecret() } }"
           />
           <p v-if="stage === 'password_required'" class="mt-2 text-[11.5px] text-amber-700 dark:text-amber-300">
             提示：请核对大小写后再提交，短时间内连续输错多次可能触发 Telegram 406 登录冷却。

@@ -781,7 +781,7 @@ function confirm() {
               v-model="presetName"
               class="input !w-60 !bg-[var(--surface)] !py-1.5 !text-xs"
               placeholder="输入方案名称，保存当前已选目标…"
-              @keyup.enter="(e) => { if (!e.isComposing) saveCurrentPreset(Boolean(activePresetId)) }"
+              @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); saveCurrentPreset(Boolean(activePresetId)) } }"
             />
             <button
               v-if="activePresetId"
@@ -862,7 +862,7 @@ function confirm() {
                 v-model="editingPresetName"
                 maxlength="80"
                 class="input !h-6 !w-36 !py-0 !text-xs"
-                @keyup.enter="(e) => { if (!e.isComposing) submitRenamePreset(p) }"
+                @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); submitRenamePreset(p) } }"
                 @keydown.escape.stop="(e) => { if (!e.isComposing && !renamingPreset) editingPresetId = '' }"
               />
               <button

@@ -398,7 +398,7 @@ function pickSlashTemplate(content: string) {
 }
 
 function onComposerKeydown(e: KeyboardEvent) {
-  if (e.isComposing) return
+  if (e.isComposing || e.keyCode === 229) return
   if (showSlashMenu.value) {
     if (e.key === 'ArrowDown') {
       e.preventDefault()

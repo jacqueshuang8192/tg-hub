@@ -768,7 +768,7 @@ async function del(id: string) {
             :disabled="presetBusy"
             class="input !w-52 !bg-[var(--surface)] !py-1 !text-xs"
             placeholder="方案名称（如：币圈快讯洗稿）"
-            @keyup.enter="(e) => { if (!e.isComposing && !presetBusy) saveCurrentAsPreset(false) }"
+            @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229 && !presetBusy) { e.preventDefault(); saveCurrentAsPreset(false) } }"
           />
           <button
             type="button"

@@ -1294,7 +1294,7 @@ function exportDirectoryCsv() {
             v-model="batchTagsText"
             class="input !w-48 !bg-[var(--surface)] !py-1 !text-xs"
             placeholder="输入标签，逗号分隔（如：币圈高活）"
-            @keyup.enter="(e) => { if (!e.isComposing) applyBatchTags() }"
+            @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); applyBatchTags() } }"
           />
           <button class="btn btn-primary btn-xs" :disabled="tagMutationBusy" @click="applyBatchTags">
             <Tag class="h-3 w-3" />
@@ -1609,7 +1609,7 @@ function exportDirectoryCsv() {
             v-model="presetNameDraft"
             class="input"
             placeholder="例如：北美币圈高活群组"
-            @keyup.enter="(e) => { if (!e.isComposing) confirmSavePreset() }"
+            @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); confirmSavePreset() } }"
           />
         </div>
         <div class="flex justify-end gap-2">
@@ -1719,7 +1719,7 @@ function exportDirectoryCsv() {
                 class="input"
                 maxlength="24"
                 placeholder="例如：北美币圈高活"
-                @keyup.enter="(e) => { if (!e.isComposing) submitRenameGroupTag() }"
+                @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); submitRenameGroupTag() } }"
               />
             </div>
             <div v-if="otherMergeGroupTags.length > 0" class="space-y-1">

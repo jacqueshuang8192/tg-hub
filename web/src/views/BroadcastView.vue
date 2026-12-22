@@ -1628,7 +1628,7 @@ async function del(id: string) {
     <div v-if="renameTarget" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!renamingTask && (renameTarget = null)">
       <div class="modal-panel w-full max-w-md p-6">
         <h3 class="text-[15px] font-semibold text-[var(--ink)]">修改任务名称</h3>
-        <input v-model="renameTarget.name" maxlength="120" :disabled="renamingTask" class="input mt-3.5" @keyup.enter="(e) => { if (!e.isComposing) submitRename() }" />
+        <input v-model="renameTarget.name" maxlength="120" :disabled="renamingTask" class="input mt-3.5" @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); submitRename() } }" />
         <div class="mt-5 flex justify-end gap-2">
           <button class="btn" :disabled="renamingTask" @click="renameTarget = null">取消</button>
           <button class="btn btn-primary" :disabled="renamingTask || !renameTarget.name.trim()" @click="submitRename">
