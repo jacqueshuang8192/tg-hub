@@ -195,20 +195,30 @@ async function copyWebhookPayload(wl: WebhookDeliveryRecord) {
   }
 }
 
+let webhookLoadSeq = 0
+let autoDeleteLoadSeq = 0
+let metricsLoadSeq = 0
+let proxyTestSeq = 0
+const isWebhookBusy = computed(
+  () => Boolean(replayingWebhookId.value) || replayingFailedWebhooks.value || clearingWebhookLogs.value,
+)
+
 async function loadWebhookLogs(silent = false) {
-  if (loadingWebhookLogs.value) return
+  const seq = ++webhookLoadSeq
   loadingWebhookLogs.value = true
   try {
-    webhookLogs.value = await api.listEventWebhookLogs()
+    const rows = await api.listEventWebhookLogs()
+    if (seq !== webhookLoadSeq) return
+    webhookLogs.value = rows
   } catch (e: any) {
-    if (!silent) toast(e.message || '加载 Webhook 投递流水失败', 'error')
+    if (seq === webhookLoadSeq && !silent) toast(e.message || '加载 Webhook 投递流水失败', 'error')
   } finally {
-    loadingWebhookLogs.value = false
+    if (seq === webhookLoadSeq) loadingWebhookLogs.value = false
   }
 }
 
 async function replayWebhookLog(id: string) {
-  if (replayingWebhookId.value || replayingFailedWebhooks.value) return
+  if (isWebhookBusy.value) return
   replayingWebhookId.value = id
   try {
     const res = await api.replayEventWebhookLog(id)
@@ -225,7 +235,7 @@ async function replayWebhookLog(id: string) {
 }
 
 async function replayAllFailedWebhooks() {
-  if (replayingFailedWebhooks.value || pendingFailedWebhooksCount.value === 0) return
+  if (isWebhookBusy.value || pendingFailedWebhooksCount.value === 0) return
   const targetIds = webhookEventFilter.value
     ? webhookLogs.value
         .filter((wl) => !wl.ok && !wl.replayed && wl.event === webhookEventFilter.value)
@@ -236,14 +246,14 @@ async function replayAllFailedWebhooks() {
     toast('当前筛选下没有待补发的失败事件', 'info')
     return
   }
-  const ok = await askConfirm({
-    title: '批量重放失败 Webhook 事件',
-    message: `将按原事件发生顺序（旧 → 新）向当前已保存的 Webhook URL 补发 ${count} 条未恢复的失败记录；若连续失败 3 次将自动熔断停止。确认继续？`,
-    confirmText: '开始批量补发',
-  })
-  if (!ok) return
   replayingFailedWebhooks.value = true
   try {
+    const ok = await askConfirm({
+      title: '批量重放失败 Webhook 事件',
+      message: `将按原事件发生顺序（旧 → 新）向当前已保存的 Webhook URL 补发 ${count} 条未恢复的失败记录；若连续失败 3 次将自动熔断停止。确认继续？`,
+      confirmText: '开始批量补发',
+    })
+    if (!ok) return
     const res = await api.replayFailedEventWebhookLogs(targetIds)
     toast(res.message || `已尝试补发 ${res.attempted} 条`, res.ok ? 'success' : 'error')
     await loadWebhookLogs(true)
@@ -258,17 +268,19 @@ async function replayAllFailedWebhooks() {
 }
 
 async function clearAllWebhookLogs() {
-  if (clearingWebhookLogs.value || webhookLogs.value.length === 0) return
-  const ok = await askConfirm({
-    title: '清空 Webhook 投递流水',
-    message: `将清空内存中的全部 ${webhookLogs.value.length} 条出站 JSON 事件投递记录（仅影响流水展示与重放队列，不改动 Webhook 配置）。确认清空？`,
-    confirmText: '确认清空',
-    danger: true,
-  })
-  if (!ok) return
+  if (isWebhookBusy.value || webhookLogs.value.length === 0) return
   clearingWebhookLogs.value = true
   try {
+    const ok = await askConfirm({
+      title: '清空 Webhook 投递流水',
+      message: `将清空内存中的全部 ${webhookLogs.value.length} 条出站 JSON 事件投递记录（仅影响流水展示与重放队列，不改动 Webhook 配置）。确认清空？`,
+      confirmText: '确认清空',
+      danger: true,
+    })
+    if (!ok) return
     const res = await api.clearEventWebhookLogs()
+    ++webhookLoadSeq
+    loadingWebhookLogs.value = false
     webhookLogs.value = []
     expandedWebhookId.value = ''
     webhookStatusFilter.value = 'all'
@@ -410,10 +422,12 @@ function formatRemainingTime(secs: number): string {
 }
 
 async function loadPendingAutoDeletes(silent = false) {
-  if (loadingAutoDeletes.value) return
+  const seq = ++autoDeleteLoadSeq
   loadingAutoDeletes.value = true
   try {
-    pendingAutoDeletes.value = await api.listPendingAutoDeletes()
+    const rows = await api.listPendingAutoDeletes()
+    if (seq !== autoDeleteLoadSeq) return
+    pendingAutoDeletes.value = rows
     const valid = new Set(pendingAutoDeletes.value.map(autoDeleteKey))
     selectedAutoDeleteKeys.value = new Set(
       Array.from(selectedAutoDeleteKeys.value).filter((k) => valid.has(k)),
@@ -422,9 +436,9 @@ async function loadPendingAutoDeletes(silent = false) {
       systemMetrics.value.pending_auto_deletes = pendingAutoDeletes.value.length
     }
   } catch (e: any) {
-    if (!silent) toast(e.message || '加载待自毁队列失败', 'error')
+    if (seq === autoDeleteLoadSeq && !silent) toast(e.message || '加载待自毁队列失败', 'error')
   } finally {
-    loadingAutoDeletes.value = false
+    if (seq === autoDeleteLoadSeq) loadingAutoDeletes.value = false
   }
 }
 
@@ -455,14 +469,14 @@ async function cancelSelectedAutoDeletes() {
     selectedAutoDeleteKeys.value.has(autoDeleteKey(it)),
   )
   if (targets.length === 0) return
-  const ok = await askConfirm({
-    title: `批量取消 ${targets.length} 条定时自毁`,
-    message: `确认取消已勾选的 ${targets.length} 条群发定时自毁计划？取消后这些已发出的群消息将保留在目标群中不被自动撤回。`,
-    confirmText: '确认取消自毁',
-  })
-  if (!ok) return
   cancellingAutoDeletes.value = true
   try {
+    const ok = await askConfirm({
+      title: `批量取消 ${targets.length} 条定时自毁`,
+      message: `确认取消已勾选的 ${targets.length} 条群发定时自毁计划？取消后这些已发出的群消息将保留在目标群中不被自动撤回。`,
+      confirmText: '确认取消自毁',
+    })
+    if (!ok) return
     const res = await api.cancelPendingAutoDeletes({
       items: targets.map((it) => ({
         account_id: it.account_id,
@@ -482,16 +496,18 @@ async function cancelSelectedAutoDeletes() {
 
 async function clearAllAutoDeletes() {
   if (cancellingAutoDeletes.value || pendingAutoDeletes.value.length === 0) return
-  const ok = await askConfirm({
-    title: '清空全部群发待自毁队列',
-    message: `确认清空队列中全部 ${pendingAutoDeletes.value.length} 条待撤回消息？清空后所有已发广告消息将保留在群内不再自动撤回。`,
-    confirmText: '确认清空队列',
-    danger: true,
-  })
-  if (!ok) return
   cancellingAutoDeletes.value = true
   try {
+    const ok = await askConfirm({
+      title: '清空全部群发待自毁队列',
+      message: `确认清空队列中全部 ${pendingAutoDeletes.value.length} 条待撤回消息？清空后所有已发广告消息将保留在群内不再自动撤回。`,
+      confirmText: '确认清空队列',
+      danger: true,
+    })
+    if (!ok) return
     const res = await api.cancelPendingAutoDeletes({ clear_all: true })
+    ++autoDeleteLoadSeq
+    loadingAutoDeletes.value = false
     selectedAutoDeleteKeys.value = new Set()
     pendingAutoDeletes.value = []
     if (systemMetrics.value) systemMetrics.value.pending_auto_deletes = 0
@@ -504,14 +520,16 @@ async function clearAllAutoDeletes() {
 }
 
 async function loadSystemMetrics(silent = false) {
-  if (loadingMetrics.value) return
+  const seq = ++metricsLoadSeq
   loadingMetrics.value = true
   try {
-    systemMetrics.value = await api.getSystemMetrics()
+    const res = await api.getSystemMetrics()
+    if (seq !== metricsLoadSeq) return
+    systemMetrics.value = res
   } catch (e: any) {
-    if (!silent) toast(e.message || '加载系统运行遥测失败', 'error')
+    if (seq === metricsLoadSeq && !silent) toast(e.message || '加载系统运行遥测失败', 'error')
   } finally {
-    loadingMetrics.value = false
+    if (seq === metricsLoadSeq) loadingMetrics.value = false
   }
 }
 
@@ -592,6 +610,7 @@ const confirmPass = ref('')
 const changingPass = ref(false)
 
 let settingsSyncedOnce = false
+let lastSyncedComparable = ''
 
 function cloneSettings(s: AppSettings): AppSettings {
   return {
@@ -601,18 +620,6 @@ function cloneSettings(s: AppSettings): AppSettings {
     event_webhook_events: [...(s.event_webhook_events || [])],
   }
 }
-
-watch(
-  () => store.settings,
-  (s) => {
-    if (!s) return
-    if (settingsSyncedOnce && hasUnsavedChanges.value) return
-    draft.value = cloneSettings(s)
-    exclText.value = (s.archive_exclusions || []).join('\n')
-    settingsSyncedOnce = true
-  },
-  { immediate: true },
-)
 
 function parseOptionalNum(v: unknown): number | null {
   if (v === '' || v === null || v === undefined) return null
@@ -631,6 +638,27 @@ function normalizeSettingsComparable(s: AppSettings, exclusions: string[]): stri
   })
 }
 
+watch(
+  () => store.settings,
+  (s) => {
+    if (!s) return
+    if (settingsSyncedOnce && lastSyncedComparable) {
+      const curExcl = exclText.value
+        .split('\n')
+        .map((x) => x.trim())
+        .filter(Boolean)
+      const draftHasLocalEdits = normalizeSettingsComparable(draft.value, curExcl) !== lastSyncedComparable
+      if (draftHasLocalEdits) return
+    }
+    draft.value = cloneSettings(s)
+    exclText.value = (s.archive_exclusions || []).join('\n')
+    const baseExcl = (s.archive_exclusions || []).map((x) => x.trim()).filter(Boolean)
+    lastSyncedComparable = normalizeSettingsComparable(s, baseExcl)
+    settingsSyncedOnce = true
+  },
+  { immediate: true },
+)
+
 const hasUnsavedChanges = computed(() => {
   if (!isAdmin.value || !store.settings) return false
   const curExcl = exclText.value
@@ -648,11 +676,17 @@ function discardChanges() {
   if (!store.settings) return
   draft.value = cloneSettings(store.settings)
   exclText.value = (store.settings.archive_exclusions || []).join('\n')
+  const baseExcl = (store.settings.archive_exclusions || []).map((x) => x.trim()).filter(Boolean)
+  lastSyncedComparable = normalizeSettingsComparable(store.settings, baseExcl)
+  ++proxyTestSeq
+  testingProxy.value = false
   testResult.value = null
   toast('已还原为上次保存的配置', 'info')
 }
 
 function safeNonNegInt(v: unknown, fallback = 0, max = 100000): number {
+  if (v === '' || v === null || v === undefined) return fallback
+  if (typeof v === 'string' && !v.trim()) return fallback
   const n = Number(v)
   if (!Number.isFinite(n)) return fallback
   return Math.min(max, Math.max(0, Math.floor(n)))
@@ -732,6 +766,8 @@ async function save() {
     store.settings = saved
     draft.value = cloneSettings(saved)
     exclText.value = (saved.archive_exclusions || []).join('\n')
+    const baseExcl = (saved.archive_exclusions || []).map((x) => x.trim()).filter(Boolean)
+    lastSyncedComparable = normalizeSettingsComparable(saved, baseExcl)
     settingsSyncedOnce = true
     toast('全局设置已保存，对下一次启动的任务生效', 'success')
   } catch (e: any) {
@@ -743,7 +779,9 @@ async function save() {
 
 async function runProxyTest() {
   if (testingProxy.value) return
-  if (draft.value.proxy_mode === 'proxy') {
+  const isProxyMode = draft.value.proxy_mode === 'proxy'
+  let safePort = 1080
+  if (isProxyMode) {
     if (!String(draft.value.proxy_host || '').trim()) {
       return toast('请先填写代理主机地址再测试连通性', 'error')
     }
@@ -751,19 +789,24 @@ async function runProxyTest() {
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       return toast('代理端口需为 1–65535 之间的整数', 'error')
     }
+    safePort = port
   }
+  const seq = ++proxyTestSeq
   testingProxy.value = true
   testResult.value = null
   try {
-    testResult.value = await api.testProxy({
-      mode: draft.value.proxy_mode === 'proxy' ? 'proxy' : 'direct',
+    const res = await api.testProxy({
+      mode: isProxyMode ? 'proxy' : 'direct',
       proxy_type: draft.value.proxy_type,
-      addr: String(draft.value.proxy_host || '').trim(),
-      port: Number(draft.value.proxy_port),
-      username: draft.value.proxy_user,
-      password: draft.value.proxy_pass,
+      addr: isProxyMode ? String(draft.value.proxy_host || '').trim() : '',
+      port: safePort,
+      username: isProxyMode ? draft.value.proxy_user : '',
+      password: isProxyMode ? draft.value.proxy_pass : '',
     })
+    if (seq !== proxyTestSeq) return
+    testResult.value = res
   } catch (e: any) {
+    if (seq !== proxyTestSeq) return
     testResult.value = {
       ok: false,
       latency_ms: 0,
@@ -771,7 +814,7 @@ async function runProxyTest() {
       message: e.message || '测速失败',
     }
   } finally {
-    testingProxy.value = false
+    if (seq === proxyTestSeq) testingProxy.value = false
   }
 }
 
@@ -1015,6 +1058,8 @@ async function submitPasswordChange() {
               @click="
                 () => {
                   draft.proxy_mode = 'direct'
+                  ++proxyTestSeq
+                  testingProxy.value = false
                   testResult = null
                 }
               "
@@ -1028,6 +1073,8 @@ async function submitPasswordChange() {
               @click="
                 () => {
                   draft.proxy_mode = 'proxy'
+                  ++proxyTestSeq
+                  testingProxy.value = false
                   testResult = null
                 }
               "

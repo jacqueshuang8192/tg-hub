@@ -2,7 +2,7 @@
 /**
  * 批量资料修改视图：支持多行姓名池、简介池（Spintax）、多头像池随机/轮询分配，以及随机用户名生成与预检。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Copy, ImagePlus, Play, RotateCcw, Search, Shuffle, Sparkles, Square, Trash2, Upload, X } from 'lucide-vue-next'
 import {
   accountLabel,
@@ -50,6 +50,28 @@ const taskName = ref('')
 const intervalSecs = ref<number>(store.settings?.account_interval ?? 5)
 const intervalTouched = ref(false)
 const taskActionBusyId = ref('')
+let generateSeq = 0
+let isUnmounted = false
+const activeReaders = new Set<FileReader>()
+const poolGen = { name: 0, about: 0 }
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+  for (const r of activeReaders) {
+    try {
+      r.abort()
+    } catch {
+      /* ignore */
+    }
+  }
+  activeReaders.clear()
+})
+
+function clearPoolText(kind: 'name' | 'about') {
+  poolGen[kind]++
+  if (kind === 'name') namePoolText.value = ''
+  else aboutPoolText.value = ''
+}
 
 /** 当账号列表更新（如 SSE 推送删号）时，自动裁剪已失效的勾选 ID 与候选用户名。 */
 watch(
@@ -166,8 +188,12 @@ function onLoadPoolFile(kind: 'name' | 'about', e: Event) {
     input.value = ''
     return toast('文本资料库文件不能超过 1 MB', 'error')
   }
+  const gen = ++poolGen[kind]
   const reader = new FileReader()
+  activeReaders.add(reader)
   reader.onload = () => {
+    activeReaders.delete(reader)
+    if (isUnmounted || gen !== poolGen[kind]) return
     const raw = typeof reader.result === 'string' ? reader.result.replace(/^\uFEFF/, '') : ''
     const lines = raw
       .split(/\r?\n/)
@@ -184,7 +210,12 @@ function onLoadPoolFile(kind: 'name' | 'about', e: Event) {
     toast(`已载入 ${lines.length} 条${kind === 'name' ? '姓名' : '简介'}素材（${f.name}）`, 'success')
   }
   reader.onerror = () => {
+    activeReaders.delete(reader)
+    if (isUnmounted || gen !== poolGen[kind]) return
     toast(`读取素材文件「${f.name}」失败，请确认文件可读`, 'error')
+  }
+  reader.onabort = () => {
+    activeReaders.delete(reader)
   }
   reader.readAsText(f)
   input.value = ''
@@ -219,21 +250,28 @@ async function onUploadAvatars(e: Event) {
   }
   uploadingAvatar.value = true
   try {
+    let uploadedCount = 0
     for (const f of batch) {
+      if (isUnmounted) break
       const fd = new FormData()
       fd.append('file', f, f.name)
       const res = await api.uploadAvatar(fd)
+      if (isUnmounted) break
       uploadedAvatars.value.push({ path: res.path, preview: res.preview_data_url })
+      uploadedCount++
     }
-    enableAvatar.value = true
+    if (isUnmounted) return
+    if (uploadedCount > 0) enableAvatar.value = true
     const clipped =
       files.length > batch.length ? `（单批最多 20 张且总库上限 500 张，已忽略其余 ${files.length - batch.length} 张）` : ''
-    toast(`已上传 ${batch.length} 张头像（自动裁切为正方形 JPEG，多图自动分发防关联）${clipped}`, 'success')
+    toast(`已上传 ${uploadedCount} 张头像（自动裁切为正方形 JPEG，多图自动分发防关联）${clipped}`, 'success')
   } catch (e: any) {
-    toast(e.message || '头像上传失败', 'error')
+    if (!isUnmounted) toast(e.message || '头像上传失败', 'error')
   } finally {
-    uploadingAvatar.value = false
-    ;(e.target as HTMLInputElement).value = ''
+    if (!isUnmounted) {
+      uploadingAvatar.value = false
+      ;(e.target as HTMLInputElement).value = ''
+    }
   }
 }
 
@@ -246,6 +284,9 @@ async function generateAndCheck() {
     return toast('用户名总长度需在 5–32 之间', 'error')
   }
   const safeLen = Math.floor(rawLen)
+  const seq = ++generateSeq
+  // 先清空旧检测任务引用，避免旧 SSE checkResults 在新批次请求期间覆盖新候选或显示误导「可用」标记
+  checkTaskId.value = null
   generating.value = true
   try {
     const gen = await api.generateUsernames(ids, {
@@ -253,23 +294,25 @@ async function generateAndCheck() {
       length: safeLen,
       suffix_mode: suffixMode.value,
     })
+    if (isUnmounted || seq !== generateSeq) return
     candidates.value = gen.candidates
     const task = await api.checkUsernames(ids, gen.candidates, {
       prefix: prefix.value.trim(),
       length: safeLen,
       suffix_mode: suffixMode.value,
     })
+    if (isUnmounted || seq !== generateSeq) return
     checkTaskId.value = task.id
     toast('已生成候选用户名并启动在线可用性检测', 'success')
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted && seq === generateSeq) toast(e.message, 'error')
   } finally {
-    generating.value = false
+    if (!isUnmounted && seq === generateSeq) generating.value = false
   }
 }
 
 async function startApply() {
-  if (applying.value) return
+  if (applying.value || generating.value) return
   if (uploadingAvatar.value) return toast('头像正在上传处理中，请稍候完成后再提交', 'info')
   const ids = Array.from(selectedIds.value)
   if (ids.length === 0) return toast('请先勾选账号', 'error')
@@ -353,7 +396,15 @@ async function startApply() {
     enableAvatar.value && clearOldAvatars.value
       ? '\n• 已开启「清理历史旧头像」：将先删除账号相册内所有旧头像后再上传新头像（若未传新图则仅清空头像）'
       : ''
-  const iv = Math.max(0, Math.min(86400, Math.floor(Number(intervalSecs.value) || 0)))
+  const rawIvVal = intervalSecs.value as number | string
+  if (rawIvVal === '' || rawIvVal === null || rawIvVal === undefined) {
+    return toast('请填写账号间隔时间（0–86400 秒）', 'error')
+  }
+  const parsedIv = Number(rawIvVal)
+  if (!Number.isFinite(parsedIv) || parsedIv < 0 || parsedIv > 86400) {
+    return toast('账号间隔需在 0–86400 秒之间', 'error')
+  }
+  const iv = Math.floor(parsedIv)
   const customName = taskName.value.trim()
   applying.value = true
   try {
@@ -525,7 +576,7 @@ async function deleteProfileTask(id: string) {
               <div v-if="candidates[a.id]" class="mono mt-0.5 text-[var(--accent)]">
                 候选：@{{ candidates[a.id] }}
                 <span
-                  v-if="checkResults[a.id]"
+                  v-if="checkResults[a.id] && checkResults[a.id].username === candidates[a.id]"
                   class="ml-1 font-sans font-semibold"
                   :class="checkResults[a.id].ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'"
                 >
@@ -596,7 +647,7 @@ async function deleteProfileTask(id: string) {
                   载入 TXT
                   <input type="file" accept=".txt,.csv,text/plain" class="hidden" @change="(e) => onLoadPoolFile('name', e)" />
                 </label>
-                <button v-if="namePoolText.trim()" type="button" class="btn btn-ghost btn-xs" @click="namePoolText = ''">清空</button>
+                <button v-if="namePoolText.trim()" type="button" class="btn btn-ghost btn-xs" @click="clearPoolText('name')">清空</button>
               </div>
             </div>
             <textarea
@@ -682,7 +733,7 @@ async function deleteProfileTask(id: string) {
                   载入 TXT
                   <input type="file" accept=".txt,.csv,text/plain" class="hidden" @change="(e) => onLoadPoolFile('about', e)" />
                 </label>
-                <button v-if="aboutPoolText.trim()" type="button" class="btn btn-ghost btn-xs" @click="aboutPoolText = ''">清空</button>
+                <button v-if="aboutPoolText.trim()" type="button" class="btn btn-ghost btn-xs" @click="clearPoolText('about')">清空</button>
               </div>
             </div>
             <textarea
@@ -822,7 +873,7 @@ async function deleteProfileTask(id: string) {
             <span v-if="profileEstimateLabel" class="badge badge-gray tabular-nums">
               {{ profileEstimateLabel }}
             </span>
-            <button class="btn btn-primary" :disabled="selectedIds.size === 0 || applying || uploadingAvatar" @click="startApply">
+            <button class="btn btn-primary" :disabled="selectedIds.size === 0 || applying || uploadingAvatar || generating" @click="startApply">
               {{ applying ? '提交中…' : `开始批量修改资料（${selectedIds.size} 个账号）` }}
             </button>
           </div>
@@ -862,7 +913,7 @@ async function deleteProfileTask(id: string) {
               <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
               <button
                 class="btn btn-xs"
-                :disabled="taskActionBusyId === t.id"
+                :disabled="Boolean(taskActionBusyId)"
                 title="复用该任务全部配置发起新批次"
                 @click="cloneProfileTask(t.id)"
               >
@@ -872,7 +923,7 @@ async function deleteProfileTask(id: string) {
               <button
                 v-if="canRetryFailedTask(t)"
                 class="btn btn-xs"
-                :disabled="taskActionBusyId === t.id"
+                :disabled="Boolean(taskActionBusyId)"
                 title="仅重跑明确失败的账号"
                 @click="retryFailedProfileTask(t.id)"
               >
@@ -882,7 +933,7 @@ async function deleteProfileTask(id: string) {
               <button
                 v-if="isTaskRunning(t.status)"
                 class="btn btn-danger btn-xs"
-                :disabled="taskActionBusyId === t.id"
+                :disabled="Boolean(taskActionBusyId)"
                 @click="stopProfileTask(t.id)"
               >
                 <Square class="h-3 w-3" />
@@ -891,7 +942,7 @@ async function deleteProfileTask(id: string) {
               <button
                 v-else-if="canResumeTask(t)"
                 class="btn btn-primary btn-xs"
-                :disabled="taskActionBusyId === t.id"
+                :disabled="Boolean(taskActionBusyId)"
                 @click="resumeProfileTask(t.id)"
               >
                 <Play class="h-3 w-3" />
@@ -900,7 +951,7 @@ async function deleteProfileTask(id: string) {
               <button
                 v-if="!isTaskRunning(t.status)"
                 class="btn btn-ghost btn-xs"
-                :disabled="taskActionBusyId === t.id"
+                :disabled="Boolean(taskActionBusyId)"
                 title="删除任务记录"
                 @click="deleteProfileTask(t.id)"
               >

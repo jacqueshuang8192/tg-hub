@@ -219,15 +219,15 @@ async function cleanAllDeadGroups() {
     toast('当前没有存在于目标预设中的死群需要清理', 'info')
     return
   }
-  const ok = await askConfirm({
-    title: '一键清理目标预设中的死群',
-    message: `将从全部已保存的目标群组预设中移除 ${targets.length} 个连续群发失败的死群（仅修改预设，不执行退群）。确认继续？`,
-    confirmText: '确认清理',
-    danger: true,
-  })
-  if (!ok) return
   cleaningDeadGroups.value = true
   try {
+    const ok = await askConfirm({
+      title: '一键清理目标预设中的死群',
+      message: `将从全部已保存的目标群组预设中移除 ${targets.length} 个连续群发失败的死群（仅修改预设，不执行退群）。确认继续？`,
+      confirmText: '确认清理',
+      danger: true,
+    })
+    if (!ok) return
     const group_ids = targets.map((g) => g.group_id).filter((id): id is number => id !== null)
     const group_titles = targets.map((g) => g.group_title).filter(Boolean)
     const res = await api.cleanDeadGroupsFromPresets({ group_ids, group_titles })
@@ -246,15 +246,15 @@ async function cleanAllDeadGroups() {
 
 async function leaveAllDeadGroups() {
   if (leavingDeadGroups.value || cleaningDeadGroups.value || deadGroups.value.length === 0) return
-  const ok = await askConfirm({
-    title: '一键发起退出死群任务',
-    message: `将根据各账号本地已加群缓存与目标预设，自动找出持有这 ${deadGroups.value.length} 个连续失败死群的健康账号并启动批量退群任务（自动跳过群主保护）。\n\n退出后不可自动撤回，确认继续？`,
-    confirmText: '立即退死群',
-    danger: true,
-  })
-  if (!ok) return
   leavingDeadGroups.value = true
   try {
+    const ok = await askConfirm({
+      title: '一键发起退出死群任务',
+      message: `将根据各账号本地已加群缓存与目标预设，自动找出持有这 ${deadGroups.value.length} 个连续失败死群的健康账号并启动批量退群任务（自动跳过群主保护）。\n\n退出后不可自动撤回，确认继续？`,
+      confirmText: '立即退死群',
+      danger: true,
+    })
+    if (!ok) return
     const group_ids = deadGroups.value
       .map((g) => g.group_id)
       .filter((id): id is number => id !== null)

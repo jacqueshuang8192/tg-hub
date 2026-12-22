@@ -681,7 +681,7 @@ async function removeApiKey(k: ApiKeyRecord) {
                 v-if="u.role !== 'admin'"
                 type="button"
                 class="btn btn-xs"
-                :disabled="updatingUserId === u.id"
+                :disabled="Boolean(updatingUserId)"
                 @click="
                   () => {
                     if (editScopeTargetId === u.id) {
@@ -701,7 +701,7 @@ async function removeApiKey(k: ApiKeyRecord) {
               <button
                 type="button"
                 class="btn btn-xs"
-                :disabled="updatingUserId === u.id || isSelfUser(u)"
+                :disabled="Boolean(updatingUserId) || isSelfUser(u)"
                 :title="isSelfUser(u) ? '为防自我锁死，不可禁用当前登录账号' : ''"
                 @click="toggleSubUserEnabled(u)"
               >
@@ -710,7 +710,7 @@ async function removeApiKey(k: ApiKeyRecord) {
               <button
                 type="button"
                 class="btn btn-xs"
-                :disabled="updatingUserId === u.id"
+                :disabled="Boolean(updatingUserId)"
                 @click="
                   () => {
                     if (editRemarkTargetId === u.id) {
@@ -730,9 +730,11 @@ async function removeApiKey(k: ApiKeyRecord) {
               <button
                 type="button"
                 class="btn btn-xs"
-                :disabled="updatingUserId === u.id"
+                :disabled="Boolean(updatingUserId) || isSelfUser(u)"
+                :title="isSelfUser(u) ? '修改当前登录管理员自身密码请使用上方「修改我的登录密码」卡片，避免当前会话失效' : '重置该子账号登录密码'"
                 @click="
                   () => {
+                    if (isSelfUser(u)) return
                     if (resetPassTargetId === u.id) {
                       resetPassTargetId = null
                     } else {
@@ -749,7 +751,7 @@ async function removeApiKey(k: ApiKeyRecord) {
               <button
                 type="button"
                 class="btn btn-danger btn-xs"
-                :disabled="isSelfUser(u) || updatingUserId === u.id"
+                :disabled="isSelfUser(u) || Boolean(updatingUserId)"
                 :title="isSelfUser(u) ? '不可删除当前登录账号' : '删除子账号'"
                 @click="removeSubUser(u)"
               >
@@ -985,7 +987,7 @@ async function removeApiKey(k: ApiKeyRecord) {
                 size="xs"
                 fit
                 align="right"
-                :disabled="busyApiKeyId === k.id"
+                :disabled="Boolean(busyApiKeyId)"
                 title="在线切换密钥角色（不改变密钥明文）"
                 @update:model-value="changeApiKeyRole(k, $event)"
               />
@@ -993,7 +995,7 @@ async function removeApiKey(k: ApiKeyRecord) {
                 v-if="k.role !== 'admin'"
                 type="button"
                 class="btn btn-xs"
-                :disabled="busyApiKeyId === k.id"
+                :disabled="Boolean(busyApiKeyId)"
                 @click="
                   () => {
                     if (editApiKeyScopeId === k.id) {
@@ -1011,7 +1013,7 @@ async function removeApiKey(k: ApiKeyRecord) {
               <button
                 type="button"
                 class="btn btn-xs"
-                :disabled="busyApiKeyId === k.id"
+                :disabled="Boolean(busyApiKeyId)"
                 @click="
                   () => {
                     if (editApiKeyNameId === k.id) {
@@ -1029,7 +1031,7 @@ async function removeApiKey(k: ApiKeyRecord) {
               <button
                 type="button"
                 class="btn btn-xs"
-                :disabled="busyApiKeyId === k.id"
+                :disabled="Boolean(busyApiKeyId)"
                 title="保留原权限配置，立即轮换新密钥并作废旧密钥"
                 @click="rotateApiKeySecret(k)"
               >
@@ -1039,7 +1041,7 @@ async function removeApiKey(k: ApiKeyRecord) {
               <button
                 type="button"
                 class="btn btn-xs"
-                :disabled="busyApiKeyId === k.id"
+                :disabled="Boolean(busyApiKeyId)"
                 @click="toggleApiKeyStatus(k)"
               >
                 <Power class="h-3 w-3" />
@@ -1048,7 +1050,7 @@ async function removeApiKey(k: ApiKeyRecord) {
               <button
                 type="button"
                 class="btn btn-danger btn-xs"
-                :disabled="busyApiKeyId === k.id"
+                :disabled="Boolean(busyApiKeyId)"
                 title="永久吊销并删除此 API Key"
                 @click="removeApiKey(k)"
               >

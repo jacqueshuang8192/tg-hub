@@ -250,29 +250,30 @@ async function runCompactDb() {
 
 async function restoreLocalBackupFile(filename: string) {
   if (isBackupMutationBusy.value || compactingDb.value) return
-  let previewNote = ''
-  if (inspectedBackup.value?.filename === filename) {
-    previewNote = `\n预检内容：${formatInspectSummary(inspectedBackup.value.report)}`
-  } else {
-    inspectingBackupName.value = filename
-    try {
-      const rep = await api.inspectLocalBackup(filename)
-      inspectedBackup.value = { filename, report: rep }
-      previewNote = `\n预检内容：${formatInspectSummary(rep)}`
-    } catch (e: any) {
-      return toast(e.message || '快照校验未通过，已取消恢复', 'error')
-    } finally {
-      inspectingBackupName.value = ''
-    }
-  }
-  const ok = await askConfirm({
-    title: '从本地快照恢复数据',
-    message: `确定从服务端备份「${filename}」恢复配置与业务数据？不会删除现有账号文件。${previewNote}`,
-    confirmText: '确认恢复',
-  })
-  if (!ok) return
   busyBackupName.value = filename
   try {
+    let previewNote = ''
+    if (inspectedBackup.value?.filename === filename) {
+      previewNote = `\n预检内容：${formatInspectSummary(inspectedBackup.value.report)}`
+    } else {
+      inspectingBackupName.value = filename
+      try {
+        const rep = await api.inspectLocalBackup(filename)
+        inspectedBackup.value = { filename, report: rep }
+        previewNote = `\n预检内容：${formatInspectSummary(rep)}`
+      } catch (e: any) {
+        toast(e.message || '快照校验未通过，已取消恢复', 'error')
+        return
+      } finally {
+        inspectingBackupName.value = ''
+      }
+    }
+    const ok = await askConfirm({
+      title: '从本地快照恢复数据',
+      message: `确定从服务端备份「${filename}」恢复配置与业务数据？不会删除现有账号文件。${previewNote}`,
+      confirmText: '确认恢复',
+    })
+    if (!ok) return
     const res = await api.restoreLocalBackup(filename)
     toast(res.message || '恢复完成', 'success')
     await refreshAll()
@@ -481,8 +482,20 @@ async function copyMysqlEnv() {
 async function copyCreateDbSql() {
   let rawDb = mysqlDb.value.trim()
   if (mysqlInputMode.value === 'dsn' && mysqlDsn.value.trim()) {
-    const m = mysqlDsn.value.trim().match(/\/([^/?#]+)(?:[?#]|$)/)
-    if (m?.[1]) rawDb = decodeURIComponent(m[1])
+    rawDb = ''
+    try {
+      const parsed = new URL(mysqlDsn.value.trim())
+      const seg = parsed.pathname.replace(/^\/+/, '').split('/')[0] || ''
+      if (seg) {
+        try {
+          rawDb = decodeURIComponent(seg)
+        } catch {
+          rawDb = seg
+        }
+      }
+    } catch {
+      rawDb = ''
+    }
   }
   const db = rawDb.replace(/[^a-zA-Z0-9_]/g, '') || 'tg_panel'
   const sql = `CREATE DATABASE IF NOT EXISTS \`${db}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;`
@@ -534,7 +547,7 @@ async function runSqliteMigration() {
           </div>
         </div>
         <span v-if="isMysqlBackend" class="badge badge-green shrink-0">MySQL 运行中</span>
-        <span v-else class="badge badge-slate shrink-0">SQLite 默认</span>
+        <span v-else class="badge badge-gray shrink-0">SQLite 默认</span>
       </div>
 
       <div class="flex flex-wrap items-center justify-between gap-2">
@@ -543,7 +556,7 @@ async function runSqliteMigration() {
             type="button"
             class="segmented-btn"
             :class="{ 'segmented-btn-active': mysqlInputMode === 'fields' }"
-            @click="mysqlInputMode = 'fields'"
+            @click="mysqlInputMode = 'fields'; mysqlTestResult = null"
           >
             分项参数
           </button>
@@ -551,7 +564,7 @@ async function runSqliteMigration() {
             type="button"
             class="segmented-btn"
             :class="{ 'segmented-btn-active': mysqlInputMode === 'dsn' }"
-            @click="mysqlInputMode = 'dsn'"
+            @click="mysqlInputMode = 'dsn'; mysqlTestResult = null"
           >
             完整 DSN
           </button>

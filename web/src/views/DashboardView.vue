@@ -206,7 +206,7 @@ async function rebalanceOverloadedProxies() {
       </div>
       <button
         type="button"
-        class="btn btn-xs !border-amber-400/60 !bg-amber-500 !text-white hover:!bg-amber-600"
+        class="btn btn-xs !border-amber-500/60 !bg-amber-600 !text-white hover:!bg-amber-700"
         @click="openDueFollowUps"
       >
         <Inbox class="h-3.5 w-3.5" />
@@ -260,7 +260,7 @@ async function rebalanceOverloadedProxies() {
             <span class="badge badge-red shrink-0 !px-1.5 !py-0 !text-[10px] tabular-nums">{{ p.bound_accounts }} 号</span>
           </div>
           <div class="mt-0.5 truncate text-[11px] text-[var(--muted)]">
-            {{ p.account_labels.slice(0, 4).join(' · ') }}{{ p.account_labels.length > 4 ? ` 等 ${p.account_labels.length} 号` : '' }}
+            {{ p.account_labels.slice(0, 4).join(' · ') }}{{ p.bound_accounts > 4 ? ` 等 ${p.bound_accounts} 号` : '' }}
           </div>
         </button>
       </div>
@@ -574,6 +574,13 @@ async function rebalanceOverloadedProxies() {
         </div>
 
         <div
+          v-if="dailyStats.length === 0"
+          class="flex h-44 items-center justify-center rounded-[11px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-4 text-xs text-[var(--muted)]"
+        >
+          当前统计周期内暂无每日操作流水
+        </div>
+        <div
+          v-else
           class="grid h-44 items-end rounded-[11px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3.5 pb-3 pt-4"
           :class="dailyStats.length > 14 ? 'gap-1' : 'gap-2.5'"
           :style="{ gridTemplateColumns: `repeat(${Math.max(1, dailyStats.length)}, minmax(0, 1fr))` }"
@@ -581,34 +588,35 @@ async function rebalanceOverloadedProxies() {
           <div
             v-for="(d, idx) in dailyStats"
             :key="d.date"
-            class="flex h-full flex-col items-center justify-end gap-1.5"
-            :title="`${d.date}：总计 ${d.total}，成功 ${d.succeeded}，失败 ${d.failed}`"
+            class="flex h-full flex-col items-center justify-end gap-1"
+            :title="`${d.date}：总计 ${d.total}，成功 ${d.succeeded}，失败 ${d.failed}，跳过/其他 ${Math.max(0, d.total - d.succeeded - d.failed)}`"
           >
-            <span
-              v-if="dailyStats.length <= 14 || d.total > 0"
-              class="tabular-nums text-[10px] font-semibold text-[var(--muted)]"
-            >
-              {{ d.total || '' }}
+            <span class="h-3.5 leading-[14px] whitespace-nowrap tabular-nums text-[10px] font-semibold text-[var(--muted)]">
+              {{ dailyStats.length <= 14 || d.total > 0 ? (d.total || '\u00a0') : '\u00a0' }}
             </span>
             <div class="flex w-full max-w-[28px] flex-1 items-end">
               <div
                 class="flex w-full flex-col justify-end overflow-hidden rounded-[5px] transition-all duration-300"
-                :class="d.total > 0 ? 'bg-[var(--surface)]' : 'bg-[var(--line)]'"
+                :class="d.total > 0 ? 'bg-slate-400/35 dark:bg-slate-500/35' : 'bg-[var(--line)]'"
                 :style="{ height: d.total > 0 ? `${Math.max(12, Math.round((d.total / maxDailyTotal) * 100))}%` : '3px' }"
               >
                 <div
                   v-if="d.failed > 0"
-                  class="w-full bg-rose-500/80"
+                  class="w-full bg-rose-500/85"
                   :style="{ height: `${Math.round((d.failed / Math.max(1, d.total)) * 100)}%` }"
                 ></div>
-                <div v-if="d.succeeded > 0" class="w-full flex-1 bg-[var(--accent)]"></div>
+                <div
+                  v-if="d.succeeded > 0"
+                  class="w-full bg-[var(--accent)]"
+                  :style="{ height: `${Math.round((d.succeeded / Math.max(1, d.total)) * 100)}%` }"
+                ></div>
               </div>
             </div>
-            <span class="mono tabular-nums text-[9.5px] text-[var(--muted)]">
+            <span class="mono h-3.5 leading-[14px] whitespace-nowrap tabular-nums text-[9.5px] text-[var(--muted)]">
               {{
                 dailyStats.length <= 14 || idx === 0 || idx === dailyStats.length - 1 || idx % 5 === 0
                   ? d.date.slice(5)
-                  : ''
+                  : '\u00a0'
               }}
             </span>
           </div>

@@ -79,9 +79,15 @@ async function startLeave() {
       danger: true,
     })
     if (!ok) return
+    const validAccIds = new Set(store.accounts.map((a) => a.id))
+    const finalTargets = snapshotTargets.filter((t) => validAccIds.has(t.account_id))
+    if (finalTargets.length === 0) {
+      toast('所选退群目标对应账号已不存在，请重新选择', 'error')
+      return
+    }
     const task = await api.startLeaveTask({
       name: taskName.value.trim() || undefined,
-      targets: snapshotTargets,
+      targets: finalTargets,
       interval: iv,
       interval_max: maxVal,
     })
@@ -164,11 +170,11 @@ async function del(id: string) {
           </p>
         </div>
         <div class="flex items-center gap-2">
-          <button class="btn btn-primary btn-sm" @click="pickerOpen = true">
+          <button class="btn btn-primary btn-sm" :disabled="starting" @click="pickerOpen = true">
             <FolderOpen class="h-3.5 w-3.5" />
             选择退群目标（<span class="tabular-nums">{{ targets.length }}</span>）
           </button>
-          <button v-if="targets.length > 0" class="btn btn-sm" @click="targets = []">清空已选</button>
+          <button v-if="targets.length > 0" class="btn btn-sm" :disabled="starting" @click="targets = []">清空已选</button>
         </div>
       </div>
 
@@ -186,7 +192,8 @@ async function del(id: string) {
               <span class="badge badge-gray shrink-0">{{ t.group_type }}</span>
             </div>
             <button
-              class="rounded p-1 text-[var(--muted)] transition hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-500/15 dark:hover:text-rose-300"
+              class="rounded p-1 text-[var(--muted)] transition hover:bg-rose-50 hover:text-rose-600 disabled:opacity-40 dark:hover:bg-rose-500/15 dark:hover:text-rose-300"
+              :disabled="starting"
               title="移除此目标"
               @click="targets.splice(i, 1)"
             >
@@ -206,6 +213,7 @@ async function del(id: string) {
             <span class="shrink-0">任务名称</span>
             <input
               v-model="taskName"
+              :disabled="starting"
               class="input !w-44"
               maxlength="80"
               placeholder="选填，如：清理禁言废群"

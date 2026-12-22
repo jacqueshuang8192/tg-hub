@@ -104,12 +104,27 @@ const editSchedActiveStart = ref('')
 const editSchedActiveEnd = ref('')
 const editSchedEnabled = ref(true)
 const savingEditSched = ref(false)
+const scheduleMutating = computed(
+  () =>
+    Boolean(runningSchedId.value) ||
+    Boolean(cloningSchedId.value) ||
+    Boolean(togglingSchedId.value) ||
+    Boolean(deletingSchedId.value) ||
+    savingEditSched.value ||
+    savingSched.value ||
+    batchToggleSchedBusy.value ||
+    batchDeleteSchedBusy.value,
+)
+const taskMutating = computed(
+  () => Boolean(taskActionBusyId.value) || batchTaskBusy.value || stoppingAll.value || purgingFinished.value,
+)
 
 function supportsActiveWindow(jobType: ScheduledJob['job_type']) {
   return jobType === 'broadcast' || jobType === 'lead_followup'
 }
 
 function openEditSchedule(job: ScheduledJob) {
+  if (scheduleMutating.value) return
   editingSched.value = job
   editSchedName.value = job.name
   editSchedKind.value = job.schedule_kind === 'once' ? 'once' : 'daily'
@@ -265,6 +280,14 @@ const availableSchedTags = computed(() => {
   }
   return Array.from(s).sort()
 })
+const editSchedTagOptions = computed(() => {
+  const knownSet = new Set(availableSchedTags.value)
+  const merged = [...availableSchedTags.value]
+  for (const tg of editSchedTags.value) {
+    if (!knownSet.has(tg)) merged.push(tg)
+  }
+  return merged.map((tg) => ({ tag: tg, orphan: !knownSet.has(tg) }))
+})
 
 function openNewSchedModal() {
   if (isAccountScoped.value) {
@@ -383,7 +406,7 @@ const allPageTasksSelected = computed(
     selectablePageRows.value.every((t) => selectedTaskIds.value.has(t.id)),
 )
 const selectedTasksList = computed(() =>
-  store.tasks.filter((t) => selectedTaskIds.value.has(t.id) && canMutateTask(t)),
+  filtered.value.filter((t) => selectedTaskIds.value.has(t.id) && canMutateTask(t)),
 )
 const selectedRunningIds = computed(() =>
   selectedTasksList.value.filter((t) => ['执行中', '正在停止'].includes(t.status)).map((t) => t.id),
@@ -418,7 +441,7 @@ function selectAllFilteredTasks() {
 
 async function batchStopSelectedTasks() {
   const ids = selectedRunningIds.value
-  if (ids.length === 0 || batchTaskBusy.value) return
+  if (ids.length === 0 || taskMutating.value) return
   batchTaskBusy.value = true
   try {
     const ok = await askConfirm({
@@ -443,7 +466,7 @@ async function batchStopSelectedTasks() {
 
 async function batchResumeSelectedTasks() {
   const ids = selectedResumableIds.value
-  if (ids.length === 0 || batchTaskBusy.value) return
+  if (ids.length === 0 || taskMutating.value) return
   batchTaskBusy.value = true
   try {
     const ok = await askConfirm({
@@ -467,7 +490,7 @@ async function batchResumeSelectedTasks() {
 
 async function batchDeleteSelectedTasks() {
   const ids = selectedDeletableIds.value
-  if (ids.length === 0 || batchTaskBusy.value) return
+  if (ids.length === 0 || taskMutating.value) return
   const runningSkipped = selectedRunningIds.value.length
   batchTaskBusy.value = true
   try {
@@ -582,7 +605,7 @@ function toggleAllVisibleSchedules() {
 }
 
 async function batchToggleSelectedSchedules(enable: boolean) {
-  if (batchToggleSchedBusy.value || batchDeleteSchedBusy.value) return
+  if (scheduleMutating.value) return
   const ids = enable ? selectedPausedScheduleIds.value : selectedEnabledScheduleIds.value
   if (ids.length === 0) {
     return toast(enable ? '所选定时计划均已处于启用状态' : '所选定时计划均已处于暂停状态', 'info')
@@ -603,7 +626,7 @@ async function batchToggleSelectedSchedules(enable: boolean) {
 }
 
 async function batchDeleteSelectedSchedules() {
-  if (batchDeleteSchedBusy.value || batchToggleSchedBusy.value) return
+  if (scheduleMutating.value) return
   const targets = selectedVisibleSchedules.value
   if (targets.length === 0) return
   batchDeleteSchedBusy.value = true
@@ -630,7 +653,7 @@ async function batchDeleteSelectedSchedules() {
 }
 
 async function batchToggleVisibleSchedules(enable: boolean) {
-  if (batchToggleSchedBusy.value || batchDeleteSchedBusy.value) return
+  if (scheduleMutating.value) return
   const targets = enable ? pausedVisibleSchedules.value : enabledVisibleSchedules.value
   if (targets.length === 0) return
   const hasFilter =
@@ -719,7 +742,7 @@ async function createHealthSchedule() {
 }
 
 async function toggleSchedule(job: ScheduledJob) {
-  if (togglingSchedId.value) return
+  if (scheduleMutating.value) return
   togglingSchedId.value = job.id
   try {
     await api.toggleSchedule(job.id, !job.enabled)
@@ -733,7 +756,7 @@ async function toggleSchedule(job: ScheduledJob) {
 }
 
 async function cloneSchedule(job: ScheduledJob) {
-  if (cloningSchedId.value) return
+  if (scheduleMutating.value) return
   cloningSchedId.value = job.id
   try {
     const copyName = `${job.name} (副本)`.slice(0, 76)
@@ -747,6 +770,7 @@ async function cloneSchedule(job: ScheduledJob) {
       payload: JSON.parse(JSON.stringify(job.payload || {})),
     })
     await refreshSchedules()
+    cloningSchedId.value = ''
     openEditSchedule(created)
     toast(`已克隆定时计划「${copyName}」（默认暂停态，修改时间/标签后即可启用）`, 'success')
   } catch (e: any) {
@@ -757,7 +781,7 @@ async function cloneSchedule(job: ScheduledJob) {
 }
 
 async function removeSchedule(job: ScheduledJob) {
-  if (deletingSchedId.value) return
+  if (scheduleMutating.value) return
   deletingSchedId.value = job.id
   try {
     const ok = await askConfirm({
@@ -778,7 +802,7 @@ async function removeSchedule(job: ScheduledJob) {
 }
 
 async function runScheduleNow(job: ScheduledJob) {
-  if (runningSchedId.value) return
+  if (scheduleMutating.value) return
   runningSchedId.value = job.id
   try {
     const ok = await askConfirm({
@@ -798,7 +822,7 @@ async function runScheduleNow(job: ScheduledJob) {
 }
 
 async function purgeFinished() {
-  if (purgingFinished.value) return
+  if (taskMutating.value) return
   if (finishedCount.value === 0) return toast('当前没有可清理的已结束任务', 'info')
   const scopeHint = isAccountScoped.value ? '本组 ' : ''
   purgingFinished.value = true
@@ -820,7 +844,7 @@ async function purgeFinished() {
 }
 
 async function stop(id: string) {
-  if (taskActionBusyId.value) return
+  if (taskMutating.value) return
   taskActionBusyId.value = id
   try {
     await api.stopTask(id)
@@ -831,7 +855,7 @@ async function stop(id: string) {
   }
 }
 async function resume(id: string) {
-  if (taskActionBusyId.value) return
+  if (taskMutating.value) return
   taskActionBusyId.value = id
   try {
     await api.resumeTask(id)
@@ -843,7 +867,7 @@ async function resume(id: string) {
   }
 }
 async function cloneTask(id: string) {
-  if (taskActionBusyId.value) return
+  if (taskMutating.value) return
   taskActionBusyId.value = id
   try {
     const t = await api.cloneTask(id)
@@ -856,7 +880,7 @@ async function cloneTask(id: string) {
   }
 }
 async function retryFailed(id: string) {
-  if (taskActionBusyId.value) return
+  if (taskMutating.value) return
   taskActionBusyId.value = id
   try {
     const t = await api.retryFailedTask(id)
@@ -869,7 +893,7 @@ async function retryFailed(id: string) {
   }
 }
 async function del(id: string) {
-  if (taskActionBusyId.value) return
+  if (taskMutating.value) return
   taskActionBusyId.value = id
   try {
     const ok = await askConfirm({
@@ -887,7 +911,7 @@ async function del(id: string) {
   }
 }
 async function stopAll() {
-  if (stoppingAll.value) return
+  if (taskMutating.value) return
   if (runningCount.value === 0) return toast('当前没有正在运行的任务', 'info')
   const scopeHint = isAccountScoped.value ? '本组 ' : ''
   stoppingAll.value = true
@@ -1242,22 +1266,22 @@ onBeforeUnmount(() => {
                   <button
                     class="btn btn-primary btn-xs"
                     title="立即手动触发执行一次"
-                    :disabled="runningSchedId === j.id"
+                    :disabled="scheduleMutating"
                     @click="runScheduleNow(j)"
                   >
                     <Play class="h-3 w-3" />
                     {{ runningSchedId === j.id ? '触发中…' : '立即执行' }}
                   </button>
-                  <button class="btn btn-xs" title="在线编辑计划时间、抖动与动态标签" @click="openEditSchedule(j)">
+                  <button class="btn btn-xs" :disabled="scheduleMutating" title="在线编辑计划时间、抖动与动态标签" @click="openEditSchedule(j)">
                     <Pencil class="h-3 w-3" />
                   </button>
-                  <button class="btn btn-xs" :disabled="cloningSchedId === j.id" title="克隆为新计划副本（默认暂停，便于微调时段或分组标签）" @click="cloneSchedule(j)">
+                  <button class="btn btn-xs" :disabled="scheduleMutating" title="克隆为新计划副本（默认暂停，便于微调时段或分组标签）" @click="cloneSchedule(j)">
                     <Copy class="h-3 w-3" />
                   </button>
-                  <button class="btn btn-xs" :disabled="togglingSchedId === j.id" @click="toggleSchedule(j)">
+                  <button class="btn btn-xs" :disabled="scheduleMutating" @click="toggleSchedule(j)">
                     {{ j.enabled ? '暂停' : '启用' }}
                   </button>
-                  <button class="btn btn-ghost btn-xs" :disabled="deletingSchedId === j.id" @click="removeSchedule(j)">
+                  <button class="btn btn-ghost btn-xs" :disabled="scheduleMutating" @click="removeSchedule(j)">
                     <Trash2 class="h-3 w-3" />
                   </button>
                 </div>
@@ -1282,7 +1306,7 @@ onBeforeUnmount(() => {
           <button
             v-if="store.role !== 'support'"
             class="btn btn-sm"
-            :disabled="finishedCount === 0 || purgingFinished"
+            :disabled="finishedCount === 0 || taskMutating"
             :title="
               isAccountScoped
                 ? '清理本授权分组下已完成或已停止的历史任务，保留运行中与待恢复任务'
@@ -1296,7 +1320,7 @@ onBeforeUnmount(() => {
           <button
             v-if="store.role !== 'support'"
             class="btn btn-danger btn-sm"
-            :disabled="runningCount === 0 || stoppingAll"
+            :disabled="runningCount === 0 || taskMutating"
             :title="isAccountScoped ? '仅停止本授权分组下的运行中任务' : '停止全部运行中任务'"
             @click="stopAll"
           >
@@ -1421,7 +1445,7 @@ onBeforeUnmount(() => {
             v-if="selectedResumableIds.length > 0"
             type="button"
             class="btn btn-primary btn-xs"
-            :disabled="batchTaskBusy"
+            :disabled="taskMutating"
             @click="batchResumeSelectedTasks"
           >
             <Play class="h-3 w-3" />
@@ -1431,7 +1455,7 @@ onBeforeUnmount(() => {
             v-if="selectedRunningIds.length > 0"
             type="button"
             class="btn btn-danger btn-xs"
-            :disabled="batchTaskBusy"
+            :disabled="taskMutating"
             @click="batchStopSelectedTasks"
           >
             <Square class="h-3 w-3 fill-current" />
@@ -1441,7 +1465,7 @@ onBeforeUnmount(() => {
             v-if="selectedDeletableIds.length > 0"
             type="button"
             class="btn btn-danger btn-xs"
-            :disabled="batchTaskBusy"
+            :disabled="taskMutating"
             @click="batchDeleteSelectedTasks"
           >
             <Trash2 class="h-3 w-3" />
@@ -1450,7 +1474,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="btn btn-ghost btn-xs"
-            :disabled="batchTaskBusy"
+            :disabled="taskMutating"
             @click="selectedTaskIds = new Set()"
           >
             取消勾选
@@ -1531,7 +1555,7 @@ onBeforeUnmount(() => {
                   <button
                     v-if="canMutateTask(t) && store.role !== 'support'"
                     class="btn btn-xs"
-                    :disabled="taskActionBusyId === t.id"
+                    :disabled="taskMutating"
                     title="一键克隆参数重新执行"
                     @click="cloneTask(t.id)"
                   >
@@ -1541,7 +1565,7 @@ onBeforeUnmount(() => {
                   <button
                     v-if="canMutateTask(t) && store.role !== 'support' && canRetryFailedTask(t)"
                     class="btn btn-xs"
-                    :disabled="taskActionBusyId === t.id"
+                    :disabled="taskMutating"
                     title="仅重跑明确失败的条目"
                     @click="retryFailed(t.id)"
                   >
@@ -1551,7 +1575,7 @@ onBeforeUnmount(() => {
                   <button
                     v-if="canMutateTask(t) && isTaskRunning(t.status)"
                     class="btn btn-danger btn-xs"
-                    :disabled="taskActionBusyId === t.id"
+                    :disabled="taskMutating"
                     @click="stop(t.id)"
                   >
                     停止
@@ -1559,7 +1583,7 @@ onBeforeUnmount(() => {
                   <button
                     v-else-if="canMutateTask(t) && canResumeTask(t)"
                     class="btn btn-primary btn-xs"
-                    :disabled="taskActionBusyId === t.id"
+                    :disabled="taskMutating"
                     @click="resume(t.id)"
                   >
                     继续
@@ -1567,7 +1591,7 @@ onBeforeUnmount(() => {
                   <button
                     v-if="canMutateTask(t) && !isTaskRunning(t.status)"
                     class="btn btn-ghost btn-xs"
-                    :disabled="taskActionBusyId === t.id"
+                    :disabled="taskMutating"
                     @click="del(t.id)"
                   >
                     删除
@@ -1709,7 +1733,7 @@ onBeforeUnmount(() => {
               :key="tg"
               type="button"
               class="btn btn-xs"
-              :class="newSchedTags.has(tg) ? '!bg-[var(--accent)] !text-white' : ''"
+              :class="newSchedTags.has(tg) ? '!bg-[var(--accent)] !text-[var(--accent-ink)]' : ''"
               @click="toggleNewSchedTag(tg)"
             >
               #{{ tg }}
@@ -1774,7 +1798,7 @@ onBeforeUnmount(() => {
                 :key="d"
                 type="button"
                 class="btn btn-xs"
-                :class="editSchedWeekdays.includes(d) ? '!bg-[var(--accent)] !text-white' : ''"
+                :class="editSchedWeekdays.includes(d) ? '!bg-[var(--accent)] !text-[var(--accent-ink)]' : ''"
                 @click="toggleEditSchedWeekday(d)"
               >
                 周{{ WEEKDAY_LABELS[d] }}
@@ -1800,7 +1824,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div
-          v-if="supportsDynamicTags(editingSched.job_type) && availableSchedTags.length > 0"
+          v-if="supportsDynamicTags(editingSched.job_type) && editSchedTagOptions.length > 0"
           class="space-y-1"
         >
           <label class="block text-xs font-medium text-[var(--ink-secondary)]">
@@ -1808,14 +1832,15 @@ onBeforeUnmount(() => {
           </label>
           <div class="flex flex-wrap gap-1.5">
             <button
-              v-for="tg in availableSchedTags"
-              :key="tg"
+              v-for="item in editSchedTagOptions"
+              :key="item.tag"
               type="button"
               class="btn btn-xs"
-              :class="editSchedTags.has(tg) ? '!bg-[var(--accent)] !text-white' : ''"
-              @click="toggleEditSchedTag(tg)"
+              :class="editSchedTags.has(item.tag) ? '!bg-[var(--accent)] !text-[var(--accent-ink)]' : ''"
+              :title="item.orphan ? '该标签下当前已无任何在线账号，点击可取消绑定' : undefined"
+              @click="toggleEditSchedTag(item.tag)"
             >
-              #{{ tg }}
+              #{{ item.tag }}<span v-if="item.orphan" class="ml-0.5 opacity-75">(无账号)</span>
             </button>
           </div>
         </div>

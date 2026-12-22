@@ -22,32 +22,42 @@ const clearing = ref(false)
 const exporting = ref<'csv' | 'json' | null>(null)
 let logLoadSeq = 0
 
+const serverRows = ref<typeof store.logs | null>(null)
+const failureCategoryFilter = ref('')
+const activeLogRows = computed(() => serverRows.value ?? store.logs)
+
 const hasSystemLogs = computed(() =>
-  store.logs.some((l) => !l.phone || l.phone.trim() === '-'),
+  activeLogRows.value.some((l) => !l.phone || l.phone.trim() === '-'),
 )
 
 const distinctPhones = computed(() => {
   const s = new Set<string>()
-  for (const l of store.logs) {
+  for (const l of activeLogRows.value) {
     const p = (l.phone || '').trim()
     if (p && p !== '-') s.add(p)
   }
+  if (phoneFilter.value && phoneFilter.value !== '-') s.add(phoneFilter.value)
   return Array.from(s)
 })
 
 const phoneFilterOptions = computed(() => [
   { value: '', label: '全部账号' },
-  ...(hasSystemLogs.value ? [{ value: '-', label: '系统 / 全局操作' }] : []),
+  ...(hasSystemLogs.value || phoneFilter.value === '-' ? [{ value: '-', label: '系统 / 全局操作' }] : []),
   ...distinctPhones.value.map((p) => ({ value: p, label: p })),
 ])
 
 const distinctOperators = computed(() => {
   const byLower = new Map<string, string>()
-  for (const l of store.logs) {
+  for (const l of activeLogRows.value) {
     const op = (l.operator || '').trim()
     if (!op) continue
     const lower = op.toLowerCase()
     if (!byLower.has(lower)) byLower.set(lower, op)
+  }
+  if (operatorFilter.value.trim()) {
+    const sel = operatorFilter.value.trim()
+    const lower = sel.toLowerCase()
+    if (!byLower.has(lower)) byLower.set(lower, sel)
   }
   return Array.from(byLower.values()).sort((a, b) => a.localeCompare(b))
 })
@@ -77,10 +87,10 @@ const hasServerFilters = computed(() =>
   ),
 )
 
-const filtered = computed(() => {
+const baseFiltered = computed(() => {
   const q = search.value.trim().toLowerCase()
   const me = (store.username || '').trim().toLowerCase()
-  return store.logs.filter((l) => {
+  return activeLogRows.value.filter((l) => {
     if (quickPreset.value === 'errors' && !ERROR_STATES.has(l.state)) return false
     if (quickPreset.value === 'mine' && (!me || (l.operator || '').trim().toLowerCase() !== me)) {
       return false
@@ -118,6 +128,15 @@ const filtered = computed(() => {
   })
 })
 
+const filtered = computed(() => {
+  if (!failureCategoryFilter.value) return baseFiltered.value
+  return baseFiltered.value.filter(
+    (l) =>
+      ERROR_STATES.has(l.state) &&
+      normalizeLogFailureReason(l.note, l.state).label === failureCategoryFilter.value,
+  )
+})
+
 const filteredSummary = computed(() => {
   let ok = 0
   let fail = 0
@@ -152,7 +171,7 @@ function normalizeLogFailureReason(note: string, state: string): { label: string
 
 const failureBreakdown = computed(() => {
   const counts = new Map<string, { label: string; query: string; count: number }>()
-  for (const l of filtered.value) {
+  for (const l of baseFiltered.value) {
     if (!ERROR_STATES.has(l.state)) continue
     const norm = normalizeLogFailureReason(l.note, l.state)
     const hit = counts.get(norm.label)
@@ -197,10 +216,10 @@ function applyDatePreset(preset: 'today' | '7d' | '30d') {
   void reload()
 }
 
-function toggleSearchKeyword(kw: string) {
-  const clean = kw.trim()
+function toggleFailureCategory(label: string) {
+  const clean = label.trim()
   if (!clean) return
-  search.value = search.value.trim().toLowerCase() === clean.toLowerCase() ? '' : clean
+  failureCategoryFilter.value = failureCategoryFilter.value === clean ? '' : clean
   page.value = 1
 }
 
@@ -267,6 +286,7 @@ function consumeLogsPresetFilter() {
   quickPreset.value = preset.quickPreset ?? 'all'
   dateFrom.value = ''
   dateTo.value = ''
+  failureCategoryFilter.value = ''
   page.value = 1
   if (preset.autoQuery) {
     void reload()
@@ -330,9 +350,14 @@ async function reload() {
       q: search.value.trim() || undefined,
     })
     if (seq !== logLoadSeq) return
-    store.logs = rows
+    if (hasServerFilters.value) {
+      serverRows.value = rows
+    } else {
+      serverRows.value = null
+      store.logs = rows
+    }
     page.value = 1
-    toast(`已从服务端查询 ${store.logs.length} 条记录`, 'info')
+    toast(`已从服务端查询 ${rows.length} 条记录`, 'info')
   } catch (e: any) {
     if (seq === logLoadSeq) toast(e.message || '查询服务端日志失败', 'error')
   } finally {
@@ -348,6 +373,8 @@ async function resetFilters() {
   quickPreset.value = 'all'
   dateFrom.value = ''
   dateTo.value = ''
+  failureCategoryFilter.value = ''
+  serverRows.value = null
   page.value = 1
   const seq = ++logLoadSeq
   reloading.value = true
@@ -376,6 +403,8 @@ async function clearLogs() {
     await api.clearLogs()
     ++logLoadSeq
     reloading.value = false
+    serverRows.value = null
+    failureCategoryFilter.value = ''
     store.logs = []
     page.value = 1
     toast('历史记录已清除', 'success')
@@ -493,7 +522,7 @@ async function exportCsv() {
             @change="page = 1"
           />
           <AppSelect
-            v-if="distinctOperators.length > 0"
+            v-if="distinctOperators.length > 0 || Boolean(operatorFilter)"
             v-model="operatorFilter"
             :options="[
               { value: '', label: '全部操作人' },
@@ -511,7 +540,7 @@ async function exportCsv() {
               class="cursor-pointer rounded-[4px] px-2 py-1 text-[11px] font-medium transition-colors"
               :class="
                 activeDatePreset === 'today'
-                  ? 'bg-[var(--accent)] text-white'
+                  ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
                   : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
               "
               title="快速检索今天的全部服务端日志"
@@ -524,7 +553,7 @@ async function exportCsv() {
               class="cursor-pointer rounded-[4px] px-2 py-1 text-[11px] font-medium transition-colors"
               :class="
                 activeDatePreset === '7d'
-                  ? 'bg-[var(--accent)] text-white'
+                  ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
                   : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
               "
               title="快速检索近 7 天服务端日志"
@@ -537,7 +566,7 @@ async function exportCsv() {
               class="cursor-pointer rounded-[4px] px-2 py-1 text-[11px] font-medium transition-colors"
               :class="
                 activeDatePreset === '30d'
-                  ? 'bg-[var(--accent)] text-white'
+                  ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
                   : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
               "
               title="快速检索近 30 天服务端日志"
@@ -547,7 +576,7 @@ async function exportCsv() {
             </button>
           </div>
           <button
-            v-if="search || phoneFilter || stateFilter || operatorFilter || quickPreset !== 'all' || dateFrom || dateTo"
+            v-if="search || phoneFilter || stateFilter || operatorFilter || quickPreset !== 'all' || dateFrom || dateTo || failureCategoryFilter"
             class="btn btn-ghost btn-xs"
             @click="resetFilters"
           >
@@ -582,7 +611,7 @@ async function exportCsv() {
           <button
             v-if="store.role === 'admin'"
             class="btn btn-danger btn-sm"
-            :disabled="clearing || store.logs.length === 0"
+            :disabled="clearing || (!hasServerFilters && store.logs.length === 0)"
             @click="clearLogs"
           >
             <Trash2 class="h-3.5 w-3.5" />
@@ -622,7 +651,7 @@ async function exportCsv() {
             class="cursor-pointer rounded-[4px] px-2.5 py-0.5 text-[11.5px] font-medium transition-colors"
             :class="
               quickPreset === 'mine'
-                ? 'bg-[var(--accent)] text-white'
+                ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
                 : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
             "
             @click="setQuickPreset('mine')"
@@ -661,12 +690,12 @@ async function exportCsv() {
           type="button"
           class="cursor-pointer rounded-[4px] border px-2 py-0.5 text-[11px] font-medium transition-colors"
           :class="
-            search.trim().toLowerCase() === item.query.toLowerCase()
+            failureCategoryFilter === item.label
               ? 'border-rose-500 bg-rose-600 text-white'
               : 'border-rose-300/60 bg-rose-500/10 text-rose-700 hover:bg-rose-500/20 dark:border-rose-500/30 dark:text-rose-300'
           "
-          :title="`点击按「${item.query}」筛选匹配日志`"
-          @click="toggleSearchKeyword(item.query)"
+          :title="`点击筛选归类为「${item.label}」的全部异常日志`"
+          @click="toggleFailureCategory(item.label)"
         >
           {{ item.label }}
           <span class="ml-1 tabular-nums opacity-80">×{{ item.count }}</span>

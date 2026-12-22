@@ -190,6 +190,24 @@ watch(accountTagFilter, () => {
   }
 })
 
+watch(
+  () => store.accounts,
+  (accs) => {
+    if (accs.length === 0 && !store.authenticated) return
+    const validIds = new Set(accs.map((a) => a.id))
+    let mapChanged = false
+    const nextMap: Record<string, BroadcastTarget> = {}
+    for (const [k, t] of Object.entries(selectedMap.value)) {
+      if (validIds.has(t.account_id)) nextMap[k] = t
+      else mapChanged = true
+    }
+    if (mapChanged) selectedMap.value = nextMap
+    if (activeAccountId.value && !validIds.has(activeAccountId.value)) {
+      activeAccountId.value = filteredAccounts.value[0]?.id || ''
+    }
+  },
+)
+
 watch(activeAccountId, async (aid) => {
   if (skipNextAccountWatch) {
     skipNextAccountWatch = false
@@ -214,12 +232,15 @@ async function loadCached(aid: string) {
 
 async function refreshLive() {
   if (loadingAccount.value) return
-  // 锁定发起请求时的目标账号 ID，防止请求期间切换账号后把结果误写到新账号下
+  // 锁定发起请求时的目标账号 ID 并递增缓存序列号，防止慢速 loadCached 反向覆盖刚刷新的实时群列表
   const targetAccountId = activeAccountId.value
   if (!targetAccountId) return
+  ++loadCachedSeq
+  loadingCached.value = false
   loadingAccount.value = true
   try {
     const res = await api.refreshJoinedGroups(targetAccountId)
+    ++loadCachedSeq
     groupsByAccount.value[targetAccountId] = res
     if (props.open) toast(`读取完成，共 ${res.groups.length} 个群组/频道`, 'success')
   } catch (e: any) {
@@ -737,7 +758,7 @@ function confirm() {
           <button
             v-if="!single"
             class="btn btn-sm"
-            :class="showPresets ? '!bg-[var(--accent)] !text-white' : ''"
+            :class="showPresets ? '!bg-[var(--accent)] !text-[var(--accent-ink)]' : ''"
             @click="showPresets = !showPresets"
           >
             <Bookmark class="h-3.5 w-3.5" />
